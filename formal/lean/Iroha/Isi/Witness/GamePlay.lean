@@ -70,11 +70,31 @@ def stockCtx : Ctx Unit :=
       compiled := fun i => some ⟨i, false⟩
       validStockPrefix := fun _ b data => b.tick == 6 && data == List.replicate 12 1 } }
 
-def stockLobby : World (State Unit) :=
+def stockLobbyWith (stake : Nat) : World (State Unit) :=
   let m := { manifest with profile := 1, maxTicks := 8100, batchTicks := 6, maxInput := 12 }
-  let args := { openArgs with manifest := m, stake := 0 }
+  let args := { openArgs with manifest := m, stake := stake }
   let s := sealed stockCtx (newSession stockCtx 0 args)
   { opened with fam := stored (withProfile stockCtx fam0 1) s }
+
+def stockLobby := stockLobbyWith 0
+
+def paidStockCtx := { stockCtx with entryAsset := some usd }
+
+/-- The proof qualification bit is false in stockCtx. Two distinct Stock
+    entrants can fund a race under the selected root asset. -/
+theorem paid_stock_seats_succeed :
+    (joinSession paidStockCtx bob (joinArgs ⟨2, .mlDsa65⟩)).succeeds
+      (after (joinSession paidStockCtx alice (joinArgs ⟨1, .mlDsa65⟩)) (stockLobbyWith 100)) = true := by
+  decide +kernel
+
+theorem paid_stock_missing_asset_rejected :
+    (joinSession stockCtx alice (joinArgs ⟨1, .mlDsa65⟩)).succeeds (stockLobbyWith 100) = false := by
+  decide +kernel
+
+theorem paid_stock_wrong_asset_rejected :
+    (joinSession { stockCtx with entryAsset := some ⟨2⟩ } alice (joinArgs ⟨1, .mlDsa65⟩)).succeeds
+      (stockLobbyWith 100) = false := by
+  decide +kernel
 
 def stockStarted : World (State Unit) :=
   let a := after (joinSession stockCtx alice { joinArgs ⟨1, .mlDsa65⟩ with stake := 0 }) stockLobby

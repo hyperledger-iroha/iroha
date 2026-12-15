@@ -81,6 +81,75 @@ fn sorafs_provider_governance_proposer_must_be_a_fully_bonded_citizen() {
         .expect("a fully bonded citizen may propose provider governance");
 }
 #[test]
+fn post_genesis_contract_subject_requires_its_validated_deployment() {
+    use iroha_data_model::isi::error::AccountAdmissionError;
+    let state = component_state_with_crypto_policy(State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    ));
+    let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, 0, 0);
+    let mut block = state.block(header);
+    let mut stx = block.transaction();
+    assert!(!crate::executor::is_initial_genesis_context(&stx));
+    let address = ContractAddress::derive(
+        &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+            .parse()
+            .unwrap(),
+        &ALICE_ID,
+        7,
+        DataSpaceId::UNIVERSAL,
+    )
+    .unwrap();
+    let subject = address.subject_id();
+    let public = Register::account(Account::new(subject.clone()));
+    assert!(matches!(
+        public.execute(&ALICE_ID, &mut stx),
+        Err(InstructionExecutionError::AccountAdmission(
+            AccountAdmissionError::ProtocolAccountRegistration
+        ))
+    ));
+    let binding =
+        crate::smartcontracts::code::ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
+    let mut invalid = binding.clone();
+    invalid.subject = ALICE_ID.clone();
+    assert!(
+        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(invalid))
+            .is_err()
+    );
+    assert!(stx.world.account(&subject).is_err());
+    assert!(stx.world.contract_subject_bindings.get(&address).is_none());
+    assert!(stx.world.contract_subject_addresses.get(&subject).is_none());
+
+    let installed =
+        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(binding))
+            .expect("deployment creates its own subject");
+    assert_eq!(installed, subject);
+    assert!(stx.world.account(&subject).is_ok());
+    assert!(stx.world.account_controller(&subject).is_none());
+    assert_eq!(
+        stx.world.contract_subject_addresses.get(&subject),
+        Some(&address)
+    );
+    let replay =
+        crate::smartcontracts::code::ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
+    assert!(
+        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(replay))
+            .is_err()
+    );
+    assert_eq!(
+        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, None)
+            .expect("reactivation reuses the retained binding"),
+        subject
+    );
+    stx.world
+        .accounts
+        .remove(subject.clone())
+        .expect("simulate missing retained subject");
+    assert!(super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, None).is_err());
+    assert!(stx.world.account(&subject).is_err());
+}
+#[test]
 fn contract_subject_binding_materializes_missing_account_and_preserves_existing_account() {
     let state = component_state_with_crypto_policy(State::new_for_testing(
         World::default(),

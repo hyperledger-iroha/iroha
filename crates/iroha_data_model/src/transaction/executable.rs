@@ -53,16 +53,15 @@ mod model {
         ContractCall(ContractInvocation),
         /// IVM smart contract bytecode (.to)
         Ivm(IvmBytecode),
-        /// IVM smart contract bytecode accompanied by a precomputed instruction overlay.
+        /// IVM bytecode with claimed outputs for a proof-carrying invocation.
         ///
-        /// This executable is intended for proof-carrying flows where the transaction
-        /// supplies a deterministic overlay (ISIs) together with a binding proof (via
-        /// [`SignedTransaction`](crate::transaction::SignedTransaction) attachments) that
-        /// binds the declared code, overlay, event and gas commitments.
-        ///
-        /// Nodes must deterministically replay the IVM execution and compare all
-        /// outputs. The binding proof alone does not establish execution correctness
-        /// or hide execution from validators.
+        /// No profile of this release admits this executable. Torii reports
+        /// the queue refusal as HTTP 400 with `PRTRY:PROVED_EXECUTION_UNAVAILABLE`.
+        /// A block can still carry the transaction. If its binding checks pass,
+        /// the executor rejects it because no registered proof relation verifies
+        /// the claimed outputs. It never runs the VM or applies those effects.
+        // TODO: Replace this carrier with the canonical proved-invocation
+        // instruction when the complete execution relation is available (M.2).
         IvmProved(IvmProved),
         /// Ordered, atomic mix of native instructions and deployed-contract calls.
         ///
@@ -97,7 +96,10 @@ mod model {
         /// Raw Kotodama bytecode blob.
         pub(super) Vec<u8>,
     );
-    /// Claimed IVM outputs checked by a binding proof and mandatory execution replay.
+    /// Claimed outputs of an IVM run.
+    ///
+    /// Structural checks on these fields do not establish that the bytecode
+    /// produced them. See [`Executable::IvmProved`] for admission behavior.
     #[derive(norito::NoritoSchema)]
     #[norito_schema(name = "iroha_data_model::transaction::executable::model::IvmProved")]
     #[derive(
@@ -106,11 +108,11 @@ mod model {
     pub struct IvmProved {
         /// Raw Kotodama bytecode blob.
         pub bytecode: IvmBytecode,
-        /// Precomputed ordered overlay to apply only after proof verification and replay agree.
+        /// Claimed ordered instruction overlay of the run.
         pub overlay: ConstVec<InstructionBox>,
-        /// Commitment to deterministic execution-side events materialized for this proved run.
+        /// Claimed commitment to the run's execution-side events.
         pub events_commitment: Hash,
-        /// Commitment to the gas policy and usage recomputed during validator replay.
+        /// Claimed commitment to the run's gas policy and usage.
         pub gas_policy_commitment: Hash,
     }
     /// Bounded canonical bytes for one schema-bound Kotodama argument record.

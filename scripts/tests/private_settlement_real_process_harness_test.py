@@ -670,7 +670,10 @@ class PrivateSettlementRealProcessHarnessTests(unittest.TestCase):
         # source replayed against the retained process log; restart recovery adds none.
         self.assertIn('#[path = "atomic_private_settlement_transport.rs"]', harness)
         self.assertIn("verify_signed_rs16_transport(", harness)
-        self.assertIn("transport_evidence::verify(&bytes, &expected)?", harness)
+        self.assertIn("transport_evidence::verify_live(path, &expected,", harness)
+        self.assertIn("match verify(&bytes[..end], expected)", transport)
+        self.assertIn("error.is::<PendingApplication>()", transport)
+        self.assertIn("bytes.starts_with(&prior)", transport)
         self.assertIn(
             "recovered_finality_requires_the_original_anchor_without_new_transport", harness
         )

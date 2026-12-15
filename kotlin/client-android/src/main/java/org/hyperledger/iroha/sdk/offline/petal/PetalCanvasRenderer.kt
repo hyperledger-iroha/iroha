@@ -11,7 +11,7 @@ import android.graphics.RectF
  *
  * The card is painted into the rectangle of `width` pixels from `(left, top)`
  * and [cardHeight] of it tall, in the order [PetalDrawList] documents:
- * background, finder blossoms (discs then petal notches), the faint `天`
+ * background, finder blossoms (discs, notches and pink accents), the faint `天`
  * backdrop clipped to its disc, the lit petals, the lit ring dots, then the
  * katakana tiles of the bands above and below the square. Every petal is drawn
  * antialiased with its notch, along its axis (its outward direction plus its
@@ -49,11 +49,12 @@ class PetalCanvasRenderer {
 
     private val lightTiles = Path()
     private val inkGlyphs = Path()
-    private val pinkGlyphs = Path()
+    private val darkGlyphs = Array(PetalLayout.KANA_ROWS) { Path() }
     private val tileRect = RectF()
 
     private val finderDiscs = Path()
     private val finderNotches = Path()
+    private val finderAccents = Path()
     private val backdrop = Path()
     private val backdropClip = Path()
     private var backdropClipped = false
@@ -67,7 +68,7 @@ class PetalCanvasRenderer {
 
     private val lightPetals = Path()
     private val pinkPetals = Path()
-    private val dots = Path()
+    private val dots = Array(PetalLayout.RING_COUNT) { Path() }
 
     init {
         val center = PetalDrawList.CANVAS.toFloat() / 2f
@@ -92,6 +93,8 @@ class PetalCanvasRenderer {
         canvas.drawPath(finderDiscs, fill)
         fill.color = opaque(palette.background)
         canvas.drawPath(finderNotches, fill)
+        fill.color = opaque(palette.pink)
+        canvas.drawPath(finderAccents, fill)
 
         fill.color = opaque(palette.backdrop)
         if (backdropClipped) {
@@ -116,14 +119,19 @@ class PetalCanvasRenderer {
         fill.color = opaque(palette.pink)
         canvas.drawPath(pinkPetals, fill)
 
-        dots.rewind()
-        for (dot in drawList.dots) dots.addCircle(dot.x.toFloat(), dot.y.toFloat(), dot.radius.toFloat(), Path.Direction.CW)
-        canvas.drawPath(dots, fill)
+        for (path in dots) path.rewind()
+        for (dot in drawList.dots) {
+            dots[dot.ring].addCircle(dot.x.toFloat(), dot.y.toFloat(), dot.radius.toFloat(), Path.Direction.CW)
+        }
+        for (ring in dots.indices) {
+            fill.color = opaque(palette.ringColor(ring))
+            canvas.drawPath(dots[ring], fill)
+        }
 
         // the katakana tiles: light tiles filled, then every glyph stroked in its tile's ink
         lightTiles.rewind()
         inkGlyphs.rewind()
-        pinkGlyphs.rewind()
+        for (path in darkGlyphs) path.rewind()
         val tileSide = PetalDrawList.KANA_TILE.toFloat()
         val corner = PetalDrawList.KANA_CORNER.toFloat()
         for (tile in drawList.kanaTiles) {
@@ -134,15 +142,17 @@ class PetalCanvasRenderer {
                 lightTiles.addRoundRect(tileRect, corner, corner, Path.Direction.CW)
                 inkGlyphs.addPath(glyphs[tile.glyph], x, y)
             } else {
-                pinkGlyphs.addPath(glyphs[tile.glyph], x, y)
+                darkGlyphs[tile.rowFromSquare].addPath(glyphs[tile.glyph], x, y)
             }
         }
         fill.color = opaque(palette.light)
         canvas.drawPath(lightTiles, fill)
         stroke.color = opaque(palette.ink)
         canvas.drawPath(inkGlyphs, stroke)
-        stroke.color = opaque(palette.pink)
-        canvas.drawPath(pinkGlyphs, stroke)
+        for (row in darkGlyphs.indices) {
+            stroke.color = opaque(palette.darkGlyphColor(row))
+            canvas.drawPath(darkGlyphs[row], stroke)
+        }
         canvas.restoreToCount(outer)
     }
 
@@ -156,6 +166,10 @@ class PetalCanvasRenderer {
             finderNotches.rewind()
             for (notch in drawList.finderNotches) {
                 finderNotches.addCircle(notch.x.toFloat(), notch.y.toFloat(), notch.radius.toFloat(), Path.Direction.CW)
+            }
+            finderAccents.rewind()
+            for (accent in drawList.finderAccents) {
+                finderAccents.addCircle(accent.x.toFloat(), accent.y.toFloat(), accent.radius.toFloat(), Path.Direction.CW)
             }
             discSource = drawList.finderDiscs
             notchSource = drawList.finderNotches

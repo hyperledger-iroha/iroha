@@ -104,8 +104,8 @@ public struct PetalKanaBandReading: Equatable, Sendable {
 /// | `P0`, `P1` polarity | 296 data tiles × 1 bit (light or dark) | 37 B | 20 B | 17 B |
 /// | `K0`, `K1` glyph | 298 data tiles × 4 bits (one of sixteen katakana) | 149 B | 116 B | 33 B |
 ///
-/// A light tile is filled light with its glyph in ink; a dark tile is black
-/// with its glyph in pink. Data tile `i` of a band (its tiles that are not
+/// Light tiles use ink glyphs. Dark tiles use pink-to-ice glyphs on black.
+/// Data tile `i` of a band (its tiles that are not
 /// pilots, in reading order) shows bit `i` of the band's polarity codeword
 /// (most significant bit first; the last two data tiles, beyond the codeword,
 /// are light) and nibble `i` of its glyph codeword (the high nibble of byte
@@ -325,7 +325,12 @@ public enum PetalKana {
     /// Reed–Solomon codeword decodes, with 0, ⅛, ¼, ⅓ or ½ of its parity bytes'
     /// worth of its least confident bytes erased, into data whose
     /// ``kanaCheck(_:lane:atoms:)`` matches `header`'s frame, the frame after
-    /// it or the frame before it. Returns four entries in
+    /// it or the frame before it. Polarity gets one additional trial at 13 erasures.
+    /// A failed polarity lane retries with a threshold fitted to its visible data
+    /// tiles and 0, 7 or 13 erasures. A failed glyph word can use the verified polarity
+    /// to rank uncertain bytes, then resample the interiors or, at the strongest
+    /// blur, suppress light from neighbouring tiles on the coarse grid.
+    /// Both retries require that exact frame. Returns four entries in
     /// ``PetalKanaLane/allCases`` order, `nil` where no lane was read.
     public static func readKana(
         _ image: PetalLuma,
@@ -357,12 +362,20 @@ public enum PetalKana {
                     }
                     let polarityLane = PetalKanaLane(band: band, glyph: false)!
                     let glyphLane = PetalKanaLane(band: band, glyph: true)!
-                    results[polarityLane.rawValue] = decodeKanaWord(
+                    let signs = decodeKanaWord(
                         polarityLane, header: header, word: polarity, confidence: polarityConfidence
+                    ) ?? recoverPolarity(
+                        polarityLane, header: header, read: reader.tileRead, levels: reader.tileLevel
                     )
+                    results[polarityLane.rawValue] = signs
                     results[glyphLane.rawValue] = decodeKanaWord(
                         glyphLane, header: header, word: glyphs, confidence: glyphConfidence
-                    )
+                    ) ?? signs.flatMap {
+                        recoverGlyphs(
+                            glyphLane, verified: $0, read: reader.tileRead,
+                            light: reader.lightScores, dark: reader.darkScores, reader: reader
+                        )
+                    }
                 }
             }
         }
@@ -399,27 +412,27 @@ public enum PetalKana {
         return reading
     }
 
-    /// Tries Reed–Solomon with 0, n/8, n/4, n/3 and n/2 of the least confident
-    /// bytes of `word` erased (n the parity bytes; a stable ranking: ties keep
-    /// byte order) and returns the first result whose check matches `header`'s
-    /// frame, the frame after it or the frame before it.
+    /// Erase the least confident bytes first. A soft read can only match the
+    /// polarity lane's exact header.
     static func decodeKanaWord(
         _ lane: PetalKanaLane,
         header: PetalLaneHeader,
         word: [UInt8],
-        confidence: [Double]
+        confidence: [Double],
+        retry: Bool = false
     ) -> PetalKanaResult? {
         let keys = confidence.map(PetalNumeric.totalOrderKey)
         // Stable ascending sort under total order (Rust `sort_by`).
         let order = word.indices.sorted { a, b in
             keys[a] != keys[b] ? keys[a] < keys[b] : a < b
         }
-        let nsym = lane.parityLength
-        // Rust `Vec::dedup`: drop consecutive repeats.
-        var schedule: [Int] = []
-        for erasures in [0, nsym / 8, nsym / 4, nsym / 3, nsym / 2] where schedule.last != erasures {
-            schedule.append(erasures)
+        let schedule: [Int]
+        if retry {
+            schedule = lane.isGlyph ? [7, 15, 23, 29] : [0, 7, 13]
+        } else {
+            schedule = lane.isGlyph ? [0, 4, 8, 11, 16] : [0, 2, 4, 5, 8, 13]
         }
+        let frames = retry && lane.isGlyph ? [header.frame] : [header.frame, header.frame &+ 1, header.frame &- 1]
         for erasures in schedule {
             let positions = Array(order.prefix(erasures))
             var trial = word
@@ -428,8 +441,7 @@ public enum PetalKana {
             guard let (data, corrected) = try? decodeKanaLaneCounted(lane, trial, erasures: positions) else {
                 continue
             }
-            // the square's frame, the frame after it, the frame before it
-            for frame in [header.frame, header.frame &+ 1, header.frame &- 1] {
+            for frame in frames {
                 let candidate = PetalLaneHeader(tag: header.tag, frame: frame)
                 if checkMatches(candidate, lane: lane, data: data) {
                     return PetalKanaResult(
@@ -442,19 +454,292 @@ public enum PetalKana {
         return nil
     }
 
-    /// The kana reader's templates, built once on first use and kept for the
-    /// life of the process (about 0.2 MB): for every blur of ``blurs``, the
-    /// coverage rasters of the tile's inside and of every glyph's ink, blurred
-    /// and sampled at the ``grid`` points and mean-centred; a light tile's
-    /// template is the inside less the ink, a dark tile's the ink, each also
-    /// scaled to unit length. The coarse templates are the same under blur 3.4
-    /// at the ``coarseGrid`` points.
+    /// A failed pilot threshold gets one independent fit to the observed polarity tiles.
+    static func recoverPolarity(
+        _ lane: PetalKanaLane,
+        header: PetalLaneHeader,
+        read: [Bool],
+        levels: [Double]
+    ) -> PetalKanaResult? {
+        let bits = 0..<(polarityWordLength * 8)
+        var present = [Double]()
+        present.reserveCapacity(bits.count)
+        for i in bits where read[i] { present.append(levels[i]) }
+        guard !present.isEmpty else { return nil }
+        let threshold = PetalDecoder.twoMeans(present)
+        var word = [UInt8](repeating: 0, count: polarityWordLength)
+        var confidence = [Double](repeating: .greatestFiniteMagnitude, count: word.count)
+        for i in bits {
+            if read[i] && levels[i] > threshold { word[i / 8] |= 1 << (7 - i % 8) }
+            let margin = read[i] ? abs(levels[i] - threshold) : 0.0
+            confidence[i / 8] = PetalNumeric.minNum(confidence[i / 8], margin)
+        }
+        return decodeKanaWord(lane, header: header, word: word, confidence: confidence, retry: true)
+    }
+
+    /// Correlation ties go to the first glyph in the alphabet.
+    private static func bestGlyph(_ scores: [Double], offset: Int) -> Int {
+        var first = 0
+        for g in 1..<PetalGlyphs.glyphCount where scores[offset + g] > scores[offset + first] {
+            first = g
+        }
+        return first
+    }
+
+    /// Normalize all 16 correlations. Poor template matches spread the mass.
+    private static func softGlyph(_ scores: [Double], offset: Int) -> (Int, Double) {
+        let first = bestGlyph(scores, offset: offset)
+        let best = scores[offset + first]
+        var mass = 0.0
+        for g in 0..<PetalGlyphs.glyphCount {
+            mass += exp((scores[offset + g] - best) * 8.0 / (1.01 - best))
+        }
+        return (first, 1.0 / mass)
+    }
+
+    /// The gap between the two highest raw responses is measured relative
+    /// to the tile energy. A tie keeps the first glyph with zero confidence.
+    static func blurredGlyph(_ scores: [Double], energy: Double, corrected: Bool = false) -> (Int, Double) {
+        guard energy > 1e-9 else { return (0, 0) }
+        var first = 0
+        var second = -Double.infinity
+        for g in 1..<PetalGlyphs.glyphCount {
+            if scores[g] > scores[first] {
+                second = scores[first]
+                first = g
+            } else if scores[g] > second {
+                second = scores[g]
+            }
+        }
+        let gap = scores[first] - second
+        return (first, gap * gap / (gap * gap + energy / (corrected ? 16384.0 : 4096.0)))
+    }
+
+    /// Each pair of glyphs shares one byte. Count it once if either tile is missing.
+    static func retryPlan(read: [Bool], lead: [Double], blur: Int) -> (standard: Bool, neighbours: Bool) {
+        var missing = 0
+        var present = 0
+        var sum = 0.0
+        for i in 0..<dataTiles {
+            if i % 2 == 0 && (!read[i] || !read[i + 1]) {
+                missing += 1
+                if missing > glyphParityLength { return (false, false) }
+            }
+            if read[i] {
+                present += 1
+                sum += lead[i]
+            }
+        }
+        let mean = sum / Double(present)
+        guard blur == Tables.strongestBlur else { return (mean >= 0.06, false) }
+        return (mean >= 3.0 / 64, mean >= 11.0 / 256 && mean < 1.0 / 16)
+    }
+
+    private static func isLight(_ i: Int, signs: [UInt8]) -> Bool {
+        i >= signs.count * 8 || (signs[i / 8] >> (7 - i % 8)) & 1 != 0
+    }
+
+    /// Use the entire verified band, including clipped tiles and pilots. Zero
+    /// padding keeps gaps and cells outside the band dark in all four directions.
+    static func neighbourMasks(band: Int, signs: [UInt8]) -> [UInt8] {
+        let stride = PetalLayout.kanaColumns + 2
+        var light = [UInt8](repeating: 0, count: (PetalLayout.kanaRows + 2) * stride)
+        func slot(_ index: Int) -> Int {
+            let tile = PetalLayout.kanaTiles[index]
+            return (tile.row + 1) * stride + tile.column + 1
+        }
+        let tiles = PetalLayout.kanaDataTable[band]
+        for (i, tile) in tiles.enumerated() where isLight(i, signs: signs) { light[slot(tile)] = 1 }
+        for (p, tile) in PetalLayout.kanaPilotTable[band].enumerated() where PetalLayout.kanaPilotSymbols[p].light {
+            light[slot(tile)] = 1
+        }
+        return tiles.map { tile in
+            let at = slot(tile)
+            return light[at - 1] | light[at + 1] << 1 | light[at - stride] << 2 | light[at + stride] << 3
+        }
+    }
+
+    /// Reconstruct the verified polarity word including parity. Only a failed
+    /// glyph lane pays for this soft read. The two final tiles are always light.
+    static func recoverGlyphs(
+        _ lane: PetalKanaLane,
+        verified: PetalKanaResult,
+        read: [Bool],
+        light: [Double],
+        dark: [Double],
+        reader: Reader? = nil
+    ) -> PetalKanaResult? {
+        guard let polarityLane = PetalKanaLane(band: lane.band, glyph: false) else { return nil }
+        let signs = encodeValidated(polarityLane, data: verified.result.data)
+        let full = softWord(lane, header: verified.header, read: read, signs: signs) { i, isLight in
+            softGlyph(isLight ? light : dark, offset: i * PetalGlyphs.glyphCount)
+        }
+        guard full == nil, let reader else { return full }
+        let plan = retryPlan(read: read, lead: reader.tileLead, blur: reader.blur)
+        let tiles = PetalLayout.kanaDataTable[lane.band]
+        // Both passes visit the same readable tiles. An early uncertainty
+        // cutoff can leave an unsampled tail, even on a reused reader.
+        var savedThrough = 0
+        if plan.standard {
+            let result = softWord(lane, header: verified.header, read: read, signs: signs) { i, isLight in
+                if plan.neighbours { savedThrough = i + 1 }
+                return reader.resampleGlyph(tile: tiles[i], light: isLight, cacheIndex: plan.neighbours ? i : nil)
+            }
+            if let result { return result }
+        }
+        guard plan.neighbours else { return nil }
+        let masks = neighbourMasks(band: lane.band, signs: signs)
+        return softWord(lane, header: verified.header, read: read, signs: signs) { i, isLight in
+            reader.resampleGlyph(tile: tiles[i], light: isLight, cacheIndex: i < savedThrough ? i : nil, mask: Int(masks[i]))
+        }
+    }
+
+    /// Score only the verified polarity. Stop sampling as soon as the word is too uncertain.
+    private static func softWord(
+        _ lane: PetalKanaLane, header: PetalLaneHeader, read: [Bool], signs: [UInt8],
+        glyphForTile: (Int, Bool) -> (Int, Double)
+    ) -> PetalKanaResult? {
+        var word = [UInt8](repeating: 0, count: glyphWordLength)
+        var confidence = [Double](repeating: 1, count: glyphWordLength)
+        var uncertainty = 0.0
+        for i in 0..<dataTiles {
+            let byte = i / 2
+            if read[i] {
+                let (glyph, probability) = glyphForTile(i, isLight(i, signs: signs))
+                word[byte] |= UInt8(i % 2 == 0 ? glyph << 4 : glyph)
+                confidence[byte] *= probability
+            } else {
+                confidence[byte] = 0
+            }
+            if i % 2 == 1 {
+                uncertainty += 1.0 - confidence[byte]
+                if uncertainty > 48.0 { return nil }
+            }
+        }
+        return decodeKanaWord(lane, header: header, word: word, confidence: confidence, retry: true)
+    }
+
+    /// The kana reader builds templates once on first use. At each blur it
+    /// samples the tile and ink coverage on the fine grid and centres both.
+    /// Light templates use tile coverage minus ink, dark ones use ink alone.
+    /// The coarse grid uses blur 3.4. Cropped and edge-suppressed templates are lazy.
     final class Tables: @unchecked Sendable {
         static let shared = Tables()
         /// Samples of a tile.
         static let points = PetalKana.grid * PetalKana.grid
         /// Samples of a tile in the coarse pilot search.
         static let coarsePoints = PetalKana.coarseGrid * PetalKana.coarseGrid
+        /// Lazy crops of the fine templates. Cropping changes both mean and length.
+        static let inset = 2
+        static let innerSide = PetalKana.grid - 2 * inset
+        static let innerPoints = innerSide * innerSide
+        static let innerLight = cropped(shared.light)
+        static let innerDark = cropped(shared.dark)
+
+        private static func cropped(_ source: UnsafeMutablePointer<Double>) -> [Double] {
+            var result = [Double]()
+            result.reserveCapacity(blurs.count * PetalGlyphs.glyphCount * innerPoints)
+            var crop = [Double](repeating: 0, count: innerPoints)
+            for template in 0..<(blurs.count * PetalGlyphs.glyphCount) {
+                var sum = 0.0
+                for y in 0..<innerSide {
+                    let row = template * points + (y + inset) * PetalKana.grid + inset
+                    for x in 0..<innerSide {
+                        crop[y * innerSide + x] = source[row + x]
+                        sum += source[row + x]
+                    }
+                }
+                let mean = sum / Double(innerPoints)
+                for p in crop.indices { crop[p] -= mean }
+                let length = norm(crop)
+                for value in crop { result.append(value / length) }
+            }
+            return result
+        }
+
+        /// The 4.8-unit blur uses the pilot grid with its own templates.
+        static let strongestBlur = 4
+        static let blurredLight = suppressEdges(shared.light)
+        static let blurredDark = suppressEdges(shared.dark)
+        static let neighbourLight = suppressEdges(shared.light, corrected: true)
+        static let neighbourDark = suppressEdges(shared.dark, corrected: true)
+        static let lightBias = neighbourBias(neighbourLight, amplitude: 12)
+        static let darkBias = neighbourBias(neighbourDark, amplitude: 18)
+
+        /// Project spill from light neighbours once, in left, right, top, bottom order.
+        private static func neighbourBias(_ weights: [Double], amplitude: Double) -> [Double] {
+            let edge = [1.0, 1.0 / 3, 1.0 / 9, 1.0 / 27, 1.0 / 81, 1.0 / 243]
+            let side = PetalKana.coarseGrid
+            let glyphs = PetalGlyphs.glyphCount
+            var result = [Double](repeating: 0, count: 16 * glyphs)
+            for mask in 1..<16 {
+                for p in 0..<coarsePoints {
+                    let x = p % side
+                    let y = p / side
+                    var profile = 0.0
+                    if mask & 1 != 0 { profile += edge[x] }
+                    if mask & 2 != 0 { profile += edge[side - 1 - x] }
+                    if mask & 4 != 0 { profile += edge[y] }
+                    if mask & 8 != 0 { profile += edge[side - 1 - y] }
+                    for g in 0..<glyphs { result[mask * glyphs + g] += profile * amplitude * weights[p * glyphs + g] }
+                }
+            }
+            return result
+        }
+
+        /// Average 2×2 fine samples, then attenuate the sum and difference
+        /// of opposite edges by 15/16, or by 3/4 after neighbour correction.
+        /// Store the normalized weights in sample order across all 16 glyphs.
+        private static func suppressEdges(_ source: UnsafeMutablePointer<Double>, corrected: Bool = false) -> [Double] {
+            let side = PetalKana.coarseGrid
+            let axes: [[Double]] = corrected
+                ? [[23, -7, -16, -16, -7, 23], [121, 39, 9, -9, -39, -121]]
+                : [[38, -13, -25, -25, -13, 38], [341, 84, 16, -16, -84, -341]]
+            var result = [Double](repeating: 0, count: coarsePoints * PetalGlyphs.glyphCount)
+            var tile = [Double](repeating: 0, count: coarsePoints)
+            for glyph in 0..<PetalGlyphs.glyphCount {
+                let full = source + offset(strongestBlur, glyph)
+                for p in tile.indices {
+                    let j = 2 * (p / side * PetalKana.grid + p % side)
+                    let next = j + PetalKana.grid
+                    tile[p] = (full[j] + full[j + 1] + full[next] + full[next + 1]) * 0.25
+                }
+                if corrected {
+                    // Smooth horizontally then vertically, repeating the nearest edge.
+                    for step in [1, side] {
+                        let input = tile
+                        for p in tile.indices {
+                            let i = step == 1 ? p % side : p / side
+                            let left = input[i == 0 ? p : p - step]
+                            let right = input[i == side - 1 ? p : p + step]
+                            tile[p] = (left + 3.0 * input[p] + right) / 5.0
+                        }
+                    }
+                }
+                let mean = tile.reduce(0, +) / Double(coarsePoints)
+                for p in tile.indices { tile[p] -= mean }
+                var weights = tile
+                for axis in axes {
+                    let scale = (corrected ? 0.75 : 0.9375) / (Double(side) * axis.reduce(0.0) { $0 + $1 * $1 })
+                    var dx = 0.0
+                    var dy = 0.0
+                    for p in tile.indices {
+                        dx += tile[p] * axis[p % side]
+                        dy += tile[p] * axis[p / side]
+                    }
+                    for p in tile.indices {
+                        weights[p] -= (dx * axis[p % side] + dy * axis[p / side]) * scale
+                    }
+                }
+                // The metric applies the projection once, on the template side.
+                var squared = 0.0
+                for p in tile.indices { squared += weights[p] * tile[p] }
+                let length = squared.squareRoot()
+                for p in tile.indices { result[p * PetalGlyphs.glyphCount + glyph] = weights[p] / length }
+            }
+            return result
+        }
+
         /// The blur of the coarse templates (3.4 units).
         static let coarseBlur = 3
         /// Template raster step in canvas units.
@@ -677,8 +962,6 @@ public enum PetalKana {
         private static let pilotCoarseMin = 0.35
         /// A pilot whose final correlation is below this is not used.
         private static let pilotMin = 0.5
-        private static let refineCoarse: [Double] = [1.0]
-        private static let refineFine: [Double] = [1.0, 0.5, 0.25]
 
         private let tables = Tables.shared
         /// The samples of the last ``sampleTile(_:_:_:_:_:_:)``, minus their
@@ -700,6 +983,13 @@ public enum PetalKana {
         private var coarseX = [Double](repeating: 0, count: Reader.pilots)
         private var coarseY = [Double](repeating: 0, count: Reader.pilots)
         private var coarseCount = 0
+        private struct PilotFit {
+            var x = 0.0
+            var y = 0.0
+            var score = 0.0
+            var level = 0.0
+        }
+        private var fits = [PilotFit](repeating: PilotFit(), count: Reader.pilots * blurs.count)
         private var foundCentreX = [Double](repeating: 0, count: Reader.pilots)
         private var foundCentreY = [Double](repeating: 0, count: Reader.pilots)
         private var foundShiftX = [Double](repeating: 0, count: Reader.pilots)
@@ -720,11 +1010,15 @@ public enum PetalKana {
         // the band's readings, in data order
         private(set) var blur = 0
         private(set) var tileRead = [Bool](repeating: false, count: PetalKana.dataTiles)
+        private(set) var tileLevel = [Double](repeating: 0, count: PetalKana.dataTiles)
         private(set) var tileLight = [Bool](repeating: false, count: PetalKana.dataTiles)
         private(set) var tileMargin = [Double](repeating: 0, count: PetalKana.dataTiles)
         private(set) var tileGlyph = [UInt8](repeating: 0, count: PetalKana.dataTiles)
         private(set) var tileLead = [Double](repeating: 0, count: PetalKana.dataTiles)
         private var scores = [Double](repeating: 0, count: PetalGlyphs.glyphCount)
+        private lazy var cachedSamples = [Double](repeating: 0, count: PetalKana.dataTiles * (Tables.coarsePoints + 1))
+        private(set) var lightScores = [Double](repeating: 0, count: PetalKana.dataTiles * PetalGlyphs.glyphCount)
+        private(set) var darkScores = [Double](repeating: 0, count: PetalKana.dataTiles * PetalGlyphs.glyphCount)
 
         init() {
             samples.initialize(repeating: 0, count: Tables.points)
@@ -770,15 +1064,18 @@ public enum PetalKana {
                 }
             }
             if coarseCount < 2 { return false }
-            // the blur under which the pilots, each at its best shift within a
-            // unit, correlate best
+            // Score each of the nine shifts once against all blur templates.
+            for c in 0..<coarseCount {
+                scoreShift(c, blurs.indices, coarseX[c], coarseY[c], reset: true)
+                refinePilot(c, blurs.indices, step: 1.0)
+            }
+            // Sum in pilot order. Equal scores keep the first blur.
             blur = 0
             var best = -Double.greatestFiniteMagnitude
             for index in blurs.indices {
                 var sum = 0.0
                 for c in 0..<coarseCount {
-                    refinePilot(coarseTile[c], index, coarseX[c], coarseY[c], Self.refineCoarse)
-                    sum += bestScore
+                    sum += fits[c * blurs.count + index].score
                 }
                 if sum > best {
                     best = sum
@@ -788,16 +1085,16 @@ public enum PetalKana {
             foundCount = 0
             for c in 0..<coarseCount {
                 let tile = coarseTile[c]
-                refinePilot(tile, blur, coarseX[c], coarseY[c], Self.refineFine)
-                if bestScore < Self.pilotMin { continue }
-                let shiftX = bestX
-                let shiftY = bestY
-                sampleTile(PetalLayout.kanaTileX[tile], PetalLayout.kanaTileY[tile], shiftX, shiftY, tables.grid, PetalKana.grid)
+                let selected = blur..<(blur + 1)
+                refinePilot(c, selected, step: 0.5)
+                refinePilot(c, selected, step: 0.25)
+                let fit = fits[c * blurs.count + blur]
+                if fit.score < Self.pilotMin { continue }
                 foundCentreX[foundCount] = PetalLayout.kanaTileX[tile] + half
                 foundCentreY[foundCount] = PetalLayout.kanaTileY[tile] + half
-                foundShiftX[foundCount] = shiftX
-                foundShiftY[foundCount] = shiftY
-                foundLevel[foundCount] = mean
+                foundShiftX[foundCount] = fit.x
+                foundShiftY[foundCount] = fit.y
+                foundLevel[foundCount] = fit.level
                 foundLight[foundCount] = PetalLayout.kanaPilotSymbols[PetalLayout.kanaTilePilot[tile]].light
                 foundCount += 1
             }
@@ -828,7 +1125,7 @@ public enum PetalKana {
                 // a light template is the inside less the ink, so one dot
                 // product with the inside and one with each glyph's ink give
                 // both polarities' correlations
-                for g in 0..<PetalGlyphs.glyphCount { scores[g] = 0.0 }
+                let offset = i * PetalGlyphs.glyphCount
                 if energy > 1e-9 {
                     let root = energy.squareRoot()
                     let insideDot = dot(tables.inside + blur * points)
@@ -837,22 +1134,78 @@ public enum PetalKana {
                         let norms = blur * PetalGlyphs.glyphCount + g
                         let light = (insideDot - inkDot) / tables.lightNorm[norms] / root
                         let dark = inkDot / tables.darkNorm[norms] / root
+                        lightScores[offset + g] = light
+                        darkScores[offset + g] = dark
                         scores[g] = PetalNumeric.maxNum(light, dark)
                     }
+                } else {
+                    for g in 0..<PetalGlyphs.glyphCount {
+                        scores[g] = 0
+                        lightScores[offset + g] = 0
+                        darkScores[offset + g] = 0
+                    }
                 }
-                var first = 0
-                for g in 1..<PetalGlyphs.glyphCount where scores[g] > scores[first] { first = g }
+                let first = bestGlyph(scores, offset: 0)
                 var second = -Double.greatestFiniteMagnitude
                 for g in 0..<PetalGlyphs.glyphCount where g != first {
                     second = PetalNumeric.maxNum(second, scores[g])
                 }
                 tileRead[i] = true
+                tileLevel[i] = mean
                 tileLight[i] = mean > threshold
                 tileMargin[i] = abs(mean - threshold) / halfContrast
                 tileGlyph[i] = UInt8(first)
                 tileLead[i] = scores[first] - second
             }
             return true
+        }
+
+        /// Both grids use half the fitted correction from the square's pose.
+        func resampleGlyph(tile: Int, light: Bool, cacheIndex: Int?, mask: Int? = nil) -> (Int, Double) {
+            let broad = blur == Tables.strongestBlur
+            if let cacheIndex, mask != nil {
+                let start = cacheIndex * (Tables.coarsePoints + 1)
+                count = Tables.coarsePoints
+                for p in 0..<count { samples[p] = cachedSamples[start + p] }
+                energy = cachedSamples[start + count]
+            } else {
+                let x = PetalLayout.kanaTileX[tile]
+                let y = PetalLayout.kanaTileY[tile]
+                let half = PetalLayout.kanaTile / 2.0
+                let (sx, sy) = shiftAt(x + half, y + half)
+                sampleTile(x, y, sx * 0.5, sy * 0.5, broad ? tables.coarseGrid : tables.grid + Tables.inset,
+                           broad ? PetalKana.coarseGrid : Tables.innerSide)
+                if let cacheIndex {
+                    let start = cacheIndex * (Tables.coarsePoints + 1)
+                    for p in 0..<count { cachedSamples[start + p] = samples[p] }
+                    cachedSamples[start + count] = energy
+                }
+            }
+            if broad {
+                let templates = mask == nil
+                    ? (light ? Tables.blurredLight : Tables.blurredDark)
+                    : (light ? Tables.neighbourLight : Tables.neighbourDark)
+                for g in scores.indices { scores[g] = 0 }
+                for p in 0..<count {
+                    let at = p * PetalGlyphs.glyphCount
+                    let sample = samples[p]
+                    for g in scores.indices { scores[g] += sample * templates[at + g] }
+                }
+                if let mask {
+                    let bias = light ? Tables.lightBias : Tables.darkBias
+                    for g in scores.indices { scores[g] -= bias[mask * PetalGlyphs.glyphCount + g] }
+                }
+                return blurredGlyph(scores, energy: energy, corrected: mask != nil)
+            }
+            let templates = light ? Tables.innerLight : Tables.innerDark
+            let root = energy.squareRoot()
+            for g in 0..<PetalGlyphs.glyphCount {
+                let offset = (blur * PetalGlyphs.glyphCount + g) * Tables.innerPoints
+                var sum = 0.0
+                for p in 0..<count { sum += samples[p] * templates[offset + p] }
+                scores[g] = energy <= 1e-9 ? 0 : sum / root
+            }
+            return softGlyph(scores, offset: 0)
         }
 
         /// Coarse search of a pilot: shifts on a ``coarseStep`` grid within its
@@ -886,41 +1239,32 @@ public enum PetalKana {
             bestScore = best
         }
 
-        /// Refines a pilot's shift under blur `blurIndex`: the best of the
-        /// shifts one step around it, for each of `steps` in turn (ties keep
-        /// the earlier); the result is left in ``bestX``, ``bestY`` and
-        /// ``bestScore``.
-        private func refinePilot(_ tile: Int, _ blurIndex: Int, _ startX: Double, _ startY: Double, _ steps: [Double]) {
-            var bx = startX
-            var by = startY
-            var best = pilotScore(tile, blurIndex, startX, startY)
-            for step in steps {
-                let centreX = bx
-                let centreY = by
-                for dy in -1...1 {
-                    for dx in -1...1 where dx != 0 || dy != 0 {
-                        let sx = centreX + step * Double(dx)
-                        let sy = centreY + step * Double(dy)
-                        let score = pilotScore(tile, blurIndex, sx, sy)
-                        if score > best {
-                            bx = sx
-                            by = sy
-                            best = score
-                        }
-                    }
+        /// Try the eight neighbours in row order, keeping the previous winner's
+        /// score and level at the centre. Blurs are searched together only when
+        /// they share the same starting shift.
+        private func refinePilot(_ c: Int, _ indices: Range<Int>, step: Double) {
+            let centre = fits[c * blurs.count + indices.lowerBound]
+            for dy in -1...1 {
+                for dx in -1...1 where dx != 0 || dy != 0 {
+                    scoreShift(c, indices, centre.x + step * Double(dx), centre.y + step * Double(dy))
                 }
             }
-            bestX = bx
-            bestY = by
-            bestScore = best
         }
 
-        /// The correlation of a pilot tile's samples, moved by `(sx, sy)`, with
-        /// its template under blur `blurIndex`.
-        private func pilotScore(_ tile: Int, _ blurIndex: Int, _ sx: Double, _ sy: Double) -> Double {
+        /// The first shift initializes every candidate. Strict comparison then
+        /// keeps the centre on a tie, including when a reader is reused.
+        private func scoreShift(_ c: Int, _ indices: Range<Int>, _ sx: Double, _ sy: Double, reset: Bool = false) {
+            let tile = coarseTile[c]
             let symbol = PetalLayout.kanaPilotSymbols[PetalLayout.kanaTilePilot[tile]]
+            let templates = symbol.light ? tables.light : tables.dark
             sampleTile(PetalLayout.kanaTileX[tile], PetalLayout.kanaTileY[tile], sx, sy, tables.grid, PetalKana.grid)
-            return correlate((symbol.light ? tables.light : tables.dark) + Tables.offset(blurIndex, symbol.glyph))
+            for index in indices {
+                let score = correlate(templates + Tables.offset(index, symbol.glyph))
+                let at = c * blurs.count + index
+                if reset || score > fits[at].score {
+                    fits[at] = PilotFit(x: sx, y: sy, score: score, level: mean)
+                }
+            }
         }
 
         /// Samples the tile whose top-left corner is `(x, y)` (square

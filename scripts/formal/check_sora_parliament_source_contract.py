@@ -18,7 +18,7 @@ The first-release `Executable::IvmProved` transaction shape remains typed and
 fee-checked through native signed-assessment admission and actual User payment
 recording. Opaque signed committee/staking authority is checked independently
 before optional policy lookup. Private execution admission stays closed until the complete
-native STARK relation exists. The retired binding-only Torii producer must not
+native STARK relation exists: the queue refuses the carrier, and no replay path exists. The retired binding-only Torii producer must not
 re-enter the proof-carrying governance corridor.
 Governance availability is isolated from consensus: pulse demand is the NPoS
 pre-boundary height alone, the Parliament slot index is read under
@@ -1589,7 +1589,7 @@ def require_block_start_construction(state: str) -> None:
     # its invocation binds exactly the original four State Cell sources.
     owners = (
         (path, "pub(super) fn construct_acquired_block<'state, R>(", "impl State", (lint,),
-         "original writers and armed continuation", "b75e1add31aafeb3f6afc4b6cfbd44ae44d94bc65c71377ba051b9c2e6958a74"),
+         "original writers and armed continuation", "b3715d6c8305190fc50508a785d1c5210006301dee10577a977b8b4041478172"),
         (path, "fn finish_state_block_construction<R>(", None, ("#[inline(never)]",),
          "bounded borrowed finish", "aa4f6e7dd39969dd98751ac40f7f1b87bd4664a960a937cd8ccadc99487831b1"),
         (acquisition_path, "macro_rules! runtime_cells", None, (),
@@ -1611,7 +1611,7 @@ def require_block_start_construction(state: str) -> None:
         (state_path, "pub struct StateBlock<'state>", None, (),
          "original armed State owner", "ee7a37d3566f8a3fad4f005953b388cb00aeb4324a49d8243cfb5c0e755b3cd9"),
         (state_path, "pub struct StateBlockFields<'state>", None, (fields_lint,),
-         "original armed State owner fields and paired cfg", "bca75572b944299dd5c5bae8e9d13b768594d1b318d39f8660d83ffeca646bfe"),
+         "original armed State owner fields and paired cfg", "51cae6d356ca2cf2c497f9ef6becd6aa2c57611c237c4e1683c907b4e1e70a30"),
         (state_path, "fn from_fields(", "impl<'state> StateBlock<'state>", (),
          "original armed State owner", "098683d5a1eef932becc2dc383c875f30a3bea4b6f2dcebb15bc3022b8cd21ce"),
         (state_path, "impl mv::BlockRetirement for StateBlock<'_>", None, (),
@@ -1634,12 +1634,13 @@ def require_block_start_construction(state: str) -> None:
     # This still trusts the surrounding Rust crate/dependency resolver/compiler;
     # it is not a complete semantic proof of arbitrary Rust programs.
     for location, expected in (
-        (path, "f229b4d21acd99b6c349a6a10bc709d20d49c0e206db9d0cb20b9363ff886a68"),
+        (path, "5544d658e69282d4507c3b7ebcbf72eaa2a689f830761456dccd20c54470d23f"),
         (runtime_path, "e41e1b591e85ae5c2388051a9dc97fbdfc4e953de9352427db6172c7b8525d85"),
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
-        # Proposal readiness uses try_read(); hydration clones the original bundle slice in wire order.
-        (hydration_path, "481bedf128822f19d4e790b4a912da95e4cbea1b116cfc3f0e0af593dbe52783"),
+        # Proposal readiness uses try_read(). Before projecting intents in wire
+        # order, hydration checks both DA bundles against the certified header.
+        (hydration_path, "562958283b8c465137d775509e94c1c4f33703f4294b4a1d93ad2cd7215e3133"),
     ):
         if rust_token_digest(sources[location]) != expected:
             raise RuntimeError(f"{location}: start construction changed its defining module tokens")
@@ -3283,6 +3284,21 @@ def require_parliament_commit_publication(state: str) -> None:
         '#[cfg(feature="telemetry")]lettelemetry_origin=this.committed_telemetry_origin().map_err(|_|TransactionsBlockError::WorldCommitPreparation)?;',
     ))
     require_publication_kura_cleanup(publication)
+    # The attempt pins the certified tip and the separate configured adoption
+    # checkpoint. Its helper must still allow learned boundaries only for a keyed
+    # root, whose successor can authenticate the snapshot required for restart.
+    boundary = unconditional_rust_item(publication, "fn learned_history_boundary(", path)
+    if rust_token_digest(boundary) != rust_token_digest("""
+        fn learned_history_boundary(
+            world: &impl WorldReadOnly,
+            now_ms: u64,
+        ) -> Option<crate::state::upgrade_checkpoint::UpgradeCheckpointV1> {
+            crate::runtime::keyed_state::selected(world.runtime_selection())
+                .then(|| crate::runtime::checkpoint::history_boundary(world, now_ms))
+                .flatten()
+        }
+    """):
+        raise RuntimeError(f"{path}: only keyed State may supply a learned history boundary")
     policy_owner = compact_rust(mask_rust(unconditional_rust_item(
         publication, "fn new(", path, "impl<'state> StatePublication<'state>",
     )))
@@ -3547,7 +3563,11 @@ impl<'state> StateBlock<'state> {
 # certified queue fee release; its new suspension, progress and retry invariants
 # are explicit in `require_publication_barrier_suspension`, and the fee admission
 # fence and release in the ordered publication above, before this whole-owner pin.
-ORIGINAL_PUBLICATION_OWNER_DIGEST = "5ef8cf50106f3b522d7d58d12ec815506f76d586ffecca6bd16fc737871745c9"
+# Kura learns a committed history boundary only from a keyed root
+# (`learned_history_boundary`, specs/sumeragi.md §16.5). The certified tip
+# also selects the debug-only clock sample bracketing State writer release.
+# The sample never controls publication, persistence or Parliament telemetry.
+ORIGINAL_PUBLICATION_OWNER_DIGEST = "6eb91ba74c0198cd672f444ec614531b3b5fc123d0e78b763fa521304ba10246"
 
 
 EPOCH_BEACON_PATH = "crates/iroha_core/src/sumeragi/epoch_beacon.rs"
@@ -5235,19 +5255,6 @@ def require_signed_deferred_authority_and_native_fees(
     require(fee_path, direct, (
         "{let _ = active_policy(state_transaction)?;crate::retail_fee::admit(tx, state_transaction)?;Ok(())}",
     ))
-    proved = item(fee, "pub(crate) fn enforce_ivm_proved_completed_axt_admission(", fee_path)
-    require(fee_path, proved, (
-        "if completed_envelopes == 0 {return Ok(());}",
-        "let policy = active_policy(state_transaction).map_err(",
-        "ExecutionAttemptError::Deferred(reason) => state_transaction.world.defer_execution(reason)",
-        "if policy.is_none() {return Ok(());}",
-        "reject_ivm_proved_completed_axt_effects(completed_envelopes)",
-    ))
-    reject_proved = item(fee, "fn reject_ivm_proved_completed_axt_effects(", fee_path)
-    require(fee_path, reject_proved, (
-        "if completed_envelopes == 0 {return Ok(());}",
-        "Err(ValidationFeeAdmissionError::OpaqueIvmProvedAxtEffects {completed_envelopes,})",
-    ))
     admit = item(retail, "pub(crate) fn admit(", retail_path)
     require(retail_path, admit, (
         "tx.instructions().explicit_instructions().any(",
@@ -5377,6 +5384,26 @@ def require_signed_deferred_authority_and_native_fees(
     positions = [execute.index(re.sub(r"\s+", "", x)) for x in sequence]
     if positions != sorted(positions) or execute.count(re.sub(r"\s+", "", sequence[3])) != 1:
         raise RuntimeError(f"{tx_path}: native fee must finish once in the original transaction overlay")
+
+
+def require_proved_execution_refusal(overlay: str, executor: str) -> None:
+    """Bind the unavailable relation to an unconditional rejection before dispatch."""
+    overlay_path = "crates/iroha_core/src/pipeline/overlay.rs"
+    declaration = "pub(crate) fn ivm_proved_execution_unavailable() -> OverlayBuildError"
+    refusal = rust_item(overlay, declaration, overlay_path)
+    if rust_token_digest(refusal) != rust_token_digest(
+        declaration + '{ OverlayBuildError::ZkProof('
+        '"IvmProved requires the complete native STARK execution relation".to_owned(),) }'
+    ):
+        raise RuntimeError(f"{overlay_path}: changed proved execution refusal")
+    path = "crates/iroha_core/src/executor.rs"
+    body = rust_item(executor, "fn execute_transaction_body(", path)
+    branch = rust_item(body, "if let Executable::IvmProved(proved) = transaction.instructions()", path)
+    if not compact_rust(mask_rust(branch)).endswith(
+        "returnErr(overlay_build_error_to_attempt_validation_fail("
+        "state_transaction,crate::pipeline::overlay::ivm_proved_execution_unavailable(),));}"
+    ):
+        raise RuntimeError(f"{path}: proved execution must return the fixed refusal")
 
 
 def require_proved_trigger_rejection(source: str) -> None:
@@ -5904,7 +5931,7 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
     # alone cannot prove rejection: Err can be shadowed or recovered with
     # or_else. Pin the complete reviewed prefix instead of interpreting it.
     quote = re.search(r"\blet\s+zk_gas\s*=", admission)
-    if quote is None or rust_token_digest(original_admission[:quote.start()]) != "fa9b3d69ccbdec58af9c70cfd757d7b5a6a55583417d6c387cf11ea88db71c87":
+    if quote is None or rust_token_digest(original_admission[:quote.start()]) != "2921c1869449da3463378c67c581f53875e3f8f8dac60a8eddfcdc18ec7fc6c5":
         raise RuntimeError(f"{queue_path}: signed proposal gas admission prefix changed")
     literal_admission = re.sub(r"\s+", "", strip_rust_comments(original_admission))
     if not literal_admission.endswith(re.sub(r"\s+", "", tail)):
@@ -5965,15 +5992,9 @@ def main() -> int:
         ),
     )
     ivm_overlay_path = "crates/iroha_core/src/pipeline/overlay.rs"
-    require_all(
-        ivm_overlay_path,
-        read(ivm_overlay_path),
-        (
-            "fn tx_overlay_from_ivm_proved_replay",
-            "Executable::IvmProved(proved)",
-            "enforce_ivm_proved_completed_axt_admission",
-        ),
-    )
+    ivm_overlay = read(ivm_overlay_path)
+    require_all(ivm_overlay_path, ivm_overlay, ("Executable::IvmProved(proved)",))
+    require_proved_execution_refusal(ivm_overlay, read("crates/iroha_core/src/executor.rs"))
     for ivm_path, bindings in (
         (
             "crates/iroha_core/src/block.rs",
@@ -5981,7 +6002,7 @@ def main() -> int:
         ),
         (
             "crates/iroha_core/src/validation_fee.rs",
-            ("enforce_validation_fee_admission", "enforce_ivm_proved_completed_axt_admission"),
+            ("enforce_validation_fee_admission",),
         ),
     ):
         require_all(ivm_path, read(ivm_path), bindings)

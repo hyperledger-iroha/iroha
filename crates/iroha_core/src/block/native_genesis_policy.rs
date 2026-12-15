@@ -127,6 +127,10 @@ impl ValidBlock {
         actual_nexus_preimage: iroha_data_model::nexus::NexusAmxContextPreimageV1,
     ) -> Result<(), BlockValidationError> {
         let actual_nexus = actual_nexus_preimage.hash();
+        #[cfg(all(test, sumeragi_core_mutation = "HC836"))]
+        if expected_nexus == actual_nexus {
+            return Ok(());
+        }
         if expected_execution != actual_execution || expected_nexus != actual_nexus {
             return Err(BlockValidationError::GenesisPolicyMismatch {
                 expected_execution,

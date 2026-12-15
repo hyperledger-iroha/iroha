@@ -96,14 +96,34 @@ func explorerBatchBoxFixture(quantities entries: [(String, String, String, Data)
 }
 
 final class ToriiExplorerInstructionContractTests: XCTestCase {
-    // Rust producer: crates/iroha_data_model/src/isi/generated_box_identity_tests.rs,
-    // checked-in instruction_box_generated_identity_frames.json / TransferBox.Asset.
-    private let rustAssetFrame = "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQAbAQAAAAAAAGjXJ8w0uSkIAg8OaXJvaGEudHJhbnNmZXKJAgEBAAAAAAAATlJUMAAApBdMeNY0H4+Y/Cra6O1nuQDZAAAAAAAAAIt6iOS5q/eOAgIAAADTAXZPAAAAAEohAAAAAAAAAAEAAZMB2wGfAS4B4AH3AeMBngGUAS8BtQGUAUEBGQELAfIBCwGcAUMBzwHMAYoBBQEaARUBJAGZAc8BOQErAXoBNyABlAH4AeUBWgF2AX0BTAG8AYQB/QHAAdkBRgG9AXgBegQAAAAACwUBAAAABwQAAAAATwAAAABKIQAAAAAAAAABAAGTAdsBnwEuAeAB9wHjAZ4BlAEvAbUBlAFBARkBCwHyAQsBnAFDAc8BzAGKAQUBGgEVASQBmQHPATkBKwF6ATc="
+    /// Read the frame emitted by the Rust data model so the Swift probe exercises
+    /// the same commitment encoding as the explorer route.
+    private func rustAssetFrame() throws -> Data {
+        struct Box: Decodable {
+            struct Variant: Decodable {
+                let variant: String
+                let instructionFrame: String
+            }
+            let nominal: String
+            let cases: [Variant]
+        }
+
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("crates/iroha_data_model/tests/fixtures/instruction_box_generated_identity_frames.json")
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let boxes = try decoder.decode([Box].self, from: Data(contentsOf: url))
+        let transfers = try XCTUnwrap(boxes.first { $0.nominal == "iroha_data_model::isi::transfer::TransferBox" })
+        let asset = try XCTUnwrap(transfers.cases.first { $0.variant == "Asset" })
+        return try XCTUnwrap(Data(hexString: asset.instructionFrame))
+    }
 
     func testRustAssetFrameDecodesCurrentBoxWithoutJSON() throws {
         let box = try decodeBox()
         XCTAssertEqual(box.wireId, "iroha.transfer")
-        XCTAssertEqual(box.instruction, rustAssetFrame)
+        XCTAssertEqual(box.instruction, try rustAssetFrame().base64EncodedString())
         XCTAssertEqual(box.framedSha256.count, 64)
     }
 
@@ -153,7 +173,8 @@ final class ToriiExplorerInstructionContractTests: XCTestCase {
             var box = try boxObject(); box["framed_sha256"] = digest
             XCTAssertThrowsError(try decodeBox(box))
         }
-        for value in [rustAssetFrame + "\n", String(rustAssetFrame.dropLast()), "*"] {
+        let frame = try rustAssetFrame().base64EncodedString()
+        for value in [frame + "\n", String(frame.dropLast()), "*"] {
             var box = try boxObject(); box["instruction"] = value
             XCTAssertThrowsError(try decodeBox(box))
         }
@@ -167,7 +188,7 @@ final class ToriiExplorerInstructionContractTests: XCTestCase {
     }
 
     func testWrongOuterSchemaChecksumPaddingAndTrailingBytesAreRejectedEvenWithCorrectDigest() throws {
-        let original = Data(base64Encoded: rustAssetFrame)!
+        let original = try rustAssetFrame()
         var checksum = original; checksum[40] ^= 1
         var flags = original; flags[39] = 0
         var schema = original; schema[6] ^= 1
@@ -203,7 +224,7 @@ final class ToriiExplorerInstructionContractTests: XCTestCase {
     }
 
     private func boxObject() throws -> [String: String] {
-        try fixtureObject(frame: Data(base64Encoded: rustAssetFrame)!)
+        try fixtureObject(frame: rustAssetFrame())
     }
     private func fixtureObject(frame: Data) throws -> [String: String] {
         try JSONDecoder().decode([String: String].self, from: Data(explorerInstructionBoxFixture(frame: frame, wireId: "iroha.transfer").utf8))

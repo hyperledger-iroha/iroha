@@ -211,6 +211,11 @@ fn relative_out_dir_paths_are_absolute_in_configs() {
                 .join("soranet")
                 .join("ticket_revocations.norito")
         );
+        assert_eq!(
+            fs::read(expected_state.join(crate::first_boot::SUMERAGI_FIRST_BOOT_TOKEN))
+                .expect("every peer is armed for its first boot"),
+            b""
+        );
     }
     assert!(
         fs::read_dir(kura_path)
@@ -292,6 +297,17 @@ fn start_and_stop_scripts_are_executable() {
     assert!(
         start_contents.contains("DEFAULT_IROHA_CLI_RELEASE="),
         "start script should also wire the iroha CLI defaults"
+    );
+    assert!(start_contents.contains(&crate::first_boot::start_decision_function()));
+    assert!(
+        start_contents.contains(
+            r#"  sumeragi_start_decision "peer$i" "$STATE_DIR" "$STATE_DIR/sumeragi-records" "$STATE_DIR/sumeragi-installation.log" || exit 1"#
+        ),
+        "only the peer's consumed first-boot token asserts key freshness"
+    );
+    assert!(
+        !start_contents.contains("if [ ! -d"),
+        "missing history never asserts key freshness"
     );
     assert!(start_contents.contains("explicit genesis allocation"));
     assert!(!start_contents.contains("ledger asset mint"));

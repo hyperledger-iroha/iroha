@@ -7,7 +7,8 @@
 // sakura pink, over a faint backdrop of the `天` itself, so the character
 // shows through the storm of petals. Above and below that square, the card's
 // two bands show rows of katakana tiles (see `kana.js`): a light tile filled
-// light with its glyph in ink, a dark tile black with its glyph in pink. Vector
+// light with its glyph in ink, a dark tile black with its glyph in the same
+// pink-to-ice gradient as the rings, mirrored around the square. Vector
 // backends draw the `petalDrawList` primitives with their own 2D APIs;
 // geometry, turns, glyphs and polarity match the software renderer.
 
@@ -15,11 +16,6 @@ import { GLYPH_COUNT, GLYPH_GRID, GLYPH_STROKES, STROKE_WIDTH } from "./glyphs.j
 import { PetalFrameCells } from "./lanes.js";
 import {
   BACKDROP_RADIUS,
-  BAND_COUNT,
-  BAND_INNER,
-  BAND_OFFSETS,
-  BAND_SLOTS,
-  BAND_SPACING,
   CANVAS,
   CARD_HEIGHT,
   CELL_ANGLE,
@@ -38,6 +34,7 @@ import {
   FINDER_PETAL_RADIUS,
   KANA_CORNER,
   KANA_GLYPH_BOX,
+  KANA_ROWS,
   KANA_TILE,
   KANA_TILE_COUNT,
   MASK,
@@ -53,12 +50,13 @@ import {
   RING_COUNT,
   RING_RADII,
   RING_SLOTS,
+  SLOT_RING,
   SQUARE_TOP,
+  TILE_BAND,
+  TILE_ROW,
   TILE_X,
   TILE_Y,
   TOTAL_SLOTS,
-  bandPhase,
-  bandRadius,
   finderLit,
   inMask,
   kanaInkedAt,
@@ -75,13 +73,15 @@ export const DEFAULT_PALETTE = deepFreeze({
   /** Background. */
   background: [0, 0, 0],
   /** Finders, the petals inside the `天` and the light katakana tiles. */
-  light: [250, 235, 244],
-  /** Sakura pink of the ring dots, of the petals outside the `天` and of the glyphs on dark tiles. */
-  pink: [245, 175, 208],
-  /** The faint `天` drawn under the petals (a tenth of the light colour). */
-  backdrop: [25, 24, 24],
+  light: [255, 238, 255],
+  /** Finder accents, petals outside the `天`, innermost dots and dark-tile glyphs. */
+  pink: [255, 168, 216],
+  /** Outermost ring dots and dark-tile glyphs. */
+  ice: [136, 222, 255],
+  /** The faint `天` drawn under the petals. */
+  backdrop: [38, 10, 78],
   /** Glyphs on light katakana tiles. */
-  ink: [20, 4, 14],
+  ink: [17, 3, 32],
 });
 
 function readColor(value, name) {
@@ -93,7 +93,7 @@ function readColor(value, name) {
 
 /** Completes a partial palette with the defaults. */
 export function resolvePalette(palette) {
-  if (palette === undefined || palette === null) {
+  if (palette === undefined || palette === null || palette === DEFAULT_PALETTE) {
     return DEFAULT_PALETTE;
   }
   if (typeof palette !== "object") {
@@ -103,6 +103,7 @@ export function resolvePalette(palette) {
     background: readColor(palette.background ?? DEFAULT_PALETTE.background, "background"),
     light: readColor(palette.light ?? DEFAULT_PALETTE.light, "light"),
     pink: readColor(palette.pink ?? DEFAULT_PALETTE.pink, "pink"),
+    ice: readColor(palette.ice ?? DEFAULT_PALETTE.ice, "ice"),
     backdrop: readColor(palette.backdrop ?? DEFAULT_PALETTE.backdrop, "backdrop"),
     ink: readColor(palette.ink ?? DEFAULT_PALETTE.ink, "ink"),
   });
@@ -130,19 +131,39 @@ const LIGHT = 1;
 const PINK = 2;
 const BACKDROP = 3;
 const INK = 4;
+const RING_COLOR = 5;
+const ROW_COLOR = RING_COLOR + RING_COUNT;
 const TAU = 2 * Math.PI;
 
-/** Rust `f64::round`: halves round away from zero. */
-function roundHalfAway(value) {
-  return value < 0 ? -Math.round(-value) : Math.round(value);
+// Share one immutable colour per ring and per mirrored pair of rows. Canvas
+// backends can then batch all the marks of each colour in one path.
+function frameColors({ background, light, pink, ice, backdrop, ink }) {
+  const colors = [background, light, pink, backdrop, ink];
+  for (const count of [RING_COUNT, KANA_ROWS]) {
+    const n = count - 1;
+    colors.push(pink);
+    for (let i = 1; i < n; i += 1) {
+      colors.push(Object.freeze(pink.map((p, c) => Math.round((p * (n - i) + ice[c] * i) / n))));
+    }
+    colors.push(ice);
+  }
+  return colors;
 }
 
-const OUTER_DOT_EDGE = RING_RADII[RING_COUNT - 1] + DOT_RADIUS;
-const INNER_DOT_EDGE = RING_RADII[0] - DOT_RADIUS;
+function rowColor(tile) {
+  return ROW_COLOR + (TILE_BAND[tile] === 0 ? KANA_ROWS - 1 - TILE_ROW[tile] : TILE_ROW[tile]);
+}
 
-// No point further than this from a petal's centre lies inside it, however it is turned (the
-// half-length is the larger half-axis; the margin keeps the shortcut clear of rounding at the tips).
-const PETAL_REACH2 = (PETAL_HALF_LENGTH_F32 + 0.01) * (PETAL_HALF_LENGTH_F32 + 0.01);
+// Index shape bounds by design row once, independently of the output
+// resolution. This avoids a polar-coordinate search at every subpixel.
+function byRow(ys, reach) {
+  const rows = Array.from({ length: CANVAS }, () => []);
+  for (let i = 0; i < ys.length; i += 1) {
+    const end = Math.floor(ys[i] + reach);
+    for (let row = Math.floor(ys[i] - reach); row <= end; row += 1) rows[row].push(i);
+  }
+  return rows;
+}
 
 let petalAxes = null;
 
@@ -161,89 +182,76 @@ function axes() {
         cos[cell * TURN_POSITIONS + turn] = Math.cos(angle);
       }
     }
-    petalAxes = { sin, cos };
+    petalAxes = {
+      sin, cos,
+      petals: byRow(CELL_CENTER_Y, PETAL_HALF_LENGTH_F32),
+      dots: byRow(DOT_CENTERS.ys, DOT_RADIUS),
+    };
   }
   return petalAxes;
 }
 
-/** Colour index of the lit petal covering canvas point `(x, y)`, or -1. */
-function petalAt(cells, x, y, radius, theta, axis) {
-  const nearest = roundHalfAway((radius - BAND_INNER) / BAND_SPACING);
-  for (let band = nearest - 1; band <= nearest + 1; band += 1) {
-    if (band < 0 || band >= BAND_COUNT) {
-      continue;
-    }
-    if (Math.abs(radius - bandRadius(band)) > PETAL_HALF_LENGTH_F32) {
-      continue;
-    }
-    const slots = BAND_SLOTS[band];
-    const around = roundHalfAway((theta / TAU) * slots - bandPhase(band));
-    for (let slot = around - 1; slot <= around + 1; slot += 1) {
-      const cell = BAND_OFFSETS[band] + (((slot % slots) + slots) % slots);
-      if (cells.petals[cell] !== 1) {
-        continue;
-      }
-      const dx = x - CELL_CENTER_X[cell];
-      const dy = y - CELL_CENTER_Y[cell];
-      const at = cell * TURN_POSITIONS + cells.turns[cell];
-      if (dx * dx + dy * dy <= PETAL_REACH2 && petalLitAlong(dx, dy, axis.sin[at], axis.cos[at])) {
-        return CELL_LIGHT[cell] === 1 ? LIGHT : PINK;
-      }
-    }
-  }
-  return -1;
-}
-
-/** Colour index of canvas point `(x, y)`. */
-function shade(cells, x, y, axis) {
-  // finders
-  for (let f = 0; f < 4; f += 1) {
-    const dx = x - FINDER_CENTERS[f][0];
-    const dy = y - FINDER_CENTERS[f][1];
-    if (Math.sqrt(dx * dx + dy * dy) <= FINDER_OUTER) {
-      return finderLit(dx, dy) ? LIGHT : BACKGROUND;
-    }
-  }
-  const dx = x - CENTER;
+/** Paint one supersampled square row into a strip of palette indices. */
+function squareRow(cells, x, y, axis, strip, offset) {
+  const row = Math.floor(y);
+  const scale = x.length / CANVAS;
   const dy = y - CENTER;
-  const radius = Math.sqrt(dx * dx + dy * dy);
-  // beyond the outer ring's dots, and between the backdrop and the inner ring's, nothing is drawn
-  if (radius > OUTER_DOT_EDGE || (radius > BACKDROP_RADIUS && radius < INNER_DOT_EDGE)) {
-    return BACKGROUND;
-  }
-  let theta = Math.atan2(dy, dx);
-  if (theta < 0) {
-    theta += TAU;
-  }
-  // ring dots
-  for (let ring = 0; ring < RING_COUNT; ring += 1) {
-    const ringRadius = RING_RADII[ring];
-    if (Math.abs(radius - ringRadius) > DOT_RADIUS) {
-      continue;
-    }
-    const slots = RING_SLOTS[ring];
-    const slot = Math.round((theta / TAU) * slots) % slots;
-    if (cells.dots[ringOffset(ring) + slot] !== 1) {
-      continue;
-    }
-    const angle = (TAU * slot) / slots;
-    const px = ringRadius * Math.cos(angle);
-    const py = ringRadius * Math.sin(angle);
-    if (Math.sqrt((dx - px) * (dx - px) + (dy - py) * (dy - py)) <= DOT_RADIUS) {
-      return PINK;
+  strip.fill(BACKGROUND, offset, offset + x.length);
+  if (Math.abs(dy) <= BACKDROP_RADIUS) {
+    for (let i = 0; i < x.length; i += 1) {
+      if (inMask(x[i], y) && Math.sqrt((x[i] - CENTER) ** 2 + dy * dy) <= BACKDROP_RADIUS) {
+        strip[offset + i] = BACKDROP;
+      }
     }
   }
-  // petals, then the faint 天 under them
-  if (radius <= BACKDROP_RADIUS) {
-    const petal = petalAt(cells, x, y, radius, theta, axis);
-    if (petal >= 0) {
-      return petal;
-    }
-    if (inMask(x, y)) {
-      return BACKDROP;
+
+  // The reference picks the innermost covering band first, so paint the
+  // outer cells first. The same-band neighbours across slot zero are either
+  // disjoint or share their colour.
+  const petals = axis.petals[row];
+  for (let p = petals.length - 1; p >= 0; p -= 1) {
+    const cell = petals[p];
+    if (cells.petals[cell] !== 1) continue;
+    const cx = CELL_CENTER_X[cell];
+    const v = y - CELL_CENTER_Y[cell];
+    const at = cell * TURN_POSITIONS + cells.turns[cell];
+    const sin = axis.sin[at];
+    const cos = axis.cos[at];
+    const color = CELL_LIGHT[cell] === 1 ? LIGHT : PINK;
+    const end = Math.ceil((cx + PETAL_HALF_LENGTH_F32) * scale);
+    for (let i = Math.floor((cx - PETAL_HALF_LENGTH_F32) * scale); i < end; i += 1) {
+      if (petalLitAlong(x[i] - cx, v, sin, cos)) strip[offset + i] = color;
     }
   }
-  return BACKGROUND;
+
+  // Ring dots, field and corner blossoms have disjoint bounds.
+  for (const slot of axis.dots[row]) {
+    if (cells.dots[slot] !== 1) continue;
+    const cx = DOT_CENTERS.xs[slot];
+    const v = dy - DOT_CENTERS.dy[slot];
+    const end = Math.ceil((cx + DOT_RADIUS) * scale);
+    for (let i = Math.floor((cx - DOT_RADIUS) * scale); i < end; i += 1) {
+      const u = x[i] - CENTER - DOT_CENTERS.dx[slot];
+      if (Math.sqrt(u * u + v * v) <= DOT_RADIUS) strip[offset + i] = RING_COLOR + SLOT_RING[slot];
+    }
+  }
+
+  for (const [cx, cy] of FINDER_CENTERS) {
+    const v = y - cy;
+    if (Math.abs(v) > FINDER_OUTER) continue;
+    const end = Math.ceil((cx + FINDER_OUTER) * scale);
+    for (let i = Math.floor((cx - FINDER_OUTER) * scale); i < end; i += 1) {
+      const u = x[i] - cx;
+      if (Math.sqrt(u * u + v * v) > FINDER_OUTER || !finderLit(u, v)) continue;
+      strip[offset + i] = LIGHT;
+      for (const disc of FINDER_ACCENTS) {
+        if ((u - disc.x) ** 2 + (v - disc.y) ** 2 <= disc.r ** 2) {
+          strip[offset + i] = PINK;
+          break;
+        }
+      }
+    }
+  }
 }
 
 const TILE_AT = new Float64Array(3);
@@ -266,7 +274,7 @@ function kanaShade(cells, x, y) {
   if (cells.kanaLight[tile] === 1) {
     return inked ? INK : LIGHT;
   }
-  return inked ? PINK : BACKGROUND;
+  return inked ? rowColor(tile) : BACKGROUND;
 }
 
 /** Height in pixels of a card rendered `size` pixels wide: `size * 1668 / 1024`, rounded. */
@@ -293,25 +301,42 @@ function renderRows(cells, options, card) {
   }
   const height = card ? petalCardHeight(size) : size;
   const top = card ? SQUARE_TOP : 0;
-  const palette = resolvePalette(options.palette);
-  const colors = [palette.background, palette.light, palette.pink, palette.backdrop, palette.ink];
+  const colors = Uint8Array.from(frameColors(resolvePalette(options.palette)).flat());
   const axis = axes();
   const unit = CANVAS / size;
   const data = new Uint8ClampedArray(size * height * 4);
   const n = supersample * supersample;
+  // Only one output row of samples is retained, even at 4x supersampling.
+  // Keep the reference order of floating-point operations on coordinates.
+  const width = size * supersample;
+  const strip = new Uint8Array(width * supersample);
+  const x = new Float64Array(width);
+  for (let px = 0; px < size; px += 1) {
+    for (let sx = 0; sx < supersample; sx += 1) {
+      x[px * supersample + sx] = (px + (sx + 0.5) / supersample) * unit;
+    }
+  }
   for (let py = 0; py < height; py += 1) {
+    for (let sy = 0; sy < supersample; sy += 1) {
+      const y = (py + (sy + 0.5) / supersample) * unit - top;
+      const offset = sy * width;
+      if (y >= 0 && y < CANVAS) {
+        squareRow(cells, x, y, axis, strip, offset);
+      } else {
+        for (let i = 0; i < width; i += 1) strip[offset + i] = kanaShade(cells, x[i], y);
+      }
+    }
     for (let px = 0; px < size; px += 1) {
       let r = 0;
       let g = 0;
       let b = 0;
       for (let sy = 0; sy < supersample; sy += 1) {
+        const start = sy * width + px * supersample;
         for (let sx = 0; sx < supersample; sx += 1) {
-          const x = (px + (sx + 0.5) / supersample) * unit;
-          const y = (py + (sy + 0.5) / supersample) * unit - top;
-          const color = colors[y >= 0 && y < CANVAS ? shade(cells, x, y, axis) : kanaShade(cells, x, y)];
-          r += color[0];
-          g += color[1];
-          b += color[2];
+          const color = strip[start + sx] * 3;
+          r += colors[color];
+          g += colors[color + 1];
+          b += colors[color + 2];
         }
       }
       const at = (py * size + px) * 4;
@@ -351,6 +376,12 @@ function circle(x, y, r) {
   return Object.freeze({ x, y, r });
 }
 
+// Relative to the finder centre, with the five smaller discs on the petal axes.
+const FINDER_ACCENTS = [
+  circle(0, 0, FINDER_CORE),
+  ...Array.from({ length: FINDER_PETALS }, (_, i) => circle(26 * PETAL_COS[i], 26 * PETAL_SIN[i], 6)),
+];
+
 const FINDER_SHAPES = Object.freeze(
   FINDER_CENTERS.map(([fx, fy]) => {
     const petals = [];
@@ -367,6 +398,7 @@ const FINDER_SHAPES = Object.freeze(
       core: circle(fx, fy, FINDER_CORE),
       petals: Object.freeze(petals),
       notches: Object.freeze(notches),
+      accents: Object.freeze(FINDER_ACCENTS.map(({ x, y, r }) => circle(fx + x, fy + y, r))),
     });
   }),
 );
@@ -421,16 +453,28 @@ const PETAL_SHAPE = Object.freeze({
 const DOT_CENTERS = (() => {
   const xs = new Float64Array(TOTAL_SLOTS);
   const ys = new Float64Array(TOTAL_SLOTS);
+  const dx = new Float64Array(TOTAL_SLOTS);
+  const dy = new Float64Array(TOTAL_SLOTS);
   for (let ring = 0; ring < RING_COUNT; ring += 1) {
     const slots = RING_SLOTS[ring];
     for (let slot = 0; slot < slots; slot += 1) {
       const angle = (TAU * slot) / slots;
-      xs[ringOffset(ring) + slot] = CENTER + RING_RADII[ring] * Math.cos(angle);
-      ys[ringOffset(ring) + slot] = CENTER + RING_RADII[ring] * Math.sin(angle);
+      const at = ringOffset(ring) + slot;
+      dx[at] = RING_RADII[ring] * Math.cos(angle);
+      dy[at] = RING_RADII[ring] * Math.sin(angle);
+      xs[at] = CENTER + dx[at];
+      ys[at] = CENTER + dy[at];
     }
   }
-  return { xs, ys };
+  return { xs, ys, dx, dy };
 })();
+
+// Only the default palette is cached. The immutable geometry has a fixed
+// upper bound of four turns per cell and one dot per slot. No frame data
+// or caller-supplied colours are retained.
+const DEFAULT_PETALS = [];
+const DEFAULT_DOTS = [];
+const DEFAULT_COLORS = frameColors(DEFAULT_PALETTE);
 
 /**
  * The frame as vector primitives in square design units (0..1024, `y` down), for backends that
@@ -444,15 +488,15 @@ const DOT_CENTERS = (() => {
  * plus the petal's turn, and `petal.halfWidth` across it, centred on the petal
  * and filled with its `fill`, minus the notch of `petal.notchRadius` centred
  * `petal.notchDistance` along `angle`, which must be drawn: it tells a petal
- * from one turned by half a turn), then the lit dots in `palette.pink`, then
+ * from one turned by half a turn), then the lit dots in their own `fill`, then
  * each finder (`core` and `petals` filled with `palette.light`, then `notches`
- * filled with `palette.background`), then the `kanaTiles`: a light tile is a
+ * in `palette.background` and `accents` in `palette.pink`), then the `kanaTiles`: a light tile is a
  * square of side `tile.side` at `(x, y)` with corners rounded to `tile.corner`,
  * filled with its `fill` (`palette.light`; a dark tile has no fill), and every
  * tile's glyph is stroked along `tile.glyphs[glyph]` (polylines in tile-local
  * units from the tile's top-left corner, round caps and joins, width
  * `tile.strokeWidth`) in its `ink` (`palette.ink` on a light tile,
- * `palette.pink` on a dark one); every stroke lies inside its rounded tile, so
+ * a row colour from pink to ice on a dark one); every stroke lies inside its rounded tile, so
  * no clip is needed. Petals are small (12 x 7.5 units) and tiles 25 units:
  * draw them antialiased, at 768 pixels or more.
  *
@@ -462,28 +506,44 @@ const DOT_CENTERS = (() => {
 export function petalDrawList(cells, options = {}) {
   requireCells(cells);
   const palette = resolvePalette(options.palette);
+  const colors = palette === DEFAULT_PALETTE ? DEFAULT_COLORS : frameColors(palette);
   const petals = [];
   for (let cell = 0; cell < FIELD_CELLS; cell += 1) {
     if (cells.petals[cell] !== 1) {
       continue;
     }
-    const light = CELL_LIGHT[cell] === 1;
-    petals.push(
-      Object.freeze({
+    const turn = cells.turns[cell];
+    const angle = CELL_ANGLE[cell] + turnAngle(turn);
+    const key = cell * TURN_POSITIONS + turn;
+    let petal = palette === DEFAULT_PALETTE ? DEFAULT_PETALS[key] : undefined;
+    if (petal === undefined) {
+      const light = CELL_LIGHT[cell] === 1;
+      petal = Object.freeze({
         index: cell,
         x: CELL_CENTER_X[cell],
         y: CELL_CENTER_Y[cell],
-        angle: CELL_ANGLE[cell] + turnAngle(cells.turns[cell]),
+        angle,
         light,
         fill: light ? palette.light : palette.pink,
-      }),
-    );
+      });
+      if (palette === DEFAULT_PALETTE) DEFAULT_PETALS[key] = petal;
+    }
+    petals.push(petal);
   }
   const dots = [];
   for (let slot = 0; slot < TOTAL_SLOTS; slot += 1) {
-    if (cells.dots[slot] === 1) {
-      dots.push(circle(DOT_CENTERS.xs[slot], DOT_CENTERS.ys[slot], DOT_RADIUS));
+    if (cells.dots[slot] !== 1) continue;
+    let dot = palette === DEFAULT_PALETTE ? DEFAULT_DOTS[slot] : undefined;
+    if (dot === undefined) {
+      dot = Object.freeze({
+        x: DOT_CENTERS.xs[slot],
+        y: DOT_CENTERS.ys[slot],
+        r: DOT_RADIUS,
+        fill: colors[RING_COLOR + SLOT_RING[slot]],
+      });
+      if (palette === DEFAULT_PALETTE) DEFAULT_DOTS[slot] = dot;
     }
+    dots.push(dot);
   }
   const kanaTiles = [];
   for (let tile = 0; tile < KANA_TILE_COUNT; tile += 1) {
@@ -496,7 +556,7 @@ export function petalDrawList(cells, options = {}) {
         glyph: cells.kanaGlyphs[tile],
         light,
         fill: light ? palette.light : null,
-        ink: light ? palette.ink : palette.pink,
+        ink: light ? palette.ink : colors[rowColor(tile)],
       }),
     );
   }

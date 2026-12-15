@@ -1,7 +1,7 @@
 # Copyright 2026 Hyperledger Iroha Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conformance with the shared golden vectors in ``fixtures/petal/petal_stream_v5.json``."""
+"""Conformance with the shared golden vectors in ``fixtures/petal/petal_stream_v6.json``."""
 
 from __future__ import annotations
 
@@ -139,8 +139,8 @@ class FixtureTest(unittest.TestCase):
 
     def test_constants_and_layout_match(self) -> None:
         doc = self.doc
-        self.assertEqual(doc["fixture_version"], 5)
-        self.assertEqual(doc["format"], "petal-stream-v5")
+        self.assertEqual(doc["fixture_version"], 6)
+        self.assertEqual(doc["format"], "petal-stream-v6")
         constants = doc["constants"]
         self.assertEqual(constants["canvas"], CANVAS)
         self.assertEqual(constants["atom_len"], ATOM_LEN)
@@ -247,7 +247,7 @@ class FixtureTest(unittest.TestCase):
     def test_palette_matches(self) -> None:
         palette = self.doc["palette"]
         ours = Palette()
-        for key in ("background", "light", "pink", "backdrop", "ink"):
+        for key in ("background", "light", "pink", "ice", "backdrop", "ink"):
             self.assertEqual(tuple(palette[key]), getattr(ours, key), key)
 
     def test_checksums_prng_and_whitening_match(self) -> None:

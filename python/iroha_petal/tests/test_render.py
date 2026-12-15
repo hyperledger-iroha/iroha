@@ -99,11 +99,24 @@ def _round(value: float) -> float:
     return -round_half_away(-value) if value < 0.0 else round_half_away(value)
 
 
+def gradient(palette: Palette, step: int, last: int):
+    return tuple(
+        math.floor(p + (palette.ice[k] - p) * step / last + 0.5)
+        for k, p in enumerate(palette.pink)
+    )
+
+
 def literal_shade(frame: FrameCells, palette: Palette, x: float, y: float):
     """The reference renderer's ``Shader::shade``, line by line."""
     for fx, fy in FINDER_CENTERS:
         dx, dy = x - fx, y - fy
         if math.sqrt(dx * dx + dy * dy) <= FINDER_OUTER:
+            if math.hypot(dx, dy) <= 12:
+                return palette.pink
+            for k in range(5):
+                angle = -math.pi / 2 + math.tau * k / 5
+                if math.hypot(dx - 26 * math.cos(angle), dy - 26 * math.sin(angle)) <= 6:
+                    return palette.pink
             return palette.light if finder_lit(dx, dy) else palette.background
     dx, dy = x - 512.0, y - 512.0
     radius = math.sqrt(dx * dx + dy * dy)
@@ -121,7 +134,7 @@ def literal_shade(frame: FrameCells, palette: Palette, x: float, y: float):
         angle = math.tau * slot / slots
         px, py = ring_radius * math.cos(angle), ring_radius * math.sin(angle)
         if math.sqrt((dx - px) * (dx - px) + (dy - py) * (dy - py)) <= DOT_RADIUS:
-            return palette.pink
+            return gradient(palette, ring, 2)
     if radius <= BACKDROP_RADIUS:
         nearest = _round((radius - 16.0) / 11.0)
         for band in (nearest - 1.0, nearest, nearest + 1.0):
@@ -156,7 +169,9 @@ def literal_kana(frame: FrameCells, palette: Palette, x: float, y: float):
     inked = kana_inked(glyph, u, v)
     if light:
         return palette.ink if inked else palette.light
-    return palette.pink if inked else palette.background
+    tile = kana_tiles()[tile]
+    step = 9 - tile.row if tile.band == 0 else tile.row
+    return gradient(palette, step, 9) if inked else palette.background
 
 
 def literal_pixel(
@@ -181,6 +196,44 @@ def literal_pixel(
 
 
 class RenderTest(unittest.TestCase):
+    def test_channel_averaging_matches_scalar_rounding_for_every_sample_sum(self) -> None:
+        from iroha_petal.render import _resolve_rgb
+
+        tables = [bytes(range(256)), bytes(reversed(range(256))), bytes((19,)) * 256]
+        for s in range(1, 5):
+            count = s * s
+            # One pixel for every possible channel sum, including carry boundaries.
+            width = 255 * count + 1
+            samples = bytearray(width * count)
+            expected = bytearray()
+            for x in range(width):
+                for j in range(count):
+                    at = (j // s) * width * s + x * s + j % s
+                    samples[at] = min(255, max(0, x - 255 * j))
+                red = (x + count // 2) // count
+                green = (255 * count - x + count // 2) // count
+                expected.extend((red, green, 19))
+            self.assertEqual(_resolve_rgb(samples, tables, width, 1, s), expected)
+
+    def test_static_grid_cache_does_not_keep_payload_or_palette(self) -> None:
+        from iroha_petal.render import _fixed_layer, _petal_masks
+
+        _fixed_layer.cache_clear()
+        _petal_masks.cache_clear()
+        first = cells(3)
+        second = cells(8)
+        options = RenderOptions(size=192, supersample=2)
+        original = render_frame(first, options)
+        tinted = RenderOptions(size=192, supersample=2, palette=Palette(pink=(240, 32, 50)))
+        different = render_frame(second, tinted)
+        self.assertEqual(_fixed_layer.cache_info().hits, 1)
+        self.assertEqual(_petal_masks.cache_info().hits, 1)
+        self.assertNotEqual(original.data, different.data)
+        self.assertEqual(original.data, render_frame(first, options).data)
+        _fixed_layer.cache_clear()
+        _petal_masks.cache_clear()
+        self.assertEqual(different.data, render_frame(second, tinted).data)
+
     def test_finders_are_solid_blossoms_and_corners_are_otherwise_black(self) -> None:
         image = render_square(cells(1), RenderOptions(size=256, supersample=2))
 
@@ -219,11 +272,12 @@ class RenderTest(unittest.TestCase):
         for ring, slots in enumerate(RING_SLOTS):
             for slot in range(slots):
                 x, y = slot_center(ring, slot)
-                value = image.data[(int(y) * 1024 + int(x)) * 3]
+                at = (int(y) * 1024 + int(x)) * 3
+                color = tuple(image.data[at : at + 3])
                 if frame.dots[ring_offset(ring) + slot]:
-                    self.assertGreater(value, 150, f"ring {ring} slot {slot} should be lit")
+                    self.assertEqual(color, (Palette().pink, (196, 195, 236), Palette().ice)[ring])
                 else:
-                    self.assertEqual(value, 0, f"ring {ring} slot {slot} should be dark")
+                    self.assertEqual(color, (0, 0, 0), f"ring {ring} slot {slot} should be dark")
                 checked += 1
         self.assertEqual(checked, TOTAL_SLOTS)
 
@@ -268,9 +322,9 @@ class RenderTest(unittest.TestCase):
         # 700-byte stream (turned petals and katakana tiles included)
         encoder = StreamEncoder(payload(700, 2), 2)
         for frame, size, s, crc in (
-            (0, 512, 2, 0xFBDF7940),
-            (1, 300, 3, 0xB52FB2C1),
-            (6, 777, 4, 0xCA8B70B1),
+            (0, 512, 2, 0xA5FCB896),
+            (1, 300, 3, 0xC9C5E549),
+            (6, 777, 4, 0xB717F523),
         ):
             rgb = render_frame(encoder.cells(frame), RenderOptions(size=size, supersample=s))
             self.assertEqual((rgb.width, rgb.height), (size, card_height_px(size)))
@@ -295,21 +349,23 @@ class RenderTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             render_square(cells(1), RenderOptions(size=64, supersample=0))
         palette = Palette(
-            background=(10, 20, 30), light=(200, 100, 50), backdrop=(1, 2, 3), ink=(7, 8, 9)
+            (10, 20, 30), (200, 100, 50), (238, 150, 201), (1, 2, 3), (7, 8, 9), ice=(121, 221, 248)
         )
         frame = cells(4)
         image = render_frame(frame, RenderOptions(size=128, supersample=1, palette=palette))
         self.assertEqual((image.width, image.height), (128, 209))
         self.assertEqual(tuple(image.data[0:3]), (10, 20, 30))
-        # the finder core is filled with the light colour
+        # the finder core is pink and the petals around it are light
         at = ((9 + 40) * 128 + 9) * 3
-        self.assertEqual(tuple(image.data[at : at + 3]), (200, 100, 50))
+        self.assertEqual(tuple(image.data[at : at + 3]), palette.pink)
         # the backdrop colour shows where the 天 has no lit petal, the ink on light tiles
         self.assertIn(b"\x01\x02\x03", bytes(image.data))
         self.assertIn(b"\x07\x08\x09", bytes(image.data))
+        self.assertIn(bytes(palette.ice), bytes(image.data))
         square = render_square(frame, RenderOptions(size=128, supersample=1, palette=palette))
         self.assertEqual((square.width, square.height), (128, 128))
-        self.assertEqual(tuple(square.data[(9 * 128 + 9) * 3 :][:3]), (200, 100, 50))
+        self.assertEqual(tuple(square.data[(9 * 128 + 9) * 3 :][:3]), palette.pink)
+        self.assertEqual(tuple(square.data[(4 * 128 + 9) * 3 :][:3]), palette.light)
         self.assertNotIn(b"\x07\x08\x09", bytes(square.data))
 
 
@@ -324,6 +380,10 @@ class DrawListTest(unittest.TestCase):
             self.assertEqual((finder.core.x, finder.core.y, finder.core.radius), (fx, fy, 12.0))
             self.assertEqual(len(finder.petals), 5)
             self.assertEqual(len(finder.notches), 5)
+            self.assertEqual(len(finder.stamens), 5)
+            for stamen in finder.stamens:
+                self.assertAlmostEqual(math.hypot(stamen.x - fx, stamen.y - fy), 26.0)
+                self.assertEqual(stamen.radius, 6.0)
             up = finder.petals[0]
             self.assertAlmostEqual(up.x, fx, places=9)
             self.assertAlmostEqual(up.y, fy - 34.0, places=9)
@@ -362,6 +422,7 @@ class DrawListTest(unittest.TestCase):
             x, y = slot_center(ring, flat - ring_offset(ring))
             self.assertLess(math.hypot(dot.x - x, dot.y - y), 1e-3)
             self.assertEqual(dot.radius, 9.0)
+            self.assertEqual(dot.color, gradient(palette, ring, 2))
         # the card around the square and its katakana tiles: every tile in order, with the
         # cells' symbols, as the card shows them
         self.assertEqual(
@@ -376,7 +437,10 @@ class DrawListTest(unittest.TestCase):
         for index, (shape, tile) in enumerate(zip(shapes.kana_tiles, kana_tiles())):
             self.assertEqual((shape.index, shape.x, shape.y), (index, tile.x, tile.y))
             self.assertEqual((shape.glyph, shape.light), tuple(frame.kana[index]))
-            self.assertEqual(shape.glyph_color, palette.ink if shape.light else palette.pink)
+            step = 9 - tile.row if tile.band == 0 else tile.row
+            self.assertEqual(
+                shape.glyph_color, palette.ink if shape.light else gradient(palette, step, 9)
+            )
             # the pixel at the tile centre is the tile's fill or its glyph
             px, py = math.floor(tile.x + 12.5), math.floor(tile.y + 12.5)
             u, v = px + 0.5 - tile.x, py + 0.5 - tile.y
@@ -403,8 +467,10 @@ class DrawListTest(unittest.TestCase):
         self.assertEqual((root.get("width"), root.get("height")), ("512", "834"))
         self.assertEqual(root.get("viewBox"), "0 -322 1024 1668")
         circles = root.findall(f".//{namespace}circle")
-        # finders (core, five petals, five notches), lit dots and the backdrop clip
-        self.assertEqual(len(circles), 4 * 11 + len(shapes.dots) + 1)
+        # finders (core, five petals, five notches, five stamens), lit dots and the backdrop clip
+        self.assertEqual(len(circles), 4 * 16 + len(shapes.dots) + 1)
+        for index, dot in enumerate(shapes.dots, start=1):
+            self.assertEqual(circles[index].get("fill"), "#%02x%02x%02x" % dot.color)
         rects = root.findall(f".//{namespace}rect")
         light_tiles = [tile for tile in shapes.kana_tiles if tile.light]
         self.assertEqual(len(rects), 1 + len(shapes.backdrop) + len(light_tiles))
@@ -422,7 +488,7 @@ class DrawListTest(unittest.TestCase):
             self.assertEqual(
                 (use.get("x"), use.get("y")), (_svg_number(tile.x), _svg_number(tile.y))
             )
-            self.assertEqual(use.get("stroke"), "#14040e" if tile.light else "#f5afd0")
+            self.assertEqual(use.get("stroke"), "#%02x%02x%02x" % tile.glyph_color)
         for glyph in {tile.glyph for tile in shapes.kana_tiles}:
             group = root.find(f".//{namespace}g[@id='kana{glyph}']")
             lines = group.findall(f"{namespace}polyline")

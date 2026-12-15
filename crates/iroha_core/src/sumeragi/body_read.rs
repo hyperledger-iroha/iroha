@@ -1,7 +1,13 @@
 //! Object-safe, source-bound storage reads handed to the availability restoration worker.
 
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
-use std::io;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use iroha_allocation::AllocationBudget;
 use iroha_sumeragi::{
@@ -44,7 +50,8 @@ pub trait BodyReadJob: Send {
     reason = "Variants retain their original paid owners across suspension and retry without new unbudgeted allocations."
 )]
 pub enum BodyReadPoll {
-    /// The requested file was genuinely absent when this job was opened.
+    /// The file was absent at open or this exact open file was explicitly released
+    /// under a durable safety record before physical completion.
     Absent,
     /// Keep this exact job and its partial backing until the original pool can make progress.
     Pending(ByteAdmissionError),
@@ -129,7 +136,7 @@ impl std::error::Error for BodyReadError {
 
 enum ReadState {
     Absent,
-    Reading(ArtifactRead),
+    Reading(ArtifactRead, Arc<AtomicBool>),
     Decoding(BodyRecordDecode),
     Ready(BodyRecord),
     Consumed,
@@ -154,14 +161,21 @@ impl FileBodyRead {
         // The operation lock and child directory both retire before this call returns.
         let _guard = custody.lock().map_err(BodyReadError::Io)?;
         custody.revalidate().map_err(BodyReadError::Io)?;
-        let state = ArtifactRead::open_in_child(
+        let state = match ArtifactRead::open_in_child(
             &custody.directory,
             &format!("{:020}", source.height()),
             &hex::encode(source.block_hash().0),
             max_bytes,
         )
         .map_err(BodyReadError::Io)?
-        .map_or_else(|| ReadState::Absent, ReadState::Reading);
+        {
+            None => ReadState::Absent,
+            Some(read) => {
+                let identity = read.file_identity().map_err(BodyReadError::Io)?;
+                let released = custody.track(identity).map_err(BodyReadError::Io)?;
+                ReadState::Reading(read, released)
+            }
+        };
         custody.revalidate().map_err(BodyReadError::Io)?;
         Ok(Self {
             source,
@@ -189,7 +203,7 @@ impl BodyReadJob for FileBodyRead {
                     self.state = ReadState::Absent;
                     return Ok(BodyReadPoll::Absent);
                 }
-                ReadState::Reading(read) => {
+                ReadState::Reading(read, released) => {
                     // Cooperating pruning cannot unlink the original child between its
                     // open and held-file validation. Keep decoding outside this lock;
                     // arbitrary refund callbacks run only after its guard is released.
@@ -198,12 +212,19 @@ impl BodyReadJob for FileBodyRead {
                             Ok(guard) => guard,
                             Err(error) => return Err((read, ArtifactReadError::Io(error))),
                         };
-                        read.complete(budget)
+                        // Release can retire a single proposal between polls without
+                        // applying the height. Discard all its bytes. The caller still
+                        // checks committed storage using the original authority.
+                        if released.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        read.complete(budget).map(Some)
                     });
                     match completed {
-                        Ok(bytes) => self.state = ReadState::Decoding(BodyRecordDecode::new(bytes)),
+                        Ok(None) => self.state = ReadState::Absent,
+                        Ok(Some(bytes)) => self.state = ReadState::Decoding(BodyRecordDecode::new(bytes)),
                         Err((read, error)) => {
-                            self.state = ReadState::Reading(read);
+                            self.state = ReadState::Reading(read, released);
                             return match error {
                                 ArtifactReadError::Allocation(error) => {
                                     Ok(BodyReadPoll::Pending(ByteAdmissionError::Buffer(error)))

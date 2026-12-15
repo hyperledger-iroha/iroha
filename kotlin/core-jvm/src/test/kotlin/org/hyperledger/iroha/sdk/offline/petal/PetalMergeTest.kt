@@ -26,10 +26,11 @@ class PetalMergeTest {
     @Test
     fun oneCaptureReadsExactlyTheFieldLanesTheDecoderRead() {
         val image = render(encoder(), 5)
-        val shadow = image.data()
-        for (y in 0 until image.height) for (x in image.width * 7 / 20 until image.width * 3 / 5) {
-            val at = y * image.width + x
-            shadow[at] = PetalNumerics.roundHalfAway((shadow[at].toInt() and 0xFF) * 0.4).toInt().toByte()
+        fun shadow(level: Double): ByteArray = image.data().also { pixels ->
+            for (y in 0 until image.height) for (x in image.width * 7 / 20 until image.width * 3 / 5) {
+                val at = y * image.width + x
+                pixels[at] = PetalNumerics.roundHalfAway((pixels[at].toInt() and 0xFF) * level).toInt().toByte()
+            }
         }
         val hidden = image.data()
         val scale = image.width / 1024.0
@@ -39,13 +40,18 @@ class PetalMergeTest {
             if (dx * dx + dy * dy <= 75.0 * scale * 75.0 * scale) hidden[y * image.width + x] = 0
         }
         val mirrored = ByteArray(hidden.size) { at -> hidden[(at / image.width) * image.width + image.width - 1 - at % image.width] }
-        for ((name, data) in listOf("clean" to image.data(), "shadow" to shadow, "hidden" to hidden, "mirrored" to mirrored)) {
+        val captures = listOf(
+            "clean" to image.data(), "shadow" to shadow(0.4), "deep shadow" to shadow(0.39),
+            "hidden" to hidden, "mirrored" to mirrored,
+        )
+        for ((name, data) in captures) {
             val capture = assertNotNull(PetalLuma.fromRaw(image.width, image.height, data))
             val frame = assertNotNull(PetalDecoder.decode(capture).frame, name)
             assertTrue(frame.fields.any { it != null }, name)
-            // the shadowed columns cost a field lane, exactly as the reference decoder reads them
-            // (after a lens search that keeps k = 0); the hard edge also defeats the local read
-            if (name == "shadow") assertEquals("D123" to 0.0, frame.lanes to frame.pose.distortion)
+            // The Rust reference recovers all sectors at 40% brightness. The slightly
+            // deeper shadow exercises a correction from the lens search.
+            if (name == "shadow") assertEquals("D0123" to 0.0, frame.lanes to frame.pose.distortion)
+            if (name == "deep shadow") assertEquals("D0123" to -0.03, frame.lanes to frame.pose.distortion)
             assertEquals(frame.fields, merge(listOf(evidence(capture, frame))).toList(), "$name: field lanes, including correction counts")
         }
     }
@@ -145,7 +151,7 @@ class PetalMergeTest {
         session.push(render(old, 0), 0)
         assertTrue(session.held.first.done.all { it })
         val image = dOnly(next, 0)
-        session.push(image, 33)
+        session.push(dOnly(next, 4), 33)
         assertEquals(old.meta, session.progress().meta, "one conflicting beacon does not replace the stream")
         session.push(image, 66)
         assertEquals(next.meta, session.progress().meta)
@@ -159,6 +165,52 @@ class PetalMergeTest {
         repeat(PetalScanSession.MERGE_CAPTURES) { recovered.append(session.merge(clean, partial)) }
         assertEquals("0123", recovered.toString())
         assertContentEquals(newPayload, assertNotNull(session.push(render(next, 1), 99).completed).payload)
+    }
+
+    @Test
+    fun rejectedBeaconSkipsSecondaryReadsAndMergedSwitchClearsEvidence() {
+        val data = PetalTestSupport.payload(3_000, 2)
+        val old = PetalStreamEncoder(data, 1)
+        val next = PetalStreamEncoder(data, 2)
+        val oldImage = PetalRenderer.render(old.cells(0), PetalRenderOptions(512, 2)).toLuma()
+        val newImage = PetalRenderer.render(next.cells(1), PetalRenderOptions(512, 2)).toLuma()
+        val session = PetalScanSession()
+        val before = session.push(oldImage, 0)
+        val stats = session.stats()
+        val rejected = session.push(newImage, 100)
+        assertEquals("D0123", rejected.lanes)
+        assertEquals("", rejected.merged + rejected.turned + rejected.kana)
+        assertEquals(before.progress, rejected.progress)
+        assertEquals(stats.readable + 1, session.stats().readable)
+        assertEquals(stats.turnTries, session.stats().turnTries)
+        assertEquals(stats.kanaTries, session.stats().kanaTries)
+        assertEquals(1, session.held.size)
+
+        // The same identity appears in two merges. Only a fresh counter can confirm it.
+        for (counter in 1..2) {
+            val image = render(next, counter)
+            val full = assertNotNull(PetalDecoder.decode(image).frame)
+            val partial = withLanes(full, full.d)
+            assertEquals("", session.merge(image, partial))
+            val result = session.merge(image, partial)
+            if (counter == 1) {
+                assertNull(result)
+                assertEquals(before.progress, session.progress())
+                assertEquals(listOf(0), session.held.map { it.shown.frame })
+            } else {
+                assertEquals("0123", result)
+                assertEquals(next.meta, session.progress().meta)
+                assertTrue(session.held.isEmpty())
+                assertTrue(session.tried.isEmpty())
+                assertTrue(session.kanaTried.isEmpty())
+            }
+        }
+
+        val limited = PetalScanSession(PetalScanLimits(assembler = PetalAssemblerLimits(maxPayloadLength = 100)))
+        val oversized = limited.push(newImage, 0)
+        assertEquals(PetalScanPhase.SYNCHRONIZING, oversized.phase)
+        assertEquals("", oversized.turned + oversized.kana)
+        assertTrue(limited.held.isEmpty())
     }
 
     @Test

@@ -243,7 +243,8 @@ fn class_chain() -> ClassChainV1 {
     inner.state = chain.state().clone();
     inner.kura = chain.kura().clone();
     assert_eq!(
-        active_config_at_view(height, &app.state.view()).expect("committed limits"),
+        private_settlement_admission_open_at_view_v1(height, &app.state.view())
+            .expect("committed limits"),
         class_limits()
     );
     let [kib16, kib64, kib4, kib64_wide] = policies;
@@ -321,10 +322,8 @@ fn class_material(
     let mut delta = finalization_delta_v1(&manifest, 0);
     assert_eq!(delta.output_commitments, class_outputs());
     assert_eq!(delta.audit_key_epoch, policy.body.key_epoch);
-    delta.old_epoch = pool.old_epoch;
-    delta.old_root = pool.old_root;
-    delta.new_epoch = pool.new_epoch;
-    delta.new_root = pool.new_root;
+    delta.anchor_epoch = pool.anchor_epoch;
+    delta.anchor_root = pool.anchor_root;
     let padding = policy.body.capsule_padding;
     let audit_capsule = PrivateSettlementAuditCapsuleV1 {
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
@@ -368,10 +367,8 @@ fn class_material(
         authority_context_height: manifest.authority_context_height,
         pool_id: delta.pool_id,
         asset_binding_commitment: delta.asset_binding_commitment,
-        old_root: delta.old_root,
-        new_root: delta.new_root,
-        old_epoch: delta.old_epoch,
-        new_epoch: delta.new_epoch,
+        anchor_root: delta.anchor_root,
+        anchor_epoch: delta.anchor_epoch,
         nullifiers: delta.nullifiers.clone(),
         output_commitments: delta.output_commitments.clone(),
         encrypted_outputs: delta.encrypted_outputs.clone(),

@@ -2,7 +2,7 @@
 //!
 //! The decoder locates the corner finders (four, or three with the fourth
 //! inferred), derives a pose for each orientation hypothesis, ranks the
-//! orientations by how well the ring gates line up (lane `D` must check out),
+//! orientations by how well the ring gates line up,
 //! then reads the dots and the petal field. Every petal is one bit: its level,
 //! normalised by the finder levels, is compared with a threshold computed for its
 //! codeword and colour class (the petals inside the `天` are lighter than the pink
@@ -13,7 +13,7 @@
 //! their pitch at the edge of a 480p frame, while the finders that fix the
 //! homography sit far outside the field.
 //!
-//! A camera sees each shown frame two to four times. [`field_evidence`] keeps
+//! A camera can capture a recovery card several times. [`field_evidence`] keeps
 //! what one capture shows of the petal field, and [`merge_fields`] reads the
 //! field lanes from the average of several captures of one shown frame, which
 //! recovers lanes that noise, display banding or hand shake cost each capture
@@ -123,13 +123,15 @@ impl DecodedFrame {
         self.d.as_ref().and_then(|lane| parse_d_lane(&lane.data))
     }
 
-    /// The beacon, when lane `D` decoded on a beacon frame.
+    /// First checked beacon, preferring the rings when both copies are readable.
     #[must_use]
     pub fn beacon(&self) -> Option<Beacon> {
-        match self.d_lane()? {
-            DLane::Beacon(beacon) => Some(beacon),
-            DLane::Atoms(_) => None,
+        if let Some(DLane::Beacon(beacon)) = self.d_lane() {
+            return Some(beacon);
         }
+        Lane::FIELDS
+            .into_iter()
+            .find_map(|lane| parse_atom_lane(lane, &self.lane(lane)?.data)?.beacon)
     }
 
     /// Atom packets from every lane that decoded.
@@ -146,15 +148,14 @@ impl DecodedFrame {
     }
 
     /// Offers everything this frame carries to `assembler`.
-    pub fn feed(&self, assembler: &mut StreamAssembler) {
-        if let Some(lane) = self.d_lane() {
-            assembler.push_d_lane(&lane);
-        }
-        for lane in Lane::FIELDS {
-            if let Some(packet) = self.lane(lane).and_then(|r| parse_atom_lane(lane, &r.data)) {
-                assembler.push_atoms(&packet);
-            }
-        }
+    /// Returns false if a checked identity was declined. In that case
+    /// the capture's turn and kana atoms must also be skipped.
+    pub fn feed(&self, assembler: &mut StreamAssembler) -> bool {
+        let ring = match self.d_lane() {
+            Some(DLane::Beacon(beacon)) => Some(beacon),
+            _ => None,
+        };
+        assembler.push_packets(ring, &self.atom_packets())
     }
 }
 
@@ -453,33 +454,20 @@ fn read_lane_d(image: &Luma, pose: &Pose, reference: &Reference) -> Option<LaneR
 /// step leaves so few spare ones that it accepts wrong codewords (at 7 erasures about 0.4 % of
 /// random words).
 fn decode_with_erasures(lane: Lane, word: &[u8], confidence: &[f64]) -> Option<LaneResult> {
-    let nsym = lane.parity_len();
-    let mut order: Vec<usize> = (0..word.len()).collect();
-    order.sort_by(|&a, &b| confidence[a].total_cmp(&confidence[b]));
-    let mut schedule = vec![0, nsym / 8, nsym / 4, nsym / 3, nsym / 2];
-    schedule.dedup();
-    for erasures in schedule {
-        let positions: Vec<usize> = order.iter().copied().take(erasures).collect();
-        let mut trial = word.to_vec();
-        // zero the erased bytes so stale values cannot leak through
-        for &p in &positions {
-            trial[p] = 0;
-        }
-        if let Ok((data, corrected)) = decode_lane_counted(lane, &trial, &positions) {
-            return Some(LaneResult {
-                data,
-                corrected,
-                erasures: positions.len(),
-            });
-        }
-    }
-    None
+    crate::rs::retry_erasures(word, confidence, lane.parity_len(), |trial, positions| {
+        let (data, corrected) = decode_lane_counted(lane, trial, positions).ok()?;
+        Some(LaneResult {
+            data,
+            corrected,
+            erasures: positions.len(),
+        })
+    })
 }
 
 /// The two-means threshold of a set of values: start at their mean, then move to the midpoint
 /// of the means of the values above and at or below the threshold, at most eight times,
 /// stopping when it moves less than 10⁻⁴ or one side is empty. Sums run in the order given.
-fn two_means(values: &[f64]) -> f64 {
+pub(crate) fn two_means(values: &[f64]) -> f64 {
     let mut threshold = values.iter().sum::<f64>() / values.len() as f64;
     for _ in 0..8 {
         let (mut low, mut lows, mut high, mut highs) = (0.0, 0usize, 0.0, 0usize);
@@ -526,65 +514,113 @@ const NEIGHBOURHOOD: f64 = 32.0;
 /// Cells averaged at each end of a sorted neighbourhood for its local dark and lit levels.
 const NEIGHBOURHOOD_ENDS: usize = 5;
 
-/// The neighbourhood of every field cell: the cells (itself included) whose centres lie
-/// within [`NEIGHBOURHOOD`] units, in index order. Bands are 11 units apart, so only the
+/// The larger neighbourhood includes the centre for estimating local contrast.
+/// Only the immediate neighbours contribute to the estimate of light spill.
+struct Neighbourhood {
+    around: Vec<u16>,
+    near: Vec<(u16, f64)>,
+    weight: f64,
+}
+
+/// Cache both kernels in cell order. Bands are 11 units apart, so only the
 /// three bands on either side can hold neighbours.
-fn neighbourhoods() -> &'static Vec<Vec<u16>> {
-    static TABLE: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
+fn neighbourhoods() -> &'static [Neighbourhood] {
+    static TABLE: OnceLock<Vec<Neighbourhood>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let centres: Vec<(f64, f64)> = (0..FIELD_CELLS).map(cell_center).collect();
+        let centres: Vec<_> = (0..FIELD_CELLS).map(cell_center).collect();
         (0..FIELD_CELLS)
             .map(|cell| {
                 let (x, y) = centres[cell];
                 let (band, _) = cell_band_slot(cell);
                 let first = BAND_OFFSETS[band.saturating_sub(3)];
                 let last = BAND_OFFSETS[(band + 4).min(BAND_COUNT)];
-                (first..last)
-                    .filter(|&o| {
-                        let (ox, oy) = centres[o];
-                        (ox - x).powi(2) + (oy - y).powi(2) <= NEIGHBOURHOOD * NEIGHBOURHOOD
-                    })
-                    .map(|o| o as u16)
-                    .collect()
+                let mut around = Vec::with_capacity(28);
+                let mut near = Vec::with_capacity(8);
+                let mut weight = 0.0;
+                for (other, &(ox, oy)) in centres.iter().enumerate().take(last).skip(first) {
+                    let d2 = (ox - x).powi(2) + (oy - y).powi(2);
+                    if d2 <= NEIGHBOURHOOD * NEIGHBOURHOOD {
+                        around.push(other as u16);
+                    }
+                    if other != cell && d2 < 16.0 * 16.0 {
+                        let w = 16.0 - d2.sqrt();
+                        near.push((other as u16, w));
+                        weight += w;
+                    }
+                }
+                Neighbourhood {
+                    around,
+                    near,
+                    weight: weight.max(1e-8),
+                }
             })
             .collect()
     })
 }
 
-/// Cell levels rescaled by their neighbourhood: the mean of the lowest and of the highest
-/// [`NEIGHBOURHOOD_ENDS`] levels around a cell become 0 and 1 (a span below 0.05 counts as
-/// 0.05). About half the petals around any cell are lit, so shadows, glare, banding and
-/// veiling light, which the finder levels cannot describe, cancel.
-fn local_levels(levels: &[f64]) -> Vec<f64> {
-    neighbourhoods()
-        .iter()
-        .enumerate()
-        .map(|(cell, around)| {
-            let mut values: Vec<f64> = around.iter().map(|&o| levels[usize::from(o)]).collect();
-            values.sort_by(f64::total_cmp);
+/// Compare the uniformity of the two clusters independently of contrast.
+/// For two distinct constant levels this reaches the number of cells.
+fn separation_quality(values: &[f64]) -> f64 {
+    let threshold = two_means(values);
+    let (mut sum, mut squared) = (0.0, 0.0);
+    for &value in values {
+        let delta = value - threshold;
+        sum += delta.abs();
+        squared += delta * delta;
+    }
+    sum * sum / squared.max(1e-12)
+}
+
+/// Only revisit unread sectors. Glare favours local contrast normalisation,
+/// whereas blur favours subtracting estimated spill from adjacent petals.
+/// Choose in signal space so there is still just one secondary RS search.
+fn retry_fields(
+    levels: &[f64],
+    skip: [bool; SECTORS],
+    results: &mut [Option<LaneResult>; SECTORS],
+) {
+    let mut values = Vec::new();
+    let mut local = Vec::new();
+    let mut sharp = Vec::new();
+    for (sector, result) in results.iter_mut().enumerate() {
+        if skip[sector] || result.is_some() {
+            continue;
+        }
+        let cells = &sector_cells(sector)[..FIELD_WORD * 8];
+        let table = neighbourhoods();
+        local.clear();
+        sharp.clear();
+        for &cell in cells {
+            let neighbours = &table[cell];
+            values.clear();
+            values.extend(neighbours.around.iter().map(|&o| levels[usize::from(o)]));
+            values.sort_unstable_by(f64::total_cmp);
             let ends = NEIGHBOURHOOD_ENDS.min(values.len() / 2).max(1);
             let low = values[..ends].iter().sum::<f64>() / ends as f64;
             let high = values[values.len() - ends..].iter().sum::<f64>() / ends as f64;
-            (levels[cell] - low) / (high - low).max(0.05)
-        })
-        .collect()
+            local.push((levels[cell] - low) / (high - low).max(0.05));
+
+            let spill: f64 = neighbours
+                .near
+                .iter()
+                .map(|&(o, w)| w * levels[usize::from(o)])
+                .sum();
+            sharp.push(levels[cell] - 0.6 * (spill / neighbours.weight));
+        }
+        let chosen = if separation_quality(&sharp) > separation_quality(&local) {
+            &sharp
+        } else {
+            &local
+        };
+        let (bytes, confidence) = threshold_word(cells, chosen, &mut 0.0);
+        *result = decode_with_erasures(Lane::Field(sector as u8), &bytes, &confidence);
+    }
 }
 
-/// The field lanes read from normalised cell levels, skipping the sectors in `skip`, and how
-/// far the cells sit from their thresholds on average (a pose that lands on the petals
-/// separates lit from dark cells best). Sectors the levels leave unread are read again from
-/// their [`local_levels`].
+/// Read sectors, preserving the original separation used for pose ranking.
 fn read_fields(levels: &[f64], skip: [bool; SECTORS]) -> ([Option<LaneResult>; SECTORS], f64) {
     let (mut results, separation) = read_sectors(levels, skip);
-    let unread: [bool; SECTORS] = core::array::from_fn(|s| !skip[s] && results[s].is_none());
-    if unread.iter().any(|u| *u) {
-        let retry = read_sectors(&local_levels(levels), unread.map(|u| !u)).0;
-        for (result, again) in results.iter_mut().zip(retry) {
-            if result.is_none() {
-                *result = again;
-            }
-        }
-    }
+    retry_fields(levels, skip, &mut results);
     (results, separation)
 }
 
@@ -609,12 +645,17 @@ fn read_sectors(levels: &[f64], skip: [bool; SECTORS]) -> ([Option<LaneResult>; 
 fn read_word(levels: &[f64], sector: usize, margins: &mut f64) -> (Vec<u8>, Vec<f64>) {
     let cells = &sector_cells(sector)[..FIELD_WORD * 8];
     let values: Vec<f64> = cells.iter().map(|&c| levels[c]).collect();
-    let all = two_means(&values);
+    threshold_word(cells, &values, margins)
+}
+
+/// Read a sector in bit order, separating the two colours as on the first pass.
+fn threshold_word(cells: &[usize], values: &[f64], margins: &mut f64) -> (Vec<u8>, Vec<f64>) {
+    let all = two_means(values);
     // the light (`天`) and pink petals are thresholded apart: their lit levels differ
     let class = |light: bool| -> f64 {
         let members: Vec<f64> = cells
             .iter()
-            .zip(&values)
+            .zip(values)
             .filter(|(c, _)| cell_light(**c) == light)
             .map(|(_, v)| *v)
             .collect();
@@ -627,7 +668,7 @@ fn read_word(levels: &[f64], sector: usize, margins: &mut f64) -> (Vec<u8>, Vec<
     let (light_threshold, pink_threshold) = (class(true), class(false));
     let mut bytes = vec![0u8; FIELD_WORD];
     let mut confidence = vec![f64::MAX; FIELD_WORD];
-    for (bit, (&cell, &value)) in cells.iter().zip(&values).enumerate() {
+    for (bit, (&cell, &value)) in cells.iter().zip(values).enumerate() {
         let threshold = if cell_light(cell) {
             light_threshold
         } else {
@@ -682,16 +723,10 @@ fn read_field_at(
 }
 
 impl FieldRead {
-    /// Reads the sectors this pose left unread again from their [`local_levels`].
+    /// Apply local correction only after the pose search has finished.
     fn finish(mut self) -> Self {
         if self.decoded < SECTORS {
-            let unread: [bool; SECTORS] = core::array::from_fn(|s| self.fields[s].is_none());
-            let retry = read_sectors(&local_levels(&self.levels), unread.map(|u| !u)).0;
-            for (result, again) in self.fields.iter_mut().zip(retry) {
-                if result.is_none() {
-                    *result = again;
-                }
-            }
+            retry_fields(&self.levels, [false; SECTORS], &mut self.fields);
             self.decoded = self.fields.iter().filter(|f| f.is_some()).count();
         }
         self
@@ -702,7 +737,7 @@ impl FieldRead {
 /// and searches the distortion while some field lane stays unread: `start` plus each of
 /// [`DISTORTION_STEPS`] in turn, then the best ±[`DISTORTION_REFINE`]. The pose that decodes the
 /// most lanes wins (ties: the clearer separation); the search stops once every lane decodes.
-/// Lanes the winning pose still leaves unread are read again from its [`local_levels`].
+/// Lanes the winning pose still leaves unread get one local correction pass.
 fn read_field_searching(
     image: &Luma,
     dst: &[(f64, f64)],
@@ -776,8 +811,7 @@ fn is_decodable(image: &Luma, options: &DecodeOptions) -> bool {
 /// Tries the finder candidates of [`candidates`] in order and returns the first
 /// that reads. For each, the orientation hypotheses (four quarter turns,
 /// optionally mirrored) are ranked by the ring gates; lane `D` is tried under the
-/// best three whose gate score is at least 0.2, then the field lanes under the best
-/// four.
+/// best three whose gate score is at least 0.2, then field lanes in score order.
 ///
 /// # Errors
 /// [`DecodeError::NoFinders`] when no code is visible and
@@ -848,7 +882,7 @@ fn decode_candidate(
     //    distortion can hide both lane D and the field from a plain pose, so the distortion
     //    is searched under the best orientation whose gates line up even when its plain
     //    pose reads nothing.
-    for (index, (gate, rotation, mirrored, dst, _, _)) in scored.iter().take(4).enumerate() {
+    for (index, (gate, rotation, mirrored, dst, _, _)) in scored.iter().enumerate() {
         let inferred = inferred_at(*rotation, *mirrored);
         let Some(plain) = read_field_at(image, dst, 0.0, inferred) else {
             continue;
@@ -1210,6 +1244,21 @@ mod tests {
         let decoded = decode(&rotated, &DecodeOptions::default()).expect("decodes");
         assert!(decoded.d.is_none());
         assert_eq!(decoded.rotation, 1);
+        assert_eq!(decoded.beacon().unwrap().meta, encoder.meta());
+        let mut assembler = StreamAssembler::new(crate::stream::AssemblerLimits {
+            max_pending_atoms: 0,
+            ..Default::default()
+        });
+        decoded.feed(&mut assembler);
+        assert_eq!(assembler.progress().meta, Some(encoder.meta()));
+        assert_eq!(assembler.progress().atoms_received, 19);
+        let mut mirrored = rotated.clone();
+        for row in mirrored.data.chunks_exact_mut(n) {
+            row.reverse();
+        }
+        let reflected = decode(&mirrored, &DecodeOptions::default()).expect("ringless reflection");
+        assert!(reflected.mirrored && reflected.d.is_none());
+        assert_eq!(reflected.beacon(), decoded.beacon());
         let truth = encoder.lane_data(9);
         for sector in 0..SECTORS {
             assert_eq!(
@@ -1322,6 +1371,41 @@ mod tests {
         assert!(t > 0.3 && t < 0.6, "{t}");
         let flat = vec![0.4; 10];
         assert!((two_means(&flat) - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn spill_correction_recovers_blurred_sectors_and_respects_skips() {
+        assert_eq!(separation_quality(&[2.0, 4.0, 4.0, 2.0]), 4.0);
+        assert_eq!(separation_quality(&[2.0; 4]), 0.0);
+        let data = setup(5).0.lane_data(5);
+        let mut bits = vec![0.0; FIELD_CELLS];
+        for (sector, lane) in Lane::FIELDS.into_iter().enumerate() {
+            let word = encode_lane(lane, &data.fields[sector]);
+            for (i, &cell) in sector_cells(sector)[..8 * FIELD_WORD].iter().enumerate() {
+                bits[cell] = f64::from((word[i / 8] >> (7 - i % 8)) & 1);
+            }
+        }
+        let blurred: Vec<_> = neighbourhoods()
+            .iter()
+            .enumerate()
+            .map(|(cell, kernel)| {
+                let mut spill = 0.0;
+                for &(other, w) in &kernel.near {
+                    assert!(cell != usize::from(other) && w > 0.0);
+                    spill += w * bits[usize::from(other)];
+                }
+                bits[cell] + 1.3 * spill / kernel.weight
+            })
+            .collect();
+        let (first, separation) = read_sectors(&blurred, [false; SECTORS]);
+        assert!(first.iter().all(Option::is_none));
+        let (recovered, initial) = read_fields(&blurred, [false; SECTORS]);
+        assert_eq!(initial, separation);
+        for (result, expected) in recovered.into_iter().zip(data.fields) {
+            assert_eq!(result.unwrap().data, expected);
+        }
+        let skip = [false, true, false, false];
+        assert_eq!(read_fields(&blurred, skip).0.map(|r| r.is_none()), skip);
     }
 
     #[test]

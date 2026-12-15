@@ -63,6 +63,7 @@ private def net : Network where
   batch k _ := if k = laneOne then some ⟨2, [20, 30]⟩ else some ⟨2, [30, 40]⟩
   admits _ _ _ _ := true
   work := id
+  fits _ _ _ := true
 
 private theorem frame (k : Instance) {f : Frontiers} (front : f k = 0)
     (live : net.record [] k.lane = some ⟨k.incarnation, 2, 4⟩) :

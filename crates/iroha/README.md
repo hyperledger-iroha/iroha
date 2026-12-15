@@ -24,6 +24,14 @@ mandatory. Cleartext loopback pools do not load trust roots or follow redirects.
 * Read Torii collections with one filter, sort and cursor language
 * Request data based on Iroha Queries from a Peer
 
+For account sharing, pass the complete I105 literal to
+`iroha::qr::QrCode::utf8` at `EcLevel::M`. To request a payment, construct
+`iroha::qr::payment::PaymentQrV1` with the wallet's network ID, recipient
+I105 and `PaymentFields`. Call `render(chain_discriminant)` for a symbol or
+`encode(chain_discriminant)` for its digits. Pass the configured network ID
+and discriminant to `PaymentQrV1::decode`. The [payment request](../../specs/payment_qr.md)
+is unsigned and requires payer review.
+
 `Client::resolve_account_alias_rekey_authenticated(alias, anchor)` resolves an
 alias only when its current controller is the pinned account or a native rekey
 descendant. Ordinary alias reassignment breaks continuity. The signed request

@@ -2,7 +2,67 @@
 
 use super::*;
 use crate::execution_attempt::ExecutionAttemptError;
+use iroha_data_model::account::{address::chain_discriminant, commitment::AccountIdBytes};
 use iroha_data_model::block::consensus::{RootFeePolicy, SumeragiRootScope};
+
+/// Public event text only. No receipt, monetary value or permission is retained.
+/// Each worker keeps at most 256 fixed-width IDs with their bounded I105 strings
+/// and the most recent asset literal. A profile change retires both together.
+#[derive(Default)]
+struct PublicEventLabels {
+    profile: Option<(iroha_data_model::NetworkId, u16)>,
+    payers: Vec<[Option<(AccountIdBytes, String)>; 4]>,
+    asset: Option<(AssetDefinitionId, String)>,
+}
+
+/// Render the event from the exact identifiers selected by settlement.
+/// The digest byte selects a bucket only. Every hit requires all 50 ID bytes,
+/// and the formatter uses the same discriminant sampled for the lookup.
+pub(super) fn public_event_labels(
+    network: &iroha_data_model::NetworkId,
+    authority: &AccountId,
+    definition: &AssetDefinitionId,
+) -> (String, String) {
+    const BUCKETS: usize = 64;
+    thread_local! {
+        static LABELS: std::cell::RefCell<PublicEventLabels> = std::cell::RefCell::default();
+    }
+    let prefix = chain_discriminant();
+    let id = *authority.id_bytes();
+    LABELS.with(|labels| {
+        let mut labels = labels.borrow_mut();
+        let profile = (*network, prefix);
+        if labels.profile != Some(profile) {
+            labels.profile = None;
+            labels.payers.clear();
+            labels.asset = None;
+            if labels.payers.try_reserve_exact(BUCKETS).is_err() {
+                return (id.to_i105(prefix), definition.to_string());
+            }
+            labels.payers.resize_with(BUCKETS, Default::default);
+            labels.profile = Some(profile);
+        }
+        let bucket = &mut labels.payers[usize::from(id.as_bytes()[2]) % BUCKETS];
+        let payer = if let Some((_, text)) = bucket.iter().flatten().find(|(key, _)| *key == id) {
+            text.clone()
+        } else {
+            let text = id.to_i105(prefix);
+            bucket.rotate_right(1);
+            bucket[0] = Some((id, text.clone()));
+            text
+        };
+        let asset = if let Some((key, text)) = &labels.asset
+            && key == definition
+        {
+            text.clone()
+        } else {
+            let text = definition.to_string();
+            labels.asset = Some((definition.clone(), text.clone()));
+            text
+        };
+        (payer, asset)
+    })
+}
 
 fn invalid(reason: impl Into<String>) -> NexusFeeAdmissionError {
     NexusFeeAdmissionError::ConfigInvalid(reason.into())
@@ -224,6 +284,159 @@ mod tests {
     use iroha_model_base::domain::DomainId;
     use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
     use ivm_abi::error::VmDeferral;
+
+    #[test]
+    fn public_fee_event_text_tracks_colliding_ids_asset_and_chain_profile() {
+        use iroha_data_model::account::address::ChainDiscriminantGuard;
+
+        let network = |seed: u8| {
+            iroha_data_model::NetworkId::from_genesis_hash(
+                iroha_crypto::HashOf::from_untyped_unchecked(Hash::new([seed])),
+            )
+        };
+        let definition = |name: &str| {
+            AssetDefinitionId::derive_from_components(
+                DomainId::parse_fully_qualified("app.publicfees").unwrap(),
+                name.parse().unwrap(),
+            )
+        };
+        let assets = [definition("rose"), definition("lily")];
+        for (lineage, prefix) in [(1, 753), (1, 369), (2, 369), (1, 753)] {
+            let _guard = ChainDiscriminantGuard::enter(prefix);
+            for index in [0, 1, 2, 3, 4, 0, 0] {
+                let mut bytes = ALICE_ID.id_bytes().to_array();
+                *bytes.last_mut().unwrap() ^= index;
+                let authority = AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap());
+                for asset in [&assets[0], &assets[0], &assets[1]] {
+                    assert_eq!(
+                        public_event_labels(&network(lineage), &authority, asset),
+                        (authority.to_string(), asset.to_string())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_fee_limits_match_full_decimal_order_at_every_scale() {
+        let mut amounts = vec![
+            Quantity::zero(),
+            Quantity::one(),
+            Quantity::from(u64::MAX),
+            Quantity::from(u128::MAX),
+            format!("1{}", "0".repeat(153)).parse().unwrap(),
+            "34028236692093846346337460743176821145.6".parse().unwrap(),
+        ];
+        for scale in 1..=iroha_primitives::numeric::MAX_DECIMAL_SCALE {
+            for mantissa in [1_u64, u64::MAX] {
+                amounts.push(
+                    Quantity::from_canonical_numeric(Numeric::try_new(mantissa, scale).unwrap())
+                        .unwrap(),
+                );
+            }
+        }
+        let asset = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
+        for maximum in &amounts {
+            let intent = FeePaymentIntent::authority(
+                vec![FeeChargeLimit::new(
+                    FeeChargeKind::Nexus,
+                    asset.clone(),
+                    maximum.clone(),
+                )],
+                None,
+            );
+            for amount in &amounts {
+                let expected = amount > maximum;
+                assert_eq!(fee_exceeds_signed_limit(amount, maximum), expected);
+                let charge = FeeChargeBound {
+                    kind: FeeChargeKind::Nexus,
+                    asset_definition_id: asset.clone(),
+                    max_bound: amount.clone(),
+                };
+                let result = validate_signed_charge_limits(&intent, &[charge]);
+                if expected {
+                    assert!(matches!(
+                        result,
+                        Err(NexusFeeAdmissionError::Rejected {
+                            code: FeeRejectionCode::SignedLimitExceeded,
+                            ..
+                        })
+                    ));
+                } else {
+                    assert_eq!(result, Ok(()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_fee_matches_ordered_decimal_charges_and_falls_back_on_wide_terms() {
+        let mut policy = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+        for (base, bytes, instruction, gas, gas_used, fits) in [
+            ("0", "0", "0", "0", 0, true),
+            ("1", "2", "3", "4", 50, true),
+            ("0.001", "0.1", "0.009", "0.00005", 19_800, true),
+            ("0.2", "0", "0.8", "0.0000000000000000000000000001", 0, true),
+            ("1", "0", "0", "0.00005", u64::MAX, true),
+            (
+                "340282366920938463463374607431768211455",
+                "0",
+                "0",
+                "1",
+                1,
+                false,
+            ),
+            (
+                "0",
+                "0",
+                "0",
+                "340282366920938463463374607431768211455",
+                2,
+                false,
+            ),
+            (
+                "340282366920938463463374607431768211456",
+                "0",
+                "0",
+                "0",
+                0,
+                false,
+            ),
+            (
+                "340282366920938463463374607431768211455",
+                "0",
+                "0.1",
+                "0",
+                0,
+                false,
+            ),
+        ] {
+            policy.base_fee = base.parse().unwrap();
+            policy.per_byte_fee = bytes.parse().unwrap();
+            policy.per_instruction_fee = instruction.parse().unwrap();
+            policy.per_gas_unit_fee = gas.parse().unwrap();
+            let terms = [
+                (&policy.base_fee, 1),
+                (&policy.per_byte_fee, 421),
+                (&policy.per_instruction_fee, 1),
+                (&policy.per_gas_unit_fee, gas_used),
+            ];
+            let mut expected = policy.base_fee.clone();
+            for (rate, count) in &terms[1..] {
+                let delta = rate.try_mul_decimal(&Numeric::from(*count)).unwrap();
+                expected = expected.checked_add(&delta).unwrap();
+            }
+            let compact = compact_nexus_fee_amount(terms);
+            assert_eq!(compact.as_ref(), fits.then_some(&expected));
+            let actual = compute_nexus_fee_amount(&policy, 421, 1, gas_used).unwrap();
+            assert_eq!(actual.encode(), expected.encode());
+        }
+        policy.per_byte_fee = format!("1{}", "0".repeat(153)).parse().unwrap();
+        assert!(matches!(
+            compute_nexus_fee_amount(&policy, 421, 1, 1),
+            Err(ValidationFail::NotPermitted(reason)) if reason == "fee amount exceeds supported numeric bounds"
+        ));
+    }
 
     fn fixture(with_policy: bool, restricted: bool) -> (State, DataSpaceId, AssetDefinitionId) {
         let ds = DataSpaceId::new(u64::MAX - 19);
@@ -1110,6 +1323,79 @@ mod tests {
             );
         }
         Executor::charge_nexus_fees(&mut tx, &ALICE_ID, &transaction, None, metered, 1, 1).unwrap();
+        assert_eq!(
+            tx.world.assets().get(&scoped).unwrap().as_ref(),
+            &Quantity::from(991_u32)
+        );
+    }
+
+    #[test]
+    fn warm_transfer_fee_receipt_checks_owner_and_billed_length_before_debit() {
+        let (state, ds, asset) = fixture(true, true);
+        let scoped = AssetId::with_scope(
+            asset.clone(),
+            ALICE_ID.clone(),
+            AssetBalanceScope::Dataspace(ds),
+        );
+        let transaction = TransactionBuilder::new(
+            *state.view().network_id(),
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(
+                vec![FeeChargeLimit::new(
+                    FeeChargeKind::Nexus,
+                    asset,
+                    Quantity::from(9_u32),
+                )],
+                None,
+            ),
+        )
+        .with_instructions([iroha_data_model::isi::Transfer::asset_quantity(
+            scoped.clone(),
+            1_u32,
+            iroha_test_samples::BOB_ID.clone(),
+        )])
+        .sign(ALICE_KEYPAIR.private_key());
+        let input = ExecutionFeeInput::new(&transaction);
+        let metered = fee_metered_bytes(&transaction).unwrap();
+        assert_eq!(input.metered_bytes().unwrap(), metered);
+        assert_eq!(input.bytes.get().unwrap().1, metered);
+
+        let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1000, 0));
+        let mut tx = block.transaction();
+        tx.current_dataspace_id = Some(ds);
+        tx.world.current_dataspace_id = Some(ds);
+        tx.current_entrypoint_index = Some(0);
+        tx.current_network_entrypoint_hash = Some(transaction.hash_as_entrypoint());
+        tx.current_tx_hash = Some(transaction.hash());
+        tx.tx_call_hash = Some(Hash::from(transaction.hash_as_entrypoint()));
+        tx.current_lane_id = Some(iroha_model_base::topology::LaneId::SINGLE);
+        let mut settle = |authority: &AccountId, bytes| {
+            let result =
+                Executor::charge_nexus_fee_input(&mut tx, authority, &input, None, bytes, 1, 1);
+            if result.is_err() {
+                assert!(tx.pending_nexus_fee_receipt.is_none());
+                assert_eq!(
+                    tx.world.assets().get(&scoped).unwrap().as_ref(),
+                    &Quantity::from(1000_u32)
+                );
+            }
+            result
+        };
+        assert!(matches!(
+            settle(&iroha_test_samples::BOB_ID, metered),
+            Err(ValidationFail::InternalError(reason)) if reason.contains("signed execution owner")
+        ));
+        for wrong in [
+            norito::canonical_frame_len(transaction.payload()).unwrap(),
+            metered + 1,
+        ] {
+            assert!(matches!(
+                settle(&ALICE_ID, wrong),
+                Err(ValidationFail::InternalError(reason)) if reason.contains("invalid amount, metering or bound")
+            ));
+        }
+        settle(&ALICE_ID, metered).unwrap();
+        assert!(tx.pending_nexus_fee_receipt.is_some());
         assert_eq!(
             tx.world.assets().get(&scoped).unwrap().as_ref(),
             &Quantity::from(991_u32)

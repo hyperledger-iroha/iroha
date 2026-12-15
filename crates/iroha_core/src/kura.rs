@@ -6767,8 +6767,11 @@ impl Kura {
         }
         Ok(())
     }
+    /// Sync the new temporary file and move it into place without replacement.
+    /// A successful promotion still requires the caller's exact-object check,
+    /// file and namespace barriers, and post-sync readback under the same locks.
     #[cfg(not(windows))]
-    fn publish_bound_noclobber_file_locked(
+    fn promote_bound_noclobber_file_locked(
         &self,
         namespace: &BoundProgressNamespace,
         path: &Path,
@@ -6853,21 +6856,6 @@ impl Kura {
                 let _ = Self::sync_bound_progress_intent_directories(namespace);
             }
             return Err(Error::IO(error.source, path.to_path_buf()));
-        }
-        Self::sync_bound_evidence_namespace(namespace, kind)?;
-        let persisted = self
-            .read_bound_regular_file_bytes_locked(namespace, path, bytes.len().max(1), kind)?
-            .ok_or_else(|| {
-                Self::invalid_lane_artifact_error(
-                    path.to_path_buf(),
-                    format!("{kind} disappeared after publication"),
-                )
-            })?;
-        if persisted != bytes {
-            return Err(Self::invalid_lane_artifact_error(
-                path.to_path_buf(),
-                format!("{kind} changed during publication"),
-            ));
         }
         Ok(true)
     }

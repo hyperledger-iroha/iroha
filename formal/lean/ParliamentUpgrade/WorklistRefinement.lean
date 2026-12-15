@@ -74,26 +74,41 @@ def Frame (effects : Effects) : Prop :=
 theorem dispatch_eq {b : Block} {r id s x} (hd : ActivationRust.due r b.height = true) :
     dispatch b id r s x = ActivationRust.runRow b id r s x := by
   simp [ActivationRust.runRow, hd, dispatch]
-  rfl
 
-/-- An overdue scheduled row is processed into a lapse with its original store,
-the current height in its terminal record, and a lapse event for this exact ID. -/
+/-- A scheduled row whose support window has closed is processed into a lapse with its
+original store, the current height in its terminal record, and a lapse event for this exact ID. -/
 theorem overdue_dispatch {b : Block} {id r s x}
-    (hs : r.status = .scheduled) (late : r.changeSet.effective < b.height) :
+    (hs : r.status = .scheduled) (started : r.changeSet.effective ≤ b.height)
+    (late : Upgrade.windowEnd r ≤ b.height) :
     dispatch b id r s x = some ⟨.lapsed, {r with status := .lapsed b.height}, s,
       some (.lapsed, id, b.height, none)⟩ := by
   have due : ActivationRust.due r b.height = true := by
-    simp [ActivationRust.due, hs, Nat.le_of_lt late]
-  rw [dispatch_eq due, ActivationRust.runRow_refines, Upgrade.overdue_lapses hs late]
+    simp [ActivationRust.due, hs, started]
+  rw [dispatch_eq due, ActivationRust.runRow_refines, Upgrade.overdue_lapses hs started late]
   rfl
+
+/-- A row that waits inside its support window is left as it was read, with the incoming
+store and no event. -/
+theorem waiting_dispatch {b : Block} {id r s x}
+    (denied : ActivationRust.ready b.verify b.committee id b.height b.nowMs r = false)
+    (later : ActivationRust.hasLater r b.height = true)
+    (known : x.predecessorEncodes = true) (pred : s.selection = r.changeSet.predecessor) :
+    dispatch b id r s x = some ⟨.skipped, r, s, none⟩ := by
+  simp [dispatch, ActivationRust.runDue, denied, later, known, pred]
+
+private theorem join_branch {α β : Type} (p : Prop) [Decidable p] (x y : Option α) (k : α → Option β) :
+    (if p then x >>= k else y >>= k) = (if p then x else y) >>= k := by
+  split <;> rfl
 
 private theorem journal_eq (b : Block) (obs : Observe) {effects : Effects} (frame : Frame effects)
     (ks : List Key) (initial : ReadTable)
     (due : ∀ k ∈ ks, ∀ r, initial k.2 = some r → ActivationRust.due r b.height = true)
     (unique : (ks.map Prod.snd).Nodup) (read : ReadTable)
     (same : ∀ k ∈ ks, read k.2 = initial k.2) (s : Store) :
-    journal b obs effects ks read s = ActivationRust.runRowsJournal b s (collect initial obs ks) := by
-  induction ks generalizing read s with
+    ∀ waiting, journalFrom b obs effects waiting ks read s =
+      ActivationRust.runRowsJournalFrom b waiting s (collect initial obs ks) := by
+  intro waiting
+  induction ks generalizing read s waiting with
   | nil => rfl
   | cons k rest ih =>
     rcases k with ⟨eff, id⟩
@@ -102,12 +117,14 @@ private theorem journal_eq (b : Block) (obs : Observe) {effects : Effects} (fram
     have nextDue := fun k (m : k ∈ rest) => due k (List.mem_cons_of_mem _ m)
     have eqTail := fun k (m : k ∈ rest) => same k (List.mem_cons_of_mem _ m)
     cases rd : initial id with
-    | none => simpa [journal, collect, cur, rd] using ih nextDue tail read eqTail s
+    | none => simpa [journalFrom, collect, cur, rd] using ih nextDue tail read eqTail s waiting
     | some r =>
       have ok := due (eff,id) (List.mem_cons_self ..) r rd
-      simp only [journal, cur, rd, collect, List.filterMap_cons, Option.map_some,
-        ActivationRust.runRowsJournal, dispatch_eq ok]
-      cases step : ActivationRust.runRow b id r s (obs id r s) with
+      simp only [journalFrom, cur, rd, collect, List.filterMap_cons, Option.map_some,
+        ActivationRust.runRowsJournalFrom, dispatch_eq ok, ActivationRust.stepRow,
+        ActivationRust.advance, ok, Bool.and_true, Bool.true_and, join_branch]
+      cases step : (if waiting then some (ActivationRust.blockedRow b id r s)
+          else ActivationRust.runRow b id r s (obs id r s)) with
       | none => rfl
       | some row =>
         have untouched : ∀ k ∈ rest,
@@ -118,7 +135,9 @@ private theorem journal_eq (b : Block) (obs : Observe) {effects : Effects} (fram
           simp [ne, frame _ _ _ _ ne, eqTail k m]
         have next := ih nextDue tail (fun k => if k = id then some row.record else effects id row read k)
           untouched row.store
-        simp only [bind, Option.bind, next, collect]
+        cases skip : row.outcome == .skipped <;>
+          simp only [bind, Option.bind, skip, Bool.false_eq_true, if_false, if_true,
+            next, ih nextDue tail read eqTail row.store, collect]
 
 theorem journal_refines (b s table obs effects)
     (unique : (table.map Prod.fst).Nodup) (frame : Frame effects) :
@@ -132,7 +151,7 @@ theorem journal_refines (b s table obs effects)
     cases read
     simp [ActivationRust.due, hs, he, le]
   exact journal_eq b obs frame (keys b.height table) (fun id => table.lookup id) due
-    (unique_ids unique _) _ (fun _ _ => rfl) s
+    (unique_ids unique _) _ (fun _ _ => rfl) s false
 
 theorem run_refines (cat b s table obs effects finish)
     (unique : (table.map Prod.fst).Nodup) (frame : Frame effects) :

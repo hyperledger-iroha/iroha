@@ -14,6 +14,67 @@ CODEC = "crates/iroha_core/src/execution_attempt.rs"
 CHECKED = "crates/iroha_data_model/src/runtime/lifecycle/checked.rs"
 
 RULES = {
+    "window_check": (CORE, None, 'pub(super) fn checked_support_window(', """
+pub(super) fn checked_support_window(
+    change: &ChangeSetV1,
+    width: NonZeroU64,
+) -> Result<NonZeroU64, Error> {
+    change
+        .effective_height
+        .checked_add(width.get())
+        .ok_or_else(|| {
+            Error::InvariantViolation("the runtime support window exceeds the height range".into())
+        })?;
+    Ok(width)
+}"""),
+    "cutover": (CORE, None, 'fn spartan_cutover(', """
+fn spartan_cutover(
+    previous: &RootSelectionV1,
+    applied: &AppliedChangeSet,
+    published: &impl DefinitionLookup,
+) -> bool {
+    use iroha_data_model::{
+        isi::kagemusha_wallet::KagemushaWalletLedgerV1, runtime::definition::ImplementationCodeV1,
+    };
+
+    let owner = |selection: &RootSelectionV1| {
+        selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == KagemushaWalletLedgerV1::WIRE_ID)
+            .map(|binding| binding.implementation)
+    };
+    let Some(next) = owner(&applied.selection) else {
+        return false;
+    };
+    if owner(previous) == Some(next) {
+        return false;
+    }
+    let Some(DefinitionDescriptorV1::Implementation(implementation)) = applied
+        .published
+        .get(&next)
+        .or_else(|| published.definition(&next))
+    else {
+        return false;
+    };
+    matches!(
+        &implementation.code,
+        ImplementationCodeV1::Native { module, .. }
+            if module == super::catalog::additions::KAGEMUSHA_SPARTAN.module
+    )
+}"""),
+    "policy_owner": (NATIVE, None, 'pub(super) fn upgrade_policy(', """
+pub(super) fn upgrade_policy(state: &StateTransaction<'_, '_>) -> Attempt<RuntimeUpgradePolicyV1> {
+    let custom = state.world.parameters().custom();
+    let notice: RuntimeUpgradePolicyV1 = policy(
+        custom
+            .get(RuntimeUpgradePolicyV1::parameter_id())
+            .ok_or_else(|| invalid("the runtime upgrade policy is not committed"))?,
+        RuntimeUpgradePolicyV1::MAX_PAYLOAD_BYTES,
+    )?;
+    notice.validate().map_err(invalid)?;
+    Ok(notice)
+}"""),
     "global": (NATIVE, None, 'pub(crate) fn require_global(', """
         pub(crate) fn require_global(state: &StateTransaction<'_, '_>) -> Attempt<()> {
             let scope = crate::sumeragi::lanes::routing::read_routing_root_scope(&*state.world)
@@ -92,7 +153,7 @@ RULES = {
             change: &ChangeSetV1,
             notice: RuntimeNoticeV1,
             state: &StateTransaction<'_, '_>,
-        ) -> Attempt<ChangeSetId> {
+        ) -> Attempt<(ChangeSetId, bool)> {
             if change.network != state.network_id || change.root != RootScopeV1::Universal {
                 return Err(invalid("runtime proposal names another network or non-universal root").into());
             }
@@ -180,7 +241,7 @@ RULES = {
                 )
                 .map_err(invalid)?;
             }
-            Ok(identity)
+            Ok((identity, spartan_cutover(&meets, &applied, &lookup)))
         }"""),
     "enact": (NATIVE, None, 'pub(crate) fn enact(', """
         pub(crate) fn enact(
@@ -195,13 +256,21 @@ RULES = {
             let now_ms = block_ms(state);
             let event = match &proposal.action {
                 RuntimeUpgradeActionV1::Schedule(change) => {
-                    let id = admit(
+                    let (id, spartan) = admit(
                         change,
                         RuntimeNoticeV1 {
                             blocks: $blocks:literal,
                             ..proposal.notice
                         },
                         state,
+                    )?;
+                    let support_window_blocks = checked_support_window(
+                        change,
+                        if spartan {
+                            NonZeroU64::MIN
+                        } else {
+                            upgrade_policy(state)?.support_window_blocks
+                        },
                     )?;
                     if state.world.runtime_change_sets.get(&id).$used:ident() {
                         return Err(invalid("change set already recorded").into());
@@ -215,6 +284,7 @@ RULES = {
                             approved_height: height,
                             approved_ms: now_ms,
                             notice: proposal.notice,
+                            support_window_blocks,
                             attestations: Vec::new(),
                         },
                     );
@@ -441,6 +511,8 @@ abbrev Row := Nat × Record
 structure Host where
   records : List Row
   current : Store
+  /-- Committed policy read at enactment, including the original lookup refusal. -/
+  policyWindow : Attempt Nat
   /-- Checked canonical change ID, or its original semantic/local error. -/
   identify : ChangeSet → Attempt Unit
   pointerMax : Nat
@@ -495,6 +567,13 @@ def replay (h : Host) (prev : Store) : List Row → Attempt Store
 
 /-- `Staged` overlays the prior successful rows, then `Added` overlays the proposed row.
 A verified final step is used only as an admission witness. Its selection stays uninstalled. -/
+def readWindow (h : Host) (cs : ChangeSet) : Attempt Nat :=
+  if cs.spartan then .ok 1 else h.policyWindow
+
+/-- The value is installed only on a successful checked read. -/
+def projectedWindow (h : Host) (cs : ChangeSet) : Nat :=
+  (readWindow h cs).toOption.getD 0
+
 def check (h : Host) (cs : ChangeSet) : Attempt Unit := do
   h.identify cs
   let rows := timeline h cs
@@ -505,7 +584,8 @@ def check (h : Host) (cs : ChangeSet) : Attempt Unit := do
   let meets ← replay h h.current rows
   let next ← step h meets cs
   guardOk (h.ironwoodEnabled meets && !h.ironwoodValid next.selection next.definitions)
-  return ()
+  let width ← readWindow h cs
+  guardOk (!validWindow cs.effective width)
 
 def envelope (c : Context) (cs : ChangeSet) : Bool :=
   !(cs.network != c.network || cs.root != .universal) &&
@@ -529,7 +609,7 @@ def schedule (h : Host) (scope : Attempt Bool) (c : Context) (cs : ChangeSet)
   guardOk (!envelope c cs)
   check h cs
   guardOk ((findRow h cs.id).{option[result["used"]]})
-  return ⟨cs.id, ⟨cs, .scheduled, proposed, c.atPass.height, c.atPass.time, notice, []⟩,
+  return ⟨cs.id, ⟨cs, .scheduled, proposed, c.atPass.height, c.atPass.time, notice, projectedWindow h cs, []⟩,
     (cs.id, cs, c.atPass.height), (cs.id, cs.effective)⟩
 
 end ParliamentUpgrade.ScheduleAdmission

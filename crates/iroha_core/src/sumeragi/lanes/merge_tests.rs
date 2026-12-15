@@ -204,6 +204,16 @@ struct Fixture {
         Arc<super::super::store::FileLaneBlockStore>,
         crate::sumeragi::test_chain::NativeLanePublication,
     )>,
+    // The publication owners of the policy's other fixed lanes, joined with the first.
+    other_publications: std::cell::RefCell<
+        BTreeMap<
+            LaneId,
+            (
+                Arc<super::super::store::FileLaneBlockStore>,
+                crate::sumeragi::test_chain::NativeLanePublication,
+            ),
+        >,
+    >,
     chain: CertifiedTestChain,
     keys: Vec<KeyPair>,
     stores: Arc<super::super::registry::LaneStores>,
@@ -257,17 +267,23 @@ impl Fixture {
             stores,
             crypto,
             publication: OnceLock::new(),
+            other_publications: std::cell::RefCell::default(),
             _dir: dir,
         }
     }
 
     fn record(&self) -> SumeragiLaneRecord {
+        self.record_of(LANE)
+    }
+
+    /// The committed record of the fixed lane `lane`.
+    fn record_of(&self, lane: LaneId) -> SumeragiLaneRecord {
         self.chain
             .state()
             .view()
             .world()
             .sumeragi_lanes()
-            .lane(LANE)
+            .lane(lane)
             .cloned()
             .expect("the fixed lane exists")
     }
@@ -308,26 +324,46 @@ impl Fixture {
         anchor: u64,
         transactions: Vec<TransactionEntrypoint>,
     ) -> Hash32 {
-        let record = self.record();
+        self.certify_entrypoints_on(LANE, height, anchor, transactions)
+    }
+
+    /// [`Self::certify_entrypoints`] on the fixed lane `lane`.
+    fn certify_entrypoints_on(
+        &self,
+        lane: LaneId,
+        height: u64,
+        anchor: u64,
+        transactions: Vec<TransactionEntrypoint>,
+    ) -> Hash32 {
+        let record = self.record_of(lane);
         let store = self
             .stores
-            .store(LANE, &record.incarnation)
+            .store(lane, &record.incarnation)
             .expect("lane store");
-        // One original joiner owns every height of this exact fixture store.
+        // One original joiner owns every height of each exact fixture store.
         // Binding again per append would attempt to revive an ended one-shot owner.
-        let (original_store, _) = self.publication.get_or_init(|| {
-            let publication = crate::sumeragi::test_chain::NativeLanePublication::start(
+        let start = || {
+            crate::sumeragi::test_chain::NativeLanePublication::start(
                 store.clone(),
                 &self.chain.state().ivm_execution_budget(),
             )
-            .expect("original native lane publication owner");
-            (store.clone(), publication)
-        });
+            .expect("original native lane publication owner")
+        };
+        let retained = if lane == LANE {
+            let (original_store, _) = self.publication.get_or_init(|| (store.clone(), start()));
+            Arc::clone(original_store)
+        } else {
+            let mut others = self.other_publications.borrow_mut();
+            let (original_store, _) = others
+                .entry(lane)
+                .or_insert_with(|| (store.clone(), start()));
+            Arc::clone(original_store)
+        };
         assert!(
-            Arc::ptr_eq(original_store, &store),
+            Arc::ptr_eq(&retained, &store),
             "all fixture heights retain the exact original publication store"
         );
-        let instance = self.stores.instance(LANE, &record.incarnation);
+        let instance = self.stores.instance(lane, &record.incarnation);
         assert_eq!(
             height,
             store.height() + 1,
@@ -542,6 +578,15 @@ mod continuation_projection;
 
 #[path = "merge_tests/paid_quantity_source.rs"]
 mod paid_quantity_source;
+
+#[path = "merge_tests/executed_wire_budget.rs"]
+mod executed_wire_budget;
+
+#[path = "merge_tests/global_work.rs"]
+mod global_work;
+
+#[path = "merge_tests/lane_sweep.rs"]
+mod lane_sweep;
 
 #[test]
 fn native_lane_queue_splits_at_global_input_capacity_and_merges_both_frames() {

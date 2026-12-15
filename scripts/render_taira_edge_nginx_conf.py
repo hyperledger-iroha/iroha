@@ -86,7 +86,9 @@ PUBLIC_TORII_CORS_HEADERS = (
     "x-iroha-account, x-iroha-signature, "
     "x-iroha-timestamp-ms, x-iroha-nonce, x-iroha-witness, x-iroha-public-key"
 )
-PUBLIC_TORII_CORS_EXPOSED_HEADERS = "etag, location, retry-after"
+PUBLIC_TORII_CORS_EXPOSED_HEADERS = (
+    "etag, location, retry-after, x-iroha-entrypoint-hash, x-iroha-signed-transaction-hash"
+)
 PUBLIC_TORII_CORS_MAX_AGE = "3600"
 CANONICAL_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 CANONICAL_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")

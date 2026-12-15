@@ -1258,10 +1258,18 @@ impl Executor<'_, '_> {
             return None;
         };
         let kind = envelope_kind(a)?;
-        if !matches!(
-            kind,
-            PointerType::Int | PointerType::Quantity | PointerType::Decimal
-        ) {
+        // A transfer destination can select between two account
+        // envelopes. Never fold opaque handles or mix pointer kinds.
+        let account = self.machine.join_effects
+            && kind == PointerType::AccountId
+            && matches!(a.as_ref(), Handle::Scalar { .. })
+            && matches!(b.as_ref(), Handle::Scalar { .. });
+        if !account
+            && !matches!(
+                kind,
+                PointerType::Int | PointerType::Quantity | PointerType::Decimal
+            )
+        {
             return None;
         }
         let x = self.scalar(a, kind).ok()??;

@@ -702,6 +702,9 @@ _REVIEWED_PUBLIC_FIXTURE_INPUTS = frozenset({
     "crates/fastpq_prover/metal/compiled/aarch64-apple-darwin/fastpq.metallib",
     "crates/iroha_core/tests/fixtures/repo_lifecycle_proof.digest",
     "crates/iroha_core_privacy/src/privacy_engines/fcmp_plus_plus/test_vectors/SHA256SUMS",
+    "crates/iroha_core_privacy/tests/fixtures/stock/harbor.controls",
+    "crates/iroha_core_privacy/tests/fixtures/stock/sakura.controls",
+    "crates/iroha_core_privacy/tests/fixtures/stock/tokyo.controls",
     # Public Kaigi registry v1 verifying keys and circuit descriptors embedded with
     # include_bytes! by iroha_core_zk/src/native_pipa_r.rs. Their full bytes remain
     # sealed; this does not admit other .vk or .descriptor files.

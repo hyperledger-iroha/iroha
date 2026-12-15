@@ -179,6 +179,10 @@ fn completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool() {
         );
         let bank = bank.unwrap();
         assert!(bank.matches_original(original, source, source, pool));
+        assert!(std::ptr::eq(
+            bank.proposal_wire().unwrap(),
+            source.payload().as_slice()
+        ));
         let replacement = original.clone();
         assert!(
             replacement

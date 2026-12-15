@@ -14,7 +14,11 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::*;
 use crate::{
-    sumeragi::{body_read::BodyReadPoll, body_record::tests::fixture, crypto::BlsCrypto},
+    sumeragi::{
+        body_read::BodyReadPoll,
+        body_record::tests::{fixture, fixture_in},
+        crypto::BlsCrypto,
+    },
     unit_test_support::release_registration,
 };
 
@@ -977,6 +981,100 @@ fn explicit_retirement_releases_only_pending_height_and_preserves_original_publi
     assert_eq!(store.bytes().unwrap(), 0);
     store.put(&source.block_hash(), &body).unwrap();
     assert_eq!(restored(&store, &source, &budget), body);
+}
+
+/// A failed publication whose height is then retired is abandoned by the driver: its persistence
+/// queue drops a queued body at or below a pruned height and never writes it again. The next
+/// height's different body replaces that pending original (releasing its original-pool charge)
+/// instead of failing with `WouldBlock` on every retry. A different body above the retired height
+/// still waits for the pending original, and the same original is still retried after the prune.
+#[test]
+fn abandoned_pruned_original_does_not_block_a_later_height() {
+    let root = test_root();
+    let budget = AllocationBudget::new(1 << 25);
+    let (first, first_source) = fixture_in(1025, 1, &budget);
+    let (second, second_source) = fixture_in(2048, 2, &budget);
+    let (third, third_source) = fixture_in(3000, 3, &budget);
+    let faults = Arc::new(FailPublishedSync::default());
+    let store = FileBodyStore::open_with_faults(
+        root.path(),
+        &first_source.instance(),
+        Arc::new(BlsCrypto::new()),
+        BodyLimits::default(),
+        budget.clone(),
+        faults.clone(),
+    )
+    .unwrap();
+    let idle = budget.reserved_bytes();
+    faults.0.store(true, Ordering::SeqCst);
+    assert!(store.put(&first_source.block_hash(), &first).is_err());
+    assert!(store.pending_write.lock().is_some());
+    // Not retired: another body waits for the pending original (the queue retries it first).
+    assert_eq!(
+        store
+            .put(&second_source.block_hash(), &second)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    faults.0.store(false, Ordering::SeqCst);
+    store.prune_through(first_source.height()).unwrap();
+    let published = store.put(&second_source.block_hash(), &second);
+    assert!(
+        published.is_ok(),
+        "a retired failed original must not block a later height"
+    );
+    assert!(store.pending_write.lock().is_none());
+    assert_eq!(
+        budget.reserved_bytes(),
+        idle,
+        "the abandoned original's prepared bytes were released"
+    );
+    assert_eq!(restored(&store, &second_source, &budget), second);
+    assert_eq!(store.heights().unwrap(), [second_source.height()]);
+    // A failed original above every retired height keeps its place.
+    faults.0.store(true, Ordering::SeqCst);
+    assert!(store.put(&third_source.block_hash(), &third).is_err());
+    faults.0.store(false, Ordering::SeqCst);
+    store.put(&third_source.block_hash(), &third).unwrap();
+    assert_eq!(restored(&store, &third_source, &budget), third);
+}
+
+/// The lock-superseded release (§7.4 body durability) drops exactly the named bodies of one
+/// unapplied height: the other bodies stay readable, a released body reads as absent, and a
+/// repeated release or a release of an absent height succeeds.
+#[test]
+fn release_drops_only_the_named_bodies() {
+    let root = test_root();
+    let budget = AllocationBudget::new(1 << 25);
+    let (kept, kept_source) = fixture_in(1025, 2, &budget);
+    let (gone, gone_source) = fixture_in(2048, 2, &budget);
+    let (later, later_source) = fixture_in(3000, 3, &budget);
+    let store = open(root.path(), &kept_source, &budget);
+    for (body, source) in [
+        (&kept, &kept_source),
+        (&gone, &gone_source),
+        (&later, &later_source),
+    ] {
+        store.put(&source.block_hash(), body).unwrap();
+    }
+    let before = store.bytes().unwrap();
+    let gone_bytes = fs::metadata(store.body_path(2, &gone_source.block_hash()))
+        .unwrap()
+        .len();
+    store.release(2, &[gone_source.block_hash()]).unwrap();
+    assert_eq!(store.bytes().unwrap(), before - gone_bytes);
+    assert_eq!(store.heights().unwrap(), [2, 3]);
+    let mut read = store.begin_read(gone_source.clone()).unwrap();
+    assert!(
+        matches!(read.poll(&budget), Ok(BodyReadPoll::Absent)),
+        "a released body reads as absent, like a body never stored"
+    );
+    assert_eq!(restored(&store, &kept_source, &budget), kept);
+    assert_eq!(restored(&store, &later_source, &budget), later);
+    store.release(2, &[gone_source.block_hash()]).unwrap();
+    store.release(9, &[later_source.block_hash()]).unwrap();
+    assert_eq!(store.stored().unwrap().len(), 2);
 }
 
 #[test]

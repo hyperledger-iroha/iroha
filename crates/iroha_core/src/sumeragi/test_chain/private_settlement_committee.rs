@@ -37,14 +37,14 @@ pub struct InstalledPrivateSettlementPoolV1 {
     pub key: PrivateSettlementPoolKeyV1,
     /// The committed public governance projection of the restricted record.
     pub governance: PrivateSettlementPoolGovernanceProjectionV1,
-    /// The committed head epoch a leg spending from this pool starts at.
-    pub old_epoch: u64,
-    /// The committed head root a leg spending from this pool starts at.
-    pub old_root: PrivacyRootV1,
-    /// The successor epoch committed state derives for the given outputs.
-    pub new_epoch: u64,
-    /// The successor root committed state derives for the given outputs.
-    pub new_root: PrivacyRootV1,
+    /// The committed head epoch, a retained root a leg spending from this pool may anchor at.
+    pub anchor_epoch: u64,
+    /// The committed head root, a retained root a leg spending from this pool may anchor at.
+    pub anchor_root: PrivacyRootV1,
+    /// The epoch finalizing one leg with the given outputs appends at this head.
+    pub appended_epoch: u64,
+    /// The root finalizing one leg with the given outputs appends at this head.
+    pub appended_root: PrivacyRootV1,
 }
 
 /// Install `authority`'s route as a fixed lane with live committee keys, and each pool.
@@ -198,7 +198,7 @@ fn install_private_settlement_pool_v1(
     .expect("canonical pool bootstrap plan")
     .expect("a new pool");
     plan.pool.validate().expect("valid planned pool");
-    let (new_epoch, new_root) = plan
+    let (appended_epoch, appended_root) = plan
         .pool
         .successor(outputs)
         .expect("committed successor frontier")
@@ -206,10 +206,10 @@ fn install_private_settlement_pool_v1(
     let installed = InstalledPrivateSettlementPoolV1 {
         key: plan.key,
         governance: plan.governance.clone(),
-        old_epoch: plan.pool.epoch(),
-        old_root: plan.pool.root(),
-        new_epoch,
-        new_root,
+        anchor_epoch: plan.pool.epoch(),
+        anchor_root: plan.pool.root(),
+        appended_epoch,
+        appended_root,
     };
     world
         .private_settlement_governance
@@ -303,15 +303,15 @@ mod tests {
             .clone();
         assert_eq!(
             (pool.epoch(), pool.root()),
-            (installed.old_epoch, installed.old_root)
+            (installed.anchor_epoch, installed.anchor_root)
         );
         assert_eq!(
             pool.successor(&outputs)
                 .expect("committed successor")
                 .epoch_and_root_for_tests_v1(),
-            (installed.new_epoch, installed.new_root)
+            (installed.appended_epoch, installed.appended_root)
         );
-        assert_ne!(installed.new_root, installed.old_root);
+        assert_ne!(installed.appended_root, installed.anchor_root);
     }
 
     #[test]

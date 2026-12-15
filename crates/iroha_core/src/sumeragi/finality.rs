@@ -462,7 +462,7 @@ pub fn build_attestation_with_release(
     signer: &KeyPair,
 ) -> Result<(SumeragiFinalityAttestation, AttestationRelease), AttestationBuildError> {
     use AttestationBuildError as Error;
-    if signer.algorithm() != Algorithm::BlsNormal
+    if !matches!(signer.algorithm(), Algorithm::BlsNormal | Algorithm::MlDsa)
         || identity.node_id.public_key() != signer.public_key()
     {
         return Err(Error::InvalidSigner);

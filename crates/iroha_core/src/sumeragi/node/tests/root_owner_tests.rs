@@ -41,6 +41,7 @@ fn prepared_root_uses_original_state_store() {
         prepared.instance(),
         root_instance(&chain.genesis, state.chain_id.as_ref()).unwrap()
     );
+    assert_eq!(prepared.chain_id, chain.chain_id.to_string());
 }
 
 #[test]
@@ -83,28 +84,28 @@ fn foreign_network_rejection_precedes_genesis_publication() {
 }
 
 #[test]
-fn prepared_root_uses_original_state_chain_identity() {
+fn prepared_root_refuses_a_different_chain_id_before_publication() {
     let chain = chain(4, 200);
     let original = Kura::blank_kura_for_testing();
     let configured_chain = ChainId::from("original-state-root-chain");
     let state = empty_state(&configured_chain, &chain.genesis, &original);
-    let prepared = prepare(PrepareInputs {
+    assert_ne!(chain.chain_id, configured_chain);
+    let result = prepare(PrepareInputs {
         state: Arc::clone(&state),
         events: tokio::sync::broadcast::channel(16).0,
         genesis: Some(chain.genesis.clone()),
         genesis_account: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
         consensus_mode: ConsensusMode::Permissioned,
-    })
-    .expect("one original configured chain identity");
-    assert_eq!(prepared.chain_id, configured_chain.to_string());
-    assert_eq!(
-        prepared.instance(),
-        root_instance(&chain.genesis, configured_chain.as_ref()).unwrap()
-    );
-    assert_ne!(
-        prepared.instance(),
-        root_instance(&chain.genesis, chain.chain_id.as_ref()).unwrap()
-    );
-    assert_eq!(state.view().height(), 1);
-    assert_eq!(original.blocks_count(), 1);
+    });
+    let Err(NodeError::Startup(StartupError::InvalidGenesis(error))) = result else {
+        panic!("a different chain label must refuse the signed genesis");
+    };
+    assert!(matches!(
+        *error,
+        crate::block::BlockValidationError::GenesisPolicyMismatch {
+            expected_execution, actual_execution, expected_nexus, actual_nexus, ..
+        } if expected_execution != actual_execution && expected_nexus == actual_nexus
+    ));
+    assert_eq!(state.view().height(), 0);
+    assert_eq!(original.blocks_count(), 0);
 }

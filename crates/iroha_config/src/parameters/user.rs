@@ -865,9 +865,9 @@ pub struct Root {
         default = "defaults::common::chain_discriminant()"
     )]
     chain_discriminant: WithOrigin<u16>,
-    /// BLS Proof-of-Possession entries for validator trusted peers.
-    /// These entries define the BLS trusted-peer subset that participates in
-    /// consensus; an empty list defines no validators. Trusted peers without
+    /// Proofs of possession for trusted validators using the configured
+    /// ML-DSA-65 or BLS-normal consensus suite. An empty list defines no
+    /// validators. Trusted peers without
     /// `PoPs` remain network-trusted observers. Invalid, duplicate, or extraneous
     /// `PoP` entries are rejected.
     #[config(env = "TRUSTED_PEERS_POP", default)]
@@ -1093,11 +1093,12 @@ impl Root {
         for entry in entries {
             let pk = &entry.public_key;
             match pk.try_algorithm() {
-                Ok(Algorithm::BlsNormal) => {}
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa) => {}
                 Ok(_) => {
                     emitter.emit(
-                        Report::new(ParseError::InvalidSumeragiConfig)
-                            .attach(format!("trusted_peers_pop entry uses non-BLS key: {pk}")),
+                        Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
+                            "trusted_peers_pop entry uses unsupported key: {pk}"
+                        )),
                     );
                     continue;
                 }
@@ -1120,7 +1121,7 @@ impl Root {
                         continue;
                     }
                 };
-            if let Err(err) = iroha_crypto::bls_normal_pop_verify(pk, &pop_bytes) {
+            if let Err(err) = iroha_crypto::consensus_pop_verify(pk, &pop_bytes) {
                 emitter.emit(
                     Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
                         "trusted_peers_pop entry has invalid PoP for {pk}: {err}"
@@ -1142,21 +1143,29 @@ impl Root {
         emitter: &mut Emitter<ParseError>,
     ) {
         let mut roster_keys: BTreeSet<PublicKey> = BTreeSet::new();
-        let mut non_bls: Vec<String> = Vec::new();
+        let mut unsupported_keys: Vec<String> = Vec::new();
         for peer in std::iter::once(&trusted.myself).chain(trusted.others.iter()) {
             let pk = peer.id().public_key();
             match pk.try_algorithm() {
-                Ok(Algorithm::BlsNormal) => {
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa) => {
                     roster_keys.insert(pk.clone());
                 }
-                Ok(_) => non_bls.push(pk.to_string()),
-                Err(err) => non_bls.push(format!("{pk} (malformed: {err})")),
+                Ok(_) => unsupported_keys.push(pk.to_string()),
+                Err(err) => unsupported_keys.push(format!("{pk} (malformed: {err})")),
             }
         }
-        if !non_bls.is_empty() {
+        if roster_keys.iter().any(|key| {
+            key.try_algorithm().ok() != trusted.myself.id().public_key().try_algorithm().ok()
+        }) {
+            emitter.emit(
+                Report::new(ParseError::InvalidSumeragiConfig)
+                    .attach("trusted_peers must use one consensus signature suite"),
+            );
+        }
+        if !unsupported_keys.is_empty() {
             emitter.emit(
                 Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
-                    "trusted_peers contains non-BLS validator keys: {non_bls:?}"
+                    "trusted_peers contains unsupported validator keys: {unsupported_keys:?}"
                 )),
             );
         }
@@ -1252,13 +1261,13 @@ impl Root {
         if let Some(key_pair) = key_pair.as_ref()
             && !matches!(
                 key_pair.public_key().try_algorithm(),
-                Ok(Algorithm::BlsNormal)
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
             )
         {
-            emitter.emit(
-                Report::new(ParseError::InvalidSumeragiConfig)
-                    .attach("public_key/private_key must be BLS-normal for consensus"),
-            );
+            emitter
+                .emit(Report::new(ParseError::InvalidSumeragiConfig).attach(
+                    "public_key/private_key must be ML-DSA-65 or BLS-normal for consensus",
+                ));
         }
         let soranet_transport_private_key = resolve_private_key_source(
             self.soranet_transport_private_key,
@@ -3712,7 +3721,8 @@ pub struct Pipeline {
         default = "defaults::pipeline::IVM_CACHE_MAX_BYTES"
     )]
     pub ivm_cache_max_bytes: usize,
-    /// Finite active IVM allocation budget, distinct from idle retention (zero denies allocation).
+    /// State execution pool in bytes, separate from idle cache retention.
+    /// Startup requires at least [`defaults::pipeline::IVM_EXECUTION_MIN_BYTES`].
     #[config(default = "defaults::pipeline::IVM_EXECUTION_MAX_BYTES")]
     pub ivm_execution_max_bytes: usize,
     /// Original State capture scheduling and source work, independent of memory.
@@ -4401,7 +4411,14 @@ impl Oracle {
     }
 }
 impl Pipeline {
-    fn parse(self, _emitter: &mut Emitter<ParseError>) -> actual::Pipeline {
+    fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::Pipeline {
+        if self.ivm_execution_max_bytes < defaults::pipeline::IVM_EXECUTION_MIN_BYTES {
+            emitter.emit(Report::new(ParseError::InvalidPipelineConfig).attach(format!(
+                "pipeline.ivm_execution_max_bytes must be at least {} bytes for one nested IVM execution chain, got {}",
+                defaults::pipeline::IVM_EXECUTION_MIN_BYTES,
+                self.ivm_execution_max_bytes,
+            )));
+        }
         // Execution limits are committed chain policy
         // (`pipeline_validity_policy_v1`); the settings value a node builds
         // holds their protocol defaults.
@@ -4527,10 +4544,56 @@ mod pipeline_tests {
             query_default_cursor_mode: QueryCursorMode::Ephemeral,
         }
     }
+
+    #[test]
+    fn execution_pool_rejects_zero_at_startup() {
+        let mut pipeline = pipeline_with_debug(false, false);
+        pipeline.ivm_execution_max_bytes = 0;
+        let mut emitter = Emitter::new();
+        pipeline.parse(&mut emitter);
+        let error = emitter.into_result().expect_err("zero cannot fund one VM");
+        assert!(format!("{error:?}").contains("pipeline.ivm_execution_max_bytes"));
+    }
+
+    #[test]
+    fn execution_pool_default_is_two_gibibytes() {
+        let mut emitter = Emitter::new();
+        let actual = pipeline_with_debug(false, false).parse(&mut emitter);
+        emitter.into_result().unwrap();
+        assert_eq!(actual.ivm_execution_max_bytes, 2 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn execution_pool_checks_the_exact_startup_floor() {
+        use iroha_config_base::{read::ConfigReader, toml::TomlSource};
+
+        let minimum = defaults::pipeline::IVM_EXECUTION_MIN_BYTES;
+        for bytes in [minimum - 1, minimum, minimum + 1] {
+            let table = toml::from_str(&format!("ivm_execution_max_bytes = {bytes}")).unwrap();
+            let user = ConfigReader::new()
+                .with_toml_source(TomlSource::inline(table))
+                .read_and_complete::<Pipeline>()
+                .unwrap();
+            let mut emitter = Emitter::new();
+            let actual = user.parse(&mut emitter);
+            if bytes < minimum {
+                let error = emitter.into_result().expect_err("one byte short");
+                let message = format!("{error:?}");
+                assert!(message.contains("pipeline.ivm_execution_max_bytes"));
+                assert!(message.contains(&minimum.to_string()));
+                assert!(message.contains(&bytes.to_string()));
+            } else {
+                emitter.into_result().unwrap();
+                assert_eq!(actual.ivm_execution_max_bytes, bytes);
+            }
+        }
+    }
+
     #[test]
     fn state_capture_defaults_are_complete_and_independent_of_memory() {
         use iroha_config_base::{read::ConfigReader, toml::TomlSource};
-        let table = toml::from_str("ivm_execution_max_bytes = 0").unwrap();
+        let minimum = defaults::pipeline::IVM_EXECUTION_MIN_BYTES;
+        let table = toml::from_str(&format!("ivm_execution_max_bytes = {minimum}")).unwrap();
         let user = ConfigReader::new()
             .with_toml_source(TomlSource::inline(table))
             .read_and_complete::<Pipeline>()
@@ -4538,7 +4601,7 @@ mod pipeline_tests {
         let mut emitter = Emitter::new();
         let actual = user.parse(&mut emitter);
         emitter.into_result().unwrap();
-        assert_eq!(actual.ivm_execution_max_bytes, 0);
+        assert_eq!(actual.ivm_execution_max_bytes, minimum);
         assert_eq!(actual.state_capture, actual::StateCapture::default());
         assert!(actual.state_capture.source_elements > 0);
         assert!(actual.state_capture.source_variable_bytes > 0);
@@ -6136,10 +6199,12 @@ impl Sumeragi {
             valid = false;
         }
         let key_algorithms: BTreeSet<Algorithm> = keys.allowed_algorithms.iter().copied().collect();
-        if !key_algorithms.contains(&Algorithm::BlsNormal) {
+        if !key_algorithms.contains(&Algorithm::BlsNormal)
+            && !key_algorithms.contains(&Algorithm::MlDsa)
+        {
             emitter.emit(
                 Report::new(ParseError::InvalidSumeragiConfig)
-                    .attach("sumeragi.keys.allowed_algorithms must include BlsNormal"),
+                    .attach("sumeragi.keys.allowed_algorithms must include MlDsa or BlsNormal"),
             );
             valid = false;
         }
@@ -13577,6 +13642,9 @@ pub struct Torii {
     /// Maximum initial native-finality/anchor working set within the same shared fanout pool.
     #[config(default = "defaults::torii::FINALITY_MAX_WORKING_SET_BYTES")]
     pub finality_max_working_set_bytes: Bytes,
+    /// Bytes shared by Torii contract execution, governance manifest checks and stream block reads.
+    #[config(default = "defaults::torii::ENDPOINT_EXECUTION_MAX_BYTES")]
+    pub endpoint_execution_max_bytes: Bytes,
     /// Bytes retained by this node's authenticated SCCP history-node cache.
     #[config(default = "defaults::torii::SCCP_HISTORY_CACHE_MAX_BYTES")]
     pub sccp_history_cache_max_bytes: Bytes,
@@ -13963,6 +14031,10 @@ impl core::fmt::Debug for Torii {
             .field(
                 "finality_max_working_set_bytes",
                 &self.finality_max_working_set_bytes,
+            )
+            .field(
+                "endpoint_execution_max_bytes",
+                &self.endpoint_execution_max_bytes,
             )
             .field(
                 "sccp_history_cache_max_bytes",
@@ -14992,6 +15064,15 @@ impl Torii {
                 "torii.finality_max_working_set_bytes must be nonzero, fit the platform address space and retain a positive share of the existing query pool",
             );
         }
+        let endpoint_execution_max_bytes = self.endpoint_execution_max_bytes.get();
+        if endpoint_execution_max_bytes == 0
+            || usize::try_from(endpoint_execution_max_bytes).is_err()
+        {
+            emit_torii_config_error(
+                emitter,
+                "torii.endpoint_execution_max_bytes must be positive and fit the platform address space",
+            );
+        }
         let sccp_history_cache_max_bytes = self.sccp_history_cache_max_bytes.get();
         if sccp_history_cache_max_bytes == 0 {
             emit_torii_config_error(
@@ -15103,6 +15184,7 @@ impl Torii {
             query_fanout_max_retained_bytes: self.query_fanout_max_retained_bytes,
             query_fanout_max_working_set_bytes: self.query_fanout_max_working_set_bytes,
             finality_max_working_set_bytes: self.finality_max_working_set_bytes,
+            endpoint_execution_max_bytes: self.endpoint_execution_max_bytes,
             sccp_history_cache_max_bytes: self.sccp_history_cache_max_bytes,
             app_api_routed_read_body_read_timeout,
             query_queue_timeout: self.query_queue_timeout_ms.get(),
@@ -15304,7 +15386,7 @@ impl Torii {
 mod torii_receipt_signer_tests {
     use super::*;
     #[test]
-    fn torii_receipt_signer_accepts_checked_non_bls_key_pair() {
+    fn torii_receipt_signer_accepts_checked_ed25519_key_pair() {
         let key_pair = KeyPair::try_from_seed(
             b"iroha:config:test:torii-receipt-signer".to_vec(),
             Algorithm::Ed25519,

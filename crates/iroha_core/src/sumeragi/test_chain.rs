@@ -2013,7 +2013,10 @@ impl CertifiedTestChain {
                 for vote in &votes {
                     signers_bitmap.set(vote.signer);
                 }
-                let sigs = votes.iter().map(|vote| vote.sig).collect::<Vec<_>>();
+                let sigs = votes
+                    .iter()
+                    .map(|vote| vote.sig.clone())
+                    .collect::<Vec<_>>();
                 Qc {
                     kind: VoteKind::Commit,
                     instance: self.instance,

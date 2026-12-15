@@ -44,7 +44,7 @@ AUTHORING = "::request_authoring(_1: &mut Core,"
 AUTHORED = "::on_payload_authored(_1: &mut Core, _2: u64, _3: AvailableBody)"
 SEND = "::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>)"
 RESEND_MATCH = "::resend_recorded_proposal::{closure#1}(_1:"
-ON_STATUS = "::on_status(_1: &mut Core, _2: &PublicKey, _3: Status)"
+ON_STATUS = "::on_status(_1: &mut Core, _2: &types::PublicKey, _3: Status)"
 RESTORE = "::restore_round(_1: &mut Core, _2: SafetyRecord)"
 PUT_BODY = "::put_body(_1: &mut Core, _2: Hash32, _3: AvailableBody)"
 
@@ -79,8 +79,8 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
     # A template authored at another view would be proposed.
     (AUTHORED, "_48 = Ne(move _49, move _50)", "_48 = Eq(move _49, move _50)", "(i.originView == i.view)"),
     # The own proposal would replace a held proposal.
-    (SEND, "_137 = std::option::Option::<Held>::is_none(move _138)",
-     "_137 = std::option::Option::<Held>::is_some(move _138)", "if Option.isSome i.held then"),
+    (SEND, "_139 = std::option::Option::<Held>::is_none(move _140)",
+     "_139 = std::option::Option::<Held>::is_some(move _140)", "if Option.isSome i.held then"),
     # A record of another view would be re-sent.
     (RESEND_MATCH, "_3 = Eq(move _4, move _5)", "_3 = Ne(move _4, move _5)", "(r.view != i.view)"),
 ])
@@ -109,10 +109,10 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (AUTHORED, "switchInt(move _48) -> [0: bb26, otherwise: bb47];",
      "switchInt(move _48) -> [0: bb26, otherwise: bb26];"),
     # send_proposal accepts its own proposal over a held one.
-    (SEND, "switchInt(move _137) -> [0: bb66, otherwise: bb65];",
-     "switchInt(move _137) -> [0: bb65, otherwise: bb65];"),
+    (SEND, "switchInt(move _139) -> [0: bb69, otherwise: bb68];",
+     "switchInt(move _139) -> [0: bb68, otherwise: bb68];"),
     # accept_proposal is called as for a received proposal.
-    (SEND, "_140 = std::option::Option::<&PublicKey>::None;", "_140 = std::option::Option::<&PublicKey>::Some(copy _2);"),
+    (SEND, "_142 = std::option::Option::<&types::PublicKey>::None;", "_142 = std::option::Option::<&types::PublicKey>::Some(copy _2);"),
 ])
 def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header, old, new):
     mutated = replace_in_item(reducer_mir, header, old, new)
@@ -164,3 +164,9 @@ def test_frame_rejects_a_forbidden_callee(gate, reducer_mir):
                               "    bb0: {\n        _97 = round::<impl Core>::reset_view(copy _1) -> [return: bb1, unwind continue];\n    }\n\n    bb903: {\n")
     with pytest.raises(gate.Unsupported):
         gate.frame(mutated)
+
+
+def test_outgoing_clone_preserves_proposal_signature(gate, reducer_mir):
+    mutated = replace_in_item(reducer_mir, "::clone(_1: &message::Proposal)", "sig: move _14", "sig: move _12")
+    with pytest.raises(gate.Unsupported, match="proposal clone"):
+        gate.generate(mutated)

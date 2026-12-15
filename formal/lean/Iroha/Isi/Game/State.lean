@@ -117,6 +117,8 @@ structure Ctx (A : Type) where
   kernel : Kernel A
   /-- Authenticated submitter for permissionless transitions. -/
   relayer : AccountId
+  /-- The original committed root policy's fee asset. Absence precludes a paid Stock entry. -/
+  entryAsset : Option AssetDefId
 
 /-- The custody balance key: V1 game stakes are globally scoped. -/
 def custodyKey (s : Session) : AssetKey := ⟨s.custody, s.asset, .global⟩
@@ -142,7 +144,7 @@ def Crypto.admitted (c : Crypto) (s : Session) : Bool :=
   (s.profile != c.stockProfile || (s.items.isEmpty && s.resources.isEmpty)) &&
   s.players.all fun p =>
     p.key.suite == c.suite s.profile && c.authority s.profile p.account &&
-    (s.profile != c.stockProfile || p.account != c.inputAccount p.key)
+    (s.profile != c.stockProfile || s.players.all fun q => q.account != c.inputAccount p.key)
 
 /-- `verify_signature`. The execution profile selects exactly one algorithm and length. -/
 def Crypto.signed (c : Crypto) (profile : Nat) (k : Key) (s : Sig) (h : Nat) : Bool :=

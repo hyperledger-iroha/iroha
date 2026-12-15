@@ -15,10 +15,7 @@ use iroha_data_model::{
     parameter::{Parameter, RuntimeCheckpointPolicyV1},
     runtime::{
         checkpoint::{StartupFloorAttestationV1, StartupFloorV1},
-        lifecycle::{
-            ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
-            committee_digest,
-        },
+        lifecycle::{ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1},
     },
 };
 
@@ -183,12 +180,13 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
-            let world = World::new();
+            let mut world = World::new();
             crate::runtime::activate_additions_for_testing(
                 &world,
                 additions::RUNTIME_LIFECYCLE.module,
             )
             .unwrap();
+            crate::runtime::keyed_state::install_for_test(&mut world);
             let old = world.view().runtime_selection().bindings[0].implementation;
             let mut config = TestChainConfig::new(world, 1_000);
             config.clock_bootstrap_in_genesis = true;
@@ -274,11 +272,8 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     .expect("excluding an unpublished identity keeps the drafted successor");
                 assert!(!applied.published.contains_key(&unpublished));
             }
-            let committee: Vec<_> = fixture_keys()
-                .into_iter()
-                .map(|key| key.public_key().clone())
-                .collect();
             let mut record = ChangeSetRecordV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 change_set: change.clone(),
                 status: ChangeSetStatusV1::Scheduled,
                 proposed_ms: 0,
@@ -300,7 +295,6 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                         change_set: change.id().unwrap(),
                         predecessor: change.predecessor,
                         successor: change.successor,
-                        committee: committee_digest(&committee).unwrap(),
                         tested_checkpoint: 1,
                         valid_from: 0,
                         valid_until: u64::MAX,

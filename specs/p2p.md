@@ -20,8 +20,13 @@ release channel is independent of the service mailbox and dispatch-worker drain.
 Identity, permission wait, `peer/receive_credit/negotiation.rs` geometry exchange
 and the Connected handoff share the original authentication deadline. Geometry
 uses canonical `GeometryOfferV1` records.
-Each offer binds nine semantic class ordinals, counts, byte partitions, native
-frame maxima and Norito writer flags. Both independently valid offers are
+Each offer binds six semantic class ordinals, counts, byte partitions, native
+frame maxima, Norito writer flags, the eight-record credit window, the
+public transaction zstd size range, the 16 KiB per-record limit for a
+gossip run and the maximum run length of four records.
+The pool identity commits to the receiver's per-class unspent grant limits
+and per-source advance ceiling. The window and the gossip bounds must
+agree before registration. Both independently valid offers are
 bound into directional authority; outgoing maxima use their per-class minima.
 Different valid geometries can connect. Missing classes, malformed layouts and
 unfunded protected maxima fail before application registration. Listener diagnostics
@@ -30,11 +35,17 @@ timestamp is captured at the peer boundary, so delayed listener polling cannot
 turn an earlier close into a timeout; equality with the deadline is expired. Shipping QUIC
 is rejected by `validate_shipping_quic_policy`; it is not an alternate stream.
 
-`RecordHeaderV1` has version, kind, class, binding, sequence and plaintext size.
-Kinds are Request, Grant, Data, Ping and Pong. A bounded length prefix precedes
+`RecordHeaderV1` has version, kind, class, binding, sequence, canonical plaintext
+size and `zstd_len: u32` in that order. The Compact layout has seven one-byte
+length prefixes for fields of 1, 1, 1, 32, 8, 8 and 4 bytes. The fixed frame
+writer fills the transport prefix directly. The reader validates the Norito
+envelope, checksum and every field length before reading any values. The
+derived codec is the byte-for-byte oracle in tests.
+Kind codes 0 through 9 are Request, Grant, Data, Ping, Pong, RequestRun,
+GrantPair, Return, Tail and GrantRun respectively. A bounded length prefix precedes
 one canonical Norito header, authenticated verbatim as AEAD associated data.
-Data carries exactly one canonical peer/relay message; control carries an empty
-authenticated body. Directional authority binds network, complete connected
+Data represents exactly one canonical peer/relay message. Control carries an
+empty authenticated body. Directional authority binds network, complete connected
 PeerIds, session key identity, transport binding and geometry. Application
 class and Topic are separate owners:
 
@@ -64,6 +75,143 @@ application delivery. Failed tags fence the reader; they cannot release an
 unspent grant early. Every transferred guard remains with subscriber and final
 consumer work, including retained gossip and supervised proxy work.
 
+Each direction admits up to eight outstanding Requests per semantic class.
+Sequence numbers start at one, increase without gaps and stop before `u64::MAX`.
+The sender counts each message on admission and may send the following Requests
+while waiting for the first Grant. The window includes the Data record being
+flushed. Only the head can occupy the class's encoded writer partition. The
+other posts keep their original admission leases. The sender encodes the head
+directly behind the Data header and nonce slot in the final record buffer.
+An exact authenticated Grant permits in-place sealing. Successful flush
+acknowledges that post and releases the writer charge before the next encoding.
+
+The receiver grants a contiguous prefix in FIFO order. Each grant charges
+the canonical plaintext size plus the envelope allowance `E`. For a class
+with maximum plaintext `M`, the sum of unspent charges per stream is bounded
+by `M + E` for all high classes and BlockSync. For ordinary Low it is bounded
+by `max(M + E, floor(B / N))`, where `B` is the smallest Low class share of
+the source, scratch and dispatch byte pools and `N` is the configured source
+limit. Using the configured limit keeps the window stable as peers connect
+and disconnect. A maximum frame still fits an empty window. A roomy Low
+partition can admit several large frames without serializing their grants.
+
+Every grant still needs all physical reservations and a count slot. A
+smaller request cannot bypass a blocked predecessor. Only the exact head
+Data header advances the sequence. It transfers the reservations to the
+reader. An authenticated handback can release an unused successor without
+advancing the sequence. Source and dispatch leases on delivered messages
+survive through final consumption.
+Duplicate, skipped, mismatched and excess records fail the stream. All
+participants implement the same first-release window, geometry offer and
+record header.
+
+## Public transaction gossip
+
+Zero `zstd_len` selects the raw body. A nonzero value is valid only on Low
+Data for public `TxGossip`. For canonical frame length `L` from 4 KiB through
+1 MiB inclusive, it specifies exactly one ordinary, dictionary-free zstd frame
+of at most `floor(7L/8)` bytes before encryption. Its content size must equal
+`L`. Concatenation, trailing data and skippable frames are invalid. Each
+message is independent. Restricted gossip, DA proposals, consensus traffic,
+Connect and proxy traffic stay raw.
+
+The sender starts each stream at zstd level 1 with a 16 KiB minimum.
+It times one Low Request from scheduling until its exact authenticated
+Grant. The next Request scheduled after the measured Grant starts a new
+sample, even when older messages are still queued. Overlapping Requests
+cannot count the same wait twice. Scheduling and admission delay contribute
+to the interval. It guides compression and credit requests on this stream.
+
+| Consecutive Low grant waits on this stream | Minimum frame | zstd level |
+|---|---:|---|
+| Two of at least 20 ms | 4 KiB | 1 |
+| Two of at most 4 ms | 16 KiB | −1 from 64 KiB, otherwise 1 |
+| All other cases | 16 KiB | 1 |
+
+A single observation outside the active range restores the default.
+Short waits favor lower codec CPU cost on large frames and can increase
+wire bytes. The hint does not estimate available bandwidth. No extra probe
+is sent. The receiver checks the entire negotiated range independently.
+
+The sender samples four 1 KiB regions of the canonical frame. A 256-slot
+zero-initialized table counts repeats of 32-bit words. At least 32 matches
+trigger a compression attempt at the selected level. A failed estimate or insufficient
+savings leaves the original bytes intact. The estimate only saves CPU.
+Every receiver checks the actual bound independently.
+
+The Request, Grant, charged-byte window, Topic cap and all retention leases
+use `L`. Only the authenticated Data header declares a shorter body. The
+reader checks its extent against the exact head grant before reading the
+ciphertext. It verifies the tag before expansion, checks the public gossip
+cap and expands into the grant's aligned scratch. The raw and decoded Topic
+must both be public `TxGossip`. Inner Norito frames and signatures are
+unchanged. The sender's two-body charge covers the wire and temporary output
+buffers. The native codec also uses transient workspace during a synchronous
+one-shot call on the executing worker. No codec state survives a call.
+
+### Credit for a run of isolated messages
+
+The sender may request credit for the current message and up to three
+successors when two consecutive Low grant waits are both at most 1 ms
+or both at least 20 ms. The 1 ms threshold avoids extra control records
+and wakeups on fast local links. A pair of 2–4 ms waits can select faster
+compression without reserving extra credits. The current and previous
+Low posts must be public `TxGossip` with the same canonical length `L ≤ 16 KiB`.
+The sender must have no other Low post queued or flushing. A backlog that
+forms before scheduling restores an ordinary Request. No message waits for
+a partner. A cold stream starts with ordinary requests.
+
+RequestRun names sequence `s` and length `L` and requires at least two
+usable sequence numbers. The receiver checks the public gossip cap first.
+Grant, GrantPair and GrantRun authorize one, two and four consecutive
+records respectively, starting at `s`, all of length `L` and all strictly
+below `u64::MAX`. Only a matching RequestRun permits multiple grants.
+Every granted Data record must decode as public `TxGossip`, even after
+an ordinary Grant in response to RequestRun.
+
+The receiver funds `s` first. Only a sole Low request can grow into a pair
+and then a group of four. For a grant of `k` records, every record needs
+independent count, byte, scratch and dispatch reservations. The entire
+grant must fit the existing window. The combined optional charge satisfies
+`(k − 1)(L + E) ≤ floor((B − (M + E)) / N)`. This keeps one maximum frame
+of Low byte capacity outside the advances across all sources. If the
+fourth reservation fails, the third is released immediately. The receiver
+never waits for optional capacity.
+
+An isolated, matching successor may send Data directly. An actual Low
+request for an advanced sequence relinquishes all advances starting there,
+even while the grant is in flight or when the lengths match. Before a
+local Ping the sender returns any unused suffix with an exact Return naming
+its first sequence and length. Both operations commit the preceding records
+to FIFO delivery. A later request or Return cannot move the boundary back.
+Credit never expires by time. Closing the stream releases unspent grants
+and leaves delivered owners intact.
+
+### Idle tail marker
+
+On a delayed stream, after flushing a GrantPair or GrantRun Data record
+of at least 4 KiB, a sender with no backlog may send one empty authenticated
+Tail after 20 ms of write inactivity. A new post or another scheduled write
+cancels a pending marker. Data delivery and flush acknowledgement never
+wait for the timer. This gives TCP a later segment that can expose a
+missing final segment on a quiet connection. It also costs an extra record
+and can increase packet count.
+
+The marker is valid only as the very next record in that direction.
+Its binding, Low class, sequence and canonical length must match the
+preceding eligible Data. It carries no compressed bytes, grants no credit,
+advances no sequence, elicits no reply and provides no liveness evidence.
+A duplicate, an unsolicited marker or a marker after a single Grant fails.
+
+## Record processing and scheduling
+
+The default `p2p-accel` feature uses AWS-LC for the inner ChaCha20-Poly1305
+record, sharing one immutable cipher context across handles to a session.
+The provider selects its CPU kernel locally. The portable RustCrypto path uses
+the same 12-byte nonce, associated data and 16-byte tag. Both paths draw a fresh
+nonce when sealing and reject failed authentication before decoding. The feature
+changes neither the bytes negotiated by peers nor the requirement for TLS.
+
 The reader reserves space for the sealed body and its alignment padding only
 after matching the Data header to its grant. Each read appends the bytes received
 and stops at the current record boundary. A buffered record can complete in one
@@ -75,8 +223,8 @@ that class and directs its later messages through the same worker for the rest
 of the connection. Other classes can continue independently. Teardown joins
 the workers before closing the connection's delivery producer fence.
 
-Request/Grant/Ping/Pong use fixed, independently precharged transport cells,
-not application Control or Low grants. Remote Ping requests retain a two-token
+All transport controls, including run grants, returns and Tail, use fixed,
+independently precharged cells. Remote Ping requests retain a two-token
 burst and one-token refill per half idle interval. An exact authenticated Pong
 retires the sole outstanding local probe without spending remote Ping credit.
 Unknown, duplicate and substituted Pongs fail. Grant/control progress never waits

@@ -574,7 +574,7 @@ SELECT_SAFETY = """
 20 ((*_1).32: std::option::Option<safety::SafetyRecord>) = move _29; | _32 = copy ((*_1).20: u64); | _31 = LocalFault::KeyConflict { height: move _32 }; | _30 = Core::local_fault(copy _1, move _31) -> [return: bb22, unwind: bb36];
 26 _40 = copy _26; | ((*_1).31: std::option::Option<machine::Me>) = move _40; | _44 = copy _26; | _43 = std::option::Option::<Me>::filter::<{closure@crates/iroha_sumeragi/src/machine/round.rs:372:21: 372:25}>(move _44, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/round.rs:372:21: 372:25}) -> [return: bb27, unwind: bb36];
 27 _46 = &((*_1).6: std::vec::Vec<machine::LocalKey>); | _45 = {closure@crates/iroha_sumeragi/src/machine/round.rs:373:23: 373:27} { self: move _46 }; | _42 = std::option::Option::<Me>::and_then::<&machine::LocalKey, {closure@crates/iroha_sumeragi/src/machine/round.rs:373:23: 373:27}>(move _43, move _45) -> [return: bb28, unwind: bb36];
-28 _41 = std::option::Option::<&machine::LocalKey>::map::<PublicKey, {closure@crates/iroha_sumeragi/src/machine/round.rs:374:18: 374:23}>(move _42, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/round.rs:374:18: 374:23}) -> [return: bb29, unwind: bb36];
+28 _41 = std::option::Option::<&machine::LocalKey>::map::<types::PublicKey, {closure@crates/iroha_sumeragi/src/machine/round.rs:374:18: 374:23}>(move _42, const ZeroSized: {closure@crates/iroha_sumeragi/src/machine/round.rs:374:18: 374:23}) -> [return: bb29, unwind: bb36];
 30 drop(((*_1).32: std::option::Option<safety::SafetyRecord>)) -> [return: bb31, unwind: bb32];
 31 ((*_1).32: std::option::Option<safety::SafetyRecord>) = move _47; | drop(_9) -> [return: bb33, unwind: bb37];
 """
@@ -618,7 +618,7 @@ def fresh_entry(mir):
     require(stores == [20, 21, 31, 32] and blocks[21][0] and blocks[32][0], "select_keys safety stores")
     mapped = [r for r in blocks[40][1] if r.startswith("_47 = ")]
     require(len(mapped) == 1 and re.fullmatch(
-        r"_47 = std::option::Option::<PublicKey>::map::<SafetyRecord, (\{closure@[^}]+\})>\(copy _41, move _48\) "
+        r"_47 = std::option::Option::<types::PublicKey>::map::<SafetyRecord, (\{closure@[^}]+\})>\(copy _41, move _48\) "
         r"-> \[return: bb30, unwind: bb36\];", mapped[0]), "select_keys record map")
     closure = re.search(r"\{closure@[^}]+\}", mapped[0])[0]
     owner = [t for t, (locals_, _, _) in graph(mir).items() if t.startswith("select_keys::{closure#")

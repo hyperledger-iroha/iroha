@@ -15,7 +15,18 @@ fn maximum_query_committee_layout_matches_original_constructor_and_inherited_ref
         .collect();
     let members = tests::query_members(&pairs);
     let demand = query_committee_allocation_bytes(&members).unwrap();
-    assert_eq!(maximum_query_committee_allocation_bytes(), Some(demand));
+    let pq_pairs = (0..iroha_data_model::sumeragi::epoch::MAX_VALIDATORS)
+        .map(|index| {
+            KeyPair::try_from_seed(vec![u8::try_from(index + 1).unwrap(); 32], Algorithm::MlDsa)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let pq_members = tests::query_members(&pq_pairs);
+    let detached_demand = query_committee_allocation_bytes(&pq_members).unwrap();
+    assert_eq!(
+        maximum_query_committee_allocation_bytes(),
+        Some(demand.max(detached_demand))
+    );
     let mut admitted = 0;
     let crypto = BlsCrypto::for_query_committee(&members, &mut |bytes| {
         admitted += bytes;

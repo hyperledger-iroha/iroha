@@ -9,7 +9,7 @@
 
 use super::{StateBlock, StateTransaction};
 use crate::smartcontracts::isi::triggers::set::SetReadOnly;
-use iroha_crypto::{Hash, HashOf, MerkleTree};
+use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     block::{
         BlockHeader, SignedBlock,
@@ -18,29 +18,9 @@ use iroha_data_model::{
     events::TriggeringEventType,
     isi::error::{InstructionExecutionError, InvalidParameterError},
     parameter::{BlockParameter, ExecutionOutputPolicyV1, Parameter},
-    transaction::signed::TransactionEntrypoint,
     trigger::TriggerId,
 };
 use mv::storage::StorageReadOnly;
-
-/// Validate the whole proposal now. Read its network root at the caller's
-/// original comparison point so a short-circuited check charges no extra work.
-fn checked_proposal_input_root(
-    block: &SignedBlock,
-) -> Result<impl FnOnce() -> Option<Hash> + '_, String> {
-    block.validate_proposal_commitments()?;
-    Ok(move || {
-        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
-            return MerkleTree::root_from_typed_leaves(
-                block.network_entrypoints().map(TransactionEntrypoint::hash),
-            )
-            .map(Hash::from);
-        }
-        // Proposal validation checked this root against the same immutable
-        // external entrypoint slice that supplies every network input.
-        block.header().merkle_root().map(Hash::from)
-    })
-}
 
 fn registered_count(
     baseline: usize,
@@ -159,6 +139,8 @@ pub(super) enum ExecutionOutputPlanState {
 mod attempt;
 #[path = "output_producer.rs"]
 mod producer;
+#[path = "output_source.rs"]
+mod source;
 pub use attempt::ExecutionOutputAttemptError;
 pub(crate) use producer::VerifiedExecutionOutput;
 pub use producer::{ExecutionOutputSealError, ExecutionOutputSealMetadata};
@@ -167,6 +149,7 @@ pub use producer::{
     TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
     TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
 };
+use source::ExecutionSource;
 
 impl StateBlock<'_> {
     /// Capture once; an invalid restored policy is retained as an explicit refusal.
@@ -277,10 +260,10 @@ impl StateBlock<'_> {
         if block.header() != self._curr_block {
             return Err("ordinary output plan differs from its applying source".into());
         }
-        let checked_root = checked_proposal_input_root(block)?;
+        let source = ExecutionSource::checked(block)?;
         let count = u32::try_from(block.network_entrypoint_count())
             .map_err(|_| "Network input count exceeds u32")?;
-        self.reserve_execution_outputs(count, checked_root())
+        self.reserve_execution_outputs(count, source.input_root())
     }
 
     #[cfg(test)]

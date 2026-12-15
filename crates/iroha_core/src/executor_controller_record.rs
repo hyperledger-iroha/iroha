@@ -556,7 +556,8 @@ impl<'world, W: WorldReadOnly> QuotedRecords<'world, W> {
 /// quotes `0`, since such a transaction is refused before it is charged.
 fn quoted_authority_record_gas(world: &impl WorldReadOnly, subject: FeeQuoteSubject<'_>) -> u64 {
     let controller = match subject {
-        FeeQuoteSubject::Signed(transaction) => {
+        FeeQuoteSubject::Signed(transaction)
+        | FeeQuoteSubject::Execution(&super::ExecutionFeeInput { transaction, .. }) => {
             let Ok(witness) = transaction.bound_authority_witness() else {
                 return 0;
             };

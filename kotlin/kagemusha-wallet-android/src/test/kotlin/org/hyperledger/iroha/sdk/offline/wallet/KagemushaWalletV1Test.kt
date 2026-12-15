@@ -104,16 +104,19 @@ class KagemushaWalletV1Test {
         assertFailsWith<KagemushaWalletExceptionV1> { KagemushaWalletCallV1(16, -1, 0, 0, 0, 0, byteArrayOf()) }
         assertFailsWith<KagemushaWalletExceptionV1> { KagemushaWalletCallV1(16, -1, 0, 1, 1, 0, byteArrayOf()) }
     }
-    @Test fun `native API contains only opaque state machine calls`() {
+    @Test fun `native API contains only opaque state machine calls and metadata`() {
         val type = JvmApiInventory.read(KagemushaWalletNativeV1::class.java)
         val nativeMethods = type.methods.filter { it.isNative }
         assertEquals(setOf(
-            "revision", "openBeginWithAccountKey", "openFinishWithAccountKey", "openCancel", "close", "activity", "call",
+            "revision", "finalityBounds", "openBeginWithAccountKey", "openFinishWithAccountKey", "openCancel", "close", "activity", "call",
             "snapshot", "execute", "setup", "enrollmentWithAccountKey", "enrollmentRefusal", "review",
             "executeReviewed", "discardReview", "beginExchange", "endExchange",
             "suffixUnloadStatus", "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload",
             "suffixUnloadInstruction", "suffixUnloadAttemptOutcome", "suffixUnloadIngestFinality", "suffixUnloadSignedWire",
         ), nativeMethods.map { it.name }.toSet())
+        val bounds = nativeMethods.single { it.name == "finalityBounds" }
+        assertTrue(bounds.isStatic)
+        assertEquals("()J", bounds.descriptor)
         // The account key follows the account at begin and precedes the signature at finish.
         assertEquals(listOf("J", "[B", "[B", "[B", "[B", "[B"),
             nativeMethods.single { it.name == "openBeginWithAccountKey" }.parameterTypes)

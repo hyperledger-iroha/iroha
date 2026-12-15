@@ -110,6 +110,8 @@ tasks.test {
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("crates/iroha_aigis/tests/fixtures/empty-context.bin"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/multisig_wire_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/id_commitment_vectors.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/id_commitment_qr_vectors.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/sdk/payment_qr_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/multisig/instruction_batch_hash_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/sumeragi/native_status_v1.tsv"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/sumeragi/native_lanes_v1.tsv"))
@@ -243,4 +245,13 @@ tasks.register<JavaExec>("confidentialRedemptionExample") {
     val nativeDirectory = providers.environmentVariable("IROHA_NATIVE_LIBRARY_PATH")
         .orElse(rootProject.projectDir.parentFile.resolve("target/debug").absolutePath)
     systemProperty("java.library.path", nativeDirectory.get())
+}
+
+// Explicit local replay of public proof artifacts. No fixture is bundled with the SDK.
+tasks.register<JavaExec>("replaySpartanPqExchange") {
+    description = "Verify the signed_spartan_exchange export supplied through --args."
+    group = "verification"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("org.hyperledger.iroha.sdk.offline.SpartanPqExchangeReplay")
 }

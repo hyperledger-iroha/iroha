@@ -1231,18 +1231,18 @@ pub mod isi {
             ));
         }
         match algo {
-            Algorithm::BlsNormal => {
+            Algorithm::BlsNormal | Algorithm::MlDsa => {
                 let Some(pop) = record.pop.as_deref() else {
                     return Err(InstructionExecutionError::InvalidParameter(
                         InvalidParameterError::SmartContract(
-                            "BLS proof-of-possession required for consensus key".into(),
+                            "proof-of-possession required for consensus key".into(),
                         ),
                     ));
                 };
-                if let Err(err) = iroha_crypto::bls_normal_pop_verify(&record.public_key, pop) {
+                if let Err(err) = iroha_crypto::consensus_pop_verify(&record.public_key, pop) {
                     return Err(InstructionExecutionError::InvalidParameter(
                         InvalidParameterError::SmartContract(format!(
-                            "invalid BLS proof-of-possession: {err}"
+                            "invalid consensus proof-of-possession: {err}"
                         )),
                     ));
                 }
@@ -1251,14 +1251,14 @@ pub mod isi {
                 let Some(pop) = record.pop.as_deref() else {
                     return Err(InstructionExecutionError::InvalidParameter(
                         InvalidParameterError::SmartContract(
-                            "BLS proof-of-possession required for consensus key".into(),
+                            "proof-of-possession required for consensus key".into(),
                         ),
                     ));
                 };
                 if let Err(err) = iroha_crypto::bls_small_pop_verify(&record.public_key, pop) {
                     return Err(InstructionExecutionError::InvalidParameter(
                         InvalidParameterError::SmartContract(format!(
-                            "invalid BLS proof-of-possession: {err}"
+                            "invalid consensus proof-of-possession: {err}"
                         )),
                     ));
                 }
@@ -5824,16 +5824,34 @@ pub mod isi {
         contract_address: &iroha_data_model::smart_contract::ContractAddress,
         new_binding: Option<crate::smartcontracts::code::ContractSubjectBinding>,
     ) -> Result<AccountId, Error> {
-        let contract_subject = if let Some(binding) = state_transaction
+        let retained = crate::smartcontracts::code::fetch_contract_lifecycle_binding(
+            &state_transaction.world,
+            contract_address,
+        )
+        .map_err(|message| InstructionExecutionError::InvariantViolation(message.into()))?;
+        if retained.is_some() && new_binding.is_some() {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!(
+                    "new deployment cannot reuse the retained binding for `{contract_address}`"
+                )
+                .into(),
+            ));
+        }
+        let contract_subject = contract_address.subject_id();
+        let reverse = state_transaction
             .world
-            .contract_subject_bindings
-            .get(contract_address)
+            .contract_subject_addresses
+            .get(&contract_subject);
+        if let Some(existing) = reverse
+            && existing != contract_address
         {
-            binding
-                .validate_for(contract_address)
-                .map_err(|message| InstructionExecutionError::InvariantViolation(message.into()))?;
-            binding.subject.clone()
-        } else {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!("contract subject `{contract_subject}` is already bound to `{existing}`")
+                    .into(),
+            ));
+        }
+        let pin_address = reverse.is_none();
+        if retained.is_none() {
             let binding = new_binding.ok_or_else(|| {
                 InstructionExecutionError::InvariantViolation(
                     format!(
@@ -5845,37 +5863,23 @@ pub mod isi {
             binding
                 .validate_for(contract_address)
                 .map_err(|message| InstructionExecutionError::InvariantViolation(message.into()))?;
-            let subject = binding.subject.clone();
+            // The contract lifecycle owns this protocol ID. Never route a
+            // deployment through the public Register<Account> instruction.
+            crate::smartcontracts::isi::domain::isi::create_contract_subject(
+                authority,
+                state_transaction,
+                contract_address,
+            )?;
             state_transaction
                 .world
                 .contract_subject_bindings
                 .insert(contract_address.clone(), binding);
-            subject
-        };
-        if state_transaction.world.account(&contract_subject).is_err() {
-            Register::account(Account::new(contract_subject.clone()))
-                .execute(authority, state_transaction)?;
         }
-        match state_transaction
-            .world
-            .contract_subject_addresses
-            .get(&contract_subject)
-        {
-            Some(existing) if existing != contract_address => {
-                return Err(InstructionExecutionError::InvariantViolation(
-                    format!(
-                        "contract subject `{contract_subject}` is already bound to `{existing}`"
-                    )
-                    .into(),
-                ));
-            }
-            Some(_) => {}
-            None => {
-                state_transaction
-                    .world
-                    .contract_subject_addresses
-                    .insert(contract_subject.clone(), contract_address.clone());
-            }
+        if pin_address {
+            state_transaction
+                .world
+                .contract_subject_addresses
+                .insert(contract_subject.clone(), contract_address.clone());
         }
         Ok(contract_subject)
     }
@@ -8257,11 +8261,10 @@ pub mod isi {
                 ));
             }
             let mut code = Vec::new();
-            code.try_reserve_exact(total_size_usize).map_err(|error| {
-                invalid_smart_contract_parameter(format!(
-                    "unable to reserve contract artifact buffer: {error}"
-                ))
-            })?;
+            // `validate_contract_upload_descriptor` bounded the size by the committed cap.
+            state_transaction
+                .world
+                .reserve_for_execution(&mut code, total_size_usize)?;
             for chunk_index in 0..chunk_count {
                 let chunk_key =
                     SmartContractCodeUploadChunkKey::new(upload_key.clone(), chunk_index);
@@ -14653,8 +14656,10 @@ pub mod isi {
         instruction_name: &'static str,
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<Option<ConsensusKeyRecord>, Error> {
-        // Every lane-consensus identity must support BLS batching.
-        if state_transaction.pipeline.signature_batch_max_bls == 0 {
+        // Only BLS committees need BLS batching.
+        if crate::crypto_util::is_bls_normal_public_key(peer_id.public_key())
+            && state_transaction.pipeline.signature_batch_max_bls == 0
+        {
             iroha_logger::error!(
                 peer = %peer_id,
                 cap = state_transaction.pipeline.signature_batch_max_bls,
@@ -14667,26 +14672,29 @@ pub mod isi {
                 ),
             ));
         }
-        if !crate::crypto_util::is_bls_normal_public_key(peer_id.public_key()) {
+        if !matches!(
+            peer_id.public_key().try_algorithm(),
+            Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+        ) {
             crate::status::record_peer_key_policy_reject(
                 PeerKeyPolicyRejectReason::DisallowedAlgorithm,
             );
             return Err(InstructionExecutionError::InvalidParameter(
                 InvalidParameterError::SmartContract(
-                    "peer public_key must use BLS-Normal (BLS-Small unsupported for peers)".into(),
+                    "peer public_key must use ML-DSA-65 or BLS-Normal".into(),
                 ),
             ));
         }
-        if let Err(err) = iroha_crypto::bls_normal_pop_verify(peer_id.public_key(), &pop) {
+        if let Err(err) = iroha_crypto::consensus_pop_verify(peer_id.public_key(), &pop) {
             iroha_logger::error!(
                 %peer_id,
                 ?err,
                 instruction = instruction_name,
-                "peer registration rejected: invalid BLS PoP"
+                "peer registration rejected: invalid consensus PoP"
             );
             return Err(InstructionExecutionError::InvalidParameter(
                 InvalidParameterError::SmartContract(format!(
-                    "invalid BLS proof-of-possession: {err}"
+                    "invalid consensus proof-of-possession: {err}"
                 )),
             ));
         }
@@ -14840,7 +14848,7 @@ pub mod isi {
         upsert_consensus_key(world, &record.id, record.clone());
         world.emit_events(Some(PeerEvent::Added(peer_id)));
     }
-    /// Register a global-voter peer (BLS-normal with `PoP`).
+    /// Register a global-voter peer (consensus key with `PoP`).
     impl Execute for iroha_data_model::isi::register::RegisterPeerWithPop {
         #[metrics(+"register_peer")]
         fn execute(
@@ -18185,11 +18193,13 @@ pub mod isi {
                 }
                 // A root commits only runtime policies its lifecycle can read (§6, §7.1): the
                 // change-set notice, the change-set provenance and the emergency panel.
-                if custom.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id()
-                    && state_transaction.world.runtime_child_admin_state.get().is_some()
+                if (custom.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                    && crate::runtime::lifecycle_activation::private_swap_founded(&state_transaction.world))
+                    || (custom.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id()
+                    && state_transaction.world.runtime_child_admin_state.get().is_some())
                 {
-                    let original = state_transaction.genesis_child_runtime.ok_or_else(|| {
-                        invalid_smart_contract_parameter("the signed child foundation is immutable after genesis")
+                    let original = state_transaction.genesis_runtime_foundation.ok_or_else(|| {
+                        invalid_smart_contract_parameter("the signed runtime foundation is immutable after genesis")
                     })?;
                     original.require_parameter(state_transaction, custom)
                         .map_err(invalid_smart_contract_parameter)?;
@@ -24261,6 +24271,7 @@ AccountEvent::PermissionRemoved(change))
         include!("world_parliament_attempt_cadence_tests.rs");
         include!("world_sccp_governance_tests.rs");
         include!("world_permission_association_tests.rs");
+        include!("world_consensus_key_writes.rs");
         world_test!(set_parameter_rejects_malformed_governed_gas_rates_but_accepts_zero_rate {
             use iroha_data_model::parameter::{CustomParameter, CustomParameterId};
             blank_test_state_transaction!(checked state, block, stx);
@@ -35637,6 +35648,56 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             endorsement
         }
         include!("world_public_artifact_tests.rs");
+        world_test!(upload_finalization_allocator_refusal_preserves_staging_for_retry {
+            component_test_state_transaction!(state, block, seed);
+            Register::account(Account::new(ALICE_ID.clone()))
+                .expect_execute(&ALICE_ID, &mut seed, "register upload owner");
+            let (artifact, manifest) = minimal_contract_artifact();
+            let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::new(
+                DataSpaceId::UNIVERSAL,
+                manifest.code_hash.expect("artifact code hash"),
+            );
+            let total_size = u64::try_from(artifact.len()).expect("artifact fits in one chunk");
+            let upload_key = SmartContractCodeUploadKey::new(ALICE_ID.clone(), artifact_id);
+            let chunk_key = SmartContractCodeUploadChunkKey::new(upload_key.clone(), 0);
+            scode::UploadSmartContractCodeChunk {
+                artifact_id,
+                total_size,
+                chunk_index: 0,
+                chunk_count: 1,
+                chunk: artifact.clone(),
+            }.expect_execute(&ALICE_ID, &mut seed, "stage valid artifact");
+            seed.apply();
+
+            let finalize = scode::FinalizeSmartContractCodeUpload {
+                artifact_id,
+                total_size,
+                chunk_count: 1,
+            };
+            {
+                let mut refused = block.transaction();
+                let events = refused.world.internal_event_buf.clone();
+                let descriptor = refused.world.contract_code_uploads.get(&upload_key).copied()
+                    .expect("staged descriptor");
+                crate::execution_attempt::with_refused_execution_reservations(|| {
+                    finalize.clone().execute(&ALICE_ID, &mut refused)
+                }).expect_err("the reassembly cannot complete until memory is available");
+                assert_eq!(
+                    refused.ensure_execution_ready().expect_err("retry owner").reason(),
+                    ::ivm::error::ExecutionDeferral::AllocationUnavailable,
+                );
+                assert_eq!(refused.world.internal_event_buf, events);
+                assert_eq!(refused.world.contract_code_uploads.get(&upload_key), Some(&descriptor));
+                assert_eq!(refused.world.contract_code_upload_chunks.get(&chunk_key), Some(&artifact));
+                assert!(refused.world.contract_code.get(&artifact_id).is_none());
+            }
+            let mut retry = block.transaction();
+            finalize.expect_execute(&ALICE_ID, &mut retry, "retry the same staged artifact");
+            assert!(!retry.is_execution_deferred());
+            assert_eq!(retry.world.contract_code.get(&artifact_id), Some(&artifact));
+            assert!(retry.world.contract_code_uploads.get(&upload_key).is_none());
+            assert!(retry.world.contract_code_upload_chunks.get(&chunk_key).is_none());
+        });
         world_test!(native_upload_finalization_enforces_live_cycle_ceiling_and_retains_staging {
             component_test_state_transaction!(state, block, stx);
             Register::account(Account::new(ALICE_ID.clone()))

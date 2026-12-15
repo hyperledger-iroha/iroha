@@ -236,6 +236,7 @@ TEST_INVENTORY = {'crates/iroha_data_model/src/soracloud/tests/proof_schemas.rs'
                                              'compiled_private_cache_contract_follows_the_route_catalog',
                                              'operator_credential_management_contract_is_closed_and_two_factor',
                                              'musubi_provider_bundle_attestation_and_exact_release_contract_is_static',
+                                             'transaction_admission_deferral_is_documented_on_admitting_routes',
                                              'openapi_uint64_bounds_keep_exact_integer_tokens_recursively',
                                              'asset_movement_feed_documents_rows_kinds_and_freshness',
                                              'multisig_proposal_reads_return_approval_times_only_when_asked',
@@ -403,7 +404,7 @@ TEST_INVENTORY = {'crates/iroha_data_model/src/soracloud/tests/proof_schemas.rs'
                                                                                 'secret_byte_cleanup_accounting_is_isolated_between_threads')}
 ATTRIBUTE_SIGNATURE = {'crates/iroha_data_model/src/soracloud/tests/proof_schemas.rs': 'd8bb84caecce3d9dc46322b7fba4c6510a53df96d4ad7ca6f45df4d8d218c471',
  'crates/iroha_torii/src/openapi.rs': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
- 'crates/iroha_torii/src/openapi/tests.rs': 'c0c9f091ebba3067f9f8c1228cdbc1c370b8fac652c966704d99f77ce4d2efff',
+ 'crates/iroha_torii/src/openapi/tests.rs': '55a80eb96df7dc0cbd3b087938f4dfc40d54b082a04a116e99f95d1d3a410248',
  'crates/iroha_torii/src/openapi/tests/catalog_and_contracts.rs': 'c417625754c67ed6d7a18bf79845677da7f880a248f93740e8262c67ba6d2fb7',
  'crates/iroha_torii/src/openapi/tests/diagnostics_schemas.rs': 'e9c818b7a47d03eeafa5846b96838acaca60a99594e6b125d8bc564f7d1e5d1a',
  'crates/iroha_torii/src/openapi/tests/fee_quote_contract.rs': '32dc22a816d915f8cc2dd33fc257a38306ba0061f330594d4287a45ddc604ad6',

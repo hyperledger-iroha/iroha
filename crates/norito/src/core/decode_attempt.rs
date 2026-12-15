@@ -398,11 +398,16 @@ pub(super) fn layers_in_order<'a>(
                 .map_or(0, |observer| observer.protocol_start.min(layers.len()))
         })
     };
-    layers
-        .iter()
-        .enumerate()
-        .skip(split)
-        .chain(layers.iter().enumerate().take(split))
+    // Rotate indices before resolving the layers. Each counter is looked
+    // up exactly once, including when the cached view is too small.
+    (split..layers.len()).chain(0..split).map(move |index| {
+        (
+            index,
+            layers
+                .get(index)
+                .expect("index from the active scope chain"),
+        )
+    })
 }
 
 /// Report the refusal of a budget walk whose layer at `refused` refused.

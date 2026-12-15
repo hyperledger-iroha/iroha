@@ -86,6 +86,10 @@ CONSTANTS = {
     "pacemaker::FRAME_OVERHEAD": "FRAME_OVERHEAD",
     **{"types::" + n: n for n in ("MAX_COMMITTEE_SIZE", "MAX_PUBLIC_KEY_LEN")},
     "types::control_witness::MAX_CONTROL_WITNESS_BYTES": "MAX_CONTROL_WITNESS_BYTES",
+    "availability::artifact::MAX_AVAILABILITY_FRAME_BYTES": "MAX_AVAILABILITY_FRAME_BYTES",
+    **{"types::signatures::" + n: n for n in (
+        "ML_DSA_SIGNATURE_LEN", "MAX_ML_DSA_SIGNATURES", "MAX_SIGNATURE_BUNDLE_BYTES",
+    )},
     **{"availability::" + n: n for n in ("MAX_DA_CHUNK_SIZE_BYTES", "MAX_DA_DATA_SHARDS",
         "MAX_DA_PARITY_SHARDS", "MAX_DA_PAYLOAD_SIZE_BYTES", "MAX_DA_PAYLOAD_SIZE",
         "MAX_DA_ENCODED_PAYLOAD_BYTES", "MAX_DA_CHUNK_COUNT")},

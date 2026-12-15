@@ -150,7 +150,6 @@ def _atomicity_evidence(peer_index: int, participants: int) -> bytes:
         "replay_markers",
         "receipts",
         "abort_markers",
-        "staged_pool_heads",
         "staged_nullifiers",
         "staged_output_commitments",
         "replicated_staged_locks",
@@ -158,14 +157,13 @@ def _atomicity_evidence(peer_index: int, participants: int) -> bytes:
     )
     baseline = {name: 0 for name in count_names}
     prepared = dict(baseline)
-    prepared["replicated_staged_locks"] = 1 + participants * 9
+    prepared["replicated_staged_locks"] = 1 + participants * 8
     if peer_index >= MODULE.GLOBAL_VALIDATORS:
         prepared.update(
             {
-                "staged_pool_heads": 1,
                 "staged_nullifiers": 2,
                 "staged_output_commitments": 3,
-                "staged_locks": 6,
+                "staged_locks": 5,
             }
         )
     final = dict(baseline)
@@ -1042,14 +1040,13 @@ def _state_counts(
             }
         )
     if replicated_staged:
-        counts["replicated_staged_locks"] = 1 + participants * 9
+        counts["replicated_staged_locks"] = 1 + participants * 8
     if local_staged:
         counts.update(
             {
-                "staged_pool_heads": 1,
                 "staged_nullifiers": 2,
                 "staged_output_commitments": 3,
-                "staged_locks": 6,
+                "staged_locks": 5,
             }
         )
     return counts
@@ -2212,7 +2209,6 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             )
             incomplete_counts.update(
                 {
-                    "staged_pool_heads": 0,
                     "staged_nullifiers": 0,
                     "staged_output_commitments": 0,
                     "staged_locks": 0,
@@ -2907,7 +2903,6 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             registered = missing_local["registered"]
             registered["counts"].update(
                 {
-                    "staged_pool_heads": 0,
                     "staged_nullifiers": 0,
                     "staged_output_commitments": 0,
                     "staged_locks": 0,
@@ -2964,10 +2959,9 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
             final = terminal_staged["observations"][-1]
             final["counts"].update(
                 {
-                    "staged_pool_heads": 1,
                     "staged_nullifiers": 2,
                     "staged_output_commitments": 3,
-                    "staged_locks": 6,
+                    "staged_locks": 5,
                 }
             )
             final["staged_lock_commitment"] = _iroha_hash_literal("4" * 64)
@@ -2985,7 +2979,7 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
 
             terminal_replicated = json.loads(valid_source)
             final = terminal_replicated["observations"][-1]
-            final["counts"]["replicated_staged_locks"] = 1 + 3 * 9
+            final["counts"]["replicated_staged_locks"] = 1 + 3 * 8
             final["replicated_staged_lock_commitment"] = _iroha_hash_literal(
                 "6" * 64
             )

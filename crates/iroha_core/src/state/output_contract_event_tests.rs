@@ -2,6 +2,7 @@
 
 use super::*;
 use iroha_data_model::{
+    IntoKeyValue,
     events::pipeline::{BlockEventFilter, BlockStatus},
     smart_contract::{ContractAddress, ContractArtifactId},
     transaction::executable::ContractInvocation,
@@ -20,9 +21,13 @@ fn install(state: &State, source: &str) -> (ContractAddress, Hash) {
             .with_active_code_hash(hash);
     let (mut setup, _recording) = output_fixture_setup(state);
     let mut tx = setup.transaction_for_callback_testing();
-    Register::account(Account::new(binding.subject.clone()))
-        .execute(&ALICE_ID, &mut tx)
-        .unwrap();
+    // This fixture seeds an existing direct deployment. Its address owns a
+    // controllerless protocol account (specs/account_id_commitment.md §7.3).
+    let (subject, value) = Account::new(binding.subject.clone())
+        .build(&ALICE_ID)
+        .into_key_value();
+    assert!(tx.world.accounts.insert(subject, value).is_none());
+    assert!(tx.world.account_controller(&binding.subject).is_none());
     let artifact = ContractArtifactId::new(DataSpaceId::UNIVERSAL, hash);
     tx.world.contract_code.insert(artifact, code);
     tx.world.contract_manifests.insert(artifact, manifest);

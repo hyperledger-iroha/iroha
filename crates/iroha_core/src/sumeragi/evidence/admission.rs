@@ -51,7 +51,7 @@ fn native_replay_record<'a>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OriginalSigner {
     signer: u32,
-    key: [u8; 48],
+    key: (usize, [u8; iroha_sumeragi::types::MAX_PUBLIC_KEY_LEN]),
     lane_stake: Option<SumeragiLaneStakeBinding>,
 }
 impl OriginalSigner {
@@ -61,14 +61,20 @@ impl OriginalSigner {
             .public_key()
             .borrowed_parts()
             .map_err(|_| invalid("retained signer key is malformed"))?;
-        if algorithm != iroha_crypto::Algorithm::BlsNormal {
-            return Err(invalid(
-                "retained signer is outside the native BLS committee",
-            ));
+        let expected = match algorithm {
+            iroha_crypto::Algorithm::BlsNormal => iroha_crypto::bls::consensus::PUBLIC_KEY_LEN,
+            iroha_crypto::Algorithm::MlDsa => iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES,
+            _ => {
+                return Err(invalid(
+                    "retained signer has an unsupported native identity",
+                ));
+            }
+        };
+        if bytes.len() != expected {
+            return Err(invalid("retained signer key has invalid geometry"));
         }
-        let key = bytes
-            .try_into()
-            .map_err(|_| invalid("retained signer key has invalid geometry"))?;
+        let mut key = (expected, [0; iroha_sumeragi::types::MAX_PUBLIC_KEY_LEN]);
+        key.1[..expected].copy_from_slice(bytes);
         Ok(Self {
             signer: offender.signer,
             key,

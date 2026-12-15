@@ -17,15 +17,52 @@ public sealed class PetalStreamTests
             expected += (uint)PetalStream.AtomsInFrame((ushort)frame);
         }
 
-        Assert.Equal(20, PetalStream.AtomsInFrame(0));
-        Assert.Equal(21, PetalStream.AtomsInFrame(1));
+        Assert.Equal(19, PetalStream.AtomsInFrame(0));
+        Assert.Equal(20, PetalStream.AtomsInFrame(1));
         Assert.Equal(PetalStream.FirstAtomId(4), PetalStream.LaneFirstId(PetalLane.F0, 4));
         Assert.Equal(PetalStream.FirstAtomId(5) + 15, PetalStream.LaneFirstId(PetalLane.F3, 5));
-        Assert.Equal(PetalStream.FirstAtomId(5) + 20, PetalStream.LaneFirstId(PetalLane.D, 5));
+        Assert.Equal(PetalStream.FirstAtomId(5) + 19, PetalStream.LaneFirstId(PetalLane.D, 5));
         // on a beacon frame lane D carries no atom, so the next frame starts right after F3
         Assert.Equal(PetalStream.LaneFirstId(PetalLane.F3, 4) + PetalLanes.FieldAtoms, PetalStream.FirstAtomId(5));
         // the frame counter wraps on a beacon frame, so ids repeat cleanly
         Assert.True(PetalStream.IsBeaconFrame(0) && 65_536 % PetalStream.BeaconInterval == 0);
+    }
+
+    [Fact]
+    public void RotatingBeaconBindsLaneAndFrameAndSuppressesDuplicateSwitches()
+    {
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_182, 11), 3);
+        Assert.Equal(208, encoder.RecommendedLoopFrames);
+        var receiver = new PetalStreamAssembler(new PetalAssemblerLimits { MaxPendingAtoms = 0 });
+        var old = new PetalStreamEncoder(PetalTestSupport.Payload(64, 8), 1);
+        PetalTestSupport.FeedFrame(receiver, old, 0, PetalLane.D);
+        var frame = encoder.LaneData(0);
+        var field = frame.Fields[3];
+        var packet = PetalStream.ParseAtomLane(PetalLane.F3, field);
+        Assert.NotNull(packet);
+        Assert.Equal(4, packet.Atoms.Count);
+        Assert.Equal(encoder.Meta, packet.Beacon?.Meta);
+        receiver.PushDLane(PetalStream.ParseDLane(frame.D)!);
+        receiver.PushAtoms(packet);
+        receiver.PushAtoms(packet);
+        Assert.Equal(old.Meta, receiver.Progress.Meta);
+        receiver.PushAtoms(PetalStream.ParseAtomLane(PetalLane.F2, encoder.LaneData(1).Fields[2])!);
+        Assert.Equal(encoder.Meta, receiver.Progress.Meta);
+        Assert.Equal(4, receiver.Progress.Rank);
+        foreach (var i in Enumerable.Range(field.Length - 16, 16).Prepend(1).Prepend(0))
+        {
+            var bad = (byte[])field.Clone();
+            bad[i] ^= 1;
+            Assert.Null(PetalStream.ParseAtomLane(PetalLane.F3, bad));
+        }
+
+        frame.D.AsSpan(3).CopyTo(field.AsSpan(field.Length - 16));
+        Assert.Null(PetalStream.ParseAtomLane(PetalLane.F3, field));
+        for (ushort offset = 0; offset < 4; offset++)
+        {
+            var sectors = Enumerable.Range(0, 4).Select(i => PetalStream.FieldBeaconSector((ushort)(offset + i * 4)));
+            Assert.Equal(new[] { 0, 1, 2, 3 }, sectors.Order());
+        }
     }
 
     [Fact]
@@ -45,14 +82,13 @@ public sealed class PetalStreamTests
     }
 
     [Fact]
-    public void AnySingleLaneIsEnoughGivenABeacon()
+    public void AnySingleLaneAcquiresItsOwnBeacon()
     {
         var data = PetalTestSupport.Payload(400, 22);
         var encoder = new PetalStreamEncoder(data, 1);
         foreach (var lane in AllLanes)
         {
             var assembler = new PetalStreamAssembler();
-            PetalTestSupport.FeedFrame(assembler, encoder, 0, PetalLane.D);
             for (var frame = 0; frame < 400; frame++)
             {
                 PetalTestSupport.FeedFrame(assembler, encoder, (ushort)frame, lane);
@@ -72,9 +108,12 @@ public sealed class PetalStreamTests
         var data = PetalTestSupport.Payload(300, 23);
         var encoder = new PetalStreamEncoder(data, 1);
         var assembler = new PetalStreamAssembler();
-        // frames 1..: no beacon among them until frame 4
+        // Hide each rotating beacon until the ring beacon in frame 4.
         for (var frame = 1; frame < 4; frame++)
-            PetalTestSupport.FeedFrame(assembler, encoder, (ushort)frame, AllLanes);
+        {
+            var hidden = PetalLanes.Field(PetalStream.FieldBeaconSector((ushort)frame));
+            PetalTestSupport.FeedFrame(assembler, encoder, (ushort)frame, AllLanes.Where(lane => lane != hidden).ToArray());
+        }
         Assert.Null(assembler.Progress.Meta);
         for (var frame = 4; frame < encoder.SystematicFrames + 4; frame++)
             PetalTestSupport.FeedFrame(assembler, encoder, (ushort)frame, AllLanes);
@@ -185,14 +224,45 @@ public sealed class PetalStreamTests
         var data = PetalTestSupport.Payload(1_000, 26);
         var encoder = new PetalStreamEncoder(data, 1);
         var assembler = new PetalStreamAssembler(new PetalAssemblerLimits { MaxPendingAtoms = 3 });
-        // frame 1 carries the systematic atoms 20..40: only the newest three (38, 39, 40) survive
-        PetalTestSupport.FeedFrame(assembler, encoder, 1, AllLanes[1..]);
+        // Hide F2 on frame 1. Only the newest three atoms (36, 37, 38) survive.
+        PetalTestSupport.FeedFrame(assembler, encoder, 1, PetalLane.F0, PetalLane.F1, PetalLane.F3);
         PetalTestSupport.FeedFrame(assembler, encoder, 1, PetalLane.D);
         PetalTestSupport.FeedFrame(assembler, encoder, 0, PetalLane.D);
         var progress = assembler.Progress;
         Assert.Equal(encoder.Meta, progress.Meta);
         Assert.Equal(3u, progress.AtomsReceived);
         Assert.Equal(3, progress.Rank);
+    }
+
+    [Fact]
+    public void RepeatedLaneKeepsOtherPendingAtomsUntilTheBeacon()
+    {
+        var data = PetalTestSupport.Payload(160, 41);
+        var encoder = new PetalStreamEncoder(data, 1);
+        var assembler = new PetalStreamAssembler(new PetalAssemblerLimits { MaxPendingAtoms = 10 });
+        PetalTestSupport.FeedFrame(assembler, encoder, 0, PetalLane.F0, PetalLane.F1, PetalLane.F1, PetalLane.D);
+        Assert.Equal(10u, assembler.Progress.AtomsReceived);
+        Assert.Equal(data, assembler.TakeCompleted()!.ToArray());
+    }
+
+    [Fact]
+    public void OnlyExactPendingRepeatsAreSkipped()
+    {
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(160, 41), 1);
+        var assembler = new PetalStreamAssembler();
+        var header = new PetalLaneHeader(encoder.Meta.Tag, 0);
+        var atom = new byte[PetalLanes.AtomLength];
+        var same = new PetalAtomPacket(header, 0, [atom]);
+        assembler.PushAtoms(new PetalAtomPacket(new PetalLaneHeader((byte)(header.Tag ^ 1), 0), 0, [atom]));
+        assembler.PushAtoms(same);
+        assembler.PushAtoms(same);
+        assembler.PushAtoms(new PetalAtomPacket(header, 1, [atom]));
+        atom[^1] = 1;
+        assembler.PushAtoms(new PetalAtomPacket(header, 0, [atom]));
+        PetalTestSupport.FeedFrame(assembler, encoder, 0, PetalLane.D);
+        Assert.Equal(3u, assembler.Progress.AtomsReceived);
+        assembler.PushAtoms(same);
+        Assert.Equal(4u, assembler.Progress.AtomsReceived);
     }
 
     [Fact]
@@ -203,7 +273,10 @@ public sealed class PetalStreamTests
         var assembler = new PetalStreamAssembler(new PetalAssemblerLimits { MaxPendingAtoms = 0 });
         // atoms before any beacon are dropped, not buffered
         for (var frame = 1; frame < 4; frame++)
-            PetalTestSupport.FeedFrame(assembler, encoder, (ushort)frame, AllLanes);
+        {
+            var hidden = PetalLanes.Field(PetalStream.FieldBeaconSector((ushort)frame));
+            PetalTestSupport.FeedFrame(assembler, encoder, (ushort)frame, AllLanes.Where(lane => lane != hidden).ToArray());
+        }
         PetalTestSupport.FeedFrame(assembler, encoder, 4, PetalLane.D);
         Assert.Equal(encoder.Meta, assembler.Progress.Meta);
         Assert.Equal(0, assembler.Progress.Rank);
@@ -243,7 +316,7 @@ public sealed class PetalStreamTests
             {
                 if (rng.NextUInt32() % 100 >= lossPercent)
                 {
-                    // only lane D carries the beacon: offer it on beacon frames whatever else is readable
+                    // offer the ring beacon whenever available in this loss scenario
                     var readable = lanes.ToList();
                     if (PetalStream.IsBeaconFrame(frame) && !readable.Contains(PetalLane.D))
                         readable.Add(PetalLane.D);
@@ -366,9 +439,9 @@ public sealed class PetalStreamTests
         Assert.Equal(512, beacon.Header.Frame);
         Assert.Null(PetalStream.ParseDLane(d.AsSpan(0, 11)));
         Assert.Equal(PetalStream.FormatVersion, d[3]);
-        Assert.Equal(0x50, d[3]);
+        Assert.Equal(0x60, d[3]);
         // the retired formats 1 (katakana tiles), 2 (unturned petals) and 3 (no bands) are refused
-        foreach (var retired in new byte[] { 0x10, 0x20, 0x30 })
+        foreach (var retired in new byte[] { 0x10, 0x20, 0x30, 0x50, 0x61 })
         {
             var bad = (byte[])d.Clone();
             bad[3] = retired;
@@ -377,6 +450,12 @@ public sealed class PetalStreamTests
         var zeroLength = (byte[])d.Clone();
         zeroLength[5] = zeroLength[6] = zeroLength[7] = 0;
         Assert.Null(PetalStream.ParseDLane(zeroLength));
+        foreach (var index in new[] { 0, 11, 12, 13, 14, 15, 16, 17, 18 })
+        {
+            var bad = (byte[])d.Clone();
+            bad[index] ^= 1;
+            Assert.Null(PetalStream.ParseDLane(bad));
+        }
         // non-beacon frames carry an atom instead
         var atomLane = encoder.LaneData(513).D;
         var parsed = PetalStream.ParseDLane(atomLane);
@@ -399,8 +478,9 @@ public sealed class PetalStreamTests
         Assert.Null(PetalStream.ParseAtomLane(PetalLane.D, lanes.D));
         Assert.Null(PetalStream.ParseAtomLane(PetalLane.F0, lanes.D));
         Assert.Equal(packet, PetalStream.ParseAtomLane(PetalLane.F2, lanes.Fields[2]));
-        // the same bytes parsed as another sector name that sector's atom ids
-        Assert.Equal(PetalStream.LaneFirstId(PetalLane.F0, 6), PetalStream.ParseAtomLane(PetalLane.F0, lanes.Fields[2])!.FirstId);
+        // Sector zero at frame 6 requires its own checked beacon.
+        Assert.Null(PetalStream.ParseAtomLane(PetalLane.F0, lanes.Fields[2]));
+        Assert.Equal(PetalStream.LaneFirstId(PetalLane.F1, 6), PetalStream.ParseAtomLane(PetalLane.F1, lanes.Fields[2])!.FirstId);
         Assert.Equal(lanes.Fields[1], lanes.Lane(PetalLane.F1));
         Assert.Equal(lanes.D, lanes.Lane(PetalLane.D));
         Assert.Throws<ArgumentException>(() => new PetalAtomPacket(default, 0, [new byte[3]]));

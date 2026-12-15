@@ -22,7 +22,7 @@ public enum PetalKanaLane
 /// <summary>What one katakana tile shows.</summary>
 /// <param name="Glyph">Glyph (symbol), 0 to 15 (see <see cref="PetalGlyphs.GlyphChars"/>).</param>
 /// <param name="Light">
-/// Light (filled with the light colour, glyph in ink) rather than dark (black, glyph in pink).
+/// Light (light fill, glyph in ink) or dark (black, glyph shaded from pink to ice by row).
 /// </param>
 public readonly record struct PetalKanaSymbol(byte Glyph, bool Light);
 
@@ -97,7 +97,7 @@ public sealed class PetalBandReading
 /// <item><term>K0, K1 (glyph)</term><description>298 data tiles × 4 bits (one of sixteen katakana) / 149 B / 116 B / 33 B</description></item>
 /// </list>
 /// <para>
-/// A light tile is filled light with its glyph in ink; a dark tile is black with its glyph in pink.
+/// A light tile has a glyph in ink. A dark tile has a coloured glyph on black, shaded from pink to ice by row.
 /// Data tile <c>i</c> of a band (its tiles that are not pilots, in reading order) shows bit
 /// <c>i</c> of the band's polarity codeword (most significant bit first; the last two data tiles,
 /// beyond the codeword, are light) and nibble <c>i</c> of its glyph codeword (the high nibble of
@@ -493,10 +493,13 @@ public static class PetalKana
     /// frame its lanes name).
     /// </summary>
     /// <remarks>
-    /// A lane passes when its Reed–Solomon codeword decodes, with 0, ⅛, ¼, ⅓ or ½ of its parity
-    /// bytes' worth of its least confident bytes erased (polarity 0, 2, 4, 5, 8; glyphs 0, 4, 8, 11,
-    /// 16), into data whose <see cref="KanaCheck"/> matches the header's frame, the frame after it or
-    /// the frame before it (in that order). Never throws on image content.
+    /// Every decoded Reed–Solomon codeword must pass its <see cref="KanaCheck"/> under the
+    /// header's frame, the frame after it or the frame before it (in that order). A failed
+    /// polarity read can retry using light and dark levels fitted to the visible polarity tiles.
+    /// A failed glyph read can retry with verified polarity, then resample the interiors or,
+    /// at the strongest blur, suppress light from neighbouring tiles on the coarse grid.
+    /// Both retries require the polarity lane's exact frame.
+    /// Never throws on image content.
     /// </remarks>
     /// <param name="image">The luma plane <paramref name="frame"/> was decoded from.</param>
     /// <param name="frame">The decoded square.</param>
@@ -580,34 +583,39 @@ public static class PetalKana
     }
 
     /// <summary>
-    /// Tries Reed–Solomon with 0, n/8, n/4, n/3 and n/2 of the least confident bytes erased (n the
-    /// parity bytes; ties keep byte order, a stable sort like Rust's <c>sort_by</c>) and accepts the
-    /// first result whose check matches the square's header or the frame after or before it.
+    /// The core schedule erases 0, ⅛, ¼, ⅓ and ½ of the parity count, with one extra
+    /// attempt erasing 13 bytes for polarity. Ties keep the original byte order.
     /// </summary>
     internal static PetalKanaResult? DecodeKanaWord(PetalKanaLane lane, PetalLaneHeader header, ReadOnlySpan<byte> word, ReadOnlySpan<double> confidence)
     {
+        ReadOnlySpan<int> schedule = IsGlyph(lane) ? [0, 4, 8, 11, 16] : [0, 2, 4, 5, 8, 13];
+        return TryKanaWord(lane, header, word, confidence, schedule, exactFrame: false);
+    }
+
+    private static PetalKanaResult? TryKanaWord(PetalKanaLane lane, PetalLaneHeader header,
+        ReadOnlySpan<byte> word, ReadOnlySpan<double> confidence, ReadOnlySpan<int> schedule, bool exactFrame)
+    {
         var length = WordLength(lane);
         Span<int> order = stackalloc int[length];
-        for (var i = 0; i < order.Length; i++)
-            order[i] = i;
-        PetalMath.StableSortByKey(order, confidence);
-        var nsym = ParityLength(lane);
-        Span<int> schedule = [0, nsym / 8, nsym / 4, nsym / 3, nsym / 2];
         Span<byte> trial = stackalloc byte[length];
-        var previous = -1;
+        var sorted = false;
         foreach (var erasures in schedule)
         {
-            // Rust `dedup` drops consecutive repeats.
-            if (erasures == previous)
-                continue;
-            previous = erasures;
+            if (erasures > 0 && !sorted)
+            {
+                for (var i = 0; i < order.Length; i++)
+                    order[i] = i;
+                PetalMath.StableSortByKey(order, confidence);
+                sorted = true;
+            }
+
             var positions = order[..erasures];
             word.CopyTo(trial);
             foreach (var position in positions)
                 trial[position] = 0;
             if (!TryDecodeKanaLane(lane, trial, positions, out var data, out var corrected))
                 continue;
-            for (var step = 0; step < 3; step++)
+            for (var step = 0; step < (exactFrame ? 1 : 3); step++)
             {
                 // the square's frame, the frame after it, the frame before it
                 var frame = step switch
@@ -623,6 +631,211 @@ public static class PetalKana
         }
 
         return null;
+    }
+
+    /// <summary>Retry a failed polarity lane from its own observed tile means. A poorly
+    /// placed pilot can bias the first read even when the light and dark tiles are distinct.</summary>
+    internal static PetalKanaResult? RecoverPolarity(int band, PetalLaneHeader header,
+        ReadOnlySpan<bool> read, ReadOnlySpan<double> levels)
+    {
+        const int bits = KanaPolarityWordLength * 8;
+        Span<double> seen = stackalloc double[bits];
+        var count = 0;
+        for (var i = 0; i < bits; i++)
+        {
+            if (read[i])
+                seen[count++] = levels[i];
+        }
+
+        if (count == 0)
+            return null;
+        var threshold = PetalDecoder.TwoMeans(seen[..count]);
+        Span<byte> word = stackalloc byte[KanaPolarityWordLength];
+        Span<double> confidence = stackalloc double[KanaPolarityWordLength];
+        word.Clear();
+        confidence.Fill(double.MaxValue);
+        for (var i = 0; i < bits; i++)
+        {
+            if (!read[i])
+            {
+                confidence[i / 8] = 0.0;
+                continue;
+            }
+            if (levels[i] > threshold)
+                word[i / 8] |= (byte)(128 >> (i % 8));
+            confidence[i / 8] = PetalMath.Min(confidence[i / 8], Math.Abs(levels[i] - threshold));
+        }
+
+        return TryKanaWord(Lane(band, false), header, word, confidence, [0, 7, 13], exactFrame: false);
+    }
+
+    /// <summary>Estimate glyph reliability from all sixteen correlations. The residual broadens
+    /// the distribution for poor matches. Equal maxima keep the lower glyph index.</summary>
+    internal static (byte Glyph, double Probability) SoftGlyph(ReadOnlySpan<double> scores)
+    {
+        var first = 0;
+        for (var g = 1; g < scores.Length; g++)
+        {
+            if (scores[g] > scores[first])
+                first = g;
+        }
+
+        var best = scores[first];
+        var mass = 0.0;
+        foreach (var score in scores)
+            mass += Math.Exp((score - best) * 8.0 / (1.01 - best));
+        return ((byte)first, 1.0 / mass);
+    }
+
+    /// <summary>Measure the gap between the best two raw responses relative to tile energy.
+    /// A tie keeps the first glyph with zero confidence.</summary>
+    internal static (byte Glyph, double Probability) BlurredGlyph(ReadOnlySpan<double> scores, double energy, bool corrected = false)
+    {
+        if (energy <= 1e-9)
+            return (0, 0.0);
+
+        var first = 0;
+        var second = double.NegativeInfinity;
+        for (var g = 1; g < scores.Length; g++)
+        {
+            if (scores[g] > scores[first])
+            {
+                second = scores[first];
+                first = g;
+            }
+            else if (scores[g] > second)
+            {
+                second = scores[g];
+            }
+        }
+
+        var gap = scores[first] - second;
+        return ((byte)first, gap * gap / (gap * gap + energy / (corrected ? 16384.0 : 4096.0)));
+    }
+
+    /// <summary>Each pair of tiles shares a byte. Count it once if either tile is missing.</summary>
+    internal static (bool Standard, bool Neighbours) RetryPlan(ReadOnlySpan<bool> read, ReadOnlySpan<double> lead, int blur)
+    {
+        var missing = 0;
+        var present = 0;
+        var sum = 0.0;
+        for (var i = 0; i < KanaDataTiles; i++)
+        {
+            if (i % 2 == 0 && (!read[i] || !read[i + 1]))
+            {
+                if (++missing > KanaGlyphParityLength)
+                    return (false, false);
+            }
+            if (read[i])
+            {
+                present++;
+                sum += lead[i];
+            }
+        }
+
+        var mean = sum / present;
+        if (blur != ReaderTables.Blurred.Blur)
+            return (mean >= 0.06, false);
+        return (mean >= 3.0 / 64, mean >= 11.0 / 256 && mean < 1.0 / 16);
+    }
+
+    private static bool IsLight(int i, ReadOnlySpan<byte> signs) =>
+        i >= KanaPolarityWordLength * 8 || (signs[i / 8] & (128 >> (i % 8))) != 0;
+
+    /// <summary>Use the entire verified band, including clipped tiles and pilots. Zero
+    /// padding keeps gaps and cells outside the band dark in all four directions.</summary>
+    internal static void NeighbourMasks(int band, ReadOnlySpan<byte> signs, Span<byte> masks)
+    {
+        const int stride = PetalLayout.KanaColumns + 2;
+        Span<byte> light = stackalloc byte[(PetalLayout.KanaRows + 2) * stride];
+        light.Clear();
+        static int Slot(int index)
+        {
+            var tile = PetalLayout.KanaTiles[index];
+            return (tile.Row + 1) * stride + tile.Column + 1;
+        }
+
+        var tiles = DataTiles(band);
+        for (var i = 0; i < tiles.Length; i++)
+            if (IsLight(i, signs))
+                light[Slot(tiles[i])] = 1;
+        var pilots = PetalLayout.KanaPilotTileTable.Slice(band * Pilots, Pilots);
+        for (var p = 0; p < pilots.Length; p++)
+            if (PetalLayout.KanaPilotSymbolTable[p].Light)
+                light[Slot(pilots[p])] = 1;
+        for (var i = 0; i < tiles.Length; i++)
+        {
+            var at = Slot(tiles[i]);
+            masks[i] = (byte)(light[at - 1] | light[at + 1] << 1 | light[at - stride] << 2 | light[at + stride] << 3);
+        }
+    }
+
+    /// <summary>Re-encode the checked polarity to identify the correct glyph templates,
+    /// including those on parity tiles. The final two tiles are always light.</summary>
+    internal static PetalKanaResult? RecoverGlyphs(int band, PetalKanaResult polarity,
+        ReadOnlySpan<bool> read, ReadOnlySpan<double> lightScores, ReadOnlySpan<double> darkScores, Reader? reader = null)
+    {
+        var signs = EncodeKanaLane(Lane(band, false), polarity.Result.Data);
+        // Both passes visit the same readable tiles. An early uncertainty
+        // cutoff can leave an unsampled tail, even on a reused reader.
+        var savedThrough = 0;
+        var full = SoftWord(band, polarity.Header, signs, read, lightScores, darkScores, null, ref savedThrough);
+        if (full is not null || reader is null)
+            return full;
+        var plan = RetryPlan(read, reader.TileLead, reader.Blur);
+        if (plan.Standard)
+        {
+            var result = SoftWord(band, polarity.Header, signs, read, lightScores, darkScores, reader,
+                ref savedThrough, save: plan.Neighbours);
+            if (result is not null)
+                return result;
+        }
+        if (!plan.Neighbours)
+            return null;
+        Span<byte> masks = stackalloc byte[KanaDataTiles];
+        NeighbourMasks(band, signs, masks);
+        return SoftWord(band, polarity.Header, signs, read, lightScores, darkScores, reader, ref savedThrough, masks: masks);
+    }
+
+    /// <summary>Stop sampling as soon as the word is too uncertain to recover.</summary>
+    private static PetalKanaResult? SoftWord(int band, PetalLaneHeader header, ReadOnlySpan<byte> signs,
+        ReadOnlySpan<bool> read, ReadOnlySpan<double> lightScores, ReadOnlySpan<double> darkScores, Reader? reader,
+        ref int savedThrough, bool save = false, ReadOnlySpan<byte> masks = default)
+    {
+        var tiles = DataTiles(band);
+        Span<byte> word = stackalloc byte[KanaGlyphWordLength];
+        Span<double> confidence = stackalloc double[KanaGlyphWordLength];
+        word.Clear();
+        confidence.Fill(1.0);
+        var uncertainty = 0.0;
+        for (var i = 0; i < KanaDataTiles; i++)
+        {
+            var index = i / 2;
+            if (read[i])
+            {
+                var light = IsLight(i, signs);
+                var (glyph, probability) = reader is null
+                    ? SoftGlyph((light ? lightScores : darkScores).Slice(i * PetalGlyphs.GlyphCount, PetalGlyphs.GlyphCount))
+                    : reader.ResampleGlyph(tiles[i], light, save || i < savedThrough ? i : -1, masks.IsEmpty ? -1 : masks[i]);
+                if (save)
+                    savedThrough = i + 1;
+                word[index] |= (byte)(i % 2 == 0 ? glyph << 4 : glyph);
+                confidence[index] *= probability;
+            }
+            else
+            {
+                confidence[index] = 0.0;
+            }
+
+            if (i % 2 == 1)
+            {
+                uncertainty += 1.0 - confidence[index];
+                if (uncertainty > 48.0)
+                    return null;
+            }
+        }
+
+        return TryKanaWord(Lane(band, true), header, word, confidence, [7, 15, 23, 29], exactFrame: true);
     }
 
     /// <summary>The data tiles of <paramref name="band"/> in data order.</summary>
@@ -709,7 +922,7 @@ public static class PetalKana
     /// inside and of every glyph's ink, blurred and sampled at the fine grid points and
     /// mean-centred; a light tile's template is the inside less the ink, a dark tile's the ink, each
     /// also scaled to unit length. The coarse templates are the same under blur 3.4 at the coarse grid
-    /// points. About 0.2 MB.
+    /// points. Cropped and edge-suppressed templates are lazy.
     /// </summary>
     internal static class ReaderTables
     {
@@ -718,6 +931,166 @@ public static class PetalKana
 
         /// <summary>Samples of a tile on the coarse grid.</summary>
         internal const int CoarsePoints = KanaCoarseGrid * KanaCoarseGrid;
+
+        /// <summary>Lazy crops of the fine templates. Cropping changes both mean and length.</summary>
+        internal static class Interior
+        {
+            internal const int Inset = 2;
+            internal const int Side = KanaGrid - 2 * Inset;
+            internal const int Count = Side * Side;
+            internal static readonly double[] Light = Crop(ReaderTables.Light);
+            internal static readonly double[] Dark = Crop(ReaderTables.Dark);
+
+            private static double[] Crop(ReadOnlySpan<double> source)
+            {
+                var result = new double[KanaBlurValues.Length * Glyphs * Count];
+                for (var template = 0; template < KanaBlurValues.Length * Glyphs; template++)
+                {
+                    var crop = result.AsSpan(template * Count, Count);
+                    var sum = 0.0;
+                    for (var y = 0; y < Side; y++)
+                    {
+                        var row = template * Points + (y + Inset) * KanaGrid + Inset;
+                        for (var x = 0; x < Side; x++)
+                        {
+                            crop[y * Side + x] = source[row + x];
+                            sum += source[row + x];
+                        }
+                    }
+
+                    var mean = sum / Count;
+                    for (var p = 0; p < Count; p++)
+                        crop[p] -= mean;
+                    var length = Norm(crop);
+                    for (var p = 0; p < Count; p++)
+                        crop[p] /= length;
+                }
+
+                return result;
+            }
+        }
+
+        /// <summary>The 4.8-unit blur uses the pilot grid with its own templates.</summary>
+        internal static class Blurred
+        {
+            internal const int Blur = 4;
+            internal static readonly double[] Light = SuppressEdges(ReaderTables.Light);
+            internal static readonly double[] Dark = SuppressEdges(ReaderTables.Dark);
+
+            internal static class Neighbours
+            {
+                internal static readonly double[] Light = SuppressEdges(ReaderTables.Light, corrected: true);
+                internal static readonly double[] Dark = SuppressEdges(ReaderTables.Dark, corrected: true);
+                internal static readonly double[] LightBias = Bias(Light, 12);
+                internal static readonly double[] DarkBias = Bias(Dark, 18);
+
+                // Project spill from light neighbours once, in left, right, top, bottom order.
+                private static double[] Bias(ReadOnlySpan<double> weights, double amplitude)
+                {
+                    ReadOnlySpan<double> edge = [1.0, 1.0 / 3, 1.0 / 9, 1.0 / 27, 1.0 / 81, 1.0 / 243];
+                    var result = new double[16 * Glyphs];
+                    for (var mask = 1; mask < 16; mask++)
+                    {
+                        for (var p = 0; p < CoarsePoints; p++)
+                        {
+                            var x = p % KanaCoarseGrid;
+                            var y = p / KanaCoarseGrid;
+                            var profile = 0.0;
+                            if ((mask & 1) != 0) profile += edge[x];
+                            if ((mask & 2) != 0) profile += edge[KanaCoarseGrid - 1 - x];
+                            if ((mask & 4) != 0) profile += edge[y];
+                            if ((mask & 8) != 0) profile += edge[KanaCoarseGrid - 1 - y];
+                            for (var g = 0; g < Glyphs; g++)
+                                result[mask * Glyphs + g] += profile * amplitude * weights[p * Glyphs + g];
+                        }
+                    }
+
+                    return result;
+                }
+            }
+
+            // Separable smoothing with nearest edge extension.
+            private static void Smooth(ReadOnlySpan<double> input, Span<double> output, int step)
+            {
+                for (var p = 0; p < CoarsePoints; p++)
+                {
+                    var i = step == 1 ? p % KanaCoarseGrid : p / KanaCoarseGrid;
+                    var left = input[i == 0 ? p : p - step];
+                    var right = input[i == KanaCoarseGrid - 1 ? p : p + step];
+                    output[p] = (left + 3.0 * input[p] + right) / 5.0;
+                }
+            }
+
+            // Average 2×2 fine samples, then attenuate the sum and difference
+            // of opposite edges by 15/16, or by 3/4 after neighbour correction.
+            private static double[] SuppressEdges(ReadOnlySpan<double> source, bool corrected = false)
+            {
+                var result = new double[Glyphs * CoarsePoints];
+                Span<double> tile = stackalloc double[CoarsePoints];
+                Span<double> weights = stackalloc double[CoarsePoints];
+                for (var g = 0; g < Glyphs; g++)
+                {
+                    var full = source.Slice(Offset(Blur, g), Points);
+                    for (var p = 0; p < CoarsePoints; p++)
+                    {
+                        var j = 2 * (p / KanaCoarseGrid * KanaGrid + p % KanaCoarseGrid);
+                        var next = j + KanaGrid;
+                        tile[p] = (full[j] + full[j + 1] + full[next] + full[next + 1]) * 0.25;
+                    }
+
+                    if (corrected)
+                    {
+                        Smooth(tile, weights, 1);
+                        Smooth(weights, tile, KanaCoarseGrid);
+                    }
+                    var sum = 0.0;
+                    foreach (var value in tile)
+                        sum += value;
+                    var mean = sum / CoarsePoints;
+                    for (var p = 0; p < CoarsePoints; p++)
+                        tile[p] -= mean;
+                    tile.CopyTo(weights);
+                    if (corrected)
+                    {
+                        Project(tile, weights, [23, -7, -16, -16, -7, 23], 0.75);
+                        Project(tile, weights, [121, 39, 9, -9, -39, -121], 0.75);
+                    }
+                    else
+                    {
+                        Project(tile, weights, [38, -13, -25, -25, -13, 38], 0.9375);
+                        Project(tile, weights, [341, 84, 16, -16, -84, -341], 0.9375);
+                    }
+
+                    // The metric applies the projection once, on the template side.
+                    var squared = 0.0;
+                    for (var p = 0; p < CoarsePoints; p++)
+                        squared += weights[p] * tile[p];
+                    var length = Math.Sqrt(squared);
+                    for (var p = 0; p < CoarsePoints; p++)
+                        result[p * Glyphs + g] = weights[p] / length;
+                }
+
+                return result;
+            }
+
+            private static void Project(ReadOnlySpan<double> tile, Span<double> weights, ReadOnlySpan<double> axis, double strength)
+            {
+                var norm = 0.0;
+                foreach (var value in axis)
+                    norm += value * value;
+                var scale = strength / (KanaCoarseGrid * norm);
+                var dx = 0.0;
+                var dy = 0.0;
+                for (var p = 0; p < CoarsePoints; p++)
+                {
+                    dx += tile[p] * axis[p % KanaCoarseGrid];
+                    dy += tile[p] * axis[p / KanaCoarseGrid];
+                }
+
+                for (var p = 0; p < CoarsePoints; p++)
+                    weights[p] -= (dx * axis[p % KanaCoarseGrid] + dy * axis[p / KanaCoarseGrid]) * scale;
+            }
+        }
 
         /// <summary>The blur of the coarse templates (3.4 units), coarse enough to find a pilot on a 2-unit grid under any blur.</summary>
         internal const int CoarseBlur = 3;
@@ -780,14 +1153,19 @@ public static class PetalKana
             var coarseInside = new double[CoarsePoints];
             var coarseInk = new double[CoarsePoints];
             var coarseLight = new double[CoarsePoints];
+            var fine = SampledAxes(includeCoarse: false);
+            var both = SampledAxes(includeCoarse: true);
             for (var blur = 0; blur < KanaBlurValues.Length; blur++)
             {
-                var sigma = KanaBlurValues[blur];
-                BlurRaster(inside, sigma, pass, insideBlurred);
+                var axes = blur == CoarseBlur ? both : fine;
+                var weights = BlurWeights(KanaBlurValues[blur]);
+                BlurRaster(inside, axes, weights, pass, insideBlurred);
                 SampleRaster(insideBlurred, KanaGrid, Inside.AsSpan(blur * Points, Points));
+                if (blur == CoarseBlur)
+                    SampleRaster(insideBlurred, KanaCoarseGrid, coarseInside);
                 for (var glyph = 0; glyph < Glyphs; glyph++)
                 {
-                    BlurRaster(inks[glyph], sigma, pass, inkBlurred);
+                    BlurRaster(inks[glyph], axes, weights, pass, inkBlurred);
                     var at = Offset(blur, glyph);
                     var ink = Ink.AsSpan(at, Points);
                     SampleRaster(inkBlurred, KanaGrid, ink);
@@ -805,7 +1183,6 @@ public static class PetalKana
 
                     if (blur != CoarseBlur)
                         continue;
-                    SampleRaster(insideBlurred, KanaCoarseGrid, coarseInside);
                     SampleRaster(inkBlurred, KanaCoarseGrid, coarseInk);
                     for (var p = 0; p < CoarsePoints; p++)
                         coarseLight[p] = coarseInside[p] - coarseInk[p];
@@ -860,12 +1237,26 @@ public static class PetalKana
             return table;
         }
 
-        /// <summary>
-        /// Separable Gaussian blur of a raster into <paramref name="output"/> (<paramref name="pass"/>
-        /// is scratch): taps every half unit out to <c>⌈3σ / ½⌉</c>, weights <c>exp(−d² / (2σ²))</c>
-        /// normalised by their sum, points outside counting as zero; rows first.
-        /// </summary>
-        private static void BlurRaster(double[] table, double sigma, double[] pass, double[] output)
+        // Bilinear sampling only reads two neighbouring coordinates per grid point.
+        private static int[] SampledAxes(bool includeCoarse)
+        {
+            var used = new bool[RasterSide];
+            void AddGrid(int grid)
+            {
+                for (var i = 0; i < grid; i++)
+                {
+                    var lo = (int)Math.Floor((GridPoint(i, grid) + RasterMargin) / RasterStep);
+                    used[lo] = used[lo + 1] = true;
+                }
+            }
+
+            AddGrid(KanaGrid);
+            if (includeCoarse)
+                AddGrid(KanaCoarseGrid);
+            return Enumerable.Range(0, RasterSide).Where(i => used[i]).ToArray();
+        }
+
+        private static double[] BlurWeights(double sigma)
         {
             var reach = (int)Math.Ceiling(3.0 * sigma / RasterStep);
             var weights = new double[2 * reach + 1];
@@ -880,26 +1271,38 @@ public static class PetalKana
                 sum += weight;
             for (var i = 0; i < weights.Length; i++)
                 weights[i] /= sum;
-            Pass(table, pass, weights, reach, alongRows: true);
-            Pass(pass, output, weights, reach, alongRows: false);
+            return weights;
         }
 
-        private static void Pass(double[] source, double[] output, double[] weights, int reach, bool alongRows)
+        // Compute just the columns used by the vertical pass and just the rows
+        // consumed by SampleRaster. Each sum retains the reference tap order.
+        private static void BlurRaster(double[] table, int[] axes, double[] weights, double[] pass, double[] output)
         {
-            for (var b = 0; b < RasterSide; b++)
+            var reach = weights.Length / 2;
+            foreach (var x in axes)
             {
-                for (var a = 0; a < RasterSide; a++)
+                var first = Math.Max(-x, -reach);
+                var last = Math.Min(RasterSide - 1 - x, reach);
+                for (var at = x; at < pass.Length; at += RasterSide)
                 {
-                    var acc = 0.0;
-                    for (var k = -reach; k <= reach; k++)
-                    {
-                        var (aa, bb) = alongRows ? (a + k, b) : (a, b + k);
-                        if (aa < 0 || bb < 0 || aa >= RasterSide || bb >= RasterSide)
-                            continue;
-                        acc += weights[k + reach] * source[bb * RasterSide + aa];
-                    }
+                    var sum = 0.0;
+                    for (var k = first; k <= last; k++)
+                        sum += weights[k + reach] * table[at + k];
+                    pass[at] = sum;
+                }
+            }
 
-                    output[b * RasterSide + a] = acc;
+            foreach (var y in axes)
+            {
+                var first = Math.Max(-y, -reach);
+                var last = Math.Min(RasterSide - 1 - y, reach);
+                foreach (var x in axes)
+                {
+                    var at = y * RasterSide + x;
+                    var sum = 0.0;
+                    for (var k = first; k <= last; k++)
+                        sum += weights[k + reach] * pass[at + k * RasterSide];
+                    output[at] = sum;
                 }
             }
         }
@@ -944,14 +1347,15 @@ public static class PetalKana
 
     /// <summary>
     /// The working memory of the band reader (<c>observe_band</c> and <c>read_kana</c> of the
-    /// reference), reused across captures: a few kilobytes. One idle reader is kept; a reader is used
-    /// by one thread at a time.
+    /// reference), reused across captures. One idle reader is kept. Each reader is used by
+    /// one thread at a time.
     /// </summary>
-    private sealed class Reader
+    internal sealed class Reader
     {
         private static Reader? idle;
 
         private readonly double[] samples = new double[ReaderTables.Points];
+        private double[]? cachedSamples;
 
         // the pilots kept after the coarse search, then the pilots found
         private readonly int[] coarseTile = new int[Pilots];
@@ -970,6 +1374,9 @@ public static class PetalKana
         private readonly double[] fieldX = new double[3];
         private readonly double[] fieldY = new double[3];
         private readonly double[] scores = new double[PetalGlyphs.GlyphCount];
+        private readonly double[] tileLevels = new double[KanaDataTiles];
+        private readonly double[] lightScores = new double[KanaDataTiles * PetalGlyphs.GlyphCount];
+        private readonly double[] darkScores = new double[KanaDataTiles * PetalGlyphs.GlyphCount];
 
         // codewords and their byte confidences
         private readonly byte[] polarity = new byte[KanaPolarityWordLength];
@@ -1036,8 +1443,77 @@ public static class PetalKana
                 glyphConfidence[i / 2] = PetalMath.Min(glyphConfidence[i / 2], lead);
             }
 
-            results[2 * band] = DecodeKanaWord(Lane(band, glyph: false), header, polarity, polarityConfidence);
+            results[2 * band] = DecodeKanaWord(Lane(band, glyph: false), header, polarity, polarityConfidence)
+                ?? RecoverPolarity(band, header, TileRead, tileLevels);
             results[2 * band + 1] = DecodeKanaWord(Lane(band, glyph: true), header, glyphs, glyphConfidence);
+            if (results[2 * band + 1] is null && results[2 * band] is { } verified)
+                results[2 * band + 1] = RecoverGlyphs(band, verified, TileRead, lightScores, darkScores, this);
+        }
+
+        /// <summary>Both grids use half the fitted correction from the square's pose.</summary>
+        internal (byte Glyph, double Probability) ResampleGlyph(int tile, bool light, int cacheIndex, int mask)
+        {
+            const double half = PetalLayout.KanaTile / 2.0;
+            const int points = ReaderTables.Interior.Count;
+            const int coarse = ReaderTables.CoarsePoints;
+            var broad = Blur == ReaderTables.Blurred.Blur;
+            var start = cacheIndex * (coarse + 1);
+            double energy;
+            if (cacheIndex >= 0 && mask >= 0)
+            {
+                var cache = cachedSamples!;
+                cache.AsSpan(start, coarse).CopyTo(samples);
+                energy = cache[start + coarse];
+            }
+            else
+            {
+                var x = PetalLayout.TileXTable[tile];
+                var y = PetalLayout.TileYTable[tile];
+                ShiftAt(x + half, y + half, out var sx, out var sy);
+                ReadOnlySpan<double> grid = broad ? ReaderTables.CoarseGrid
+                    : ReaderTables.Grid.AsSpan(ReaderTables.Interior.Inset, ReaderTables.Interior.Side);
+                SampleTile(x, y, sx * 0.5, sy * 0.5, grid, out energy);
+                if (cacheIndex >= 0)
+                {
+                    var cache = cachedSamples ??= new double[KanaDataTiles * (coarse + 1)];
+                    samples.AsSpan(0, coarse).CopyTo(cache.AsSpan(start));
+                    cache[start + coarse] = energy;
+                }
+            }
+
+            if (broad)
+            {
+                var weights = mask < 0
+                    ? (light ? ReaderTables.Blurred.Light : ReaderTables.Blurred.Dark)
+                    : (light ? ReaderTables.Blurred.Neighbours.Light : ReaderTables.Blurred.Neighbours.Dark);
+                Array.Clear(scores);
+                for (var p = 0; p < ReaderTables.CoarsePoints; p++)
+                {
+                    var at = p * PetalGlyphs.GlyphCount;
+                    var sample = samples[p];
+                    for (var g = 0; g < PetalGlyphs.GlyphCount; g++)
+                        scores[g] += sample * weights[at + g];
+                }
+
+                if (mask >= 0)
+                {
+                    var bias = light ? ReaderTables.Blurred.Neighbours.LightBias : ReaderTables.Blurred.Neighbours.DarkBias;
+                    for (var g = 0; g < PetalGlyphs.GlyphCount; g++)
+                        scores[g] -= bias[mask * PetalGlyphs.GlyphCount + g];
+                }
+
+                return BlurredGlyph(scores, energy, corrected: mask >= 0);
+            }
+
+            var templates = light ? ReaderTables.Interior.Light : ReaderTables.Interior.Dark;
+            var root = Math.Sqrt(energy);
+            for (var g = 0; g < PetalGlyphs.GlyphCount; g++)
+            {
+                var offset = (Blur * PetalGlyphs.GlyphCount + g) * points;
+                scores[g] = energy <= 1e-9 ? 0.0 : Dot(templates.AsSpan(offset, points)) / root;
+            }
+
+            return SoftGlyph(scores);
         }
 
         /// <summary>
@@ -1137,7 +1613,7 @@ public static class PetalKana
                 var threshold = Midpoint(high, low);
                 // a light template is the inside less the ink, so one dot product with the inside and
                 // one with each glyph's ink give both polarities' correlations
-                Array.Clear(scores);
+                var offset = i * PetalGlyphs.GlyphCount;
                 if (energy > 1e-9)
                 {
                     var root = Math.Sqrt(energy);
@@ -1148,8 +1624,16 @@ public static class PetalKana
                         var norms = Blur * PetalGlyphs.GlyphCount + g;
                         var light = (insideDot - inkDot) / ReaderTables.LightNorm[norms] / root;
                         var dark = inkDot / ReaderTables.DarkNorm[norms] / root;
+                        lightScores[offset + g] = light;
+                        darkScores[offset + g] = dark;
                         scores[g] = PetalMath.Max(light, dark);
                     }
+                }
+                else
+                {
+                    Array.Clear(scores);
+                    Array.Clear(lightScores, offset, PetalGlyphs.GlyphCount);
+                    Array.Clear(darkScores, offset, PetalGlyphs.GlyphCount);
                 }
 
                 var first = 0;
@@ -1168,6 +1652,7 @@ public static class PetalKana
                 }
 
                 TileRead[i] = true;
+                tileLevels[i] = mean;
                 TileLight[i] = mean > threshold;
                 TileMargin[i] = Math.Abs(mean - threshold) / halfContrast;
                 TileGlyph[i] = (byte)first;

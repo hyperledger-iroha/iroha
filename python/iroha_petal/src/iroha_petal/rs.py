@@ -42,6 +42,12 @@ def _make_tables():
 
 
 _EXP, _LOG = _make_tables()
+# One 256-byte translation table per fixed multiplier. The zero row and
+# column are zero, so Horner evaluation needs no branch per symbol.
+_MUL = (bytes(256),) + tuple(
+    bytes([0] + [_EXP[_LOG[x] + _LOG[y]] for y in range(1, 256)])
+    for x in range(1, 256)
+)
 
 
 def gf_mul(a: int, b: int) -> int:
@@ -84,13 +90,10 @@ def _poly_mul(a: Sequence[int], b: Sequence[int]) -> List[int]:
 
 def _poly_eval(poly: Sequence[int], x: int) -> int:
     """Evaluate a lowest-degree-first polynomial at ``x`` (Horner)."""
-    exp, log = _EXP, _LOG
+    row = _MUL[x]
     acc = 0
-    if x == 0:
-        return poly[0] if poly else 0
-    log_x = log[x]
     for coefficient in reversed(poly):
-        acc = (exp[log[acc] + log_x] if acc else 0) ^ coefficient
+        acc = row[acc] ^ coefficient
     return acc
 
 
@@ -112,13 +115,12 @@ class RsError(ValueError):
 
 
 def _syndromes(nsym: int, word: Sequence[int]) -> List[int]:
-    exp, log = _EXP, _LOG
     out = []
     for j in range(nsym):
-        # alpha^j has logarithm j for every j < 255
+        row = _MUL[_EXP[j]]
         acc = 0
         for byte in word:
-            acc = (exp[log[acc] + j] if acc else 0) ^ byte
+            acc = row[acc] ^ byte
         out.append(acc)
     return out
 
@@ -159,7 +161,7 @@ def _berlekamp_massey(syndromes: Sequence[int]) -> List[int]:
 class ReedSolomon:
     """A Reed-Solomon code with a fixed number of parity bytes."""
 
-    __slots__ = ("_nsym", "_generator")
+    __slots__ = ("_nsym", "_feedback")
 
     def __init__(self, nsym: int) -> None:
         if not 1 <= nsym <= 254:
@@ -174,7 +176,12 @@ class ReedSolomon:
                 following[k + 1] ^= gf_mul(coefficient, root)
             generator = following
         self._nsym = nsym
-        self._generator = tuple(generator)
+        # The low byte is the first parity symbol. Pack all parity symbols
+        # together so one shift and XOR updates the entire register.
+        coefficients = bytes(generator[1:])
+        self._feedback = tuple(
+            int.from_bytes(coefficients.translate(row), "little") for row in _MUL
+        )
 
     @property
     def parity_len(self) -> int:
@@ -187,21 +194,11 @@ class ReedSolomon:
         nsym = self._nsym
         if len(data) + nsym > 255:
             raise ValueError("Reed-Solomon codeword longer than 255 bytes")
-        generator = self._generator
-        exp, log = _EXP, _LOG
-        remainder = [0] * nsym
+        products = self._feedback
+        remainder = 0
         for byte in data:
-            feedback = byte ^ remainder[0]
-            if feedback:
-                log_f = log[feedback]
-                for j in range(nsym):
-                    following = remainder[j + 1] if j + 1 < nsym else 0
-                    g = generator[j + 1]
-                    remainder[j] = following ^ (exp[log_f + log[g]] if g else 0)
-            else:
-                for j in range(nsym):
-                    remainder[j] = remainder[j + 1] if j + 1 < nsym else 0
-        return data + bytes(remainder)
+            remainder = (remainder >> 8) ^ products[byte ^ (remainder & 255)]
+        return data + remainder.to_bytes(nsym, "little")
 
     def syndromes(self, word: bytes) -> List[int]:
         """Syndromes ``S_j = word(alpha^j)`` for ``j < parity_len``."""

@@ -42,7 +42,7 @@ public sealed class PetalDecoderTests
         Assert.Equal("D0123", decoded.Frame.Lanes);
         Assert.Equal(5, decoded.Frame.LanesOk);
         Assert.Equal(BitConverter.DoubleToInt64Bits(0.0), BitConverter.DoubleToInt64Bits(decoded.Frame.Pose.Distortion));
-        Assert.Null(decoded.Frame.Beacon());
+        Assert.Equal(SetupEncoder.Meta, decoded.Frame.Beacon()?.Meta);
         Assert.Equal(5, decoded.Frame.AtomPackets().Count);
         Assert.Equal(PetalStream.LaneFirstId(PetalLane.F0, 5), decoded.Frame.AtomPackets()[0].FirstId);
         Assert.Equal(PetalStream.LaneFirstId(PetalLane.D, 5), decoded.Frame.AtomPackets()[4].FirstId);
@@ -133,6 +133,15 @@ public sealed class PetalDecoderTests
         Assert.True(decoded.Success, decoded.Error.ToString());
         Assert.Null(decoded.Frame.D);
         Assert.Equal(1, decoded.Frame.Rotation);
+        Assert.Equal(SetupEncoder.Meta, decoded.Frame.Beacon()?.Meta);
+        var receiver = new PetalStreamAssembler(new PetalAssemblerLimits { MaxPendingAtoms = 0 });
+        decoded.Frame.Feed(receiver);
+        Assert.Equal(19u, receiver.Progress.AtomsReceived);
+        var reflected = PetalDecoder.Decode(PetalTestSupport.Transform(rotated, (x, y) => (n - 1 - x, y)));
+        Assert.True(reflected.Success);
+        Assert.True(reflected.Frame.Mirrored);
+        Assert.Null(reflected.Frame.D);
+        Assert.Equal(decoded.Frame.Beacon(), reflected.Frame.Beacon());
         var truth = SetupEncoder.LaneData(9);
         for (var sector = 0; sector < PetalLayout.Sectors; sector++)
             Assert.Equal(truth.Fields[sector], decoded.Frame.Fields[sector]?.Data);
@@ -337,6 +346,44 @@ public sealed class PetalDecoderTests
         // the threshold starts at the mean, not the median, and splits strictly above it
         Assert.Equal(0.5 * (0.0 + 1.0), PetalDecoder.TwoMeans([0.0, 1.0]));
         Assert.Equal(0.5 * (0.0 + (1.0 + 1.0 + 1.0) / 3.0), PetalDecoder.TwoMeans([0.0, 1.0, 1.0, 1.0]));
+    }
+
+    [Fact]
+    public void FieldQualityRewardsDistinctLevelsAndIgnoresTheirScale()
+    {
+        Assert.Equal(0.0, PetalDecoder.ContrastQuality([0.25, 0.25, 0.25]));
+        Assert.Equal(4.0, PetalDecoder.ContrastQuality([0.0, 1.0, 0.0, 1.0]));
+        Assert.Equal(4.0, PetalDecoder.ContrastQuality([0.5, 0.75, 0.5, 0.75]));
+        Assert.True(PetalDecoder.ContrastQuality([0.1, 0.6, 0.3, 0.9]) < 4);
+    }
+
+    [Fact]
+    public void Blurred480pCaptureRecoversTheMissingSectorWithoutChangingPrimaryReads()
+    {
+        // Upright 480p camera, qualification trial 135.
+        const ushort frame = 25981;
+        var encoder = new PetalStreamEncoder(SetupPayload[..900], 2);
+        var source = PetalRenderer.Render(encoder.Cells(frame), new PetalRenderOptions { Size = 768, Supersample = 2 });
+        var config = new PetalCaptureConfig
+        {
+            Width = 640, Height = 480, Fill = 0.8, Seed = 136,
+            RotationDeg = 255.98263698803268, TiltXDeg = 13.752476393737979, TiltYDeg = 4.873970887236332,
+            ShiftX = 0.024878452978762504, ShiftY = 0.022817777799051135,
+            LensK1 = -0.10, BlurSigma = 1.7, MotionPx = 1.5, MotionDeg = 35.0,
+            Bloom = 0.12, Exposure = 1.25, Ambient = 0.10, Gradient = 0.25,
+            GradientDeg = 113.69358721771455, Vignette = 0.35, Noise = 9.0, Sharpen = 0.5,
+        };
+        var image = PetalCaptureSimulator.Capture(source, PetalCaptureSimulator.FitToFrame(config, 4.0));
+        var decoded = PetalDecoder.Decode(image);
+        Assert.True(decoded.Success);
+        var evidence = PetalDecoder.FieldEvidence(image, decoded.Frame);
+        Assert.NotNull(evidence);
+        var primary = PetalDecoder.ReadFieldLanes(evidence.Levels, local: false);
+        Assert.Null(primary[2]);
+        Assert.NotNull(primary[3]);
+        Assert.Equal(primary[3], decoded.Frame.Fields[3]);
+        Assert.Equal(encoder.LaneData(frame).Fields[2], decoded.Frame.Fields[2]!.Data);
+        Assert.Equal(decoded.Frame.Fields, PetalDecoder.ReadFieldLanes(evidence.Levels, local: true));
     }
 
     [Fact]
@@ -919,7 +966,8 @@ public sealed class PetalDecoderTests
     [Fact]
     public void TriesThatReadNothingBackOff()
     {
-        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(3000, 3), 2);
+        // Keep the stream active through all frames of the back-off test.
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_182, 3), 2);
         // unturned petals: every field lane reads, no turn lane ever does
         PetalRgbImage Unturned(ushort frame)
         {
@@ -988,15 +1036,44 @@ public sealed class PetalDecoderTests
         // a frame much later with nothing readable resets the session first
         var outcome = session.Push(new PetalLuma(640, 480), 60_000);
         Assert.Equal(PetalDecodeError.NoFinders, outcome.Error);
+        Assert.Equal(PetalScanPhase.Searching, outcome.Phase);
         Assert.Equal(0, outcome.Progress.Rank);
         Assert.Equal(2u, session.Stats.Frames);
+    }
+
+    [Fact]
+    public void ScanGuidanceUsesRankAndRestartsOnStreamChange()
+    {
+        var session = new PetalScanSession(PetalScanLimits.Default with { AbsoluteTimeout = TimeSpan.FromSeconds(2) });
+        var first = PetalTestSupport.RenderLuma(SetupEncoder, 1, 512, 2);
+        var acquired = session.Push(first, 0);
+        Assert.Equal(PetalScanPhase.Receiving, acquired.Phase);
+        Assert.Equal(SetupEncoder.Meta.SourceAtoms, acquired.Progress.SourceAtoms);
+        var blank = new PetalLuma(320, 240);
+        Assert.Equal(PetalScanPhase.Receiving, session.Push(blank, 1_499).Phase);
+        var stalled = session.Push(blank, 1_500);
+        Assert.Equal(PetalScanPhase.Stalled, stalled.Phase);
+        Assert.Equal(acquired.Progress.Rank, stalled.Progress.Rank);
+        Assert.Contains("angle", stalled.Guidance, StringComparison.Ordinal);
+        var next = new PetalStreamEncoder(PetalTestSupport.Payload(2_000, 19), 2);
+        session.Push(PetalTestSupport.RenderLuma(next, 0, 512, 2), 1_600);
+        var changed = session.Push(PetalTestSupport.RenderLuma(next, 1, 512, 2), 1_700);
+        Assert.Equal(next.Meta, changed.Progress.Meta);
+        Assert.Equal(PetalScanPhase.Receiving, changed.Phase);
+        Assert.Equal(next.Meta, session.Push(blank, 2_100).Progress.Meta);
+        session.Reset();
+        var small = new PetalStreamEncoder(PetalTestSupport.Payload(60, 31), 1);
+        Assert.Equal(PetalScanPhase.Complete, session.Push(PetalTestSupport.RenderLuma(small, 1, 512, 2), 2_200).Phase);
+        Assert.Equal(PetalScanPhase.Complete, session.Push(blank, 3_800).Phase);
     }
 
     [Fact]
     public void AbsoluteTimeoutForgetsSlowStreams()
     {
         var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_000, 3), 1);
-        var session = new PetalScanSession(PetalScanLimits.Default with { AbsoluteTimeout = TimeSpan.FromSeconds(2) });
+        // Compare reset and fresh sessions with identical turn-lane budgets, even on a busy host.
+        var session = new PetalScanSession(PetalScanLimits.Default with { AbsoluteTimeout = TimeSpan.FromSeconds(2) },
+            workCost: (_, _) => 0);
         session.Push(PetalTestSupport.RenderLuma(encoder, 0, 400, 1), 0);
         var rank = session.Progress.Rank;
         Assert.True(rank > 0);
@@ -1004,7 +1081,11 @@ public sealed class PetalDecoderTests
         Assert.True(session.Progress.Rank > rank);
         // still progressing, but the stream started more than two seconds ago
         var outcome = session.Push(PetalTestSupport.RenderLuma(encoder, 2, 400, 1), 2_100);
-        Assert.Null(outcome.Progress.Meta); // frame 2 has no beacon: the restarted stream waits for one
+        // A fresh session locks immediately on frame 2's field beacon.
+        var fresh = new PetalScanSession(workCost: (_, _) => 0);
+        fresh.Push(PetalTestSupport.RenderLuma(encoder, 2, 400, 1), 2_100);
+        Assert.Equal(encoder.Meta, outcome.Progress.Meta);
+        Assert.Equal(fresh.Progress.Rank, outcome.Progress.Rank);
         Assert.True(outcome.Lanes.Length > 0);
     }
 
@@ -1029,6 +1110,7 @@ public sealed class PetalDecoderTests
         var session = new PetalScanSession();
         var outcome = session.Push(frame.ToLuma(), 0);
         Assert.Equal(PetalDecodeError.NoOrientation, outcome.Error);
+        Assert.Equal(PetalScanPhase.Synchronizing, outcome.Phase);
         Assert.Equal(1u, session.Stats.Located);
         Assert.Equal(0u, session.Stats.Readable);
         // a frame with no code at all is not "located"
@@ -1049,7 +1131,7 @@ public sealed class PetalDecoderTests
     }
 
     [Fact]
-    public void FramePlayerDefaultsToTwelveFramesPerSecondAdvancesAtItsRateAndWrapsTheFrameCounter()
+    public void FramePlayerUsesAnExplicitRateAndWrapsTheFrameCounter()
     {
         var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(100, 1), 1);
         Assert.Equal(12.0, PetalFramePlayer.DefaultFramesPerSecond);
@@ -1071,18 +1153,65 @@ public sealed class PetalDecoderTests
         var list = player.DrawListAt(TimeSpan.Zero);
         Assert.Equal(1 + list.BackdropCells.Count, canvas.Rectangles);
         Assert.Equal(list.Petals.Count, canvas.Petals);
-        Assert.Equal(4 * 11 + list.Dots.Count, canvas.Circles);
+        Assert.Equal(4 * 16 + list.Dots.Count, canvas.Circles);
         Assert.Equal(1, canvas.Clips);
         Assert.Equal(0, canvas.OpenClips);
         // the card's bands: light tiles are filled, every tile's glyph is stroked
         Assert.Equal(list.Tiles.Count(static tile => tile.Light), canvas.RoundedRectangles);
-        Assert.Equal(list.Tiles.Sum(static tile => PetalDrawList.KanaGlyphStrokes(tile.Glyph).Count), canvas.Strokes);
+        var colors = list.Tiles.SelectMany(tile =>
+            Enumerable.Repeat(list.GlyphColor(tile), PetalDrawList.KanaGlyphStrokes(tile.Glyph).Count));
+        Assert.Equal(colors, canvas.StrokeColors);
         Assert.Equal(PetalLayout.KanaTileCount, list.Tiles.Count);
         Assert.Throws<ArgumentOutOfRangeException>(() => new PetalFramePlayer(encoder, 0.0));
     }
 
     [Fact]
-    public void CameraAnalyzerReassemblesFromPaddedYPlanes()
+    public void FramePlayerExtendsEveryFourthCardAcrossBothPasses()
+    {
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_182, 12), 3);
+        Assert.Equal(39, encoder.SystematicFrames);
+        var player = new PetalFramePlayer(encoder);
+        static TimeSpan Boundary(long index)
+        {
+            var n = Math.Min(index, 39);
+            var ticks = 5 * n + 6 * (index - n) + index / 4;
+            return TimeSpan.FromTicks((ticks * TimeSpan.TicksPerSecond + 59) / 60);
+        }
+
+        var transition = Boundary(39);
+        Assert.Equal(TimeSpan.FromMilliseconds(3400), transition);
+        Assert.Equal(Boundary(1), player.FrameDuration);
+        Assert.Equal(0, player.FrameAt(TimeSpan.FromMilliseconds(-1)));
+        for (var i = 1; i <= 100; i++)
+        {
+            var before = Boundary(i) - TimeSpan.FromTicks(1);
+            Assert.Equal((ushort)(i - 1), player.FrameAt(before));
+            Assert.Equal((ushort)i, player.FrameAt(Boundary(i)));
+            Assert.Equal(60.0 / ((i > 39 ? 6 : 5) + (i % 4 == 0 ? 1 : 0)), player.FramesPerSecondAt(before));
+        }
+
+        Assert.Equal(39, player.FrameAt(transition));
+        Assert.Equal(60.0 / 7, player.FramesPerSecondAt(transition));
+        Assert.Equal(48, player.FrameAt(transition + TimeSpan.FromSeconds(1)));
+        Assert.Equal(0, player.FrameAt(Boundary(65_536)));
+        Assert.Equal(10.0, player.FramesPerSecondAt(Boundary(65_536)));
+        Assert.Equal(0, player.FrameAt(Boundary(65_536) + TimeSpan.FromMilliseconds(50)));
+        var nearWrap = new PetalFramePlayer(encoder, firstFrame: 65_535);
+        Assert.Equal(0, nearWrap.FrameAt(TimeSpan.FromMilliseconds(90)));
+        Assert.Equal(38, nearWrap.FrameAt(transition));
+        var fixedRate = new PetalFramePlayer(encoder, 30);
+        Assert.Equal(16, fixedRate.FrameAt(TimeSpan.FromMilliseconds(540)));
+        Assert.Equal(6, player.FrameAt(TimeSpan.FromMilliseconds(540)));
+        Assert.Equal(30.0, fixedRate.FramesPerSecondAt(TimeSpan.FromSeconds(3)));
+        Assert.Equal(90, fixedRate.FrameAt(TimeSpan.FromSeconds(3)));
+        Assert.Equal(36, new PetalFramePlayer(encoder, 12).FrameAt(TimeSpan.FromSeconds(3)));
+    }
+
+    [Theory]
+    [InlineData(6)]
+    [InlineData(10)]
+    [InlineData(30)]
+    public void CameraAnalyzerReassemblesFromPaddedYPlanes(int cameraFps)
     {
         var data = PetalTestSupport.Payload(700, 2);
         var encoder = new PetalStreamEncoder(data, 2);
@@ -1097,8 +1226,7 @@ public sealed class PetalDecoderTests
         var cache = new Dictionary<ushort, PetalLuma>();
         for (var tick = 0; tick < 200 && completed is null; tick++)
         {
-            // a 30 fps camera watching the default 12 fps display
-            var elapsed = TimeSpan.FromSeconds(tick / 30.0);
+            var elapsed = TimeSpan.FromSeconds((double)tick / cameraFps);
             var frame = player.FrameAt(elapsed);
             if (!cache.TryGetValue(frame, out var luma))
                 cache[frame] = luma = PetalTestSupport.RenderLuma(encoder, frame, side, 1);
@@ -1139,7 +1267,7 @@ public sealed class PetalDecoderTests
 
         public int RoundedRectangles { get; private set; }
 
-        public int Strokes { get; private set; }
+        public List<PetalColor> StrokeColors { get; } = [];
 
         public int Clips { get; private set; }
 
@@ -1162,8 +1290,7 @@ public sealed class PetalDecoderTests
         {
             Assert.True(points.Length >= 2);
             Assert.True(Math.Abs(width - 0.5 * PetalDrawList.KanaStrokeWidth) < 1e-12);
-            Assert.True(color == PetalPalette.Default.Ink || color == PetalPalette.Default.Pink);
-            Strokes++;
+            StrokeColors.Add(color);
         }
 
         public void FillPetal(

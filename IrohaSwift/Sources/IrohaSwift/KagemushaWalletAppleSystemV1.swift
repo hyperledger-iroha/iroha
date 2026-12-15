@@ -119,6 +119,8 @@ struct KagemushaWalletAppleSystemV1: Sendable {
   var dataProtectionEnforced: @Sendable () -> Bool
   /// The app's `Library/Application Support` directory.
   var applicationSupportDirectory: @Sendable () -> Result<URL, KagemushaWalletAppleUnavailableV1>
+  /// Request backup exclusion for the custody directory.
+  var excludeFromBackup: @Sendable (URL) throws -> Void
   /// Open and read one byte of `path`; `0` on success, otherwise the `errno`.
   var probeReadable: @Sendable (String) -> Int32
   /// Data-protection class of the file at `path` (`nil` when the file system reports none).
@@ -137,6 +139,12 @@ struct KagemushaWalletAppleSystemV1: Sendable {
     passcodeSet: { liveDevicePasscodeSet() },
     dataProtectionEnforced: { liveDataProtectionEnforced() },
     applicationSupportDirectory: { liveApplicationSupportDirectory() },
+    excludeFromBackup: { root in
+      var directory = root
+      var values = URLResourceValues()
+      values.isExcludedFromBackup = true
+      try directory.setResourceValues(values)
+    },
     probeReadable: { liveProbeReadable($0) },
     fileProtection: { liveFileProtection($0) },
     setFileProtection: { liveSetFileProtection($0, $1) },
@@ -336,9 +344,9 @@ extension KagemushaWalletApplePlatformV1 {
   ///
   /// The root lives in `Library/Application Support` (never `Documents` or an App Group
   /// container, which app extensions could reach). It is created with mode `0700`; its mode,
-  /// its default protection class and `isExcludedFromBackup` are re-applied on every call
-  /// (exclusion is Apple guidance only, so safety never depends on it: a surviving newer
-  /// keychain anchor detects restored files). Keychain mutation acknowledgements have no
+  /// its default protection class and `isExcludedFromBackup` are re-applied on every call.
+  /// Preparation requires a confirmed exclusion flag. The flag is advisory, so rollback
+  /// detection still relies on a surviving newer keychain anchor. Keychain mutations have no
   /// documented power-loss fence; rollback closure requires separate platform qualification.
   /// The canary is created once, create-new, and is never rewritten;
   /// its Complete protection class is read back on every call, re-applied once when it
@@ -393,10 +401,9 @@ extension KagemushaWalletApplePlatformV1 {
     }
     do {
       try manager.setAttributes(Self.custodyRootAttributes, ofItemAtPath: root.path)
-      var excluded = root
-      var values = URLResourceValues()
-      values.isExcludedFromBackup = true
-      try excluded.setResourceValues(values)
+      guard try requireBackupExclusion(root) else {
+        return .failure(.platform(KagemushaWalletAppleStatusV1.invalidCustodyRoot))
+      }
     } catch {
       return .failure(.io(KagemushaWalletAppleSystemV1.posixCode(error)))
     }
@@ -425,6 +432,18 @@ extension KagemushaWalletApplePlatformV1 {
     }
     prepareFirstUnlockProbe(support.appendingPathComponent(Self.firstUnlockProbeName))
     return .success(root)
+  }
+
+  /// Foundation can accept a write without reporting the flag on a fresh URL. Retry an
+  /// unconfirmed write once, before creating any custody files. I/O errors propagate immediately.
+  private func requireBackupExclusion(_ root: URL) throws -> Bool {
+    for _ in 0..<2 {
+      try system.excludeFromBackup(root)
+      let directory = URL(fileURLWithPath: root.path, isDirectory: true)
+      let values = try directory.resourceValues(forKeys: [.isExcludedFromBackupKey])
+      if values.isExcludedFromBackup == true { return true }
+    }
+    return false
   }
 
   /// Verify the canary's Complete class, re-applying it once when it differs (a crash between

@@ -29,8 +29,7 @@ fn read(
     pool: &AllocationBudget,
 ) -> Result<Option<[u8; 32]>, ExecutionAttemptError<Error>> {
     invocation.read(
-        &input.path,
-        present.then_some(input.bytes.as_slice()),
+        present.then_some((&input.path, input.bytes.as_slice())),
         &input.value.asset_definition_id,
         &input.value.account_id,
         pool,

@@ -40,11 +40,22 @@ theorem noticeSelected {q : DriverFeedback.Queue} {t : DriverFeedback.Turn} {e :
   | zero => contradiction
   | succ n => simp [expected,early,List.range_succ_eq_map]
 
-/-- The selected Event enters Core unchanged at the sampled clock. Exactly one
-routing call receives the complete correlated result in its returned order. -/
-theorem compiledHandle {E A : Type} (old now : Nat) (event : E) (reduce : Nat → E → List A) :
-    runHandle handleProgram old now event reduce =
-      (now, [HandleCall.store now, .reduce now event, .route (reduce now event)]) := by
-  rfl
+/-- The admitted Event enters Core at the sampled clock. Exactly one routing
+call receives the complete correlated result in its returned order. -/
+theorem compiledHandle {E A : Type} (old now applied : Nat) (event accepted : E)
+    (admit : Nat → E → Option E) (reduce : Nat → E → List A)
+    (ok : admit applied event = some accepted) :
+    runHandle handleProgram old now applied event admit reduce =
+      (now, [.store now, .readApplied applied, .admit applied event,
+             .reduce now accepted, .route (reduce now accepted)]) := by
+  simp [runHandle, handleProgram, runHandle.walk, ok, handleCall]
+
+/-- A refusal returns after the clock sample and admission check. -/
+theorem compiledRefusal {E A : Type} (old now applied : Nat) (event : E)
+    (admit : Nat → E → Option E) (reduce : Nat → E → List A)
+    (refused : admit applied event = none) :
+    runHandle handleProgram old now applied event admit reduce =
+      (now, [.store now, .readApplied applied, .admit applied event]) := by
+  simp [runHandle, handleProgram, runHandle.walk, refused, handleCall]
 
 end Sumeragi.InputMachine

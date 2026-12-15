@@ -49,6 +49,7 @@ fn transition(vm: &mut IVM, action: Transition) -> Result<(), VMError> {
 }
 
 fn seed(vm: &mut IVM) {
+    vm.attach_access_logs();
     vm.load_code(&wide::encode_halt().to_le_bytes()).unwrap();
     vm.set_zk_mode(true).unwrap();
     vm.set_register(2, SECRET);

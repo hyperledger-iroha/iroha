@@ -528,10 +528,12 @@ pub fn authenticate_signed_genesis_v1(
         || pins.signed_genesis_sha256 == [0; 32]
         || pins.roster.is_empty()
         || pins.roster.windows(2).any(|peers| peers[0] >= peers[1])
-        || pins
-            .roster
-            .iter()
-            .any(|peer| peer.public_key().try_algorithm() != Ok(Algorithm::BlsNormal))
+        || pins.roster.iter().any(|peer| {
+            !matches!(
+                peer.public_key().try_algorithm(),
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+            )
+        })
     {
         return Err(super::malformed("invalid independently selected native genesis pins").into());
     }

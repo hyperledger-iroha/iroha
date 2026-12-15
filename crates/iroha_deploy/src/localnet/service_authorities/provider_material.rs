@@ -221,7 +221,8 @@ impl GeneratedProvider {
         );
         write_private_key_sidecar(&directory.join(ADVERT_KEY), advert.private_key.as_str())?;
         let advert = public32(&advert.public_key)?;
-        let (vrf_public, vrf_secret, _) = generate_bls_key_pair(
+        let (vrf_public, vrf_secret, _) = generate_validator_key_pair(
+            iroha_crypto::Algorithm::BlsNormal,
             seed,
             format!("native-service-provider/{slot}/por-vrf").as_bytes(),
         )?;

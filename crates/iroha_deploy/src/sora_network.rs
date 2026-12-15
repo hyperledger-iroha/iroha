@@ -24,7 +24,7 @@ use iroha_config::{
 };
 use iroha_core::state::derive_committee_key_id;
 use iroha_core_zk::confidential_v2;
-use iroha_crypto::{ExposedPrivateKey, Hash, HashOf, KeyPair};
+use iroha_crypto::{Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair};
 #[cfg(test)]
 use iroha_data_model::isi::UnregisterBox;
 use iroha_data_model::prelude::*;
@@ -217,7 +217,7 @@ const LOCALNET_TX_GOSSIP_RESEND_TICKS_FAST: u32 = 1;
 const LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS: usize = 1_048_576;
 /// Base P2P frame cap for generated localnets.
 ///
-/// Localnets use the production 17 MiB cap because certified-body recovery can
+/// Localnets use the production cap because certified-body recovery can
 /// carry the full recommended 16 MiB payload plus its manifest, relay wrapper,
 /// and AEAD overhead. A smaller development-only cap can deadlock block sync.
 const LOCALNET_MAX_FRAME_BYTES: usize =
@@ -234,7 +234,8 @@ const LOCALNET_MAX_FRAME_BYTES_BLOCK_SYNC: usize =
 const LOCALNET_MAX_FRAME_BYTES_CONTROL: usize =
     iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_CONTROL.get();
 /// Peer-gossip frame cap for generated localnets.
-const LOCALNET_MAX_FRAME_BYTES_PEER_GOSSIP: usize = 65_536;
+const LOCALNET_MAX_FRAME_BYTES_PEER_GOSSIP: usize =
+    iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_PEER_GOSSIP.get();
 /// Health-check frame cap for generated localnets.
 const LOCALNET_MAX_FRAME_BYTES_HEALTH: usize = 32_768;
 /// Miscellaneous frame cap for generated localnets.
@@ -717,7 +718,7 @@ impl Peer {
 /// Localnet peers and externally held network validators share every genesis
 /// roster, staking and permissioned-support helper through this view.
 pub(crate) trait GenesisValidator {
-    /// BLS-normal consensus key, which is also the validator's peer identity.
+    /// Native consensus key, which is also the validator's peer identity.
     fn consensus_key(&self) -> &iroha_crypto::PublicKey;
     /// Proof of possession of [`Self::consensus_key`].
     fn pop(&self) -> &[u8];
@@ -1048,7 +1049,7 @@ pub fn generate_network_with_faucet<T: Write>(
     } else {
         None
     };
-    genesis = validate_localnet_crypto_policy(genesis)?;
+    genesis = validate_localnet_crypto_policy(genesis, Algorithm::BlsNormal)?;
     let alias_setup_request =
         localnet_alias_setup_request(&genesis_account_id, &client_identity.account_id, taira)?;
     let append_alias_setup_to_current_transaction = matches!(
@@ -1173,6 +1174,8 @@ pub fn generate_network_with_faucet<T: Write>(
         custody::ensure_directory(&paths.state).wrap_err_with(|| {
             format!("failed to create peer state dir {}", paths.state.display())
         })?;
+        // The only authority for the peer's one `--sumeragi-assert-fresh-key` start.
+        crate::first_boot::arm(&paths.state)?;
         custody::ensure_directory(&paths.tiered_state).wrap_err_with(|| {
             format!(
                 "failed to create tiered state dir {}",
@@ -2264,7 +2267,12 @@ fn render_peer_config(
     let mut keys = Table::new();
     keys.insert(
         "allowed_algorithms".into(),
-        Value::Array(vec![Value::String("bls_normal".to_owned())]),
+        Value::Array(
+            iroha_config::parameters::defaults::sumeragi::KEY_ALLOWED_ALGOS
+                .iter()
+                .map(|algorithm| Value::String(algorithm.to_string()))
+                .collect(),
+        ),
     );
     sumeragi.insert("keys".into(), Value::Table(keys));
     let mut nexus = Table::new();
@@ -2305,8 +2313,8 @@ fn render_peer_config(
         lane_manifest_directory,
     );
     root.insert("nexus".into(), Value::Table(nexus));
-    // Safety records and the key installation log live beside the peer's state, outside Kura:
-    // the start script asserts fresh keys exactly when the records directory does not exist.
+    // Safety records and the key installation log live beside the peer's state, outside Kura.
+    // The start script asserts fresh keys only by consuming the peer's first-boot token.
     sumeragi.insert(
         "records_dir".into(),
         Value::String(
@@ -3136,17 +3144,51 @@ pub(crate) fn apply_parameter_overrides(
     }
     builder.build_raw()
 }
+/// The signed topology determines the genesis committee. Local key admission and
+/// rotation settings only assert the policy the daemon checks after replay.
+pub(crate) fn ensure_generated_key_policy(
+    manifest: &RawGenesisTransaction,
+    config: &actual::Sumeragi,
+) -> Result<()> {
+    use iroha_core::state::SumeragiPolicyConfig;
+    let committed = SumeragiPolicyConfig::from(&manifest.effective_parameters()?.sumeragi);
+    let configured = SumeragiPolicyConfig::from(config);
+    ensure!(
+        configured.key_allowed_algorithms == committed.key_allowed_algorithms
+            && configured.key_activation_lead_blocks == committed.key_activation_lead_blocks
+            && configured.key_overlap_grace_blocks == committed.key_overlap_grace_blocks
+            && configured.key_expiry_grace_blocks == committed.key_expiry_grace_blocks,
+        "generated Sumeragi key policy differs from committed genesis parameters"
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_localnet_crypto_policy(
     genesis: RawGenesisTransaction,
+    validator_algorithm: Algorithm,
 ) -> Result<RawGenesisTransaction> {
-    if !genesis
-        .crypto_admission_policy()
-        .allows(iroha_crypto::Algorithm::BlsNormal)
-    {
-        return Err(eyre!(
-            "localnet genesis validator account controllers require explicitly allowing bls_normal"
-        ));
-    }
+    ensure!(
+        genesis
+            .crypto_admission_policy()
+            .allows(validator_algorithm),
+        "localnet genesis validator account controllers require explicitly allowing {validator_algorithm}"
+    );
+    ensure!(
+        genesis
+            .effective_parameters()?
+            .sumeragi
+            .key_allowed_algorithms
+            .contains(&validator_algorithm),
+        "genesis consensus policy excludes {validator_algorithm}"
+    );
+    ensure!(
+        genesis
+            .transactions()
+            .iter()
+            .flat_map(iroha_genesis::RawGenesisTx::topology)
+            .all(|entry| entry.peer.public_key().try_algorithm().ok() == Some(validator_algorithm)),
+        "genesis topology does not match the selected validator algorithm"
+    );
     Ok(genesis)
 }
 pub(crate) fn append_peer_pop(
@@ -4148,6 +4190,7 @@ pub(crate) fn write_genesis(context: GenesisWriteContext<'_>) -> Result<HashOf<B
     // form keeps genesis.json and genesis.signed.nrt semantically and canonically aligned.
     let persisted_genesis = RawGenesisTransaction::from_path(json_path)
         .wrap_err("failed to reload persisted genesis.json before signing")?;
+    ensure_generated_key_policy(&persisted_genesis, &config.sumeragi)?;
     let genesis_key_pair =
         KeyPair::new(public_key.clone(), private_key.0).wrap_err("make genesis key pair")?;
     let (bound_manifest, block, nexus_context) =
@@ -6704,16 +6747,11 @@ fn write_start_script(
             "command -v python3 >/dev/null 2>&1 || {{ echo \"python3 is required before starting localnet validators\" >&2; exit 1; }}"
         )?;
     }
+    start_file.write_all(crate::first_boot::start_decision_function().as_bytes())?;
     writeln!(start_file, "for i in $SELECTED_PEERS; do")?;
     writeln!(
         start_file,
         "  SNAPSHOT_STORE_DIR=\"$DIR/state/peer${{i}}/snapshot\""
-    )?;
-    // The first boot of a peer's consensus key: no safety record exists yet (Sumeragi §7.4).
-    writeln!(start_file, "  FRESH_KEY_ARG=\"\"")?;
-    writeln!(
-        start_file,
-        "  if [ ! -d \"$DIR/state/peer${{i}}/{LOCALNET_SUMERAGI_RECORDS_DIR}\" ]; then FRESH_KEY_ARG=\"--sumeragi-assert-fresh-key\"; fi"
     )?;
     if taira {
         writeln!(
@@ -6740,6 +6778,13 @@ fn write_start_script(
         writeln!(start_file, "    rm -f \"$PIDFILE\"")?;
         writeln!(start_file, "  fi")?;
     }
+    // Only the peer's consumed first-boot token asserts that its key never signed (§7.4).
+    writeln!(start_file, "  STATE_DIR=\"$DIR/state/peer${{i}}\"")?;
+    writeln!(
+        start_file,
+        "  sumeragi_start_decision \"peer$i\" \"$STATE_DIR\" \"$STATE_DIR/{LOCALNET_SUMERAGI_RECORDS_DIR}\" \"$STATE_DIR/{LOCALNET_SUMERAGI_INSTALLATION_LOG}\" || exit 1"
+    )?;
+    writeln!(start_file, "  FRESH_KEY_ARG=\"$SUMERAGI_FRESH_KEY_ARG\"")?;
     writeln!(start_file, "  mkdir -p \"$SNAPSHOT_STORE_DIR/generations\"")?;
     writeln!(start_file, "  if command -v python3 >/dev/null 2>&1; then")?;
     writeln!(

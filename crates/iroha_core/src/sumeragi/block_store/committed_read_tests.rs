@@ -57,7 +57,7 @@ fn committed_read_returns_original_qc_backing_after_projection_refusal_and_retry
         .complete(&budget)
         .unwrap_or_else(|_| panic!("real original native certificate"));
     let original_bitmap = decoded.commit_qc.signers.as_bytes().as_ptr();
-    let original_signature = decoded.commit_qc.agg_sig;
+    let original_signature = decoded.commit_qc.agg_sig.clone();
 
     assert!(!decoded.commit_qc.signers.as_bytes().is_empty());
     assert_eq!(decoded.commit_qc.signers.count_ones(), 3);
@@ -248,7 +248,7 @@ fn committed_result_decode_refusal_keeps_original_read_slot_and_retries() {
     )
     .unwrap();
     let bitmap = decoded.commit_qc.signers.as_bytes().as_ptr();
-    let signature = decoded.commit_qc.agg_sig;
+    let signature = decoded.commit_qc.agg_sig.clone();
 
     let read = CommittedRead {
         height: 10,

@@ -191,6 +191,33 @@ mod tests {
     }
 
     #[test]
+    fn network_leaf_hash_covers_direct_sponsored_and_oversized_receipts() {
+        use crate::block::payload::output_leaf_hash;
+
+        let (_, direct) = fixture(false);
+        let (_, sponsored) = fixture(true);
+        let mut wide = direct.clone();
+        let quantity: Quantity = "9".repeat(150).parse().unwrap();
+        wide.fee_amount = quantity.clone();
+        wide.schedule.base_fee = quantity.clone();
+        wide.schedule.per_byte_fee = quantity.clone();
+        wide.schedule.per_instruction_fee = quantity.clone();
+        wide.schedule.per_gas_unit_fee = quantity;
+        let direct = row(Some(direct), None);
+        let wide = row(Some(wide), None);
+        assert!(norito::codec::encode_adaptive(&direct).len() <= 512);
+        assert!(norito::codec::encode_adaptive(&wide).len() > 512);
+        for output in [direct, row(Some(sponsored), None), wide] {
+            assert_eq!(output_leaf_hash(&output), HashOf::new(&output));
+            let frame = norito::encode_canonical(&output).unwrap();
+            assert_eq!(
+                norito::decode_canonical::<ExecutionOutputV1>(&frame).unwrap(),
+                output
+            );
+        }
+    }
+
+    #[test]
     fn actual_receipt_is_required_nullable_and_changes_the_result_leaf() {
         let (input, receipt) = fixture(false);
         let plain = row(None, None);

@@ -1,16 +1,71 @@
 # iroha_petal
 
-Reference implementation of **Petal Stream** format 5, Iroha's animated optical transport. A frame is a
-portrait card: a square holding a storm of 3,376 sakura petals on concentric bands (white inside the
-SORA `天`, pink outside, over a faint `天`), inside three dotted rings, framed by four sakura-blossom
-finders, with a band of 306 katakana tiles above and below it. Which petals are lit carries four field
-lanes; how the lit ones are turned (0°, 45°, 90° or 135°) carries four more turn lanes; each band's
-tiles carry a polarity lane (light or dark) and a glyph lane (one of sixteen katakana). A phone camera
-reads the animation and reassembles the payload: in simulation a 12 KB KAGEMUSHA Payment shown upright
-at the default 12 frames a second arrives in 1.2 s on a sharp 720p camera and 1.3 s on an older one
-(1.76 s on cameras too soft for the turns; format 3 took 1.65, 1.87 and 2.98 s, animated QR 4.3 s at
-12 fps). The wire format, geometry and receiver rules are specified in
-[`specs/petal_stream.md`](../../specs/petal_stream.md).
+Reference implementation of **Petal Stream** format 6, Iroha's animated optical transport.
+Four sakura blossoms with pink centres and stamens mark the corners of a square. Inside it,
+three dotted rings surround 3,376 petals, white over the violet SORA `天` and pink elsewhere.
+Two bands of 306 katakana tiles frame the square above and below. Ring dots and glyphs on
+black tiles grade from pink to ice blue towards the edges of the card. Their brightness
+varies by just one level in the reference luma conversion.
+
+Each card carries up to 832 bytes of coded atoms, averaging 828 bytes per frame.
+The ring dots carry one lane. The field carries four lanes in the lit positions and four more
+in the petals' turns (0°, 45°, 90° or 135°). Each band carries a polarity lane (light or dark)
+and a glyph lane (one of sixteen katakana). See [the specification](../../specs/petal_stream.md)
+for the wire format, geometry, receiver rules and simulator measurements.
+
+The first 360 lit petals in each sector's shuffled order carry a 90-byte core.
+Each subsequent group of four adds a parity byte, up to 16 bytes per sector.
+`turns::carriers` returns the core positions. `turns::physical_carriers` includes
+the extra parity drawn by `FrameCells::set_turns`. The decoder tries the core,
+then the available parity. If both fail, it subtracts each orientation's mean
+score over short arcs to compensate for directional blur. If that fails,
+it estimates stronger light spill from the same template scores. It tries
+once more only if the winning scores have consistent leads across the sector.
+
+For unread field sectors, the decoder chooses between correcting uneven
+lighting and subtracting light from nearby petals before a single retry.
+When the pilot threshold fails, the band reader estimates the light and dark
+levels directly from the visible polarity tiles. A verified polarity lets it
+score all sixteen glyphs per tile again. A failed glyph word with sufficient
+contrast between candidates can retry on the central 8 × 8 samples. At
+the strongest fitted blur the retry uses a 6 × 6 grid across the tile and
+templates that downweight light from neighbouring tiles. For weak bands the
+reader can reuse these samples and subtract the light predicted by each
+neighbour's verified polarity. All retries require the same frame-bound CRC.
+
+Run `cargo run --release -p iroha_petal --example qualify -- 60 upright`
+to check glyph recovery (`K%`) separately from tile polarity (`P%`) at
+several projected sizes. The simulator checks every accepted band against
+the displayed data and counts both bands even when the camera clips one.
+Append `--sender-width 320` to rasterize the reference artwork at 320
+physical pixels instead of 768. The first line gives the sender's glyph
+and stroke sizes. The table reports the projected size in camera pixels.
+
+Every frame carries a beacon in a rotating petal sector. The rings repeat it every fourth
+frame. Both copies bind the metadata to the header and physical lane with CRC-32C. The receiver
+buffers distinct atoms before lock. A single sector can acquire and finish a transfer.
+
+Use `StreamEncoder::playback()` to schedule consecutive cards against a monotonic clock.
+Opening cards run at up to 12 fps and recovery cards at up to 10 fps. Every fourth
+card across both passes gets an extra 1/60 s so a slow camera can avoid repeated
+transitions. At 12,182 bytes the 39 opening cards take 3.4 seconds. The receiver can
+finish earlier or skip cards and recover from later counters. `Playback::fixed(fps)`
+selects an exact rate throughout. For a finite animation, add `playback.opening_frames()` to the
+`encoder.recommended_loop_frames()` recovery budget. Live senders keep advancing the counter.
+
+Use `render::StreamRenderer` for repeated draws. It prepares geometry once for widths up
+to 1024 px divisible by 64. Large and irregular sizes use the direct software renderer.
+The two paths produce identical RGB pixels at the same size, supersampling and palette.
+
+Pass monotonic capture timestamps to `ScanSession::push`. A tracked camera with
+two slow capture intervals can spend more time reading the petal turns. Three
+steady intervals reduce the jitter reserve, with a 180 ms budget ceiling. A single
+dropped capture does not increase the budget. Keep only the latest capture while
+busy. After verification the scanner skips remaining band and turn reads.
+
+Use `ScanOutcome.phase` and `ScanPhase::guidance()` with `progress.rank / progress.source_atoms`
+after lock. A 1.5-second pause in rank growth triggers framing guidance. Only CRC-verified
+payloads reach `Complete`.
 
 The crate is `std`-only and has no runtime dependencies.
 
@@ -28,14 +83,15 @@ The crate is `std`-only and has no runtime dependencies.
 
 ```text
 cargo test -p iroha_petal                                   # unit tests + golden fixtures + golden captures
+cargo run --release -p iroha_petal --example preview -- /tmp/petal.png   # sample card
 cargo run --release -p iroha_petal --example qualify -- 40  # per-frame decode matrix over camera conditions
 cargo run --release -p iroha_petal --example stress -- 24   # light, motion and hidden-corner stress
-cargo run --release -p iroha_petal --example stream_sim -- 8 12182 12   # end to end, the largest KAGEMUSHA Payment at 12 fps
-cargo run --release -p iroha_petal --example stream_sim -- 8 12182 12 modern --camera-fps 10 --readout-ms 20   # slow decoder, rolling shutter
+cargo run --release -p iroha_petal --example stream_sim -- 8 12182 auto # largest KAGEMUSHA Payment at automatic pacing
+cargo run --release -p iroha_petal --example stream_sim -- 5 12182 auto legacy,worst --camera-fps 10 --exposure-ms 33 --readout-ms 20 --phone a55   # slow decoder, rolling shutter
 cargo run --release -p iroha_petal --example decode_cost                 # single-threaded decode time
-cargo run -p iroha_petal --example gen_fixtures -- fixtures/petal/petal_stream_v5.json
-cargo run --release -p iroha_petal --example gen_captures -- fixtures/petal/petal_captures_v5.json
+cargo run -p iroha_petal --example gen_fixtures -- fixtures/petal/petal_stream_v6.json
+cargo run --release -p iroha_petal --example gen_captures -- fixtures/petal/petal_captures_v6.json
 ```
 
-`fixtures/petal/*_v5.json` are the cross-SDK conformance suite; `tests/fixtures.rs` and `tests/captures.rs`
+`fixtures/petal/*_v6.json` are the cross-SDK conformance suite; `tests/fixtures.rs` and `tests/captures.rs`
 fail if they drift from this implementation. The `iroha offline petal` commands in `iroha_cli` are thin wrappers.

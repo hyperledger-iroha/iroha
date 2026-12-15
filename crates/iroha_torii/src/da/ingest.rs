@@ -70,7 +70,7 @@ use std::{
     borrow::{Cow, ToOwned},
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 const HEADER_SORA_PDP_COMMITMENT: &str = "sora-pdp-commitment";
@@ -356,6 +356,159 @@ fn admission_snapshot_for_request(
         ));
     }
     Ok(snapshot)
+}
+
+/// The writer can adopt a different randomized signature for this same signed identity.
+/// Keep the exact selected intent for receipt retirement and for the eventual queue offer.
+fn queue_da_receipt_pin(
+    batch: &mut DaSpoolBatch,
+    spool_dir: PathBuf,
+    record: &DaCommitmentRecord,
+    digest: BlobDigest,
+    fingerprint: ReplayFingerprint,
+    candidate: persistence::VerifiedPinIntent,
+) -> Arc<OnceLock<persistence::VerifiedPinIntent>> {
+    let selected = Arc::new(OnceLock::new());
+    let output = Arc::clone(&selected);
+    let (lane, epoch, sequence, ticket) = (
+        record.lane_id,
+        record.epoch,
+        record.sequence,
+        record.storage_ticket,
+    );
+    batch.push(DaSpoolAction::new("pin_intent", move || {
+        let stored = persistence::write_da_pin_intent(
+            &spool_dir,
+            &candidate,
+            &digest,
+            lane,
+            epoch,
+            sequence,
+            &ticket,
+            &fingerprint,
+        )
+        .map_err(|error| error.to_string())?;
+        // An empty spool path leaves the verified in-memory candidate unchanged.
+        output
+            .set(stored.map_or(candidate, |(_, intent)| intent))
+            .map_err(|_| "DA pin writer published its selection twice".to_owned())?;
+        Ok(DaSpoolActionOutput::None)
+    }));
+    selected
+}
+
+/// Receipt state fenced by the replay lifecycle lock for the entire commit attempt.
+struct DaReceiptCommit<'a> {
+    log: &'a super::DaReceiptLog,
+    replay: &'a mut FreshReplayReservation,
+    spool_dir: &'a Path,
+    selected: Option<&'a persistence::VerifiedPinIntent>,
+}
+
+impl DaReceiptCommit<'_> {
+    /// An append can publish a receipt before a cursor write fails. Adopt that exact receipt
+    /// first, so an authorized retry finds it and retirement sees the complete replay window.
+    fn recover_append_error(
+        &mut self,
+        key: ReplayKey,
+        owner: &AccountId,
+        lineage: Option<&mut PendingTaikaiLineageCommit>,
+        snapshot: impl FnOnce() -> Result<DaIngestAdmissionSnapshot, String>,
+        committed: impl FnOnce(&StorageTicketId) -> Option<DaPinIntent>,
+        append_error: String,
+    ) -> String {
+        match self
+            .log
+            .receipt_for_duplicate(key.lane_epoch, key.sequence, key.fingerprint)
+        {
+            Ok(Some(_)) => self.replay.commit(),
+            Ok(None) => {}
+            Err(error) => {
+                return format!(
+                    "{append_error}; failed to reconcile a possibly published DA receipt: {error}"
+                );
+            }
+        }
+        let snapshot = match snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return format!(
+                    "{append_error}; could not reconcile DA receipt because the committed DA admission policy is invalid: {error}"
+                );
+            }
+        };
+        if !snapshot.authorizes(owner, key.lane_epoch.lane_id, key.lane_epoch.epoch) {
+            return self.retire(&snapshot, lineage, committed, append_error);
+        }
+        if let Some(lineage) = lineage
+            && let Err(error) = lineage.recover(self.log)
+        {
+            return format!(
+                "{append_error}; failed to reconcile staged Taikai lineage against the receipt log: {error}"
+            );
+        }
+        append_error
+    }
+
+    /// Reconcile receipts, cursors and cache before releasing any pin, including after an
+    /// uncertain append. An absent policy supplies no authority to purge replay evidence.
+    fn retire(
+        &self,
+        snapshot: &DaIngestAdmissionSnapshot,
+        staged_lineage: Option<&mut PendingTaikaiLineageCommit>,
+        committed: impl FnOnce(&StorageTicketId) -> Option<DaPinIntent>,
+        mut reason: String,
+    ) -> String {
+        if snapshot.is_configured()
+            && let Err(error) = reconcile_da_replay_state(snapshot, self.log, &self.replay.cache)
+        {
+            return format!("{reason}; {error}");
+        }
+        // Grace can retain a shared replay window despite this producer's retirement.
+        // Never promote its staged lineage on that basis. A discard failure cannot restore
+        // producer authority or change the selected pin, so report it and still compare the pin.
+        if let Some(lineage) = staged_lineage
+            && let Err(error) = lineage.discard()
+        {
+            reason = format!("{reason}; failed to discard staged Taikai lineage: {error}");
+        }
+        retired_da_receipt_error(snapshot, self.spool_dir, self.selected, committed, reason)
+    }
+}
+
+/// A previously admitted producer can lose authority temporarily when the catalog changes.
+/// Only an advanced policy epoch that no longer authorizes the producer is irreversible.
+/// Each change advances the floor, and only the preceding current epoch can become grace.
+/// Keep a pin already indexed by the committed World. Compare and unlink the exact local
+/// intent after dropping the State view, preserving the original rejection on any failure.
+fn retired_da_receipt_error(
+    snapshot: &DaIngestAdmissionSnapshot,
+    spool_dir: &Path,
+    selected: Option<&persistence::VerifiedPinIntent>,
+    committed: impl FnOnce(&StorageTicketId) -> Option<DaPinIntent>,
+    reason: String,
+) -> String {
+    let Some(intent) = selected.map(persistence::VerifiedPinIntent::intent) else {
+        return reason;
+    };
+    let retired = snapshot
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.lane(intent.lane_id))
+        .is_some_and(|lane| {
+            intent.epoch < lane.current_epoch
+                && !lane.authorizes(&intent.authorization.owner, intent.epoch)
+        });
+    if !retired
+        || spool_dir.as_os_str().is_empty()
+        || committed(&intent.storage_ticket).as_ref() == Some(intent)
+    {
+        return reason;
+    }
+    match persistence::release_da_pin_intent(spool_dir, intent) {
+        Ok(()) => reason,
+        Err(error) => format!("{reason}; failed to release retired DA pin intent: {error}"),
+    }
 }
 
 fn reconcile_da_replay_state(
@@ -1668,28 +1821,16 @@ pub async fn handler_post_da_ingest(
                     .map_err(|err| err.to_string())
                 }));
             }
-            if let Some(pin_intent) = pin_intent.as_ref() {
-                let spool_dir = app.da_ingest.manifest_store_dir.clone();
-                let pin_intent = pin_intent.clone();
-                let storage_ticket = manifest.storage_ticket;
-                let lane_id = request.lane_id;
-                let epoch = request.epoch;
-                let sequence = request.sequence;
-                spool_batch.push(DaSpoolAction::new("pin_intent", move || {
-                    persistence::persist_da_pin_intent(
-                        &spool_dir,
-                        &pin_intent,
-                        &commitment_digest,
-                        lane_id,
-                        epoch,
-                        sequence,
-                        &storage_ticket,
-                        &fingerprint,
-                    )
-                    .map(|_| DaSpoolActionOutput::None)
-                    .map_err(|err| err.to_string())
-                }));
-            }
+            let selected_pin = pin_intent.map(|candidate| {
+                queue_da_receipt_pin(
+                    &mut spool_batch,
+                    app.da_ingest.manifest_store_dir.clone(),
+                    &commitment_record,
+                    commitment_digest,
+                    fingerprint,
+                    candidate,
+                )
+            });
             let mut taikai_alias_rotation_event = None;
             let mut taikai_lineage_commit = None;
             if let Some(taikai) = taikai_artifacts {
@@ -1885,7 +2026,6 @@ pub async fn handler_post_da_ingest(
             }
             {
                 let receipt_log = Arc::clone(&app.da_receipt_log);
-                let replay_cache = Arc::clone(&app.da_replay_cache);
                 let replay_lifecycle_lock = Arc::clone(&app.da_replay_lifecycle_lock);
                 let state = Arc::clone(&app.state);
                 let receipt = receipt.clone();
@@ -1902,9 +2042,27 @@ pub async fn handler_post_da_ingest(
                 // reservation into the queued action keeps it live if the HTTP future is
                 // cancelled after the spool worker accepts the batch.
                 let commit_lease = Arc::clone(&source_lease);
+                let commit_pin = selected_pin.clone();
+                let spool_dir = app.da_ingest.manifest_store_dir.clone();
                 spool_batch.push_commit(DaSpoolAction::new("receipt_log", move || {
                     let _lifecycle_guard = replay_lifecycle_lock.lock();
-                    commit_lease.require_live(finalized_source_time(&state))
+                    let mut commit = DaReceiptCommit {
+                        log: &receipt_log,
+                        replay: &mut replay_reservation,
+                        spool_dir: &spool_dir,
+                        selected: commit_pin.as_deref().and_then(OnceLock::get),
+                    };
+                    let committed = |ticket: &StorageTicketId| {
+                        use iroha_core::state::{StorageReadOnly as _, WorldReadOnly as _};
+                        state
+                            .view()
+                            .world()
+                            .da_pin_intents_by_ticket()
+                            .get(ticket)
+                            .map(|entry| entry.intent.clone())
+                    };
+                    commit_lease
+                        .require_live(finalized_source_time(&state))
                         .map_err(|err| err.to_string())?;
                     let admission_snapshot = super::committed_da_ingest_admission_snapshot(&state)
                         .map_err(|error| {
@@ -1917,72 +2075,35 @@ pub async fn handler_post_da_ingest(
                         );
                     }
                     if !admission_snapshot.authorizes(&owner, lane_id, epoch) {
-                        return Err(
-                            "DA ingest authorization was retired before durable commit".to_owned()
-                        );
+                        return Err(commit.retire(
+                            &admission_snapshot,
+                            None,
+                            committed,
+                            "DA ingest authorization was retired before durable commit".to_owned(),
+                        ));
                     }
                     reconcile_da_replay_state(
                         &admission_snapshot,
                         receipt_log.as_ref(),
-                        replay_cache.as_ref(),
+                        &commit.replay.cache,
                     )?;
                     if let Some(lineage) = taikai_lineage_commit.as_mut() {
                         lineage.stage()?;
                     }
-                    let outcome = match receipt_log.append(
-                        lane_epoch,
-                        sequence,
-                        &receipt,
-                        fingerprint,
-                    ) {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
-                            let append_error = error.to_string();
-                            match receipt_log.receipt_for_duplicate(
-                                lane_epoch,
-                                sequence,
-                                fingerprint,
-                            ) {
-                                Ok(Some(_)) => replay_reservation.commit(),
-                                Ok(None) => {}
-                                Err(recovery_error) => {
-                                    return Err(format!(
-                                        "{append_error}; failed to reconcile a possibly published DA receipt: {recovery_error}"
-                                    ));
-                                }
+                    let outcome =
+                        match receipt_log.append(lane_epoch, sequence, &receipt, fingerprint) {
+                            Ok(outcome) => outcome,
+                            Err(error) => {
+                                return Err(commit.recover_append_error(
+                                    ReplayKey::new(lane_epoch, sequence, fingerprint),
+                                    &owner,
+                                    taikai_lineage_commit.as_mut(),
+                                    || super::committed_da_ingest_admission_snapshot(&state),
+                                    committed,
+                                    error.to_string(),
+                                ));
                             }
-                            if let Some(lineage) = taikai_lineage_commit.as_mut() {
-                                let recovery_snapshot =
-                                    super::committed_da_ingest_admission_snapshot(&state).map_err(
-                                        |snapshot_error| {
-                                            format!(
-                                                "{append_error}; could not reconcile staged Taikai lineage because the committed DA admission policy is invalid: {snapshot_error}"
-                                            )
-                                        },
-                                    )?;
-                                if !recovery_snapshot.authorizes(&owner, lane_id, epoch) {
-                                    reconcile_da_replay_state(
-                                        &recovery_snapshot,
-                                        receipt_log.as_ref(),
-                                        replay_cache.as_ref(),
-                                    )
-                                    .map_err(|reconcile_error| {
-                                        format!(
-                                            "{append_error}; could not retire a possibly written receipt before Taikai lineage recovery: {reconcile_error}"
-                                        )
-                                    })?;
-                                }
-                                lineage.recover(receipt_log.as_ref()).map_err(
-                                    |recovery_error| {
-                                        format!(
-                                            "{append_error}; failed to reconcile staged Taikai lineage against the receipt log: {recovery_error}"
-                                        )
-                                    },
-                                )?;
-                            }
-                            return Err(append_error);
-                        }
-                    };
+                        };
                     let post_commit_snapshot = super::committed_da_ingest_admission_snapshot(
                         &state,
                     )
@@ -1992,18 +2113,12 @@ pub async fn handler_post_da_ingest(
                         )
                     })?;
                     if !post_commit_snapshot.authorizes(&owner, lane_id, epoch) {
-                        reconcile_da_replay_state(
+                        return Err(commit.retire(
                             &post_commit_snapshot,
-                            receipt_log.as_ref(),
-                            replay_cache.as_ref(),
-                        )?;
-                        if let Some(lineage) = taikai_lineage_commit.as_mut() {
-                            lineage.discard()?;
-                        }
-                        return Err(
-                            "DA ingest authorization changed during durable commit; retired receipt"
-                                .to_owned(),
-                        );
+                            taikai_lineage_commit.as_mut(),
+                            committed,
+                            "DA ingest authorization changed during durable commit".to_owned(),
+                        ));
                     }
                     if matches!(
                         &outcome,
@@ -2016,7 +2131,7 @@ pub async fn handler_post_da_ingest(
                     } else if let Some(lineage) = taikai_lineage_commit.as_mut() {
                         lineage.discard()?;
                     }
-                    replay_reservation.resolve_receipt_outcome(&outcome);
+                    commit.replay.resolve_receipt_outcome(&outcome);
                     Ok(DaSpoolActionOutput::ReceiptOutcome(outcome))
                 }));
             }
@@ -2045,7 +2160,8 @@ pub async fn handler_post_da_ingest(
                     &manifest_digest_hex,
                 );
             }
-            if let Some(intent) = &pin_intent {
+            let pin_intent = selected_pin.as_deref().and_then(OnceLock::get);
+            if let Some(intent) = pin_intent {
                 source_lease
                     .require_live(finalized_source_time(&app.state))
                     .map_err(|err| {

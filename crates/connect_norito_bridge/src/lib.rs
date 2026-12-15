@@ -172,10 +172,13 @@ mod transaction_layout;
 pub use private_settlement_ffi::{
     CONNECT_NORITO_PRIVATE_SETTLEMENT_REQUEST_MAX_BYTES_V1,
     CONNECT_NORITO_PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1,
+    CONNECT_NORITO_PRIVATE_SETTLEMENT_RETAINED_REQUEST_MAX_BYTES_V1,
     connect_norito_private_settlement_audit_approval_response_verify_v1,
     connect_norito_private_settlement_audit_approval_signature_domain_v1,
     connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1,
     connect_norito_private_settlement_committee_proof_response_verify_v1,
+    connect_norito_private_settlement_retained_capsule_response_verify_v1,
+    connect_norito_private_settlement_retained_proof_response_verify_v1,
 };
 const CONNECT_NORITO_BRIDGE_ABI_VERSION: u32 = PRIVACY_BRIDGE_ABI_VERSION_V1;
 // Increment for NativeSignerBridge JNI descriptor changes that the bridge-wide ABI cannot distinguish.

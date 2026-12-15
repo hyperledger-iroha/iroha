@@ -137,12 +137,35 @@ class PetalReedSolomon(
         )
     }
 
-    /** Syndromes of [word] as an int vector. */
-    internal fun syndromes(word: IntArray): IntArray = IntArray(parityLength) { j ->
-        val root = PetalGf256.exp(j)
-        var acc = 0
-        for (value in word) acc = PetalGf256.mul(acc, root) xor value
-        acc
+    /** Four independent Horner sums share each load, with one table lookup per product. */
+    internal fun syndromes(word: IntArray): IntArray {
+        val result = IntArray(parityLength)
+        val products = PRODUCTS
+        var root = 0
+        while (root + 4 <= parityLength) {
+            val base = root * 256
+            var a = 0
+            var b = 0
+            var c = 0
+            var d = 0
+            for (value in word) {
+                a = (products[base + a].toInt() and 255) xor value
+                b = (products[base + 256 + b].toInt() and 255) xor value
+                c = (products[base + 512 + c].toInt() and 255) xor value
+                d = (products[base + 768 + d].toInt() and 255) xor value
+            }
+            result[root] = a
+            result[root + 1] = b
+            result[root + 2] = c
+            result[root + 3] = d
+            root += 4
+        }
+        for (j in root until parityLength) {
+            var acc = 0
+            for (value in word) acc = (products[j * 256 + acc].toInt() and 255) xor value
+            result[j] = acc
+        }
+        return result
     }
 
     /**
@@ -153,7 +176,7 @@ class PetalReedSolomon(
     internal fun decodeInPlace(word: ByteArray, erasures: IntArray, erasureCount: Int): Int {
         val n = word.size
         if (n <= parityLength || n > 255 || erasureCount > parityLength) return INVALID_SHAPE
-        val seen = BooleanArray(255)
+        val seen = if (erasureCount == 0) EMPTY else BooleanArray(n)
         for (index in 0 until erasureCount) {
             val position = erasures[index]
             if (position < 0 || position >= n || seen[position]) return INVALID_SHAPE
@@ -164,32 +187,41 @@ class PetalReedSolomon(
         if (syndromes.all { it == 0 }) return 0
         val f = erasureCount
         // Erasure locator Γ(x) = Π (1 + X_e x), lowest degree first.
-        var gamma = intArrayOf(1)
-        for (index in 0 until erasureCount) {
+        val gamma = IntArray(f + 1)
+        gamma[0] = 1
+        for (index in 0 until f) {
             val x = PetalGf256.exp(n - 1 - erasures[index])
-            gamma = PetalGf256.polyMul(gamma, intArrayOf(1, x))
+            // Descending updates preserve the previous coefficients.
+            for (k in index downTo 0) gamma[k + 1] = gamma[k + 1] xor PetalGf256.mul(gamma[k], x)
         }
         // Forney syndromes: the coefficients of S(x)Γ(x) from index f upward
         // are the syndromes of the error-only word.
-        val forney = PetalGf256.polyMul(syndromes, gamma).copyOf(parityLength)
-        val lambda = berlekampMassey(forney.copyOfRange(f, parityLength))
+        val forney = if (f == 0) syndromes else IntArray(parityLength - f) { i ->
+            var sum = syndromes[i + f]
+            for (j in 1..f) sum = sum xor PetalGf256.mul(syndromes[i + f - j], gamma[j])
+            sum
+        }
+        val lambda = berlekampMassey(forney)
         val errorCount = lambda.size - 1
         if (2 * errorCount + f > parityLength) return UNCORRECTABLE
-        val psi = PetalGf256.polyMul(lambda, gamma)
+        val psi = if (f == 0) lambda else PetalGf256.polyMul(lambda, gamma)
         val degree = psi.size - 1
         // Chien search over all positions.
-        val positions = IntArray(n)
+        val positions = IntArray(degree)
         var found = 0
         for (i in 0 until n) {
             val xInverse = PetalGf256.exp(255 - ((n - 1 - i) % 255))
-            if (PetalGf256.polyEval(psi, xInverse) == 0) positions[found++] = i
+            if (PetalGf256.polyEval(psi, xInverse) == 0) {
+                if (found == degree) return UNCORRECTABLE
+                positions[found++] = i
+            }
         }
         if (found != degree) return UNCORRECTABLE
         // Ω(x) = S(x)Ψ(x) mod x^nsym.
         val omega = PetalGf256.polyMul(syndromes, psi).let { if (it.size > parityLength) it.copyOf(parityLength) else it }
         // Formal derivative of Ψ in characteristic 2 keeps odd-degree terms.
         val derivative = IntArray(psi.size - 1) { k -> if ((k + 1) % 2 == 1) psi[k + 1] else 0 }
-        val corrected = received.copyOf()
+        val corrected = received
         for (index in 0 until found) {
             val i = positions[index]
             val x = PetalGf256.exp(n - 1 - i)
@@ -205,13 +237,24 @@ class PetalReedSolomon(
     }
 
     internal companion object {
+        private val EMPTY = BooleanArray(0)
+        // Row j is multiplication by generator root α^j. Shared across all lanes.
+        private val PRODUCTS = ByteArray(254 * 256).apply {
+            val exp = PetalGf256.EXP
+            val log = PetalGf256.LOG
+            for (root in 0 until 254) {
+                for (x in 1..255) this[root * 256 + x] = exp[root + log[x]].toByte()
+            }
+        }
+
         const val INVALID_SHAPE = -1
         const val UNCORRECTABLE = -2
 
         /** Berlekamp–Massey over GF(256); returns the lowest-degree-first locator. */
         fun berlekampMassey(syndromes: IntArray): IntArray {
             val n = syndromes.size
-            var c = IntArray(n + 1)
+            val c = IntArray(n + 1)
+            var spare = IntArray(n + 1)
             var b = IntArray(n + 1)
             c[0] = 1
             b[0] = 1
@@ -227,10 +270,12 @@ class PetalReedSolomon(
                 }
                 val scale = PetalGf256.div(d, previousDiscrepancy)
                 if (2 * l <= i) {
-                    val snapshot = c.copyOf()
+                    c.copyInto(spare)
                     for (j in 0 until maxOf(n + 1 - m, 0)) c[j + m] = c[j + m] xor PetalGf256.mul(scale, b[j])
                     l = i + 1 - l
-                    b = snapshot
+                    val old = b
+                    b = spare
+                    spare = old
                     previousDiscrepancy = d
                     m = 1
                 } else {
@@ -238,8 +283,7 @@ class PetalReedSolomon(
                     m += 1
                 }
             }
-            c = c.copyOf(l + 1)
-            return c
+            return c.copyOf(l + 1)
         }
     }
 }

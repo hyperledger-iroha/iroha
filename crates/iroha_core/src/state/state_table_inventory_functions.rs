@@ -31,6 +31,7 @@ const TEST_ONLY: &str =
     "Table accessors and fixtures compiled for tests or under a test-only feature";
 const CERTIFIED_IDENTITY: &str = "Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own";
 const ORIGINAL_WIRE_FENCE: &str = "Hashes or returns the exact original native block-wire prefix identity used only to invalidate a local finality-proof cursor; no State root or independent finality authority";
+const ATTACHED_BLOCK_WIRE: &str = "Returns the measured length and hash of the certificate-free executed block wire after checking the original attachment against the State output seal";
 const SEALED_BLOCK_WIRE: &str = "Returns the length and hash of the certificate-free executed block wire after validating its attachment and execution witness against the State output seal";
 const BLOCK_PROOF: &str =
     "Merkle proofs of a transaction entrypoint and its result inside their block: block content";
@@ -64,6 +65,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "verified_persisted_global_threshold_beacon_governance_seed_v1",
         1,
         UseOwner::Other(Use::Seed, DERIVED_SEED),
+    ),
+    function(
+        "crates/iroha_core/src/block.rs",
+        "execute_and_record_canonical_outputs_in_context",
+        1,
+        UseOwner::Other(Use::BlockContent, ATTACHED_BLOCK_WIRE),
     ),
     function(
         "crates/iroha_core/src/governance/parliament/planner.rs",
@@ -105,6 +112,15 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(
             Use::Record,
             "Indexes canonical lock records by their existing bundle identity and expiry height",
+        ),
+    ),
+    function(
+        "crates/iroha_core/src/private_settlement/protocol.rs",
+        "private_settlement_registered_incarnations_v1",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Projects existing lane incarnation IDs from the legs of registered bundles to hold retirement while their locks are staged",
         ),
     ),
     function(
@@ -1450,6 +1466,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/state/output_seal.rs",
+        "execute_and_seal_ordinary_outputs_with_amx",
+        1,
+        UseOwner::Other(Use::BlockContent, ATTACHED_BLOCK_WIRE),
+    ),
+    function(
+        "crates/iroha_core/src/state/output_seal.rs",
         "verify_captured_execution_witness",
         1,
         UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
@@ -1463,6 +1485,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     function(
         "crates/iroha_core/src/state/output_seal.rs",
         "verify_publication_witness_with",
+        1,
+        UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
+    ),
+    function(
+        "crates/iroha_core/src/state/output_seal.rs",
+        "verify_valid_execution_witness",
         1,
         UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
     ),

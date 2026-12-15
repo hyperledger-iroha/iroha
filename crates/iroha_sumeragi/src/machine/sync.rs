@@ -14,11 +14,12 @@ use crate::{
 const MAX_SOURCES: usize = 64;
 
 /// Architecture-independent allowance for both responder records and the optional full QC.
-/// Native record sizes are checked below; heap bitmap/key bounds are reserved separately.
+/// Native record sizes are checked below; heap bundle/bitmap/key bounds are reserved separately.
 const SYNC_DONOR_RECORD_ALLOWANCE: usize = 512;
 /// Reserve the complete alternate slot at initial admission, even before any donor refresh.
 const SYNC_DONOR_RESERVATION: usize = SYNC_DONOR_RECORD_ALLOWANCE
     + crate::message::MAX_BITMAP_BYTES
+    + crate::types::MAX_SIGNATURE_BUNDLE_BYTES
     + 2 * crate::types::MAX_PUBLIC_KEY_LEN;
 /// Architecture-independent allowance for a buffered entry's inline fields beyond its canonical
 /// bytes, including the full inline control-witness capacity held even for an empty witness.
@@ -70,6 +71,13 @@ pub(super) struct SyncState {
 }
 
 impl SyncState {
+    /// The height and block hash of every buffered committed entry.
+    pub(super) fn buffered_commits(&self) -> impl Iterator<Item = (u64, Hash32)> + '_ {
+        self.buffer
+            .iter()
+            .map(|(height, buffered)| (*height, buffered.entry.commit_qc.block_hash))
+    }
+
     /// `sync.target` (0 = none).
     pub(super) fn target(&self) -> u64 {
         self.verified.max(self.hint)
@@ -738,7 +746,7 @@ mod tests {
         message::{BlockHeader, MAX_BITMAP_BYTES},
         types::{
             AggregateSignature, Bitmap, ControlWitness, EpochId, MAX_COMMITTEE_SIZE,
-            MAX_CONTROL_WITNESS_BYTES, MAX_PUBLIC_KEY_LEN, SIGNATURE_LEN,
+            MAX_CONTROL_WITNESS_BYTES, MAX_PUBLIC_KEY_LEN,
         },
     };
 
@@ -782,7 +790,11 @@ mod tests {
             block_hash: Hash32::ZERO,
             result: Hash32::ZERO,
             signers: Bitmap::new(MAX_COMMITTEE_SIZE),
-            agg_sig: AggregateSignature([0; SIGNATURE_LEN]),
+            agg_sig: AggregateSignature::from_mldsa(&vec![
+                7;
+                crate::types::MAX_SIGNATURE_BUNDLE_BYTES
+            ])
+            .unwrap(),
         };
         assert_eq!(qc.signers.as_bytes().len(), MAX_BITMAP_BYTES);
         let entry = SyncEntry {
@@ -793,14 +805,14 @@ mod tests {
             commit_qc: qc.clone(),
         };
         let prepaid = entry_bytes(&entry);
-        assert_eq!(SYNC_DONOR_RESERVATION, 896);
+        assert_eq!(SYNC_DONOR_RESERVATION, 107_123);
         // The inline entry (with its full witness capacity) and each key record fit their
         // native allowances; heap bytes are part of the canonical encoding.
         assert!(std::mem::size_of::<SyncEntry>() <= SYNC_ENTRY_NATIVE_ALLOWANCE);
         assert!(std::mem::size_of::<PublicKey>() <= SYNC_SKIPPED_LEADER_NATIVE_ALLOWANCE);
         let encoded = norito::codec::Encode::encoded_len(&entry);
         assert_eq!(
-            encoded, 277_269,
+            encoded, 5_540_865,
             "the generic maximum entry's canonical encoding"
         );
         assert_eq!(
@@ -810,7 +822,7 @@ mod tests {
                 + MAX_COMMITTEE_SIZE * SYNC_SKIPPED_LEADER_NATIVE_ALLOWANCE
                 + SYNC_DONOR_RESERVATION
         );
-        assert_eq!(prepaid, 346_773);
+        assert_eq!(prepaid, 5_716_596);
         // The local validator requires `sync_max_bytes ≥ max_block_bytes + FRAME_OVERHEAD`, so
         // the buffer's `2·sync_max_bytes` holds even this maximal entry by itself: the next
         // height is never refused for its size. This is an accounting fixture, not an
@@ -905,7 +917,7 @@ mod tests {
         frame[..4].copy_from_slice(&MAX_DA_CHUNK_COUNT.to_be_bytes());
         let availability = AvailabilityFrame::from_untrusted(frame).unwrap();
         let key = PublicKey::new(vec![7; MAX_PUBLIC_KEY_LEN]).unwrap();
-        for height in 3..=18_u64 {
+        for height in 3..=6_u64 {
             let mut header = template.header().clone();
             header.height = height;
             header.skipped_leaders = vec![key.clone(); MAX_COMMITTEE_SIZE];
@@ -924,7 +936,10 @@ mod tests {
                 block_hash: manifest.hash(&h.v.crypto),
                 result: Hash32([0x35; 32]),
                 signers: Bitmap::new(MAX_COMMITTEE_SIZE),
-                agg_sig: AggregateSignature([0; SIGNATURE_LEN]),
+                agg_sig: AggregateSignature::from_mldsa(
+                    &vec![7; crate::types::MAX_SIGNATURE_BUNDLE_BYTES],
+                )
+                .unwrap(),
             };
             entries.push(SyncEntry {
                 manifest,
@@ -932,7 +947,7 @@ mod tests {
             });
         }
         let source = h.others(1, &[])[0];
-        // A member's CommitQC of height 18 is a hint (`C_18` is unknown): a request from 1.
+        // A member's CommitQC of height 6 is a hint (`C_6` is unknown): a request from 1.
         let hint = entries.last().unwrap().commit_qc.clone();
         let out = h.deliver(source, WireMessage::Qc(hint));
         assert!(out.iter().any(|action| matches!(

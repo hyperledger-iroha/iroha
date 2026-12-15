@@ -22,7 +22,7 @@ public sealed record PetalAssemblerLimits
     }
 
     /// <summary>
-    /// Atoms buffered while waiting for the first beacon (oldest dropped first);
+    /// Distinct atoms buffered while waiting for the first beacon (oldest dropped first).
     /// <c>0</c> buffers nothing and drops atoms that precede the first beacon.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
@@ -84,7 +84,7 @@ public readonly record struct PetalProgress(
 /// <remarks>
 /// <para>
 /// The first accepted beacon starts a stream; a different stream replaces it
-/// only after two consecutive sightings of the same new beacon. Atoms seen
+/// only after consecutive beacons on two different frame counters. Atoms seen
 /// before the first beacon wait in a bounded queue. A reassembled payload is
 /// released only when its CRC-32C matches the beacon; otherwise the
 /// elimination restarts and <see cref="PetalProgress.IntegrityFailures"/> grows.
@@ -95,7 +95,7 @@ public sealed class PetalStreamAssembler
 {
     private readonly Queue<(byte Tag, uint Id, byte[] Atom)> pending = new();
     private Active? active;
-    private (PetalStreamMeta Meta, byte Seen)? conflicting;
+    private (PetalStreamMeta Meta, ushort Frame)? conflicting;
     private PetalCompletedPayload? completed;
     private uint atomsReceived;
     private uint integrityFailures;
@@ -143,12 +143,12 @@ public sealed class PetalStreamAssembler
         return result;
     }
 
-    /// <summary>Offers a beacon read from lane <c>D</c>.</summary>
+    /// <summary>Offers a beacon read from the ring or a field.</summary>
     /// <param name="beacon">The beacon.</param>
     public void PushBeacon(PetalBeacon beacon)
     {
         var meta = beacon.Meta;
-        if (meta.Length == 0 || meta.Length > (uint)Limits.MaxPayloadLength)
+        if (meta.Length is 0 or > PetalStream.MaxPayloadLength || meta.Length > (uint)Limits.MaxPayloadLength || beacon.Header.Tag != meta.Tag)
             return;
         if (active is null)
         {
@@ -160,12 +160,11 @@ public sealed class PetalStreamAssembler
         }
         else
         {
-            // A different stream: switch only after two consecutive sightings.
-            var seen = conflicting is { } candidate && candidate.Meta == meta ? (byte)(candidate.Seen + 1) : (byte)1;
-            if (seen >= 2)
+            // The ring, field and repeat captures of one frame count only once.
+            if (conflicting is { } candidate && candidate.Meta == meta && candidate.Frame != beacon.Header.Frame)
                 Start(meta);
             else
-                conflicting = (meta, seen);
+                conflicting = (meta, beacon.Header.Frame);
         }
     }
 
@@ -174,6 +173,37 @@ public sealed class PetalStreamAssembler
     public void PushAtoms(PetalAtomPacket packet)
     {
         ArgumentNullException.ThrowIfNull(packet);
+        if (packet.Beacon is { } beacon)
+        {
+            PushBeacon(beacon);
+            if (active?.Meta != beacon.Meta)
+                return;
+        }
+
+        PushPacketAtoms(packet);
+    }
+
+    // Lock before offering any atoms, even when the pending queue is disabled.
+    // A torn capture counts as one sighting, with the ring taking precedence.
+    internal bool PushPackets(PetalBeacon? ring, IReadOnlyList<PetalAtomPacket> packets)
+    {
+        if ((ring ?? packets.FirstOrDefault(static p => p.Beacon.HasValue)?.Beacon) is { } beacon)
+        {
+            PushBeacon(beacon);
+            if (active?.Meta != beacon.Meta)
+                return false;
+        }
+
+        foreach (var packet in packets)
+        {
+            if (packet.Beacon is null || packet.Beacon.Value.Meta == active?.Meta)
+                PushPacketAtoms(packet);
+        }
+        return true;
+    }
+
+    private void PushPacketAtoms(PetalAtomPacket packet)
+    {
         for (var index = 0; index < packet.Atoms.Count; index++)
         {
             var id = packet.FirstId + (uint)index;
@@ -185,13 +215,25 @@ public sealed class PetalStreamAssembler
             }
             else
             {
-                if (Limits.MaxPendingAtoms == 0)
+                // A repeat capture must not evict a different atom or refresh its own age.
+                if (Limits.MaxPendingAtoms == 0 || IsPending(packet.Header.Tag, id, atom))
                     continue;
                 if (pending.Count >= Limits.MaxPendingAtoms)
                     pending.TryDequeue(out _);
                 pending.Enqueue((packet.Header.Tag, id, (byte[])atom.Clone()));
             }
         }
+    }
+
+    private bool IsPending(byte tag, uint id, ReadOnlySpan<byte> atom)
+    {
+        foreach (var entry in pending)
+        {
+            if (entry.Tag == tag && entry.Id == id && atom.SequenceEqual(entry.Atom))
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>Offers whatever lane <c>D</c> carried.</summary>

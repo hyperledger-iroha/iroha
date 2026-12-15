@@ -38,7 +38,7 @@ private def payloadIn (instanceId : Bytes) (number : Nat) (context : Bytes) (bit
   let epoch := field (little 8 number) ++ field (field context)
   let body := field (little 4 kind) ++ field (field instanceId) ++ field epoch ++
     field (little 8 h) ++ field (little 8 v) ++ field (field block) ++ field (field result) ++
-    subjectFields bitmapBytes s ++ field (field sig)
+    subjectFields bitmapBytes s ++ field (little 8 sig.length ++ sig)
   little 4 tag ++ field body
 
 -- frame_hash::<WireMessage> from the native schema identity. These 16 bytes
@@ -58,8 +58,8 @@ def encodeValue := encodeIn (List.replicate 32 5) 0 (List.replicate 32 0xe0) 1
 exactly with the claimed fields. Lengths are fixed by the two Rust types. -/
 def readValue (s : Subject) (k : Kind) (h v : Nat) (block result packet : Bytes) : Option Bytes :=
   let (valid,length) := match s with
-    | .vote i => (decide (i < 7),318)
-    | .qc ss => (ss == (List.range 7).filter (fun j => ss.contains j),324)
+    | .vote i => (decide (i < 7),325)
+    | .qc ss => (ss == (List.range 7).filter (fun j => ss.contains j),331)
   let sig := packet.drop (length - 96)
   if valid && h < 2^64 && v < 2^64 && block.length == 32 && result.length == 32 && packet.length == length &&
       packet.drop 40 == payload s k h v block result sig &&

@@ -7,12 +7,27 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLedgerSelectionV1
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.offline.KagemushaWalletEnrollmentRefusalV1
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+
+/** Check the loaded bridge's size contract before using either reported size for allocation. */
+internal class NativeWalletFinalityBoundsV1 {
+    private val packed = KagemushaWalletNativeV1.finalityBounds()
+    val epochBytes = (packed ushr 32).toInt()
+    val ledgerBytes = (packed and 0xffff_ffffL).toInt()
+
+    init {
+        // compact.rs sets the certificate ceiling. ledger_finality.rs adds one bootstrap
+        // output row and the fixed framing allowance. Changes to either need separate review.
+        assertTrue(epochBytes == 256 * 1024 || epochBytes == 1024 * 1024, "Unexpected epoch limit $epochBytes")
+        assertEquals(epochBytes + 1024 * 1024 + 16 * 1024, ledgerBytes, "Unexpected ledger finality limit")
+    }
+}
 
 /** Actual host JNI boundary checks; no installed monetary provider or phone qualification. */
 @Tag("host-native")
@@ -77,7 +92,16 @@ class KagemushaWalletHostNativeV1Test {
             second: ByteArray = byteArrayOf(), third: ByteArray = byteArrayOf()) =
             assertNotNull(KagemushaWalletNativeV1.setup(0, if (selector == 52 || selector == 55) 0 else 1, identity, selector, low, high,
                 token, first, second, third))
+        val managedMax = ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES
+        assertEquals(262_144, managedMax)
+        val managed = KagemushaWalletSetupInputV1(53, first = ByteArray(managedMax)).first()
+        assertEquals(managedMax, managed.size)
+        assertFailsWith<IllegalArgumentException> {
+            KagemushaWalletSetupInputV1(53, first = ByteArray(managedMax + 1))
+        }
+        val nativeMax = NativeWalletFinalityBoundsV1().epochBytes
         for (reply in listOf(call(52), call(53, first = byteArrayOf(1)),
+            call(53, first = managed), call(53, first = ByteArray(nativeMax)),
             call(53, low = -1, first = byteArrayOf(1)))) {
             assertEquals(-2, reply.status)
             assertTrue(reply.bytes().isEmpty())
@@ -87,7 +111,7 @@ class KagemushaWalletHostNativeV1Test {
             call(53), call(53, high = 1, first = byteArrayOf(1)),
             call(53, token = 1, first = byteArrayOf(1)),
             call(53, identity = ByteArray(32) { 1 }, first = byteArrayOf(1)),
-            call(53, first = ByteArray(256 * 1024 + 1)),
+            call(53, first = ByteArray(nativeMax + 1)),
             call(53, first = byteArrayOf(1), second = byteArrayOf(1)),
             call(53, first = byteArrayOf(1), third = byteArrayOf(1)),
         )

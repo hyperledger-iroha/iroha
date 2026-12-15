@@ -163,13 +163,19 @@ theorem claim_once {ctx : Ctx A} {who : AccountId} {a : ClaimArgs} {s : Session}
   rw [hc] at hc'; cases hc'
   omega
 
+/-- A new entry asset cannot change the disposition of an existing claim. -/
+theorem claim_entry_asset (ctx : Ctx A) (asset : Option AssetDefId) (who : AccountId)
+    (a : ClaimArgs) (w : World (State A)) :
+    (claim { ctx with entryAsset := asset } who a).run w = (claim ctx who a).run w := by
+  with_unfolding_all rfl
+
 isi "iroha.instruction.v1::game::ClaimGamePayoutV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for ClaimGamePayoutV1",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_verified_game_movement"]
   model := claim
   characterization := [claim_ok]
   effects := [claim_within]
-  authority := [claim_authority]
+  authority := [claim_authority, claim_entry_asset]
   conservation := [claim_conserves, claim_accounting]
   invariant := [claim_once]
 

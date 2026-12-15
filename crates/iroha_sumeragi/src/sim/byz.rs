@@ -279,7 +279,10 @@ pub fn relabel(msg: &WireMessage, id: Hash32) -> WireMessage {
             p.proposal.parent_qc = p.proposal.parent_qc.as_ref().map(|q| qc(q, id));
             WireMessage::Proposal(Box::new(p))
         }
-        WireMessage::Vote(v) => WireMessage::Vote(Vote { instance: id, ..*v }),
+        WireMessage::Vote(v) => WireMessage::Vote(Vote {
+            instance: id,
+            ..v.clone()
+        }),
         WireMessage::Qc(q) => WireMessage::Qc(qc(q, id)),
         WireMessage::Timeout(t) => WireMessage::Timeout(Box::new(TimeoutVote {
             instance: id,
@@ -941,7 +944,7 @@ impl World {
                     hq: t.hq(),
                 })
                 .collect(),
-            agg_sig: aggregate(&chosen.iter().map(|t| t.sig).collect::<Vec<_>>()),
+            agg_sig: aggregate(&chosen.iter().map(|t| t.sig.clone()).collect::<Vec<_>>()),
             high_pqc,
         };
         self.adv.min_tcs.insert(key, tc.clone());
@@ -985,7 +988,7 @@ impl World {
                         hq: t.hq(),
                     })
                     .collect(),
-                agg_sig: aggregate(&chosen.iter().map(|t| t.sig).collect::<Vec<_>>()),
+                agg_sig: aggregate(&chosen.iter().map(|t| t.sig.clone()).collect::<Vec<_>>()),
                 high_pqc: Some(older),
             };
             self.trace(r, format!("downgraded TC h{} v{}", t.height, t.view));
@@ -1012,7 +1015,7 @@ impl World {
         if pool.len() >= need || pool.contains_key(&v.signer) {
             return;
         }
-        pool.insert(v.signer, v.sig);
+        pool.insert(v.signer, v.sig.clone());
         if pool.len() < need {
             while self.adv.short.len() > 256 {
                 self.adv.short.pop_first();
@@ -1020,7 +1023,7 @@ impl World {
             return;
         }
         let signers: Vec<u32> = pool.keys().copied().collect();
-        let sigs: Vec<Signature> = pool.values().copied().collect();
+        let sigs: Vec<Signature> = pool.values().cloned().collect();
         let qc = Qc {
             epoch: v.epoch,
             kind: v.kind,
@@ -1064,7 +1067,7 @@ impl World {
             return;
         }
         let pool = self.adv.over.entry(key).or_default();
-        pool.insert(v.signer, v.sig);
+        pool.insert(v.signer, v.sig.clone());
         if pool.len() < committee.q() {
             while self.adv.over.len() > 256 {
                 self.adv.over.pop_first();
@@ -1098,7 +1101,7 @@ impl World {
             result: v.result,
             signers: Bitmap::from_indices(committee.n(), votes.keys().copied())
                 .unwrap_or_else(|| Bitmap::new(committee.n())),
-            agg_sig: aggregate(&votes.values().copied().collect::<Vec<_>>()),
+            agg_sig: aggregate(&votes.values().cloned().collect::<Vec<_>>()),
         };
         self.trace(
             r,
@@ -1523,8 +1526,13 @@ impl World {
                         });
                         self.byz_send_all(r, height, sync, now);
                         if self.adv.counter.is_multiple_of(10) {
-                            let mut table =
-                                vec![0; crate::availability::MAX_AVAILABILITY_FRAME_BYTES];
+                            // This simulator models fixed-width signatures and budgets the
+                            // full legal row count of its own suite for each flood message.
+                            let bytes = 4
+                                + SIGNATURE_LEN
+                                + crate::availability::MAX_DA_CHUNK_COUNT as usize
+                                    * (32 + SIGNATURE_LEN);
+                            let mut table = vec![0; bytes];
                             table[..4].copy_from_slice(
                                 &crate::availability::MAX_DA_CHUNK_COUNT.to_be_bytes(),
                             );
@@ -1587,7 +1595,9 @@ impl World {
                         height,
                         view: tview,
                         entries,
-                        agg_sig: crate::types::AggregateSignature(junk_sig(self.adv.counter).0),
+                        agg_sig: crate::types::AggregateSignature(
+                            *junk_sig(self.adv.counter).bls().unwrap(),
+                        ),
                         high_pqc: Some(high),
                     };
                     let status = Status {

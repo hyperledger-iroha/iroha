@@ -2,9 +2,9 @@ import Iroha.Isi.Privacy.SettlementFinalize
 import Iroha.Isi.Privacy.SettlementRotation
 
 /-! Every private-settlement instruction preserves an existing spend's original receipt
-reference. Governance sees the same pools, origins, locked heads and finalized legs
+reference. Governance sees the same pools, origins, registered pools and finalized legs
 published by carriers. A funding lock pinned by a registered bridge bundle keeps its escrow row,
-and its custody balance does not decrease, under every modelled step except Finalize; Abort and
+and its custody balance does not decrease, under every modelled step except Finalize. Abort and
 the block-start expiry sweep release the pins. -/
 namespace Iroha.Isi.Privacy.Settlement
 

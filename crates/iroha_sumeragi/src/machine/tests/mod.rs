@@ -924,7 +924,7 @@ impl H {
             .filter(|t| t.high_pqc.is_some())
             .max_by(|a, b| a.hq().cmp(&b.hq()).then(b.signer.cmp(&a.signer)))
             .and_then(|t| t.high_pqc.clone());
-        let sigs: Vec<Signature> = timeouts.iter().map(|t| t.sig).collect();
+        let sigs: Vec<Signature> = timeouts.iter().map(|t| t.sig.clone()).collect();
         TimeoutCert {
             epoch: self.config(self.height()).epoch.id,
             instance: I,

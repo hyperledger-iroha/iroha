@@ -387,6 +387,30 @@ fn signed_minimum() -> BigInt {
     BigInt::from_twos_bytes(&bytes).expect("signed minimum")
 }
 #[test]
+fn telemetry_f64_matches_decimal_parsing_bitwise_across_scales() {
+    for scale in 0..=MAX_DECIMAL_SCALE {
+        for magnitude in [
+            0_i64,
+            1,
+            5,
+            7,
+            125,
+            999_999_999,
+            2_147_483_647,
+            2_147_483_648,
+            2_147_483_649,
+            9_007_199_254_740_993,
+            9_007_199_254_740_995,
+        ] {
+            for signed in [magnitude, -magnitude] {
+                let value = Numeric::try_new(signed, scale).unwrap();
+                let parsed = value.to_string().parse::<f64>().unwrap();
+                assert_eq!(value.to_f64_lossy().to_bits(), parsed.to_bits(), "{value}");
+            }
+        }
+    }
+}
+#[test]
 fn lossy_f64_conversion_is_explicit_and_finite_across_the_domain() {
     let beyond_exact_binary_range = decimal("9007199254740993");
     assert_eq!(

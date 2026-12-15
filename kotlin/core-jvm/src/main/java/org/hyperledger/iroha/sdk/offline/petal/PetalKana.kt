@@ -76,7 +76,7 @@ enum class PetalKanaLane(
  * | `P0`, `P1` polarity | 296 data tiles × 1 bit (light or dark) | 37 B | 20 B | 17 B |
  * | `K0`, `K1` glyph | 298 data tiles × 4 bits (one of sixteen katakana) | 149 B | 116 B | 33 B |
  *
- * A light tile is filled light with its glyph in ink; a dark tile is black with its glyph in pink.
+ * Light tiles use ink glyphs. Dark tiles use pink-to-ice glyphs on black.
  * Data tile `i` of a band (its tiles that are not pilots, in reading order) shows bit `i` of the
  * band's polarity codeword (most significant bit first; the last two data tiles, beyond the
  * codeword, are light) and nibble `i` of its glyph codeword (the high nibble of byte `i / 2` for
@@ -286,7 +286,12 @@ object PetalKana {
      * capture whose square [frame] decoded under [header] (the stream tag and frame its lanes
      * name). A lane passes when its Reed–Solomon codeword decodes, with 0, ⅛, ¼, ⅓ or ½ of its
      * parity bytes' worth of its least confident bytes erased, into data whose [kanaCheck] matches
-     * [header]'s frame, the frame after it or the frame before it. Returns four entries in
+     * [header]'s frame, the frame after it or the frame before it. Polarity gets one additional
+     * trial at 13 erasures. A failed polarity lane retries with a threshold fitted to its visible
+     * data tiles and 0, 7 or 13 erasures. A failed glyph word can use verified polarity to disambiguate
+     * glyphs and rank uncertain bytes, bound to that exact frame. If the full tile still fails
+     * and enough detail remains, it reads the tile centres or, under strong blur, a 6×6 grid
+     * with edge suppression and optional correction for verified neighbours. Returns four entries in
      * [PetalKanaLane.ALL] order, `null` where no lane was read.
      */
     @JvmStatic
@@ -314,12 +319,12 @@ object PetalKana {
         return PetalKanaReader().observe(image, frame, band)
     }
 
-    /**
-     * Tries Reed–Solomon with 0, n/8, n/4, n/3 and n/2 of the least confident bytes of [word] erased
-     * (n the parity bytes; a stable ranking: ties keep byte order) and returns the first result
-     * whose check matches [header]'s frame, the frame after it or the frame before it. [order] and
-     * [trial] are scratch (at least [PetalKanaLane.wordLength] entries).
-     */
+    private val POLARITY_TRIALS = intArrayOf(0, 2, 4, 5, 8, 13)
+    private val GLYPH_TRIALS = intArrayOf(0, 4, 8, 11, 16)
+    private val LEVEL_TRIALS = intArrayOf(0, 7, 13)
+    private val SOFT_TRIALS = intArrayOf(7, 15, 23, 29)
+
+    /** Erase the least confident bytes first. A soft glyph read can only match its polarity's exact header. */
     internal fun decodeKanaWord(
         lane: PetalKanaLane,
         header: PetalLaneHeader,
@@ -328,35 +333,58 @@ object PetalKana {
         order: IntArray,
         trial: ByteArray,
         checkScratch: ByteArray,
+        retry: Boolean = false,
     ): PetalKanaResult? {
         val length = lane.wordLength
-        // stable sort of byte positions by confidence (`sort_by` with `total_cmp`)
-        for (i in 0 until length) {
-            val key = confidence[i]
-            var j = i - 1
-            while (j >= 0 && PetalNumerics.totalCompare(confidence[order[j]], key) > 0) {
-                order[j + 1] = order[j]
-                j -= 1
-            }
-            order[j + 1] = i
+        val mask = lane.whiteningBytes
+        require(trial.size == length)
+        val schedule = when {
+            retry && lane.isGlyph -> SOFT_TRIALS
+            retry -> LEVEL_TRIALS
+            lane.isGlyph -> GLYPH_TRIALS
+            else -> POLARITY_TRIALS
         }
-        val nsym = lane.parityLength
-        val schedule = intArrayOf(0, nsym / 8, nsym / 4, nsym / 3, nsym / 2)
-        var previous = -1
+        val frames = if (retry && lane.isGlyph) 1 else 3
+        var ranked = false
         for (erasures in schedule) {
-            if (erasures == previous) continue // `dedup` of consecutive repeats
-            previous = erasures
-            System.arraycopy(word, 0, trial, 0, length)
-            for (index in 0 until erasures) trial[order[index]] = 0
-            val result = decodeOrNull(lane, trial.copyOf(length), order, erasures) ?: continue
-            for (step in 0 until 3) {
+            // The schedules are ascending. Keep only the longest prefix a trial
+            // can erase. Equal keys stay behind earlier positions, even at the cut.
+            if (erasures != 0 && !ranked) {
+                val keep = schedule.last()
+                for (i in 0 until length) {
+                    val key = confidence[i]
+                    var j = i - 1
+                    if (i >= keep) {
+                        if (PetalNumerics.totalCompare(confidence[order[keep - 1]], key) <= 0) continue
+                        j = keep - 2
+                    }
+                    while (j >= 0 && PetalNumerics.totalCompare(confidence[order[j]], key) > 0) {
+                        order[j + 1] = order[j]
+                        j -= 1
+                    }
+                    order[j + 1] = i
+                }
+                ranked = true
+            }
+            // Restore the whole trial after any unsuccessful CRC check. Erased
+            // positions are zero on the wire, hence the mask after unwhitening.
+            for (i in 0 until length) trial[i] = (word[i].toInt() xor mask[i].toInt()).toByte()
+            for (index in 0 until erasures) {
+                val at = order[index]
+                trial[at] = mask[at]
+            }
+            val corrected = lane.codec.decodeInPlace(trial, order, erasures)
+            if (corrected < 0) continue
+            for (step in 0 until frames) {
                 // the square's frame, the frame after it, the frame before it
                 val candidate = when (step) {
                     0 -> header
                     1 -> PetalLaneHeader(header.tag, (header.frame + 1) and PetalStream.MAX_FRAME)
                     else -> PetalLaneHeader(header.tag, (header.frame - 1) and PetalStream.MAX_FRAME)
                 }
-                if (checkMatches(candidate, lane, result.dataView, checkScratch)) return PetalKanaResult(result, candidate)
+                if (checkMatches(candidate, lane, trial, checkScratch)) {
+                    return PetalKanaResult(PetalLaneResult(trial.copyOf(lane.dataLength), corrected, erasures), candidate)
+                }
             }
         }
         return null
@@ -431,11 +459,11 @@ internal object PetalKanaTables {
 
     private const val GLYPHS = PetalGlyphs.GLYPH_COUNT
 
-    /** Tile-local coordinate of every grid index on either axis: `(i + ½) · 25 / 12` … */
+    /** Offset from the tile centre of each grid index: `(i + ½) · 25 / 12 − 12.5` … */
     @JvmField
     val GRID = DoubleArray(PetalKana.KANA_GRID)
 
-    /** … and of the coarse grid: `(i + ½) · 25 / 6`. */
+    /** … and of the coarse grid: `(i + ½) · 25 / 6 − 12.5`. */
     @JvmField
     val COARSE_GRID = DoubleArray(PetalKana.KANA_COARSE_GRID)
 
@@ -443,7 +471,7 @@ internal object PetalKanaTables {
     @JvmField
     val INSIDE = DoubleArray(PetalKana.KANA_BLURS.size * POINTS)
 
-    /** Per blur and glyph (at [offset]): the ink at the grid points, mean-centred. */
+    /** Per blur, groups of eight glyphs with their mean-centred ink interleaved by sample. */
     @JvmField
     val INK = DoubleArray(PetalKana.KANA_BLURS.size * GLYPHS * POINTS)
 
@@ -469,33 +497,36 @@ internal object PetalKanaTables {
     val COARSE_DARK = DoubleArray(COARSE_LIGHT.size)
 
     init {
-        for (i in 0 until PetalKana.KANA_GRID) GRID[i] = gridPoint(i, PetalKana.KANA_GRID)
-        for (i in 0 until PetalKana.KANA_COARSE_GRID) COARSE_GRID[i] = gridPoint(i, PetalKana.KANA_COARSE_GRID)
+        for (i in 0 until PetalKana.KANA_GRID) GRID[i] = gridPoint(i, PetalKana.KANA_GRID) - PetalLayout.KANA_TILE / 2.0
+        for (i in 0 until PetalKana.KANA_COARSE_GRID) COARSE_GRID[i] = gridPoint(i, PetalKana.KANA_COARSE_GRID) - PetalLayout.KANA_TILE / 2.0
         val inside = raster(-1)
         val inks = Array(GLYPHS) { raster(it) }
         val pass = DoubleArray(RASTER_SIDE * RASTER_SIDE)
         val insideBlurred = DoubleArray(RASTER_SIDE * RASTER_SIDE)
         val inkBlurred = DoubleArray(RASTER_SIDE * RASTER_SIDE)
+        val ink = DoubleArray(POINTS)
         val light = DoubleArray(POINTS)
         val coarseInside = DoubleArray(COARSE_POINTS)
         val coarseInk = DoubleArray(COARSE_POINTS)
         val coarseLight = DoubleArray(COARSE_POINTS)
         for (blur in PetalKana.KANA_BLURS.indices) {
-            val sigma = PetalKana.KANA_BLURS[blur]
-            blurRaster(inside, sigma, pass, insideBlurred)
+            val kernel = RasterBlur(blur)
+            kernel.apply(inside, pass, insideBlurred)
             sampleRaster(insideBlurred, PetalKana.KANA_GRID, INSIDE, blur * POINTS)
             for (glyph in 0 until GLYPHS) {
-                blurRaster(inks[glyph], sigma, pass, inkBlurred)
+                kernel.apply(inks[glyph], pass, inkBlurred)
                 val at = offset(blur, glyph)
-                sampleRaster(inkBlurred, PetalKana.KANA_GRID, INK, at)
-                for (p in 0 until POINTS) light[p] = INSIDE[blur * POINTS + p] - INK[at + p]
+                sampleRaster(inkBlurred, PetalKana.KANA_GRID, ink, 0)
+                for (p in 0 until POINTS) light[p] = INSIDE[blur * POINTS + p] - ink[p]
                 val lightNorm = norm(light, 0, POINTS)
-                val darkNorm = norm(INK, at, POINTS)
+                val darkNorm = norm(ink, 0, POINTS)
                 LIGHT_NORM[blur * GLYPHS + glyph] = lightNorm
                 DARK_NORM[blur * GLYPHS + glyph] = darkNorm
+                val first = offset(blur, glyph - glyph % 8) + glyph % 8
                 for (p in 0 until POINTS) {
+                    INK[first + 8 * p] = ink[p]
                     LIGHT[at + p] = light[p] / lightNorm
-                    DARK[at + p] = INK[at + p] / darkNorm
+                    DARK[at + p] = ink[p] / darkNorm
                 }
                 if (blur == COARSE_BLUR) {
                     sampleRaster(insideBlurred, PetalKana.KANA_COARSE_GRID, coarseInside, 0)
@@ -512,7 +543,7 @@ internal object PetalKanaTables {
         }
     }
 
-    /** Offset of the templates of [glyph] under blur [blur] in [INK], [LIGHT] and [DARK]. */
+    /** Offset of a glyph in [LIGHT] and [DARK], or a group in [INK] when glyph is 0 or 8. */
     fun offset(blur: Int, glyph: Int): Int = (blur * GLYPHS + glyph) * POINTS
 
     /** Tile-local coordinate of grid index [i] on either axis of a grid of [side] points. */
@@ -545,35 +576,60 @@ internal object PetalKanaTables {
     }
 
     /**
-     * Separable Gaussian blur of a raster into [out] ([pass] is scratch): taps every
-     * [RASTER_STEP] out to `⌈3σ / step⌉`, weights `exp(−d² / (2σ²))` normalised by their sum,
-     * points outside counting as zero; rows first.
+     * One separable Gaussian kernel per blur, shared by the inside and all glyphs.
+     * Bilinear interpolation only needs two adjacent raster positions per grid
+     * coordinate. The pilot blur also serves the coarse grid.
      */
-    private fun blurRaster(table: DoubleArray, sigma: Double, pass: DoubleArray, out: DoubleArray) {
-        val reach = Math.ceil(3.0 * sigma / RASTER_STEP).toInt()
-        val weights = DoubleArray(2 * reach + 1)
-        for (k in -reach..reach) {
-            val d = k.toDouble() * RASTER_STEP
-            weights[k + reach] = StrictMath.exp(-(d * d) / (2.0 * sigma * sigma))
-        }
-        var sum = 0.0
-        for (weight in weights) sum += weight
-        for (index in weights.indices) weights[index] = weights[index] / sum
-        blurPass(table, pass, weights, reach, true)
-        blurPass(pass, out, weights, reach, false)
-    }
+    internal class RasterBlur(blur: Int) {
+        private val reach: Int
+        private val weights: DoubleArray
+        private val positions: IntArray
 
-    private fun blurPass(source: DoubleArray, out: DoubleArray, weights: DoubleArray, reach: Int, alongRows: Boolean) {
-        for (b in 0 until RASTER_SIDE) {
-            for (a in 0 until RASTER_SIDE) {
-                var acc = 0.0
-                for (k in -reach..reach) {
-                    val aa = if (alongRows) a + k else a
-                    val bb = if (alongRows) b else b + k
-                    if (aa < 0 || bb < 0 || aa >= RASTER_SIDE || bb >= RASTER_SIDE) continue
-                    acc += weights[k + reach] * source[bb * RASTER_SIDE + aa]
+        init {
+            val sigma = PetalKana.KANA_BLURS[blur]
+            reach = Math.ceil(3.0 * sigma / RASTER_STEP).toInt()
+            weights = DoubleArray(2 * reach + 1)
+            for (k in -reach..reach) {
+                val d = k.toDouble() * RASTER_STEP
+                weights[k + reach] = StrictMath.exp(-(d * d) / (2.0 * sigma * sigma))
+            }
+            val sum = weights.sum()
+            for (index in weights.indices) weights[index] /= sum
+
+            val coarse = if (blur == COARSE_BLUR) PetalKana.KANA_COARSE_GRID else 0
+            positions = IntArray(2 * (PetalKana.KANA_GRID + coarse))
+            var at = 0
+            for (side in intArrayOf(PetalKana.KANA_GRID, coarse)) {
+                for (i in 0 until side) {
+                    val low = ((gridPoint(i, side) + RASTER_MARGIN) / RASTER_STEP).toInt()
+                    positions[at++] = low
+                    positions[at++] = low + 1
                 }
-                out[b * RASTER_SIDE + a] = acc
+            }
+        }
+
+        /** Write only the cells used by [sampleRaster]. Keep each sum in increasing tap order. */
+        fun apply(source: DoubleArray, pass: DoubleArray, out: DoubleArray) {
+            // Every row contributes to the vertical pass, but only at the sampled columns.
+            for (x in positions) {
+                val first = maxOf(-reach, -x)
+                val last = minOf(reach, RASTER_SIDE - 1 - x)
+                for (y in 0 until RASTER_SIDE) {
+                    val at = y * RASTER_SIDE + x
+                    var acc = 0.0
+                    for (k in first..last) acc += weights[k + reach] * source[at + k]
+                    pass[at] = acc
+                }
+            }
+            for (y in positions) {
+                val first = maxOf(-reach, -y)
+                val last = minOf(reach, RASTER_SIDE - 1 - y)
+                for (x in positions) {
+                    val at = y * RASTER_SIDE + x
+                    var acc = 0.0
+                    for (k in first..last) acc += weights[k + reach] * pass[at + k * RASTER_SIDE]
+                    out[at] = acc
+                }
             }
         }
     }
@@ -598,6 +654,151 @@ internal object PetalKanaTables {
         for (p in 0 until n) sum += out[offset + p]
         val mean = sum / n.toDouble()
         for (p in 0 until n) out[offset + p] = out[offset + p] - mean
+    }
+
+    /**
+     * At the largest pilot blur, adjacent samples often share one sensor
+     * pixel. Pool each 2×2 template block and model stray light from the
+     * four edges before scoring, once for all frames.
+     */
+    internal object BroadBlur {
+        private const val SIDE = PetalKana.KANA_COARSE_GRID
+        // Centred sum and difference of opposing 4^(-distance) profiles,
+        // scaled to integers. The two axes are orthogonal and sum to zero.
+        private val axes = arrayOf(
+            doubleArrayOf(38.0, -13.0, -25.0, -25.0, -13.0, 38.0),
+            doubleArrayOf(341.0, 84.0, 16.0, -16.0, -84.0, -341.0),
+        )
+        val light = project(LIGHT, axes, 0.9375)
+        val dark = project(DARK, axes, 0.9375)
+
+        /** For weak bands, remove the predicted light from adjacent tiles before ranking glyphs. */
+        object Neighbours {
+            // Opposing 3^(-distance) profiles for the wider blur.
+            private val axes = arrayOf(
+                doubleArrayOf(23.0, -7.0, -16.0, -16.0, -7.0, 23.0),
+                doubleArrayOf(121.0, 39.0, 9.0, -9.0, -39.0, -121.0),
+            )
+            val light = project(LIGHT, axes, 0.75, smooth = true)
+            val dark = project(DARK, axes, 0.75, smooth = true)
+            val lightBias = biases(light, 12.0)
+            val darkBias = biases(dark, 18.0)
+
+            // Project each neighbour pattern once. Runtime correction is one subtraction per glyph.
+            private fun biases(weights: DoubleArray, amplitude: Double): DoubleArray {
+                val edge = doubleArrayOf(1.0, 1.0 / 3, 1.0 / 9, 1.0 / 27, 1.0 / 81, 1.0 / 243)
+                val out = DoubleArray(16 * GLYPHS)
+                for (mask in 1..15) for (p in 0 until COARSE_POINTS) {
+                    val x = p % SIDE
+                    val y = p / SIDE
+                    var spill = 0.0
+                    if (mask and 1 != 0) spill += edge[x]
+                    if (mask and 2 != 0) spill += edge[SIDE - 1 - x]
+                    if (mask and 4 != 0) spill += edge[y]
+                    if (mask and 8 != 0) spill += edge[SIDE - 1 - y]
+                    for (g in 0 until GLYPHS) {
+                        val i = (g - g % 8) * COARSE_POINTS + p * 8 + g % 8
+                        out[mask * GLYPHS + g] += spill * amplitude * weights[i]
+                    }
+                }
+                return out
+            }
+        }
+
+        /** Separable [1, 3, 1] / 5, extending the nearest sample at each border. */
+        private fun smoothAxis(t: DoubleArray, scratch: DoubleArray, step: Int) {
+            t.copyInto(scratch)
+            for (p in t.indices) {
+                val k = p / step % SIDE
+                val left = if (k == 0) p else p - step
+                val right = if (k == SIDE - 1) p else p + step
+                t[p] = (scratch[left] + scratch[p] * 3.0 + scratch[right]) / 5.0
+            }
+        }
+
+        private fun project(full: DoubleArray, axes: Array<DoubleArray>, reduction: Double, smooth: Boolean = false): DoubleArray {
+            val out = DoubleArray(GLYPHS * COARSE_POINTS)
+            val t = DoubleArray(COARSE_POINTS)
+            val v = DoubleArray(COARSE_POINTS)
+            for (glyph in 0 until GLYPHS) {
+                val base = offset(PetalKana.KANA_BLURS.lastIndex, glyph)
+                val stride = PetalKana.KANA_GRID
+                for (p in t.indices) {
+                    val i = base + 2 * ((p / SIDE) * stride + p % SIDE)
+                    t[p] = (full[i] + full[i + 1] + full[i + stride] + full[i + stride + 1]) * 0.25
+                }
+                if (smooth) {
+                    smoothAxis(t, v, 1)
+                    smoothAxis(t, v, SIDE)
+                }
+                val mean = t.average()
+                for (p in t.indices) {
+                    t[p] -= mean
+                    v[p] = t[p]
+                }
+                // Retain more stroke contrast when the neighbour bias is known.
+                for (axis in axes) {
+                    var dx = 0.0
+                    var dy = 0.0
+                    for (p in t.indices) {
+                        dx += t[p] * axis[p % SIDE]
+                        dy += t[p] * axis[p / SIDE]
+                    }
+                    val scale = reduction / (SIDE * axis.sumOf { it * it })
+                    for (p in t.indices) v[p] -= (dx * axis[p % SIDE] + dy * axis[p / SIDE]) * scale
+                }
+                // Normalize in this weighted metric. Store in the same blocks as templateDots.
+                var energy = 0.0
+                for (p in t.indices) energy += v[p] * t[p]
+                val length = Math.sqrt(energy)
+                val first = (glyph - glyph % 8) * COARSE_POINTS + glyph % 8
+                for (p in t.indices) out[first + 8 * p] = v[p] / length
+            }
+            return out
+        }
+
+        /** Half confidence at a normalized lead of 1/64, or 1/128 after neighbour correction. */
+        fun confidence(scores: DoubleArray, first: Int, energy: Double, corrected: Boolean = false): Double {
+            if (energy <= 1e-9) return 0.0
+            var second = -Double.MAX_VALUE
+            for (g in scores.indices) if (g != first && scores[g] > second) second = scores[g]
+            val gap = scores[first] - second
+            val power = gap * gap
+            val divisor = if (corrected) 16384.0 else 4096.0
+            return power / (power + energy / divisor)
+        }
+    }
+
+    /** Built only if a failed glyph word qualifies for a read of the tile centres. */
+    internal object Centres {
+        private const val BORDER = 2
+        private const val SIDE = PetalKana.KANA_GRID - 2 * BORDER
+        const val POINTS = SIDE * SIDE
+        val grid = GRID.copyOfRange(BORDER, BORDER + SIDE)
+        val light = crop(LIGHT)
+        val dark = crop(DARK)
+
+        /** Keep the original sample spacing. Re-centre and normalize on the smaller support. */
+        private fun crop(full: DoubleArray): DoubleArray {
+            val out = DoubleArray(PetalKana.KANA_BLURS.size * GLYPHS * POINTS)
+            val values = DoubleArray(POINTS)
+            for (blur in PetalKana.KANA_BLURS.indices) for (glyph in 0 until GLYPHS) {
+                val base = offset(blur, glyph)
+                var sum = 0.0
+                for (j in 0 until SIDE) for (i in 0 until SIDE) {
+                    val value = full[base + (BORDER + j) * PetalKana.KANA_GRID + BORDER + i]
+                    values[j * SIDE + i] = value
+                    sum += value
+                }
+                val mean = sum / POINTS
+                for (i in values.indices) values[i] -= mean
+                val length = norm(values, 0, POINTS)
+                // Same groups of eight as the full ink table.
+                val first = (blur * GLYPHS + glyph - glyph % 8) * POINTS + glyph % 8
+                for (p in values.indices) out[first + 8 * p] = values[p] / length
+            }
+            return out
+        }
     }
 
     /** The length of `values[offset until offset + count]`, at least `1e-12`. */
@@ -630,16 +831,19 @@ internal class PetalKanaReader {
         /** A pilot whose final correlation is below this is not used. */
         const val PILOT_MIN = 0.5
 
-        val REFINE_COARSE = doubleArrayOf(1.0)
-        val REFINE_FINE = doubleArrayOf(1.0, 0.5, 0.25)
+        val BLURS = PetalKana.KANA_BLURS.size
     }
 
     private var image: PetalLuma? = null
     private var pose: PetalPose? = null
     private val point = DoubleArray(6)
-    private val samples = DoubleArray(POINTS)
+    private var samples = DoubleArray(POINTS)
+    // Swap buffers between full-grid tiles. Only visible, non-flat tiles
+    // participate, so the pair may cross a clipped stretch or a pilot.
+    private var previousSamples = DoubleArray(POINTS)
+    private val previousScores = DoubleArray(PetalGlyphs.GLYPH_COUNT)
 
-    /** The samples, mean and energy of the last [sampleTile]. */
+    /** The samples, mean and energy of the last [sampleTile] or [sampleDot]. */
     private var count = 0
     private var mean = 0.0
     private var energy = 0.0
@@ -654,6 +858,10 @@ internal class PetalKanaReader {
     private val coarseX = DoubleArray(PILOTS)
     private val coarseY = DoubleArray(PILOTS)
     private var coarseCount = 0
+    private val fitX = DoubleArray(PILOTS * BLURS)
+    private val fitY = DoubleArray(PILOTS * BLURS)
+    private val fitScore = DoubleArray(PILOTS * BLURS)
+    private val fitLevel = DoubleArray(PILOTS * BLURS)
     private val foundCentreX = DoubleArray(PILOTS)
     private val foundCentreY = DoubleArray(PILOTS)
     private val foundShiftX = DoubleArray(PILOTS)
@@ -686,10 +894,14 @@ internal class PetalKanaReader {
     private var blur = 0
     private val tileRead = BooleanArray(DATA)
     private val tileLight = BooleanArray(DATA)
+    private val tileLevel = DoubleArray(DATA)
+    private val presentLevels = DoubleArray(PetalKana.KANA_POLARITY_WORD * 8)
     private val tileMargin = DoubleArray(DATA)
     private val tileGlyph = IntArray(DATA)
     private val tileLead = DoubleArray(DATA)
     private val scores = DoubleArray(PetalGlyphs.GLYPH_COUNT)
+    private val lightScores = DoubleArray(DATA * PetalGlyphs.GLYPH_COUNT)
+    private val darkScores = DoubleArray(DATA * PetalGlyphs.GLYPH_COUNT)
 
     // codewords
     private val polarity = ByteArray(PetalKana.KANA_POLARITY_WORD)
@@ -697,7 +909,8 @@ internal class PetalKanaReader {
     private val glyphs = ByteArray(PetalKana.KANA_GLYPH_WORD)
     private val glyphConfidence = DoubleArray(PetalKana.KANA_GLYPH_WORD)
     private val order = IntArray(PetalKana.KANA_GLYPH_WORD)
-    private val trial = ByteArray(PetalKana.KANA_GLYPH_WORD)
+    private val polarityTrial = ByteArray(PetalKana.KANA_POLARITY_WORD)
+    private val glyphTrial = ByteArray(PetalKana.KANA_GLYPH_WORD)
     private val checkScratch = ByteArray(4 + PetalKana.KANA_GLYPH_ATOMS * PetalLanes.ATOM_LEN)
 
     /** [PetalKana.readKana] into [results] (four entries in [PetalKanaLane.ALL] order, cleared first). */
@@ -732,11 +945,271 @@ internal class PetalKanaReader {
             }
             val polarityLane = PetalKanaLane.of(band, false)
             val glyphLane = PetalKanaLane.of(band, true)
-            results[2 * band] = PetalKana.decodeKanaWord(polarityLane, header, polarity, polarityConfidence, order, trial, checkScratch)
-            results[2 * band + 1] = PetalKana.decodeKanaWord(glyphLane, header, glyphs, glyphConfidence, order, trial, checkScratch)
+            val signs = PetalKana.decodeKanaWord(polarityLane, header, polarity, polarityConfidence, order, polarityTrial, checkScratch)
+                ?: recoverPolarity(polarityLane, header, tileRead, tileLevel)
+            results[2 * band] = signs
+            results[2 * band + 1] = PetalKana.decodeKanaWord(glyphLane, header, glyphs, glyphConfidence, order, glyphTrial, checkScratch)
+                ?: signs?.let { recoverGlyphs(glyphLane, it, tileRead, lightScores, darkScores, tileLead) }
         }
         this.image = null
         this.pose = null
+    }
+
+    /** A failed pilot threshold gets one independent fit to the observed polarity tiles. */
+    internal fun recoverPolarity(
+        lane: PetalKanaLane,
+        header: PetalLaneHeader,
+        read: BooleanArray,
+        levels: DoubleArray,
+    ): PetalKanaResult? {
+        var count = 0
+        for (i in presentLevels.indices) if (read[i]) presentLevels[count++] = levels[i]
+        if (count == 0) return null
+        val threshold = PetalDecoder.twoMeans(presentLevels, count)
+        Arrays.fill(polarity, 0.toByte())
+        Arrays.fill(polarityConfidence, Double.MAX_VALUE)
+        for (i in presentLevels.indices) {
+            val byte = i / 8
+            if (read[i] && levels[i] > threshold) {
+                polarity[byte] = (polarity[byte].toInt() or (1 shl (7 - i % 8))).toByte()
+            }
+            val margin = if (read[i]) Math.abs(levels[i] - threshold) else 0.0
+            polarityConfidence[byte] = PetalNumerics.min(polarityConfidence[byte], margin)
+        }
+        return PetalKana.decodeKanaWord(lane, header, polarity, polarityConfidence, order, polarityTrial, checkScratch, retry = true)
+    }
+
+    private enum class GlyphRead { FULL, INTERIOR, BROAD, CORRECTED }
+
+    /**
+     * Only ambiguous broad bands need this workspace. Both reads visit the same visible
+     * tiles in order, but the first can stop early at the uncertainty limit.
+     */
+    internal class BroadBand {
+        private val stride = PetalLayout.KANA_COLUMNS + 2
+        private val grid = IntArray(stride * (PetalLayout.KANA_ROWS + 2))
+        val samples = DoubleArray(DATA * PetalKanaTables.COARSE_POINTS)
+        val energies = DoubleArray(DATA)
+        var savedThrough = -1
+
+        private fun cell(tile: Int): Int =
+            (PetalLayout.TILE_ROW[tile] + 1) * stride + PetalLayout.TILE_COLUMN[tile] + 1
+
+        fun prepare(band: Int, signs: ByteArray) {
+            savedThrough = -1
+            grid.fill(0)
+            for (p in 0 until PILOTS) {
+                val tile = PetalLayout.KANA_PILOT_TILES[band * PILOTS + p]
+                if (PetalLayout.KANA_PILOT_LIGHT[p]) grid[cell(tile)] = 1
+            }
+            for (i in 0 until DATA) {
+                if (i >= signs.size * 8 || (signs[i / 8].toInt() ushr (7 - i % 8)) and 1 != 0) {
+                    grid[cell(PetalLayout.KANA_DATA_TILES[band * DATA + i])] = 1
+                }
+            }
+        }
+
+        fun mask(tile: Int): Int {
+            val j = cell(tile)
+            return grid[j - 1] or (grid[j + 1] shl 1) or (grid[j - stride] shl 2) or (grid[j + stride] shl 3)
+        }
+    }
+
+    private var broadBand: BroadBand? = null
+
+    /**
+     * Reconstruct the polarity word, including its parity bytes. Only a failed glyph
+     * lane pays for the soft read. The two final tiles are always light.
+     */
+    internal fun recoverGlyphs(
+        lane: PetalKanaLane,
+        verified: PetalKanaResult,
+        read: BooleanArray,
+        light: DoubleArray,
+        dark: DoubleArray,
+        leads: DoubleArray,
+    ): PetalKanaResult? {
+        val signs = PetalKana.encodeKanaLane(PetalKanaLane.of(lane.band, false), verified.result.dataView)
+        val skipFull = blur == PetalKana.KANA_BLURS.lastIndex && fullReadTooUncertain(signs, read, light, dark)
+        if (!skipFull) {
+            softGlyphs(lane, verified.header, signs, read, light, dark, GlyphRead.FULL)?.let { return it }
+        }
+        val lead = centreLead(read, leads)
+        if (blur != PetalKana.KANA_BLURS.lastIndex) {
+            return if (lead >= 0.06) softGlyphs(lane, verified.header, signs, read, light, dark, GlyphRead.INTERIOR) else null
+        }
+        if (lead < 11.0 / 256) return null
+        val band = if (lead < 1.0 / 16) {
+            val workspace = broadBand ?: BroadBand().also { broadBand = it }
+            workspace.prepare(lane.band, signs)
+            workspace
+        } else null
+        if (lead >= 3.0 / 64) {
+            softGlyphs(lane, verified.header, signs, read, light, dark, GlyphRead.BROAD, band)?.let { return it }
+        }
+        if (band == null) return null
+        return softGlyphs(lane, verified.header, signs, read, light, dark, GlyphRead.CORRECTED, band)
+    }
+
+    /** Mean original lead on visible tiles, or zero if clipping exceeds the byte parity budget. */
+    internal fun centreLead(read: BooleanArray, leads: DoubleArray): Double {
+        var missing = 0
+        var present = 0
+        var sum = 0.0
+        for (i in 0 until DATA) {
+            if (read[i]) {
+                sum += leads[i]
+                present++
+            }
+            if (i % 2 == 1 && (!read[i - 1] || !read[i])) {
+                if (++missing > PetalKana.KANA_GLYPH_PARITY) return 0.0
+            }
+        }
+        return sum / present
+    }
+
+    /** Sample halfway between the square pose and pilot fit for both retry grids. */
+    private fun scoreCentre(band: Int, index: Int, light: Boolean, mode: GlyphRead, cache: BroadBand?) {
+        val tile = PetalLayout.KANA_DATA_TILES[band * DATA + index]
+        val offset = index * PetalKanaTables.COARSE_POINTS
+        if (cache != null && index <= cache.savedThrough) {
+            count = PetalKanaTables.COARSE_POINTS
+            cache.samples.copyInto(samples, 0, offset, offset + count)
+            energy = cache.energies[index]
+        } else {
+            val x = PetalLayout.TILE_X[tile]
+            val y = PetalLayout.TILE_Y[tile]
+            val half = PetalLayout.KANA_TILE / 2.0
+            shiftAt(x + half, y + half)
+            val grid = if (mode == GlyphRead.INTERIOR) PetalKanaTables.Centres.grid else PetalKanaTables.COARSE_GRID
+            sampleTile(x, y, solution[0] * 0.5, solution[1] * 0.5, grid)
+            if (mode == GlyphRead.BROAD && cache != null) {
+                samples.copyInto(cache.samples, offset, 0, count)
+                cache.energies[index] = energy
+                cache.savedThrough = index
+            }
+        }
+        if (energy <= 1e-9) {
+            Arrays.fill(scores, 0.0)
+            return
+        }
+        if (mode == GlyphRead.CORRECTED) {
+            val table = PetalKanaTables.BroadBlur.Neighbours
+            templateDots(if (light) table.light else table.dark, 0)
+            val bias = if (light) table.lightBias else table.darkBias
+            val start = cache!!.mask(tile) * PetalGlyphs.GLYPH_COUNT
+            for (g in scores.indices) scores[g] -= bias[start + g]
+            return
+        }
+        if (mode == GlyphRead.BROAD) {
+            val table = PetalKanaTables.BroadBlur
+            templateDots(if (light) table.light else table.dark, 0)
+            return
+        }
+        val templates = if (light) PetalKanaTables.Centres.light else PetalKanaTables.Centres.dark
+        templateDots(templates, blur * PetalGlyphs.GLYPH_COUNT * PetalKanaTables.Centres.POINTS)
+        val root = Math.sqrt(energy)
+        for (g in scores.indices) scores[g] /= root
+    }
+
+    /**
+     * Reject a hopeless full-grid read before evaluating thousands of exponentials.
+     * For x <= 0, max(0, 1 + x/64)^64 <= exp(x), so the resulting probability
+     * is an upper bound. Use a margin for rounding. Never rank or accept a word
+     * from this bound, and still try the independent grid.
+     */
+    internal fun fullReadTooUncertain(
+        signs: ByteArray,
+        read: BooleanArray,
+        light: DoubleArray,
+        dark: DoubleArray,
+    ): Boolean {
+        var uncertainty = 0.0
+        var weight = 1.0
+        for (i in 0 until DATA) {
+            if (read[i]) {
+                val isLight = i >= signs.size * 8 || (signs[i / 8].toInt() ushr (7 - i % 8)) and 1 != 0
+                val values = if (isLight) light else dark
+                val offset = i * PetalGlyphs.GLYPH_COUNT
+                val best = values[offset + bestGlyph(values, offset)]
+                val scale = 0.125 / (1.01 - best)
+                var mass = 0.0
+                for (g in 0 until PetalGlyphs.GLYPH_COUNT) {
+                    var p = 1.0 + (values[offset + g] - best) * scale
+                    if (p <= 0.0) continue
+                    p *= p
+                    p *= p
+                    p *= p
+                    p *= p
+                    p *= p
+                    mass += p * p
+                }
+                weight /= mass
+            } else {
+                weight = 0.0
+            }
+            if (i % 2 == 1) {
+                uncertainty += 1.0 - weight
+                if (uncertainty > 48.0 + 1e-8) return true
+                weight = 1.0
+            }
+        }
+        return false
+    }
+
+    /** All trials use the same polarity, uncertainty limit, erasures and exact frame check. */
+    private fun softGlyphs(
+        lane: PetalKanaLane,
+        header: PetalLaneHeader,
+        signs: ByteArray,
+        read: BooleanArray,
+        light: DoubleArray,
+        dark: DoubleArray,
+        mode: GlyphRead,
+        cache: BroadBand? = null,
+    ): PetalKanaResult? {
+        Arrays.fill(glyphs, 0.toByte())
+        Arrays.fill(glyphConfidence, 1.0)
+        val centres = mode != GlyphRead.FULL
+        val broad = mode == GlyphRead.BROAD || mode == GlyphRead.CORRECTED
+        var uncertainty = 0.0
+        for (i in 0 until DATA) {
+            val byte = i / 2
+            if (read[i]) {
+                val isLight = i >= signs.size * 8 || (signs[i / 8].toInt() ushr (7 - i % 8)) and 1 != 0
+                if (centres) scoreCentre(lane.band, i, isLight, mode, cache)
+                val values = if (centres) scores else if (isLight) light else dark
+                val offset = if (centres) 0 else i * PetalGlyphs.GLYPH_COUNT
+                val first = bestGlyph(values, offset)
+                val nibble = if (i % 2 == 0) first shl 4 else first
+                glyphs[byte] = (glyphs[byte].toInt() or nibble).toByte()
+                glyphConfidence[byte] *= if (broad) {
+                    PetalKanaTables.BroadBlur.confidence(scores, first, energy, mode == GlyphRead.CORRECTED)
+                } else {
+                    // Normalize all 16 correlations. Poor template matches spread the mass.
+                    val best = values[offset + first]
+                    var mass = 0.0
+                    for (g in 0 until PetalGlyphs.GLYPH_COUNT) {
+                        mass += StrictMath.exp((values[offset + g] - best) * 8.0 / (1.01 - best))
+                    }
+                    1.0 / mass
+                }
+            } else {
+                glyphConfidence[byte] = 0.0
+            }
+            if (i % 2 == 1) {
+                uncertainty += 1.0 - glyphConfidence[byte]
+                if (uncertainty > 48.0) return null
+            }
+        }
+        return PetalKana.decodeKanaWord(lane, header, glyphs, glyphConfidence, order, glyphTrial, checkScratch, retry = true)
+    }
+
+    /** Correlation ties go to the first glyph in the alphabet. */
+    private fun bestGlyph(values: DoubleArray, offset: Int): Int {
+        var first = 0
+        for (g in 1 until PetalGlyphs.GLYPH_COUNT) if (values[offset + g] > values[offset + first]) first = g
+        return first
     }
 
     /** [PetalKana.observeBand]. */
@@ -777,14 +1250,18 @@ internal class PetalKanaReader {
             }
         }
         if (coarseCount < 2) return false
-        // the blur under which the pilots, each at its best shift within a unit, correlate best
+        // Score each of the nine shifts once against all blur templates.
+        for (c in 0 until coarseCount) {
+            scoreShift(c, 0, BLURS, coarseX[c], coarseY[c], reset = true)
+            refinePilot(c, 0, BLURS, 1.0)
+        }
+        // Sum in pilot order. Equal scores keep the first blur.
         blur = 0
         var best = -Double.MAX_VALUE
         for (index in PetalKana.KANA_BLURS.indices) {
             var sum = 0.0
             for (c in 0 until coarseCount) {
-                refinePilot(coarseTile[c], index, coarseX[c], coarseY[c], REFINE_COARSE)
-                sum += bestScore
+                sum += fitScore[c * BLURS + index]
             }
             if (sum > best) {
                 best = sum
@@ -794,17 +1271,16 @@ internal class PetalKanaReader {
         foundCount = 0
         for (c in 0 until coarseCount) {
             val tile = coarseTile[c]
-            refinePilot(tile, blur, coarseX[c], coarseY[c], REFINE_FINE)
-            if (bestScore < PILOT_MIN) continue
-            val shiftX = bestX
-            val shiftY = bestY
-            sampleTile(PetalLayout.TILE_X[tile], PetalLayout.TILE_Y[tile], shiftX, shiftY, PetalKanaTables.GRID)
+            refinePilot(c, blur, blur + 1, 0.5)
+            refinePilot(c, blur, blur + 1, 0.25)
+            val at = c * BLURS + blur
+            if (fitScore[at] < PILOT_MIN) continue
             val half = PetalLayout.KANA_TILE / 2.0
             foundCentreX[foundCount] = PetalLayout.TILE_X[tile] + half
             foundCentreY[foundCount] = PetalLayout.TILE_Y[tile] + half
-            foundShiftX[foundCount] = shiftX
-            foundShiftY[foundCount] = shiftY
-            foundLevel[foundCount] = mean
+            foundShiftX[foundCount] = fitX[at]
+            foundShiftY[foundCount] = fitY[at]
+            foundLevel[foundCount] = fitLevel[at]
             foundLight[foundCount] = PetalLayout.KANA_PILOT_LIGHT[PetalLayout.TILE_PILOT[tile]]
             foundCount += 1
         }
@@ -818,6 +1294,10 @@ internal class PetalKanaReader {
         darkSlope = lineSlope
         val inside = PetalKanaTables.INSIDE
         val ink = PetalKanaTables.INK
+        var pending = -1
+        var pendingInside = 0.0
+        var pendingRoot = 0.0
+        val inkOffset = PetalKanaTables.offset(blur, 0)
         for (i in 0 until DATA) {
             val tile = PetalLayout.KANA_DATA_TILES[band * DATA + i]
             tileRead[i] = false
@@ -826,40 +1306,155 @@ internal class PetalKanaReader {
             val y0 = PetalLayout.TILE_Y[tile]
             val half = PetalLayout.KANA_TILE / 2.0
             val centreX = x0 + half
-            val centreY = y0 + half
-            shiftAt(centreX, centreY)
-            sampleTile(x0, y0, solution[0], solution[1], PetalKanaTables.GRID)
             val x = (centreX - PetalLayout.CANVAS / 2.0) / 512.0
             val high = lightIntercept + lightSlope * x
             val low = darkIntercept + darkSlope * x
             val halfContrast = (high - low) / 2.0
             if (halfContrast <= 1.0) continue
             val threshold = (high + low) / 2.0
-            // a light template is the inside less the ink, so one dot product with the inside and
-            // one with each glyph's ink give both polarities' correlations
-            java.util.Arrays.fill(scores, 0.0)
-            if (energy > 1e-9) {
-                val root = Math.sqrt(energy)
-                val insideDot = dot(inside, blur * POINTS)
-                for (g in 0 until PetalGlyphs.GLYPH_COUNT) {
-                    val inkDot = dot(ink, PetalKanaTables.offset(blur, g))
-                    val norms = blur * PetalGlyphs.GLYPH_COUNT + g
-                    val light = (insideDot - inkDot) / PetalKanaTables.LIGHT_NORM[norms] / root
-                    val dark = inkDot / PetalKanaTables.DARK_NORM[norms] / root
-                    scores[g] = PetalNumerics.max(light, dark)
-                }
-            }
-            var first = 0
-            for (g in 1 until PetalGlyphs.GLYPH_COUNT) if (scores[g] > scores[first]) first = g
-            var second = -Double.MAX_VALUE
-            for (g in 0 until PetalGlyphs.GLYPH_COUNT) if (g != first) second = PetalNumerics.max(second, scores[g])
+            shiftAt(centreX, y0 + half)
+            val insideDot = sampleDot(x0, y0, solution[0], solution[1], PetalKanaTables.GRID, inside, blur * POINTS)
             tileRead[i] = true
+            tileLevel[i] = mean
             tileLight[i] = mean > threshold
             tileMargin[i] = Math.abs(mean - threshold) / halfContrast
-            tileGlyph[i] = first
-            tileLead[i] = scores[first] - second
+            if (!(energy > 1e-9)) {
+                val offset = i * PetalGlyphs.GLYPH_COUNT
+                Arrays.fill(lightScores, offset, offset + PetalGlyphs.GLYPH_COUNT, 0.0)
+                Arrays.fill(darkScores, offset, offset + PetalGlyphs.GLYPH_COUNT, 0.0)
+                tileGlyph[i] = 0
+                tileLead[i] = 0.0
+                continue
+            }
+            val root = Math.sqrt(energy)
+            if (pending < 0) {
+                val tmp = previousSamples
+                previousSamples = samples
+                samples = tmp
+                pending = i
+                pendingInside = insideDot
+                pendingRoot = root
+            } else {
+                pairDots(ink, inkOffset)
+                rankTile(pending, pendingInside, pendingRoot, previousScores)
+                rankTile(i, insideDot, root, scores)
+                pending = -1
+            }
+        }
+        // With an odd number of tiles, restore the unmatched sample buffer
+        // for a single score even if later flat tiles overwrote the other one.
+        if (pending >= 0) {
+            val tmp = previousSamples
+            previousSamples = samples
+            samples = tmp
+            templateDots(ink, inkOffset)
+            rankTile(pending, pendingInside, pendingRoot, scores)
         }
         return true
+    }
+
+    /** A light template is the inside less the ink, so the same dot products give both polarities. */
+    private fun rankTile(i: Int, insideDot: Double, root: Double, scores: DoubleArray) {
+        val lightNorm = PetalKanaTables.LIGHT_NORM
+        val darkNorm = PetalKanaTables.DARK_NORM
+        val normOffset = blur * PetalGlyphs.GLYPH_COUNT
+        val offset = i * PetalGlyphs.GLYPH_COUNT
+        var first = 0
+        var best = -Double.MAX_VALUE
+        var second = -Double.MAX_VALUE
+        for (g in 0 until PetalGlyphs.GLYPH_COUNT) {
+            val inkDot = scores[g]
+            val norms = normOffset + g
+            val light = (insideDot - inkDot) / lightNorm[norms] / root
+            val dark = inkDot / darkNorm[norms] / root
+            lightScores[offset + g] = light
+            darkScores[offset + g] = dark
+            // Both correlations are finite. Rank them during this pass.
+            // Equal scores keep the earlier glyph.
+            val score = if (light > dark) light else dark
+            if (score > best) {
+                second = best
+                best = score
+                first = g
+            } else if (score > second) {
+                second = score
+            }
+        }
+        tileGlyph[i] = first
+        tileLead[i] = best - second
+    }
+
+    /** Share each template load across two tiles. Keep both sums in grid order. */
+    private fun pairDots(templates: DoubleArray, start: Int) {
+        val av = previousSamples
+        val bv = samples
+        val aScores = previousScores
+        val bScores = scores
+        for (group in 0 until PetalGlyphs.GLYPH_COUNT / 8) {
+            val base = 8 * group
+            var at = start + base * POINTS
+            var a0 = 0.0
+            var a1 = 0.0
+            var a2 = 0.0
+            var a3 = 0.0
+            var a4 = 0.0
+            var a5 = 0.0
+            var a6 = 0.0
+            var a7 = 0.0
+            var b0 = 0.0
+            var b1 = 0.0
+            var b2 = 0.0
+            var b3 = 0.0
+            var b4 = 0.0
+            var b5 = 0.0
+            var b6 = 0.0
+            var b7 = 0.0
+            for (i in 0 until POINTS) {
+                val x = av[i]
+                val y = bv[i]
+                val t0 = templates[at]
+                a0 += x * t0
+                b0 += y * t0
+                val t1 = templates[at + 1]
+                a1 += x * t1
+                b1 += y * t1
+                val t2 = templates[at + 2]
+                a2 += x * t2
+                b2 += y * t2
+                val t3 = templates[at + 3]
+                a3 += x * t3
+                b3 += y * t3
+                val t4 = templates[at + 4]
+                a4 += x * t4
+                b4 += y * t4
+                val t5 = templates[at + 5]
+                a5 += x * t5
+                b5 += y * t5
+                val t6 = templates[at + 6]
+                a6 += x * t6
+                b6 += y * t6
+                val t7 = templates[at + 7]
+                a7 += x * t7
+                b7 += y * t7
+                at += 8
+            }
+            aScores[base] = a0
+            aScores[base + 1] = a1
+            aScores[base + 2] = a2
+            aScores[base + 3] = a3
+            aScores[base + 4] = a4
+            aScores[base + 5] = a5
+            aScores[base + 6] = a6
+            aScores[base + 7] = a7
+            bScores[base] = b0
+            bScores[base + 1] = b1
+            bScores[base + 2] = b2
+            bScores[base + 3] = b3
+            bScores[base + 4] = b4
+            bScores[base + 5] = b5
+            bScores[base + 6] = b6
+            bScores[base + 7] = b7
+        }
     }
 
     /**
@@ -880,8 +1475,11 @@ internal class PetalKanaReader {
             for (dx in -steps..steps) {
                 val sx = COARSE_STEP * dx.toDouble()
                 val sy = COARSE_STEP * dy.toDouble()
-                sampleTile(PetalLayout.TILE_X[tile], PetalLayout.TILE_Y[tile], sx, sy, PetalKanaTables.COARSE_GRID)
-                val score = correlate(template, offset)
+                val product = sampleDot(
+                    PetalLayout.TILE_X[tile], PetalLayout.TILE_Y[tile], sx, sy,
+                    PetalKanaTables.COARSE_GRID, template, offset,
+                )
+                val score = if (energy <= 1e-9) 0.0 else product / Math.sqrt(energy)
                 if (score > best) {
                     bx = sx
                     by = sy
@@ -895,52 +1493,84 @@ internal class PetalKanaReader {
     }
 
     /**
-     * Refines a pilot's shift under [blurIndex]: the best of the shifts one step around it, for
-     * steps of [steps] in turn (ties keep the earlier); the result is left in [bestX], [bestY] and
-     * [bestScore].
+     * Try the eight neighbours in row order, keeping the previous winner's score and level at
+     * the centre. Blurs are searched together only when they share the same starting shift.
      */
-    private fun refinePilot(tile: Int, blurIndex: Int, startX: Double, startY: Double, steps: DoubleArray) {
-        var bx = startX
-        var by = startY
-        var best = pilotScore(tile, blurIndex, startX, startY)
-        for (step in steps) {
-            val centreX = bx
-            val centreY = by
-            for (dy in -1..1) {
-                for (dx in -1..1) {
-                    if (dx == 0 && dy == 0) continue
-                    val sx = centreX + step * dx.toDouble()
-                    val sy = centreY + step * dy.toDouble()
-                    val score = pilotScore(tile, blurIndex, sx, sy)
-                    if (score > best) {
-                        bx = sx
-                        by = sy
-                        best = score
-                    }
-                }
+    private fun refinePilot(c: Int, first: Int, end: Int, step: Double) {
+        val centreX = fitX[c * BLURS + first]
+        val centreY = fitY[c * BLURS + first]
+        for (dy in -1..1) {
+            for (dx in -1..1) {
+                if (dx == 0 && dy == 0) continue
+                scoreShift(c, first, end, centreX + step * dx.toDouble(), centreY + step * dy.toDouble())
             }
         }
-        bestX = bx
-        bestY = by
-        bestScore = best
     }
 
-    /** The correlation of a pilot tile's samples, moved by `(sx, sy)`, with its template under [blurIndex]. */
-    private fun pilotScore(tile: Int, blurIndex: Int, sx: Double, sy: Double): Double {
+    /**
+     * The first shift initializes every candidate. Strict comparison then keeps the centre on
+     * a tie, including when a reader is reused.
+     */
+    private fun scoreShift(c: Int, first: Int, end: Int, sx: Double, sy: Double, reset: Boolean = false) {
+        val tile = coarseTile[c]
         val pilot = PetalLayout.TILE_PILOT[tile]
-        sampleTile(PetalLayout.TILE_X[tile], PetalLayout.TILE_Y[tile], sx, sy, PetalKanaTables.GRID)
-        val offset = PetalKanaTables.offset(blurIndex, PetalLayout.KANA_PILOT_GLYPHS[pilot])
-        return correlate(if (PetalLayout.KANA_PILOT_LIGHT[pilot]) PetalKanaTables.LIGHT else PetalKanaTables.DARK, offset)
+        val glyph = PetalLayout.KANA_PILOT_GLYPHS[pilot]
+        val templates = if (PetalLayout.KANA_PILOT_LIGHT[pilot]) PetalKanaTables.LIGHT else PetalKanaTables.DARK
+        val initial = sampleDot(
+            PetalLayout.TILE_X[tile], PetalLayout.TILE_Y[tile], sx, sy,
+            PetalKanaTables.GRID, templates, PetalKanaTables.offset(first, glyph),
+        )
+        val root = if (energy <= 1e-9) 0.0 else Math.sqrt(energy)
+        for (index in first until end) {
+            val product = if (index == first) initial else dot(templates, PetalKanaTables.offset(index, glyph))
+            val score = if (root == 0.0) 0.0 else product / root
+            val at = c * BLURS + index
+            if (reset || score > fitScore[at]) {
+                fitX[at] = sx
+                fitY[at] = sy
+                fitScore[at] = score
+                fitLevel[at] = mean
+            }
+        }
+    }
+
+    /**
+     * Compute the first template product while centring each sample and
+     * accumulating energy. Each sum keeps its original grid order. Retain
+     * the centred samples for the other pilot blurs or glyph templates.
+     */
+    private fun sampleDot(
+        x: Double,
+        y: Double,
+        sx: Double,
+        sy: Double,
+        grid: DoubleArray,
+        templates: DoubleArray,
+        offset: Int,
+    ): Double {
+        sampleRaw(x, y, sx, sy, grid)
+        val m = mean
+        val values = samples
+        var dot = 0.0
+        var e = 0.0
+        for (i in 0 until count) {
+            val centred = values[i] - m
+            values[i] = centred
+            e += centred * centred
+            dot += centred * templates[offset + i]
+        }
+        energy = e
+        return dot
     }
 
     /**
      * Samples the tile whose top-left corner is `(x, y)` (square coordinates), moved by
      * `(sx, sy)`, at the [grid] × [grid] points into [samples]: the pose maps the tile's centre `o`
      * and the points one unit to its right and below it (`o + u`, `o + v`), and grid point `(a, b)`
-     * from the centre is sampled at `(o + b·v) + a·u`. The samples are left minus their mean; the
-     * mean goes to [mean] and their energy (the sum of their squares) to [energy].
+     * from the centre is sampled at `(o + b·v) + a·u`.
+     * Save the sum divided by the sample count in [mean] for centring.
      */
-    private fun sampleTile(x: Double, y: Double, sx: Double, sy: Double, grid: DoubleArray) {
+    private fun sampleRaw(x: Double, y: Double, sx: Double, sy: Double, grid: DoubleArray) {
         val image = image!!
         val pose = pose!!
         val p = point
@@ -950,59 +1580,113 @@ internal class PetalKanaReader {
         pose.applyInto(cx, cy, p, 0)
         pose.applyInto(cx + 1.0, cy, p, 2)
         pose.applyInto(cx, cy + 1.0, p, 4)
-        val ux = p[2] - p[0]
-        val uy = p[3] - p[1]
-        val vx = p[4] - p[0]
-        val vy = p[5] - p[1]
-        // `PetalLuma.sample`, inlined: bilinear between pixel centres, clamped to the border
-        val pixels = image.pixels
-        val width = image.width
-        val maxX = (width - 1).toDouble()
-        val maxY = (image.height - 1).toDouble()
-        val lastX = width - 1
-        val lastY = image.height - 1
-        val side = grid.size
-        var sum = 0.0
-        var index = 0
-        for (j in 0 until side) {
-            val b = grid[j] - half
-            val rowX = p[0] + b * vx
-            val rowY = p[1] + b * vy
-            for (i in 0 until side) {
-                val a = grid[i] - half
-                var fx = rowX + a * ux - 0.5
-                if (fx < 0.0) fx = 0.0
-                if (fx > maxX) fx = maxX
-                var fy = rowY + a * uy - 0.5
-                if (fy < 0.0) fy = 0.0
-                if (fy > maxY) fy = maxY
-                // fx and fy are not negative (or NaN, which truncates to 0 as floor does)
-                val x0 = fx.toInt()
-                val y0 = fy.toInt()
-                val x1 = if (x0 < lastX) x0 + 1 else lastX
-                val y1 = if (y0 < lastY) y0 + 1 else lastY
-                val tx = fx - x0.toDouble()
-                val ty = fy - y0.toDouble()
-                val row0 = y0 * width
-                val row1 = y1 * width
-                val top = (pixels[row0 + x0].toInt() and 0xFF).toDouble() * (1.0 - tx) + (pixels[row0 + x1].toInt() and 0xFF).toDouble() * tx
-                val bottom = (pixels[row1 + x0].toInt() and 0xFF).toDouble() * (1.0 - tx) + (pixels[row1 + x1].toInt() and 0xFF).toDouble() * tx
-                val value = top * (1.0 - ty) + bottom * ty
-                samples[index] = value
-                sum += value
-                index += 1
-            }
-        }
-        val m = sum / index.toDouble()
+        val sum = sampleGrid(image, p, grid, samples)
+        count = grid.size * grid.size
+        mean = sum / count.toDouble()
+    }
+
+    /** The verified-polarity retry needs only glyph templates, with no inside dot. */
+    private fun sampleTile(x: Double, y: Double, sx: Double, sy: Double, grid: DoubleArray) {
+        sampleRaw(x, y, sx, sy, grid)
+        val m = mean
         var e = 0.0
-        for (k in 0 until index) {
+        for (k in 0 until count) {
             val centred = samples[k] - m
             samples[k] = centred
             e += centred * centred
         }
-        count = index
-        mean = m
         energy = e
+    }
+
+    /**
+     * Bilinear samples in grid order, plus their sum. All grids lie strictly within
+     * the square. Its affine extrema bound every tap even with tilt or mirroring. Use
+     * the same row-then-column arithmetic for the bounds as for the samples.
+     */
+    internal fun sampleGrid(image: PetalLuma, p: DoubleArray, grid: DoubleArray, out: DoubleArray): Double {
+        val ux = p[2] - p[0]
+        val uy = p[3] - p[1]
+        val vx = p[4] - p[0]
+        val vy = p[5] - p[1]
+        val half = PetalLayout.KANA_TILE / 2.0
+        val bx = half * Math.abs(vx)
+        val by = half * Math.abs(vy)
+        val ax = half * Math.abs(ux)
+        val ay = half * Math.abs(uy)
+        val pixels = image.pixels
+        val width = image.width
+        var sum = 0.0
+        var index = 0
+        if (!(p[0] - bx - ax >= 0.5 && p[0] + bx + ax < width - 0.5 &&
+                p[1] - by - ay >= 0.5 && p[1] + by + ay < image.height - 0.5)) {
+            for (b in grid) {
+                val rowX = p[0] + b * vx
+                val rowY = p[1] + b * vy
+                for (a in grid) {
+                    val value = image.sample(rowX + a * ux, rowY + a * uy)
+                    out[index++] = value
+                    sum += value
+                }
+            }
+            return sum
+        }
+        for (b in grid) {
+            val rowX = p[0] + b * vx
+            val rowY = p[1] + b * vy
+            for (a in grid) {
+                val fx = rowX + a * ux - 0.5
+                val fy = rowY + a * uy - 0.5
+                val x0 = fx.toInt()
+                val y0 = fy.toInt()
+                val tx = fx - x0.toDouble()
+                val ty = fy - y0.toDouble()
+                val at = y0 * width + x0
+                val top = (pixels[at].toInt() and 255) * (1.0 - tx) + (pixels[at + 1].toInt() and 255) * tx
+                val bottom = (pixels[at + width].toInt() and 255) * (1.0 - tx) + (pixels[at + width + 1].toInt() and 255) * tx
+                val value = top * (1.0 - ty) + bottom * ty
+                out[index++] = value
+                sum += value
+            }
+        }
+        return sum
+    }
+
+    /** Eight independent sums share each sample load. Each sum keeps the original grid order. */
+    private fun templateDots(templates: DoubleArray, offset: Int) {
+        val values = samples
+        val n = count
+        for (group in 0 until PetalGlyphs.GLYPH_COUNT / 8) {
+            val glyph = 8 * group
+            var at = offset + glyph * n
+            var a = 0.0
+            var b = 0.0
+            var c = 0.0
+            var d = 0.0
+            var e = 0.0
+            var f = 0.0
+            var g = 0.0
+            var h = 0.0
+            for (i in 0 until n) {
+                val v = values[i]
+                a += v * templates[at]
+                b += v * templates[at + 1]
+                c += v * templates[at + 2]
+                d += v * templates[at + 3]
+                e += v * templates[at + 4]
+                f += v * templates[at + 5]
+                g += v * templates[at + 6]
+                h += v * templates[at + 7]
+                at += 8
+            }
+            scores[glyph] = a
+            scores[glyph + 1] = b
+            scores[glyph + 2] = c
+            scores[glyph + 3] = d
+            scores[glyph + 4] = e
+            scores[glyph + 5] = f
+            scores[glyph + 6] = g
+            scores[glyph + 7] = h
+        }
     }
 
     /** The dot product of the last [samples] with `templates[offset …]`. */
@@ -1011,10 +1695,6 @@ internal class PetalKanaReader {
         for (k in 0 until count) sum += samples[k] * templates[offset + k]
         return sum
     }
-
-    /** Correlation of the last [samples] (mean-centred, energy [energy]) with the unit, mean-centred template at `templates[offset …]`. */
-    private fun correlate(templates: DoubleArray, offset: Int): Double =
-        if (energy <= 1e-9) 0.0 else dot(templates, offset) / Math.sqrt(energy)
 
     /** Whether every corner of [tile] maps inside the image. */
     private fun tileInImage(tile: Int): Boolean {

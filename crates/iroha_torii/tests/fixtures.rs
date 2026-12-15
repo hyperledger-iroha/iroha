@@ -329,6 +329,11 @@ impl ToriiHarness {
             TelemetryProfile::Disabled,
         )
     }
+    /// Share the actual service's public execution resources with direct handler tests.
+    pub fn endpoint_execution(&self) -> &iroha_torii::EndpointExecution {
+        self.torii.endpoint_execution()
+    }
+
     /// Build the complete test router while retaining the backing Kiso task.
     pub fn router(&self) -> TestApiRouterRuntime {
         self.torii

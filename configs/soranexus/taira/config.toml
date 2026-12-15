@@ -30,9 +30,8 @@ role = "validator"
 [network]
 address = "addr:0.0.0.0:1337#BF18"
 public_address = "addr:taira-validator-1.sora.org:1337#D426"
-max_frame_bytes = 23068700
-max_frame_bytes_block_sync = 23068672
-max_frame_bytes_tx_gossip = 13631488
+# Use the compiled network defaults for the enclosing frame, block sync
+# and transaction gossip so native ML-DSA certificates fit the transport.
 p2p_queue_cap_high = 65536
 p2p_queue_cap_low = 32768
 p2p_post_queue_cap = 65536
@@ -128,7 +127,14 @@ allowed_headers = [
   "x-iroha-witness",
   "x-iroha-public-key",
 ]
-exposed_headers = ["etag", "location", "retry-after"]
+# Browser clients compare both admission hashes with the locally signed bytes.
+exposed_headers = [
+  "etag",
+  "location",
+  "retry-after",
+  "x-iroha-entrypoint-hash",
+  "x-iroha-signed-transaction-hash",
+]
 
 [torii.mcp]
 enabled = true

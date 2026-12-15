@@ -321,6 +321,17 @@ fn review_restored_set_b_lock_re_signs_the_commit() {
     let me = h.my_idx();
     let b = h.block(0, b"B");
     prop(&mut h, 0, &b, None);
+    // The set-B signer of the PrepareQC is this node (the only set-B member when n = 4), so it
+    // has Prepared first: at stage 1, `t_ready + t_retx` without a PrepareQC (§5.2). A
+    // certificate carrying a Prepare it never signed would halt it (SR46, §12.5).
+    h.exec_all();
+    let t_retx = h.core.status().t_retx;
+    let out = h.run_until(h.now + t_retx);
+    assert_eq!(
+        votes_of(&out, VoteKind::Prepare).len(),
+        1,
+        "stage 1 by the set-B member: Prepare"
+    );
     let leader = h.leader(0);
     let other = h.others(1, &[leader])[0];
     let pqc = h.qc(VoteKind::Prepare, 0, &b, &[leader, other, me]);

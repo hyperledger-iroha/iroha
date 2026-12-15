@@ -14,7 +14,14 @@ from functools import reduce
 from operator import add
 from typing import Callable, List
 
-from petal_test_support import camera_homography, capture, payload, rendered
+from petal_test_support import (
+    camera_homography,
+    capture,
+    captures_fixture,
+    luma_of,
+    payload,
+    rendered,
+)
 
 from iroha_petal import (
     CAPTURE_BUDGET_MS,
@@ -55,6 +62,17 @@ from iroha_petal.kana import (
     KanaKind,
     KanaLane,
     KanaSymbol,
+    _blurred_glyph,
+    _blurred_templates,
+    _decode_kana_word,
+    _glyph_retries,
+    _inner_templates,
+    _neighbour_bias,
+    _neighbour_masks,
+    _observe_band,
+    _recover_glyphs,
+    _recover_polarity,
+    _soft_glyph,
     coarse_template_probe,
     decode_kana_lane_counted,
     encode_kana_lane,
@@ -247,6 +265,47 @@ def kana_words(header: LaneHeader) -> list:
 
 
 class KanaLaneTest(unittest.TestCase):
+    def test_polarity_refit_excludes_missing_and_fixed_tiles_and_checks_header(self) -> None:
+        header = LaneHeader(3, 65535)
+        signs = kana_words(header)[0]
+        evidence = [
+            ([], [], 180.0 if b & (1 << i) else 90.0) for b in signs for i in reversed(range(8))
+        ]
+        evidence[: 8 * 13] = [None] * (8 * 13)
+        evidence.extend([([], [], 1e6)] * 2)
+        recovered = _recover_polarity(KanaLane.P0, LaneHeader(3, 0), evidence)
+        self.assertEqual(recovered.header, header)
+        self.assertEqual(recovered.result.erasures, 13)
+        self.assertEqual(recovered.result.data, decode_kana_lane_counted(KanaLane.P0, signs)[0])
+        self.assertIsNone(_recover_polarity(KanaLane.P0, LaneHeader(4, 0), evidence))
+        self.assertIsNone(_recover_polarity(KanaLane.P0, header, [None] * KANA_DATA_TILES))
+
+    def test_verified_polarity_recovers_glyphs_only_under_its_own_frame(self) -> None:
+        self.assertEqual(_soft_glyph([0.5] * 16), (0, 1 / 16))
+        header = LaneHeader(3, 65535)
+        signs, glyphs = kana_words(header)[:2]
+        damaged = bytearray(signs)
+        for i in range(13):
+            damaged[i] ^= 0x56
+        verified = _decode_kana_word(KanaLane.P0, LaneHeader(3, 0), bytes(damaged), [1.0] * 37)
+        self.assertEqual((verified.header, verified.result.erasures), (header, 13))
+        evidence = []
+        for i in range(KANA_DATA_TILES):
+            light = i >= 296 or (signs[i // 8] >> (7 - i % 8)) & 1
+            glyph = glyphs[i // 2] >> (4 if i % 2 == 0 else 0) & 15
+            scores = [0.0] * 16
+            scores[glyph] = 0.98
+            other = [0.0] * 16
+            other[glyph ^ 1] = 0.99
+            evidence.append((other, scores, 200.0) if light else (scores, other, 100.0))
+        evidence[:52] = [None] * 52
+        result = _recover_glyphs(KanaLane.K0, verified, evidence)
+        self.assertEqual(result.result.data, decode_kana_lane_counted(KanaLane.K0, glyphs)[0])
+        self.assertEqual(result.header, header)
+        wrong = replace(verified, header=LaneHeader(3, 0))
+        self.assertIsNone(_recover_glyphs(KanaLane.K0, wrong, evidence))
+        self.assertIsNone(_recover_glyphs(KanaLane.K0, verified, [None] * KANA_DATA_TILES))
+
     def test_lane_sizes_and_ids_are_consistent(self) -> None:
         self.assertEqual((KANA_GLYPH_WORD, KANA_POLARITY_WORD), (149, 37))
         self.assertEqual(len(kana_tiles()), KANA_TILE_COUNT)
@@ -425,6 +484,141 @@ class BandReaderTest(unittest.TestCase):
                 self.assertGreater(read.glyph_lead, 0.0)
                 self.assertGreater(read.light_margin, 0.0)
 
+    def test_inner_glyphs_recover_small_480p_only_under_verified_frame(self) -> None:
+        entry = next(c for c in captures_fixture()["captures"] if c["name"] == "small-480p")
+        image = luma_of(entry)
+        frame = decode_frame(image)
+        header = frame.atom_packets()[0].header
+        neighbour = replace(header, frame=header.frame + 1)
+        results = read_kana(image, frame, neighbour)
+        for band in range(2):
+            polarity, glyph = results[2 * band : 2 * band + 2]
+            lane = KANA_LANES[2 * band + 1]
+            evidence = [None] * KANA_DATA_TILES
+            reading, field = _observe_band(image, frame, band, evidence)
+            self.assertTrue(_glyph_retries(reading)[0])
+            self.assertIsNone(_recover_glyphs(lane, polarity, evidence))
+            self.assertEqual(glyph.header, header)
+            self.assertEqual(glyph.result.data.hex(), entry["kana_data"][2 * band + 1])
+            wrong = replace(polarity, header=neighbour)
+            inner = (image, frame.pose, field, reading.blur)
+            self.assertIsNone(_recover_glyphs(lane, wrong, evidence, inner=inner))
+
+    def test_inner_retry_counts_missing_bytes_and_ignores_absent_tile_leads(self) -> None:
+        reading = observe_band(self.image, self.frame, 0)
+        tile = replace(reading.tiles[0], glyph_lead=0.061)
+        tiles = (None, None) * 33 + (tile,) * (KANA_DATA_TILES - 66)
+        self.assertEqual(_glyph_retries(replace(reading, tiles=tiles)), (True, False))
+        extra = tiles[:66] + (None,) + tiles[67:]
+        self.assertEqual(_glyph_retries(replace(reading, tiles=extra)), (False, False))
+        weak = (replace(tile, glyph_lead=0.059),) * KANA_DATA_TILES
+        self.assertEqual(_glyph_retries(replace(reading, tiles=weak)), (False, False))
+        blurred = replace(reading, blur=KANA_BLURS[-1], tiles=weak)
+        self.assertEqual(_glyph_retries(blurred), (True, True))
+        self.assertEqual(_glyph_retries(replace(blurred, tiles=extra)), (False, False))
+        for lead, expected in (
+            (0.042, (False, False)),
+            (11 / 256, (False, True)),
+            (0.046, (False, True)),
+            (3 / 64, (True, True)),
+            (1 / 16, (True, False)),
+        ):
+            uniform = (replace(tile, glyph_lead=lead),) * KANA_DATA_TILES
+            self.assertEqual(_glyph_retries(replace(blurred, tiles=uniform)), expected)
+
+    def test_neighbour_masks_include_pilots_and_fixed_light_tail(self) -> None:
+        for band in range(2):
+            masks = _neighbour_masks(band, bytes(KANA_POLARITY_WORD))
+            self.assertEqual(masks[0], 1)  # light pilot to the left
+            self.assertEqual(list(masks[-3:]), [2, 2, 3])
+            lit = _neighbour_masks(band, bytes([255]) * KANA_POLARITY_WORD)
+            self.assertEqual((lit[0], lit[-1]), (11, 7))  # no wrap at top or bottom
+
+    def test_neighbour_correction_uses_the_same_480p_samples(self) -> None:
+        entry = next(c for c in captures_fixture()["captures"] if c["name"] == "small-480p")
+        image = luma_of(entry)
+        data = bytearray(image.data)
+        for _ in range(3):
+            for step in (1, image.width):
+                source = data.copy()
+                for p in range(step, len(data) - step):
+                    if step == 1 and p % image.width in (0, image.width - 1):
+                        continue
+                    data[p] = (source[p - step] + 2 * source[p] + source[p + step] + 2) >> 2
+        image = Luma(image.width, image.height, data)
+        frame = decode_frame(image)
+        header = frame.atom_packets()[0].header
+        evidence = [None] * KANA_DATA_TILES
+        reading, field = _observe_band(image, frame, 0, evidence)
+        self.assertEqual(_glyph_retries(reading), (True, True))
+        polarity, glyph, _, _ = read_kana(image, frame, header, (False, True))
+        self.assertEqual(glyph.header, header)
+        self.assertEqual(glyph.result.data.hex(), entry["kana_data"][1])
+        self.assertEqual((glyph.result.corrected, glyph.result.erasures), (14, 7))
+        saved = [None] * KANA_DATA_TILES
+        inner = (image, frame.pose, field, reading.blur)
+        ordinary = _recover_glyphs(KanaLane.K0, polarity, evidence, inner=inner, saved=saved)
+        self.assertIsNone(ordinary)
+        previous = saved.copy()
+        recovered = _recover_glyphs(
+            KanaLane.K0, polarity, evidence, inner=inner, saved=saved, corrected=True
+        )
+        self.assertEqual(recovered, glyph)
+        self.assertTrue(any(previous))
+        for first, second in zip(previous, saved):
+            if first is not None:
+                self.assertIs(first, second)
+
+    def test_inner_templates_are_centred_unit_vectors(self) -> None:
+        for blur in KANA_BLURS:
+            for light in (False, True):
+                for template in _inner_templates(blur, light):
+                    self.assertEqual(len(template), 64)
+                    self.assertAlmostEqual(sum(template), 0.0, places=12)
+                    self.assertAlmostEqual(sum(v * v for v in template), 1.0, places=12)
+
+    def test_blurred_templates_recover_each_pooled_glyph(self) -> None:
+        for light in (False, True):
+            templates = _blurred_templates(light)
+            # Rust broad_templates at glyph 12, row 2, column 1, after weighted normalization.
+            expected = 0.1932135022770359 if light else -0.08506717349999725
+            self.assertAlmostEqual(templates[12][13], expected, places=12)
+            broad = _blurred_templates(light, True)
+            bias = _neighbour_bias(light)
+            self.assertEqual(bias[0], (0.0,) * 16)
+            expected_weight = 0.22731284890939912 if light else -0.023755836280411488
+            expected_bias = 1.5240045699804678 if light else -13.173213059812515
+            self.assertAlmostEqual(broad[12][13], expected_weight, places=12)
+            self.assertAlmostEqual(bias[5][12], expected_bias, places=12)
+            for glyph, weights in enumerate(templates):
+                self.assertEqual(len(weights), 36)
+                self.assertAlmostEqual(sum(weights), 0.0, places=12)
+                samples = [
+                    sum(
+                        template_probe(4, glyph, light, x + u, y + v)
+                        for v in range(2)
+                        for u in range(2)
+                    ) / 4
+                    for y in range(0, 12, 2)
+                    for x in range(0, 12, 2)
+                ]
+                energy = sum(s * s for s in samples)
+                best, confidence = _blurred_glyph(samples, energy, templates)
+                self.assertEqual(best, glyph)
+                self.assertGreater(confidence, 0.0)
+
+    def test_blurred_glyph_score_gap_handles_ties_and_flat_tiles(self) -> None:
+        templates = [[0.0] * 36 for _ in range(16)]
+        samples = [1.0, -1.0] + [0.0] * 34
+        templates[3] = samples
+        self.assertEqual(_blurred_glyph(samples, 2.0, templates), (3, 4 / (4 + 2 / 4096)))
+        bias = [0.0] * 16
+        bias[3] = 1.0
+        self.assertEqual(_blurred_glyph(samples, 2.0, templates, bias), (3, 1 / (1 + 2 / 16384)))
+        templates[7] = samples
+        self.assertEqual(_blurred_glyph(samples, 2.0, templates), (3, 0.0))
+        self.assertEqual(_blurred_glyph([0.0] * 36, 0.0, templates), (0, 0.0))
+
     def test_bands_are_skipped_and_neighbouring_frames_matched(self) -> None:
         results = read_kana(self.image, self.frame, self.header, (True, False))
         self.assertEqual([r is not None for r in results], [False, False, True, True])
@@ -488,7 +682,12 @@ class CardRenderTest(unittest.TestCase):
                 v = py + 0.5 - SQUARE_TOP - tile.y
                 inked = kana_inked(glyph, u, v)
                 if inked:
-                    expected = palette.ink if light else palette.pink
+                    step = 9 - tile.row if tile.band == 0 else tile.row
+                    dark_glyph = tuple(
+                        round(p + (palette.ice[k] - p) * step / 9)
+                        for k, p in enumerate(palette.pink)
+                    )
+                    expected = palette.ink if light else dark_glyph
                 else:
                     expected = palette.light if light else palette.background
                 at = (py * 1024 + px) * 3
@@ -570,6 +769,41 @@ class UprightSessionTest(unittest.TestCase):
         following = session.push(self.shoot(2, 3), 83)
         self.assertEqual((following.kana, following.turned), ("P0K0P1K1", ""))
         self.assertEqual(session.stats().spare_turns, 0)
+
+    def test_extra_parity_budget_requires_three_steady_intervals(self) -> None:
+        session = ScanSession()
+        budget = session._capture_budget
+        self.assertEqual(
+            [budget(t) for t in (0, 100, 200, 300, 403, 503, 650)],
+            [CAPTURE_BUDGET_MS, CAPTURE_BUDGET_MS, 90, 95, 92, 92, 90],
+        )
+        for t in (850, 1050, 1250, 1650):
+            self.assertLessEqual(budget(t), 180.0)
+        self.assertEqual(budget(1650), CAPTURE_BUDGET_MS)
+        session.reset()
+        self.assertEqual([budget(t) for t in (0, 100, 200)], [CAPTURE_BUDGET_MS] * 2 + [90])
+
+    def test_slow_capture_intervals_allow_more_turns_without_borrowing_twice(self) -> None:
+        self.data = payload(12_182, 3)
+        session = costed(lambda work: A55[work.kind] * work.count)
+        times = [0, 100, 200, 300, 400, 433, 633, 833, 1033]
+        for i, timestamp in enumerate(times):
+            result = session.push(self.shoot(i, i + 1), timestamp)
+            self.assertEqual(result.kana, "P0K0P1K1")
+            self.assertEqual(result.turned, "0123" if i in (2, 4, 7, 8) else "", i)
+        self.assertEqual(session.stats().spare_turns, 4)
+        session.reset()
+        self.assertIsNone(session._last_capture_ms)
+        self.assertFalse(session._tried_turns)
+
+    def test_verified_payload_skips_remaining_repair_lanes(self) -> None:
+        for size, bands in ((200, 0), (432, 2)):
+            self.data = payload(size, 3)
+            session = costed(lambda _work: 0.0)
+            result = session.push(self.shoot(0, 1), 0)
+            self.assertEqual(result.completed.payload, self.data)
+            self.assertEqual(session.stats().kana_tries, bands)
+            self.assertEqual(session.stats().turn_tries, 0)
 
     def test_the_last_turn_try_tells_whether_a_capture_has_time_to_spare(self) -> None:
         costs = {

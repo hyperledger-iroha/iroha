@@ -107,6 +107,7 @@ use std::{
 };
 #[path = "committed_hash_journal_tests.rs"]
 mod committed_hash_journal_tests;
+mod family_writes;
 #[path = "tiered_stack_tests.rs"]
 mod tiered_stack_tests;
 #[path = "transaction_stack_tests.rs"]
@@ -375,6 +376,98 @@ fn account_role_ranges_borrow_state_without_retaining_lookup_accounts() {
     verify(&block);
     block.commit();
     verify(&world.view());
+}
+
+#[test]
+fn asset_scope_checks_borrow_the_live_definition_and_follow_rollback() {
+    let domain = DomainId::try_new("shop", "universal").unwrap();
+    let id = AssetDefinitionId::derive_from_components(domain.clone(), "coin".parse().unwrap());
+    let asset = AssetId::new(id.clone(), ALICE_ID.clone());
+    let build = |policy| {
+        AssetDefinition::numeric(id.clone(), "coin", policy, Some(domain.clone())).build(&ALICE_ID)
+    };
+    let mut world = World::default();
+    world
+        .asset_definitions
+        .insert(id.clone(), build(AssetBalancePolicy::Global));
+    let mut block = world.block();
+    let space = DataSpaceId::new(7);
+    {
+        let mut tx = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+        assert_eq!(
+            tx.resolve_asset_scope_for_hint(&asset, Some(space))
+                .unwrap(),
+            AssetBalanceScope::Global
+        );
+        tx.asset_definitions
+            .insert(id.clone(), build(AssetBalancePolicy::DataspaceRestricted));
+        assert!(tx.resolve_asset_balance_scope(&id).is_err());
+        assert_eq!(
+            tx.resolve_asset_scope_for_hint(&asset, Some(space))
+                .unwrap(),
+            AssetBalanceScope::Dataspace(space)
+        );
+        tx.current_dataspace_id = Some(space);
+        assert_eq!(
+            tx.resolve_asset_balance_scope(&id).unwrap(),
+            AssetBalanceScope::Dataspace(space)
+        );
+        assert_eq!(
+            tx.asset_definition(&id).unwrap().balance_scope_policy(),
+            AssetBalancePolicy::DataspaceRestricted
+        );
+        let stored = stored_asset_definition(&*tx, &id).unwrap();
+        assert!(std::ptr::eq(
+            asset_quantity_fields(&*tx, &id).unwrap().1,
+            stored.total_quantity()
+        ));
+        tx.asset_definitions.remove(id.clone());
+        assert!(matches!(
+            tx.resolve_asset_scope_for_hint(&asset, None),
+            Err(Error::Find(FindError::AssetDefinition(missing))) if missing == id
+        ));
+    }
+    let tx = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    assert_eq!(
+        tx.resolve_asset_balance_scope(&id).unwrap(),
+        AssetBalanceScope::Global
+    );
+}
+
+#[test]
+fn sibling_header_hash_matches_fresh_encoding_and_replays_scoped_work() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+
+    let original = BlockHeader::new(nonzero!(2_u64), None, None, 5, 0);
+    let next_view = BlockHeader::new(nonzero!(2_u64), None, None, 5, 1);
+    assert_ne!(original.hash(), next_view.hash());
+    for header in [original, original, next_view, original] {
+        assert_eq!(transaction_header_hash(&header), header.hash());
+    }
+    let measure = |hash: fn(&BlockHeader) -> HashOf<BlockHeader>| {
+        let mut budget = EncodeWorkBudget::new(1 << 20, 1 << 20);
+        let result = with_cumulative_encode_work(&mut budget, || {
+            let limits = EncodeWorkLimits {
+                max_frame_bytes: 1 << 20,
+                max_byte_visits: 1 << 20,
+                max_operations: 1 << 20,
+                max_depth: 64,
+            };
+            with_bounded_encode_work(limits, || Ok(hash(&original)))
+        })
+        .unwrap()
+        .unwrap();
+        (
+            result,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    let expected = measure(BlockHeader::hash);
+    assert!(expected.1 < 1 << 20);
+    assert_eq!(measure(transaction_header_hash), expected);
 }
 
 state_test! { sync current_block_hash_is_captured_once_and_follows_a_replaced_header

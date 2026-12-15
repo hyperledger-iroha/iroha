@@ -462,10 +462,10 @@ def main() -> int:
             except Exception:
                 time.sleep(args.poll_interval)
                 continue
-            dag_vertices = None
+            block_inputs = None
             try:
                 metrics_raw = fetch_text(status_to_metrics_url.get(status_source, args.metrics_url))
-                dag_vertices = parse_metric_value(metrics_raw, "pipeline_dag_vertices")
+                block_inputs = parse_metric_value(metrics_raw, "sumeragi_global_work_block_inputs")
             except Exception:
                 pass
             with lock:
@@ -473,7 +473,7 @@ def main() -> int:
                     {
                         "ts": time.monotonic(),
                         "status": status,
-                        "dag_vertices": dag_vertices,
+                        "block_inputs": block_inputs,
                         "status_source": status_source,
                     }
                 )
@@ -829,10 +829,10 @@ def main() -> int:
         blocks = status["blocks_non_empty"]
         if blocks <= last_block:
             continue
-        dag_vertices = sample["dag_vertices"]
+        block_inputs = sample["block_inputs"]
         txs_in_block = (
-            int(round(dag_vertices))
-            if dag_vertices is not None
+            int(round(block_inputs))
+            if block_inputs is not None
             else args.block_max
         )
         committed += txs_in_block * (blocks - last_block)

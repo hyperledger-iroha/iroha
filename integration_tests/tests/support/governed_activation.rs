@@ -76,6 +76,7 @@ fn fee() -> FeePaymentIntent {
 #[must_use]
 pub fn notice_policy() -> RuntimeUpgradePolicyV1 {
     RuntimeUpgradePolicyV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         activation: NOTICE,
         disable: NOTICE,
     }
@@ -126,7 +127,7 @@ pub fn with_governed_activation_genesis(builder: NetworkBuilder) -> Result<Netwo
 pub struct RuntimeView {
     /// Identity of the committed selection, lowercase hex.
     pub selection_id_hex: String,
-    /// Keys of the current committee, in the route's order.
+    /// Keys scheduled for the next block, in the route's order.
     pub committee: Vec<PublicKey>,
     /// Every recorded change set, by identity hex.
     pub records: Vec<(String, ChangeSetRecordV1)>,
@@ -787,7 +788,6 @@ mod tests {
             "selection_id_hex": "ab",
             "selection": {},
             "committee": [committee_key],
-            "committee_digest_hex": "cd",
             "items": [],
         });
         let view = RuntimeView::from_route(&route).expect("decode the route");

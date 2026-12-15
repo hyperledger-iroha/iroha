@@ -293,6 +293,86 @@ fn local_axt_envelope_decode_refusal_defers_and_malformed_envelope_rejects() {
     ));
 }
 
+/// A validator whose decoder capacity is exhausted defers block validation; it
+/// never rejects a block as carrying a malformed AXT proof envelope.
+#[test]
+fn proof_envelope_decode_refusal_defers_instead_of_rejecting_block() {
+    let dsid = DataSpaceId::UNIVERSAL;
+    let lane = LaneId::SINGLE;
+    let manifest_root = [0x5A; 32];
+    let descriptor = AxtDescriptor {
+        dsids: vec![dsid],
+        touches: Vec::new(),
+    };
+    let proof = AxtProofEnvelope {
+        dsid,
+        manifest_root,
+        da_commitment: None,
+        proof: vec![0xA5, 0x5A],
+        fastpq_binding: None,
+        committed_amount: None,
+        amount_commitment: None,
+    };
+    let envelope = AxtEnvelopeRecord {
+        binding: descriptor.binding().expect("descriptor binding"),
+        lane,
+        descriptor,
+        touches: Vec::new(),
+        proofs: vec![iroha_data_model::nexus::AxtProofFragment {
+            dsid,
+            proof: ProofBlob {
+                payload: norito::to_bytes(&proof).expect("proof envelope"),
+                expiry_slot: None,
+            },
+        }],
+        spends: Vec::new(),
+        commit_height: 1,
+    };
+    // Install the policy before block start so validation sees it even when
+    // this fresh State has no authenticated ledger time for a query snapshot.
+    let mut state = test_state();
+    state.set_axt_policy(
+        dsid,
+        AxtPolicyEntry {
+            manifest_root,
+            target_lane: lane,
+            active_handle_era: 1,
+            next_handle_counter: 1,
+            current_slot: 1,
+        },
+    );
+    let mut block = test_block(vec![envelope], AxtPolicySnapshot::default());
+    let state_block = state.block(block.header());
+    let snapshot = state_block.axt_block_start_snapshot().policy_snapshot();
+    assert_eq!(snapshot.entries.len(), 1, "the fixture policy is installed");
+    assert_eq!(snapshot.entries[0].dsid, dsid);
+    block
+        .replace_axt_policy_snapshot_for_testing(snapshot.clone())
+        .expect("test block has outputs");
+    let exhausted =
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let refused = norito::core::with_decode_limits_scope(exhausted, || {
+        validate_axt_envelopes(&block, &state_block)
+    });
+    assert!(
+        matches!(
+            &refused,
+            Err(BlockValidationError::ExecutionDeferred(owner)) if owner.decode_refusal().is_some()
+        ),
+        "local decoder capacity cannot reject a block: {refused:?}"
+    );
+    let decoded = validate_axt_envelopes(&block, &state_block);
+    assert!(
+        matches!(
+            &decoded,
+            Err(BlockValidationError::AxtEnvelopeValidationFailed(details))
+                if details.reason == AxtRejectReason::Proof
+                    && details.message == "FASTPQ proof envelope is missing fastpq_binding"
+        ),
+        "with capacity the same envelope decodes: {decoded:?}"
+    );
+}
+
 fn empty_envelope(commit_height: u64) -> AxtEnvelopeRecord {
     let descriptor = AxtDescriptor {
         dsids: vec![DataSpaceId::new(7)],

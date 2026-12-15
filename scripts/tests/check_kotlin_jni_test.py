@@ -987,8 +987,13 @@ def test_kotlin_ships_only_the_kagemusha_wallet_v1_surface():
         f"{wallet}/androidTest/java/{offline}/wallet/KagemushaProbeActivityBinding.kt",
         f"{wallet}/androidTest/java/{offline}/wallet/KagemushaProbeActivityObservationTest.kt",
         f"{wallet}/main/java/{offline}/wallet/KagemushaSpartanWalletV1.kt",
+        f"{wallet}/main/java/{offline}/wallet/KagemushaAndroidPqKeyV1.kt",
+        f"{wallet}/main/java/{offline}/wallet/KagemushaSpartanPqWalletV1.kt",
         f"{wallet}/main/java/{offline}/wallet/KagemushaSpartanAndroidConfirmationV1.kt",
         f"{wallet}/test/kotlin/{offline}/wallet/KagemushaSpartanWalletV1Test.kt",
+        f"{wallet}/test/kotlin/{offline}/wallet/KagemushaAndroidPqKeyV1Test.kt",
+        f"{wallet}/test/kotlin/{offline}/wallet/KagemushaSpartanPqWalletV1Test.kt",
+        f"{wallet}/test/kotlin/{offline}/wallet/KagemushaSpartanPqHostNativeV1Test.kt",
         f"{wallet}/androidTest/java/{offline}/wallet/KagemushaSpartanHardwareProbeTest.kt",
         f"{wallet}/androidTest/java/{offline}/wallet/KagemushaSpartanRuntimeDeviceTest.kt",
         *(f"{wallet}/main/java/{offline}/wallet/KagemushaWallet{name}V1.kt" for name in (

@@ -91,11 +91,12 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "json": ("norito/json",),
         "node-crypto": ("application", "consensus", "gost", "sm", "rayon"),
+        "p2p-accel": ("dep:aws-lc-rs",),
         # The batch API uses wire suites in every build. Only PQC builds enable the backend.
         "pqc": ("soranet_pq/pqc", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"),
         # Random key generation includes the backend of the default ML-DSA-65 signer.
         "rand": ("pqc",),
-        "rayon": ("dep:rayon",),
+        "rayon": ("dep:rayon", "dep:dispatch"),
         "sm": (
             "sm-ccm",
             "dep:sm2",
@@ -375,7 +376,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
 # into the defining package's default closure without an explicit policy change.
 CONTEXTUAL_SHIPPING_FEATURES: dict[str, tuple[str, ...]] = {
     "norito": (),
-    "iroha_crypto": (),
+    "iroha_crypto": ("p2p-accel",),
     "iroha_data_model": (
         "http",
         "privacy-exact12-conformance",

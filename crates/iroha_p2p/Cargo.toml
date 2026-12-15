@@ -47,8 +47,11 @@ quinn = { workspace = true, optional = true, features = ["bloom", "log", "platfo
 rcgen = "0.14.5"
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+zstd = { workspace = true }
 
 [features]
+default = ["p2p-accel"]
+p2p-accel = ["iroha_crypto/p2p-accel"]
 # Non-shipping adapters for Criterion measurements of the production record path.
 bench = []
 # Test-only Sumeragi §13.4 mutations; refused in ordinary dependency builds.

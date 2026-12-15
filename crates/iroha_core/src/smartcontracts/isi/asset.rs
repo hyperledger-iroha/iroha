@@ -2143,6 +2143,10 @@ pub mod isi {
             .into(),
         ))
     }
+    // Every lookup still reads the current transaction's retained FX policies.
+    static FX_CORRIDOR_REGISTRY_ID: LazyLock<iroha_data_model::parameter::CustomParameterId> =
+        LazyLock::new(iroha_data_model::isi::settlement::FxCorridorPolicyRegistry::parameter_id);
+
     fn decode_fx_corridor_registry(
         world: &WorldTransaction<'_, '_>,
         custom: &iroha_data_model::parameter::CustomParameter,
@@ -2176,12 +2180,11 @@ pub mod isi {
         network_id: &iroha_data_model::NetworkId,
         asset_id: &AssetId,
     ) -> Result<bool, Error> {
-        use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
         let Some(custom) = world
             .parameters
             .get()
             .custom()
-            .get(&FxCorridorPolicyRegistry::parameter_id())
+            .get(&*FX_CORRIDOR_REGISTRY_ID)
         else {
             return Ok(false);
         };
@@ -2210,13 +2213,12 @@ pub mod isi {
         state_transaction: &StateTransaction<'_, '_>,
         account_id: &AccountId,
     ) -> Result<bool, Error> {
-        use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
         let Some(custom) = state_transaction
             .world
             .parameters
             .get()
             .custom()
-            .get(&FxCorridorPolicyRegistry::parameter_id())
+            .get(&*FX_CORRIDOR_REGISTRY_ID)
         else {
             return Ok(false);
         };
@@ -2234,13 +2236,12 @@ pub mod isi {
         state_transaction: &StateTransaction<'_, '_>,
         definition_id: &AssetDefinitionId,
     ) -> Result<bool, Error> {
-        use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
         let Some(custom) = state_transaction
             .world
             .parameters
             .get()
             .custom()
-            .get(&FxCorridorPolicyRegistry::parameter_id())
+            .get(&*FX_CORRIDOR_REGISTRY_ID)
         else {
             return Ok(false);
         };
@@ -5557,6 +5558,10 @@ pub mod isi {
         #[test]
         fn sccp_fx_custody_guards_preserve_decoder_refusals() {
             use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
+            assert_eq!(
+                &*FX_CORRIDOR_REGISTRY_ID,
+                &FxCorridorPolicyRegistry::parameter_id()
+            );
             for selected in 0..3 {
                 for malformed in [false, true] {
                     let holder = authority(1);

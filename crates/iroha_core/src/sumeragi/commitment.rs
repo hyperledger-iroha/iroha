@@ -82,6 +82,17 @@ pub struct WorldStateTransition {
     pub event_commitment: Option<MerkleTreeCommitment<EventBox>>,
 }
 
+/// Encode one immutable event into the caller's reusable buffer. The publication
+/// digest frames these bytes as a vector element. Each Merkle leaf hashes just
+/// the bare event. A miss leaves both callers on their ordinary codec path.
+pub(crate) fn small_event_bytes<'a>(event: &EventBox, scratch: &'a mut [u8]) -> Option<&'a [u8]> {
+    if !matches!(event, EventBox::Data(_) | EventBox::Time(_)) {
+        return None;
+    }
+    let len = norito::codec::encode_adaptive_into_scratch(event, scratch).ok()??;
+    Some(&scratch[..len])
+}
+
 /// The event commitment of a block's emitted events, in emission order: the Merkle root over
 /// the hashes of their canonical Norito encodings and their count; `None` without events.
 ///
@@ -95,7 +106,15 @@ pub fn event_commitment(
     let Some(count) = core::num::NonZeroU64::new(count) else {
         return Ok(None);
     };
-    let root = MerkleTree::<EventBox>::root_from_typed_leaves(events.iter().map(HashOf::new))
+    let mut scratch = [0; 2048];
+    let leaves = events.iter().map(|event| {
+        if let Some(bytes) = small_event_bytes(event, &mut scratch) {
+            HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(bytes))
+        } else {
+            HashOf::new(event)
+        }
+    });
+    let root = MerkleTree::<EventBox>::root_from_typed_leaves(leaves)
         .ok_or_else(|| CommitmentError::Encoding("event Merkle root overflow".into()))?;
     Ok(Some(MerkleTreeCommitment::new(root, count)))
 }
@@ -168,6 +187,19 @@ fn build_execution_commitment(
         witnessed_root
     };
     let parent_state_root = parent_state_from_witness(witness);
+    // Both the checked seal and validate_output_merkle_cache bind the proposal
+    // root to this immutable input slice. Keep codec charges on metered calls.
+    let input_commitment = || {
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return executed.network_input_merkle_commitment();
+        }
+        let count =
+            core::num::NonZeroU64::new(u64::try_from(executed.network_entrypoint_count()).ok()?)?;
+        Some(MerkleTreeCommitment::new(
+            executed.header().merkle_root()?,
+            count,
+        ))
+    };
     Ok(ExecutionCommitment {
         parent_state_root,
         post_state_root: witnessed_root,
@@ -177,7 +209,7 @@ fn build_execution_commitment(
         event_commitment: transition.event_commitment,
         executed_block_wire_len,
         executed_block_wire_hash,
-        transaction_input_commitment: executed.network_input_merkle_commitment(),
+        transaction_input_commitment: input_commitment(),
         transaction_output_commitment: executed.output_merkle_commitment(),
     })
 }

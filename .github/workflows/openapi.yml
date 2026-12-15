@@ -107,7 +107,14 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: gradle
+      - name: Build the native account validator for JVM parity
+        run: >-
+          cargo build --locked -p connect_norito_bridge --lib
+          --no-default-features --features privacy-production-enabled
+          --target-dir "$RUNNER_TEMP/norito"
       - name: Run Python, Java, and Kotlin parity with no capability skips
+        env:
+          IROHA_NATIVE_LIBRARY_PATH: ${{ runner.temp }}/norito/debug
         run: bash ci/check_norito_bindings_sync.sh
 
   metadata:

@@ -53,26 +53,23 @@ Acceptance:
 
 ### Petal Stream (custom optical transport)
 
-When a standard QR scanner is not required, `iroha offline petal` plays the same payloads as an animated
-`天` / katakana / dotted-ring stream (`specs/petal_stream.md`). It reads on phones where an animated QR does not:
-its dot and polarity lanes survive defocus of 3–4 px and 480p previews that defeat QR modules.
-
-| Environment | Display fps | Expect |
-| --- | --- | --- |
-| Sharp camera (720p+, in focus, steady hand) | 8–12 | Katakana turbo lane readable: about 110 B per frame, a 10 KB message in about 12 s. |
-| Slightly soft 720p camera (about 1.8 px blur) | 8 | Katakana lane in about half of the frames: the same message in about 17 s. |
-| Defocused or 480p camera | 8 (up to 12) | Only the polarity and dot lanes read: about 28 B per frame, the same message in about 45 s. |
-
-Rehearse with the simulator before choosing a rate for a device class:
+Use `iroha offline petal` when both devices support [Petal Stream](petal_stream.md).
+Omit `--fps` for automatic playback. Opening cards run at up to 12 fps and recovery
+cards at up to 10 fps. Every fourth card stays visible for another 1/60 second.
+A receiver can miss cards and continue collecting data from later ones.
+Use the full automatic loop when exporting a recording for an unknown camera.
 
 ```bash
-iroha offline petal simulate --camera legacy --bytes 10000 --fps 8 --trials 4
-iroha offline petal encode --input payment.bin --output out/ --kind 2 --fps 8 --format gif
+iroha offline petal simulate --camera legacy --bytes 12182 --trials 4
+iroha offline petal encode --input payment.bin --output out/ --kind 2 --format gif
 ```
 
-Keep the whole square visible, full screen brightness, nothing bright within one finder diameter of the corner blossoms,
-and do not run the animation faster than a third of the camera frame rate. One corner blossom may be covered by a thumb,
-washed out by a glare or cut off by the edge of the frame: the reader infers it from the other three. Two may not.
+For slower Android receivers, test the actual camera and display together.
+[The simulation results](petal_stream.md#8-qualification) include low capture rates,
+rolling readout and a Cortex-A55 decoder model. An explicit `--fps` fixes the
+display rate and disables the extra holds. Keep the whole card visible with full
+screen brightness and a dark surround. The reader can infer one missing corner
+blossom from the other three.
 
 On the scanning phone, use a 1280×720 preview where the device keeps up, and lower the exposure by about one stop (two on old
 cameras) or lock it once the code is in view: automatic exposure over-exposes a mostly black screen. The decoder copes with

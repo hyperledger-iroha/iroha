@@ -110,6 +110,9 @@ inductive Trace (c : Config α ε σ) (stored : Entry → Prop) (origin : Nat)
   | prune {s d} (past : Trace c stored origin before request s d) (height : Nat)
       (room : d.writes.last + 1 < 2^64) :
       Trace c stored origin before request s {d with writes := push d.writes (.prune height)}
+  | release {s d} (past : Trace c stored origin before request s d) (height contents : Nat)
+      (room : d.writes.last + 1 < 2^64) :
+      Trace c stored origin before request s {d with writes := push d.writes (.release height contents)}
   | offer {s d} (past : Trace c stored origin before request s d) (a : DriverBarrier.Action)
       (gated : DriverBarrier.gated a = true) (other : a ≠ c.broadcast (chosen before request)) :
       Trace c stored origin before request s (DriverPipeline.routeHeld d a).1
@@ -223,6 +226,7 @@ private theorem safe {c : Config α ε σ} {stored origin before request s d}
     exact {ih with path := .record ih.path k v (fun eq => (other eq).elim) room}
   | body _ h v room ih => exact {ih with path := .body ih.path h v room}
   | prune _ h room ih => exact {ih with path := .prune ih.path h room}
+  | release _ h v room ih => exact {ih with path := .release ih.path h v room}
   | offer _ a _ _ ih => exact {ih with path := .offer ih.path a}
   | poll _ now ih => exact {ih with path := .poll ih.path now}
   | ok _ seq auth ih => exact {ih with path := .ok ih.path seq auth}

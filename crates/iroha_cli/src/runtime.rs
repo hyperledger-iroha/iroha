@@ -767,7 +767,6 @@ mod tests {
                 change_set: change.id().unwrap(),
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: [5; 32],
                 tested_checkpoint: 2,
                 valid_from: 9,
                 valid_until: 10,

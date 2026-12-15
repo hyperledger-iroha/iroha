@@ -110,7 +110,7 @@ pub struct ChildRuntimeAdminPolicyV1 {
     pub admins: Vec<PublicKey>,
     /// Number of distinct current administrator signatures required.
     pub threshold: u16,
-    /// Committed notice, frozen into every accepted scheduled change.
+    /// Committed notice and support window, frozen into every scheduled change.
     pub notice: RuntimeUpgradePolicyV1,
     /// Explicit release-provenance requirement; `None` deliberately requires no endorsements.
     pub provenance: Option<RuntimeProvenancePolicyV1>,
@@ -125,6 +125,7 @@ impl Ord for ChildRuntimeAdminPolicyV1 {
             self.threshold,
             self.notice.activation,
             self.notice.disable,
+            self.notice.support_window_blocks,
             self.provenance.as_ref().map(|p| (&p.signers, p.threshold)),
         )
             .cmp(&(
@@ -133,6 +134,7 @@ impl Ord for ChildRuntimeAdminPolicyV1 {
                 other.threshold,
                 other.notice.activation,
                 other.notice.disable,
+                other.notice.support_window_blocks,
                 other.provenance.as_ref().map(|p| (&p.signers, p.threshold)),
             ))
     }

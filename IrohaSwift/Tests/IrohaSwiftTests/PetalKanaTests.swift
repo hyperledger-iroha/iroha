@@ -5,6 +5,203 @@ import XCTest
 final class PetalKanaTests: XCTestCase {
     private typealias Support = PetalTestSupport
 
+    func testRawPolarityFitsOnlyVisibleDataTilesAndChecksTheFrame() throws {
+        let header = PetalLaneHeader(tag: 9, frame: 0)
+        let data = try PetalKana.kanaData(header, lane: .p1, atoms: [UInt8](repeating: 11, count: 16))
+        let word = try PetalKana.encodeKanaLane(.p1, data: data)
+        var read = [Bool](repeating: true, count: PetalKana.dataTiles)
+        var levels = [Double](repeating: 1e6, count: read.count)
+        for missing in [0, 10, 13] {
+            for i in 0..<(word.count * 8) {
+                read[i] = i >= missing * 8
+                let lit = (word[i / 8] >> (7 - i % 8)) & 1 != 0
+                levels[i] = !read[i] ? 1e6 : (lit ? 89 : 85)
+            }
+            let got = try XCTUnwrap(PetalKana.recoverPolarity(
+                .p1, header: PetalLaneHeader(tag: 9, frame: 65535), read: read, levels: levels
+            ))
+            XCTAssertEqual(got.result.data, data)
+            XCTAssertEqual(got.header, header)
+            XCTAssertEqual(got.result.erasures, missing == 10 ? 7 : missing)
+            XCTAssertNil(PetalKana.recoverPolarity(
+                .p1, header: PetalLaneHeader(tag: 9, frame: 3), read: read, levels: levels
+            ))
+        }
+        for i in 0..<(word.count * 8) { read[i] = false }
+        XCTAssertNil(PetalKana.recoverPolarity(.p1, header: header, read: read, levels: levels))
+    }
+
+    func testExtendedPolarityRequiresAMatchingCRCEvenAtWrap() throws {
+        let header = PetalLaneHeader(tag: 33, frame: 0)
+        let data = try PetalKana.kanaData(header, lane: .p0, atoms: [UInt8](repeating: 11, count: 16))
+        var word = try PetalKana.encodeKanaLane(.p0, data: data)
+        var confidence = [Double](repeating: 1, count: word.count)
+        for i in 0..<13 {
+            word[i] ^= 0x53
+            confidence[i] = 0
+        }
+        let recovered = try XCTUnwrap(PetalKana.decodeKanaWord(
+            .p0, header: PetalLaneHeader(tag: 33, frame: 65535), word: word, confidence: confidence
+        ))
+        XCTAssertEqual(recovered.header, header)
+        XCTAssertEqual(recovered.result.data, data)
+        XCTAssertEqual(recovered.result.erasures, 13)
+        XCTAssertNil(PetalKana.decodeKanaWord(
+            .p0, header: PetalLaneHeader(tag: 34, frame: 65535), word: word, confidence: confidence
+        ))
+    }
+
+    func testSoftGlyphsRecoverThirtyDamagedBytesOnlyUnderVerifiedPolarity() throws {
+        let header = PetalLaneHeader(tag: 44, frame: 2)
+        let polarity = try PetalKana.kanaData(header, lane: .p0, atoms: [UInt8](repeating: 42, count: 16))
+        let signs = try PetalKana.encodeKanaLane(.p0, data: polarity)
+        let verified = try XCTUnwrap(PetalKana.decodeKanaWord(
+            .p0, header: header, word: signs, confidence: [Double](repeating: 1, count: signs.count)
+        ))
+        let data = try PetalKana.kanaData(header, lane: .k0, atoms: [UInt8](repeating: 7, count: 112))
+        var word = try PetalKana.encodeKanaLane(.k0, data: data)
+        var seen = [Bool](repeating: true, count: PetalKana.dataTiles)
+        seen[0] = false
+        var light = [Double](repeating: 0, count: seen.count * 16)
+        var dark = light
+        for i in seen.indices {
+            let isLight = i >= 296 || (signs[i / 8] >> (7 - i % 8)) & 1 != 0
+            let glyph = Int((word[i / 2] >> (i % 2 == 0 ? 4 : 0)) & 15)
+            let index = i * 16 + glyph
+            if isLight { light[index] = 0.9 } else { dark[index] = 0.9 }
+            if i < 60 && i % 2 == 0 {
+                if isLight { light[index ^ 1] = 0.9001 } else { dark[index ^ 1] = 0.9001 }
+                word[i / 2] ^= 0x10
+            }
+        }
+        XCTAssertNil(PetalKana.decodeKanaWord(
+            .k0, header: header, word: word, confidence: [Double](repeating: 0, count: word.count)
+        ))
+        let result = try XCTUnwrap(PetalKana.recoverGlyphs(.k0, verified: verified, read: seen, light: light, dark: dark))
+        XCTAssertEqual(result.result.data, data)
+        XCTAssertEqual(result.result.erasures, 29)
+        let other = PetalKanaResult(result: verified.result, header: PetalLaneHeader(tag: header.tag, frame: 3))
+        XCTAssertNil(PetalKana.recoverGlyphs(.k0, verified: other, read: seen, light: light, dark: dark))
+        seen = [Bool](repeating: false, count: seen.count)
+        XCTAssertNil(PetalKana.recoverGlyphs(.k0, verified: verified, read: seen, light: light, dark: dark))
+    }
+
+    func testResamplingCountsMissingBytesAndIgnoresStaleLeads() {
+        let edge = 2 * PetalKana.glyphParityLength
+        var read = (0..<PetalKana.dataTiles).map { $0 >= edge }
+        func check(_ lead: Double, _ blur: Int, standard: Bool, neighbours: Bool) {
+            let values = read.map { $0 ? lead : Double.nan }
+            let plan = PetalKana.retryPlan(read: read, lead: values, blur: blur)
+            XCTAssertEqual(plan.standard, standard)
+            XCTAssertEqual(plan.neighbours, neighbours)
+        }
+        for blur in PetalKana.blurs.indices {
+            check(1.0 / 16, blur, standard: true, neighbours: false)
+            check(0.059, blur, standard: blur == 4, neighbours: blur == 4)
+            check(3.0 / 64, blur, standard: blur == 4, neighbours: blur == 4)
+            check(0.046, blur, standard: false, neighbours: blur == 4)
+            check(11.0 / 256, blur, standard: false, neighbours: blur == 4)
+            check(0.042, blur, standard: false, neighbours: false)
+        }
+        read[edge + 1] = false
+        for blur in PetalKana.blurs.indices {
+            check(1.0 / 16, blur, standard: false, neighbours: false)
+            check(3.0 / 64, blur, standard: false, neighbours: false)
+        }
+    }
+
+    func testBlurredGlyphConfidenceUsesEnergyAndFirstTie() {
+        var scores = [Double](repeating: -5, count: PetalGlyphs.glyphCount)
+        scores[7] = -3
+        scores[9] = -4
+        let (first, confidence) = PetalKana.blurredGlyph(scores, energy: 4096)
+        XCTAssertEqual(first, 7)
+        XCTAssertEqual(confidence, 0.5)
+        XCTAssertEqual(PetalKana.blurredGlyph(scores, energy: 4096, corrected: true).1, 0.8)
+        let (zero, flat) = PetalKana.blurredGlyph(scores, energy: 1e-9)
+        XCTAssertEqual(zero, 0)
+        XCTAssertEqual(flat, 0)
+        scores[9] = -3
+        let (tie, uncertain) = PetalKana.blurredGlyph(scores, energy: 1)
+        XCTAssertEqual(tie, 7)
+        XCTAssertEqual(uncertain, 0)
+        XCTAssertEqual(PetalKana.blurredGlyph(scores, energy: 1, corrected: true).1, 0)
+    }
+
+    func testBlurredTemplatesSuppressOppositeEdgesOnBothAxes() {
+        checkBlurredTemplates(corrected: false)
+        checkBlurredTemplates(corrected: true)
+    }
+
+    private func checkBlurredTemplates(corrected: Bool) {
+        let side = PetalKana.coarseGrid
+        let points = 0..<(side * side)
+        let edge = (0..<side).map { pow(corrected ? 3.0 : 4.0, -Double($0)) }
+        for light in [false, true] {
+            let table = corrected
+                ? (light ? PetalKana.Tables.neighbourLight : PetalKana.Tables.neighbourDark)
+                : (light ? PetalKana.Tables.blurredLight : PetalKana.Tables.blurredDark)
+            for glyph in 0..<PetalGlyphs.glyphCount {
+                var tile = [Double](repeating: 0, count: points.count)
+                for y in 0..<PetalKana.grid {
+                    for x in 0..<PetalKana.grid {
+                        tile[y / 2 * side + x / 2] += PetalKana.templateProbe(
+                            blur: 4, glyph: glyph, light: light, i: x, j: y
+                        ) * 0.25
+                    }
+                }
+                if corrected {
+                    // Independent 3×3 convolution with clamped coordinates.
+                    let input = tile
+                    for p in points {
+                        var sum = 0.0
+                        for dy in -1...1 {
+                            for dx in -1...1 {
+                                let x = min(side - 1, max(0, p % side + dx))
+                                let y = min(side - 1, max(0, p / side + dy))
+                                sum += input[y * side + x] * (dx == 0 ? 3.0 : 1.0) * (dy == 0 ? 3.0 : 1.0)
+                            }
+                        }
+                        tile[p] = sum / 25.0
+                    }
+                }
+                let weights = points.map { table[$0 * PetalGlyphs.glyphCount + glyph] }
+                let response = points.reduce(0.0) { $0 + weights[$1] * tile[$1] }
+                XCTAssertGreaterThan(response, 0)
+                XCTAssertEqual(weights.reduce(0, +), 0, accuracy: 1e-12)
+                let mean = tile.reduce(0, +) / Double(points.count)
+                var projected = tile.map { $0 - mean }
+                for vertical in [false, true] {
+                    for sign in [-1.0, 1.0] {
+                        let axis = points.map { p -> Double in
+                            let d = vertical ? p / side : p % side
+                            return edge[d] + sign * edge[side - 1 - d]
+                        }
+                        let level = axis.reduce(0, +) / Double(points.count)
+                        let direction = axis.map { $0 - level }
+                        let norm = direction.reduce(0.0) { $0 + $1 * $1 }
+                        let component = points.reduce(0.0) { $0 + tile[$1] * direction[$1] } / norm
+                        for p in points { projected[p] -= (corrected ? 0.75 : 0.9375) * component * direction[p] }
+                    }
+                }
+                for p in points { XCTAssertEqual(weights[p] * response, projected[p], accuracy: 1e-12) }
+                if corrected {
+                    let bias = light ? PetalKana.Tables.lightBias : PetalKana.Tables.darkBias
+                    for mask in 0..<16 {
+                        var expected = 0.0
+                        for p in points {
+                            let x = p % side
+                            let y = p / side
+                            let distances = [x, side - 1 - x, y, side - 1 - y]
+                            for d in 0..<4 where mask & (1 << d) != 0 { expected += weights[p] * edge[distances[d]] }
+                        }
+                        XCTAssertEqual(bias[mask * PetalGlyphs.glyphCount + glyph], expected * (light ? 12 : 18), accuracy: 1e-12)
+                    }
+                }
+            }
+        }
+    }
+
     func testLaneSizesAndIDsAreConsistent() {
         XCTAssertEqual(PetalKana.glyphWordLength, 149)
         XCTAssertEqual(PetalKana.polarityWordLength, 37)
@@ -85,6 +282,18 @@ final class PetalKanaTests: XCTestCase {
         for band in 0..<PetalLayout.kanaBands {
             let data = PetalLayout.kanaDataTiles(band)
             XCTAssertTrue(cells.kanaLight[data[296]] && cells.kanaLight[data[297]])
+            let masks = PetalKana.neighbourMasks(band: band, signs: cells.kanaPolarityWord(band: band))
+            let pitch = PetalLayout.kanaPitch
+            for (i, tile) in data.enumerated() {
+                let centre = PetalLayout.kanaTiles[tile].center
+                var expected: UInt8 = 0
+                for (dx, dy, bit) in [(-pitch, 0.0, 1), (pitch, 0.0, 2), (0.0, -pitch, 4), (0.0, pitch, 8)] {
+                    if let hit = PetalLayout.kanaTileAt(x: centre.x + dx, y: centre.y + dy), cells.kanaLight[hit.tile] {
+                        expected |= UInt8(bit)
+                    }
+                }
+                XCTAssertEqual(masks[i], expected)
+            }
         }
         // malformed words are refused
         XCTAssertThrowsError(try cells.setKana(Array(words.prefix(3))))
@@ -105,6 +314,11 @@ final class PetalKanaTests: XCTestCase {
                         norm += value * value
                     }
                     XCTAssertEqual(norm, 1.0, accuracy: 1e-9, "blur \(blur) glyph \(glyph) light \(light)")
+                    let cropped = light ? PetalKana.Tables.innerLight : PetalKana.Tables.innerDark
+                    let start = (blur * PetalGlyphs.glyphCount + glyph) * 64
+                    let tile = cropped[start..<(start + 64)]
+                    XCTAssertEqual(tile.reduce(0, +), 0, accuracy: 1e-12)
+                    XCTAssertEqual(tile.reduce(0) { $0 + $1 * $1 }, 1, accuracy: 1e-12)
                 }
             }
         }
@@ -230,6 +444,46 @@ final class PetalKanaTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testSharedPilotSamplesPreserveTheIndependentBlurFits() throws {
+        // The two bands select different blurs. Check the original independent searches'
+        // confidence values at opposite edges, then switch back on the reused reader.
+        let encoder = try PetalStreamEncoder(payload: Support.payload(3_000, seed: 3), kind: 2)
+        let image = try Support.renderCard(encoder, frame: 3, size: 448, supersample: 2)
+        let frame = try PetalDecoder.decode(image)
+        for band in [0, 1, 0] {
+            let reading = try XCTUnwrap(PetalKana.observeBand(image, frame: frame, band: band))
+            XCTAssertEqual(reading.blur, band == 0 ? 1.0 : 1.6)
+            XCTAssertEqual(reading.pilots, band == 0 ? 8 : 7)
+            XCTAssertEqual(reading.tiles.count, PetalKana.dataTiles)
+            let first = try XCTUnwrap(reading.tiles[0])
+            let last = try XCTUnwrap(reading.tiles[PetalKana.dataTiles - 1])
+            XCTAssertEqual(first.lightMargin, band == 0 ? 0.8342696396711171 : 2.060917520858152, accuracy: 1e-12)
+            XCTAssertEqual(last.glyphLead, band == 0 ? 0.2829870531766412 : 0.30403336295517747, accuracy: 1e-12)
+        }
+    }
+
+    func testStrongBlurRetryReadsBothSmallGlyphBandsUnderPolarityFrame() throws {
+        let entries = try Support.objects(XCTUnwrap(Support.capturesFixture), "captures")
+        let capture = try XCTUnwrap(entries.first { $0["name"] as? String == "small-480p" })
+        let image = try Support.luma(of: capture)
+        let frame = try PetalDecoder.decode(image)
+        let header = try XCTUnwrap(frame.atomPackets.first).header
+        let expected = try XCTUnwrap(capture["kana_data"] as? [String]).map(Support.hex)
+        // Both full-tile attempts fail here. Let the polarity word identify the previous card.
+        let next = PetalLaneHeader(tag: header.tag, frame: header.frame &+ 1)
+        let lanes = PetalKana.readKana(image, frame: frame, header: next)
+        for lane in [PetalKanaLane.k0, .k1] {
+            XCTAssertEqual(PetalKana.observeBand(image, frame: frame, band: lane.band)?.blur, 4.8)
+            let result = try XCTUnwrap(lanes[lane.rawValue])
+            XCTAssertEqual(result.header, header)
+            XCTAssertEqual(result.result.data, expected[lane.rawValue])
+            XCTAssertEqual(result.result.corrected, lane == .k0 ? 7 : 9)
+            XCTAssertEqual(result.result.erasures, 7)
+        }
+        let wrong = PetalLaneHeader(tag: header.tag ^ 1, frame: header.frame)
+        XCTAssertTrue(PetalKana.readKana(image, frame: frame, header: wrong).allSatisfy { $0 == nil })
     }
 
     func testAClearCardReadsEveryKanaLane() throws {

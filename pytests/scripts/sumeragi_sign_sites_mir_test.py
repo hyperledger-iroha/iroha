@@ -34,7 +34,7 @@ def replace_in_item(mir, header, old, new):
     return mir[:start] + body.replace(old, new) + mir[end:]
 
 
-ANSWER_PROBE = "::answer_probe(_1: &mut Core, _2: &PublicKey, _3: u64)"
+ANSWER_PROBE = "::answer_probe(_1: &mut Core, _2: &types::PublicKey, _3: u64)"
 SEND_PROPOSAL = "::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>)"
 BUILD_TIMEOUT = "::build_timeout(_1: &mut Core, _2: Me, _3: u64, _4: std::option::Option<Qc>)"
 RECORD_VOTE = "::record_vote(_1: &mut Core, _2: Me, _3: VoteKind, _4: (Hash32, Hash32))"
@@ -93,10 +93,10 @@ def test_inventory(gate, reducer_mir):
     (BUILD_TIMEOUT, "_15 = SigningKind::Timeout;", "_15 = SigningKind::Commit;",
      "timeout::build_timeout signs Commit over tmo_preimage"),
     # (2) record_vote's vote-kind guard has a terminator shape the path analysis does not decode.
-    (RECORD_VOTE, "switchInt(move _17) -> [0: bb51, otherwise: bb7];", "switchInt(move _17) -> [otherwise: bb7, 0: bb51];",
+    (RECORD_VOTE, "switchInt(move _17) -> [0: bb55, otherwise: bb7];", "switchInt(move _17) -> [otherwise: bb7, 0: bb55];",
      "votes::record_vote: switch"),
     # (2) record_vote's Core::sign call moves to the Prepare edge of the vote-kind guard.
-    (RECORD_VOTE, "switchInt(move _17) -> [0: bb51, otherwise: bb7];", "switchInt(move _17) -> [0: bb7, otherwise: bb51];",
+    (RECORD_VOTE, "switchInt(move _17) -> [0: bb55, otherwise: bb7];", "switchInt(move _17) -> [0: bb7, otherwise: bb55];",
      "votes::record_vote signs Prepare over vote_preimage"),
     # (2) record_vote's kind choice no longer follows the vote kind.
     (RECORD_VOTE, "_8 = discriminant(_3);", "_8 = discriminant(_4);", "is not fixed by the vote kind"),
@@ -137,7 +137,7 @@ def test_inventory(gate, reducer_mir):
     # (5) answer_probe no longer signs through Core::sign.
     (ANSWER_PROBE, "_51 = Core::sign(", "_51 = Core::signing_outcome(", "Core::sign callers missing ['intake::answer_probe']"),
     # (5) The availability author no longer signs.
-    (AUTHOR_PREPARE, "_207 = <dyn Signer as Signer>::sign(copy _6, copy _208)", "_207 = Signer::fake(copy _6, copy _208)",
+    (AUTHOR_PREPARE, "_209 = <dyn Signer as Signer>::sign(copy _6, copy _210)", "_209 = Signer::fake(copy _6, copy _210)",
      "Signer signing calls missing"),
     # Core::sign signs something other than its preimage argument.
     (CORE_SIGN, "<dyn Signer as Signer>::sign(copy _19, copy _6)", "<dyn Signer as Signer>::sign(copy _19, copy _9)",

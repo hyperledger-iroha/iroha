@@ -18,7 +18,9 @@ use super::{
         validate_private_settlement_leg_v1,
     },
 };
-use crate::private_settlement::global_state::PrivateSettlementPoolKeyExtV1 as _;
+use crate::private_settlement::global_state::{
+    PrivateSettlementPoolKeyExtV1 as _, PrivateSettlementRootKeyV1,
+};
 #[cfg(test)]
 use crate::private_settlement::state::{
     PrivateSettlementPoolGovernanceExtV1 as _, PrivateSettlementPoolStateExtV1 as _,
@@ -42,6 +44,8 @@ struct PrivateSettlementCommitteeValidationInputsV1 {
     material: PrivateSettlementCommitteeValidationMaterialV1,
     pool_state: PrivateSettlementPoolStateV1,
     pool_governance: PrivateSettlementPoolGovernanceProjectionV1,
+    /// Whether the statement's exact `(pool, anchor_epoch, anchor_root)` is a retained root.
+    anchor_retained: bool,
     /// Those of the leg's own nullifiers that its pool has already finalized.
     existing_nullifiers: BTreeSet<PrivacyNullifierV1>,
     /// Those of the leg's own output commitments that its pool has already finalized.
@@ -64,6 +68,7 @@ impl PrivateSettlementCommitteeValidationInputsV1 {
             &self.material.availability,
             &self.pool_state,
             &self.pool_governance,
+            self.anchor_retained,
             &self.existing_nullifiers,
             &self.existing_commitments,
             self.canonical_genesis_hash,
@@ -167,9 +172,18 @@ where
         return Err(PrivateSettlementCommitteeErrorV1::Rejected);
     }
     // Validation asks only whether this leg's own nullifiers and output
-    // commitments are already finalized in its pool. Read exactly those keys;
-    // both tables grow with every settlement in every pool.
+    // commitments are already finalized in its pool, and whether its anchor is
+    // a retained root of that pool. Read exactly those keys; the tables grow
+    // with every settlement in every pool.
     let statement = &material.payload.statement;
+    let anchor_retained = world
+        .private_settlement_roots
+        .get(&PrivateSettlementRootKeyV1 {
+            pool: pool_key,
+            epoch: statement.anchor_epoch,
+            root: statement.anchor_root,
+        })
+        .is_some();
     let existing_nullifiers = statement
         .nullifiers
         .iter()
@@ -189,6 +203,7 @@ where
         material,
         pool_state,
         pool_governance,
+        anchor_retained,
         existing_nullifiers,
         existing_commitments,
         canonical_genesis_hash,
@@ -275,9 +290,9 @@ fn committee_validation_error_v1(
         | PrivateSettlementStateErrorV1::Availability
         | PrivateSettlementStateErrorV1::Approvals
         | PrivateSettlementStateErrorV1::Proof
-        | PrivateSettlementStateErrorV1::ParentHeadMismatch
+        | PrivateSettlementStateErrorV1::PoolBinding
+        | PrivateSettlementStateErrorV1::Anchor
         | PrivateSettlementStateErrorV1::ReplayConflict
-        | PrivateSettlementStateErrorV1::CallerSelectedSuccessor
         | PrivateSettlementStateErrorV1::SuccessorDerivation
         | PrivateSettlementStateErrorV1::VerifiedToken
         | PrivateSettlementStateErrorV1::CanonicalEncoding => {
@@ -333,18 +348,11 @@ mod tests {
             &initial_commitments,
         )
         .expect("fixture pool frontier");
-        let successor = pool
-            .successor(&restricted.sidecar.payload.statement.output_commitments)
-            .expect("fixture successor frontier");
 
-        restricted.sidecar.payload.statement.old_epoch = pool.epoch();
-        restricted.sidecar.payload.statement.old_root = pool.root();
-        restricted.sidecar.payload.statement.new_epoch = successor.epoch;
-        restricted.sidecar.payload.statement.new_root = successor.root;
-        restricted.sidecar.payload.delta.old_epoch = pool.epoch();
-        restricted.sidecar.payload.delta.old_root = pool.root();
-        restricted.sidecar.payload.delta.new_epoch = successor.epoch;
-        restricted.sidecar.payload.delta.new_root = successor.root;
+        restricted.sidecar.payload.statement.anchor_epoch = pool.epoch();
+        restricted.sidecar.payload.statement.anchor_root = pool.root();
+        restricted.sidecar.payload.delta.anchor_epoch = pool.epoch();
+        restricted.sidecar.payload.delta.anchor_root = pool.root();
         restricted.sidecar.payload.delta.statement_digest = restricted
             .sidecar
             .payload
@@ -409,15 +417,64 @@ mod tests {
         }
     }
 
+    /// A World whose pool head is `pool` and whose retained roots are the head
+    /// and the fixture's governed origin, which the fixture leg anchors at.
     fn world_with_pool(fixture: &CommitteeFixtureV1, pool: PrivateSettlementPoolStateV1) -> World {
+        let retained = [
+            (pool.epoch(), pool.root()),
+            (fixture.pool.epoch(), fixture.pool.root()),
+        ];
+        world_with_pool_and_roots(fixture, pool, &retained)
+    }
+
+    /// A World whose pool head is `pool` and whose retained roots are exactly `retained`.
+    fn world_with_pool_and_roots(
+        fixture: &CommitteeFixtureV1,
+        pool: PrivateSettlementPoolStateV1,
+        retained: &[(u64, iroha_data_model::privacy::PrivacyRootV1)],
+    ) -> World {
         let mut world = World::default();
         let key = PrivateSettlementPoolKeyV1::new(pool.route(), pool.pool_id())
             .expect("fixture pool key");
         world
             .private_settlement_governance
             .insert(key, fixture.governance.clone());
+        for &(epoch, root) in retained {
+            world.private_settlement_roots.insert(
+                PrivateSettlementRootKeyV1 {
+                    pool: key,
+                    epoch,
+                    root,
+                },
+                crate::private_settlement::global_state::PrivateSettlementRootProvenanceV1::Governance {
+                    governance_digest: fixture.governance.governance_digest,
+                    admitted_at_height: fixture.governance.lifecycle.activation_height,
+                },
+            );
+        }
         world.private_settlement_pools.insert(key, pool);
         world
+    }
+
+    /// The fixture pool after one foreign three-output append, labelled `epochs`
+    /// epochs past the origin. Only the epoch distance matters to the window.
+    fn advanced_pool(fixture: &CommitteeFixtureV1, epochs: u64) -> PrivateSettlementPoolStateV1 {
+        let successor = fixture
+            .pool
+            .successor(&[
+                PrivacyCommitmentV1::new([0xA1; 32]),
+                PrivacyCommitmentV1::new([0xA2; 32]),
+                PrivacyCommitmentV1::new([0xA3; 32]),
+            ])
+            .expect("foreign append");
+        PrivateSettlementPoolStateV1 {
+            epoch: fixture.pool.epoch() + epochs,
+            root: successor.root,
+            tree_size: successor.tree_size,
+            leaf: successor.leaf,
+            ommers: successor.ommers,
+            ..fixture.pool.clone()
+        }
     }
 
     fn validate_without_proof(
@@ -431,6 +488,7 @@ mod tests {
             &inputs.material.availability,
             &inputs.pool_state,
             &inputs.pool_governance,
+            inputs.anchor_retained,
             &inputs.existing_nullifiers,
             &inputs.existing_commitments,
             inputs.current_height,
@@ -654,10 +712,11 @@ mod tests {
     }
 
     #[test]
-    fn stale_pool_head_and_wsv_replays_are_uniformly_rejected() {
+    fn substituted_head_at_the_anchor_epoch_and_wsv_replays_are_uniformly_rejected() {
         let fixture = align_fixture_with_governed_pool(sidecar_fixture());
         let temp = tempfile::tempdir().expect("tempdir");
         let (store, digest) = open_and_audit(&fixture, temp.path());
+        // The anchor row is retained, but the head at the anchor's own epoch has another root.
         let stale_pool = PrivateSettlementPoolStateV1::bootstrap(
             fixture.pool.route(),
             fixture.pool.pool_id(),
@@ -756,6 +815,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prepare_admits_a_retained_anchor_behind_the_head_up_to_the_window() {
+        use iroha_data_model::nexus::PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1 as W;
+
+        let fixture = align_fixture_with_governed_pool(sidecar_fixture());
+        for epochs in [1, W] {
+            let world = world_with_pool(&fixture, advanced_pool(&fixture, epochs));
+            let temp = tempfile::tempdir().expect("tempdir");
+            let (store, digest) = open_and_audit(&fixture, temp.path());
+            let candidate = prepare_from_world(
+                &fixture,
+                &world,
+                &store,
+                digest,
+                &fixture.restricted.validator,
+                12,
+            )
+            .unwrap_or_else(|error| {
+                panic!("anchor {epochs} epochs behind the head must be admitted: {error:?}")
+            });
+            assert_eq!(candidate.phase, PrivateSettlementPhaseV1::Prepare);
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_an_anchor_outside_the_window_or_absent_from_retained_roots() {
+        use iroha_data_model::nexus::PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1 as W;
+
+        let fixture = align_fixture_with_governed_pool(sidecar_fixture());
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (store, digest) = open_and_audit(&fixture, temp.path());
+        let outside = world_with_pool(&fixture, advanced_pool(&fixture, W + 1));
+        assert_eq!(
+            prepare_from_world(
+                &fixture,
+                &outside,
+                &store,
+                digest,
+                &fixture.restricted.validator,
+                12,
+            ),
+            Err(PrivateSettlementCommitteeErrorV1::Rejected)
+        );
+
+        // The head is one epoch past the anchor, but the anchor row is not retained.
+        let head = advanced_pool(&fixture, 1);
+        let unretained =
+            world_with_pool_and_roots(&fixture, head.clone(), &[(head.epoch(), head.root())]);
+        assert_eq!(
+            prepare_from_world(
+                &fixture,
+                &unretained,
+                &store,
+                digest,
+                &fixture.restricted.validator,
+                12,
+            ),
+            Err(PrivateSettlementCommitteeErrorV1::Rejected)
+        );
+    }
+
     /// A finalized output record owned by an earlier bundle.
     fn prior_output_record(fixture: &CommitteeFixtureV1) -> PrivateSettlementOutputRecordV1 {
         PrivateSettlementOutputRecordV1 {
@@ -786,7 +906,9 @@ mod tests {
         statement.account_funding = Some(PrivateSettlementFundingRootV1 {
             commitment,
             batch_digest: Hash::new(b"batch"),
-            root: statement.old_root,
+            root: statement.anchor_root,
+            position: 0,
+            path: [[0; 32]; 32],
             retirement_nonce: [1; 32],
         });
         assert_eq!(
@@ -892,6 +1014,7 @@ mod tests {
                         &inputs.material.availability,
                         &inputs.pool_state,
                         &inputs.pool_governance,
+                        inputs.anchor_retained,
                         &inputs.existing_nullifiers,
                         &inputs.existing_commitments,
                         inputs.current_height,
@@ -989,6 +1112,7 @@ mod tests {
                         &inputs.material.availability,
                         &inputs.pool_state,
                         &inputs.pool_governance,
+                        inputs.anchor_retained,
                         &inputs.existing_nullifiers,
                         &inputs.existing_commitments,
                         inputs.current_height,
@@ -1256,7 +1380,6 @@ mod tests {
         use crate::{
             kura::Kura,
             private_settlement::{
-                global_state::{PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1},
                 phase::PrivateSettlementPhaseSignerV1,
                 protocol::validate_private_settlement_committee_authority_v1,
                 sidecar_store::{
@@ -1282,20 +1405,9 @@ mod tests {
         let class = sidecar.policy.body.capsule_padding;
         let keys = &fixture.restricted.validator_keys;
 
+        // State startup requires the governance origin root of every governed pool;
+        // `world_with_pool` retains it.
         let mut world = world_with_pool(&fixture, fixture.pool.clone());
-        // State startup requires the governance origin root of every governed pool.
-        world.private_settlement_roots.insert(
-            PrivateSettlementRootKeyV1 {
-                pool: PrivateSettlementPoolKeyV1::new(fixture.pool.route(), fixture.pool.pool_id())
-                    .expect("fixture pool key"),
-                epoch: fixture.pool.epoch(),
-                root: fixture.pool.root(),
-            },
-            PrivateSettlementRootProvenanceV1::Governance {
-                governance_digest: fixture.governance.governance_digest,
-                admitted_at_height: fixture.governance.lifecycle.activation_height,
-            },
-        );
         install_private_settlement_committee_lane_v1(&mut world, &sidecar.authority);
         let mut state = State::new_with_chain_and_network_id_for_testing(
             world,

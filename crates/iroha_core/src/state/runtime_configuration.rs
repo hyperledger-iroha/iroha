@@ -122,13 +122,6 @@ impl State {
                     execution_budget.clone(),
                 ),
             );
-            *self.contract_query_ivm_cache.lock() = IvmCache::with_prepared_contract_cache(
-                self.pipeline.cache_size,
-                PreparedContractCache::with_execution_budget(
-                    self.pipeline.cache_size,
-                    execution_budget.clone(),
-                ),
-            );
             *self.pipeline_ivm_prepared_cache.write() =
                 PreparedContractCache::with_execution_budget(
                     self.pipeline.cache_size,

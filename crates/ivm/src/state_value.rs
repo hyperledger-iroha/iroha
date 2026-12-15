@@ -1,5 +1,5 @@
 //! Compiler-internal canonical codec for aggregate durable-state values.
-use crate::error::{VmDeferral, VmTrap};
+use crate::error::VmTrap;
 use crate::{
     VMError,
     host::preflight_reserved_syscall_gas,
@@ -95,12 +95,10 @@ fn decode_canonical_norito<T>(payload: &[u8]) -> Result<T, VMError>
 where
     T: for<'__frame> norito::NoritoDeserialize<'__frame> + norito::NoritoSerialize,
 {
-    norito::decode_canonical(payload).map_err(|error| match error {
-        norito::Error::AllocationFailed { .. } => VMError::Deferred(VmDeferral::ExecutionDeferred(
-            crate::ExecutionDeferral::AllocationUnavailable,
-        )),
-        _ => VMError::Trap(VmTrap::DecodeError),
-    })
+    // Any local refusal (allocator or enclosing scope) stays a deferral; only a
+    // malformed or non-canonical payload is a trap.
+    ivm_abi::codec::decode_canonical_norito(payload)
+        .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))
 }
 fn validate_pointer_payload(kind: StateValueKindV1, payload: &[u8]) -> Result<(), VMError> {
     match kind {
@@ -1746,7 +1744,31 @@ pub(crate) fn decode_state_value(
 mod tests {
     use super::*;
     use crate::IVM;
-    use crate::error::VmTrap;
+    use crate::error::{VmDeferral, VmTrap};
+
+    #[test]
+    fn state_value_decode_defers_every_local_refusal() {
+        let name: Name = "alice".parse().expect("fixture name");
+        let payload = to_bytes(&name).expect("name bytes");
+        let exhausted =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = norito::core::with_decode_limits_scope(exhausted, || {
+            decode_canonical_norito::<Name>(&payload)
+        })
+        .expect_err("an exhausted decoder cannot decode the name");
+        assert!(
+            matches!(refused, VMError::Deferred(VmDeferral::DecodeDeferred(_))),
+            "an enclosing-scope refusal cannot become a state-value trap: {refused:?}"
+        );
+        assert_eq!(
+            decode_canonical_norito::<Name>(&payload).expect("decode with capacity"),
+            name
+        );
+        assert!(matches!(
+            decode_canonical_norito::<Name>(&[0xFF]),
+            Err(VMError::Trap(VmTrap::DecodeError))
+        ));
+    }
     use iroha_model_base::topology::DataSpaceId;
     use iroha_primitives::{bigint::BigInt, numeric::Quantity};
     use ivm_abi::state_value::{

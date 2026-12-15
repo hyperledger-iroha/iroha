@@ -35,8 +35,9 @@ pub struct CreateArgs {
     /// One genesis validator, exactly as `kagami node init` prints it on the validator's host.
     ///
     /// Repeat once per validator. The roster must be an exact Sumeragi `3f + 1` committee
-    /// (4, 7, 10, ...) of distinct BLS-normal keys, each with a valid proof of possession and
-    /// a distinct `HOST:PORT` that the other validators dial.
+    /// (4, 7, 10, ...) of distinct keys, all bls_normal or all ml-dsa. Each must have a
+    /// valid proof of possession and a distinct `HOST:PORT` that other validators dial.
+    /// ML-DSA-65 requires the default permissioned mode. NPoS uses a BLS threshold beacon.
     #[arg(
         long = "validator",
         value_name = "PUBLIC_KEY@HOST:PORT=POP_HEX",
@@ -117,11 +118,13 @@ mod tests {
     }
 
     /// `kagami node init` for one validator; returns its directory and printed `validator:` line.
-    fn node_init(root: &Path, index: u16) -> (PathBuf, String) {
+    fn node_init(root: &Path, index: u16, algorithm: &str) -> (PathBuf, String) {
         let dir = root.join(format!("node{index}"));
         let mut output = BufWriter::new(Vec::new());
         InitCli::try_parse_from([
             "init",
+            "--validator-algorithm",
+            algorithm,
             "--dir",
             dir.to_str().unwrap(),
             "--public-address",
@@ -183,10 +186,19 @@ mod tests {
 
     #[test]
     fn node_init_directories_join_the_created_network_through_extends() {
+        for algorithm in [
+            iroha_crypto::Algorithm::BlsNormal,
+            iroha_crypto::Algorithm::MlDsa,
+        ] {
+            assert_node_network(algorithm);
+        }
+    }
+
+    fn assert_node_network(algorithm: iroha_crypto::Algorithm) {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
         let nodes = (0..4)
-            .map(|index| node_init(&root, index))
+            .map(|index| node_init(&root, index, algorithm.as_static_str()))
             .collect::<Vec<_>>();
         let out_dir = root.join("network");
         let mut arguments = vec![
@@ -206,6 +218,17 @@ mod tests {
             .parse::<NetworkId>()
             .unwrap()
             .into_genesis_hash();
+        let bound =
+            iroha_genesis::RawGenesisTransaction::from_path(out_dir.join("genesis.json")).unwrap();
+        let policy = bound.effective_parameters().unwrap().sumeragi;
+        let client = iroha::config::Config::load(iroha::config::LoadPath::Explicit(
+            out_dir.join("client.toml"),
+        ))
+        .expect("load operator client");
+        assert_eq!(
+            client.key_pair.public_key().try_algorithm().unwrap(),
+            iroha_crypto::Algorithm::MlDsa
+        );
         let configs = nodes
             .iter()
             .map(|(dir, _)| {
@@ -220,15 +243,43 @@ mod tests {
                 let config = load_node(&dir.join("config.toml"));
                 assert_eq!(config.common.chain.as_str(), "kagami-network-test");
                 assert_eq!(config.genesis.expected_hash, expected_hash);
+                let pops = &config.common.trusted_peers.value().pops;
+                assert_eq!(
+                    config.genesis.public_key.try_algorithm().unwrap(),
+                    iroha_crypto::Algorithm::MlDsa
+                );
+                assert_ne!(&config.genesis.public_key, client.key_pair.public_key());
+                assert!(!pops.contains_key(&config.genesis.public_key));
+                assert!(!pops.contains_key(client.key_pair.public_key()));
+                assert!(
+                    pops.keys()
+                        .all(|key| key.try_algorithm().ok() == Some(algorithm))
+                );
                 assert_eq!(config.common.trusted_peers.value().others.len(), 3);
                 assert_eq!(config.common.trusted_peers.value().pops.len(), 4);
+                assert_eq!(
+                    config.sumeragi.keys.allowed_algorithms,
+                    policy
+                        .key_allowed_algorithms
+                        .iter()
+                        .copied()
+                        .collect::<std::collections::BTreeSet<_>>()
+                );
+                assert_eq!(
+                    config
+                        .common
+                        .peer
+                        .id()
+                        .public_key()
+                        .try_algorithm()
+                        .unwrap(),
+                    algorithm
+                );
                 config
             })
             .collect::<Vec<_>>();
         // The node files that `node init` wrote, extended by the shared file, reproduce the
         // exact consensus commitments the genesis was signed with.
-        let bound =
-            iroha_genesis::RawGenesisTransaction::from_path(out_dir.join("genesis.json")).unwrap();
         let signed =
             iroha_genesis::read_signed_genesis(&out_dir.join("genesis.signed.nrt")).unwrap();
         let (nexus, execution) =
@@ -256,7 +307,10 @@ mod tests {
         let out_dir = root.join("network");
         let mut arguments = vec!["--out-dir".to_owned(), out_dir.to_str().unwrap().to_owned()];
         for index in 0..3 {
-            arguments.extend(["--validator".to_owned(), node_init(&root, index).1]);
+            arguments.extend([
+                "--validator".to_owned(),
+                node_init(&root, index, "bls_normal").1,
+            ]);
         }
         let error = create(&arguments.iter().map(String::as_str).collect::<Vec<_>>())
             .expect_err("three validators are not a 3f+1 committee");

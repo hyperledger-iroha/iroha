@@ -13,7 +13,7 @@
 
 use crate::authenticated_genesis::AuthenticatedGenesis;
 use crate::{
-    Config, GenesisBlock, MainError, build_consensus_config_caps,
+    Config, GenesisBlock, MainError, build_local_handshake_inputs,
     build_signed_genesis_consensus_config_caps, consensus_caps_from_genesis,
     freeze_lane_compliance_for_startup_replay, freeze_lane_manifests_for_startup_replay,
 };
@@ -145,21 +145,23 @@ pub fn config_compatibility_v1(
         .as_ref()
         .map(|engine| engine.consensus_policy_digest());
     let manifest_digest = Some(lane_manifests.baseline_consensus_policy_digest());
-    let caps = match genesis {
-        Some((block, _)) => build_signed_genesis_consensus_config_caps(
-            &config.nexus,
-            &block.0,
-            compliance_digest,
-            manifest_digest,
-        ),
-        None => {
-            build_consensus_config_caps(&config.nexus, None, compliance_digest, manifest_digest)
-        }
-    }
-    .change_context(MainError::Config)?;
+    let (nexus_policy_digest, host_profiles);
     let (status, config_fingerprint, execution_policy_hash, nexus_amx_context_hash, node_identity) =
         match genesis {
             Some((block, bootstrap)) => {
+                let caps = build_signed_genesis_consensus_config_caps(
+                    &config.nexus,
+                    &block.0,
+                    compliance_digest,
+                    manifest_digest,
+                )
+                .change_context(MainError::Config)?;
+                if caps.execution_policy_hash != <[u8; 32]>::from(bootstrap.execution_policy_hash) {
+                    return Err(Report::new(MainError::Config)
+                        .attach("executed genesis policy differs from the signed handshake"));
+                }
+                (nexus_policy_digest, host_profiles) =
+                    (caps.nexus_policy_digest, caps.host_profiles);
                 let (_, _, handshake, _, _) = consensus_caps_from_genesis(block, &caps)?;
                 let context = bootstrap;
                 let node_id = iroha_model_base::peer::PeerId::new(
@@ -190,7 +192,18 @@ pub fn config_compatibility_v1(
                     Some(node_identity),
                 )
             }
-            None => ("pending", None, None, None, None),
+            None => {
+                let local = build_local_handshake_inputs(
+                    &config.nexus,
+                    None,
+                    compliance_digest,
+                    manifest_digest,
+                )
+                .change_context(MainError::Config)?;
+                (nexus_policy_digest, host_profiles) =
+                    (local.nexus_policy_digest, local.host_profiles);
+                ("pending", None, None, None, None)
+            }
         };
     Ok(ConfigCompatibilityV1 {
         status: status.to_owned(),
@@ -199,13 +212,8 @@ pub fn config_compatibility_v1(
         config_fingerprint,
         protocol_version: PROTOCOL_VERSION,
         wire_schema_hash: hex::encode(iroha_core::release_identity::wire_schema_hash()),
-        nexus_policy_digest: hex::encode(caps.nexus_policy_digest),
-        host_profiles: caps
-            .host_profiles
-            .as_slice()
-            .iter()
-            .map(hex::encode)
-            .collect(),
+        nexus_policy_digest: hex::encode(nexus_policy_digest),
+        host_profiles: host_profiles.as_slice().iter().map(hex::encode).collect(),
         execution_policy_hash,
         nexus_amx_context_hash,
     })

@@ -38,14 +38,14 @@ ADVANCE_TO = "::advance_to(_1: &mut Core, _2: u64, _3: bool)"
 ON_QC = "::on_qc(_1: &mut Core, _2: Qc, _3: PqcVia)"
 ON_VERIFIED_TC = "::on_verified_tc(_1: &mut Core, _2: TimeoutCert, _3: bool)"
 TIMEOUT_INSERT = "::timeout_insert(_1: &mut Core, _2: TimeoutVote)"
-SIGNED_DEFECT = "::signed_defect(_1: &mut Core, _2: Proposal, _3: Defect)"
+SIGNED_DEFECT = "::signed_defect(_1: &mut Core, _2: message::Proposal, _3: Defect)"
 ON_TICK = "::on_tick(_1: &mut Core)"
 RETRANSMIT_TICK = "::retransmit_tick(_1: &mut Core)"
-ON_STATUS = "::on_status(_1: &mut Core, _2: &PublicKey, _3: Status)"
+ON_STATUS = "::on_status(_1: &mut Core, _2: &types::PublicKey, _3: Status)"
 PRUNE_BODIES = "::prune_bodies(_1: &mut Core)"
 ENTER_HEIGHT = "::enter_height(_1: &mut Core, _2: u64, _3: bool)"
 SELECT_KEYS = "::select_keys(_1: &mut Core)"
-FRESH = "safety.rs:105:1: 105:18>::fresh("
+FRESH = "safety.rs:115:1: 115:18>::fresh("
 
 
 def test_regenerates(gate, reducer_mir):

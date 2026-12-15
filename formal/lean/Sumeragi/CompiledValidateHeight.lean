@@ -12,7 +12,7 @@ namespace Sumeragi.CompiledValidateHeight
 def chainSpec (c : Chain) (budget : Nat) : Except Error Unit :=
   if c.blockTime.toNat > c.retry.toNat then .error .blockTime
   else if c.retry.toNat = 0 then .error .zeroRetry
-  else if c.maxBlock.toNat + 264224 ≥ 2^32 ∨ c.maxBlock.toNat + 528448 > budget
+  else if c.maxBlock.toNat + 5970122 ≥ 2^32 ∨ c.maxBlock.toNat + 11940244 > budget
     then .error .transport
   else .ok ()
 
@@ -35,7 +35,7 @@ def spec (h : Fields) (budget : UInt64) : Except Error Unit := do
 
 theorem chain_eq (c : Chain) (budget : Nat) : chain c budget = chainSpec c budget := by
   unfold chain chainSpec minimumFrame
-  by_cases overflow : c.maxBlock.toNat + 264224 ≥ 2^32 <;> simp [overflow]
+  by_cases overflow : c.maxBlock.toNat + 5970122 ≥ 2^32 <;> simp [overflow]
 
 private theorem andBranch {α : Type} (p q : Prop) [Decidable p] [Decidable q] (a b : α) :
     (if p ∧ q then a else b) = (if p then if q then a else b else b) := by
@@ -109,15 +109,15 @@ theorem chainAtMax (c : Chain) :
     chain c (2^64-1) =
       (if c.blockTime.toNat > c.retry.toNat then .error .blockTime
        else if c.retry.toNat = 0 then .error .zeroRetry
-       else if c.maxBlock.toNat + 264224 ≥ 2^32 then .error .transport else .ok ()) := by
+       else if c.maxBlock.toNat + 5970122 ≥ 2^32 then .error .transport else .ok ()) := by
   have bound := c.maxBlock.toNat_lt
-  have room : ¬ (c.maxBlock.toNat + 528448 > 2^64-1) := by omega
+  have room : ¬ (c.maxBlock.toNat + 11940244 > 2^64-1) := by omega
   simp [chain_eq,chainSpec,room]
 
 private def sample : Fields := ⟨⟨2,1,1,4,4⟩,⟨1,2,0,0,4,42⟩⟩
 
-example : run sample 528452 = .ok () := by rfl
-example : run sample 528451 = .error .transport := by rfl
+example : run sample 11940248 = .ok () := by rfl
+example : run sample 11940247 = .error .transport := by rfl
 
 /-- Exact scan of ready and pending writes with the compiled validator. -/
 theorem planRun (w : AppliedNotice.Window) (hh : UInt64)

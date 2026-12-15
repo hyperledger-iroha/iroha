@@ -101,7 +101,7 @@ fn block_start_expiry_releases_both_equal_deadlines_and_preserves_later_registra
 }
 
 #[test]
-fn state_pool_rotation_checks_both_pool_head_endpoints_and_excludes_other_pools() {
+fn state_pool_rotation_checks_both_output_row_endpoints_and_excludes_other_pools() {
     let fixture = sidecar_fixture();
     let mut pools = PrivateSettlementGlobalStateV1::default();
     let (barrier, keys) = prepare_barrier(
@@ -128,23 +128,33 @@ fn state_pool_rotation_checks_both_pool_head_endpoints_and_excludes_other_pools(
         leg_ordinal: 0,
     };
     // Each transaction is discarded. Endpoints are synthetic so the exact lower and upper
-    // roots can be exercised without a frontier preimage for either sentinel root.
-    for (epoch, bytes) in [(0, [0; 32]), (u64::MAX, [u8::MAX; 32])] {
-        let root = PrivacyRootV1::new(bytes);
+    // output commitments of the in-flight range are exercised.
+    for bytes in [[0; 32], [u8::MAX; 32]] {
+        let commitment = PrivacyCommitmentV1::new(bytes);
         let mut tx = block.transaction();
-        // Other pools on the same route, on either side of the target in key order.
+        // Other pools on the same route, on either side of the target in key order, and
+        // the target's own nullifier rows, which are outside the output range.
         for pool_id in [PrivacyPoolIdV1::new([1; 32]), PrivacyPoolIdV1::new([3; 32])] {
             let pool = PrivateSettlementPoolKeyV1::new(leg.route, pool_id).unwrap();
             tx.world.private_settlement_staged_locks.insert(
-                PrivateSettlementStagedLockKeyV1::PoolHead { pool, epoch, root },
+                PrivateSettlementStagedLockKeyV1::Output(PrivateSettlementOutputKeyV1 {
+                    pool,
+                    commitment,
+                }),
                 owner.clone(),
             );
         }
-        let key = PrivateSettlementStagedLockKeyV1::PoolHead {
+        tx.world.private_settlement_staged_locks.insert(
+            PrivateSettlementStagedLockKeyV1::Nullifier(PrivateSettlementNullifierKeyV1 {
+                pool: target,
+                nullifier: PrivacyNullifierV1::new(bytes),
+            }),
+            owner.clone(),
+        );
+        let key = PrivateSettlementStagedLockKeyV1::Output(PrivateSettlementOutputKeyV1 {
             pool: target,
-            epoch,
-            root,
-        };
+            commitment,
+        });
         tx.world
             .private_settlement_staged_locks
             .insert(key, owner.clone());

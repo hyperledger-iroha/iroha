@@ -48,7 +48,7 @@ mod bn254_v1_reference_vectors_tests;
 mod bn254_v1_tests;
 #[path = "poseidon/sparse_width3.rs"]
 mod sparse_width3;
-use bn254_limbs::Fe;
+use bn254_limbs::{Fe, WeightedRow};
 use std::io::{self, Write};
 const FULL_ROUNDS: usize = 8;
 const FULL_ROUNDS_HALF: usize = FULL_ROUNDS / 2;
@@ -89,14 +89,18 @@ fn apply_mds3(state: &mut [Fr; 3], mds: &[[Fr; 3]; 3]) {
         m20 * s0 + m21 * s1 + m22 * s2,
     ];
 }
-#[inline(always)]
-fn full_round3(state: &mut [Fe; 3], rc: &[Fe; 3], mds: &[[Fe; 3]; 3]) {
+// Share the three full-width S-boxes and MDS across both round groups
+// and the packed-word absorb and finish loops.
+#[inline(never)]
+fn full_round3(state: &mut [Fe; 3], rc: &[Fe; 3], mds: &[WeightedRow<3>; 3]) {
+    // Feed the full residues directly into the limb-weighted MDS. The
+    // three S-box outputs need no separate modular subtraction.
     let mixed = [
-        state[0].add(rc[0]).pow5(),
-        state[1].add(rc[1]).pow5(),
-        state[2].add(rc[2]).pow5(),
+        state[0].add(rc[0]).pow5_words(),
+        state[1].add(rc[1]).pow5_words(),
+        state[2].add(rc[2]).pow5_words(),
     ];
-    *state = mds.map(|row| Fe::dot3(row, mixed));
+    *state = mds.each_ref().map(|row| row.dot_words(mixed));
 }
 // Use the fixed four-limb constructor: generic integer conversion in the
 // selected field implementation collects its limbs into a temporary Vec.
@@ -221,7 +225,7 @@ struct Width3 {
     first: [[Fe; 3]; FULL_ROUNDS_HALF],
     partial: sparse_width3::PartialRounds,
     last: [[Fe; 3]; FULL_ROUNDS_HALF],
-    mds: [[Fe; 3]; 3],
+    mds: [WeightedRow<3>; 3],
 }
 fn width3() -> &'static Width3 {
     static CONSTS: OnceLock<Width3> = OnceLock::new();
@@ -232,7 +236,7 @@ fn width3() -> &'static Width3 {
             first: std::array::from_fn(|round| round_constants[round].map(Fe::from_fr)),
             partial: sparse_width3::PartialRounds::from_dense(),
             last: std::array::from_fn(|round| round_constants[last + round].map(Fe::from_fr)),
-            mds: mds.map(|row| row.map(Fe::from_fr)),
+            mds: mds.map(WeightedRow::new),
         }
     })
 }

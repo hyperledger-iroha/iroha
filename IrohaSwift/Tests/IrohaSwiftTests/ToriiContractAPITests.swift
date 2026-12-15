@@ -22,7 +22,8 @@ final class ToriiContractAPITests: XCTestCase {
     private let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
     private let codeHash = String(repeating: "a", count: 63) + "b"
     private let abiHash = String(repeating: "b", count: 64)
-    private let payloadDigest = "180cfc3bcd8ac21e73becfc0ce45618853171b0a20d4db52fac65c6cdd262ddc"
+    // Torii contract_payload_digest_hex over the amount and the merchant’s committed account ID.
+    private let payloadDigest = "5a0048af362f3da2ae70dd10af8eb9d24740b1513a19801f951b9c438acc3c0e"
     private var contractTransactionPayload: Data {
         try! CanonicalUnsignedTransactionTestSupport.contractPayload(
             request: detachedRequest(),

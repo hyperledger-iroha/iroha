@@ -1,0 +1,12 @@
+# Successful boxed instructions in isolated World transactions. Only the cases below are covered.
+# Counts include equal writes. Unmeasured instructions, reads and scans remain unclassified.
+# Baseline wires exercised: 3 of 410
+# family	wire	case	World field	distinct keys
+consensus	consensus::DisableConsensusKey	indexed	world.consensus_keys	1
+consensus	consensus::DisableConsensusKey	repair_index	world.consensus_keys	1
+consensus	consensus::DisableConsensusKey	repair_index	world.consensus_keys_by_pk	1
+consensus	consensus::DisableConsensusKey	repeat	world.consensus_keys	1
+consensus	consensus::RegisterConsensusKey	fresh	world.consensus_keys	1
+consensus	consensus::RegisterConsensusKey	fresh	world.consensus_keys_by_pk	1
+consensus	consensus::RotateConsensusKey	fresh	world.consensus_keys	2
+consensus	consensus::RotateConsensusKey	fresh	world.consensus_keys_by_pk	1

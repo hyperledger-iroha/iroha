@@ -20,6 +20,7 @@ impl Error {
                 StatusCode::BAD_REQUEST
             }
             queue::Error::UnsupportedTransactionAdmission { .. }
+            | queue::Error::ProvedExecutionUnavailable
             | queue::Error::UnresolvedRoute { .. }
             | queue::Error::RuntimeRejected(_) => StatusCode::BAD_REQUEST,
             queue::Error::InBlockchain | queue::Error::IsInQueue => StatusCode::CONFLICT,
@@ -78,6 +79,11 @@ impl Error {
             queue::Error::UnsupportedTransactionAdmission { .. } => (
                 "unsupported_transaction_admission",
                 "current consensus requires Ordinary admission, a single resolved route and a transaction a block can carry",
+            ),
+            // A block that carries one commits the fixed `IvmProved` rejection.
+            queue::Error::ProvedExecutionUnavailable => (
+                "proved_execution_unavailable",
+                "no profile of this release admits proved IVM execution",
             ),
             queue::Error::UnresolvedRoute { .. } => (
                 "queue_unresolved_route",
@@ -213,6 +219,10 @@ fn queue_rejection_metadata(err: &queue::Error) -> (&'static str, String) {
         queue::Error::UnsupportedTransactionAdmission { reason } => {
             ("PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION", reason.clone())
         }
+        queue::Error::ProvedExecutionUnavailable => (
+            "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+            "no profile of this release admits proved IVM execution; a block that carries it commits `zk_proof: IvmProved requires the complete native STARK execution relation`".to_owned(),
+        ),
         queue::Error::UnresolvedRoute { reason } => (
             "PRTRY:ROUTE_UNRESOLVED",
             format!("transaction route could not be resolved: {reason}"),

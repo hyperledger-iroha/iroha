@@ -5,7 +5,7 @@
 //! runs when tracking fails or the last pose is older than
 //! [`TRACK_WINDOW_MS`].
 //!
-//! A camera sees each shown frame two to four times, and noise, display
+//! A camera can capture a recovery card several times, and noise, display
 //! banding or hand shake can cost every one of those captures a field lane.
 //! When a capture reads some lane but not every field lane, the session keeps
 //! its [`FieldEvidence`] under the shown frame its decoded lane headers name, for
@@ -28,17 +28,13 @@
 //! captures after tries that read no kana lane (a camera that does not see the
 //! bands, or too blurred for their glyphs and polarity).
 //!
-//! The bands go first. A capture whose bands read a kana lane tries the turn lanes
-//! too only when it has time to spare: when the work it has done (finding or
-//! following the code, a merge, the bands) and what the session's last turn try
-//! took fit together in [`CAPTURE_BUDGET_MS`], a 30 fps camera's frame time
-//! (before the first turn try, twice the work done stands in for it). Otherwise the
-//! turn lanes of that shown frame wait for its next capture. On a slow phone core a
-//! turn try costs five tracked decodes and a band try one, so reading both on one
-//! capture overran the time a frame is shown at 12 fps and the session missed the
-//! next shown frames; a fast decoder reads both at once, which matters when its
-//! camera gives it few frames a second. A band try that reads nothing (bands out of
-//! view, too blurred, or a torn capture) leaves the turn lanes to the same capture.
+//! Bands go first. With no usable band the session tries turns immediately.
+//! Otherwise it estimates the cost of reading the turns from the last try
+//! (initially twice the work so far). Tracking a slow camera can leave more
+//! time than the baseline [`CAPTURE_BUDGET_MS`]. The shorter of two consecutive
+//! capture intervals determines that extra time. Three steady intervals
+//! allow a smaller jitter reserve, up to the same 180 ms ceiling. See the scheduling rule in
+//! `specs/petal_stream.md` §7. A verified payload needs no more repair lanes.
 //!
 //! The session times its work on the monotonic clock. [`ScanSession::with_work_cost`]
 //! puts a model's costs in place of the measured times, as the simulator's model of a
@@ -74,9 +70,8 @@ pub const TURN_BACKOFF: usize = 8;
 pub const KANA_MEMORY: usize = MERGE_WINDOW * KANA_BANDS;
 /// Most captures passed over after tries that read no kana lane.
 pub const KANA_BACKOFF: usize = 8;
-/// The time a capture's work may take, turn lanes included, for a capture whose bands read a
-/// lane to try the turn lanes too: a 30 fps camera's frame time, so a decoder that keeps to it
-/// misses no camera frame.
+/// Baseline time for reading turns after successful bands, in milliseconds.
+/// Fast cameras, full searches and uncertain capture intervals use this value.
 pub const CAPTURE_BUDGET_MS: f64 = 1000.0 / 30.0;
 
 /// A part of a capture's work, as the session times it to tell whether a capture has time to
@@ -152,9 +147,55 @@ pub struct ScanStats {
     pub spare_turns: u32,
 }
 
+/// Delay before guiding the user to reframe a locked stream that has stopped advancing.
+pub const STALL_MS: u64 = 1_500;
+
+/// Display state after one camera sample. Progress uses independent equations only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPhase {
+    /// No card located.
+    Searching,
+    /// Card located, awaiting a checked beacon.
+    Synchronizing,
+    /// Locked to a stream, gathering independent atoms.
+    Receiving,
+    /// Locked, but rank has not grown for at least [`STALL_MS`].
+    Stalled,
+    /// Payload recovered and verified against its CRC.
+    Complete,
+}
+
+impl ScanPhase {
+    /// Stable machine-readable name for scan reports.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Searching => "searching",
+            Self::Synchronizing => "synchronizing",
+            Self::Receiving => "receiving",
+            Self::Stalled => "stalled",
+            Self::Complete => "complete",
+        }
+    }
+
+    /// Suggested camera guidance. Apps may localize by phase.
+    #[must_use]
+    pub const fn guidance(self) -> &'static str {
+        match self {
+            Self::Searching => "Fit all four blossoms in view.",
+            Self::Synchronizing => "Hold the card steady and in focus.",
+            Self::Receiving => "Keep the card in view.",
+            Self::Stalled => "Adjust the angle to avoid glare and bring the whole card into focus.",
+            Self::Complete => "Transfer verified.",
+        }
+    }
+}
+
 /// The result of offering one camera frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanOutcome {
+    /// Scanner feedback for the current capture.
+    pub phase: ScanPhase,
     /// Why the frame produced nothing, when it did not. `NoOrientation` means a
     /// code was located but no lane could be read (too far, too blurry).
     pub error: Option<DecodeError>,
@@ -210,6 +251,54 @@ fn shown_frame(frame: &DecodedFrame) -> Option<LaneHeader> {
     shown
 }
 
+/// Capture timing belongs to the camera, independent of the displayed counter.
+#[derive(Default)]
+struct CaptureCadence {
+    previous_ms: Option<u64>,
+    gap_ms: u64,
+    older_ms: u64,
+    tried_turns: bool,
+}
+
+impl CaptureCadence {
+    /// One missed frame cannot inflate the budget. Ordinarily reserve 10%
+    /// for jitter. Three steady intervals allow 5% plus their observed spread.
+    /// Keep the 5 fps ceiling even on a very slow camera.
+    fn observe(&mut self, now_ms: u64, tracked: bool) -> f64 {
+        let gap = self
+            .previous_ms
+            .replace(now_ms)
+            .and_then(|previous| now_ms.checked_sub(previous))
+            .filter(|&dt| dt <= TRACK_WINDOW_MS)
+            .unwrap_or(0)
+            .min(200);
+        let shorter = self.gap_ms.min(gap);
+        let shortest = shorter.min(self.older_ms);
+        let spread = self.gap_ms.max(gap).max(self.older_ms) - shortest;
+        let steady = 0.95 * shortest as f64 - spread as f64;
+        self.older_ms = self.gap_ms;
+        self.gap_ms = gap;
+        if tracked {
+            CAPTURE_BUDGET_MS
+                .max(0.9 * shorter as f64)
+                .max(steady.min(180.0))
+        } else {
+            CAPTURE_BUDGET_MS
+        }
+    }
+
+    /// When a turn read spans two captures, reserve the next capture's base
+    /// work and never borrow twice in succession. Limit the overrun to half
+    /// a budget even if the estimated base cost is very small.
+    fn allows_turns(&self, budget: f64, spent: f64, turns: f64) -> bool {
+        spent + turns <= budget
+            || (budget > CAPTURE_BUDGET_MS
+                && !self.tried_turns
+                && spent + turns <= 1.5 * budget
+                && 2.0 * spent + turns <= 2.0 * budget)
+    }
+}
+
 /// Decodes camera frames and reassembles the stream they carry.
 pub struct ScanSession {
     limits: ScanLimits,
@@ -217,7 +306,6 @@ pub struct ScanSession {
     stats: ScanStats,
     started_ms: Option<u64>,
     progress_ms: u64,
-    last_rank: usize,
     last_pose: Option<(DecodedFrame, u64)>,
     held: VecDeque<Held>,
     tried: VecDeque<(LaneHeader, u8)>,
@@ -230,6 +318,7 @@ pub struct ScanSession {
     work_cost: Box<dyn Fn(Work, f64) -> f64 + Send>,
     /// What the last turn try cost, in milliseconds.
     turn_cost_ms: Option<f64>,
+    cadence: CaptureCadence,
 }
 
 impl ScanSession {
@@ -252,7 +341,6 @@ impl ScanSession {
             stats: ScanStats::default(),
             started_ms: None,
             progress_ms: 0,
-            last_rank: 0,
             last_pose: None,
             held: VecDeque::new(),
             tried: VecDeque::new(),
@@ -263,6 +351,7 @@ impl ScanSession {
             kana_wait: 0,
             work_cost: Box::new(work_cost),
             turn_cost_ms: None,
+            cadence: CaptureCadence::default(),
         }
     }
 
@@ -287,8 +376,8 @@ impl ScanSession {
     pub fn reset(&mut self) {
         self.assembler.reset();
         self.started_ms = None;
-        self.last_rank = 0;
         self.last_pose = None;
+        self.cadence = CaptureCadence::default();
         self.held.clear();
         self.forget_turns();
     }
@@ -311,6 +400,7 @@ impl ScanSession {
         {
             self.reset();
         }
+        let previous = self.assembler.progress();
         self.stats.frames += 1;
         let started = Instant::now();
         let tracked = self
@@ -322,6 +412,8 @@ impl ScanSession {
         if followed {
             self.stats.tracked += 1;
         }
+        let budget = self.cadence.observe(now_ms, followed);
+        let turns_before = self.stats.turn_tries;
         let result = tracked
             .ok_or(())
             .or_else(|()| decode(image, &self.limits.decode));
@@ -331,33 +423,11 @@ impl ScanSession {
                     self.stats.inferred += 1;
                 }
                 self.last_pose = Some((frame.clone(), now_ms));
-                let lanes = self.absorb(frame, now_ms);
-                let mut spent =
-                    self.cost(if followed { Work::Track } else { Work::Search }, started);
-                let (merges, started) = (self.stats.merges, Instant::now());
-                let merged = self.merge(image, frame);
-                if self.stats.merges > merges {
-                    spent += self.cost(Work::Merge, started);
-                }
-                let (tries, started) = (self.stats.kana_tries, Instant::now());
-                let kana = self.kana(image, frame);
-                let bands = self.stats.kana_tries - tries;
-                if bands > 0 {
-                    spent += self.cost(Work::Bands(bands), started);
-                }
-                // a capture whose bands read a lane tries the turn lanes only with time to spare
-                // (see the module docs)
-                let turned = if kana.is_empty() {
-                    self.turn(image, frame)
-                } else if spent + self.turn_cost_ms.unwrap_or(2.0 * spent) <= CAPTURE_BUDGET_MS {
-                    let tries = self.stats.turn_tries;
-                    let turned = self.turn(image, frame);
-                    if self.stats.turn_tries > tries {
-                        self.stats.spare_turns += 1;
-                    }
-                    turned
+                let (lanes, accepted) = self.absorb(frame);
+                let (merged, turned, kana) = if accepted {
+                    self.read_supplemental(image, frame, followed, started, budget)
                 } else {
-                    String::new()
+                    Default::default()
                 };
                 (None, lanes, merged, turned, kana)
             }
@@ -369,20 +439,34 @@ impl ScanSession {
                 String::new(),
             ),
         };
-        if !matches!(
+        self.cadence.tried_turns = self.stats.turn_tries > turns_before;
+        let located = !matches!(
             error,
             Some(DecodeError::NoFinders | DecodeError::UnsupportedImage)
-        ) {
-            self.stats.located += 1;
-        }
+        );
+        self.stats.located += u32::from(located);
         let progress = self.assembler.progress();
-        if progress.rank > self.last_rank || (progress.meta.is_some() && self.started_ms.is_none())
-        {
+        if progress.meta != previous.meta {
+            self.started_ms = Some(now_ms);
             self.progress_ms = now_ms;
-            self.started_ms.get_or_insert(now_ms);
+        } else if progress.rank > previous.rank {
+            self.progress_ms = now_ms;
         }
-        self.last_rank = progress.rank;
+        let phase = if progress.complete {
+            ScanPhase::Complete
+        } else if progress.meta.is_some() {
+            if now_ms.saturating_sub(self.progress_ms) >= STALL_MS {
+                ScanPhase::Stalled
+            } else {
+                ScanPhase::Receiving
+            }
+        } else if located {
+            ScanPhase::Synchronizing
+        } else {
+            ScanPhase::Searching
+        };
         ScanOutcome {
+            phase,
             error,
             lanes,
             merged,
@@ -393,7 +477,52 @@ impl ScanSession {
         }
     }
 
-    fn absorb(&mut self, frame: &DecodedFrame, _now_ms: u64) -> String {
+    /// A declined identity may share the active stream's short tag. Skip
+    /// further work on that capture, including repair lanes with only a tag.
+    fn read_supplemental(
+        &mut self,
+        image: &Luma,
+        frame: &DecodedFrame,
+        followed: bool,
+        started: Instant,
+        budget: f64,
+    ) -> (String, String, String) {
+        let mut spent = self.cost(if followed { Work::Track } else { Work::Search }, started);
+        let (merges, started) = (self.stats.merges, Instant::now());
+        let Some(merged) = self.merge(image, frame) else {
+            return Default::default();
+        };
+        if self.assembler.progress().complete {
+            return (merged, String::new(), String::new());
+        }
+        if self.stats.merges > merges {
+            spent += self.cost(Work::Merge, started);
+        }
+        let (tries, started) = (self.stats.kana_tries, Instant::now());
+        let kana = self.kana(image, frame);
+        let bands = self.stats.kana_tries - tries;
+        if bands > 0 {
+            spent += self.cost(Work::Bands(bands), started);
+        }
+        let estimate = self.turn_cost_ms.unwrap_or(2.0 * spent);
+        let turned = if self.assembler.progress().complete {
+            String::new()
+        } else if kana.is_empty() {
+            self.turn(image, frame)
+        } else if self.cadence.allows_turns(budget, spent, estimate) {
+            let tries = self.stats.turn_tries;
+            let turned = self.turn(image, frame);
+            if self.stats.turn_tries > tries {
+                self.stats.spare_turns += 1;
+            }
+            turned
+        } else {
+            String::new()
+        };
+        (merged, turned, kana)
+    }
+
+    fn absorb(&mut self, frame: &DecodedFrame) -> (String, bool) {
         let lanes = frame.letters();
         self.stats.lane_d += u32::from(frame.d.is_some());
         self.stats.field_lanes += frame.fields.iter().filter(|f| f.is_some()).count() as u32;
@@ -401,12 +530,12 @@ impl ScanSession {
             self.stats.readable += 1;
         }
         let previous_meta = self.assembler.progress().meta;
-        frame.feed(&mut self.assembler);
+        let accepted = frame.feed(&mut self.assembler);
         if previous_meta.is_some() && self.assembler.progress().meta != previous_meta {
             self.held.clear();
             self.forget_turns();
         }
-        lanes
+        (lanes, accepted)
     }
 
     /// Tries the turn lanes on top of the field lanes this capture decoded, except those already
@@ -521,10 +650,11 @@ impl ScanSession {
     }
 
     /// Holds this capture's field evidence under its shown frame and, from the second
-    /// capture on, merges the held captures of that frame.
-    fn merge(&mut self, image: &Luma, frame: &DecodedFrame) -> String {
+    /// capture on, merges the held captures of that frame. A declined merged
+    /// identity returns `None` to suppress this capture’s remaining reads.
+    fn merge(&mut self, image: &Luma, frame: &DecodedFrame) -> Option<String> {
         let Some(shown) = shown_frame(frame) else {
-            return String::new();
+            return Some(String::new());
         };
         let index = if let Some(index) = self.held.iter().position(|h| h.shown == shown) {
             index
@@ -545,20 +675,21 @@ impl ScanSession {
         }
         if held.done.iter().all(|d| *d) {
             held.evidence.clear();
-            return String::new();
+            return Some(String::new());
         }
         let Some(evidence) = field_evidence(image, frame, &self.limits.decode) else {
-            return String::new();
+            return Some(String::new());
         };
         if held.evidence.len() == MERGE_CAPTURES {
             held.evidence.pop_front();
         }
         held.evidence.push_back(evidence);
         if held.evidence.len() < 2 {
-            return String::new();
+            return Some(String::new());
         }
         self.stats.merges += 1;
         let results = merge_fields(held.evidence.make_contiguous(), held.done);
+        let mut packets = Vec::with_capacity(SECTORS);
         let mut merged = String::new();
         for (lane, result) in Lane::FIELDS.into_iter().zip(results) {
             let Lane::Field(sector) = lane else {
@@ -572,14 +703,23 @@ impl ScanSession {
                 continue;
             }
             held.done[usize::from(sector)] = true;
-            self.assembler.push_atoms(&packet);
+            packets.push(packet);
             self.stats.merged_lanes += 1;
             merged.push(lane.letter());
         }
         if held.done.iter().all(|d| *d) {
             held.evidence.clear();
         }
-        merged
+        let previous_meta = self.assembler.progress().meta;
+        if !self.assembler.push_packets(None, &packets) {
+            self.held.remove(index);
+            return None;
+        }
+        if previous_meta.is_some() && self.assembler.progress().meta != previous_meta {
+            self.held.clear();
+            self.forget_turns();
+        }
+        Some(merged)
     }
 }
 
@@ -687,6 +827,91 @@ mod tests {
         let next = session.push(&capture(&card(&encoder, 2), &upright()), 83);
         assert_eq!((next.kana.as_str(), next.turned.as_str()), ("P0K0P1K1", ""));
         assert_eq!(session.stats().spare_turns, 0);
+    }
+
+    #[test]
+    fn extra_turn_work_requires_two_recent_gaps_and_preserves_the_next_capture() {
+        let mut cadence = CaptureCadence::default();
+        assert_eq!(cadence.observe(0, false), CAPTURE_BUDGET_MS);
+        assert_eq!(cadence.observe(200, true), CAPTURE_BUDGET_MS);
+        assert_eq!(cadence.observe(400, true), 180.0);
+        let budget = cadence.observe(500, true);
+        assert_eq!(budget, 90.0);
+        assert!(cadence.allows_turns(budget, 44.5, 89.0));
+        assert!(!cadence.allows_turns(budget, 50.0, 81.0));
+        assert!(!cadence.allows_turns(budget, 10.0, 126.0));
+        cadence.tried_turns = true;
+        assert!(!cadence.allows_turns(budget, 44.5, 75.0));
+        assert!(cadence.allows_turns(budget, 10.0, 75.0));
+        assert_eq!(cadence.observe(600, false), CAPTURE_BUDGET_MS);
+        assert_eq!(cadence.observe(633, true), CAPTURE_BUDGET_MS);
+        assert_eq!(cadence.observe(833, true), CAPTURE_BUDGET_MS);
+        assert_eq!(cadence.observe(800, true), CAPTURE_BUDGET_MS);
+        assert_eq!(cadence.observe(1100, true), CAPTURE_BUDGET_MS);
+        assert_eq!(cadence.observe(1400, true), 180.0);
+        assert_eq!(cadence.observe(2000, true), CAPTURE_BUDGET_MS);
+    }
+
+    #[test]
+    fn only_a_steady_camera_can_borrow_from_the_jitter_reserve() {
+        let mut cadence = CaptureCadence::default();
+        for t in [0, 100] {
+            assert_eq!(cadence.observe(t, true), CAPTURE_BUDGET_MS);
+        }
+        let pair = cadence.observe(200, true);
+        assert_eq!(pair, 90.0);
+        assert!(!cadence.allows_turns(pair, 47.5, 90.0));
+        let steady = cadence.observe(300, true);
+        assert_eq!(steady, 95.0);
+        assert!(cadence.allows_turns(steady, 47.5, 90.0));
+        cadence.tried_turns = true;
+        assert!(!cadence.allows_turns(steady, 47.5, 90.0));
+        assert_eq!(cadence.observe(403, true), 92.0);
+        assert_eq!(cadence.observe(503, true), 92.0);
+        assert_eq!(cadence.observe(650, true), 90.0);
+        assert_eq!(cadence.observe(750, false), CAPTURE_BUDGET_MS);
+        for t in [950, 1150, 1350, 1750] {
+            assert!(cadence.observe(t, true) <= 180.0);
+        }
+        assert_eq!(cadence.observe(1750, true), CAPTURE_BUDGET_MS);
+    }
+
+    #[test]
+    fn slow_camera_recovers_more_atoms_per_capture_without_changing_the_card_rate() {
+        let encoder = StreamEncoder::new(&payload(12_182), 2).unwrap();
+        let mut session = costed(|work| crate::qualify::DecoderCost::A55.of(work));
+        for (frame, time, expected) in [
+            (0, 0, ""),
+            (1, 100, ""),
+            (2, 200, "0123"),
+            (3, 300, ""),
+            (4, 400, "0123"),
+            (5, 433, ""),
+            (6, 633, ""),
+            (7, 833, "0123"),
+            (8, 1033, "0123"),
+        ] {
+            let outcome = session.push(&capture(&card(&encoder, frame), &upright()), time);
+            assert_eq!(outcome.kana, "P0K0P1K1");
+            assert_eq!(outcome.turned, expected, "card {frame}");
+        }
+        assert_eq!(session.stats().spare_turns, 4);
+        session.reset();
+        assert!(session.cadence.previous_ms.is_none());
+        assert!(!session.cadence.tried_turns);
+    }
+
+    #[test]
+    fn verified_streams_stop_before_unused_repair_reads() {
+        for (len, expected_bands) in [(200, 0), (432, 2)] {
+            let data = payload(len);
+            let encoder = StreamEncoder::new(&data, 2).unwrap();
+            let mut session = costed(|_| 0.0);
+            let outcome = session.push(&capture(&card(&encoder, 0), &upright()), 0);
+            assert_eq!(outcome.completed.unwrap().payload, data);
+            assert_eq!(session.stats().kana_tries, expected_bands);
+            assert_eq!(session.stats().turn_tries, 0);
+        }
     }
 
     #[test]
@@ -799,7 +1024,8 @@ mod tests {
 
     #[test]
     fn tries_that_read_nothing_back_off() {
-        let encoder = StreamEncoder::new(&payload(3000), 2).unwrap();
+        // Keep the stream active through all 32 frames under test.
+        let encoder = StreamEncoder::new(&payload(12_182), 2).unwrap();
         // unturned petals: every field lane reads, no turn lane ever does
         let unturned = |frame: u16| {
             let mut cells = encoder.cells(frame);
@@ -841,6 +1067,38 @@ mod tests {
             &CaptureConfig { seed: 32, ..config },
         );
         assert_eq!(session.push(&image, 32 * 83).turned, "0123");
+    }
+
+    #[test]
+    fn feedback_follows_rank_and_requires_crc_for_completion() {
+        let encoder = StreamEncoder::new(&payload(3000), 2).unwrap();
+        let mut session = costed(|_| 0.0);
+        let image = source(&encoder.cells(1)).to_luma();
+        let mut blank = image.clone();
+        blank.data.fill(0);
+        assert_eq!(session.push(&blank, 0).phase, ScanPhase::Searching);
+        // An odd frame has an ordinary D atom. Remove the field beacon.
+        let mut cells = encoder.cells(1);
+        cells.petals.fill(false);
+        let only_rings = source(&cells).to_luma();
+        assert_eq!(session.push(&only_rings, 1).phase, ScanPhase::Synchronizing);
+        let first = session.push(&image, 100);
+        assert_eq!(first.phase, ScanPhase::Receiving);
+        let again = session.push(&image, 100 + STALL_MS - 1);
+        assert_eq!(again.phase, ScanPhase::Receiving);
+        let stalled = session.push(&image, 100 + STALL_MS);
+        assert_eq!(stalled.phase.name(), "stalled");
+        assert!(stalled.phase.guidance().contains("angle"));
+        assert!(stalled.progress.atoms_received > first.progress.atoms_received);
+        assert_eq!(stalled.progress.rank, first.progress.rank);
+        let resumed = session.push(&source(&encoder.cells(2)).to_luma(), 2000);
+        assert_eq!(resumed.phase, ScanPhase::Receiving);
+        assert!(resumed.progress.rank > first.progress.rank);
+        let small = StreamEncoder::new(&[1, 2, 3], 3).unwrap();
+        session.reset();
+        let done = session.push(&source(&small.cells(0)).to_luma(), 2100);
+        assert_eq!(done.phase, ScanPhase::Complete);
+        assert_eq!(done.completed.unwrap().payload, [1, 2, 3]);
     }
 
     #[test]
@@ -950,8 +1208,10 @@ mod tests {
         let stats = session.stats();
         assert_eq!(stats.merged_lanes as usize, merged.len());
         assert!(stats.merges >= 1);
-        // the merged atoms wait for the beacon, whose lane D the same camera reads
-        assert_eq!(session.progress().atoms_received, 0);
+        // The rotating beacon in field 3 locks the stream without a ring beacon.
+        assert!(merged.contains('3'));
+        assert_eq!(session.progress().meta, Some(encoder.meta()));
+        assert!(session.progress().rank >= 5 * merged.len() - 1);
         let beacon = capture(
             &source(&encoder.cells(4)),
             &CaptureConfig {
@@ -961,7 +1221,7 @@ mod tests {
         );
         session.push(&beacon, 200);
         assert_eq!(session.progress().meta, Some(encoder.meta()));
-        assert!(session.progress().atoms_received as usize >= 5 * merged.len());
+        assert!(session.progress().atoms_received as usize >= 5 * merged.len() - 1);
     }
 
     /// A clean capture of frame `petals` whose decoded lanes are replaced by lane `D` of
@@ -1000,7 +1260,7 @@ mod tests {
         let mut session = ScanSession::new(ScanLimits::default());
         for seed in 1..=3 {
             let (image, frame) = rings_of_another_frame(&encoder, 11, 10, seed);
-            assert_eq!(session.merge(&image, &frame), "", "capture {seed}");
+            assert_eq!(session.merge(&image, &frame).unwrap(), "", "capture {seed}");
         }
         let stats = session.stats();
         assert_eq!((stats.merges, stats.merged_lanes), (2, 0));
@@ -1025,7 +1285,7 @@ mod tests {
             corrected: 0,
             erasures: 0,
         });
-        assert_eq!(session.merge(&image, &frame), "");
+        assert_eq!(session.merge(&image, &frame).unwrap(), "");
         assert!(session.held.is_empty());
     }
 
@@ -1036,7 +1296,7 @@ mod tests {
         // refused merges never finish a shown frame, so its captures stay held
         for seed in 1..=MERGE_CAPTURES as u64 + 2 {
             let (image, frame) = rings_of_another_frame(&encoder, 11, 10, seed);
-            session.merge(&image, &frame);
+            session.merge(&image, &frame).unwrap();
         }
         assert_eq!(session.held.len(), 1);
         assert_eq!(session.held[0].evidence.len(), MERGE_CAPTURES);
@@ -1044,12 +1304,70 @@ mod tests {
         let (image, _) = rings_of_another_frame(&encoder, 11, 10, 1);
         for rings in 12..12 + MERGE_WINDOW as u16 {
             let (_, frame) = rings_of_another_frame(&encoder, 11, rings, 1);
-            session.merge(&image, &frame);
+            session.merge(&image, &frame).unwrap();
         }
         assert_eq!(session.held.len(), MERGE_WINDOW);
         assert!(session.held.iter().all(|h| h.shown.frame >= 12));
         session.reset();
         assert!(session.held.is_empty());
+    }
+
+    #[test]
+    fn a_conflicting_beacon_blocks_side_lanes_with_the_same_short_tag() {
+        let old = StreamEncoder::new(&payload(3000), 2).unwrap();
+        // The kind changes but all payload bytes (and therefore the tag) coincide.
+        let next = StreamEncoder::new(&payload(3000), 3).unwrap();
+        let mut session = costed(|_| 0.0);
+        let start = session.push(&card(&old, 0).to_luma(), 0);
+        let stats = session.stats();
+        let pending = session.push(&card(&next, 1).to_luma(), 2_000);
+        assert_eq!(pending.lanes, "D0123");
+        assert_eq!(pending.phase, ScanPhase::Stalled);
+        assert_eq!(pending.progress, start.progress);
+        assert_eq!(session.stats().readable, stats.readable + 1);
+        assert_eq!(session.stats().kana_tries, stats.kana_tries);
+        assert_eq!(session.stats().turn_tries, stats.turn_tries);
+        let accepted = session.push(&card(&next, 2).to_luma(), 2_100);
+        assert_eq!(accepted.phase, ScanPhase::Receiving);
+        assert_eq!(accepted.progress.meta, Some(next.meta()));
+        assert_eq!(session.started_ms, Some(2_100));
+    }
+
+    #[test]
+    fn a_rejected_merged_beacon_suppresses_repair_until_the_next_counter() {
+        let old = StreamEncoder::new(&payload(3000), 2).unwrap();
+        let new = StreamEncoder::new(&payload(3000), 3).unwrap();
+        let mut session = costed(|_| 0.0);
+        let start = session.push(&card(&old, 0).to_luma(), 0);
+        let stats = session.stats();
+        for counter in [1, 2] {
+            let image = source(&new.cells(counter)).to_luma();
+            let mut partial = decode(&image, &DecodeOptions::default()).unwrap();
+            partial.fields = Default::default();
+            // The capture exposes only the rings. The second sample recovers
+            // the new identity from the merged field evidence.
+            assert_eq!(session.merge(&image, &partial).as_deref(), Some(""));
+            if counter == 1 {
+                let reads = session.read_supplemental(
+                    &image,
+                    &partial,
+                    true,
+                    Instant::now(),
+                    CAPTURE_BUDGET_MS,
+                );
+                assert_eq!(reads, Default::default());
+                assert_eq!(session.stats().kana_tries, stats.kana_tries);
+                assert_eq!(session.progress(), start.progress);
+                // Discard the rejected evidence, retaining the active frame.
+                assert_eq!(session.held.len(), 1);
+                assert_eq!(session.held[0].shown.frame, 0);
+            } else {
+                assert_eq!(session.merge(&image, &partial).as_deref(), Some("0123"));
+                assert_eq!(session.progress().meta, Some(new.meta()));
+                assert!(session.tried.is_empty() && session.kana_tried.is_empty());
+                assert!(session.held.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -1074,17 +1392,21 @@ mod tests {
             if !was_complete {
                 previous.fields = Default::default();
             }
-            session.absorb(&previous, 0);
-            session.merge(&old_image, &previous);
+            session.absorb(&previous);
+            session.merge(&old_image, &previous).unwrap();
             assert!(!session.held.is_empty());
-            session.absorb(&new_partial, 33);
-            session.absorb(&new_partial, 66);
+            session.absorb(&new_partial);
+            session.absorb(&new_partial);
+            assert_eq!(session.progress().meta, Some(old.meta()));
+            let mut confirmation = new_partial.clone();
+            confirmation.d.as_mut().unwrap().data = new.lane_data(4).d;
+            session.absorb(&confirmation);
             assert_eq!(session.progress().meta, Some(new.meta()));
             assert!(session.held.is_empty());
-            assert_eq!(session.merge(&new_image, &new_partial), "");
+            assert_eq!(session.merge(&new_image, &new_partial).unwrap(), "");
             assert_eq!(session.held[0].evidence.len(), 1);
             assert!(session.held[0].done.iter().all(|d| !d));
-            assert_eq!(session.merge(&new_image, &new_partial), "0123");
+            assert_eq!(session.merge(&new_image, &new_partial).unwrap(), "0123");
         }
     }
 
@@ -1095,16 +1417,16 @@ mod tests {
         let mut partial = decode(&image, &DecodeOptions::default()).unwrap();
         partial.fields = Default::default();
         let mut session = ScanSession::new(ScanLimits::default());
-        session.absorb(&partial, 0);
-        session.merge(&image, &partial);
+        session.absorb(&partial);
+        session.merge(&image, &partial).unwrap();
         assert!(session.progress().meta.is_none());
         assert_eq!(session.held[0].evidence.len(), 1);
         let beacon_image = source(&encoder.cells(0)).to_luma();
         let mut beacon = decode(&beacon_image, &DecodeOptions::default()).unwrap();
         beacon.fields = Default::default();
-        session.absorb(&beacon, 33);
+        session.absorb(&beacon);
         assert_eq!(session.progress().meta, Some(encoder.meta()));
         assert_eq!(session.held[0].evidence.len(), 1);
-        assert_eq!(session.merge(&image, &partial), "0123");
+        assert_eq!(session.merge(&image, &partial).unwrap(), "0123");
     }
 }

@@ -105,6 +105,7 @@ counts are fields in that catalog.
 
 | Section | Fields | Census entry |
 | --- | --- | --- |
+| `chain` | 1 (`chain_id`) | `cfg.execution_policy.chain` |
 | `[gov]` | 88 (`governance.*`) | `cfg.governance` |
 | `[oracle]` | 29 (`oracle.*`) | `cfg.oracle` |
 | `[nexus.endorsement]` | `committee_keys`, `quorum` | `cfg.nexus.policy` |
@@ -117,6 +118,21 @@ The Nexus consensus-policy preimage still carries the atomic private-settlement
 and uploaded-model and DA ingest quota slots, at their frozen first-release
 values; no node file restates them. Private-settlement validity is the
 committed privacy policy, and the quotas are `nexus_quota_policy_v1`.
+
+The signed execution policy binds the chain ID used in State and in the consensus
+instance. Native execution checks the configured label. A finality reader still
+needs the label independently because it cannot recover it from the digest.
+The policy includes both Parliament TLE session limits and the optional public
+signer-provider handle, revision and policy digest. No key material enters the
+preimage. Viral deny lists and SoraFS telemetry submitter lists preserve order
+and multiplicity because the governance cell does. The lane manifest cell uses
+the signed lane projection after checking its exact local catalog binding.
+Presentation notes and explicit default shard IDs cannot change the result.
+
+Fresh startup and Strict genesis replay refuse a different execution policy
+with `GenesisPolicyMismatch` before publishing H1. Generate and sign the fresh
+genesis with this preimage. There is no alternate digest for an earlier
+signature. Move chain identity to signed metadata before retiring this digest.
 
 ## Step 1: field-level diagnostics (implemented)
 

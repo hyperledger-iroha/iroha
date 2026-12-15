@@ -1869,7 +1869,7 @@ fn proof_crypto_accepts_only_current_consensus_suite_in_every_relation() {
             .unwrap(),
     );
     for (signature, valid) in [(current, true), (retired, false)] {
-        let aggregate = crypto.aggregate(&[signature]).unwrap();
+        let aggregate = crypto.aggregate(std::slice::from_ref(&signature)).unwrap();
         assert_eq!(crypto.verify(&key, &message, &signature), valid);
         assert_eq!(
             crypto.verify_aggregate(&[&key], &message, &aggregate),
@@ -2014,19 +2014,21 @@ fn proof_crypto_accepts_native_suite_and_rejects_old_or_unallowlisted_messages()
     assert!(crypto.verify(public, &message, &native));
     assert!(!crypto.verify(public, &message, &old));
     let keys = [public];
-    assert!(crypto.verify_aggregate(&keys, &message, &AggregateSignature(native.0)));
-    assert!(!crypto.verify_aggregate(&keys, &message, &AggregateSignature(old.0)));
+    let native_aggregate = AggregateSignature(*native.bls().unwrap());
+    let old_aggregate = AggregateSignature(*old.bls().unwrap());
+    assert!(crypto.verify_aggregate(&keys, &message, &native_aggregate));
+    assert!(!crypto.verify_aggregate(&keys, &message, &old_aggregate));
     let groups = [(vec![public], message.clone())];
-    assert!(crypto.verify_aggregate_multi(&groups, &AggregateSignature(native.0)));
-    assert!(!crypto.verify_aggregate_multi(&groups, &AggregateSignature(old.0)));
+    assert!(crypto.verify_aggregate_multi(&groups, &native_aggregate));
+    assert!(!crypto.verify_aggregate_multi(&groups, &old_aggregate));
     assert!(!crypto.verify(public, b"outside consensus", &native));
-    assert!(!crypto.verify_aggregate(&keys, b"outside consensus", &AggregateSignature(native.0)));
+    assert!(!crypto.verify_aggregate(&keys, b"outside consensus", &native_aggregate));
     assert!(!crypto.verify_aggregate_multi(
         &[
             (vec![public], message),
             (vec![public], b"outside consensus".to_vec())
         ],
-        &AggregateSignature(native.0),
+        &native_aggregate,
     ));
 }
 

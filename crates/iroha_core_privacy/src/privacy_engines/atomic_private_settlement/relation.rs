@@ -49,7 +49,7 @@ const SETTLEMENT_DUMMY_INPUT_MEMO_DOMAIN_V1: &[u8] =
     b"iroha.atomic-private-settlement.input.dummy.v1";
 
 /// Semantic descriptor for the settlement-only IVM relation binding.
-pub const ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-relation-v1:separate-from-transparent-amx:ivm-private-note-fixed-2-input-3-output:balanced-only:positive-input-membership-only:zero-valued-virtual-dummies-with-nonzero-authority-rho-blinding-and-path:input-openings=public-air-sha256-binding-of-exact-ordered-value-authority-rho-blinding-memo:payer=purpose-separated-fixed-input-controller-authorization:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms:reimbursement-success-fee-carriers=2:asset=salted-auditor-approved-pool-binding:public=canonical-manifest-intent-proof-binding+statement+genesis:post-proof-artifacts=manifest+committee-qc+carrier:successor=proof-statement-bound-root+epoch:successor-correctness=validator-derived-frontier";
+pub const ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-relation-v1:separate-from-transparent-amx:ivm-private-note-fixed-2-input-3-output:balanced-only:positive-input-membership-only:zero-valued-virtual-dummies-with-nonzero-authority-rho-blinding-and-path:input-openings=public-air-sha256-binding-of-exact-ordered-value-authority-rho-blinding-memo:payer=purpose-separated-fixed-input-controller-authorization:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms:reimbursement-success-fee-carriers=2:asset=salted-auditor-approved-pool-binding:public=canonical-manifest-intent-proof-binding+statement+genesis:post-proof-artifacts=manifest+committee-qc+carrier:anchor=retained-pool-root+epoch:successor=validator-appended-at-finalization";
 
 /// Semantic descriptor for the account-bridge variant of the settlement relation.
 ///
@@ -302,7 +302,7 @@ pub(super) fn validate_public_binding_v1<'a>(
 }
 
 /// The exact public terms shared by preparation and final verification.
-/// Preparation has no outputs, capsule or successor yet. Verification also
+/// Preparation has no outputs or capsule yet. Verification also
 /// requires an independently valid statement and a live, trusted network.
 pub(super) fn validate_leg_terms_v1(
     intent: LegIntentV1<'_>,
@@ -448,13 +448,13 @@ pub(super) fn internal_statement_v1<'a>(
         action_digest: PrivacyActionDigestV1::new([0; 32]),
         state_root: statement
             .account_funding
-            .map_or(statement.old_root, |funding| funding.root),
-        root_epoch: statement.old_epoch,
+            .map_or(statement.anchor_root, |funding| funding.root),
+        root_epoch: statement.anchor_epoch,
         nullifiers: statement.nullifiers.clone(),
         output_commitments: statement.output_commitments.clone(),
         encrypted_outputs: statement.encrypted_outputs.clone(),
         value_balance: PrivacyValueBalanceV1::balanced(),
-        execution_epoch: statement.old_epoch,
+        execution_epoch: statement.anchor_epoch,
     };
     internal.action_digest = internal
         .computed_action_digest()
@@ -1233,6 +1233,8 @@ mod tests {
                 commitment: PrivacyCommitmentV1::new([0x42; 32]),
                 retirement_nonce: [0x43; 32],
                 root: PrivacyRootV1::new([0x44; 32]),
+                position: 0,
+                path: [[0; 32]; 32],
             },
         );
         let plain_internal = internal_statement_v1(&intent, &plain).expect("plain statement");
@@ -1255,12 +1257,12 @@ mod tests {
         for (internal, parameter, verifier) in [
             (
                 &plain_internal,
-                "eaf9459439d80c2758232765cb82f6badbc6f3292e6fdaefa3000531a6799743",
-                "a5a216af314cc09391d5adb3b57f147aad68a19a9cd4ffa04d1d454557dcd2cf",
+                "1d243d885360c6ef7097c9948d233cedc02d381b66e96bb54adc73804a7fef9c",
+                "780a2e12845f2750ab0b20b904a51d9c03d89661af7241187f16caa7d424d7a0",
             ),
             (
                 &account_internal,
-                "9be0241098ea1601e5bdaa5bbb01b6dc10e95eaa642eb0a51f60ee688a8978eb",
+                "ad7cda8b080fe1a7094025535f2a66b1951c1a485fd772ca7078265c0013f208",
                 "e9609845cb4b20568880197d234d2c1cdc73891661417e53753d6a5e25467b14",
             ),
         ] {
@@ -1291,8 +1293,26 @@ mod tests {
             account_internal.context.transaction_intent_digest,
             "the funding root is part of the statement bytes"
         );
-        assert_eq!(plain_internal.state_root, plain.old_root);
+        assert_eq!(plain_internal.state_root, plain.anchor_root);
         assert_eq!(account_internal.state_root, PrivacyRootV1::new([0x44; 32]));
+        assert_eq!(account_internal.root_epoch, account.anchor_epoch);
+        assert_eq!(account_internal.execution_epoch, account.anchor_epoch);
+        // Temporary funding binds both the retained anchor and the append witness,
+        // even with the same temporary membership root.
+        let mut changed_anchor = account.clone();
+        changed_anchor.anchor_root = PrivacyRootV1::new([0x45; 32]);
+        let mut changed_path = account.clone();
+        changed_path.account_funding.as_mut().unwrap().path[31][0] ^= 1;
+        let mut changed_position = account.clone();
+        changed_position.account_funding.as_mut().unwrap().position = 1;
+        for statement in [changed_anchor, changed_path, changed_position] {
+            let changed = internal_statement_v1(&intent, &statement).expect("changed statement");
+            assert_eq!(changed.state_root, account_internal.state_root);
+            assert_ne!(
+                changed.context.transaction_intent_digest,
+                account_internal.context.transaction_intent_digest
+            );
+        }
         let profile = relation_profile_v1(&intent, &account).expect("account profile");
         assert_eq!(
             profile,
@@ -1343,11 +1363,8 @@ mod tests {
             manifest.bundle_id = manifest.computed_bundle_id().expect("fresh bundle");
             statement.bundle_id = manifest.bundle_id;
             statement.authority_context_height = manifest.authority_context_height;
-            statement.old_root = frontier.root;
-            statement.old_epoch = 1 + u64::from(settlement);
-            statement.new_epoch = statement.old_epoch + 1;
-            // Output preparation precedes the deterministic frontier append.
-            statement.new_root = PrivacyRootV1::new([0xE0 + settlement; 32]);
+            statement.anchor_root = frontier.root;
+            statement.anchor_epoch = 1 + u64::from(settlement);
             plaintext.bundle_id = manifest.bundle_id;
             plaintext.payer = AccountId::new(payer.public_key().clone());
             plaintext.amount = plaintext.inputs[0].value - 5;
@@ -1430,7 +1447,6 @@ mod tests {
                 &statement.output_commitments,
             )
             .expect("append outputs to the existing frontier");
-            statement.new_root = next_frontier.root;
             let active_position = historical_commitments
                 .iter()
                 .position(|commitment| *commitment == plaintext.inputs[0].commitment)
@@ -1624,6 +1640,8 @@ mod tests {
                 commitment: fixture.plaintext.inputs[0].commitment,
                 retirement_nonce: [0x43; 32],
                 root: PrivacyRootV1::new([0x44; 32]),
+                position: 0,
+                path: [[0; 32]; 32],
             },
         );
         assert_eq!(

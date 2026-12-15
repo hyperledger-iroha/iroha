@@ -119,43 +119,21 @@ fn checked_row_count(deltas: usize) -> Result<u32, PrefixLengthError> {
         .ok_or(PrefixLengthError::RowCount)
 }
 
-/// Constant-retained-state sizing of one occurrence's complete growing prefix.
-///
-/// Clone is a sizing checkpoint, with only counters, fixed baselines and one
-/// fixed quantity frame. It is not a WSV, semantic-validator or reservation
-/// checkpoint. The caller must append each accepted original delta exactly once.
-/// Later changes to prior public facts or private paths invalidate these counts;
-/// the adapter must preserve the measured snapshot or explicitly remeasure it.
-#[derive(Clone)]
-pub struct SourcePrefixFrameSizer {
-    flags: u8,
-    limits: PrefixLengthLimits,
-    private_deltas: SequencePayloadLength,
-    public_deltas: SequencePayloadLength,
-    rows: SequencePayloadLength,
-    empty_sequence_bytes: usize,
-    input_fixed: [usize; 2],
-    public_claim_fixed: [usize; 2],
-    statement_fixed: usize,
-    quantity_frame: Vec<u8>,
-    latest: Option<PrefixFrameLengths>,
+/// V1 lengths after removing the empty sequence fields. No source data is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FixedLengths {
+    input: [usize; 2],
+    public_claim: [usize; 2],
+    statement: usize,
 }
 
-impl SourcePrefixFrameSizer {
-    /// Measure fixed framing once for exact immutable occurrence headers.
-    ///
-    /// Real empty model values supply all fixed fields and frame alignment.
-    /// The only algebra below substitutes generic sequence payloads into their
-    /// existing length-prefixed fields under the explicitly checked V1 layout.
-    pub(crate) fn new(
+impl FixedLengths {
+    fn measure(
         batch_hash: Hash,
         authority_digest: Hash,
-        limits: PrefixLengthLimits,
+        empty_sequence_bytes: usize,
+        flags: u8,
     ) -> Result<Self, PrefixLengthError> {
-        let flags = canonical_flags(norito::core::default_encode_flags())?;
-        let _canonical = DecodeFlagsGuard::enter(flags);
-        let sequence = SequencePayloadLength::new(flags)?;
-        let empty_sequence_bytes = sequence.len();
         let empty_field = field_span(empty_sequence_bytes, flags)?;
         let mut input_fixed = [0; 2];
         let mut public_claim_fixed = [0; 2];
@@ -189,6 +167,67 @@ impl SourcePrefixFrameSizer {
             norito::core::encoded_frame_len(&empty_statement)?,
             add(empty_field, empty_field)?,
         )?;
+        Ok(Self {
+            input: input_fixed,
+            public_claim: public_claim_fixed,
+            statement: statement_fixed,
+        })
+    }
+}
+
+/// Constant-retained-state sizing of one occurrence's complete growing prefix.
+///
+/// Clone is a sizing checkpoint, with only counters, fixed baselines and one
+/// fixed quantity frame. It is not a WSV, semantic-validator or reservation
+/// checkpoint. The caller must append each accepted original delta exactly once.
+/// Later changes to prior public facts or private paths invalidate these counts;
+/// the adapter must preserve the measured snapshot or explicitly remeasure it.
+#[derive(Clone)]
+pub struct SourcePrefixFrameSizer {
+    flags: u8,
+    limits: PrefixLengthLimits,
+    private_deltas: SequencePayloadLength,
+    public_deltas: SequencePayloadLength,
+    rows: SequencePayloadLength,
+    empty_sequence_bytes: usize,
+    input_fixed: [usize; 2],
+    public_claim_fixed: [usize; 2],
+    statement_fixed: usize,
+    quantity_frame: Vec<u8>,
+    latest: Option<PrefixFrameLengths>,
+}
+
+impl SourcePrefixFrameSizer {
+    /// Use the canonical fixed framing of immutable occurrence headers.
+    ///
+    /// Real empty model values supply all fixed fields and frame alignment.
+    /// The only algebra below substitutes generic sequence payloads into their
+    /// existing length-prefixed fields under the explicitly checked V1 layout.
+    pub(crate) fn new(
+        batch_hash: Hash,
+        authority_digest: Hash,
+        limits: PrefixLengthLimits,
+    ) -> Result<Self, PrefixLengthError> {
+        let flags = canonical_flags(norito::core::default_encode_flags())?;
+        let _canonical = DecodeFlagsGuard::enter(flags);
+        let sequence = SequencePayloadLength::new(flags)?;
+        let empty_sequence_bytes = sequence.len();
+        // Every hash contributes exactly Hash::LENGTH bytes. Only the option
+        // tag changes the framing, and both alternatives are measured. The
+        // statement's roots, slot and ordering hash also have fixed widths.
+        // Always replay the original passes when their costs are observable.
+        static FIXED: std::sync::OnceLock<FixedLengths> = std::sync::OnceLock::new();
+        let reusable = norito::core::unmetered_encode_root();
+        let fixed = if reusable && let Some(lengths) = FIXED.get() {
+            *lengths
+        } else {
+            let measured =
+                FixedLengths::measure(batch_hash, authority_digest, empty_sequence_bytes, flags)?;
+            if reusable {
+                let _ = FIXED.set(measured);
+            }
+            measured
+        };
         // QuantityValueV1 retains u32 scale plus all nineteen u32 limbs. Under
         // canonical V1 their contents change bytes, never length. No exemplar
         // row, ordering digest, statement or root escapes this sizing helper.
@@ -202,9 +241,9 @@ impl SourcePrefixFrameSizer {
             public_deltas: sequence,
             rows: sequence,
             empty_sequence_bytes,
-            input_fixed,
-            public_claim_fixed,
-            statement_fixed,
+            input_fixed: fixed.input,
+            public_claim_fixed: fixed.public_claim,
+            statement_fixed: fixed.statement,
             quantity_frame,
             latest: None,
         })

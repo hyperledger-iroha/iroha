@@ -1,4 +1,4 @@
-import Iroha.Isi.Privacy.SettlementGovernance
+import Iroha.Isi.Privacy.SettlementPrepare
 
 /-!
 # Private priced settlement: tables, rules and shared plans
@@ -17,14 +17,16 @@ conditions are conjunctions. The planners' order of checks only selects the inte
 
 What the models leave to `Rules`: canonical encodings and identifiers, digests, the APX1
 swap-statement check, Prepare and Commit certificate verification, the ladder arithmetic, shape
-validators, the committed admission limits, and the note relation's `apply_certified_delta`.
+validators, and the committed admission limits.
 What is explicit: the carrier binding and its frame bound, the transaction position, the swap-pool,
-head-lock, transition and priced-bundle tables, the eighteen shared resource-lock rows with the
+head-lock, transition and priced-bundle tables, the sixteen shared resource-lock rows with the
 derived owner count, the replay keys of both legs with their in-bundle uniqueness, and the
-publication of a completed settlement into the shared note tables.
+publication of a completed settlement into the shared note tables. Both families check identical
+retained anchors, append outputs to the current frontier and reserve capacity on the same table.
+Only the pricing book has a head lock.
 
 The shared note tables are those of `Iroha.Isi.Privacy.Settlement.State` (`notes`, of type `Notes`): governed note
-pools, root provenance, the projection of locked note-pool heads, and the per-receipt leg log that
+pools, root provenance, the projection of registered note pools, and the per-receipt leg log that
 the policy rotation reads. A priced completion appends its height and both leg keys to that log,
 which is how the rotation model refuses a note-pool rotation at the height of a priced completion
 on that pool (`rotate_private_settlement_pool_policy_v1`).
@@ -33,7 +35,7 @@ on that pool (`rotate_private_settlement_pool_policy_v1`).
 namespace Iroha.Isi.PrivateSwap
 
 open Iroha.Isi.Privacy (putRow)
-open Iroha.Isi.Privacy.Settlement (Route PoolKey Pool Governance Crypto Origin routeActive admittedNow)
+open Iroha.Isi.Privacy.Settlement (Route PoolKey Pool Crypto Resource Lock routeActive nextPool)
 
 /-- The shared private-settlement note tables. -/
 abbrev Notes := Iroha.Isi.Privacy.Settlement.State
@@ -117,24 +119,10 @@ structure UpdatePool where
   successor : Option Head
   deriving DecidableEq
 
-/-- One encrypted output: its recipient and the rest of its body. -/
-structure Output where
-  recipient : Nat
-  payload : Nat
-  deriving DecidableEq
-
-/-- `PrivateSettlementDeltaV1` as the ledger reads it. `body` is everything else that
-`apply_certified_delta` reads. -/
-structure Delta where
-  route : Route
-  pool : Nat
-  oldEpoch : Nat
-  oldRoot : Nat
-  nullifiers : List Nat
-  outputs : List Nat
-  encrypted : List Output
-  body : Nat
-  deriving DecidableEq
+/-- Priced legs use the ordinary encrypted output and anchored delta. Their barrier forbids
+an account plan because the priced carrier has no funding pins. -/
+abbrev Output := Iroha.Isi.Privacy.Settlement.Encrypted
+abbrev Delta := Iroha.Isi.Privacy.Settlement.Delta
 
 /-- The swap term of the priced intent: pool, configuration digest and predecessor head. -/
 structure Swap where
@@ -216,27 +204,13 @@ inductive Bundle where
   deriving DecidableEq
 
 /-- `PrivateSettlementStagedLockKeyV1`: the shared resource-lock table of both settlement kinds. -/
-inductive LockKey where
-  | bundle (id : Nat)
-  | poolHead (key : PoolKey) (epoch root : Nat)
-  | nullifier (key : PoolKey) (nullifier : Nat)
-  | output (key : PoolKey) (commitment : Nat)
-  | recipient (id : Nat)
-  deriving DecidableEq
+abbrev LockKey := Resource
 
-/-- `PrivateSettlementStagedLockRecordV1`. An ordinary barrier row is not read by this family. -/
-inductive LockRec where
-  | barrier (digest : Nat)
-  | resource (bundle prepared ordinal : Nat)
-  deriving DecidableEq
+/-- The same lock records, including ordinary barriers and funding pins. -/
+abbrev LockRec := Lock
 
 /-- `PrivateSettlementFinalizationReferenceV1`. -/
-structure Ref where
-  bundle : Nat
-  receipt : Nat
-  ordinal : Nat
-  height : Nat
-  deriving DecidableEq
+abbrev Ref := Iroha.Isi.Privacy.Settlement.Ref
 
 /-- `PrivateSwapCarrierKindV1`. -/
 inductive Kind where
@@ -268,7 +242,7 @@ inductive Event where
 /-- The tables the five handlers read and write. -/
 structure State where
   /-- Shared note tables: context, policy, lanes, governance, note pools, root provenance, the
-  locked note-pool heads projected from `staged`, and the per-receipt leg log. -/
+  registered pools projected from `staged`, and the per-receipt leg log. -/
   notes : Notes
   /-- `state_transaction.network_id`. -/
   network : Nat
@@ -349,9 +323,6 @@ structure Rules where
   quorumEquivalent : Barrier → Barrier → Bool
   /-- `PricedRegistrationV1::validate_shape`. -/
   registrationValid : Registration → Bool
-  /-- `apply_certified_delta(delta, governance, context, expiry, height)`: the successor note pool
-  derived from the current one; the delta's own new root is not trusted. -/
-  apply : Pool → Governance → Delta → Nat → Nat → Nat → Option Pool
   /-- `PricedPhaseCertificateV1::validate_shape`. -/
   certShape : Cert → Bool
   /-- `verify_priced_commit_certificate_v1`: the leg ordinal of a verified Commit certificate. -/
@@ -394,31 +365,25 @@ def consume (r : Rules) (s : State) (kind : Kind) (identity : Option Nat) : Opti
 def lookup (rows : List (LockKey × LockRec)) (k : LockKey) : Option LockRec :=
   (rows.find? (fun row => row.1 == k)).map Prod.snd
 
-/-- Note-pool keys of the pool-head rows: the projection the rotation model reads. -/
-def heads (rows : List (LockKey × LockRec)) : List PoolKey :=
-  rows.filterMap fun row => match row.1 with
-    | .poolHead key _ _ => some key
-    | _ => none
-
-/-- Replace the staged rows and their head projection together. -/
+/-- Project the pool of every staged output into the rotation read view. -/
 def State.withRows (s : State) (rows : List (LockKey × LockRec)) : State :=
-  {s with staged := rows, notes := {s.notes with lockedHeads := heads rows}}
+  let pools := rows.filterMap fun row => match row.1 with
+    | .output key _ => some key
+    | _ => none
+  {s with staged := rows, notes := {s.notes with registeredPools := pools}}
 
-/-- One leg's rows: its note-pool head, nullifiers, outputs and recipients, owned by the bundle with
-the prepared digest and the leg ordinal. -/
-def legRows (b : Barrier) (d : Delta) (i : Nat) : Option (List (LockKey × LockRec)) := do
-  let key ← keyOf d.route d.pool
-  let owner := LockRec.resource b.bundle b.prepared i
-  return ((LockKey.poolHead key d.oldEpoch d.oldRoot :: d.nullifiers.map (LockKey.nullifier key)) ++
-    d.outputs.map (LockKey.output key) ++ d.encrypted.map (fun o => LockKey.recipient o.recipient)).map
-      (·, owner)
+/-- One leg reserves only its nullifiers, outputs and recipients. -/
+def legRows (b : Barrier) (d : Delta) (i : Nat) : List (LockKey × LockRec) :=
+  let owner := Lock.resource b.bundle b.prepared i
+  (d.nullifiers.map (Resource.nullifier d.key) ++ d.outputs.map (Resource.output d.key) ++
+    d.encrypted.map (fun o => Resource.recipient o.recipient)).map (·, owner)
 
-/-- `PRICED_SETTLEMENT_RESOURCE_LOCKS_V1`: two legs of nine rows. -/
-def resourceLocks : Nat := 18
+/-- `PRICED_SETTLEMENT_RESOURCE_LOCKS_V1`: two legs of eight rows. -/
+def resourceLocks : Nat := 16
 
-/-- `priced_staged_lock_records_v1`: distinct keys and exactly eighteen rows. -/
+/-- `priced_staged_lock_records_v1`: distinct keys and exactly sixteen rows. -/
 def lockRows (b : Barrier) : Option (List (LockKey × LockRec)) := do
-  let rows := (← b.deltas.zipIdx.mapM fun (d, i) => legRows b d i).flatten
+  let rows := b.deltas.zipIdx.flatMap fun (d, i) => legRows b d i
   if decide (rows.map Prod.fst).Nodup && rows.length == resourceLocks then some rows else none
 
 /-- `expected_head_lock_v1`. -/
@@ -450,15 +415,13 @@ def Leg.recipients (l : Leg) : List Nat := l.outputs.map (·.2.recipient)
 a vacant root and vacant replay keys. -/
 def planLeg (r : Rules) (s : State) (b : Barrier) (height digest : Nat) (d : Delta) (i : Nat) :
     Option Leg := do
-  let key ← keyOf d.route d.pool
-  let g ← s.notes.governance key
-  let p ← s.notes.pools key
-  let next ← r.apply p g d b.context b.expiry height
+  let key := d.key
+  let next ← nextPool r.crypto s.notes b.context b.expiry height d
   let root := (key, next.epoch, next.root)
   let outs := (d.outputs.zip d.encrypted).map fun (v, o) => ((key, v), o)
   if (s.notes.origins root).isSome || d.nullifiers.any (fun n => (s.nullifiers (key, n)).isSome) ||
       outs.any (fun (k, o) => (s.outputs k).isSome || (s.recipients o.recipient).isSome) then none else
-  some ⟨key, next, root, ⟨b.bundle, digest, i, height⟩, d.nullifiers.map (key, ·), outs, g.current.digest⟩
+  some ⟨key, next, root, ⟨b.bundle, digest, i, height⟩, d.nullifiers.map (key, ·), outs, next.governance⟩
 
 /-- `plan_note_legs_v1`: every leg, with pools, nullifiers, outputs and recipients distinct across
 the bundle (the planner's `seen` sets). -/

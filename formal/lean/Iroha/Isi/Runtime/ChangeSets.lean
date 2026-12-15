@@ -19,6 +19,8 @@ structure ChangeSet where
   predecessor : Nat
   successor : Nat
   disables : Bool
+  /-- Projection observation of the predecessor and successor at admission. -/
+  spartan : Bool
   named : List Nat
   wires : List Nat
   deriving DecidableEq
@@ -39,11 +41,11 @@ structure Attestation where
   changeSet : Nat
   predecessor : Nat
   successor : Nat
-  committee : Nat
   validFrom : Nat
   validUntil : Nat
+  testedCheckpoint : Nat
   validator : Nat
-  /-- Tested checkpoint, release digest and signature. -/
+  /-- Release digest and signature. -/
   rest : Nat
   deriving DecidableEq
 
@@ -54,6 +56,8 @@ structure Record where
   approvedHeight : Nat
   approvedMs : Nat
   notice : Notice
+  /-- Frozen at enactment, independently of the proposal notice. -/
+  window : Nat
   attestations : List Attestation
 
 structure Binding where
@@ -83,6 +87,7 @@ structure AdminPolicy where
   threshold : Nat
   activation : Notice
   disable : Notice
+  window : Nat
   provenance : Option (List Nat × Nat)
   sized : Bool
   deriving DecidableEq
@@ -151,7 +156,6 @@ structure State where
   registeredAccount : AccountId → Bool := fun _ => false
 
 structure Crypto where
-  digest : List Nat → Nat
   verify : Attestation → Bool
   /-- `successor_from_ordered_records` accepts: selection, due records, change set. -/
   projects : Nat → List (Nat × Record) → ChangeSet → Bool
@@ -180,14 +184,39 @@ def reviewed (s : State) (cs : ChangeSet) : Nat → Option Contained := fun i =>
 
 def isScheduled (s : State) (id : Nat) : Bool := (s.records id).any (·.status == .scheduled)
 
+/-- Lexicographic comparison of the signed expiry and tested checkpoint.
+The checkpoint breaks expiry ties. Equal pairs permit a fresh signature. -/
+abbrev AtLeast (a old : Attestation) : Prop :=
+  old.validUntil < a.validUntil ∨
+    (old.validUntil = a.validUntil ∧ old.testedCheckpoint ≤ a.testedCheckpoint)
+
+/-- Only earlier evidence for this signer constrains the incoming statement. -/
+def noRegression (a : Attestation) (xs : List Attestation) : Bool :=
+  xs.all fun old => decide (old.validator = a.validator → AtLeast a old)
+
+theorem noRegression_iff {a xs} :
+    noRegression a xs = true ↔ ∀ old ∈ xs, old.validator = a.validator → AtLeast a old := by
+  simp only [noRegression, List.all_eq_true, decide_eq_true_eq]
+
+theorem atLeast_trans {a b c : Attestation} (ab : AtLeast a b) (bc : AtLeast b c) : AtLeast a c := by
+  unfold AtLeast at *
+  omega
+
+/-- Nonzero policy width and representable exclusive end. -/
+def validWindow (start width : Nat) : Bool :=
+  decide (0 < width ∧ start + width ≤ u64Max)
+
 /-- `check_attestation`, in order, for the record `r`. -/
 def attestationChecks (c : Crypto) (s : State) (id : Nat) (r : Record) (a : Attestation) : Guards :=
   [(r.status == .scheduled, .policy),
    (a.changeSet == id && a.predecessor == r.changeSet.predecessor &&
      a.successor == r.changeSet.successor && a.network == r.changeSet.network &&
      a.root == r.changeSet.root, .policy),
-   (s.committee.contains a.validator, .unauthorized), (a.committee == c.digest s.committee, .policy),
-   (decide (a.validFrom ≤ r.changeSet.effective) && decide (r.changeSet.effective < a.validUntil), .policy),
+   (s.committee.contains a.validator, .unauthorized),
+   (validWindow r.changeSet.effective r.window, .policy),
+   (decide (a.validFrom ≤ r.changeSet.effective) &&
+     decide (r.changeSet.effective + r.window ≤ a.validUntil), .policy),
+   (noRegression a r.attestations, .policy),
    (c.verify a, .verification)]
 
 /-- `change_set::attest` on the record table. -/
@@ -211,8 +240,9 @@ structure Supports (c : Crypto) (s : State) (a : Attestation) (r : Record) : Pro
   network : a.network = r.changeSet.network
   root : a.root = r.changeSet.root
   member : a.validator ∈ s.committee
-  committee : a.committee = c.digest s.committee
-  window : a.validFrom ≤ r.changeSet.effective ∧ r.changeSet.effective < a.validUntil
+  valid : validWindow r.changeSet.effective r.window = true
+  window : a.validFrom ≤ r.changeSet.effective ∧ r.changeSet.effective + r.window ≤ a.validUntil
+  monotone : noRegression a r.attestations = true
   verified : c.verify a = true
 
 theorem attestGuards_ok {c : Crypto} {a : Attestation} {s : State} :
@@ -226,11 +256,11 @@ theorem attestGuards_ok {c : Crypto} {a : Attestation} {s : State} :
       false_implies, implies_true, and_true, beq_iff_eq, Bool.and_eq_true, decide_eq_true_eq,
       List.contains_iff_mem, Option.some.injEq, exists_eq_left']
     constructor
-    · rintro ⟨_, h1, ⟨⟨⟨⟨_, h2⟩, h3⟩, h4⟩, h5⟩, h6, h7, h8, h9⟩
-      exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
+    · rintro ⟨_, h1, ⟨⟨⟨⟨_, h2⟩, h3⟩, h4⟩, h5⟩, h6, valid, h8, rank, h9⟩
+      exact ⟨h1, h2, h3, h4, h5, h6, valid, h8, rank, h9⟩
     · intro k
       exact ⟨k.scheduled, k.scheduled, ⟨⟨⟨⟨trivial, k.predecessor⟩, k.successor⟩, k.network⟩, k.root⟩,
-        k.member, k.committee, k.window, k.verified⟩
+        k.member, k.valid, k.window, k.monotone, k.verified⟩
 
 /-! ## One attestation per validator -/
 

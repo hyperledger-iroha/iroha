@@ -111,6 +111,7 @@ pub(super) fn is_view_method(method: &ContractMethod) -> bool {
 /// Only flat arguments and flat results are compared across an import boundary.
 /// The binding identifies the exact imported artifact and public ordinal.
 pub(super) struct CallSignature {
+    pub(super) code_hash: iroha_crypto::Hash,
     pub(super) binding: Vec<u8>,
     pub(super) view: bool,
     pub(super) arguments: Vec<Type>,
@@ -163,6 +164,7 @@ pub(super) fn call_signature(method: &ContractMethod) -> Option<CallSignature> {
     .to_bytes()
     .ok()?;
     Some(CallSignature {
+        code_hash: method.contract.code_hash,
         binding,
         view: is_view_method(method),
         arguments,
@@ -171,7 +173,7 @@ pub(super) fn call_signature(method: &ContractMethod) -> Option<CallSignature> {
 }
 
 /// One deterministic imported call at a fixed context. The input includes
-/// the ordered transfer and view prefix, including on refusal. On
+/// the complete ordered effect prefix, including on refusal. On
 /// success the call is itself an effect, even if its result is discarded.
 /// This is a comparison of the caller, never a summary of child balances.
 pub(super) fn nested_call(
@@ -183,11 +185,26 @@ pub(super) fn nested_call(
     // Caller storage is checked at return. Its local updates are private to
     // the caller under contract address scoping and the host's active-address
     // guard. This abstraction does not apply to shared or reentrant storage.
-    if !machine.is_exact() || !state.durable.ledger.dispatchable {
+    use super::state::Receiver;
+    let receiver = Receiver::Only(
+        signature.code_hash,
+        values
+            .first()
+            .ok_or_else(|| Unsupported::new("missing receiver"))?
+            .scalar()?
+            .clone(),
+    );
+    let ledger = &state.durable.ledger;
+    if !machine.is_exact() || (!ledger.dispatchable && ledger.receiver != receiver) {
         return Err(Unsupported::new(
-            "a nested call after effects other than asset transfers and views",
+            "a nested call outside the supported transfer, view or single-receiver prefix",
         ));
     }
+    // The ordered prefix is an input even to refusals and ignored views.
+    // Earlier mutations can affect provisional child state. Repeated calls
+    // require the same address and code hash on every nonempty joined arm.
+    machine.repeated_calls |= !ledger.dispatchable;
+    let next_receiver = ledger.receiver.meet(&receiver);
     let label = format!("nested_call:{}", hex::encode(&signature.binding));
     let prefix = state.durable.ledger.queued.clone();
     let mut trace = vec![prefix.clone()];
@@ -202,7 +219,7 @@ pub(super) fn nested_call(
         state,
         condition,
         Failure::NestedCall {
-            binding: signature.binding.clone(),
+            binding: Some(signature.binding.clone()),
             inputs: trace.clone(),
         },
     );
@@ -216,6 +233,7 @@ pub(super) fn nested_call(
         state.durable.ledger = Ledger::unrestricted(&mut machine.arena, &mut machine.fresh);
         state.durable.ledger.queued = prefix;
     }
+    state.durable.ledger.receiver = next_receiver;
     // record_child already includes its predecessor as the first argument.
     state
         .durable
@@ -568,6 +586,14 @@ pub(super) fn may_change_state(block: &TypedBlock, effectful: &BTreeSet<String>)
     for_each_statement(block, &mut |statement| {
         found |= matches!(statement, TypedStatement::MapSet { .. });
     });
+    found || calls_with_effects(block, effectful)
+}
+
+/// A plain field assignment or map write changes storage only. Still visit
+/// every expression, including arguments and keys of such writes. Imports,
+/// instructions and unmodelled host effects always invalidate a ledger frame.
+pub(super) fn calls_with_effects(block: &TypedBlock, effectful: &BTreeSet<String>) -> bool {
+    let mut found = false;
     for_each_expr(block, &mut |expr| {
         if let ExprKind::Call { target, .. } | ExprKind::NamedCall { target, .. } = expr.kind() {
             found |= match target {
@@ -916,6 +942,22 @@ pub(super) fn apply(
         Builtin::MintAsset | Builtin::BurnAsset => {
             supply(machine, &mut state, values, builtin == Builtin::MintAsset)?;
             Ok((state, Value::Unit))
+        }
+        Builtin::RegisterAsset if !machine.is_exact() => {
+            // LifecycleDefinition.{ordinary,direct}_conserves: registration
+            // itself neither issues principal nor changes existing holdings.
+            // CoreHost's SYSCALL_REGISTER_ASSET always requests Global. Only
+            // a committed registration establishes that policy, and only for
+            // the registered id. Do not assume freshness or a zero argument
+            // balance in this projection (which excludes network charges).
+            let partitioned = restricted(machine, values[0].scalar()?);
+            state.commit.push(machine.arena.not(partitioned));
+            machine.may_fault(
+                &state,
+                ObligationKind::Presence,
+                "the asset display name is valid",
+            );
+            queue(machine, state, builtin, values, expr)
         }
         Builtin::NftTransferAsset => {
             nft_transfer(machine, &mut state, values)?;

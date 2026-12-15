@@ -841,18 +841,60 @@ pub enum WorldStateVerificationError {
     },
 }
 
+impl WorldStateVerificationError {
+    /// The local refusal this check retains, as a deferral (`specs/sumeragi.md` §16.5 P6): a
+    /// typed deferral from keyed history or capture, or a refusal of the node's finite execution
+    /// pool or of its allocator to hold the cold image. Neither says anything about the State,
+    /// so a restarting node defers rather than failing replay. Every other error, including
+    /// content that disagrees with the certified root, is returned unchanged.
+    ///
+    /// # Errors
+    /// `self`, when the check failed for any other reason.
+    pub(crate) fn into_local_deferral(
+        self,
+    ) -> Result<crate::execution_attempt::ExecutionDeferred, Self> {
+        use crate::execution_attempt::ExecutionDeferred;
+        use crate::state::{
+            BlockHashAdmissionError as History, MembershipAdmissionError as Membership,
+            StateAdmissionError as Admission, StateStorageAdmissionError as Storage,
+        };
+        use mv::storage::AdmittedStorageError as Admitted;
+        let allocator =
+            || ExecutionDeferred::from(ivm::error::ExecutionDeferral::AllocationUnavailable);
+        match self {
+            Self::KeyedDeferred(deferred) => Ok(deferred),
+            Self::Acquisition(Admitted::Allocation(refusal)) => Ok(refusal.into()),
+            Self::Acquisition(Admitted::Allocator { .. }) => Ok(allocator()),
+            Self::KeyedAdmission(error) => match *error {
+                Admission::Storage(Storage::World(Admitted::Allocation(refusal)))
+                | Admission::History(History::Capacity(refusal))
+                | Admission::Membership(Membership::Capacity(refusal)) => Ok(refusal.into()),
+                Admission::Storage(Storage::World(Admitted::Allocator { .. }))
+                | Admission::Membership(Membership::Allocator { .. }) => Ok(allocator()),
+                error => Err(Self::KeyedAdmission(Box::new(error))),
+            },
+            error => Err(error),
+        }
+    }
+}
+
 impl crate::state::State {
     /// Check the stored World state accumulator against a cold capture of the complete
     /// committed World, in `O(N)` (startup after replay). Returns the verified World state root.
     ///
     /// # Errors
-    /// The stored accumulator differs from the World it claims to commit, the World cannot be
-    /// acquired or a value cannot be encoded.
+    /// The root selects keyed State, the stored accumulator differs from the World it claims
+    /// to commit, the World cannot be acquired or a value cannot be encoded.
     pub(crate) fn verify_world_state_accumulator(
         &self,
     ) -> Result<Hash, WorldStateVerificationError> {
         // The value every reader of the committed World sees.
         let view = self.view();
+        if crate::runtime::keyed_state::selected(view.world.runtime_selection.get()) {
+            return Err(WorldStateVerificationError::Capture(
+                "an LtHash World audit requires the World-only commitment profile".into(),
+            ));
+        }
         let stored = view.world.state_accumulator.get().clone();
         drop(view);
         self.world

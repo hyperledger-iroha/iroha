@@ -107,27 +107,40 @@ theorem expected_selection (core : DriverTick.Core) (s : State) (now : DriverTic
     | nil =>
       simpa [expected,due,Result.selection,State.queues] using (DriverTick.selectsEmpty core now early).symm
 
-/-- A control transfer to Core and its returned action vector, observed at the
-driver's routing boundary. Event and action types preserve arbitrary payloads. -/
-inductive HandleOp where | store | reduce | route
+/-- Control flow of the wrapper compiled against the applied-height, custody,
+reducer and routing interfaces. An accepted input carries the value returned
+by admission. The other continuation has no admitted value. -/
+inductive HandleCode where
+  | done
+  | store (next : HandleCode)
+  | readApplied (next : HandleCode)
+  | admit (accepted refused : HandleCode)
+  | reduce (next : HandleCode)
+  | route (next : HandleCode)
+
 inductive HandleCall (E A : Type) where
   | store (sample : Nat)
+  | readApplied (height : Nat)
+  | admit (height : Nat) (event : E)
   | reduce (sample : Nat) (event : E)
   | route (actions : List A)
   deriving DecidableEq, Repr
 
-def runHandle {E A : Type} (code : List HandleOp) (old now : Nat) (event : E)
-    (reduce : Nat → E → List A) : Nat × List (HandleCall E A) :=
-  walk old [] code
+def handleCall (c : HandleCall E A) (r : Nat × List (HandleCall E A)) :=
+  (r.1, c :: r.2)
+
+def runHandle {E A : Type} (code : HandleCode) (old now applied : Nat) (event : E)
+    (admit : Nat → E → Option E) (reduce : Nat → E → List A) : Nat × List (HandleCall E A) :=
+  walk old event [] code
 where
-  walk (clock : Nat) (actions : List A) : List HandleOp → Nat × List (HandleCall E A)
-    | [] => (clock, [])
-    | op :: rest =>
-      let (time,buffer,call) := match op with
-        | .store => (now,actions,HandleCall.store now)
-        | .reduce => (clock,reduce now event,.reduce now event)
-        | .route => (clock,actions,.route actions)
-      let (finalClock,calls) := walk time buffer rest
-      (finalClock,call :: calls)
+  walk (clock : Nat) (current : E) (actions : List A) : HandleCode → Nat × List (HandleCall E A)
+    | .done => (clock, [])
+    | .store k => handleCall (.store now) (walk now current actions k)
+    | .readApplied k => handleCall (.readApplied applied) (walk clock current actions k)
+    | .admit yes no => handleCall (.admit applied current) (match admit applied current with
+        | some accepted => walk clock accepted actions yes
+        | none => walk clock current actions no)
+    | .reduce k => handleCall (.reduce now current) (walk clock current (reduce now current) k)
+    | .route k => handleCall (.route actions) (walk clock current actions k)
 
 end Sumeragi.InputMachine

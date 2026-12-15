@@ -351,7 +351,7 @@ impl PricedPrepareBarrierV1 {
             authority.validate().map_err(|_| invalid)?;
             let delta_digest = delta.digest().map_err(encoding)?;
             // Priced registration has no account plan or funding-lock pins.
-            if delta.account_batch_digest.is_some()
+            let misaligned = delta.account_batch_digest.is_some()
                 || delta.validate_public_shape().is_err()
                 || delta.bundle_id != bundle_id.0
                 || delta.leg_ordinal != leg.ordinal
@@ -364,8 +364,8 @@ impl PricedPrepareBarrierV1 {
                 || delta
                     .encrypted_outputs
                     .iter()
-                    .any(|output| !recipients.insert(output.recipient))
-            {
+                    .any(|output| !recipients.insert(output.recipient));
+            if misaligned {
                 return Err(invalid);
             }
         }

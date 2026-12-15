@@ -9,7 +9,7 @@ use iroha_core::{
         set::{ExecutableRef, SetReadOnly},
         specialized::LoadedActionTrait,
     },
-    state::{State, World, WorldReadOnly},
+    state::{State, StateTransaction, World, WorldReadOnly},
 };
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
@@ -246,6 +246,17 @@ fn contract_address(
     )
     .expect("contract address")
 }
+/// A lifecycle binding materializes its own protocol subject. Ordinary
+/// account registration cannot create a protocol account after genesis.
+fn bind_inactive_subject(
+    stx: &mut StateTransaction<'_, '_>,
+    address: &iroha_data_model::smart_contract::ContractAddress,
+    owner: &AccountId,
+) {
+    stx.world
+        .bind_inactive_contract_subject_for_testing(address.clone(), owner.clone());
+    assert!(stx.world.accounts().get(&address.subject_id()).is_some());
+}
 fn assert_contract_trigger_metadata(
     metadata: &Metadata,
     contract_address: &iroha_data_model::smart_contract::ContractAddress,
@@ -388,11 +399,7 @@ fn activate_registers_manifest_triggers_and_deactivate_removes() {
         stx.world.triggers().ids().get(&trigger_id).is_none(),
         "failed activation registered the manifest trigger"
     );
-    Register::account(Account::new(contract_subject.clone()))
-        .execute(&authority, &mut stx)
-        .expect("register the non-signable contract-subject account");
-    stx.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), authority.clone());
+    bind_inactive_subject(&mut stx, &contract_address, &authority);
     assert!(
         !stx.can_register_trigger_for(&authority, &contract_subject),
         "the activation authority must not receive persistent trigger-registration permission"
@@ -465,7 +472,6 @@ fn activate_rejects_manifest_trigger_with_unauthorized_foreign_authority() {
             .clone(),
     );
     let contract_address = contract_address(&authority, 0);
-    let contract_subject = contract_address.subject_id();
     let mut block = state.block(ordinary_header(&state));
     let mut stx = block.transaction();
     let register_perm: permission::Permission =
@@ -473,11 +479,7 @@ fn activate_rejects_manifest_trigger_with_unauthorized_foreign_authority() {
     Grant::account_permission(register_perm, authority.clone())
         .execute(&authority, &mut stx)
         .expect("grant CanManageSmartContractCode");
-    Register::account(Account::new(contract_subject))
-        .execute(&authority, &mut stx)
-        .expect("register the non-signable contract-subject account");
-    stx.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), authority.clone());
+    bind_inactive_subject(&mut stx, &contract_address, &authority);
     let trigger_id: TriggerId = "foreign_wake".parse().expect("trigger id");
     let trigger = TriggerDescriptor {
         id: trigger_id.clone(),
@@ -685,11 +687,7 @@ fn activate_registers_manifest_data_and_pipeline_triggers_and_deactivate_removes
     }
     .execute(&authority, &mut stx)
     .expect("register manifest");
-    Register::account(Account::new(contract_subject.clone()))
-        .execute(&authority, &mut stx)
-        .expect("register the non-signable contract-subject account");
-    stx.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), authority.clone());
+    bind_inactive_subject(&mut stx, &contract_address, &authority);
     // The unregistered definition is outside the contract subject's owned scope.
     // A capability scoped to the activator cannot authorize the default subject.
     let wrong_scope: permission::Permission = CanRegisterGlobalDataTrigger {
@@ -896,8 +894,7 @@ fn activate_registers_cross_contract_manifest_trigger_callback() {
     }
     .execute(&authority, &mut stx)
     .expect("register target manifest");
-    stx.world
-        .bind_inactive_contract_subject_for_testing(target_address.clone(), authority.clone());
+    bind_inactive_subject(&mut stx, &target_address, &authority);
     ActivateContractInstance {
         contract_address: target_address.clone(),
         expected_revision: 1,
@@ -981,11 +978,7 @@ fn activate_registers_cross_contract_manifest_trigger_callback() {
     }
     .execute(&authority, &mut stx)
     .expect("register source manifest");
-    Register::account(Account::new(source_address.subject_id()))
-        .execute(&authority, &mut stx)
-        .expect("register the non-signable source contract-subject account");
-    stx.world
-        .bind_inactive_contract_subject_for_testing(source_address.clone(), authority.clone());
+    bind_inactive_subject(&mut stx, &source_address, &authority);
     // This direct lifecycle component fixture does not apply signed genesis.
     // The target registry lookup still requires explicit structurally valid
     // immutable root metadata; an empty World must never acquire Global scope.
@@ -1154,8 +1147,7 @@ fn activate_rejects_unresolved_cross_contract_manifest_trigger_callback() {
     }
     .execute(&authority, &mut stx)
     .expect("register source manifest");
-    stx.world
-        .bind_inactive_contract_subject_for_testing(source_address.clone(), authority.clone());
+    bind_inactive_subject(&mut stx, &source_address, &authority);
     let err = ActivateContractInstance {
         contract_address: source_address,
         expected_revision: 1,
@@ -1213,9 +1205,6 @@ seiyaku Test {{ permission CanEnactGovernance;
         .expect("compile source with manifest");
     let code_hash = ivm::contract_code_hash(&program);
     let contract_address = contract_address(&authority, 0);
-    Register::account(Account::new(contract_address.subject_id()))
-        .execute(&authority, &mut stx)
-        .expect("register the non-signable contract-subject account");
     RegisterSmartContractBytes {
         artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
             iroha_model_base::topology::DataSpaceId::UNIVERSAL,
@@ -1245,8 +1234,7 @@ seiyaku Test {{ permission CanEnactGovernance;
     }
     .execute(&authority, &mut stx)
     .expect("register manifest");
-    stx.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), authority.clone());
+    bind_inactive_subject(&mut stx, &contract_address, &authority);
     let data_trigger_id: TriggerId = "asset_added".parse().expect("data trigger id");
     let pipeline_trigger_id: TriggerId = "block_seen".parse().expect("pipeline trigger id");
     let error = ActivateContractInstance {

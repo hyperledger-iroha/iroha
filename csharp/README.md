@@ -577,7 +577,7 @@ four-validator, hardware or release-qualification evidence.
 in the Sakura-storm look) that moves an opaque byte payload from a screen to a phone.
 The stream carries bytes only; this SDK has no peer-message codec. A KAGEMUSHA
 wallet V1 sender plays one `IPM1` message with its IPM1 kind as the stream `kind`
-([wallet wire §6](../specs/kagemusha_wallet_wire_v1.md)). Frames use format 5
+([wallet wire §6](../specs/kagemusha_wallet_wire_v1.md)). Frames use format 6
 ([Petal Stream spec](../specs/petal_stream.md)): each is a portrait card of
 1024 × 1668 units, a square code with a band of katakana tiles above and below it
 (`PetalLayout.CardHeight`, `SquareTop`). The square carries five independent
@@ -586,38 +586,82 @@ into four sectors (`F0`–`F3`, `PetalLanes.Field(sector)`), and the ring dots (
 which carries the stream beacon every fourth frame) — and on top of every field lane
 a turn lane (`T0`–`T3`, `PetalTurns`): the first 360 lit petals of a sector are
 turned by 0°, 45°, 90° or 135° about their centres, two more bits each, carrying
-four more atoms from the repair range. Each band holds 306 tiles (`PetalLayout.KanaTiles`),
+four more atoms from the repair range. Each following group of four lit petals
+carries one extra Reed–Solomon parity byte, up to 16 per sector. The 90-byte
+core stays intact. Each band holds 306 tiles (`PetalLayout.KanaTiles`),
 eight of them pilots with fixed symbols; the other 298 show one of sixteen katakana
 (`PetalGlyphs`) and are light or dark, which carries a polarity lane (`P0`, `P1`) and a
 glyph lane (`K0`, `K1`) per band (`PetalKana`): eight more atoms per band, bound to the
-stream tag, the frame and the lane by a CRC-32C check. Any readable lane of any frame
-adds progress. Reports name the lanes `D` and `0`–`3` (a turn lane by the digit of its
+stream tag, the frame and the lane by a CRC-32C check. A card carries up to 52 atoms (832 bytes). Reports name the lanes `D` and `0`–`3` (a turn lane by the digit of its
 field lane) and `P0`, `K0`, `P1`, `K1`. Petals inside the `天` are drawn light and the
-others pink, over a faint `天`; a light tile is filled light with its glyph in ink, a dark
-tile is black with its glyph in pink. A payload is released only after its CRC-32C
-matches the beacon.
+others pink, over a faint `天`. Each blossom has a pink core and five pink stamens.
+Light tiles have ink glyphs. Ring dots and dark-tile glyphs shift from pink to ice
+as the rings and rows move outwards (`PetalDrawList.DotColor` and `GlyphColor`).
+
+Every frame carries a beacon in the fifth slot of the field selected by
+`PetalStream.FieldBeaconSector(frame)`. The other three sectors carry five
+atoms each. The ring repeats the beacon every fourth frame. Each beacon carries
+version `0x60`, kind, length and payload CRC-32C, followed by a CRC-32C over the
+lane header, lane number (0–3 for fields, 4 for the ring) and those nine bytes,
+then three zero bytes. The length must be nonzero and the tag must match the
+low byte of the payload CRC. A failed check discards the lane.
+
+`PetalDecodedFrame.Beacon()` prefers the ring and otherwise returns the first
+checked field beacon. `PetalStreamAssembler.PushAtoms` reads a packet's beacon
+before its atoms. The receiver switches streams only after two consecutive
+beacons for a different identity on distinct frame counters. A rejected
+beacon blocks further repairs from the capture, even when short stream tags
+match. A completed payload must pass its own CRC-32C check.
 
 ```csharp
-// Sender: draw frames at the default 12 fps through an IPetalCanvas adapter over the
+// Draw frames at the automatic rate through an IPetalCanvas adapter over the
 // platform canvas (SkiaSharp, MAUI ICanvas, WPF DrawingContext, ...). The whole card is
-// drawn, `side` wide and side · 1668 / 1024 tall, from its top-left corner.
+// drawn, `width` wide and width · 1668 / 1024 tall, from its top-left corner.
 var player = new PetalFramePlayer(new PetalStreamEncoder(payload, kind: 2));
-player.Draw(canvasAdapter, clock.Elapsed, side: viewWidthInPixels);
+player.Draw(canvasAdapter, clock.Elapsed, width: viewWidthInPixels);
 
 // Receiver: feed each camera Y plane (CameraX plane 0, CVPixelBuffer luma).
 var analyzer = new PetalCameraAnalyzer();
 analyzer.PayloadCompleted += (_, done) => Handle(done.Meta.Kind, done.ToArray());
-analyzer.AnalyzeYPlane(yPlane, width, height, rowStride, pixelStride, timestampMs);
+var outcome = analyzer.AnalyzeYPlane(yPlane, width, height, rowStride, pixelStride, timestampMs);
 ```
+
+`PetalFramePlayer` opens at up to 12 fps and sends recovery cards at up to
+10 fps. Every fourth card across both passes gets one extra 60 Hz refresh
+so a slow camera can avoid repeated transitions. For 12,182 bytes the first
+39 cards take 204 refreshes (3.4 seconds). `FrameAt(elapsed)` follows this
+schedule from playback start. `FramesPerSecondAt(elapsed)` reports the
+current card's effective rate. An explicit `framesPerSecond` keeps the
+rate fixed. The counter wraps at 65,536 without restarting the opening pass.
+
+For bitmap-only surfaces, call `RenderAt(TimeSpan.Zero, options)` before
+starting the clock. At widths divisible by 64 up to 1024 pixels the first
+call prepares the fixed artwork and coverage for all turns and glyphs.
+The player retains one grid and returns an independent RGB buffer for each
+frame. Other widths use the direct software renderer.
+
+For a finite animation, reserve `PetalStreamEncoder.RecommendedLoopFrames`
+recovery cards after the opening pass. This budgets four atoms per frame
+from one sector plus 16 extra equations, rounded up to a 16-frame cycle.
+A 12,182-byte payload gets 208 recovery frames after its 39 opening cards.
+A fixed-rate export needs only the recovery budget.
+
+When the analyzer returns an outcome, show `outcome.Progress.Rank` out of
+`outcome.Progress.SourceAtoms` with `outcome.Guidance`. The `Phase` property
+distinguishes searching, synchronizing, receiving, stalled and complete.
+A locked session stalls after 1,500 ms without a rank increase. A stream
+change restarts the timers and clears old merge evidence.
 
 `PetalDecoder.Decode` reports `UnsupportedImage`, `NoFinders` or
 `NoOrientation` through `PetalDecodeResult` and never throws on image content.
-Every petal is one bit: its level, normalised by the light and dark levels measured
+When the ring is unreadable the field reader tries all allowed rotations and
+reflections in gate-score order. Every petal is one bit: its level, normalised by the light and dark levels measured
 at the finders, is compared with a two-means threshold of its sector and colour
 class. When a plain pose leaves a field lane unread, the decoder searches the pose
-for radial lens distortion (`PetalPose.Distortion`), then reads the sectors still
-unread from local levels that rescale every petal by its 32-unit neighbourhood,
-which cancels shadows, glare, banding and veiling light. `PetalScanSession` follows
+for radial lens distortion (`PetalPose.Distortion`). For each sector still unread,
+the decoder compares local contrast in 32-unit neighbourhoods with levels
+sharpened by subtracting light spill from nearby petals. It retries once with
+the estimate that best separates light and dark cells. `PetalScanSession` follows
 the code from frame to frame and also averages the field evidence of up to four
 captures of each of six shown frames to recover missing field lanes. Independently
 decoded headers must agree, and recovered lane headers must name that frame.
@@ -626,20 +670,28 @@ recovery separately from individual captures (`LaneD`, `FieldLanes`); reset and
 stream timeouts discard held evidence. `PetalDecoder.FieldEvidence` and
 `MergeFields` expose the same low-level read.
 
-`PetalTurns.ReadTurns` reads the turn lanes of the field lanes a capture decoded:
-it samples every carrier petal in its own outward frame under a smooth correction
+`PetalTurns.ReadTurns` reads turns from the sectors whose field lanes decoded.
+It samples every carrier petal in its own outward frame under a smooth correction
 of the pose, fits the blur under which the petals and their lit neighbours explain
 the image, and gives each carrier the turn whose template matches best once its
-neighbours are subtracted; a turn lane passes only when its Reed–Solomon codeword
-decodes and its CRC-32C check matches the header of the field lane it rides on. A
-camera too soft to resolve the petals' shapes reads no turn lane and loses nothing
-else. The session tries each turn lane once per shown frame (`PetalScanOutcome.Turned`,
+neighbours are subtracted. The reader tries the core first. A failed read can use
+the extra parity, correcting up to 19 unknown byte errors when all 16 extra
+bytes are present. If the lane is still unreadable, the reader divides the
+sector into four arcs and subtracts the mean score for each orientation in
+each arc before retrying with the same samples. If that fails, the reader
+uses the scores from before and after neighbour subtraction to increase
+the correction for light spill. It makes one final attempt only when the
+new winning margins are consistent across carriers. Every attempt requires the
+turn lane's CRC-32C to match its sector and field header. A camera too soft
+to resolve petal shapes can still read the other lanes.
+The session tries each turn lane once per shown frame (`PetalScanOutcome.Turned`,
 `PetalScanStats.TurnTries` and `TurnLanes`) and, after tries that read nothing,
 passes over the next captures that would try one, at most `TurnBackoff` of them.
-`PetalTurns.ObservedTurns` reports every carrier's decided turn for diagnostics.
-`PetalFrameCells.Turns`, `SetTurns` and `TurnWord`, `PetalLaneData.Turns` and the
-draw list's turned, notched petals (`IPetalCanvas.FillPetal`: the ellipse minus its
-notch, antialiased) expose the turns to senders.
+`PetalTurns.ObservedTurns` reports every carrier's decided turn, including
+extra parity. `PetalTurns.Carriers` and `PetalFrameCells.TurnWord` expose the core.
+`PetalFrameCells.SetTurns` computes the additional parity during placement.
+`PetalFrameCells.Turns` and the draw list's turned, notched petals
+(`IPetalCanvas.FillPetal`) include it.
 
 `PetalKana.ReadKana` reads the kana lanes of a capture whose square decoded, under the
 `(tag, frame)` header its lanes name: the square's pose, extended beyond the square,
@@ -650,31 +702,54 @@ light tiles from dark ones; each data tile then takes the polarity its level sho
 the glyph whose template correlates best. A lane passes when its Reed–Solomon codeword
 decodes (with an erasure schedule) into data whose check matches the square's frame,
 the frame after it or the frame before it (a rolling shutter or a stale display can
-show a band from a neighbouring frame). A phone held upright sees both bands; a camera
-that frames only the square reads the square as before. The session reads each band
+show a band from a neighbouring frame). If a polarity lane fails even with
+13 erasures, the reader fits light and dark levels to the visible polarity
+tiles and retries with 0, 7 or 13 erasures. If the glyph lane fails and
+polarity passes, the reader uses the verified tile colours and all 16 glyph
+scores to rank uncertain bytes. If the four erasure trials fail, the reader
+can retry on the central 8 × 8 samples. At the strongest fitted blur it
+uses a 6 × 6 grid across the tile and templates that downweight light from
+neighbouring tiles. For weak bands it can reuse those samples to subtract
+the light predicted by the four neighbours' verified polarities.
+Each retry requires a valid codeword and the exact frame identified by polarity.
+A phone held upright sees both bands. A camera framing only the square
+can still recover the payload. The session reads each band
 once per shown frame (`PetalScanOutcome.Kana`, `PetalScanStats.KanaTries` and
-`KanaLanes`) with its own back-off (`KanaBackoff`). The bands go first: a capture whose
-bands read a kana lane tries the turn lanes too only when its work and the session's last
-turn try fit a 30 fps camera's frame time (`CaptureBudgetMilliseconds`); otherwise the
-turn lanes of that shown frame wait for its next capture, because on a slow phone core a
-turn try costs five tracked decodes and a band try one. The session times its work with
-`Stopwatch`, and the constructor's `workCost` (a `Func<PetalWork, double, double>`) puts
-a model's costs in place of the measured times; `PetalScanStats.SpareTurns` counts the
-captures that had the time. `PetalKana.ObserveBand` reports every tile's decided polarity and
+`KanaLanes`) with its own back-off (`KanaBackoff`). Bands go first. With no readable band the
+scanner can try turns immediately. Otherwise it starts with the baseline
+`CaptureBudgetMilliseconds`. During tracking the scanner can use 90% of
+the shorter of the last two capture intervals. Three steady intervals allow
+95% of the shortest minus their spread, up to 180 ms. The larger allowance
+applies. An occasional turn read can span two
+intervals if the next capture's base work still fits. Pass monotonic capture
+timestamps and keep only the latest capture while busy. The session skips
+remaining repair reads after verification. It measures work with `Stopwatch`.
+The constructor's `workCost` can supply simulated costs. `PetalScanStats.SpareTurns`
+counts captures that tried turns after a successful band read.
+`PetalKana.ObserveBand` reports every tile's decided polarity and
 glyph for diagnostics. `PetalFrameCells.Kana`, `SetKana`, `KanaPolarityWord` and
 `KanaGlyphWord`, `PetalLaneData.Kana`, `PetalRenderer.Render` (the whole card,
 `PetalRenderer.CardHeightPx(size)` pixels tall) and the draw list's tiles
 (`PetalDrawList.Tiles`; `IPetalCanvas.FillRoundedRectangle` for a light tile's fill and
 `IPetalCanvas.StrokePolyline` for the glyph strokes of `PetalDrawList.KanaGlyphStrokes`,
 round caps and joins, `KanaStrokeWidth` wide) expose the bands to senders.
+The direct renderer and bitmap preparation process independent rows on
+available cores. The kana reader builds blur tables only for the raster
+coordinates needed by its fine and coarse sampling grids, preserving tap
+order. The fountain encoder and decoder XOR whole 16-byte atoms. Elimination
+uses vector operations on mask words when available and a scalar loop for
+the remaining words.
+
 `PetalScanSession`, `PetalStreamAssembler` and `PetalRenderer`/`PetalDrawList`
 expose the lower layers, and `PetalPng` writes inspection images. Memory and
 work are bounded by `PetalDecodeOptions.MaxPixels` (12 MP) and
-`PetalAssemblerLimits` (64 KiB payloads, 512 pending atoms). Encoder output and the
+`PetalAssemblerLimits` (64 KiB payloads, 512 distinct pending atoms). Before the
+first beacon, a repeat of the same tag, atom ID and 16 bytes leaves the queue
+and its eviction order unchanged. Encoder output and the
 software renderer are bit-identical to Rust, turn and kana lanes included, and the
 decoder, the turn reader and the band reader repeat the reference's IEEE double
-operations in the same order. The shared fixtures `fixtures/petal/petal_stream_v5.json`
-and `petal_captures_v5.json` pin both. Run the Petal tests through the same built
+operations in the same order. The shared fixtures `fixtures/petal/petal_stream_v6.json`
+and `petal_captures_v6.json` pin both. Run the Petal tests through the same built
 xUnit v3 runner:
 
 ```bash

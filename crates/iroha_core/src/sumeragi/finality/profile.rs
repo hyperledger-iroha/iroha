@@ -19,7 +19,7 @@ use super::proof_destination::OwnedProof;
 /// response. `maximum_wire_bytes` also bounds the canonical resultless payload:
 /// the native query constructor checks that relation before retaining it. The
 /// live byte families therefore require `max(R + 2*B, 2*R)`. Exact destination
-/// controls, compact BLS keys/PoPs and two legal source certificate sets are
+/// controls, compact validator keys/PoPs and two legal source certificate sets are
 /// additional. The prepared native decoder also charges DA commitments/policies,
 /// penalty custody and other owned children to this unchanged pool. This formula
 /// does not establish admission for every legal combination of those children;
@@ -44,9 +44,9 @@ pub fn native_finality_frame_budget_bytes(
         .checked_mul(2)?
         .checked_add(response_bytes)?;
     let encoding = response_bytes.checked_mul(2)?;
-    let compact_key = iroha_crypto::bls::consensus::PUBLIC_KEY_LEN.checked_add(1)?;
+    let compact_key = 1952usize.checked_add(1)?;
     let credentials = compact_key
-        .checked_add(iroha_crypto::bls::consensus::SIGNATURE_LEN)?
+        .checked_add(iroha_sumeragi::types::ML_DSA_SIGNATURE_LEN)?
         .checked_mul(MAX_VALIDATORS)?;
     let charge_count = MAX_VALIDATORS.checked_mul(2)?.checked_add(2)?;
     let proof_controls = Layout::array::<FinalityValidator>(MAX_VALIDATORS)

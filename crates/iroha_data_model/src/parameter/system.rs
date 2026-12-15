@@ -1638,7 +1638,7 @@ mod defaults {
         pub const fn key_expiry_grace_blocks() -> u64 {
             0
         }
-        pub const KEY_ALLOWED_ALGORITHMS: &[Algorithm] = &[Algorithm::BlsNormal];
+        pub const KEY_ALLOWED_ALGORITHMS: &[Algorithm] = &[Algorithm::BlsNormal, Algorithm::MlDsa];
         pub fn key_allowed_algorithms() -> Vec<Algorithm> {
             KEY_ALLOWED_ALGORITHMS.to_vec()
         }
@@ -2099,9 +2099,13 @@ impl SumeragiParameters {
 impl BlockParameters {
     /// Independently signed inputs per block in the 10k developer throughput profiles.
     pub const LOG_BENCHMARK_INPUTS: NonZeroU32 = iroha_primitives::nonzero!(1_024_u32);
-    /// Independently signed inputs per block in the 20k developer transfer profile.
+    /// Independently signed inputs per block in the short-block developer transfer profile.
     pub const TRANSFER_BENCHMARK_INPUTS: NonZeroU32 = iroha_primitives::nonzero!(2_048_u32);
-    /// Default signed cadence for the developer throughput profiles.
+    /// Independently signed inputs in a one-second developer transfer block.
+    pub const TRANSFER_ONE_SECOND_INPUTS: NonZeroU32 = iroha_primitives::nonzero!(20_000_u32);
+    /// Signed cadence of the one-second developer transfer profile.
+    pub const TRANSFER_ONE_SECOND_CADENCE_MS: u64 = 1_000;
+    /// Default signed cadence for the short-block developer throughput profiles.
     pub const THROUGHPUT_BENCHMARK_CADENCE_MS: u64 = 100;
 
     /// Size a fresh developer network for the given signed inputs and one registered

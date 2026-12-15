@@ -312,11 +312,11 @@ pub struct RuntimeMetricsResponse {
 #[derive(Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
 /// Recorded change sets by lifecycle status (`specs/live_runtime_upgrades.md` §6).
 pub struct UpgradeEventsCounters {
-    /// Approved and waiting for their effective height.
+    /// Approved and awaiting activation.
     pub scheduled: u64,
     /// Took effect.
     pub activated: u64,
-    /// Reached their effective height without taking effect.
+    /// Failed activation checks or exhausted the support window.
     pub lapsed: u64,
     /// Withdrawn by governance.
     pub canceled: u64,
@@ -362,11 +362,9 @@ pub struct RuntimeUpgradesListResponse {
     pub selection_id_hex: String,
     /// The committed selection.
     pub selection: iroha_data_model::runtime::definition::RootSelectionV1,
-    /// Keys of the current validator committee; each member attests a change set before it
-    /// activates.
+    /// Keys scheduled to vote at the next possible submission height (tip plus one).
+    /// Admission rechecks the actual carrier and activation checks its own height.
     pub committee: Vec<iroha_crypto::PublicKey>,
-    /// Committee digest an attestation binds, 32-byte lowercase hex.
-    pub committee_digest_hex: String,
     /// Recorded change sets by effective height, then identity.
     pub items: Vec<RuntimeUpgradeListItem>,
 }
@@ -1504,21 +1502,32 @@ pub async fn handle_runtime_abi_hash(
         abi_hash_hex: hex::encode::<[u8; 32]>(h),
     })
 }
+/// A draft can first execute in the next block. Resolve its signers from the same
+/// committed snapshot used to project the successor. The tip itself may have a
+/// different committee at an epoch boundary.
+fn next_support_committee(
+    view: &iroha_core::state::StateView<'_>,
+) -> Result<(u64, Vec<iroha_crypto::PublicKey>), crate::Error> {
+    let committed = u64::try_from(view.height())
+        .map_err(|_| runtime_conversion_error("committed height exceeds u64".into()))?;
+    let next = committed
+        .checked_add(1)
+        .ok_or_else(|| runtime_conversion_error("no next attestation height".into()))?;
+    let committee = iroha_core::runtime::attestation::support_committee(view.world(), next)
+        .map_err(runtime_support_attempt_error)?;
+    Ok((committed, committee))
+}
+
 /// GET /v1/runtime/upgrades
 ///
 /// # Errors
-/// Returns an error if the committed selection or a change-set identity cannot be encoded.
+/// Returns an error if the next committee is unavailable or the committed selection
+/// or a change-set identity cannot be encoded.
 pub async fn handle_runtime_upgrades_list(
     state: Arc<iroha_core::state::State>,
 ) -> Result<RuntimeUpgradesListResponse, crate::Error> {
     let view = state.view();
-    let committee: Vec<iroha_crypto::PublicKey> = view
-        .commit_topology()
-        .iter()
-        .map(|peer| peer.public_key().clone())
-        .collect();
-    let committee_digest = iroha_data_model::runtime::lifecycle::committee_digest(&committee)
-        .map_err(|error| runtime_conversion_error(format!("committee digest: {error}")))?;
+    let (_, committee) = next_support_committee(&view)?;
     let world = view.world();
     let selection = world.runtime_selection().clone();
     let selection_id = selection
@@ -1540,7 +1549,6 @@ pub async fn handle_runtime_upgrades_list(
         selection_id_hex: hex::encode(selection_id.0),
         selection,
         committee,
-        committee_digest_hex: hex::encode(committee_digest),
         items,
     })
 }
@@ -1690,7 +1698,7 @@ pub struct RuntimeDraftUpgradeResponse {
     pub change_set: iroha_data_model::runtime::lifecycle::ChangeSetV1,
 }
 /// POST /v1/runtime/upgrades/draft — draft, from this node's release catalog and the committed
-/// selection, the change set that activates the addition in the body at its effective height
+/// selection, a change set eligible to activate the requested addition from its effective height
 /// (`specs/live_runtime_upgrades.md` §4, §6). It publishes the addition's definitions the root
 /// lacks, installs its storage, activates its interfaces and implementation and binds its wire
 /// IDs. Release signers endorse its root-bound identity. For the Universal root,
@@ -1865,7 +1873,7 @@ fn runtime_support_attempt_error<E: std::fmt::Display>(
 /// POST /v1/runtime/upgrades/attest/{id} — sign, with this node's validator key, its support
 /// for the scheduled change set `id`, and draft the instruction that records it for an operator
 /// to submit (`specs/live_runtime_upgrades.md` §6, "Attest"). The node attests only a successor
-/// its release executes, and only while its key is a member of the current committee.
+/// its release executes and only if its key is scheduled for the next block.
 ///
 /// # Errors
 /// Returns an error when the identifier is not 32 bytes of hex, the node holds no attestation
@@ -1886,13 +1894,7 @@ pub async fn handle_runtime_attest_upgrade(
     })?;
     let (_, release) = runtime_release(build)?;
     let view = state.view();
-    let committee: Vec<iroha_crypto::PublicKey> = view
-        .commit_topology()
-        .iter()
-        .map(|peer| peer.public_key().clone())
-        .collect();
-    let committed_height = u64::try_from(view.height())
-        .map_err(|_| runtime_conversion_error("committed height exceeds u64".into()))?;
+    let (committed_height, committee) = next_support_committee(&view)?;
     let attestation = iroha_core::runtime::attestation::sign_support(
         view.world(),
         &committee,
@@ -3101,35 +3103,32 @@ mod tests {
         }
     }
 
-    /// A State whose committee is `committee` and whose World records `change_set` scheduled.
+    /// A certified parent and its ready successor. Keep a disjoint tip topology
+    /// so an accidental read of the last publisher cannot satisfy the test.
     fn scheduled_runtime_state(
         change_set: &iroha_data_model::runtime::lifecycle::ChangeSetV1,
-        committee: &[iroha_crypto::PublicKey],
-    ) -> State {
+    ) -> Arc<State> {
+        use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
         use iroha_data_model::runtime::lifecycle::{
             ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1,
         };
-        let state = State::new_for_testing(
-            iroha_core::state::World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let chain = CertifiedTestChain::start(TestChainConfig::new(Default::default(), 1))
+            .expect("signed genesis");
+        let state = chain.state().clone();
         {
             let mut topology = state.commit_topology.block();
             topology.clear();
-            topology.extend(
-                committee
-                    .iter()
-                    .cloned()
-                    .map(iroha_model_base::peer::PeerId::new),
-            );
+            topology.extend((21..=24).map(|seed| {
+                let key = iroha_crypto::KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal);
+                iroha_model_base::peer::PeerId::new(key.public_key().clone())
+            }));
             topology.commit();
         }
         let header = iroha_data_model::block::BlockHeader::new(
-            std::num::NonZeroU64::new(1).expect("non-zero height"),
+            std::num::NonZeroU64::new(2).expect("non-zero height"),
+            state.view().latest_block_hash(),
             None,
-            None,
-            0,
+            10_000,
             0,
         );
         let mut block = state.block(header);
@@ -3147,6 +3146,7 @@ mod tests {
                     ms: 0,
                     approval_cushion_ms: 0,
                 },
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 attestations: Vec::new(),
             },
         );
@@ -3158,17 +3158,33 @@ mod tests {
     }
 
     fn validator_keys() -> Vec<iroha_crypto::KeyPair> {
-        (1..=4)
-            .map(|seed| iroha_crypto::KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
-            .collect()
+        iroha_core::sumeragi::test_chain::fixture_keys()
+    }
+
+    #[tokio::test]
+    async fn runtime_upgrades_list_reports_the_roster_without_a_support_digest() {
+        let keys = validator_keys();
+        let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
+        let change_set = deprecate_baseline_bundle(150);
+        let state = scheduled_runtime_state(&change_set);
+        let response = handle_runtime_upgrades_list(state)
+            .await
+            .expect("upgrades list");
+        assert_eq!(response.committee, committee);
+        let wire = norito::json::to_value(&response).expect("upgrades JSON");
+        let fields = wire.as_object().expect("upgrades object");
+        assert!(fields.contains_key("committee"));
+        assert!(!fields.contains_key("committee_digest_hex"));
+        crate::frame_test_support::assert_current_frame(
+            &response,
+            "iroha_torii::runtime::RuntimeUpgradesListResponse",
+        );
     }
 
     #[tokio::test]
     async fn runtime_release_reports_the_committed_selection_and_each_scheduled_successor() {
-        let keys = validator_keys();
-        let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
         let change_set = deprecate_baseline_bundle(150);
-        let state = std::sync::Arc::new(scheduled_runtime_state(&change_set, &committee));
+        let state = scheduled_runtime_state(&change_set);
         let build = iroha_torii_shared::status::BuildStatus {
             version: "3.0.0".into(),
             git_commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
@@ -3236,7 +3252,6 @@ mod tests {
                 change_set: change.id().unwrap(),
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: [3; 32],
                 tested_checkpoint: 100,
                 valid_from: 150,
                 valid_until: 151,
@@ -3273,7 +3288,11 @@ mod tests {
         let keys = validator_keys();
         let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
         let change_set = deprecate_baseline_bundle(150);
-        let state = std::sync::Arc::new(scheduled_runtime_state(&change_set, &committee));
+        let state = scheduled_runtime_state(&change_set);
+        let listed = handle_runtime_upgrades_list(state.clone())
+            .await
+            .expect("authenticated next committee");
+        assert_eq!(listed.committee, committee);
         let build = iroha_torii_shared::status::BuildStatus::default();
         let id_hex = hex::encode(change_set.id().expect("change-set identity").0);
 
@@ -3301,11 +3320,6 @@ mod tests {
         assert_eq!(attestation.validator, *keys[1].public_key());
         assert_eq!(attestation.successor, change_set.successor);
         assert_eq!(
-            attestation.committee,
-            iroha_data_model::runtime::lifecycle::committee_digest(&committee)
-                .expect("committee digest")
-        );
-        assert_eq!(
             hex::encode(attestation.release),
             handle_runtime_release(state.clone(), &build)
                 .await
@@ -3313,7 +3327,7 @@ mod tests {
                 .release_digest_hex
         );
 
-        let outsider = iroha_crypto::KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519);
+        let outsider = iroha_crypto::KeyPair::from_seed(vec![21; 32], Algorithm::BlsNormal);
         assert!(
             handle_runtime_attest_upgrade(
                 state.clone(),

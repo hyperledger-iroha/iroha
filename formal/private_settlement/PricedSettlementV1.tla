@@ -7,7 +7,9 @@ of specs/private_swap.md, sections 3, 6 and 8.
 
 A bundle has two legs: the paying leg "A" and the delivering leg "B". Each
 leg spends from its own note pool, whose head is abstracted to a counter of
-applied deltas. One swap pool has the head <<epoch, state>>; every bundle
+applied deltas. A leg anchors its spends at a retained note root and names
+no successor, so registration locks no note pool: completion appends the
+leg to the note head current then. One swap pool has the head <<epoch, state>>; every bundle
 names the pool's initial head as its predecessor. Two bundles compete for
 that head, and the LP may replace the head by a signed pool update with
 epoch + 1 while the head is not locked.
@@ -97,7 +99,6 @@ VARIABLES
   poolHead,
   poolLock,
   noteHead,
-  noteLock,
   status,
   prepared,
   committed,
@@ -115,12 +116,12 @@ VARIABLES
 applyVars ==
   <<poolHead, noteHead, legApplied, poolApplied, receipt, headAtApply,
     successors>>
-lockVars == <<poolLock, noteLock>>
+lockVars == <<poolLock>>
 certVars == <<prepared, committed, recorded>>
 envVars == <<height, committeeSilent, outagesRemaining, lpUpdatesRemaining>>
 
 vars ==
-  <<height, poolHead, poolLock, noteHead, noteLock, status, prepared,
+  <<height, poolHead, poolLock, noteHead, status, prepared,
     committed, recorded, legApplied, poolApplied, receipt,
     headAtRegistration, headAtApply, successors, committeeSilent,
     outagesRemaining, lpUpdatesRemaining>>
@@ -141,7 +142,6 @@ Init ==
   /\ poolHead = InitialHead
   /\ poolLock = "None"
   /\ noteHead = [p \in NotePools |-> 0]
-  /\ noteLock = [p \in NotePools |-> "None"]
   /\ status = [b \in Bundles |-> "Built"]
   /\ prepared = [b \in Bundles |-> [leg \in Legs |-> "None"]]
   /\ committed = [b \in Bundles |-> [leg \in Legs |-> FALSE]]
@@ -185,9 +185,6 @@ Recordable(b, leg, party) ==
   /\ committed[b][leg]
   /\ leg \notin recorded[b]
 
-ReleasedNoteLocks(b) ==
-  [p \in NotePools |-> IF noteLock[p] = b THEN "None" ELSE noteLock[p]]
-
 ReleasedPoolLock(b) == IF poolLock = b THEN "None" ELSE poolLock
 
 (***************************************************************************
@@ -206,18 +203,16 @@ CertifyPrepare(b, leg, digest) ==
                   committed, recorded>>
 
 (* The sponsor registers the bundle on the global ledger. The predecessor
-   must be the pool's current head; the pool head and both note-pool heads
-   are locked, so at most one bundle is registered per head. *)
+   must be the pool's current head and the pool head is locked, so at most
+   one bundle is registered per head. No note pool is locked: the legs'
+   anchors stay retained and completion appends to the note heads. *)
 Register(b) ==
   /\ status[b] = "Built"
   /\ height <= ExpiryHeight
   /\ PreparedForRegistration(b)
   /\ Pred(b) = poolHead
   /\ poolLock = "None"
-  /\ \A p \in NotePoolsOf(b): noteLock[p] = "None"
   /\ status' = [status EXCEPT ![b] = "Registered"]
-  /\ noteLock' =
-       [p \in NotePools |-> IF p \in NotePoolsOf(b) THEN b ELSE noteLock[p]]
   /\ poolLock' = IF SkipPoolLock THEN poolLock ELSE b
   /\ headAtRegistration' = [headAtRegistration EXCEPT ![b] = poolHead]
   /\ UNCHANGED <<applyVars, certVars, envVars>>
@@ -263,7 +258,6 @@ Complete(b) ==
             /\ successors' = successors \cup {<<Pred(b), NewHead(b)>>}
             /\ headAtApply' = [headAtApply EXCEPT ![b] = poolHead]
   /\ receipt' = [receipt EXCEPT ![b] = TRUE]
-  /\ noteLock' = ReleasedNoteLocks(b)
   /\ poolLock' = ReleasedPoolLock(b)
 
 (* Recording a Commit certificate changes nothing but the record, except
@@ -284,7 +278,6 @@ ReleaseAfterExpiry(b, party) ==
   /\ status[b] = "Registered"
   /\ height > ExpiryHeight
   /\ status' = [status EXCEPT ![b] = "Released"]
-  /\ noteLock' = ReleasedNoteLocks(b)
   /\ poolLock' = ReleasedPoolLock(b)
   /\ UNCHANGED <<applyVars, certVars, envVars, headAtRegistration>>
 
@@ -295,7 +288,6 @@ SponsorAbort(b) ==
   /\ status[b] = "Registered"
   /\ height <= ExpiryHeight
   /\ status' = [status EXCEPT ![b] = "Aborted"]
-  /\ noteLock' = ReleasedNoteLocks(b)
   /\ poolLock' = ReleasedPoolLock(b)
   /\ UNCHANGED <<applyVars, certVars, envVars, headAtRegistration>>
 
@@ -369,7 +361,6 @@ TypeOK ==
   /\ poolHead \in Heads
   /\ poolLock \in Bundles \cup {"None"}
   /\ noteHead \in [NotePools -> 0..Cardinality(Bundles)]
-  /\ noteLock \in [NotePools -> Bundles \cup {"None"}]
   /\ status \in [Bundles -> Statuses]
   /\ prepared \in [Bundles -> [Legs -> PrepareValues]]
   /\ committed \in [Bundles -> [Legs -> BOOLEAN]]
@@ -415,13 +406,11 @@ SameSwapStatement ==
       \A leg \in Legs: prepared[b][leg] = "Stmt"
 
 SwapPoolKey == <<"Swap", "Pool">>
-OwnedLocks(b) ==
-  {p \in NotePools : noteLock[p] = b}
-    \cup (IF poolLock = b THEN {SwapPoolKey} ELSE {})
-RequiredLocks(b) == NotePoolsOf(b) \cup {SwapPoolKey}
+OwnedLocks(b) == IF poolLock = b THEN {SwapPoolKey} ELSE {}
+RequiredLocks(b) == {SwapPoolKey}
 
 (* A bundle holds locks exactly while it is registered and not terminal, and
-   then holds exactly both note-pool heads and the swap pool head. *)
+   then holds exactly the swap pool head. *)
 LocksExact ==
   \A b \in Bundles:
     IF status[b] = "Registered"
@@ -433,9 +422,7 @@ LocksExact ==
 LocksReleasedExactlyStep ==
   \A b \in Bundles:
     (status[b] = "Registered" /\ status'[b] # "Registered") =>
-      /\ \A p \in NotePools: noteLock'[p] # b
       /\ poolLock' # b
-      /\ \A p \in NotePools: noteLock[p] # b => noteLock'[p] = noteLock[p]
       /\ poolLock # b => poolLock' = poolLock
 
 LocksReleasedExactly == [][LocksReleasedExactlyStep]_vars

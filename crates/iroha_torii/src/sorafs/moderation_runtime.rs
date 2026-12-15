@@ -989,6 +989,7 @@ fn classify_local_moderation_queue_rejection(
         iroha_core::queue::Error::Expired
         | iroha_core::queue::Error::TransactionDomainMismatch(_)
         | iroha_core::queue::Error::UnsupportedTransactionAdmission { .. }
+        | iroha_core::queue::Error::ProvedExecutionUnavailable
         | iroha_core::queue::Error::UnregisteredAuthority { .. }
         | iroha_core::queue::Error::Governance(_)
         | iroha_core::queue::Error::GovernanceNotPermitted { .. }

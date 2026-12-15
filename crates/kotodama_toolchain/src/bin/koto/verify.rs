@@ -4,12 +4,13 @@
 //! is needed. The optional Lean export lets an independent checker re-check the certificates.
 use super::{
     CompileCapabilities, DiagnosticFormat, KotoError, SourceSelection, build_error, display_path,
-    source_root_for_input,
+    hex_lower, source_root_for_input,
 };
 use clap::{Args, ValueEnum};
 use kotodama_lang::{
     compiler::CompilerOptions,
     driver::{BuildDriver, atomic_write_if_changed, discover_source_link_request},
+    linker::SourceContractArtifact,
     session::CompilerSession,
     verify::{ObligationStatus, VerificationOptions, VerificationReport},
 };
@@ -48,6 +49,9 @@ pub struct VerifyArgs {
     /// Also compile the seiyaku and compare the emitted bytecode with its source (Level 3).
     #[arg(long)]
     bytecode: bool,
+    /// Include the complete compared image and compiled imports as hex in the JSON report.
+    #[arg(long, requires = "bytecode")]
+    include_artifacts: bool,
     /// Source of a seiyaku this one imports. It is verified first; when it compiles to the
     /// imported artifact, calls to that artifact may rely on its proved `ensures` about the
     /// parameters and the result. Repeat for several callees.
@@ -70,6 +74,7 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
         emit_lean,
         lean,
         bytecode,
+        include_artifacts,
         callee,
         capabilities,
         selection,
@@ -100,10 +105,16 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
             .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
         options.callees.push(specification);
     }
+    // The linker consumes these exact buffers. Reading their paths again
+    // after verification could select a different compilation.
+    let imports = include_artifacts.then(|| graph.artifacts.clone());
     let report = driver
         .verify_project(graph, &options)
         .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
     let mut document = document(&report, &display_path(&source), &source_hash);
+    if let Some(imports) = imports {
+        include_images(&mut document, &report, imports)?;
+    }
     if let Some(directory) = &emit_lean {
         write_lean(directory, &report)?;
     }
@@ -165,6 +176,40 @@ fn document(report: &VerificationReport, source: &str, source_hash: &str) -> Val
     document
 }
 
+/// Attach the exact comparison input and the root's captured binary dependencies.
+fn include_images(
+    document: &mut Value,
+    report: &VerificationReport,
+    mut imports: Vec<SourceContractArtifact>,
+) -> Result<(), KotoError> {
+    let image = report.compared_artifact.as_deref().ok_or_else(|| {
+        KotoError::Internal("the bytecode comparison did not retain its image".to_owned())
+    })?;
+    let Some(Value::Object(subject)) = document.get_mut("subject") else {
+        return Err(KotoError::Internal("missing proof subject".to_owned()));
+    };
+    imports.sort_unstable_by(|a, b| a.source_name.cmp(&b.source_name));
+    let entries = imports
+        .into_iter()
+        .map(|input| {
+            Value::Object(
+                [
+                    ("path".to_owned(), Value::String(input.source_name)),
+                    (
+                        "artifact_hex".to_owned(),
+                        Value::String(hex_lower(&input.artifact)),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+        })
+        .collect();
+    subject.insert("artifact_hex".to_owned(), Value::String(hex_lower(image)));
+    subject.insert("imports".to_owned(), Value::Array(entries));
+    Ok(())
+}
+
 /// One Lean file per function: its name and text.
 fn lean_files(report: &VerificationReport) -> Vec<(String, String)> {
     let mut files = Vec::new();
@@ -215,6 +260,30 @@ fn lean_version_of(project: &Path) -> Result<String, KotoError> {
         .to_owned())
 }
 
+/// Lean retains a snapshot for each command. Traversing the snapshots
+/// of a large bytecode comparison can exhaust its stack even though each
+/// individual proof fits. The exporter starts each independent certificate
+/// with a module doc comment. Its symbol comments escape delimiters and
+/// newlines, and references to reused schemas are line comments.
+///
+/// Only split at an export boundary after reaching the target. An oversized
+/// theorem stays intact. These slices partition the original body without
+/// parsing, rewriting or discarding any bytes, including the last suffix.
+fn lean_batches(body: &str, target: usize) -> Vec<&str> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    if body.len() > target {
+        for (next, _) in body.match_indices("\n/-! `") {
+            if next > start && next - start >= target {
+                batches.push(&body[start..next]);
+                start = next;
+            }
+        }
+    }
+    batches.push(&body[start..]);
+    batches
+}
+
 /// Check every exported certificate with the project's pinned Lean.
 fn check_with_lean(project: &Path, report: &VerificationReport) -> Result<&'static str, KotoError> {
     let lake = |arguments: &[&std::ffi::OsStr]| {
@@ -236,13 +305,26 @@ fn check_with_lean(project: &Path, report: &VerificationReport) -> Result<&'stat
     let mut status = "checked";
     for (name, text) in lean_files(report) {
         let path = directory.join(name);
-        std::fs::write(&path, text).map_err(|error| {
-            KotoError::Io(format!("cannot write `{}`: {error}", path.display()))
-        })?;
-        let checked = lake(&["env".as_ref(), "lean".as_ref(), path.as_os_str()])?;
-        if !checked.status.success() {
-            eprintln!("{}", String::from_utf8_lossy(&checked.stdout));
-            status = "failed";
+        let header = kotodama_lang::verify::LEAN_HEADER;
+        let body = text
+            .strip_prefix(header)
+            .ok_or_else(|| KotoError::Internal("missing Lean certificate header".to_owned()))?;
+        for (index, batch) in lean_batches(body, 8 * 1024 * 1024).into_iter().enumerate() {
+            std::fs::write(&path, [header, batch].concat()).map_err(|error| {
+                KotoError::Io(format!("cannot write `{}`: {error}", path.display()))
+            })?;
+            let checked = lake(&["env".as_ref(), "lean".as_ref(), path.as_os_str()])?;
+            if !checked.status.success() {
+                eprintln!(
+                    "Lean failed for {} batch {} ({}):\n{}{}",
+                    path.display(),
+                    index + 1,
+                    checked.status,
+                    String::from_utf8_lossy(&checked.stdout),
+                    String::from_utf8_lossy(&checked.stderr),
+                );
+                status = "failed";
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&directory);
@@ -251,10 +333,18 @@ fn check_with_lean(project: &Path, report: &VerificationReport) -> Result<&'stat
 
 /// A fresh private directory for one Lean run.
 fn tempfile_directory() -> Result<PathBuf, KotoError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Parallel checks in this process can observe the same clock tick.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let path = std::env::temp_dir().join(format!("koto-verify-{}-{nanos}", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "koto-verify-{}-{nanos}-{serial}",
+        std::process::id()
+    ));
     std::fs::create_dir(&path)
         .map_err(|error| KotoError::Io(format!("cannot create `{}`: {error}", path.display())))?;
     Ok(path)
@@ -346,6 +436,7 @@ fn table(report: &VerificationReport, source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use kotodama_lang::session::CompileRequest;
 
     const SOURCE: &str = "seiyaku Gate { permission Operator; state int level; hajimari() { level = 1; } kotoage fn raise(int by) authorize(Operator) ensures(level > old(level)) { level = level + by; } }";
@@ -360,6 +451,62 @@ mod tests {
                 &VerificationOptions::default(),
             )
             .expect("the source checks")
+    }
+
+    #[test]
+    fn lean_replay_partitions_only_between_complete_exports() {
+        let report = CompilerSession::default()
+            .verify(
+                CompileRequest {
+                    source: "seiyaku Gate { view fn zero() authorize(anyone) -> int { 0 } }",
+                    source_name: Some("gate.ko"),
+                },
+                &VerificationOptions {
+                    bytecode: true,
+                    emit_lean: true,
+                    ..VerificationOptions::default()
+                },
+            )
+            .expect("bytecode comparison");
+        let files = lean_files(&report);
+        let text = &files
+            .iter()
+            .find(|(name, _)| name.ends_with("_bytecode.lean"))
+            .unwrap()
+            .1;
+        let body = text
+            .strip_prefix(kotodama_lang::verify::LEAN_HEADER)
+            .unwrap();
+        let proofs = body.matches("\ntheorem ").count();
+        assert!(proofs > 1);
+        for target in [16, body.len() / 2, body.len(), usize::MAX] {
+            let groups = lean_batches(body, target);
+            assert_eq!(groups.concat(), body);
+            for group in &groups {
+                assert!(group.trim_start().starts_with("/-! `"));
+                assert!(group.contains("\ntheorem "));
+                assert_eq!(
+                    group.matches("\ntheorem ").count(),
+                    group.matches("(by decide +kernel)").count()
+                );
+            }
+            if target == 16 {
+                assert_eq!(groups.len(), proofs);
+            } else if target >= body.len() {
+                assert_eq!(groups, [body]);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_certificate_and_final_suffix_are_never_lost() {
+        let first =
+            "\n/-! `One` -/\nnoncomputable def x := 1\ntheorem One : x = 1 := rfl\n-- reused λ\n";
+        let tail = "\n/-! `Two` -/\ntheorem Two : False := by decide +kernel\n";
+        let text = [first, tail].concat();
+        assert_eq!(lean_batches(&text, 4), [first, tail]);
+        assert_eq!(lean_batches(first, 1), [first]);
+        assert_eq!(lean_batches("", 1), [""]);
     }
 
     #[test]
@@ -379,6 +526,102 @@ mod tests {
         let text = json::to_json(&value).expect("serializes");
         assert!(text.contains("\"source\":\"gate.ko\""), "{text}");
         assert!(text.contains("\"source_hash\":\"abc\""), "{text}");
+    }
+
+    #[test]
+    fn include_artifacts_requires_a_bytecode_comparison() {
+        let err = crate::Cli::try_parse_from(["koto", "verify", "--include-artifacts", "gate.ko"])
+            .expect_err("no comparison requested");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        let source_only = report(SOURCE);
+        assert!(source_only.compared_artifact.is_none());
+        let mut value = document(&source_only, "gate.ko", "abc");
+        assert!(include_images(&mut value, &source_only, Vec::new()).is_err());
+    }
+
+    fn checked_subject(root: &Path, source: &Path, flags: &[&str]) -> Value {
+        let output = root.join("proof.json");
+        let cli = crate::Cli::try_parse_from(
+            ["koto", "verify", "--bytecode"]
+                .iter()
+                .chain(flags)
+                .map(std::ffi::OsStr::new)
+                .chain([
+                    std::ffi::OsStr::new("--source-root"),
+                    root.as_os_str(),
+                    std::ffi::OsStr::new("--report"),
+                    output.as_os_str(),
+                    source.as_os_str(),
+                ]),
+        )
+        .expect("valid verification arguments");
+        let crate::KotoCommand::Verify(options) = cli.command else {
+            panic!("expected verify");
+        };
+        run(options).expect("successful comparison");
+        let text = std::fs::read_to_string(output).expect("proof report");
+        let value: Value = json::from_str(&text).expect("valid JSON");
+        value["subject"].clone()
+    }
+
+    #[test]
+    fn include_artifacts_reports_complete_images_in_logical_path_order_only_on_request() {
+        let root = tempfile_directory().expect("a private directory");
+        let contracts = root.join("contracts/app");
+        let compiled = root.join("artifacts/compiled/dlmm");
+        std::fs::create_dir_all(&contracts).unwrap();
+        std::fs::create_dir_all(&compiled).unwrap();
+        let session = CompilerSession::default();
+        let mut expected = Vec::new();
+        for (name, answer) in [("pool", 1), ("router", 2)] {
+            let source = format!(
+                "seiyaku {name} {{ view fn quote() authorize(anyone) -> int {{ {answer} }} }}"
+            );
+            let image = session
+                .build(CompileRequest {
+                    source: &source,
+                    source_name: Some("dependency.ko"),
+                })
+                .unwrap()
+                .artifact;
+            std::fs::write(compiled.join(format!("{name}.to")), &image).unwrap();
+            expected.push((
+                format!("artifacts/compiled/dlmm/{name}.to"),
+                hex_lower(&image),
+            ));
+        }
+        let app = contracts.join("app.ko");
+        std::fs::write(
+            &app,
+            r#"seiyaku App {
+                import seiyaku "../../artifacts/compiled/dlmm/router.to" as Router;
+                import seiyaku "../../artifacts/compiled/dlmm/pool.to" as Pool;
+                view fn answer() authorize(anyone) -> int { 42 }
+            }"#,
+        )
+        .unwrap();
+        let graph = discover_source_link_request(&app, &root, vec![], vec![]).unwrap();
+        let built = session.build_source_bundle(graph).unwrap().artifact;
+        let ordinary = checked_subject(&root, &app, &[]);
+        assert!(ordinary.get("artifact_hex").is_none());
+        assert!(ordinary.get("imports").is_none());
+        let subject = checked_subject(&root, &app, &["--include-artifacts"]);
+        assert_eq!(subject["artifact_hex"], Value::String(hex_lower(&built)));
+        let imports = subject["imports"].as_array().expect("import inventory");
+        assert_eq!(imports.len(), expected.len());
+        for (row, (name, image)) in imports.iter().zip(expected) {
+            assert_eq!(row["path"], Value::String(name));
+            assert_eq!(row["artifact_hex"], Value::String(image));
+        }
+        std::fs::write(
+            &app,
+            "seiyaku Solo { view fn one() authorize(anyone) -> int { 1 } }",
+        )
+        .unwrap();
+        let solo = checked_subject(&root, &app, &["--include-artifacts"]);
+        assert_eq!(solo["imports"], Value::Array(vec![]));
+        assert_ne!(solo["artifact_hex"], subject["artifact_hex"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

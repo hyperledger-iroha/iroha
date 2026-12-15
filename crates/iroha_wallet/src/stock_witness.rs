@@ -166,7 +166,7 @@ mod tests {
     use norito::codec::Encode;
 
     fn with_read<T>(revision: u64, run: impl FnOnce(PendingStockReadV1<'_>) -> T) -> T {
-        let mut chain = NativeFinalityFixture::start("stock-witness");
+        let mut chain = NativeFinalityFixture::start_pq("stock-witness");
         let mut source = forced_source(chain.network_id(), &[1]);
         source.revision = revision;
         let world = snapshot(&source);

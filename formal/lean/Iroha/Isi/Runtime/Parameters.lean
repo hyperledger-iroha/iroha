@@ -122,7 +122,11 @@ structure Env where
   feeScopeOk : Nat → Nat → Bool
   /-- Typed canonical decoding and validation of a runtime policy payload. -/
   policyOk : String → Nat → Bool
-  /-- Typed decoding and transition of every other typed identity, from its committed predecessor. -/
+  /-- Typed decoding and transition of every other typed identity, from its committed predecessor.
+  On a root founded with `runtime_private_swap_foundation_v1`, this includes the original
+  `genesis_runtime_foundation` transaction, Global scope, network, selection and payload checks.
+  The Rust caller supplies that authenticated context. A later governed activation leaves the
+  same name subject to ordinary custom parameter admission. -/
   typedOk : String → State → Option Nat → Nat → Bool
   /-- The private-settlement update with its schedule height set to the executing height. -/
   schedule : Nat → Nat → Nat

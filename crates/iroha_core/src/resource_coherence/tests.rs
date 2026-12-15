@@ -7,9 +7,10 @@ use iroha_data_model::{
     account::Account,
     isi::{InstructionBox, Log, SetParameter, privacy::SchedulePrivacyConsensusPolicyUpdateV1},
     parameter::{
-        Parameter,
+        ExecutionOutputPolicyV1, Parameter,
+        execution_output::ExecutedWireCoherenceError,
         system::{
-            SumeragiConsensusMode, SumeragiParameter, TransactionParameter,
+            BlockParameter, SumeragiConsensusMode, SumeragiParameter, TransactionParameter,
             resource_coherence::{
                 MAX_TRANSACTION_SIGNER_BYTES, MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES,
                 ResourceCoherenceError, maximal_action_transaction_bytes,
@@ -189,6 +190,85 @@ fn original_successor_slots_control_final_candidates_and_restores() {
             }
         ))
     ));
+}
+
+fn set_output(world: &World, policy: ExecutionOutputPolicyV1) {
+    let mut parameters = crate::state::parameter_cell_block_for_testing(world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        Parameter::Block(BlockParameter::ExecutionOutput(policy)),
+        world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+}
+
+/// The bootstrap output profile whose executed-wire limit exactly holds a `block` cap.
+fn exact_output(block: u32) -> ExecutionOutputPolicyV1 {
+    let bootstrap = ExecutionOutputPolicyV1::bootstrap();
+    ExecutionOutputPolicyV1 {
+        max_executed_wire_bytes: u64::from(block)
+            + bootstrap.max_total_output_bytes
+            + bootstrap.executed_reserve_bytes(),
+        ..bootstrap
+    }
+}
+
+#[test]
+fn successor_block_caps_must_fit_the_executed_wire_limit() {
+    let world = scheduled_world([16 * MIB; 3]);
+    set_output(&world, exact_output(16 * MIB));
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
+    let short = ExecutionOutputPolicyV1 {
+        max_executed_wire_bytes: exact_output(16 * MIB).max_executed_wire_bytes - 1,
+        ..exact_output(16 * MIB)
+    };
+    set_output(&world, short);
+    let refused = PolicyCoherenceError::ExecutedWire {
+        height: 3,
+        error: ExecutedWireCoherenceError {
+            max_block_bytes: 16 * MIB,
+            max_total_output_bytes: short.max_total_output_bytes,
+            reserve_bytes: short.executed_reserve_bytes(),
+            max_executed_wire_bytes: short.max_executed_wire_bytes,
+        },
+    };
+    assert_eq!(validate_final_policy(&world.view(), 2), Err(refused));
+    assert_eq!(validate_restored_policy(&world.view(), 2), Err(refused));
+
+    // A governed cap change is checked at the height it applies, not only the next one.
+    // Lower privacy limits admit a block cap below the 16 MiB transport limit.
+    let world = scheduled_world([16 * MIB, 15 * MIB, 16 * MIB]);
+    set_privacy(
+        &world,
+        PrivacyConsensusPolicyV1 {
+            current_limits: lower_limits(6 * MIB, 7 * MIB),
+            pending_update: None,
+        },
+    );
+    set_output(&world, exact_output(15 * MIB));
+    for refused in [
+        validate_final_policy(&world.view(), 2),
+        validate_restored_policy(&world.view(), 2),
+    ] {
+        assert!(
+            matches!(
+                refused,
+                Err(PolicyCoherenceError::ExecutedWire {
+                    height: 4,
+                    error: ExecutedWireCoherenceError {
+                        max_block_bytes,
+                        ..
+                    },
+                }) if max_block_bytes == 16 * MIB
+            ),
+            "{refused:?}"
+        );
+    }
+    set_output(&world, exact_output(16 * MIB));
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
 }
 
 #[test]

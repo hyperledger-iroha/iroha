@@ -34,6 +34,8 @@ fn privacy_state_json_error(
 ) -> json::Error {
     use crate::privacy_state::{PrivacyPgcAccountStateRootErrorV1, PrivacyStateValidationErrorV1};
     match error {
+        PrivacyStateValidationErrorV1::ProofManagedAllocation(_)
+        | PrivacyStateValidationErrorV1::ProofManagedLayout => json::Error::AllocationFailed,
         PrivacyStateValidationErrorV1::PgcAccountRoot(
             PrivacyPgcAccountStateRootErrorV1::NamespaceEncoding(original),
         ) => json::Error::from_decode_resource(original.into_error()),
@@ -11542,13 +11544,6 @@ fn build_state(
                 execution_budget.clone(),
             ),
         )),
-        contract_query_ivm_cache: parking_lot::Mutex::new(IvmCache::with_prepared_contract_cache(
-            pipeline_cache_size,
-            PreparedContractCache::with_execution_budget(
-                pipeline_cache_size,
-                execution_budget.clone(),
-            ),
-        )),
         finality_prefix_checkpoints:
             crate::sumeragi::certified_chain::FinalityPrefixCheckpoints::new(),
         ivm_execution_budget: execution_budget.clone(),
@@ -14896,6 +14891,20 @@ mod privacy_root_refusal_tests {
                 .contains("Ironwood before its governed storage-schema transition"),
             "unexpected restore error: {error}"
         );
+    }
+
+    #[test]
+    fn privacy_restore_maps_proof_managed_scratch_refusal_to_allocator_error() {
+        let layout = std::alloc::Layout::new::<[u8; 17]>();
+        let (failure, refused) = crate::test_allocations::refuse_one_layout_during(layout, || {
+            Vec::<u8>::new().try_reserve_exact(layout.size())
+        });
+        assert!(refused);
+        let error =
+            privacy_state_json_error(PrivacyStateValidationErrorV1::ProofManagedAllocation(
+                iroha_allocation::AllocatorRefusal::from_vec_reserve(failure.unwrap_err(), layout),
+            ));
+        assert!(matches!(error, norito::json::Error::AllocationFailed));
     }
 
     #[test]

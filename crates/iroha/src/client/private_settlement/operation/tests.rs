@@ -89,8 +89,8 @@ fn prepared_with_expiry(
         statement.expiry_height = expiry_height;
         statement.pool_id = leg.pool_id;
         statement.asset_binding_commitment = leg.asset_binding_commitment;
-        statement.old_root = delta.old_root;
-        statement.new_root = delta.new_root;
+        statement.anchor_root = delta.anchor_root;
+        statement.anchor_epoch = delta.anchor_epoch;
         statement.nullifiers = delta.nullifiers.clone();
         statement.output_commitments = delta.output_commitments.clone();
         statement.encrypted_outputs = delta.encrypted_outputs.clone();
@@ -333,6 +333,46 @@ fn certified_instructions(
     let authenticated = verifier.verify(&proof).unwrap();
     let evidence = observation::evidence(authenticated.block(), 0).unwrap();
     (authenticated, evidence)
+}
+
+#[test]
+fn private_settlement_prepared_legs_reuse_only_immutable_material_bindings() {
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let direct = |legs: &[PrivateSettlementProvisionalLegMaterialV1]| {
+        private_settlement_manifest_with_availability_v1(
+            AvailabilityMaterials::Direct(legs),
+            &certificates,
+        )
+    };
+    let expected = direct(request.materials()).unwrap();
+    let resumed = request.clone();
+    for leg in resumed.materials() {
+        assert_eq!(
+            leg.availability_body.payload_digest,
+            leg.payload_digest().unwrap()
+        );
+    }
+    let mut corrupted = request.materials().to_vec();
+    corrupted[0].proof[0] ^= 1;
+    assert!(direct(&corrupted).is_err());
+    assert!(
+        PrivateSettlementRequest::new(
+            corrupted,
+            request.0.endpoints.clone(),
+            request.0.max_carrier_bytes,
+        )
+        .is_err()
+    );
+    assert_eq!(resumed.manifest_with(&certificates).unwrap(), expected);
+    let mut changed = certificates.clone();
+    changed[0].aggregate_signature[0] ^= 1;
+    assert!(resumed.manifest_with(&changed).is_err());
+    assert!(resumed.manifest_with(&certificates[1..]).is_err());
+    changed = certificates.clone();
+    changed.reverse();
+    assert!(resumed.manifest_with(&changed).is_err());
+    assert_eq!(resumed.manifest_with(&certificates).unwrap(), expected);
 }
 
 #[test]
@@ -1448,8 +1488,11 @@ fn promotion_uses_the_exact_direct_upload_body_for_every_member_of_each_leg() {
     let client = client_with_base_url(base_url());
     let (request, certificates) = prepared(&client);
     let materials = &request.0.materials;
-    let manifest =
-        private_settlement_manifest_with_availability_v1(materials, &certificates).unwrap();
+    let manifest = private_settlement_manifest_with_availability_v1(
+        AvailabilityMaterials::Direct(materials),
+        &certificates,
+    )
+    .unwrap();
     let expected: Vec<_> = materials
         .iter()
         .zip(&certificates)
@@ -1514,8 +1557,11 @@ fn a_direct_leg_upload_refuses_an_invalid_base_without_panicking() {
     let (request, certificates) = prepared(&client);
     let materials = &request.0.materials;
     let upload = PrivateSettlementLegUploadRequestV1 {
-        manifest: private_settlement_manifest_with_availability_v1(materials, &certificates)
-            .unwrap(),
+        manifest: private_settlement_manifest_with_availability_v1(
+            AvailabilityMaterials::Direct(materials),
+            &certificates,
+        )
+        .unwrap(),
         audit_policy: materials[1].audit_policy.clone(),
         committee_authority: materials[1].committee_authority.clone(),
         payload: materials[1].payload_with_certificate(certificates[1].clone()),

@@ -1328,12 +1328,12 @@ impl IVM {
     ///
     /// This funds the fixed image, dirty-leaf bitmaps and register Merkle backing.
     /// The first memory root or path request admits its leaf and node storage
-    /// from this same pool.
-    /// Root and nested frame initialization bitmaps are admitted before call
-    /// entry. Runtime templates, frame-vector growth, and host scratch still
-    /// require separate admission.
+    /// from this same pool. Runtime templates ([`Self::try_runtime_template`]),
+    /// frame initialization bitmaps, call-frame and return-stack growth and
+    /// explicitly attached access logs are admitted from it as well.
     /// Capacity refusal is an operational deferral and never consumes guest gas.
-    /// TODO: Extend one parent plan across those remaining allocation owners.
+    /// TODO: Host scratch (Core TLV copies, decoded values, ISI and query
+    /// containers) is bounded by committed limits but not yet admitted here.
     pub fn try_new_with_memory_budget(
         gas_limit: u64,
         budget: &AllocationBudget,
@@ -1359,6 +1359,14 @@ impl IVM {
         budget: &AllocationBudget,
     ) -> Result<Self, VMError> {
         Self::try_new_from_config_with_host(IvmConfig::adaptive(gas_limit), Some(budget), false)
+    }
+
+    /// Observe subsequent guest-memory reads and writes for tests or diagnostics.
+    ///
+    /// See [`Memory::attach_access_logs`]. The histories can grow with each
+    /// access, so observed runtimes cannot return to a production cache.
+    pub fn attach_access_logs(&mut self) {
+        self.memory.attach_access_logs();
     }
 
     /// Borrow the original allocation pool for host scratch associated with this VM.
@@ -2805,7 +2813,8 @@ impl IVM {
     /// removed before measuring idle storage. Failure means the caller must
     /// discard this runtime; it never changes a completed execution's outcome.
     pub fn try_retain_cache_allocations(&mut self) -> bool {
-        if self.contract_debug.is_some()
+        if self.memory.has_access_logs()
+            || self.contract_debug.is_some()
             || self.last_diagnostic.is_some()
             || !matches!(self.mem_log.allocated_bytes(), Ok(0))
             || !matches!(self.trace_log.allocated_bytes(), Ok(0))

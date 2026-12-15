@@ -1,15 +1,24 @@
-//! Reframe fields of the exact immutable V1 image checked by the portable reader.
+//! Reframe fields of the exact immutable V1 image checked by portable and native readers.
 
 use super::{FinalityReadError, collect_proposal, malformed, proposal_wire};
-use crate::block::{BlockResult, CommitCertificate, SignedBlock, decode_framed_signed_block};
+use crate::block::{
+    BlockResult, CommitCertificate, PreparedSignatureBlockError,
+    PreparedSignedBlockSignaturesDecode, ReservedSharedSignedBlock, SharedSignedBlock, SignedBlock,
+    decode_framed_signed_block,
+};
+use iroha_allocation::ChargedBuffer;
 use iroha_crypto::Hash;
+use iroha_sumeragi::preimage::TAG_PAY;
 use norito::{
     Error, NoritoSchema,
     core::{self, Encoder, SerializePayload},
 };
 
-/// Keep the decoded value and its exact source inseparable until all projections finish.
-pub(super) struct CheckedWire<'a> {
+/// A canonically decoded block bound to its complete immutable source until projection.
+///
+/// Only a strict decoder can construct this pair. Canonical encoding alone grants no
+/// authority over the source, signatures, certificate or execution result.
+pub struct CheckedWire<'a> {
     block: SignedBlock,
     wire: &'a [u8],
 }
@@ -20,12 +29,48 @@ impl<'a> CheckedWire<'a> {
         Ok(Self { block, wire })
     }
 
-    pub(super) fn block(&self) -> &SignedBlock {
+    /// Decode the full charged frame through the original prepared signature workspace.
+    /// Its final canonical comparison covers the versioned body's four fields, including
+    /// the certificate. The same borrow supplies any later wire projections.
+    ///
+    /// # Errors
+    /// Preserves the decoder's original source, custody, resource and canonical errors.
+    pub fn decode_prepared(
+        decoder: &mut PreparedSignedBlockSignaturesDecode,
+        input: &'a ChargedBuffer<u8>,
+    ) -> Result<Self, PreparedSignatureBlockError> {
+        let wire = input.as_slice();
+        let block = decoder.decode(
+            input,
+            core::SequenceSpan {
+                start: 0,
+                end: wire.len(),
+            },
+            norito::canonical_decode_limits(wire.len()),
+        )?;
+        Ok(Self { block, wire })
+    }
+
+    /// Borrow the original graph to check the selected header and height before delivery.
+    pub fn block(&self) -> &SignedBlock {
         &self.block
     }
 
-    pub(super) fn into_block(self) -> SignedBlock {
+    /// Release the source borrow and transfer the unchanged graph without projections.
+    pub fn into_block(self) -> SignedBlock {
         self.block
+    }
+
+    /// Move the original graph into its prepaid shell and project that same frame where
+    /// permitted. No second comparison or independent input can intervene.
+    pub fn into_measured(self, shell: ReservedSharedSignedBlock) -> MeasuredBlockWire {
+        let identities = MeasuredBlockWire::projectable(&self.block)
+            .then(|| MeasuredBlockWire::identities(self.wire))
+            .flatten();
+        MeasuredBlockWire {
+            block: shell.initialize(self.block),
+            identities,
+        }
     }
 
     pub(super) fn preserve_charges(&self) -> bool {
@@ -34,9 +79,8 @@ impl<'a> CheckedWire<'a> {
 
     // The strict decoder has checked the fixed V1 layout, including the complete original
     // header and every payload byte. Keep whole length-prefixed fields in their original order.
-    fn projection(&self, keep_result: bool) -> Result<Projection<'_>, Error> {
-        let payload = self
-            .wire
+    fn projection(wire: &[u8], keep_result: bool) -> Result<Projection<'_>, Error> {
+        let payload = wire
             .get(1 + core::Header::SIZE..)
             .ok_or(Error::LengthMismatch)?;
         let mut end = 0;
@@ -61,7 +105,7 @@ impl<'a> CheckedWire<'a> {
         if self.preserve_charges() {
             return self.block.executed_block_wire_identity();
         }
-        SignedBlock::hash_executed_projection(&self.projection(true)?)
+        SignedBlock::hash_executed_projection(&Self::projection(self.wire, true)?)
     }
 
     pub(super) fn proposal(&self) -> Result<Vec<u8>, FinalityReadError> {
@@ -69,7 +113,7 @@ impl<'a> CheckedWire<'a> {
         if self.preserve_charges() || self.block.lane_merge().is_some() {
             return proposal_wire(&self.block);
         }
-        let proposal = self.projection(false).map_err(malformed)?;
+        let proposal = Self::projection(self.wire, false).map_err(malformed)?;
         let payload_len = {
             let _layout = core::DecodeFlagsGuard::enter(core::default_encode_flags());
             core::encoded_payload_len(&proposal).map_err(malformed)?
@@ -91,6 +135,120 @@ impl<'a> CheckedWire<'a> {
     }
 }
 
+/// A native receipt reader's immutable block and optional canonical wire measurements.
+///
+/// Both identities belong to this exact graph. Neither proves certificate validity or
+/// finality. The reader must still authenticate the original source and check both digests.
+#[derive(Clone)]
+pub struct MeasuredBlockWire {
+    block: SharedSignedBlock,
+    identities: Option<Identities>,
+}
+
+#[derive(Clone)]
+struct Identities {
+    proposal: (usize, Hash),
+    executed: (u64, Hash),
+}
+
+impl From<SharedSignedBlock> for MeasuredBlockWire {
+    fn from(block: SharedSignedBlock) -> Self {
+        Self {
+            block,
+            identities: None,
+        }
+    }
+}
+
+impl MeasuredBlockWire {
+    /// Strictly decode into the reader's prepaid shell and measure the same original
+    /// frame before releasing its backing. The decoder already checked every byte.
+    ///
+    /// # Errors
+    /// Preserves the original canonical decoder refusal or malformed input error.
+    pub fn decode(
+        shell: ReservedSharedSignedBlock,
+        wire: &[u8],
+    ) -> Result<Self, core::DecodeAttemptError> {
+        Ok(CheckedWire::decode(wire)?.into_measured(shell))
+    }
+
+    /// Measure a separately acquired immutable block only if the complete frame,
+    /// including its certificate, matches. Otherwise use the ordinary graph path.
+    pub fn measure(block: SharedSignedBlock, wire: &[u8]) -> Self {
+        if !Self::projectable(&block)
+            || !wire
+                .strip_prefix(&[SignedBlock::WIRE_VERSION])
+                .is_some_and(|frame| {
+                    norito::verify_exact_canonical_frame(block.as_ref(), frame).is_ok()
+                })
+        {
+            return block.into();
+        }
+        Self {
+            block,
+            identities: Self::identities(wire),
+        }
+    }
+
+    fn projectable(block: &SignedBlock) -> bool {
+        block.lane_merge().is_none()
+            && block.commit_certificate().is_some()
+            && !core::decode_limits_active()
+            && !core::encode_work_accounting_active()
+    }
+
+    fn identities(wire: &[u8]) -> Option<Identities> {
+        let proposal = CheckedWire::projection(wire, false).ok()?;
+        let executed = CheckedWire::projection(wire, true).ok()?;
+        let (len, hash) =
+            SignedBlock::hash_block_projection(&proposal, core::max_archive_len(), TAG_PAY).ok()?;
+        Some(Identities {
+            proposal: (usize::try_from(len).ok()?, hash),
+            executed: SignedBlock::hash_executed_projection(&executed).ok()?,
+        })
+    }
+
+    /// Borrow the original allocation, retaining its exact custody and charges.
+    pub fn block(&self) -> &SharedSignedBlock {
+        &self.block
+    }
+
+    /// Return the original handle without retaining any wire measurement.
+    pub fn into_block(self) -> SharedSignedBlock {
+        self.block
+    }
+
+    // Scopes and the process archive ceiling can change between measurement and
+    // either use. Near the limit let the ordinary encoder check its exact payload.
+    fn reusable(&self) -> Option<&Identities> {
+        let ids = self.identities.as_ref()?;
+        if core::decode_limits_active()
+            || core::encode_work_accounting_active()
+            || ids.executed.0 > core::max_archive_len()
+        {
+            return None;
+        }
+        Some(ids)
+    }
+
+    /// Original proposal length and Sumeragi domain-separated payload hash, if measured.
+    pub fn proposal_identity(&self) -> Option<(usize, Hash)> {
+        self.reusable().map(|ids| ids.proposal)
+    }
+
+    /// Length and hash of the canonical certificate-free execution.
+    ///
+    /// # Errors
+    /// Preserves the ordinary encoder refusal under active limits or accounting.
+    pub fn executed_identity(&self) -> Result<(u64, Hash), Error> {
+        match self.reusable() {
+            Some(ids) => Ok(ids.executed),
+            None => self.block.executed_block_wire_identity(),
+        }
+    }
+}
+
 // Norito supplies both absent fields and regenerates the length, checksum and frame header.
 // The result and certificate values are never allocated.
 struct Projection<'a> {
@@ -105,6 +263,10 @@ impl NoritoSchema for Projection<'_> {
 
     fn frame_name() -> String {
         SignedBlock::frame_name()
+    }
+
+    fn static_frame_name() -> Option<&'static str> {
+        SignedBlock::static_frame_name()
     }
 }
 
@@ -122,6 +284,196 @@ impl SerializePayload for Projection<'_> {
 mod tests {
     use super::*;
     use crate::block::output_test_support as fixture;
+
+    fn shared(block: SignedBlock) -> SharedSignedBlock {
+        let budget =
+            iroha_allocation::AllocationBudget::new(SharedSignedBlock::allocation_layout().size());
+        SharedSignedBlock::try_new(block, &budget).unwrap()
+    }
+
+    #[test]
+    fn native_measurements_bind_both_identities_to_the_original_allocation() {
+        for count in [0, 1, 3, 32] {
+            let mut block = fixture::proposal(count);
+            let proposal = block.encode_wire().unwrap();
+            fixture::install_network(&mut block, vec![Ok(Vec::new()); count]).unwrap();
+            block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+                vec![1; 127],
+                vec![2; 128],
+                vec![3; 16383],
+                vec![4; 16384],
+            )));
+            let wire = block.encode_wire().unwrap();
+            let original = shared(block);
+            let measured = MeasuredBlockWire::measure(original.clone(), &wire);
+            let pool = iroha_allocation::AllocationBudget::new(
+                SharedSignedBlock::allocation_layout().size(),
+            );
+            let decode = |bytes: &[u8]| {
+                MeasuredBlockWire::decode(SharedSignedBlock::reserve(&pool).unwrap(), bytes)
+            };
+            let refusal = norito::with_decode_limits_scope(
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+                || decode(&wire).err().expect("allocation limit"),
+            );
+            assert_eq!(refusal.kind(), core::DecodeAttemptErrorKind::EnclosingLimit);
+            assert_eq!(pool.reserved_bytes(), 0);
+            let uncertified = decode(&proposal).unwrap();
+            assert!(uncertified.proposal_identity().is_none());
+            drop(uncertified);
+            let decoded = decode(&wire).unwrap();
+            assert_eq!(decoded.block(), &original);
+            assert_eq!(decoded.proposal_identity(), measured.proposal_identity());
+            assert_eq!(
+                decoded.executed_identity().unwrap(),
+                measured.executed_identity().unwrap()
+            );
+            drop(decoded);
+            assert!(decode(&wire[..wire.len() - 1]).is_err());
+            assert_eq!(pool.reserved_bytes(), 0);
+            let expected = Hash::new([TAG_PAY, &proposal].concat());
+            assert_eq!(
+                measured.proposal_identity(),
+                Some((proposal.len(), expected))
+            );
+            assert_eq!(
+                measured.executed_identity().unwrap(),
+                original.executed_block_wire_identity().unwrap()
+            );
+            assert!(SharedSignedBlock::ptr_eq(measured.block(), &original));
+            assert!(SharedSignedBlock::ptr_eq(&measured.into_block(), &original));
+
+            let mut changed = (*original).clone();
+            changed.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+                vec![9; 127],
+                vec![2; 128],
+                vec![3; 16383],
+                vec![4; 16384],
+            )));
+            assert_eq!(changed.hash(), original.hash());
+            let other = changed.encode_wire().unwrap();
+            let mut wrong_version = wire.clone();
+            wrong_version[0] ^= 1;
+            for mismatch in [&other[..], &wrong_version, &wire[..wire.len() - 1]] {
+                let ordinary = MeasuredBlockWire::measure(original.clone(), mismatch);
+                assert!(ordinary.identities.is_none());
+                assert_eq!(
+                    ordinary.executed_identity().unwrap(),
+                    original.executed_block_wire_identity().unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_measurements_require_the_same_complete_charged_frame() {
+        let mut block = fixture::proposal(3);
+        let proposal = block.encode_wire().unwrap();
+        fixture::install_network(&mut block, vec![Ok(Vec::new()); 3]).unwrap();
+        block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4],
+        )));
+        let wire = block.encode_wire().unwrap();
+        let pool = iroha_allocation::AllocationBudget::new(1024 * 1024);
+        let mut source = ChargedBuffer::new(wire.len(), &pool).unwrap();
+        source.append(&wire).unwrap();
+        let mut decoder = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
+        let shell = SharedSignedBlock::reserve(&pool).unwrap();
+        let checked = CheckedWire::decode_prepared(&mut decoder, &source).unwrap();
+        assert_eq!(checked.block(), &block);
+        let measured = checked.into_measured(shell);
+        assert!(measured.block().belongs_to(&pool));
+        assert!(
+            decoder
+                .retains_signature_custody(&source, measured.block())
+                .unwrap()
+        );
+        assert!(CommitCertificate::ptr_eq(
+            decoder.retained_certificate(&source).unwrap().unwrap(),
+            measured.block().commit_certificate().unwrap(),
+        ));
+        assert_eq!(
+            measured.proposal_identity(),
+            Some((proposal.len(), Hash::new([TAG_PAY, &proposal].concat())))
+        );
+        assert_eq!(
+            measured.executed_identity().unwrap(),
+            block.executed_block_wire_identity().unwrap()
+        );
+
+        // Projection may not bypass an enclosing scope, even if decode was unrestricted.
+        let checked = CheckedWire::decode_prepared(&mut decoder, &source).unwrap();
+        let scoped =
+            norito::with_decode_limits_scope(norito::canonical_decode_limits(wire.len()), || {
+                checked.into_measured(SharedSignedBlock::reserve(&pool).unwrap())
+            });
+        assert!(scoped.identities.is_none());
+        assert_eq!(scoped.block(), measured.block());
+
+        let mut other = ChargedBuffer::new(wire.len(), &pool).unwrap();
+        other.append(&wire).unwrap();
+        assert!(matches!(
+            CheckedWire::decode_prepared(&mut decoder, &other),
+            Err(PreparedSignatureBlockError::SourceChanged)
+        ));
+        source.as_mut_slice()[wire.len() - 1] ^= 1;
+        assert!(matches!(
+            CheckedWire::decode_prepared(&mut decoder, &source),
+            Err(PreparedSignatureBlockError::SourceChanged)
+        ));
+        let mut fresh = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
+        assert!(CheckedWire::decode_prepared(&mut fresh, &source).is_err());
+        assert_eq!(measured.block().encode_wire().unwrap(), wire);
+    }
+
+    #[test]
+    fn native_measurements_respect_scopes_at_both_measurement_and_use() {
+        let mut block = fixture::proposal(3);
+        fixture::install_network(&mut block, vec![Ok(Vec::new()); 3]).unwrap();
+        block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4],
+        )));
+        let wire = block.encode_wire().unwrap();
+        let block = shared(block);
+        let measured = MeasuredBlockWire::measure(block.clone(), &wire);
+        assert!(measured.proposal_identity().is_some());
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(wire.len()), || {
+            assert!(
+                MeasuredBlockWire::measure(block.clone(), &wire)
+                    .identities
+                    .is_none()
+            );
+            assert!(measured.proposal_identity().is_none());
+        });
+        let limits = core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: 0,
+            max_operations: usize::MAX,
+            max_depth: usize::MAX,
+        };
+        let attempt = core::with_bounded_encode_work(limits, || {
+            assert!(
+                MeasuredBlockWire::measure(block.clone(), &wire)
+                    .identities
+                    .is_none()
+            );
+            assert!(measured.proposal_identity().is_none());
+            measured.executed_identity()
+        });
+        assert!(matches!(
+            attempt,
+            Err(core::BoundedEncodeWorkError::Refused(
+                core::EncodeWorkRefusal::ByteVisits
+            ))
+        ));
+        assert!(measured.proposal_identity().is_some());
+    }
 
     #[test]
     fn projections_match_owned_frames_and_refuse_changed_sources() {
@@ -183,6 +535,19 @@ mod tests {
         assert_eq!(
             checked.executed_identity().unwrap(),
             expanded.executed_block_wire_identity().unwrap()
+        );
+        let mut merged = expanded;
+        merged.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4],
+        )));
+        let wire = merged.encode_wire().unwrap();
+        assert!(
+            MeasuredBlockWire::measure(shared(merged), &wire)
+                .identities
+                .is_none()
         );
     }
 

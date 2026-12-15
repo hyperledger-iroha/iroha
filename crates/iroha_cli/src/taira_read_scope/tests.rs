@@ -3,7 +3,12 @@
 use super::*;
 use clap::Parser as _;
 use iroha_crypto::{Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair};
-use iroha_data_model::runtime::lifecycle::SelectionTransitionV1;
+use iroha_data_model::runtime::{
+    definition::{DefinitionDescriptorV1, DefinitionId},
+    lifecycle::{RootScopeV1, SelectionTransitionV1},
+    taira_read_scope::{KEYED_PREDECESSOR, SCOPED_PERMISSION, SCOPED_SUCCESSOR},
+};
+use std::collections::BTreeMap;
 use tempfile::TempDir;
 
 struct Fixture {
@@ -18,34 +23,42 @@ fn network(seed: u8) -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([seed; 32])))
 }
 
-/// Reconstruct R's keyed selection from the release definitions independently of the pinned id.
-fn keyed_selection() -> RootSelectionV1 {
+/// Expected successor after the candidate's permission-only transition.
+pub(crate) const CANDIDATE_SCOPED: &str =
+    "bfc1fdc017bfb6cc08b16ea6aeb4fc4b3662ddcc33b4d04711e4a59eb79c8ee5";
+
+/// Derive the candidate from published definitions, independently of the
+/// deployment-specific read-scope authority. The Parliament tests share this root.
+pub(crate) fn candidate_keyed(
+    network: NetworkId,
+) -> (
+    RootSelectionV1,
+    BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) {
     use iroha_core::runtime::{
         ironwood::{taira_repaired_chain, taira_time_ironwood_change_set},
         keyed_state::next_change_set,
     };
-    let network = network(1);
     let (repaired, mut published) = taira_repaired_chain(network).unwrap();
     let activated = taira_time_ironwood_change_set(network, 2, [1; 32], &repaired, &published)
         .unwrap()
         .apply(&repaired, &published)
         .unwrap();
     published.extend(activated.published);
-    let catalog = iroha_core::runtime::release_catalog().unwrap();
-    let adoption = next_change_set(network, &catalog.baseline, &published, 3, [1; 32]).unwrap();
-    let [SelectionTransitionV1::SetKernel(kernel)] = adoption.transitions.as_slice() else {
-        panic!("expected R's kernel")
-    };
-    let mut predecessor = activated.selection;
-    predecessor.kernel = *kernel;
-    for descriptor in adoption.publish {
-        published.insert(descriptor.id().unwrap(), descriptor);
+    let mut selection = activated.selection;
+    for height in [3, 4] {
+        let applied = next_change_set(network, &selection, &published, height, [1; 32])
+            .unwrap()
+            .apply(&selection, &published)
+            .unwrap();
+        published.extend(applied.published);
+        selection = applied.selection;
     }
-    next_change_set(network, &predecessor, &published, 4, [1; 32])
-        .unwrap()
-        .apply(&predecessor, &published)
-        .unwrap()
-        .selection
+    assert_eq!(
+        selection.id().unwrap().to_string(),
+        "17e1b8a87b04f00302fbbfc9178cf17c5a03cda19df8a42c3c037bc47c99fa13",
+    );
+    (selection, published)
 }
 
 fn pinned(directory: &TempDir, name: &str, selection: &RootSelectionV1) -> (PathBuf, [u8; 32]) {
@@ -87,21 +100,24 @@ fn fixture() -> Fixture {
     let roster_bytes = norito::json::to_vec(&roster).expect("roster JSON");
     let roster_path = directory.path().join("roster.json");
     write_new(&roster_path, &roster_bytes).expect("roster file");
-    let args = draft_change_set_args(&directory, "selection.json", &keyed_selection());
-    let change_set_path = args.output.clone();
-    let mut printed = Vec::new();
-    Command::DraftChangeSet(args)
-        .execute(0, &mut printed)
-        .expect("exact change set");
-    assert!(
-        String::from_utf8(printed)
-            .expect("text")
-            .starts_with("predecessor=fdda49f6")
-    );
-    let change_set_bytes = fs_read(&change_set_path);
+    // Exercise the certificate codec and four-seat custody on an isolated test
+    // network. Keep both exact authorization IDs independent of the candidate.
+    let change = ChangeSetV1 {
+        network: network(1),
+        root: RootScopeV1::Universal,
+        predecessor: KEYED_PREDECESSOR,
+        successor: SCOPED_SUCCESSOR,
+        effective_height: 100,
+        publish: vec![iroha_core::runtime::state_scope_permission::descriptor()],
+        transitions: vec![SelectionTransitionV1::Activate(SCOPED_PERMISSION)],
+        qualification: [0x27; 32],
+    };
+    let change_set_bytes = norito::json::to_vec(&change).expect("change-set JSON");
+    let change_set_path = directory.path().join("read-scope.change-set.json");
+    write_new(&change_set_path, &change_set_bytes).expect("change set");
     let now_ms = 1_000_000;
     let context = ContextArgs {
-        chain_id: ChainId::from("fc56984b-2be7-431d-840e-21514d1883f0"),
+        chain_id: ChainId::from("read-scope-fixture"),
         network_id: network(1),
         operation_id_hex: [0x43; 32],
         notice_blocks: 64,
@@ -156,24 +172,43 @@ fn shares(fixture: &Fixture, draft: &TairaReadScopePlanV1) -> Vec<ReadScopeSigna
 }
 
 #[test]
-fn the_draft_publishes_and_activates_only_the_permission_after_cutover() {
+fn the_candidate_permission_cutover_does_not_authorize_the_taira_certificate() {
+    use iroha_core::runtime::state_scope_permission::activation;
+
     let directory = tempfile::tempdir().unwrap();
-    let predecessor = keyed_selection();
-    let drafted = draft_change_set_args(&directory, "keyed", &predecessor)
-        .change_set()
-        .unwrap();
+    let (predecessor, published) = candidate_keyed(network(1));
+    let drafted = activation(&predecessor, &published, network(1), 100, [0x27; 32]).unwrap();
     let descriptor = iroha_core::runtime::state_scope_permission::descriptor();
     let id = descriptor.id().unwrap();
     assert_eq!(drafted.publish, [descriptor]);
     assert_eq!(drafted.transitions, [SelectionTransitionV1::Activate(id)]);
-    assert_eq!(
-        drafted.predecessor,
-        iroha_data_model::runtime::taira_read_scope::KEYED_PREDECESSOR
-    );
+    assert_eq!(drafted.predecessor, predecessor.id().unwrap());
+    assert_eq!(drafted.successor.to_string(), CANDIDATE_SCOPED);
+    assert_ne!(drafted.predecessor, KEYED_PREDECESSOR);
+    assert_ne!(drafted.successor, SCOPED_SUCCESSOR);
+
+    let args = draft_change_set_args(&directory, "keyed", &predecessor);
+    let path = args.output.clone();
+    let mut printed = Vec::new();
+    let error = Command::DraftChangeSet(args)
+        .execute(0, &mut printed)
+        .unwrap_err();
+    assert!(error.to_string().contains("requires the exact selection"));
+    assert!(printed.is_empty());
+    assert!(!path.exists());
+
+    let fixture = fixture();
+    let mut plan = prepare(&fixture.context, &fixture.roster, fixture.now_ms).unwrap();
+    plan.change_set = drafted.clone();
+    assert!(plan.validate().is_err());
+    plan.change_set.successor = SCOPED_SUCCESSOR;
+    assert!(plan.validate().is_err());
+
     let mut successor = predecessor;
     successor.active.push(id);
     successor.active.sort_unstable();
     assert_eq!(drafted.successor, successor.id().unwrap());
+    assert!(activation(&successor, &published, network(1), 101, [1; 32]).is_err());
     assert!(
         draft_change_set_args(&directory, "again", &successor)
             .change_set()

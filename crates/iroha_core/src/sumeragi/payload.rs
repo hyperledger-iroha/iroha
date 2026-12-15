@@ -31,8 +31,15 @@ use iroha_data_model::{
 };
 use iroha_model_base::topology::LaneId;
 
-/// How many queued transactions one build inspects at most.
-pub const MAX_QUEUE_SCAN: NonZeroUsize = NonZeroUsize::new(4096).expect("non-zero");
+/// Hard bound on the FIFO window and on the lease retained by one proposal.
+pub const MAX_QUEUE_SCAN: NonZeroUsize = NonZeroUsize::new(32_768).expect("non-zero");
+
+/// Preserve the small-block lookahead for deferred or differently routed inputs.
+/// Grow only for a proposal that can actually use more slots. The scan is local
+/// packing policy and never limits validation of a received block.
+pub(super) fn queue_scan_limit(slots: usize) -> NonZeroUsize {
+    NonZeroUsize::new(slots.clamp(4_096, MAX_QUEUE_SCAN.get())).expect("positive window")
+}
 
 /// Largest framed transaction a proposer of the committed chain can select for a transaction
 /// routed to `lane`: the committed transaction cap, bounded by the selection budget of the
@@ -264,7 +271,8 @@ pub fn assemble(
 pub struct MergeProposal {
     /// The merged ranges, lanes ascending.
     pub merges: Vec<SumeragiLaneMerge>,
-    /// Transactions of the fresh merged blocks (the block capacity they reserve).
+    /// Input slots the fresh merged blocks reserve (`lanes::merge::MergeBudget`): each takes
+    /// its transactions or its executed bytes in slots, whichever is larger.
     pub transactions: usize,
     /// One millisecond after the latest creation time among those transactions.
     pub time_floor_ms: u64,
@@ -863,7 +871,8 @@ pub(super) fn select_with_input_limit(
         .min(fastpq_inputs)
         .min(input_limit)
         .saturating_sub(merges.transactions);
-    let Some(pending) = queue.bounded_pending_inputs(view, MAX_QUEUE_SCAN) else {
+    let Some(pending) = queue.bounded_pending_inputs(view, queue_scan_limit(max_transactions))
+    else {
         return Ok(Vec::new());
     };
     // The global chain sequences lane 0; transactions routed to a lane reach it through that

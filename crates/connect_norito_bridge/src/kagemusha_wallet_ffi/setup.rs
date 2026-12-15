@@ -732,14 +732,16 @@ mod tests {
             request(&zero, 52, 0, 0, [&[]; 3]),
             Ok(Setup::EpochStatus)
         ));
-        assert_eq!(bounds(53).unwrap(), [262_144, 0, 0]);
+        let cap = iroha_data_model::sumeragi_finality::MAX_COMMIT_CERTIFICATE_BYTES_V1;
+        assert_eq!(bounds(53).unwrap(), [cap, 0, 0]);
         for epoch in [0, u128::from(u64::MAX)] {
             assert!(matches!(request(&zero, 53, epoch, 0, [&[7], &[], &[]]),
                 Ok(Setup::EpochBoundary { epoch: selected, original }) if u128::from(selected) == epoch && original == [7]));
         }
         assert!(request(&zero, 53, u128::from(u64::MAX) + 1, 0, [&[7], &[], &[]]).is_err());
         assert!(request(&zero, 53, 0, 0, [&[]; 3]).is_err());
-        assert!(request(&zero, 53, 0, 0, [&vec![1; 262_145], &[], &[]]).is_err());
+        assert!(request(&zero, 53, 0, 0, [&vec![1; cap], &[], &[]]).is_ok());
+        assert!(request(&zero, 53, 0, 0, [&vec![1; cap + 1], &[], &[]]).is_err());
         for selector in [52, 53] {
             let first: &[u8] = if selector == 53 { &[1] } else { &[] };
             assert!(request(&[1; 32], selector, 0, 0, [first, &[], &[]]).is_err());
@@ -1081,9 +1083,10 @@ mod tests {
             assert!(request(&zero, selector, 0, 0, [&vec![0; 65_537], second, &[]]).is_err());
         }
         assert!(request(&zero, 36, 0, 0, [&[1], &[], &[]]).is_err());
-        assert_eq!(bounds(36).unwrap(), [65_536, 1_327_104, 0]);
-        assert!(request(&zero, 36, 0, 0, [&[1], &vec![0; 1_327_104], &[]]).is_ok());
-        assert!(request(&zero, 36, 0, 0, [&[1], &vec![0; 1_327_105], &[]]).is_err());
+        let cap = KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1;
+        assert_eq!(bounds(36).unwrap(), [65_536, cap, 0]);
+        assert!(request(&zero, 36, 0, 0, [&[1], &vec![0; cap], &[]]).is_ok());
+        assert!(request(&zero, 36, 0, 0, [&[1], &vec![0; cap + 1], &[]]).is_err());
         for selector in [37, 46] {
             assert!(request(&zero, selector, 0, 0, [&[1], &[2], &[]]).is_err());
         }
@@ -1198,7 +1201,8 @@ mod tests {
         assert!(request(&zero, 33, 1, 0, [&[1], &[2], &[]]).is_err());
         assert!(request(&zero, 33, 0, 1, [&[1], &[2], &[]]).is_err());
         assert!(request(&zero, 33, 0, 0, [&vec![1; 16_385], &[2], &[]]).is_err());
-        assert_eq!(bounds(34).unwrap(), [16_384, 65_536, 1_327_104]);
+        let cap = KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1;
+        assert_eq!(bounds(34).unwrap(), [16_384, 65_536, cap]);
         assert!(matches!(
             request(&zero, 34, 0, 0, [&[1], &[2], &[3]]).unwrap(),
             Setup::UnloadFinality { claim, signed, finality }
@@ -1212,7 +1216,8 @@ mod tests {
             assert!(request(&zero, 34, 0, 0, originals).is_err());
         }
         assert!(request(&id, 34, 0, 0, [&[1], &[2], &[3]]).is_err());
-        assert!(request(&zero, 34, 0, 0, [&[1], &[2], &vec![3; 1_327_105]]).is_err());
+        assert!(request(&zero, 34, 0, 0, [&[1], &[2], &vec![3; cap]]).is_ok());
+        assert!(request(&zero, 34, 0, 0, [&[1], &[2], &vec![3; cap + 1]]).is_err());
     }
     #[test]
     fn malformed_time_response_retires_only_its_owned_exchange_before_decoding() {

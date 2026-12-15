@@ -85,7 +85,8 @@ fn read_rows_reserve_before_allocating_and_free_before_original_and_retention_re
     BUDGET
         .set(budget.clone())
         .expect("one read allocator observer");
-    let vm = ivm::IVM::try_new_with_memory_budget(257, &budget).unwrap();
+    let mut vm = ivm::IVM::try_new_with_memory_budget(257, &budget).unwrap();
+    vm.attach_access_logs();
     let base = budget.reserved_bytes();
     let gas = vm.remaining_gas();
     let mut output = [0xa5; 2];

@@ -120,8 +120,9 @@ pub const ADDITIONS: &[Addition] = &[
 /// It rebinds nothing: the three ordinary `AtomicPrivateSettlementV1` carriers keep their
 /// handlers and cannot act on a priced bundle. Priced and ordinary settlements share the
 /// baseline note tables (`world.private_settlement_*`), which the baseline already installs.
-/// Until a change set activates it the five instructions stay inactive, the four tables stay
-/// empty and out of snapshots, and restore validates the ordinary state exactly as before.
+/// A new global root may explicitly select it at signed genesis. Otherwise the instructions
+/// remain inactive and the tables stay empty and outside snapshots until a governed change
+/// set activates the module.
 ///
 /// TODO: compose this addition with the selected service families (runtime lifecycle,
 /// deferred consent, native captures, child administration, generic carriers) so that a root

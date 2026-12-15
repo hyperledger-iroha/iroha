@@ -129,6 +129,29 @@ pub(super) fn canonical_preimage_once(
     attempt
 }
 
+/// Domain of the configured lane projection shared by the Nexus and manifest State cells.
+pub(crate) const CONFIGURED_LANE_CATALOG_DOMAIN_V1: &[u8] =
+    b"iroha:nexus:configured-lane-catalog:v1\0";
+
+/// Hash exactly the lane projection signed by the Nexus consensus policy.
+/// This excludes operator annotations and resolves implicit shard identifiers.
+pub(crate) fn lane_catalog_policy_hash(
+    lane_count: u32,
+    lanes: &[iroha_data_model::nexus::LaneConfig],
+) -> Result<[u8; 32], norito::Error> {
+    use super::policy_borrowed::{Seq, hash_payload, record};
+
+    hash_payload(
+        CONFIGURED_LANE_CATALOG_DOMAIN_V1,
+        &record!(
+            lane_count,
+            Seq(lanes
+                .iter()
+                .map(iroha_data_model::nexus::LaneConfig::borrowed_consensus_projection))
+        ),
+    )
+}
+
 /// Complete borrowed policy selected from the original runtime and parameter pair.
 pub(super) struct BorrowedNexusPolicy<'a> {
     nexus: &'a Nexus,
@@ -148,7 +171,6 @@ impl<'a> BorrowedNexusPolicy<'a> {
         compliance_digest: Option<[u8; 32]>,
         manifest_digest: Option<[u8; 32]>,
     ) -> Result<Self, norito::Error> {
-        use super::policy_borrowed::{Seq, hash_payload, record};
         if nexus.compliance.enabled && compliance_digest.is_none() {
             return Err(norito::Error::Message(
                 "enabled compliance has no captured policy identity".into(),
@@ -182,16 +204,8 @@ impl<'a> BorrowedNexusPolicy<'a> {
                 "configured data spaces are not in canonical order".into(),
             ));
         }
-        let configured_lane_catalog_hash = hash_payload(
-            b"iroha:nexus:configured-lane-catalog:v1\0",
-            &record!(
-                catalog.lane_count().get(),
-                Seq(catalog
-                    .lanes()
-                    .iter()
-                    .map(iroha_data_model::nexus::LaneConfig::borrowed_consensus_projection))
-            ),
-        )?;
+        let configured_lane_catalog_hash =
+            lane_catalog_policy_hash(catalog.lane_count().get(), catalog.lanes())?;
         Ok(Self {
             nexus,
             runtime,

@@ -27,6 +27,7 @@ from iroha_petal import (
     FIELD_DATA,
     FIELD_LANES,
     FINDER_CENTERS,
+    AssemblerLimits,
     Beacon,
     DecodeError,
     DecodeErrorKind,
@@ -66,10 +67,13 @@ from iroha_petal.decode import (
     _neighbourhoods,
     _projector,
     _read_field_at,
+    _read_fields,
     _read_sectors,
     _reference_levels,
     _refine_inferred_corner,
     _ring_brightness,
+    _separation_quality,
+    _spill_kernels,
     _two_means,
 )
 from iroha_petal.layout import BAND_OFFSETS, cell_band_slot
@@ -259,6 +263,14 @@ class DecodeTest(unittest.TestCase):
         decoded = decode_frame(rotated)
         self.assertIsNone(decoded.d)
         self.assertEqual(decoded.rotation, 1)
+        self.assertEqual(decoded.beacon().meta, encoder(decode_test_payload(), KIND).meta)
+        assembler = StreamAssembler(AssemblerLimits(max_pending_atoms=0))
+        decoded.feed(assembler)
+        self.assertEqual(assembler.progress().atoms_received, 19)
+        reflected = decode_frame(rotated.mirrored())
+        self.assertTrue(reflected.mirrored)
+        self.assertIsNone(reflected.d)
+        self.assertEqual(reflected.beacon(), decoded.beacon())
         for result, expected in zip(decoded.fields, lane_data(9).fields):
             self.assertEqual(result.data if result else None, expected)
 
@@ -397,7 +409,7 @@ class DecodeTest(unittest.TestCase):
         for frame in range(stream.systematic_frames()):
             decoded = decode_frame(setup(frame))
             packets = decoded.atom_packets()
-            self.assertEqual(sum(len(p.atoms) for p in packets), 20 if frame % 4 == 0 else 21)
+            self.assertEqual(sum(len(p.atoms) for p in packets), 19 if frame % 4 == 0 else 20)
             decoded.feed(assembler)
         completed = assembler.take_completed()
         self.assertIsNotNone(completed)
@@ -598,6 +610,27 @@ class FieldReadTest(unittest.TestCase):
         scaled = _local_levels([0.25 * v + 3.0 for v in levels])
         for cell in (0, 9, 1234, 3000):
             self.assertAlmostEqual(scaled[cell], local[cell], places=9)
+
+    def test_neighbour_spill_is_removed_only_for_unread_sectors(self) -> None:
+        self.assertEqual(_separation_quality([2.0, 4.0] * 5), 10.0)
+        self.assertEqual(_separation_quality([1.0] * 10), 0.0)
+        data = lane_data(5)
+        bits = [0.0] * FIELD_CELLS
+        for sector, lane in enumerate(FIELD_LANES):
+            word = encode_lane(lane, data.fields[sector])
+            for i, cell in enumerate(sector_cells(sector)[:840]):
+                bits[cell] = float((word[i // 8] >> (7 - i % 8)) & 1)
+        levels = []
+        for cell, (terms, weight) in enumerate(_spill_kernels()):
+            self.assertTrue(all(other != cell and w > 0 for other, w in terms))
+            spill = sum(bits[other] * w for other, w in terms)
+            levels.append(bits[cell] + 1.3 * spill / weight)
+        self.assertEqual(field_letters(_read_sectors(levels, _NOT_SKIPPED)[0]), "")
+        self.assertEqual(field_letters(_read_sectors(_local_levels(levels), _NOT_SKIPPED)[0]), "")
+        results, _ = _read_fields(levels, (False, True, False, False))
+        self.assertEqual(field_letters(results), "023")
+        for sector in (0, 2, 3):
+            self.assertEqual(results[sector].data, data.fields[sector])
 
     def test_a_shadow_band_is_read_through_the_local_read(self) -> None:
         # a band across the middle of the code in deep shadow: the finder levels cannot

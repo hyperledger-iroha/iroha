@@ -27,9 +27,11 @@ pub mod auditor;
 pub mod availability;
 pub mod carrier;
 pub mod committee;
+pub mod coordinator;
 pub mod planner;
 pub mod protocol;
 pub mod recovery;
+pub mod transport;
 
 #[cfg(test)]
 pub(crate) mod apx1_tests;

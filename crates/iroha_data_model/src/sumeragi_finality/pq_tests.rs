@@ -43,6 +43,26 @@ fn selected(
 }
 
 #[test]
+fn native_pq_finality_requires_an_ml_dsa_signed_genesis() {
+    let keys = signers(11, 4);
+    let chain = "native-pq-genesis";
+    let pq = NativeFinalityFixture::start_pq(chain);
+    let mut verifier = selected(&pq, &keys).unwrap();
+    verifier.verify_genesis(pq.genesis_proof()).unwrap();
+    assert!(verifier.native_is_mldsa());
+
+    // Keep the identical native validator keys and valid proofs of possession.
+    // A well-formed classical genesis cannot bootstrap this release profile.
+    let classical =
+        NativeFinalityFixture::start_with_suite(chain, 1, Algorithm::MlDsa, Algorithm::Ed25519);
+    assert_eq!(
+        pq.genesis_proof().committee,
+        classical.genesis_proof().committee
+    );
+    assert!(selected(&classical, &keys).is_err());
+}
+
+#[test]
 fn selected_global_genesis_and_exact_initial_assignment_are_mandatory() {
     let fixture = NativeFinalityFixture::new();
     let keys = signers(11, 4);

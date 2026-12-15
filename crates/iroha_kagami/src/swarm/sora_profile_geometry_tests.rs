@@ -25,6 +25,7 @@ fn execution_policy(
     )
     .expect("fixture Nexus policy");
     actual::execution_policy_digest_v1(
+        &config.common.chain,
         &config.pipeline,
         &config.oracle,
         &config.fraud_monitoring,

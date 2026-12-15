@@ -1452,10 +1452,12 @@ mod tests {
     use std::{collections::BTreeMap, num::NonZeroU64};
     #[test]
     fn authority_digest_matches_known_vector() {
+        // BLAKE2b-256 over the authority domain and the first 58 bytes of the
+        // transfer preimage below, with the final byte's low bit set.
         let digest = authority_digest(&ALICE_ID);
         assert_eq!(
             hex::encode(digest.as_ref()),
-            "e1e0bb25f044ba013bfb99711a2f409472d1f941b68e6716a677ac6d1bcd5fcb"
+            "5947c88bf7d6f221228b2e47d986cb1282fc8166260d9bde82fa85bada07f6f9"
         );
     }
     #[test]
@@ -1497,27 +1499,26 @@ mod tests {
         assert_eq!(
             hex::encode(&encoded_preimage),
             concat!(
-                "000000004a2100000000000000010001ce017f01a4016c019d01ce017e01a401",
-                "b1012501e201e3016b01db016301ea01330107013e0175019001ac0192018101",
-                "6a01e101e8016101b70104018b0103000000004a210000000000000001000104",
-                "01ff015b01810104016d01dc01cf011901e201e4015101c4015d01fb016f0153",
-                "0175019d014e01b3010f01a201ef01a801070128014d011c01c30130011601a1",
-                "0158016b019b01e10164014b01040188019a018801c0018e0140011501440501",
-                "0000002a04000000001111111111111111111111111111111111111111111111",
-                "111111111111111111",
+                "32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed2",
+                "84a678cf12e5f953624d128951abaa77e534eafebe148a5c3745320000000000",
+                "000004018f3254c9ee0cc6432fad3085555d1fc4a539d6520450821964d49b96",
+                "4a0c8a2c9a59a502be9c2596ea8145402972ed9f01a10158016b019b01e10164",
+                "014b01040188019a018801c0018e01400115014405010000002a040000000011",
+                "11111111111111111111111111111111111111111111111111111111111111",
             )
         );
         let raw_digest = halo2_poseidon::hash_bytes(&encoded_preimage);
         assert_eq!(
             hex::encode(raw_digest),
-            "f34ee22cc4cd0b2ea90f03d303ce3c92ac5172d067a663cf2c687de7b95c2f1c"
+            "66d9c755ae7262ab9e93a7e5a91098fdb9191174aee82c13a04e4899b4bc1b1d"
         );
         let digest = poseidon_preimage_digest(&delta, &batch_hash);
         assert_eq!(digest, Hash::prehashed(raw_digest));
-        // Hash reserves the low bit of its final byte for its nonzero invariant.
+        // The first digest already has its nonzero marker. A second call
+        // exercises setting the bit on a field result ending in 0x0a.
         assert_eq!(
-            hex::encode(digest.as_ref()),
-            "f34ee22cc4cd0b2ea90f03d303ce3c92ac5172d067a663cf2c687de7b95c2f1d"
+            hex::encode(poseidon_preimage_digest(&delta, &Hash::prehashed([0x15; 32])).as_ref()),
+            "7ff7175ede752c3ccef8419198ce3595eecd6ceccb5537947594b22a04e5480b"
         );
     }
     #[test]

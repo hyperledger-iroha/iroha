@@ -330,6 +330,7 @@ fn startup_runner(
     crypto: Arc<BlsCrypto>,
     queue: Arc<crate::queue::Queue>,
     root: &Path,
+    key_pair: KeyPair,
 ) -> LaneRunner {
     LaneRunner::for_retirement_test(LaneRunnerInputs {
         state: Arc::clone(chain.state()),
@@ -348,7 +349,7 @@ fn startup_runner(
         ),
         global_instance: chain.instance(),
         bodies_dir: root.join("bodies"),
-        key_pair: KeyPair::from_seed(vec![1; 32], Algorithm::BlsNormal),
+        key_pair,
         local: iroha_config::parameters::actual::SumeragiLocalOverrides::default(),
         driver: DriverConfig::default(),
         network: chain.network_id(),
@@ -475,7 +476,14 @@ pub fn observe_startup_sync_for_test<R>(
         &time,
     ));
     let reservation = queue.reserve_sumeragi_start(&budget).unwrap();
-    let runner = startup_runner(&chain, Arc::clone(&stores), crypto, queue, directory.path());
+    let runner = startup_runner(
+        &chain,
+        Arc::clone(&stores),
+        crypto,
+        queue,
+        directory.path(),
+        KeyPair::from_seed(vec![1; 32], Algorithm::BlsNormal),
+    );
     let _release = ReleaseStartupOnDrop(Arc::clone(&gate));
     let original = Mutex::new(None);
     let result = observe(StartupRecoveryObservation {
@@ -506,4 +514,101 @@ pub fn observe_startup_sync_for_test<R>(
         &budget,
     );
     result
+}
+
+#[test]
+fn missing_installation_for_an_active_lane_is_record_loss() {
+    use crate::sumeragi::{
+        crypto::core_key,
+        driver::traits::{LogEntry, RecordStore as _},
+        records::{install, register_generated_key},
+        schedule::core_epoch,
+    };
+    use iroha_sumeragi::safety::RecordState;
+
+    let (mut chain, record, _epoch) =
+        crate::sumeragi::runtime_availability::tests::fixed_lane_chain_with_source(
+            1,
+            true,
+            Arc::new(super::super::merge::NoLanes),
+        );
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let crypto = Arc::new(BlsCrypto::new());
+    let member = KeyPair::from_seed(vec![41; 32], Algorithm::BlsNormal);
+    assert!(
+        record
+            .committee
+            .iter()
+            .any(|m| m.peer.public_key() == member.public_key())
+    );
+    let key = core_key(member.public_key()).unwrap();
+    // Retain exactly the matching G-only installation image from before activation,
+    // including the generated-key bit and the intact G safety file.
+    let records =
+        FileRecordStore::open(root.join("records"), root.join("keys/installation.log")).unwrap();
+    register_generated_key(&records, &key).unwrap();
+    let epoch = {
+        let view = chain.state().view();
+        let genesis = view.world().consensus_schedule().ready(1).unwrap();
+        core_epoch(&genesis.epoch).unwrap().id
+    };
+    let global = install(
+        &records,
+        &*crypto,
+        &chain.instance(),
+        epoch,
+        &[(key.clone(), false)],
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(global[0].1, RecordState::Present(_)));
+    while chain.height() <= record.active_from {
+        chain.commit(Vec::new());
+    }
+    let budget = chain.state().ivm_execution_budget();
+    let stores = Arc::new(LaneStores::new(
+        root.join("lanes"),
+        chain.network_id(),
+        chain.state().chain_id_ref().to_string(),
+        crypto.clone(),
+        budget.clone(),
+        Arc::new(NativeLaneStoreAuthorities::new(
+            Arc::clone(chain.state()),
+            Arc::clone(&crypto),
+        )),
+    ));
+    let instance = stores.instance(record.lane, &record.incarnation);
+    let log = records.log().unwrap();
+    assert_eq!(
+        records.store_id().unwrap(),
+        log.last().map(LogEntry::store_id)
+    );
+    assert!(
+        matches!(log.as_slice(), [LogEntry::Key { generated: true, .. }, LogEntry::Instance { instance, .. }] if *instance == chain.instance())
+    );
+    let (_, time) = iroha_primitives::time::TimeSource::new_mock(Duration::ZERO);
+    let queue = Arc::new(crate::queue::Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time,
+    ));
+    let _reservation = queue.reserve_sumeragi_start(&budget).unwrap();
+    let runner = startup_runner(&chain, stores, crypto, queue, root, member);
+    assert!(finish_original_startup(&runner, &record, instance));
+    assert_eq!(
+        records.load(&instance, &key).unwrap(),
+        RecordState::Absent,
+        "global installation cannot seed a previously active lane"
+    );
+    let status = runner
+        .handle()
+        .statuses()
+        .into_iter()
+        .find(|lane| lane.record.incarnation == record.incarnation)
+        .and_then(|lane| lane.instance)
+        .expect("the member follows the lane");
+    assert!(status.unanchored && status.signer.is_none() && status.halted.is_none());
+    assert!(records.log().unwrap().iter().any(|entry| matches!(entry,
+        LogEntry::Instance { instance: i, key: k, .. } if i == &instance && k == &key)));
 }

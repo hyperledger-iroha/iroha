@@ -87,8 +87,9 @@ pub use private_settlement::{
     PrivateSettlementFinalityStorageError, PrivateSettlementLegEvidence,
     PrivateSettlementOperation, PrivateSettlementPhaseQuorumError, PrivateSettlementReceiptError,
     PrivateSettlementRecovery, PrivateSettlementRequest, PrivateSettlementResult,
-    PrivateSettlementRunOptions, VerifiedPrivateSettlementAbort, VerifiedPrivateSettlementOutcome,
-    VerifiedPrivateSettlementReceipt, validate_private_settlement_committee_endpoints_v1,
+    PrivateSettlementRunOptions, PrivateSwapHttpError, VerifiedPrivateSettlementAbort,
+    VerifiedPrivateSettlementOutcome, VerifiedPrivateSettlementReceipt,
+    validate_private_settlement_committee_endpoints_v1,
 };
 pub use transaction_wait::TransactionFinalityFailure;
 pub use verified_payment::{PaymentReceiptVerificationError, VerifiedPaymentReceipt};
@@ -218,8 +219,6 @@ pub struct PrivateSettlementTestNetworkStateCountsV1 {
     pub receipts: u64,
     /// Public abort markers.
     pub abort_markers: u64,
-    /// Staged pool-head reservations.
-    pub staged_pool_heads: u64,
     /// Staged nullifier reservations.
     pub staged_nullifiers: u64,
     /// Staged output-commitment reservations.
@@ -5690,74 +5689,7 @@ pub struct UaidBindingsResponse {
     /// Dataspace bindings tracked by the Space Directory.
     pub dataspaces: Vec<UaidBindingsDataspace>,
 }
-/// Snapshot returned by `/v1/explorer/accounts/{account_id}/qr`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExplorerAccountQrSnapshot {
-    /// Canonical account identifier (I105).
-    pub canonical_id: String,
-    /// Rendered literal (I105).
-    pub literal: String,
-    /// I105 prefix for the network.
-    pub network_prefix: u16,
-    /// QR error-correction label (`L`, `M`, `Q`, `H`).
-    pub error_correction: String,
-    /// Module width/height in pixels.
-    pub modules: u32,
-    /// QR version number reported by the renderer.
-    pub qr_version: u8,
-    /// Inline SVG payload for direct embedding.
-    pub svg: String,
-}
-impl ExplorerAccountQrSnapshot {
-    fn from_value(value: JsonValue) -> Result<Self> {
-        let JsonValue::Object(map) = value else {
-            return Err(eyre!("explorer account qr response must be an object"));
-        };
-        let canonical_id = require_string(
-            map.get("canonical_id"),
-            "explorer account qr response.canonical_id",
-        )?
-        .to_owned();
-        let literal =
-            require_string(map.get("literal"), "explorer account qr response.literal")?.to_owned();
-        let network_prefix = parse_required_u64(
-            map.get("network_prefix"),
-            "explorer account qr response.network_prefix",
-        )?;
-        let network_prefix = u16::try_from(network_prefix).map_err(|_| {
-            eyre!(
-                "explorer account qr response.network_prefix must fit in a u16 (got {network_prefix})"
-            )
-        })?;
-        let modules =
-            parse_required_u64(map.get("modules"), "explorer account qr response.modules")?;
-        let modules = u32::try_from(modules).map_err(|_| {
-            eyre!("explorer account qr response.modules must fit in a u32 (got {modules})")
-        })?;
-        let qr_version = parse_required_u64(
-            map.get("qr_version"),
-            "explorer account qr response.qr_version",
-        )?;
-        let qr_version = u8::try_from(qr_version).map_err(|_| {
-            eyre!("explorer account qr response.qr_version must fit in a u8 (got {qr_version})")
-        })?;
-        let error_correction = require_string(
-            map.get("error_correction"),
-            "explorer account qr response.error_correction",
-        )?
-        .to_owned();
-        let svg = require_string(map.get("svg"), "explorer account qr response.svg")?.to_owned();
-        Ok(Self {
-            canonical_id,
-            literal,
-            network_prefix,
-            error_correction,
-            modules,
-            qr_version,
-            svg,
-        })
-    }
-}
+pub use iroha_torii_shared::qr::ExplorerAccountQrSnapshot;
 /// Query parameters accepted by the UAID portfolio endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UaidPortfolioQuery {
@@ -21836,30 +21768,38 @@ impl Client {
         let payload = Self::parse_json_ok_response(&resp, "uaid bindings request")?;
         UaidBindingsResponse::from_value(payload, &canonical)
     }
-    /// GET `/v1/explorer/accounts/{account_id}/qr` — share-ready QR metadata.
-    ///
-    /// The exact GET is canonically signed so Torii may include a restricted
-    /// dataspace visible to this client account; public dataspaces remain
-    /// readable through clients that intentionally issue anonymous requests.
+    /// Fetch the QR for an exact I105 recipient and verify the entire response
+    /// against the locally rendered symbol for the client's configured prefix.
     ///
     /// # Errors
-    /// Returns an error if the account id fails validation, the HTTP request fails,
-    /// the response is non-OK, or JSON deserialization fails.
+    /// Returns an error for a noncanonical address, a failed signed GET, or
+    /// any mismatch in the returned address, metadata or SVG.
     pub fn get_explorer_account_qr(&self, account_id: &str) -> Result<ExplorerAccountQrSnapshot> {
-        let trimmed = account_id.trim();
-        if trimmed.is_empty() {
-            return Err(eyre!(
-                "get_explorer_account_qr.account_id must not be empty or whitespace"
-            ));
+        use iroha_data_model::account::commitment::AccountIdBytes;
+
+        let prefix = self.account_chain_discriminant;
+        let id = AccountIdBytes::from_i105_for_discriminant(account_id, prefix)?;
+        if id.to_i105(prefix) != account_id {
+            return Err(eyre!("expected an exact I105 recipient"));
         }
-        let path = format!("v1/explorer/accounts/{trimmed}/qr");
-        let url = join_torii_url(&self.torii_url, &path);
+        let url = join_torii_url_with_path_segments(
+            &self.torii_url,
+            "v1/explorer/accounts",
+            &[account_id, "qr"],
+        );
+        // Even a fully dark version 10 symbol has only 57 × 57 unit squares.
         let builder = self
             .account_signed_request(HttpMethod::GET, url, Vec::new())?
-            .header("Accept", APPLICATION_JSON);
+            .header("Accept", APPLICATION_JSON)
+            .max_response_bytes(64 * 1024);
         let resp = self.send_builder(builder)?;
-        let payload = Self::parse_json_ok_response(&resp, "explorer account qr request")?;
-        ExplorerAccountQrSnapshot::from_value(payload)
+        Self::ensure_response_status(&resp, StatusCode::OK, "explorer account qr request", " ")?;
+        let snapshot: ExplorerAccountQrSnapshot =
+            Self::parse_typed_json_ok_response(&resp, "explorer account qr request")?;
+        if snapshot != ExplorerAccountQrSnapshot::render(&id, prefix)? {
+            return Err(eyre!("explorer QR does not match the requested account"));
+        }
+        Ok(snapshot)
     }
     /// POST `/v1/runtime/upgrades/propose` with a JSON body of the runtime change set to schedule
     /// and its trusted release signers' endorsements (`{"change_set": …, "provenance": […]}`);
@@ -24484,7 +24424,7 @@ mod tests {
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::{name::MAX_NAME_BYTES, name::Name};
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
-    use iroha_test_samples::{ALICE_ID, gen_account_in};
+    use iroha_test_samples::{ALICE_ID, BOB_ID, gen_account_in};
     use iroha_torii_shared::status::GovernanceStatus;
     use iroha_version::codec::DecodeVersioned;
     use iroha_version::codec::EncodeVersioned as _;
@@ -32697,21 +32637,14 @@ mod tests {
     }
     #[test]
     fn get_explorer_account_qr_parses_payload_and_omits_query_params() {
-        let account_id = ALICE_ID.to_string();
-        let address = AccountAddress::from_account_id(&ALICE_ID).expect("address from account");
-        let i105_literal = address.to_i105().expect("i105 literal");
         let client = client_with_base_url(base_url());
-        let payload = format!(
-            r#"{{
-  "canonical_id":"{account_id}",
-  "literal":"{i105_literal}",
-  "network_prefix":73,
-  "error_correction":"M",
-  "modules":192,
-  "qr_version":5,
-  "svg":"<svg i105 />"
-}}"#
-        );
+        let expected = super::ExplorerAccountQrSnapshot::render(
+            ALICE_ID.id_bytes(),
+            client.account_chain_discriminant,
+        )
+        .unwrap();
+        let account_id = expected.literal.clone();
+        let payload = norito::json::to_json(&expected).unwrap();
         let (qr, snapshot) =
             capture_request(json_response(StatusCode::OK, &payload), |mock_transport| {
                 let client = client
@@ -32721,12 +32654,7 @@ mod tests {
                 client.get_explorer_account_qr(&account_id)
             });
         let qr = qr.expect("explorer QR request succeeds");
-        assert_eq!(qr.canonical_id, account_id);
-        assert_eq!(qr.literal, i105_literal);
-        assert_eq!(qr.network_prefix, 73);
-        assert_eq!(qr.modules, 192);
-        assert_eq!(qr.qr_version, 5);
-        assert_eq!(qr.error_correction, "M");
+        assert_eq!(qr, expected);
         let expected_url = join_torii_url(
             &client.torii_url,
             &format!("v1/explorer/accounts/{account_id}/qr"),
@@ -32740,6 +32668,45 @@ mod tests {
             "request should set Accept: application/json"
         );
         assert_canonical_account_signed_request(&client, &snapshot);
+    }
+    #[test]
+    fn get_explorer_account_qr_requires_a_completed_read() {
+        let client = client_with_base_url(base_url());
+        let sample = super::ExplorerAccountQrSnapshot::render(
+            ALICE_ID.id_bytes(),
+            client.account_chain_discriminant,
+        )
+        .unwrap();
+        let payload = norito::json::to_json(&sample).unwrap();
+        let (response, _) =
+            capture_request(json_response(StatusCode::ACCEPTED, &payload), |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport.clone())
+                    .get_explorer_account_qr(&sample.literal)
+            });
+        assert!(response.unwrap_err().to_string().contains("202"));
+    }
+    #[test]
+    fn get_explorer_account_qr_rejects_substituted_symbol_or_recipient() {
+        let client = client_with_base_url(base_url());
+        let prefix = client.account_chain_discriminant;
+        let mut sample =
+            super::ExplorerAccountQrSnapshot::render(ALICE_ID.id_bytes(), prefix).unwrap();
+        let account_id = sample.literal.clone();
+        let other = super::ExplorerAccountQrSnapshot::render(BOB_ID.id_bytes(), prefix).unwrap();
+        sample.svg.clone_from(&other.svg);
+        for invalid in [sample, other] {
+            let payload = norito::json::to_json(&invalid).unwrap();
+            let (response, _) =
+                capture_request(json_response(StatusCode::OK, &payload), |mock_transport| {
+                    client
+                        .clone()
+                        .with_test_http_transport(mock_transport.clone())
+                        .get_explorer_account_qr(&account_id)
+                });
+            assert!(response.unwrap_err().to_string().contains("does not match"));
+        }
     }
     #[test]
     fn txs_same_except_for_nonce_have_different_hashes() {

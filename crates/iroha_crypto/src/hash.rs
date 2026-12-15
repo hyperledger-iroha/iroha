@@ -394,7 +394,7 @@ impl JsonKeyCodec for Hash {
 
 impl norito::core::SerializePayload for Hash {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
-        writer.write_all(self.as_ref())?;
+        writer.write_array(&self.0)?;
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -529,8 +529,7 @@ impl<T: norito::NoritoSchema> norito::NoritoSchema for HashOf<T> {
 
 impl<T> norito::core::SerializePayload for HashOf<T> {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
-        writer.write_all(self.0.as_ref())?;
-        Ok(())
+        norito::core::SerializePayload::serialize(&self.0, writer)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         Some(Hash::LENGTH)
@@ -704,6 +703,22 @@ mod tests {
         );
         assert_ne!(dense, compact);
     }
+
+    #[test]
+    fn typed_and_plain_hash_write_the_same_fixed_payload_and_observe_limits() {
+        use norito::core::{Encoder, SerializePayload, encoded_payload_len_bounded};
+        let hash = Hash::new(b"fixed-width digest");
+        let typed = HashOf::<u32>::from_untyped_unchecked(hash);
+        let values: [&dyn SerializePayload; 2] = [&hash, &typed];
+        for value in values {
+            let mut buf = Vec::new();
+            value.serialize(&mut Encoder::for_buffer(&mut buf)).unwrap();
+            assert_eq!(buf.as_slice(), hash.as_ref());
+            assert_eq!(encoded_payload_len_bounded(value, 32).unwrap(), 32);
+            assert!(encoded_payload_len_bounded(value, 31).is_err());
+        }
+    }
+
     #[test]
     fn blake2_32b() {
         let mut hasher = Blake2b256::new();

@@ -184,7 +184,9 @@ isi "iroha.runtime.taira_time_ironwood.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_activation.rs::fn validate_context(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("]
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := scheduleIronwood
   characterization := [ironwood_ok]
   effects := [ironwood_within]
@@ -196,7 +198,9 @@ isi "iroha.runtime.taira_read_scope.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_read_scope.rs::pub(super) fn validate_context(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("]
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := scheduleReadScope
   characterization := [readScope_ok]
   effects := [readScope_within]
@@ -209,7 +213,9 @@ isi "iroha.runtime.taira_keyed_state.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_keyed_state.rs::fn validate_context(",
     "crates/iroha_core/src/runtime/keyed_state.rs::pub fn taira_next_change_set(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("]
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := scheduleKeyed
   characterization := [keyed_ok]
   effects := [keyed_within]

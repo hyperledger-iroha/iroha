@@ -41,7 +41,7 @@ theorem planLeg_unspent {r s b height digest d i l} (h : planLeg r s b height di
     ∀ k ∈ l.nullifiers, s.nullifiers k = none := by
   unfold planLeg at h
   simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-  obtain ⟨key, _, g, _, p, _, next, _, h⟩ := h
+  obtain ⟨next, _, h⟩ := h
   split at h
   · cases h
   · rename_i vacant

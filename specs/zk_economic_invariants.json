@@ -4964,7 +4964,7 @@
    "protocol": "atomic_settlement",
    "operation": "private_settlement::RegisterAtomicPrivateSettlementPrepareV1",
    "class": "inter_pool_movement",
-   "summary": "The sponsor registers the complete all-Prepare barrier of a bundle: every leg's pool head, nullifiers and outputs become staged locks until finalization, abort or expiry.",
+   "summary": "The sponsor registers the complete all-Prepare barrier of a bundle. Each leg reserves its nullifiers, outputs, recipients and room to append its outputs until finalization, abort or expiry.",
    "effect_status": "gated",
    "handler": {
     "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
@@ -4979,7 +4979,7 @@
     {
      "kind": "spent_once",
      "status": "enforced",
-     "statement": "A pool head, nullifier, output or recipient already locked by another bundle, or already finalized, refuses the barrier whole.",
+     "statement": "A nullifier, output or recipient already locked by another bundle, or already finalized, refuses the barrier whole; no lock names a note-pool head.",
      "sites": [
       {"path": "crates/iroha_core/src/private_settlement/global_state.rs", "symbol": "pub fn plan_private_settlement_prepare_locks_v1("},
       {"path": "crates/iroha_core/src/state.rs", "symbol": "pub(crate) fn apply_private_settlement_prepare_locks_v1("}
@@ -4988,9 +4988,9 @@
      "tests": [
       {
        "path": "crates/iroha_core/src/private_settlement/global_state.rs",
-       "test": "competing_bundle_cannot_reserve_an_active_pool_head",
+       "test": "competing_bundle_cannot_reserve_an_active_nullifier_or_output",
        "status": "existing",
-       "shows": "A second bundle cannot reserve a pool head an active bundle holds."
+       "shows": "A second bundle cannot reserve a nullifier or output an active bundle holds."
       },
       {
        "path": "crates/iroha_core/src/private_settlement/global_state.rs",
@@ -5104,14 +5104,14 @@
     },
     "reserve_theft": {"possible": "not_applicable", "bound": "Settlement pools have no reserve and no transparent boundary."},
     "transparent_minting": {"possible": "no", "bound": "Registering a barrier touches no asset balance."},
-    "summary": "A barrier registered for a leg that a wrong committee check admitted locks pool heads until finalization, abort or expiry and creates nothing by itself. Nothing transparent is exposed."
+    "summary": "A barrier registered for a leg that a wrong committee check admitted locks its nullifiers, outputs and recipients until finalization, abort or expiry and creates nothing by itself. Nothing transparent is exposed."
    },
    "mutation_tests": [
     {
      "path": "crates/iroha_core/src/private_settlement/global_state.rs",
-     "test": "competing_bundle_cannot_reserve_an_active_pool_head",
+     "test": "competing_bundle_cannot_reserve_an_active_nullifier_or_output",
      "status": "existing",
-     "shows": "A second bundle cannot reserve a pool head an active bundle holds."
+     "shows": "A second bundle cannot reserve a nullifier or output an active bundle holds."
     },
     {
      "path": "crates/iroha_core/src/private_settlement/global_state.rs",
@@ -5196,14 +5196,17 @@
     {
      "kind": "ledger_derived_successor",
      "status": "enforced",
-     "statement": "Each leg must start from the committed head and epoch of its pool; the successor frontier is derived by the ledger, not taken from the certificate.",
+     "statement": "Each leg must name a retained anchor of its pool no later than the committed head; the successor frontier is derived by the ledger by appending the leg's outputs to the current head, not taken from the certificate.",
      "sites": [
       {
        "path": "crates/iroha_core/src/private_settlement/state.rs",
        "symbol": "fn apply_certified_delta(",
        "within": "impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1 {"
       },
-      {"path": "crates/iroha_core/src/private_settlement/state.rs", "symbol": "|| delta.old_root != self.root"}
+      {
+       "path": "crates/iroha_core/src/private_settlement/state.rs",
+       "symbol": "|| (delta.anchor_epoch == self.epoch && delta.anchor_root != self.root)"
+      }
      ],
      "does_not_establish": ["proof_soundness"],
      "tests": [
@@ -5725,7 +5728,7 @@
    "protocol": "atomic_settlement",
    "operation": "private_swap::RegisterPricedSettlementPrepareV1",
    "class": "inter_pool_movement",
-   "summary": "The sponsor registers the complete priced Prepare barrier of a two-leg bundle: the head, two nullifiers, three outputs and three recipients of each note pool become staged locks and the head of the swap pool is locked, until the completion or a release after expiry. The ledger recomputes the APX1 public-input digest of the swap statement through the linked adapter and refuses a barrier whose certified digest differs. Inactive until the `iroha.private_swap.v1` addition is activated.",
+   "summary": "The sponsor registers the complete priced Prepare barrier of a two-leg bundle. Each leg reserves two nullifiers, three outputs, three recipients and room to append to its note pool. The swap pool's head stays locked until completion or release after expiry. The ledger recomputes the APX1 public-input digest of the swap statement through the linked adapter and refuses a barrier whose certified digest differs. Inactive until the `iroha.private_swap.v1` addition is activated.",
    "effect_status": "gated",
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "impl Execute for RegisterPricedSettlementPrepareV1"},
    "apply_sites": [
@@ -5740,7 +5743,7 @@
     {
      "kind": "spent_once",
      "status": "enforced",
-     "statement": "A note-pool head, nullifier, output or recipient that a bundle of either family holds or has finalized, and a swap-pool head that is locked or differs from the head the barrier names, refuse the barrier whole.",
+     "statement": "Registration refuses the entire barrier if a bundle of either family holds or has finalized a nullifier, output or recipient. It also refuses a locked swap-pool head or a swap-pool head that differs from the one the barrier names.",
      "sites": [
       {
        "path": "crates/iroha_core/src/private_swap/planner.rs",
@@ -5834,7 +5837,7 @@
     },
     "reserve_theft": {"possible": "not_applicable", "bound": "Settlement pools have no reserve and no transparent boundary."},
     "transparent_minting": {"possible": "no", "bound": "Registering a priced barrier touches no asset balance."},
-    "summary": "A priced barrier registered for a leg or a swap statement that a wrong committee check admitted locks pool heads and the swap-pool head until the completion or a release after expiry and creates nothing by itself. Nothing transparent is exposed."
+    "summary": "An erroneously admitted priced barrier reserves note resources and append capacity and locks the swap-pool head until completion or release after expiry. Registration creates no value and exposes no transparent balance."
    },
    "mutation_tests": [
     {
@@ -7944,7 +7947,7 @@
    "owner": ["P.20", "P.2"],
    "path": "crates/iroha_core/src/private_settlement/state.rs",
    "symbol": ".is_some_and(|retirement| expiry_height >= retirement)",
-   "line": 545,
+   "line": 721,
    "summary": "A settlement pool policy can carry a retirement height. A bundle that expires at or after it is refused, and settlement pools have no transparent boundary, so notes of a retired pool can neither move nor leave.",
    "required": "Define how notes leave a pool whose policy is retired or replaced: a successor pool reachable by a settlement leg, or an explicit withdrawal with its own ledger invariant."
   },
@@ -7954,7 +7957,7 @@
    "owner": ["P.2", "T.1"],
    "path": "crates/iroha_core_privacy/src/privacy_verifier.rs",
    "symbol": "validate_compiled_privacy_profile_v1(context.profile).map_err(|source| {",
-   "line": 615,
+   "line": 612,
    "summary": "A pool is bound to the exact compiled semantic parameter, verifier, statement schema and engine-manifest identities. Correcting a relation can change those identities. No instruction migrates the notes of an existing pool or releases its reserve under the replaced relation.",
    "required": "State the correction path per pool with T.1's cutover: either a fresh-genesis cutover that says what happens to pool reserves, or a governed exit instruction with an independent ledger invariant."
   },
@@ -7965,7 +7968,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/asset.rs",
    "symbol": "VerifiedPrivacyPublicBalancePurpose::PoolWithdrawal(owner),",
    "within": "pub(crate) fn execute_verified_privacy_pool_public_balance_transfer(",
-   "line": 3673,
+   "line": 3675,
    "summary": "The public turnstile is built: the custody row of an Orchard or private-IVM reserve carries a committed funded allowance that only verified pool deposits raise and verified withdrawals consume with the exact reserve balance. What stays open: no committed supply or issuance cap bound to the pool relation exists, so nothing bounds how much a pool takes in or the hidden value a deposit appends; hidden issuance is unbounded, including the genesis notes of a private-IVM bootstrap; the ledger checks neither hidden conservation nor per-depositor entitlement; and nothing reconciles value across pools. The allowance is one aggregate counter per reserve, so a wrongly accepted withdrawal can consume allowance that other depositors funded.",
    "required": "P.16 requires explicitly committed supply or issuance caps, and the private-IVM pools of P.18 need the same bound, including for the hidden value of their bootstrap notes (D-IVM-GENESIS-NOTES-UNBACKED); P.2 enforces them, with committed issuance allowances and cross-pool conservation where applicable, as ordinary committed transaction rules. Hidden conservation and per-depositor entitlement remain properties of the relations: the funded allowance bounds the public exit of a pool and does not establish them."
   },
@@ -7976,7 +7979,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "} else if let Some(commitments) = self.bootstrap.initial_note_commitments() {",
    "within": "impl Execute for BootstrapPrivacyProofManagedPoolV1 {",
-   "line": 1374,
+   "line": 1378,
    "summary": "A private-IVM pool is bootstrapped with a non-empty set of genesis note commitments chosen by governance. Their hidden value is matched by no reserve deposit and consumes no committed issuance allowance, although the pool has a transparent exit. Bootstrap starts the reserve's funded allowance at zero, so a genesis note can be withdrawn only from allowance that verified deposits funded: it is paid by other depositors.",
    "required": "Shielded value seeded at bootstrap is matched by an equal reserve deposit when the pool is admitted, or the genesis set carries a committed public amount (finding R6-22, item 2)."
   },
@@ -7987,7 +7990,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "if let Some(outputs) = self.bootstrap.initial_fcmp_outputs() {",
    "within": "impl Execute for BootstrapPrivacyProofManagedPoolV1 {",
-   "line": 1348,
+   "line": 1352,
    "summary": "The whole supply of an FCMP++ pool is the hidden value of the genesis outputs governance supplies at bootstrap. No public figure, committed allowance or backing asset movement bounds it.",
    "required": "State the issuance source of the pool: a committed public supply figure the bootstrap is checked against, or a funded bridge with its own invariant (plan: an added bridge requires explicit economics)."
   },
@@ -8008,7 +8011,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "bootstrap.total_supply,",
    "within": "pub(crate) fn execute_pgc_bootstrap(",
-   "line": 1812,
+   "line": 1825,
    "summary": "The total supply of an Anonymous PGC pool is a public number governance chooses at bootstrap. It is bound to no asset definition and consumes no committed issuance allowance; the bootstrap proof is the only check that the encrypted balances sum to it.",
    "required": "Name what a PGC unit is: bind the pool to an asset and a committed allowance, or state that the units are pool-local with no claim on any asset."
   },
@@ -8029,7 +8032,7 @@
    "path": "crates/iroha_core/src/private_settlement/global_state.rs",
    "symbol": "verify_private_settlement_receipt_v1(receipt)",
    "within": "pub fn plan_private_settlement_receipt_v1(",
-   "line": 954,
+   "line": 1020,
    "summary": "The ledger finalizes a settlement from committee certificates. The leg proofs, and with them conservation inside a leg and across the legs of a bundle, are checked only by the committee validators off the instruction path; the carrier omits the proofs. Nothing on the ledger relates the value leaving one pool to the value entering another.",
    "required": "P.20 puts spend authorization and conservation in a relation the ledger verifies, or P.2 names the public quantity that is conserved across legs."
   },
@@ -8040,7 +8043,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "match effects.into_ledger() {",
    "within": "fn execute_after_admission(",
-   "line": 4793,
+   "line": 4802,
    "summary": "The proof handler applies checks to a verified effect (Orchard, FCMP++, Anonymous PGC, ZK-ACE) inline after its verifier call. PGC bootstrap checks the native verifier outputs inside the original-invocation consumer and applies State changes in execute_pgc_bootstrap. No test-only entry point injects an erroneously accepted effect at either boundary to observe the remaining ledger checks. Only the public reserve bridge and the private-note apply function are reachable that way today.",
    "required": "Split the handler into verification and an apply function over the verified effect (the single state executor per role of P.1), and give every ledger effect a test-only constructor like the proof-managed one (P.3)."
   },
@@ -8060,7 +8063,7 @@
    "owner": ["P.9"],
    "path": "crates/iroha_core/src/state/zk_asset_state.rs",
    "symbol": "pub fn push_commitments(",
-   "line": 264,
+   "line": 306,
    "summary": "Confidential assets have committed pool state (commitments, nullifiers, root history, an unshield key binding) and policy modes, and no shield, transfer or unshield instruction: nothing in the tree appends a commitment or consumes a nullifier of this pool outside tests.",
    "required": "P.9 delivers the three instructions with amount, authority and conservation effects, and a per-asset public reserve or supply ledger so that cumulative unshields cannot exceed shields (finding R6-22, item 1)."
   },
@@ -8091,7 +8094,7 @@
    "owner": ["P.8"],
    "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
    "symbol": "fn ensure_qualified_standalone_zk_relation_v1() -> Result<(), Error> {",
-   "line": 1263,
+   "line": 1351,
    "summary": "A ZK ballot is refused before any proof is dispatched, so its bond lock cannot run.",
    "required": "P.8 delivers the ballot relation; the bond lock stays the exact transfer into escrow the plain ballot uses."
   },
@@ -8102,7 +8105,7 @@
    "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
    "symbol": "\"native Orchard effect is inconsistent with trusted state or its statement\"",
    "within": "VerifiedPrivacyLedgerEffectsV1::OrchardActions(effect) => {",
-   "line": 4853,
+   "line": 4862,
    "summary": "No test in the ledger crate submits an Orchard bundle, valid or mutated: the nullifier, anchor, successor and expiry checks of the Orchard apply arm are exercised by no test there.",
    "required": "P.16 supplies genuine Orchard proofs and mutations; P.3 supplies the shared ledger-effect tests."
   }

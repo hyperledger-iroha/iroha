@@ -147,8 +147,7 @@ pub fn prepare(
             proto_version: u32::from(node::PROTOCOL_VERSION),
             consensus_fingerprint: instance.0,
             config: ConsensusConfigCaps {
-                // Irohad's final listener advertises the global boot policy hash at this layer.
-                execution_policy_hash: [0; 32],
+                execution_policy_hash: metadata.sumeragi_context.execution_policy_hash,
                 nexus_policy_digest: policy_digest(&config.nexus, genesis)?,
                 native_config_fingerprint: node::consensus_configuration_fingerprint(&genesis.0)?
                     .into(),

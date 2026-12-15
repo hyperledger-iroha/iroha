@@ -321,6 +321,14 @@ pub(super) const DEFINITE_DISPATCH_ROWS: &[DefiniteDispatchRow] = {
             true,
             Refused,
         ),
+        // No profile of this release admits proved IVM execution.
+        definite(
+            400,
+            "proved_execution_unavailable",
+            "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+            true,
+            Refused,
+        ),
         definite(
             400,
             "queue_unresolved_route",

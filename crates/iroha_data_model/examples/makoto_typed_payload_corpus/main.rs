@@ -222,14 +222,15 @@ fn network() -> iroha_data_model::NetworkId {
     )
 }
 
-/// One canonical payload built by the Rust builder: the field template of every candidate.
-fn template(out: &Path) {
+/// Shared transaction template with the corpus signer's authority.
+fn template_builder(
+    key: &iroha_crypto::KeyPair,
+) -> iroha_data_model::transaction::signed::TransactionBuilder {
     use iroha_data_model::{
         account::AccountId,
         isi::{InstructionBox, Log},
         transaction::{FeePaymentIntent, signed::TransactionBuilder},
     };
-    let key = signer();
     let authority = AccountId::new(key.public_key().clone());
     let mut builder = TransactionBuilder::new(
         network(),
@@ -242,7 +243,14 @@ fn template(out: &Path) {
     ))]);
     builder.set_creation_time(std::time::Duration::from_millis(1_700_000_000_000));
     builder.set_ttl(std::time::Duration::from_millis(100_000));
-    let payload = builder.into_payload().expect("valid template payload");
+    builder
+}
+
+/// One canonical payload built by the Rust builder: the field template of every candidate.
+fn template(out: &Path) {
+    let payload = template_builder(&signer())
+        .into_payload()
+        .expect("valid template payload");
     let bytes = norito::codec::encode_adaptive(&payload);
     fs::create_dir_all(out).unwrap();
     fs::write(out.join("template.payload"), &bytes).unwrap();
@@ -281,18 +289,28 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) {
 /// signature check refused, 3 the decoder panicked.
 fn decide_one(payload: &[u8]) -> (u8, String, Vec<u8>) {
     use iroha_crypto::{Hash, HashOf, SignatureOf};
-    use iroha_data_model::transaction::{
-        SignedTransaction, TransactionPayload, TransactionSignature,
-    };
+    use iroha_data_model::transaction::{SignedTransaction, TransactionPayload};
     use iroha_version::codec::DecodeVersioned as _;
     let key = signer();
     let hash = HashOf::<TransactionPayload>::from_untyped_unchecked(Hash::new(payload));
-    let signature = TransactionSignature(SignatureOf::from_hash(key.private_key(), hash));
-    let signature_bytes = norito::codec::encode_adaptive(&signature);
+    let signature = SignatureOf::from_hash(key.private_key(), hash);
+    // Only use the builder for the typed authorization fields. Candidates can
+    // be malformed, so decoding or re-encoding the supplied payload here would
+    // change what the decoder under test sees.
+    let authorization = template_builder(&key)
+        .try_build_with_signature(signature.into(), key.public_key())
+        .expect("the corpus key controls the template authority");
     let mut bare = Vec::new();
-    field(&mut bare, &signature_bytes);
+    field(
+        &mut bare,
+        &norito::codec::encode_adaptive(authorization.signature()),
+    );
     field(&mut bare, payload);
     field(&mut bare, &[0]);
+    field(
+        &mut bare,
+        &authorization.carried_authority_witness().encode(),
+    );
     let mut wire = vec![1u8];
     wire.extend_from_slice(&bare);
     let outcome = std::panic::catch_unwind(|| SignedTransaction::decode_all_versioned(&wire));
@@ -304,6 +322,26 @@ fn decide_one(payload: &[u8]) -> (u8, String, Vec<u8>) {
             Err(error) => (2, format!("{error:?}"), bare),
         },
     }
+}
+
+#[test]
+fn corpus_preserves_candidate_bytes_and_matches_the_canonical_signed_wire() {
+    let key = signer();
+    let signed = template_builder(&key)
+        .try_sign(key.private_key())
+        .expect("sign template");
+    let mut bytes = norito::codec::encode_adaptive(signed.payload());
+    let (status, message, bare) = decide_one(&bytes);
+    assert_eq!(status, 1, "{message}");
+    assert_eq!(
+        bare,
+        signed.encode_wire_v1().expect("canonical signed wire")[1..]
+    );
+
+    bytes.push(0);
+    let (status, _, bare) = decide_one(&bytes);
+    assert_eq!(status, 0, "trailing payload bytes must reach the decoder");
+    assert!(bare.windows(bytes.len()).any(|window| window == bytes));
 }
 
 fn read_u32(data: &[u8], at: &mut usize) -> usize {

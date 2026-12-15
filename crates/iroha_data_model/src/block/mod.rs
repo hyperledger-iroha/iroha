@@ -164,8 +164,10 @@ pub enum SetExecutionOutputsError {
 }
 /// Private payload-only forwarding adapter; no extra codec field/frame is introduced.
 #[derive(PartialEq, Eq)]
-struct OutputFieldRef<'a, T>(&'a T);
-impl<T: norito::core::SerializePayload> norito::core::SerializePayload for OutputFieldRef<'_, T> {
+struct OutputFieldRef<'a, T: ?Sized>(&'a T);
+impl<T: norito::core::SerializePayload + ?Sized> norito::core::SerializePayload
+    for OutputFieldRef<'_, T>
+{
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoFrameError> {
         norito::core::SerializePayload::serialize(self.0, writer)
     }
@@ -176,12 +178,24 @@ impl<T: norito::core::SerializePayload> norito::core::SerializePayload for Outpu
         norito::core::SerializePayload::encoded_len_exact(self.0)
     }
 }
+/// Bare field of an exactly compared, borrowed proposal. Its enclosing
+/// length, block checksum and signed wire identity are always recomputed.
+#[cfg(any(test, feature = "transparent_api"))]
+struct ComparedBlockPayload<'a>(&'a [u8]);
+#[cfg(any(test, feature = "transparent_api"))]
+impl norito::core::SerializePayload for ComparedBlockPayload<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoFrameError> {
+        std::io::Write::write_all(writer, self.0)?;
+        Ok(())
+    }
+}
+
 /// Encode-only borrow of the sole `SignedBlock` layout for pre-mutation sizing and proposal hashing.
 /// No raw source constructor or alternate accepted decoder is exposed.
 #[derive(Encode)]
 struct SignedBlockOutputCandidate<'a> {
     signatures: OutputFieldRef<'a, BlockSignatures>,
-    payload: OutputFieldRef<'a, BlockPayload>,
+    payload: OutputFieldRef<'a, dyn norito::core::SerializePayload + 'a>,
     result: Option<OutputFieldRef<'a, BlockResult>>,
     /// Always `None`: the executed wire never covers a commit certificate.
     commit_certificate: Option<OutputFieldRef<'a, CommitCertificate>>,
@@ -195,7 +209,7 @@ impl norito::NoritoSchema for SignedBlockOutputCandidate<'_> {
     }
 }
 /// Immutable projection with the canonical signed block frame identity and bounded field scratch.
-struct ImmutableBlockPayload<'a>(&'a dyn norito::core::SerializePayload);
+struct ImmutableBlockPayload<'a>(norito::core::RepeatedImmutablePayload<'a>);
 impl norito::NoritoSchema for ImmutableBlockPayload<'_> {
     fn nominal_name() -> String {
         SignedBlock::nominal_name()
@@ -210,7 +224,7 @@ impl norito::NoritoSchema for ImmutableBlockPayload<'_> {
 }
 impl norito::core::SerializePayload for ImmutableBlockPayload<'_> {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoFrameError> {
-        writer.write_immutable_payload(self.0)
+        self.0.serialize(writer)
     }
 }
 const _: () = assert!(
@@ -354,9 +368,34 @@ impl SignedBlock {
             axt_policy_snapshot,
             axt_transitioned_dataspaces,
             limits,
+            None,
         )
         .map(drop)
     }
+    /// Use the source solely as a byte destination for a complete canonical comparison.
+    /// The proposal cannot supply any output fields or replace a live validation.
+    #[cfg(any(test, feature = "transparent_api"))]
+    fn compared_proposal_payload<'a>(&self, wire: &'a [u8]) -> Option<ComparedBlockPayload<'a>> {
+        if !norito::core::unmetered_encode_root()
+            || !self.is_resultless_proposal()
+            || self.lane_merge().is_some()
+        {
+            return None;
+        }
+        let (&version, frame) = wire.split_first()?;
+        if version != Self::WIRE_VERSION {
+            return None;
+        }
+        norito::verify_exact_canonical_frame(self, frame).ok()?;
+        // The exact comparison checked the canonical header, all four fields
+        // and end of frame. The second field alone is the bare BlockPayload.
+        let mut at = norito::core::Header::SIZE;
+        let flags = default_encode_flags();
+        crate::isi::read_aos_field(frame, &mut at, flags).ok()?;
+        let payload = crate::isi::read_aos_field(frame, &mut at, flags).ok()?;
+        Some(ComparedBlockPayload(payload))
+    }
+
     /// [`Self::set_execution_outputs`], also returning the installed block's
     /// [`Self::executed_block_wire_identity`] when the complete-wire check measured it.
     ///
@@ -367,6 +406,10 @@ impl SignedBlock {
     /// no complete payload or frame buffer. A refused traversal, a decode-limit scope or
     /// bounded encode work keeps the original counting pass and returns `None`; the caller
     /// then measures the identity itself.
+    ///
+    /// The optional proposal wire is an untrusted encoding hint. Only a complete,
+    /// byte-exact match to this unchanged proposal can supply its payload bytes.
+    /// A missing or different wire keeps the ordinary typed traversal.
     ///
     /// # Errors
     /// Exactly those of [`Self::set_execution_outputs`], in the same order.
@@ -381,6 +424,7 @@ impl SignedBlock {
         axt_policy_snapshot: crate::nexus::AxtPolicySnapshot,
         axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
         limits: &output_budget::ExecutionOutputLimits,
+        proposal_wire: Option<&[u8]>,
     ) -> Result<Option<(u64, Hash)>, SetExecutionOutputsError> {
         self.validate_proposal_commitments()
             .map_err(SetExecutionOutputsError::InvalidProposal)?;
@@ -403,9 +447,14 @@ impl SignedBlock {
             axt_transitioned_dataspaces,
             lifecycle_custody: LifecycleOutputCustody::default(),
         };
+        let compared = proposal_wire.and_then(|wire| self.compared_proposal_payload(wire));
+        let payload: &dyn norito::core::SerializePayload = match &compared {
+            Some(bytes) => bytes,
+            None => &self.payload,
+        };
         let candidate = SignedBlockOutputCandidate {
             signatures: OutputFieldRef(&self.signatures),
-            payload: OutputFieldRef(&self.payload),
+            payload: OutputFieldRef(payload),
             result: Some(OutputFieldRef(&result)),
             commit_certificate: None,
         };
@@ -659,11 +708,14 @@ impl SignedBlock {
     }
 
     fn refresh_entrypoint_roots(payload: &mut BlockPayload) {
-        let mut merkle = iroha_crypto::MerkleTree::<TransactionEntrypoint>::default();
-        for entrypoint in &payload.external_entrypoints {
-            merkle.add(entrypoint.hash());
-        }
-        payload.header.merkle_root = merkle.root();
+        // Only the final merged root is observed. Avoid rebuilding the right
+        // spine of a proof tree after every appended entrypoint.
+        payload.header.merkle_root = MerkleTree::root_from_typed_leaves(
+            payload
+                .external_entrypoints
+                .iter()
+                .map(TransactionEntrypoint::hash),
+        );
         payload
             .header
             .set_execution_context_hash(payload.execution_context.as_ref().map(HashOf::new));
@@ -736,7 +788,7 @@ impl SignedBlock {
                 let mut destination = &mut *writer;
                 let mut encoder = norito::core::Encoder::new(&mut destination);
                 norito::core::write_frame_with_prefix(
-                    &ImmutableBlockPayload(&proposal),
+                    &ImmutableBlockPayload(norito::core::RepeatedImmutablePayload::new(&proposal)),
                     &mut encoder,
                     |out, frame_len| {
                         enforce_payload_len_limit(frame_len - norito::core::Header::SIZE)?;
@@ -961,19 +1013,28 @@ impl SignedBlock {
         block: &dyn norito::core::SerializePayload,
         max_payload_len: u64,
     ) -> Result<(u64, Hash), NoritoFrameError> {
-        Self::hash_block_projection(&ImmutableBlockPayload(block), max_payload_len)
+        Self::hash_block_projection(
+            &ImmutableBlockPayload(norito::core::RepeatedImmutablePayload::new(block)),
+            max_payload_len,
+            &[],
+        )
     }
     pub(crate) fn hash_executed_projection(
         candidate: &impl norito::NoritoSerialize,
     ) -> Result<(u64, Hash), NoritoFrameError> {
-        Self::hash_block_projection(candidate, norito::core::max_archive_len())
+        Self::hash_block_projection(candidate, norito::core::max_archive_len(), &[])
     }
-    fn hash_block_projection(
+    pub(crate) fn hash_block_projection(
         candidate: &impl norito::NoritoSerialize,
         max_payload_len: u64,
+        domain: &[u8],
     ) -> Result<(u64, Hash), NoritoFrameError> {
         let mut wire_len = Ok(0);
         let hash = Hash::new_from_writer(|writer| {
+            // The consensus domain separates hashes, but is never part of the wire length.
+            if !domain.is_empty() {
+                writer.write_all(domain)?;
+            }
             wire_len = norito::core::write_canonical_with_checked_prefix(
                 candidate,
                 writer,

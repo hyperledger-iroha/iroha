@@ -4631,6 +4631,7 @@ dependencies = [
  "argon2",
  "ark-serialize",
  "arrayvec",
+ "aws-lc-rs",
  "base64 0.23.1",
  "blake2",
  "blake3",
@@ -4642,6 +4643,7 @@ dependencies = [
  "ctr",
  "curve25519-dalek",
  "digest 0.11.3",
+ "dispatch",
  "ed25519-dalek",
  "elliptic-curve",
  "fastpq_isi",
@@ -4662,6 +4664,9 @@ dependencies = [
  "norito",
  "num-bigint 0.5.1",
  "num-traits",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "openssl",
  "pairing",
  "parking_lot 0.13.0",
@@ -5240,6 +5245,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
@@ -5613,6 +5619,7 @@ name = "iroha_sumeragi"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "iroha_allocation",
+ "iroha_crypto",
  "iroha_primitives",
  "iroha_schema",
  "norito",
@@ -10268,6 +10275,7 @@ dependencies = [
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "rand_core 0.10.1",
+ "rayon",
  "sha3 0.12.0",
  "shake",
  "thiserror 2.0.21",

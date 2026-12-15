@@ -222,17 +222,60 @@ pub(super) struct ReserveOwner {
     pub asset: Digest,
 }
 fn custody_namespace() -> Digest {
-    *iroha_crypto::Hash::new(b"iroha:kagemusha:ledger-custody-index:v1\0").as_ref()
+    static NAMESPACE: std::sync::LazyLock<Digest> = std::sync::LazyLock::new(|| {
+        *iroha_crypto::Hash::new(b"iroha:kagemusha:ledger-custody-index:v1\0").as_ref()
+    });
+    *NAMESPACE
 }
 pub(super) fn reserve_key(
     id: &iroha_data_model::asset::AssetId,
 ) -> Result<KagemushaWalletLedgerKeyV1> {
-    let encoded = encode(id)?;
+    // The key covers a complete Norito frame. Preserve the caller's layout,
+    // refusals and work charges whenever the ordinary encoder is required.
+    let mut frame = [0; 256];
+    let owned;
+    let encoded = if norito::core::unmetered_encode_root()
+        && norito::core::effective_decode_flags().is_none()
+        && let Ok(Some(len)) = norito::core::try_canonical_frame_into_scratch(id, &mut frame)
+    {
+        &frame[..len]
+    } else {
+        owned = encode(id)?;
+        owned.as_slice()
+    };
     let digest =
-        *iroha_crypto::Hash::new_from_chunks(&[b"iroha:kagemusha:reserve-asset:v1\0", &encoded])
+        *iroha_crypto::Hash::new_from_chunks(&[b"iroha:kagemusha:reserve-asset:v1\0", encoded])
             .as_ref();
     Ok(key(RESERVE, custody_namespace(), digest))
 }
+#[cfg(test)]
+#[test]
+fn reserve_key_binds_the_full_frame_and_preserves_ambient_layout() {
+    let asset = iroha_data_model::asset::AssetId::new(
+        iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
+        iroha_test_samples::ALICE_ID.clone(),
+    );
+    let expected = || {
+        let encoded = encode(&asset).unwrap();
+        let namespace =
+            *iroha_crypto::Hash::new(b"iroha:kagemusha:ledger-custody-index:v1\0").as_ref();
+        let digest = *iroha_crypto::Hash::new_from_chunks(&[
+            b"iroha:kagemusha:reserve-asset:v1\0",
+            &encoded,
+        ])
+        .as_ref();
+        key(RESERVE, namespace, digest)
+    };
+    let ordinary = expected();
+    assert_eq!(reserve_key(&asset).unwrap(), ordinary);
+    let alternate = norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+    {
+        let _guard = norito::core::DecodeFlagsGuard::enter(alternate);
+        assert_eq!(reserve_key(&asset).unwrap(), expected());
+    }
+    assert_eq!(reserve_key(&asset).unwrap(), ordinary);
+}
+
 pub(super) fn reserve_account_key(account: &AccountId) -> Result<KagemushaWalletLedgerKeyV1> {
     Ok(key(
         RESERVE_ACCOUNT,

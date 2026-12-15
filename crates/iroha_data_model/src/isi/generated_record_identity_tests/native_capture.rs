@@ -90,6 +90,10 @@ fn proposed_rows(source: &str) -> BTreeMap<String, Value> {
 
 fn current_constructors() -> BTreeMap<String, Value> {
     let mut values = missing_record_values();
+    // The priced prepare carries the same private-settlement delta as the
+    // unpriced records. Capture the dependent commit and expiry from that
+    // same typed fixture, together with both pool instructions.
+    values.extend(super::private_swap_reference_values());
     values.extend(sorafs_values());
     values.extend(kaigi_records::current_values());
     values.push(capture(pgc_reference_request()));
@@ -114,6 +118,15 @@ fn current_constructors() -> BTreeMap<String, Value> {
         ),
     ));
     unique_rows(values)
+}
+
+#[test]
+fn current_constructors_cover_all_priced_settlement_records() {
+    let constructors = current_constructors();
+    for name in super::PRIVATE_SWAP_RECORD_NOMINALS {
+        let row = super::additive_capture_row(constructors[name].clone());
+        assert_eq!(&row, super::captured(name), "{name}");
+    }
 }
 
 #[test]

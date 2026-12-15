@@ -485,7 +485,7 @@ fn det_aggregation_refusal_retains_verified_votes_without_certificates() {
         let cache_before = h.core.status().footprint.cert_cache;
         let mut actions = Vec::new();
         for vote in &inputs {
-            actions.extend(h.deliver(vote.signer, WireMessage::Vote(*vote)));
+            actions.extend(h.deliver(vote.signer, WireMessage::Vote(vote.clone())));
         }
         assert!(actions.iter().any(|a| matches!(a, Action::LocalFault(LocalFault::AggregationFailed { kind: actual, error: AggregationError::Refused, .. }) if *actual == match kind { VoteKind::Prepare => CertificateKind::Prepare, VoteKind::Commit => CertificateKind::Commit })));
         for vote in &inputs {
@@ -500,9 +500,26 @@ fn det_aggregation_refusal_retains_verified_votes_without_certificates() {
             Action::CommitBlock { .. } | Action::ReportEvidence(_) | Action::Halt(_)
         )));
         // A fourth valid vote may arrive while the backend is still unavailable. Retain it,
-        // then retry an exact quorum without another network event after recovery.
-        let fourth = h.vote(kind, h.me, 0, &block);
-        h.deliver(fourth.signer, WireMessage::Vote(fourth));
+        // then retry an exact quorum without another network event after recovery. The fourth
+        // member is this node: it casts that vote itself (a vote with its key that it never
+        // cast would be an uncovered own signature, SR46), and a relayed copy changes nothing.
+        match kind {
+            VoteKind::Prepare => {
+                let proposal = h.proposal(0, &block, None);
+                h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
+                h.exec_all();
+            }
+            VoteKind::Commit => {
+                let pqc = h.qc_q(VoteKind::Prepare, 0, &block);
+                h.deliver(h.others(1, &[])[0], WireMessage::Qc(pqc));
+            }
+        }
+        let fourth = match kind {
+            VoteKind::Prepare => h.core.mine.prepare.clone(),
+            VoteKind::Commit => h.core.mine.commit.clone(),
+        }
+        .expect("this node casts its own vote");
+        h.deliver(fourth.signer, WireMessage::Vote(fourth.clone()));
         for vote in inputs.iter().chain(std::iter::once(&fourth)) {
             assert_eq!(h.core.votes.get(kind, 0, vote.signer), Some(vote));
         }
@@ -751,16 +768,16 @@ fn det_ct5_successful_prepare_signature_is_exact_durable_and_authenticated_on_re
     let proposal = h.proposal(0, &block, None);
     h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
     let out = h.exec_all();
-    let original = h.core.mine.prepare.unwrap();
+    let original = h.core.mine.prepare.clone().unwrap();
     let durable = h.durable().unwrap();
-    assert_eq!(durable.prepare_signature, Some(original.sig));
-    assert!(out.iter().any(|action| matches!(action, Action::PersistSafety(record) if record.prepare_signature == Some(original.sig))));
+    assert_eq!(durable.prepare_signature, Some(original.sig.clone()));
+    assert!(out.iter().any(|action| matches!(action, Action::PersistSafety(record) if record.prepare_signature == Some(original.sig.clone()))));
     h.auto_fetch = false;
     h.auto_exec = false;
     h.now += 600_000;
     h.restart();
     assert_eq!(
-        h.core.mine.prepare.unwrap(),
+        h.core.mine.prepare.clone().unwrap(),
         original,
         "restart reuses the exact successful signature without fresh execution"
     );
@@ -886,7 +903,7 @@ fn det_ct3_successful_proposal_signature_is_durable_before_publication() {
     let proposal = proposals(&out)[0].clone();
     let durable = out.iter().position(|action| {
         matches!(action,
-            Action::PersistSafety(record) if record.proposal_signature == Some(proposal.sig)
+            Action::PersistSafety(record) if record.proposal_signature == Some(proposal.sig.clone())
         )
     });
     let published = out
@@ -897,7 +914,10 @@ fn det_ct3_successful_proposal_signature_is_durable_before_publication() {
         durable.is_some_and(|index| index < published),
         "a successful proposal signature must be durable before any proposal publication"
     );
-    assert_eq!(h.durable().unwrap().proposal_signature, Some(proposal.sig));
+    assert_eq!(
+        h.durable().unwrap().proposal_signature,
+        Some(proposal.sig.clone())
+    );
     let restored = h.restart();
     assert_eq!(proposals(&restored), vec![proposal]);
     assert!(

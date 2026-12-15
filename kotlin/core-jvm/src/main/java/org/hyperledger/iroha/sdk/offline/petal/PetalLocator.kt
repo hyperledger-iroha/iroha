@@ -82,7 +82,7 @@ class PetalComponent internal constructor(
 /**
  * Finding the four corner finders in a camera luma plane.
  *
- * Pipeline: adaptive threshold (local mean via an integral image) → 4-connected
+ * Pipeline: adaptive threshold (local mean via sliding column sums) → 4-connected
  * component labelling → blossom detection (a large, round, isolated blob) →
  * selection of the four finders that form a plausible, similarly sized
  * quadrilateral → intensity-weighted centre refinement. Solid blossoms survive
@@ -111,10 +111,16 @@ object PetalLocator {
      */
     @JvmStatic
     fun adaptiveBinarize(image: PetalLuma, sensitivity: Double): BooleanArray {
-        val workspace = PetalWorkspace()
-        val levels = prepare(image, workspace)
-        threshold(image, workspace, levels, sensitivity)
-        return workspace.mask.copyOf(image.width * image.height)
+        val mask = BooleanArray(image.pixels.size)
+        if (mask.isEmpty()) return mask
+        val threshold = Threshold(image, PetalWorkspace())
+        threshold.start(sensitivity)
+        for (y in 0 until image.height) {
+            threshold.beginRow(y)
+            val base = y * image.width
+            for (x in 0 until image.width) mask[base + x] = threshold.bright(x, base + x)
+        }
+        return mask
     }
 
     /** Labels 4-connected components of a row-major [mask]; returns the components with area > 0. */
@@ -124,8 +130,7 @@ object PetalLocator {
             "mask size mismatch"
         }
         val workspace = PetalWorkspace()
-        workspace.ensurePixels(width, height)
-        val count = label(mask, width, height, workspace)
+        val count = label(width, height, workspace, {}) { _, i -> mask[i] }
         return List(count) { index ->
             PetalComponent(
                 workspace.area[index], workspace.minX[index], workspace.maxX[index], workspace.minY[index],
@@ -250,7 +255,7 @@ object PetalLocator {
     internal class Candidates(private val image: PetalLuma, private val workspace: PetalWorkspace) :
         Iterator<PetalFinderSet> {
         private var stage = if (image.width == 0 || image.height == 0) SENSITIVITIES.size + 1 else 0
-        private var levels: Levels? = null
+        private var threshold: Threshold? = null
         private var completed: Array<PetalFinder>? = null
         private var smaller: Array<PetalFinder>? = null
         private var inferred: Array<PetalFinder>? = null
@@ -276,9 +281,9 @@ object PetalLocator {
             while (stage < SENSITIVITIES.size) {
                 val sensitivity = SENSITIVITIES[stage]
                 stage += 1
-                val prepared = levels ?: prepare(image, workspace).also { levels = it }
-                threshold(image, workspace, prepared, sensitivity)
-                val count = label(workspace.mask, image.width, image.height, workspace)
+                val local = threshold ?: Threshold(image, workspace).also { threshold = it }
+                local.start(sensitivity)
+                val count = label(image.width, image.height, workspace, local::beginRow, local::bright)
                 val finders = blossoms(workspace, count)
                 val strong = strongFinders(finders)
                 if (inferred == null) {
@@ -323,37 +328,73 @@ object PetalLocator {
         return if (major <= 0.0) 0.0 else Math.sqrt(minor / major)
     }
 
-    /** Dynamic-range levels shared by every sensitivity pass. */
-    private class Levels(val low: Double, val high: Double)
+    /**
+     * Exact clipped box means in O(width) scratch. Each finished column holds at most
+     * 129 pixels. Prefix differences wrap modulo 2^32, but each box contains
+     * at most 129 × 129 samples, so the difference always fits a signed Int.
+     */
+    private class Threshold(image: PetalLuma, workspace: PetalWorkspace) {
+        private val pixels = image.pixels
+        private val w = image.width
+        private val h = image.height
+        private val radius = (minOf(w, h) / 8).coerceIn(12, 64)
+        private val columns: IntArray
+        private val prefix: IntArray
+        private val range: Double
+        private val floor: Double
+        private var margin = 0.0
+        private var rows = 0
 
-    /** Builds the integral image into [workspace] and measures the 2 % / 99.5 % percentiles. */
-    private fun prepare(image: PetalLuma, workspace: PetalWorkspace): Levels {
-        val w = image.width
-        val h = image.height
-        require((w + 1).toLong() * (h + 1).toLong() <= Int.MAX_VALUE) { "image is too large" }
-        workspace.ensurePixels(w, h)
-        val integral = workspace.integral
-        val pixels = image.pixels
-        val stride = w + 1
-        // Sums wrap modulo 2^32; every box sum is far below 2^31, so the
-        // inclusion–exclusion differences stay exact.
-        for (x in 0..w) integral[x] = 0
-        val histogram = IntArray(256)
-        for (y in 0 until h) {
-            var row = 0
-            val source = y * w
-            val target = (y + 1) * stride
-            val previous = y * stride
-            integral[target] = 0
-            for (x in 0 until w) {
-                val value = pixels[source + x].toInt() and 0xFF
-                histogram[value] += 1
-                row += value
-                integral[target + x + 1] = integral[previous + x + 1] + row
+        init {
+            require((w + 1L) * (h + 1L) <= Int.MAX_VALUE) { "image is too large" }
+            workspace.ensureColumns(w)
+            columns = workspace.columns
+            prefix = workspace.prefix
+            val histogram = IntArray(256)
+            for (value in pixels) histogram[value.toInt() and 255] += 1
+            val total = pixels.size.toDouble()
+            val low = percentile(histogram, total, 0.02)
+            range = PetalNumerics.max(percentile(histogram, total, 0.995) - low, 8.0)
+            floor = low + 0.2 * range
+        }
+
+        /** Reset on each sensitivity pass. The first row adds the lower edge. */
+        fun start(sensitivity: Double) {
+            margin = PetalNumerics.max(sensitivity * range, 5.0)
+            columns.fill(0, 0, w)
+            for (y in 0 until minOf(h, radius)) {
+                val base = y * w
+                for (x in 0 until w) columns[x] += pixels[base + x].toInt() and 255
             }
         }
-        val total = (w.toLong() * h.toLong()).toDouble()
-        return Levels(percentile(histogram, total, 0.02), percentile(histogram, total, 0.995))
+
+        fun beginRow(y: Int) {
+            val entering = y + radius
+            val leaving = y - radius - 1
+            if (entering < h) {
+                val base = entering * w
+                for (x in 0 until w) columns[x] += pixels[base + x].toInt() and 255
+            }
+            if (leaving >= 0) {
+                val base = leaving * w
+                for (x in 0 until w) columns[x] -= pixels[base + x].toInt() and 255
+            }
+            rows = minOf(h, entering + 1) - maxOf(0, y - radius)
+            var sum = 0
+            for (x in 0 until w) {
+                sum += columns[x]
+                prefix[x + 1] = sum
+            }
+        }
+
+        fun bright(x: Int, index: Int): Boolean {
+            val value = (pixels[index].toInt() and 255).toDouble()
+            if (value <= floor) return false
+            val left = maxOf(0, x - radius)
+            val right = minOf(w, x + radius + 1)
+            val mean = (prefix[right] - prefix[left]).toDouble() / ((right - left) * rows).toDouble()
+            return value > mean + margin
+        }
     }
 
     private fun percentile(histogram: IntArray, total: Double, fraction: Double): Double {
@@ -366,50 +407,28 @@ object PetalLocator {
         return 255.0
     }
 
-    /** Thresholds the prepared image into `workspace.mask`. */
-    private fun threshold(image: PetalLuma, workspace: PetalWorkspace, levels: Levels, sensitivity: Double) {
-        val w = image.width
-        val h = image.height
-        val range = PetalNumerics.max(levels.high - levels.low, 8.0)
-        val radius = (minOf(w, h) / 8).coerceIn(12, 64)
-        val margin = PetalNumerics.max(sensitivity * range, 5.0)
-        val floor = levels.low + 0.2 * range
-        val integral = workspace.integral
-        val mask = workspace.mask
-        val pixels = image.pixels
-        val stride = w + 1
-        for (y in 0 until h) {
-            val y0 = if (y > radius) y - radius else 0
-            val y1 = minOf(y + radius + 1, h)
-            val top = y0 * stride
-            val bottom = y1 * stride
-            val rows = y1 - y0
-            val base = y * w
-            for (x in 0 until w) {
-                val x0 = if (x > radius) x - radius else 0
-                val x1 = minOf(x + radius + 1, w)
-                val sum = integral[bottom + x1] + integral[top + x0] - integral[top + x1] - integral[bottom + x0]
-                val mean = sum.toDouble() / ((x1 - x0) * rows).toDouble()
-                val value = (pixels[base + x].toInt() and 0xFF).toDouble()
-                mask[base + x] = value > mean + margin && value > floor
-            }
-        }
-    }
-
     /**
-     * Labels the 4-connected components of [mask] into the workspace component
-     * arrays (in order of each component's first pixel) and returns their count.
+     * Label in row-major order, preserving first-pixel order for each component.
+     * During camera scanning, apply the threshold here to avoid an image-sized mask.
      */
-    private fun label(mask: BooleanArray, w: Int, h: Int, workspace: PetalWorkspace): Int {
+    private inline fun label(
+        w: Int,
+        h: Int,
+        workspace: PetalWorkspace,
+        beginRow: (Int) -> Unit,
+        bright: (Int, Int) -> Boolean,
+    ): Int {
+        workspace.ensureLabels(w * h)
         val labels = workspace.labels
         var parent = workspace.parent
         parent[0] = 0
         var next = 1
         for (y in 0 until h) {
+            beginRow(y)
             val base = y * w
             for (x in 0 until w) {
                 val i = base + x
-                if (!mask[i]) {
+                if (!bright(x, i)) {
                     labels[i] = 0
                     continue
                 }
@@ -579,40 +598,74 @@ object PetalLocator {
         val y1 = bottom.toInt()
         val x0 = left.toInt()
         val x1 = right.toInt()
-        var floor = Double.MAX_VALUE
-        var peak = 0.0
-        for (y in y0..y1) {
-            for (x in x0..x1) {
-                val ex = x + 0.5 - finder.x
-                val ey = y + 0.5 - finder.y
-                if (Math.sqrt(ex * ex + ey * ey) <= reach) {
-                    val value = (pixels[y * width + x].toInt() and 0xFF).toDouble()
-                    floor = PetalNumerics.min(floor, value)
-                    peak = PetalNumerics.max(peak, value)
+        val centre = finder.x.toInt().coerceIn(x0, x1)
+        var floor = 255
+        var peak = 0
+        discRows(finder, reach, centre, x0, x1, y0, y1) { y, first, last ->
+            if (floor != 0 || peak != 255) {
+                val row = y * width
+                for (x in first..last) {
+                    val value = pixels[row + x].toInt() and 255
+                    if (value < floor) floor = value
+                    if (value > peak) peak = value
                 }
             }
         }
-        if (peak - floor < 20.0) return null
+        if (peak - floor < 20) return null
         val threshold = floor + 0.5 * (peak - floor)
         var sw = 0.0
         var sx = 0.0
         var sy = 0.0
-        for (y in y0..y1) {
-            for (x in x0..x1) {
-                val px = x + 0.5
-                val py = y + 0.5
-                val ex = px - finder.x
-                val ey = py - finder.y
-                if (Math.sqrt(ex * ex + ey * ey) <= reach) {
-                    val value = (pixels[y * width + x].toInt() and 0xFF).toDouble()
-                    val weight = PetalNumerics.max(value - threshold, 0.0)
+        discRows(finder, reach, centre, x0, x1, y0, y1) { y, first, last ->
+            val row = y * width
+            val py = y + 0.5
+            for (x in first..last) {
+                val weight = (pixels[row + x].toInt() and 255) - threshold
+                if (weight > 0.0) {
                     sw += weight
-                    sx += weight * px
+                    sx += weight * (x + 0.5)
                     sy += weight * py
                 }
             }
         }
         return if (sw > 0.0) PetalFinder(sx / sw, sy / sw, finder.size) else null
+    }
+
+    /**
+     * A disc intersects a scanline in one interval containing the nearest
+     * column [centre]. Walk both ends from the previous row and visit pixels
+     * in the original order. The ends expand then contract, so each pass
+     * needs O(width + height) square roots and no per-row scratch.
+     */
+    private inline fun discRows(
+        finder: PetalFinder,
+        reach: Double,
+        centre: Int,
+        x0: Int,
+        x1: Int,
+        y0: Int,
+        y1: Int,
+        visit: (Int, Int, Int) -> Unit,
+    ) {
+        var first = centre
+        var last = centre
+        for (y in y0..y1) {
+            val dy = y + 0.5 - finder.y
+            val dy2 = dy * dy
+            if (!inDisc(centre, finder.x, dy2, reach)) continue
+            while (first > x0 && inDisc(first - 1, finder.x, dy2, reach)) first--
+            while (first < centre && !inDisc(first, finder.x, dy2, reach)) first++
+            while (last < x1 && inDisc(last + 1, finder.x, dy2, reach)) last++
+            while (last > centre && !inDisc(last, finder.x, dy2, reach)) last--
+            visit(y, first, last)
+        }
+    }
+
+    // Keep the reference square root at the boundary. Squaring reach
+    // instead can drop a pixel when the radius rounds to its distance.
+    private fun inDisc(x: Int, cx: Double, dy2: Double, reach: Double): Boolean {
+        val dx = x + 0.5 - cx
+        return Math.sqrt(dx * dx + dy2) <= reach
     }
 
     /** Pixel coordinates beyond this are far outside any decodable image. */

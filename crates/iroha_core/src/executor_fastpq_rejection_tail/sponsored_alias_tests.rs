@@ -199,8 +199,10 @@ fn sponsored_tail_sizes_original_custody_across_local_and_pending_substitution()
             )
             .expect("public identity shape fits the measured corpus")
         });
-        assert!(sizes[0].input_transcript_bytes < sizes[1].input_transcript_bytes);
-        assert!(sizes[1].input_transcript_bytes < sizes[2].input_transcript_bytes);
+        // Source records carry a 50-byte AccountId, never the controller's keys.
+        // Size cannot identify custody. Check the selected account below.
+        assert_eq!(sizes[0], sizes[1]);
+        assert_eq!(sizes[1], sizes[2]);
         let mut intrinsic = FastpqSourcePolicyV1::bootstrap().intrinsic;
         intrinsic.max_transcripts = 1;
         intrinsic.max_deltas = 1;
@@ -279,7 +281,7 @@ fn sponsored_tail_sizes_original_custody_across_local_and_pending_substitution()
                 "one byte below the original account must refuse before work: {result:?}"
             );
         } else {
-            result.expect("the exact original bound fits despite a larger pending account");
+            result.expect("the exact bound fits with distinct local and pending accounts");
         }
         assert_eq!(tx.fastpq_rejection_tail_context(hash).unwrap(), before);
         assert_eq!(tx.pending_transfer_transcript_count_for_testing(), 0);

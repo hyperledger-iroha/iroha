@@ -18,7 +18,9 @@ mod signer;
 mod verifier;
 pub use prepared::MlDsaPreparedVerifyingKey;
 pub use signer::sign_mldsa65_detached;
-pub use verifier::verify_mldsa65_detached;
+#[cfg(feature = "rayon")]
+pub use verifier::verify_mldsa_batch_split;
+pub use verifier::{MlDsa87Verifier, verify_mldsa_pair, verify_mldsa65_detached};
 /// Maximum context length accepted by FIPS 204 ML-DSA signing and verification.
 pub const ML_DSA_CONTEXT_MAX_LEN: usize = 255;
 /// Supported ML-DSA parameter sets.
@@ -458,15 +460,14 @@ fn sign_with_coin_source(
     message: &[u8],
     draw_coins: impl FnOnce(&mut [u8; 32]) -> Result<(), RngError>,
 ) -> Result<MlDsaSignature, MlDsaError> {
-    if context.len() > ML_DSA_CONTEXT_MAX_LEN {
-        return Err(MlDsaError::ContextTooLong { len: context.len() });
-    }
-    suite.validate_secret_key(secret_key)?;
-    let mut coins = Zeroizing::new([0u8; 32]);
-    draw_coins(&mut coins)?;
-    sign_mldsa_from_coins(suite, secret_key, context, message, &coins)
+    let signature = backend::sign(suite, secret_key, context, message, |coins| {
+        draw_coins(coins)?;
+        validate_mldsa_material_not_all_zero(suite, "ML-DSA signing coins", coins)
+    })?;
+    MlDsaSignature::try_new(suite, signature)
 }
-#[inline]
+
+#[cfg(test)]
 fn sign_mldsa_from_coins(
     suite: MlDsaSuite,
     secret_key: &[u8],
@@ -474,9 +475,10 @@ fn sign_mldsa_from_coins(
     message: &[u8],
     coins: &[u8; 32],
 ) -> Result<MlDsaSignature, MlDsaError> {
-    validate_mldsa_material_not_all_zero(suite, "ML-DSA signing coins", coins)?;
-    let signature = backend::sign(suite, secret_key, context, message, coins)?;
-    MlDsaSignature::try_new(suite, signature)
+    sign_with_coin_source(suite, secret_key, context, message, |out| {
+        out.copy_from_slice(coins);
+        Ok(())
+    })
 }
 /// Sign using fresh OS seed material plus live OS entropy when available.
 ///
@@ -510,6 +512,31 @@ pub fn sign_mldsa_from_rng<R: TryCryptoRng + ?Sized>(
         rng.fill_bytes(coins);
         Ok(())
     })
+}
+/// Sign with the FIPS 204 deterministic variant of `ML-DSA.Sign` (`rnd = 0^32`).
+///
+/// The same secret key, context and message always give the same signature. Use this only
+/// where a protocol requires byte-identical re-signing: Sumeragi consensus signatures, which a
+/// node re-creates from recorded preimages after a restart (`specs/sumeragi_pq_finality.md`
+/// §4.2). Every other caller uses the hedged entry points ([`sign_mldsa`],
+/// [`sign_mldsa_from_os`], [`sign_mldsa_from_rng`]), which put fresh randomness into every
+/// signature and refuse all-zero coins. Without that randomness the signing host carries more
+/// of the protection against fault and side-channel attacks.
+///
+/// # Errors
+/// Returns [`MlDsaError::ContextTooLong`] for a context longer than 255 bytes, or an error when
+/// the secret-key encoding is invalid.
+pub fn sign_mldsa_deterministic(
+    suite: MlDsaSuite,
+    secret_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+) -> Result<MlDsaSignature, MlDsaError> {
+    let signature = backend::sign(suite, secret_key, context, message, |coins| {
+        coins.fill(0);
+        Ok(())
+    })?;
+    MlDsaSignature::try_new(suite, signature)
 }
 /// Verify a detached signature.
 ///
@@ -677,6 +704,73 @@ mod tests {
     #[test]
     fn roundtrip_87() {
         signed_roundtrip(MlDsaSuite::MlDsa87);
+    }
+    #[test]
+    fn paired_verification_keeps_both_transcripts_and_envelope_order() {
+        for suite in [
+            MlDsaSuite::MlDsa44,
+            MlDsaSuite::MlDsa65,
+            MlDsaSuite::MlDsa87,
+        ] {
+            let pairs = [0x31, 0x32].map(|seed| seeded_keypair(suite, seed, b"paired-keygen"));
+            let keys = pairs.each_ref().map(MlDsaKeyPair::public_key);
+            let mut rng =
+                deterministic_chacha20_rng(HedgedRngSeed::from_entropy([0x33; 32]), b"paired-sign");
+            // The 66-byte prefix moves the first two SHAKE256 boundaries to
+            // 70 and 206. Exercise both long streams and either residual lane.
+            let lengths = [0, 32, 69, 70, 205, 206, 1021, 1022, 1023, 4096, 65536];
+            for [a, b] in lengths.into_iter().map(|n| [n, n]).chain([
+                [0, 69],
+                [69, 70],
+                [70, 205],
+                [205, 206],
+                [1021, 1022],
+                [1023, 4096],
+                [49152, 65536],
+                [65536, 49152],
+            ]) {
+                let payloads = [vec![0x41; a], vec![0x42; b]];
+                let messages = payloads.each_ref().map(Vec::as_slice);
+                let signed = [0, 1].map(|i| {
+                    let sig = sign_mldsa(suite, pairs[i].secret_key(), &[], messages[i], &mut rng)
+                        .unwrap();
+                    verify_mldsa(suite, keys[i], &[], messages[i], sig.as_bytes()).unwrap();
+                    sig
+                });
+                let sigs = signed.each_ref().map(MlDsaSignature::as_bytes);
+                super::verify_mldsa_pair(suite, keys, messages, sigs).unwrap();
+                if a == 32 {
+                    for (pk, msg, sig) in [
+                        ([keys[1], keys[0]], messages, sigs),
+                        (keys, [messages[1], messages[0]], sigs),
+                        (keys, messages, [sigs[1], sigs[0]]),
+                    ] {
+                        assert!(matches!(
+                            super::verify_mldsa_pair(suite, pk, msg, sig),
+                            Err(MlDsaError::VerificationFailed)
+                        ));
+                    }
+                }
+                for i in 0..2 {
+                    let mut corrupt = sigs[i].to_vec();
+                    corrupt[0] ^= 1;
+                    let mut wrong = sigs;
+                    wrong[i] = &corrupt;
+                    assert!(matches!(
+                        super::verify_mldsa_pair(suite, keys, messages, wrong),
+                        Err(MlDsaError::VerificationFailed)
+                    ));
+                    if i == 0 {
+                        // A bad second envelope takes precedence over a failed first equation.
+                        wrong[1] = &sigs[1][1..];
+                        assert!(matches!(
+                            super::verify_mldsa_pair(suite, keys, messages, wrong),
+                            Err(MlDsaError::BadEncoding(err)) if err.kind == suite.signature_kind()
+                        ));
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn from_os_helpers_sign_and_verify() {
@@ -1660,3 +1754,6 @@ mod fips204_acvp_tests;
 
 #[cfg(test)]
 mod verification_parity;
+
+#[cfg(test)]
+mod deterministic_parity;

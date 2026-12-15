@@ -100,7 +100,27 @@ structure Chunk where
 
 abbrev WordRows := Nat → Nat → Bytes
 
+/-- The author key selects one width for the entire frame. The bytes of the
+untrusted frame never select a suite. -/
+inductive SignatureSuite where
+  | blsNormal
+  | mlDsa65
+  deriving DecidableEq
+
+def SignatureSuite.width : SignatureSuite → Nat
+  | .blsNormal => 96
+  | .mlDsa65 => 3309
+
+def SignatureSuite.frameLen (suite : SignatureSuite) (count : Nat) : Nat :=
+  4 + suite.width + count * (32 + suite.width)
+
+theorem frameLenDisjoint (count : Nat) :
+    SignatureSuite.blsNormal.frameLen count < SignatureSuite.mlDsa65.frameLen count := by
+  simp only [SignatureSuite.frameLen, SignatureSuite.width]
+  omega
+
 structure Primitives where
+  suite : Nat → SignatureSuite
   headerHash : Header → Nat
   contentHash : List Nat → Nat
   rowHash : Bytes → Nat
@@ -138,7 +158,8 @@ structure Verified (p : Primitives) (src : Source) (f : Frame) (h : Header) (g :
   geometry : p.shape src.layout h.payloadLen = some g
   nonempty : 0 < g.stripes ∧ 0 < g.k ∧ g.k ≤ g.width
   countEq : f.count = g.stripes * g.width
-  exactLength : f.innerLen = 4 + 96 + f.count * (32 + 96)
+  exactLength : ∃ key, src.committee[h.proposer]? = some key ∧
+    f.innerLen = (p.suite key).frameLen f.count
   hashCount : f.hashes.length = f.count
   sigCount : f.rowSigs.length = f.count
   contentEq : p.contentHash f.hashes = h.availabilityDigest
