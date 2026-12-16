@@ -212,6 +212,21 @@ the profile (§9); a changed descriptor changes every `S`.
   `prove_private_swap_stark_v1_with_rng(&Resolved, &witness, rng)`; the prover verifies its own
   proof before releasing it.
 
+APX1 and APZ1 use the same fixed-column and Merkle size calculations. Verification
+interpolates the compiled public columns at the authenticated query positions and
+the transcript's extension-field point. Adding a constant to every sample adds
+that same constant to the interpolant because the Lagrange weights sum to one.
+Matching columns still require exact comparison. Constraint weights follow the
+transcript order, with shared copy constraints before the profile equations.
+Both buffers are wiped after use.
+
+For a perfect binary tree with `n > 1` leaves (a power of two) and at most `q`
+distinct openings (`1 <= q <= n`), let `k = min(q, n/2)` and let `w` be the smallest
+power of two at least `k`. The exact maximum number of frontier hashes is
+`w - k + k log2(n/w)`. A one-leaf tree needs no sibling. This bound sets the
+fixed wire budget. Decoding still checks the minimal frontier for the actual
+opening set and the canonical padding.
+
 The node links these functions behind `PrivateSwapProofSystemV1` as
 `Apx1PrivateSwapProofSystemV1` (`crates/iroha_core/src/private_swap/protocol.rs`), which converts
 the ledger statement and the pool configuration field for field (`apx1_statement_input_v1`,

@@ -166,6 +166,7 @@ impl ProofManagedNoteStarkAdapterV1 for Adapter<'_> {
             next_aux,
             &fixed[..split],
         )?;
+        debug_assert!(residues.capacity() >= self.profile_constraint_count_v1());
         let gate = &fixed[split..];
         residues.push(arithmetic_residue(current, next, gate));
         // A partial equation sum is used only on continuation rows.
@@ -366,6 +367,38 @@ pub(super) fn geometry_v1(
         ar.division_inclusive,
         ar.minimum_inclusive,
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn swap_row_has_space_for_both_extra_constraints_in_order() {
+    use iroha_private_swap_math::Direction;
+    let (statement, _) = super::relation::tests::fixture_v1(Direction::BaseIn, 1);
+    let adapter = Adapter::new(&statement);
+    let challenges = NoteCopyChallengesV1 {
+        lanes: [NoteCopyLaneChallengesV1 {
+            beta: F(73),
+            gamma: F(433),
+        }; NOTE_COPY_LANES_V1],
+    };
+    let mut base = [F::ZERO; BASE];
+    base[air::ACC] = F(7);
+    let aux = vec![F::ZERO; NOTE_COPY_AUX_WIDTH_V1 + adapter.profile_aux_width_v1()];
+    let mut fixed = vec![F::ZERO; NOTE_COPY_FIXED_WIDTH_V1 + adapter.profile_fixed_width_v1()];
+    let split = NOTE_COPY_FIXED_WIDTH_V1 + PRIVATE_NOTE_PROFILE_FIXED_WIDTH_V1;
+    fixed[split + 8] = F(3);
+    let note = &base[..PRIVATE_NOTE_BASE_WIDTH_V1];
+    let prefix =
+        PrivateNoteStarkRelationV1::constraint_residues_v1(note, note, &aux, &aux, &fixed[..split])
+            .expect("ordinary note residues");
+    assert_eq!(prefix.len(), PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1);
+    assert!(prefix.capacity() >= adapter.profile_constraint_count_v1());
+    let residues = adapter
+        .profile_constraint_residues_v1((&base, &base), &aux, &aux, &fixed, challenges, &())
+        .expect("price residues");
+    assert_eq!(residues.len(), adapter.profile_constraint_count_v1());
+    assert_eq!(&residues[..prefix.len()], prefix.as_slice());
+    assert_eq!(&residues[prefix.len()..], &[F(21), F::ZERO.sub(F(14))]);
 }
 
 #[cfg(test)]

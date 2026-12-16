@@ -16,8 +16,8 @@ use super::{
         GOLDILOCKS_GENERATOR_V1, GoldilocksColumnLdeTablesV1, GoldilocksFieldV1 as F,
         GoldilocksFp4DotV1, GoldilocksFp4V1 as E, PrivacyOuterDigestV1, TransparentStarkErrorV1,
         TransparentTranscriptV1, goldilocks_fp4_evaluate_coset_v1, goldilocks_primitive_root_v1,
-        grind_nonce_v1, privacy_outer_digest_frame_v1, sample_trace_mask_v1,
-        transparent_stark_zk_mask_geometry_v1, verify_grinding_nonce_v1,
+        goldilocks_words_mut_v1, grind_nonce_v1, privacy_outer_digest_frame_v1,
+        sample_trace_mask_v1, transparent_stark_zk_mask_geometry_v1, verify_grinding_nonce_v1,
     },
 };
 #[cfg(test)]
@@ -28,6 +28,7 @@ use iroha_data_model::privacy::{
 use rand::TryRng;
 use rayon::prelude::*;
 use thiserror::Error;
+use zeroize::Zeroize as _;
 #[path = "proof_managed_note_stark_fixed_queries.rs"]
 mod fixed_queries;
 /// Number of byte-copy cells in every shared note row.
@@ -887,13 +888,11 @@ pub fn note_copy_constraint_residues_v1(
         for bit in bits {
             push_boolean_residue_v1(&mut residues, *bit);
         }
-        let packed = bits
-            .iter()
-            .copied()
-            .enumerate()
-            .fold(F::ZERO, |sum, (bit, value)| {
-                sum.add(value.mul(F(1_u64 << bit)))
-            });
+        // The eight limbs need not be Boolean off the trace. Even at the largest
+        // field value this sum is below 2^64 * 255, so a single reduction suffices.
+        let packed = F::reduce(bits.iter().enumerate().fold(0_u128, |sum, (bit, value)| {
+            sum + (u128::from(value.0) << bit)
+        }));
         residues.push(current_base[cell].sub(packed));
         residues.push(fixed[COPY_FIXED_INACTIVE_OFFSET + cell].mul(current_base[cell]));
         residues.push(
@@ -1265,7 +1264,7 @@ impl NoteRowBlockV1 {
         prepared: &PreparedNoteProfileV1,
         copy_challenges: NoteCopyChallengesV1,
         profile_challenges: &A::ProfileChallenges,
-    ) -> Result<ZeroizingBaseFieldValuesV1, ProofManagedNoteStarkErrorV1> {
+    ) -> Result<NoteConstraintResiduesV1, ProofManagedNoteStarkErrorV1> {
         if row >= self.rows {
             return Err(ProofManagedNoteStarkErrorV1::Internal);
         }
@@ -1350,9 +1349,8 @@ impl ZeroizingBaseFieldValuesV1 {
     }
 
     fn zeroize_v1(&mut self) {
-        for value in &mut self.0 {
-            value.zeroize_v1();
-        }
+        // Keep volatile writes for every word with one compiler fence per slice.
+        goldilocks_words_mut_v1(&mut self.0).zeroize();
     }
 }
 impl core::ops::Deref for ZeroizingBaseFieldValuesV1 {
@@ -1389,9 +1387,7 @@ impl ZeroizingBaseFieldMatrixV1 {
 
     fn zeroize_v1(&mut self) {
         for column in &mut self.0 {
-            for value in column {
-                value.zeroize_v1();
-            }
+            goldilocks_words_mut_v1(column).zeroize();
         }
     }
 }
@@ -1850,6 +1846,31 @@ fn derive_deep_mixes_v1(
         .map_err(map_aggregate_error_v1)?;
     Ok(mixes)
 }
+/// Keep the two secret-bearing buffers in their original owners. The transcript
+/// assigns coefficients to the shared copy constraints first, then to the profile.
+struct NoteConstraintResiduesV1 {
+    shared: ZeroizingBaseFieldValuesV1,
+    profile: ZeroizingBaseFieldValuesV1,
+}
+impl NoteConstraintResiduesV1 {
+    fn iter(&self) -> impl Iterator<Item = &F> {
+        self.shared.iter().chain(self.profile.iter())
+    }
+
+    fn weighted_sum(&self, alphas: &[E]) -> Result<E, ProofManagedNoteStarkErrorV1> {
+        // The dot product zips its inputs. Reject either mismatch before it
+        // can truncate a constraint or silently leave a coefficient unused.
+        let (shared, profile) = alphas
+            .split_at_checked(self.shared.len())
+            .filter(|(_, tail)| tail.len() == self.profile.len())
+            .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
+        let mut numerator = GoldilocksFp4DotV1::default();
+        numerator.add_products(shared, &self.shared);
+        numerator.add_products(profile, &self.profile);
+        Ok(numerator.finish())
+    }
+}
+
 fn all_constraint_residues_v1<A: ProofManagedNoteStarkAdapterV1>(
     adapter: &A,
     prepared: &PreparedNoteProfileV1,
@@ -1858,7 +1879,7 @@ fn all_constraint_residues_v1<A: ProofManagedNoteStarkAdapterV1>(
     fixed: &[F],
     copy_challenges: NoteCopyChallengesV1,
     profile_challenges: &A::ProfileChallenges,
-) -> Result<ZeroizingBaseFieldValuesV1, ProofManagedNoteStarkErrorV1> {
+) -> Result<NoteConstraintResiduesV1, ProofManagedNoteStarkErrorV1> {
     let (current_base, next_base) = base_rows;
     let (current_aux, next_aux) = auxiliary_rows;
     if current_base.len() != prepared.base_width
@@ -1892,17 +1913,8 @@ fn all_constraint_residues_v1<A: ProofManagedNoteStarkAdapterV1>(
     {
         return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
     }
-    let mut residues = ZeroizingBaseFieldValuesV1::from(Vec::new());
-    residues
-        .0
-        .try_reserve_exact(prepared.constraint_count)
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    residues.0.extend_from_slice(&shared);
-    residues.0.extend_from_slice(&profile);
-    if residues.len() != prepared.constraint_count {
-        return Err(ProofManagedNoteStarkErrorV1::Internal);
-    }
-    Ok(residues)
+    // note_copy_constraint_residues_v1 checks the shared count on construction.
+    Ok(NoteConstraintResiduesV1 { shared, profile })
 }
 fn validate_native_constraints_v1<A: ProofManagedNoteStarkAdapterV1>(
     adapter: &A,
@@ -2095,9 +2107,9 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
                             inverse_vanishing_period[index % inverse_vanishing_period.len()];
                         let mut value = [E::ZERO; PROOF_MANAGED_NOTE_SECURITY_LANES_V1];
                         for (lane, slot) in value.iter_mut().enumerate() {
-                            let mut numerator = GoldilocksFp4DotV1::default();
-                            numerator.add_products(&alphas[lane], &residues);
-                            *slot = numerator.finish().mul_base(inverse_vanishing);
+                            *slot = residues
+                                .weighted_sum(&alphas[lane])?
+                                .mul_base(inverse_vanishing);
                         }
                         values.push(ZeroizingExtensionFieldRowV1(value));
                     }
@@ -2941,11 +2953,8 @@ impl<A: ProofManagedNoteStarkAdapterV1> AggregateOpenedRowEvaluatorV1
             .inv()
             .ok_or(aggregate::AggregateStarkErrorV1::ConstraintOpening)?;
         let composition = residues
-            .iter()
-            .zip(alphas)
-            .fold(E::ZERO, |sum, (residue, alpha)| {
-                sum.add(alpha.mul_base(*residue))
-            })
+            .weighted_sum(alphas)
+            .map_err(opened_row_residue_error_v1)?
             .mul_base(inverse_vanishing);
         Ok(aggregate::AggregateExpectedOpeningV1 {
             composition,
@@ -3090,14 +3099,7 @@ fn verify_deep_point_relation_v1<A: ProofManagedNoteStarkAdapterV1>(
             profile_challenges,
         )?;
         for (sums, lane_alphas) in lane_sums.iter_mut().zip(alphas) {
-            sums.push(
-                residues
-                    .iter()
-                    .zip(lane_alphas)
-                    .fold(E::ZERO, |sum, (residue, alpha)| {
-                        sum.add(alpha.mul_base(*residue))
-                    }),
-            );
+            sums.push(residues.weighted_sum(lane_alphas)?);
         }
     }
     let weights = deep_point_curve_weights_v1(interpolation_nodes)?;
@@ -4233,11 +4235,17 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
 
-        let mut base_values = ZeroizingBaseFieldValuesV1::from(vec![F::ONE; 3]);
-        base_values.zeroize_v1();
-        assert!(base_values.iter().all(|value| *value == F::ZERO));
-        let mut base_matrix = ZeroizingBaseFieldMatrixV1::from(vec![vec![F::ONE; 3]; 2]);
+        let max = F::ZERO.sub(F::ONE);
+        for len in [0, 1, 3, NOTE_COPY_CONSTRAINT_COUNT_V1] {
+            let mut base_values = ZeroizingBaseFieldValuesV1::from(vec![max; len]);
+            base_values.zeroize_v1();
+            assert_eq!(base_values.len(), len);
+            assert!(base_values.iter().all(|value| *value == F::ZERO));
+        }
+        let mut base_matrix =
+            ZeroizingBaseFieldMatrixV1::from(vec![vec![F::ONE; 3], vec![], vec![max; 65]]);
         base_matrix.zeroize_v1();
+        assert!(base_matrix.iter().map(Vec::len).eq([3, 0, 65]));
         assert!(base_matrix.iter().flatten().all(|value| *value == F::ZERO));
         let mut extension_values = ZeroizingExtensionFieldValuesV1::from(vec![E::ONE; 3]);
         extension_values.zeroize_v1();
@@ -5511,6 +5519,92 @@ mod tests {
             compare(&base, &bad_fixed, challenges),
             Err(ProofManagedNoteStarkErrorV1::InvalidTrace)
         );
+    }
+
+    #[test]
+    fn split_residues_match_ordered_fold_and_refuse_wrong_alpha_counts() {
+        let adapter = MockAdapterV1::default();
+        let mut prepared = prepare_note_profile_v1(&adapter).unwrap();
+        let max = F::ZERO.sub(F::ONE);
+        let base = [max; NOTE_COPY_WIDTH_V1];
+        let aux = [max; NOTE_COPY_AUX_WIDTH_V1];
+        let fixed = [F(23); NOTE_COPY_FIXED_WIDTH_V1];
+        let challenges = NoteCopyChallengesV1 {
+            lanes: core::array::from_fn(|i| NoteCopyLaneChallengesV1 {
+                beta: F(13 + i as u64),
+                gamma: F(47 + i as u64),
+            }),
+        };
+        let row = |profile: &PreparedNoteProfileV1| {
+            all_constraint_residues_v1(
+                &adapter,
+                profile,
+                (&base, &base),
+                (&aux, &aux),
+                &fixed,
+                challenges,
+                &(),
+            )
+        };
+        let residues = row(&prepared).unwrap();
+        let mut expected =
+            note_copy_constraint_residues_v1(&base, &aux, &aux, &fixed, challenges).unwrap();
+        expected.push(base[0]); // The mock profile contributes one final constraint.
+        assert!(residues.iter().eq(&expected));
+        let alphas = (0..=expected.len())
+            .map(|i| E::canonical([i as u64, max.0, 5, 7]).unwrap())
+            .collect::<Vec<_>>();
+        let scalar = expected
+            .iter()
+            .zip(&alphas)
+            .fold(E::ZERO, |sum, (r, a)| sum.add(a.mul_base(*r)));
+        assert_eq!(residues.weighted_sum(&alphas[..expected.len()]), Ok(scalar));
+        for n in [
+            0,
+            NOTE_COPY_CONSTRAINT_COUNT_V1 - 1,
+            expected.len() - 1,
+            alphas.len(),
+        ] {
+            assert_eq!(
+                residues.weighted_sum(&alphas[..n]),
+                Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+            );
+        }
+        prepared.constraint_count += 1;
+        assert!(matches!(
+            row(&prepared),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        ));
+    }
+
+    #[test]
+    fn copy_byte_packing_matches_termwise_sum_off_the_trace() {
+        let challenges = NoteCopyChallengesV1 {
+            lanes: core::array::from_fn(|i| NoteCopyLaneChallengesV1 {
+                beta: F(13 + i as u64),
+                gamma: F(47 + i as u64),
+            }),
+        };
+        let max = F::ZERO.sub(F::ONE);
+        let base = [max; NOTE_COPY_WIDTH_V1];
+        let fixed = [F::ZERO; NOTE_COPY_FIXED_WIDTH_V1];
+        let mut aux = [max; NOTE_COPY_AUX_WIDTH_V1];
+        let mut rng = ChaCha12Rng::from_seed([0x56; 32]);
+        for _ in 0..8 {
+            let residues =
+                note_copy_constraint_residues_v1(&base, &aux, &aux, &fixed, challenges).unwrap();
+            for (cell, bits) in aux[..NOTE_COPY_BIT_COLUMNS_V1].chunks_exact(8).enumerate() {
+                let value = bits
+                    .iter()
+                    .enumerate()
+                    .fold(F::ZERO, |sum, (i, bit)| sum.add(bit.mul(F(1_u64 << i))));
+                // Eight Boolean checks, one packing check and two policy checks per cell.
+                assert_eq!(residues[11 * cell + 8], base[cell].sub(value));
+            }
+            for value in &mut aux[..NOTE_COPY_BIT_COLUMNS_V1] {
+                *value = F::reduce(u128::from(rng.try_next_u64().unwrap()));
+            }
+        }
     }
 
     #[test]
