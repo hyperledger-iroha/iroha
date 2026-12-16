@@ -24400,6 +24400,20 @@
         ]
       },
       {
+        "reason": "The dense FASTPQ statement threshold selects local workers for leaf preparation and verification. Both paths fill the same prepaid slots in input order and check the original commitments. A worker refusal repeats the ordered pass. No capacity or acceptance decision uses the threshold.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs",
+            "symbols": [
+              "PARALLEL_ROWS"
+            ],
+            "exprs": {
+              "PARALLEL_ROWS": "16_384"
+            }
+          }
+        ]
+      },
+      {
         "reason": "Node-local work sizing compared by name: the parallel and GPU thresholds of digest finalization and the number of accelerator digests it recomputes on the CPU before accepting a batch (a mismatch only sends that node back to its CPU result), the candidate window of a history checkpoint, a peer cache, the partition count of query projections, a staging retry count, the top-holder count of a rendered list, and the scan and eviction batch sizes of the webhook queue and the prover report store. They size how one node does its own work or renders one response; no peer decides anything on them. Also the block quantum in which the telemetry status journal is classified and the five simultaneous representations of one signed-query body by which Torii divides an ingress memory slot. So are the manifest-chunk digit selection, grow and shrink thresholds and writer threads of a tiered State snapshot, the heights one background archive-finality audit slice verifies, the records and bytes one finalized provider-ingest retention compaction prunes, and the worker split of portable finality page verification. Likewise the payment count, word width and process-wide allocation budget of the optional transfer-digest preparation (a refused allocation or a longer payment hashes inline), the shortest unmerged tail of a quantity archive map, and the records per generation and shard of the node-local Ed25519 signature-evidence cache (a miss verifies in full).",
         "files": [
           {
@@ -30682,6 +30696,17 @@
               "path": "crates/iroha_core/src/fastpq/transfer_digest_plan.rs",
               "sites": {
                 "rows.len().div_ceil(pool.current_num_threads()).clamp(1, 32)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The event count selects when a worker can hash immutable publication events alongside quantity witness retention. Small buffers and any worker miss use the ordinary ordered digest. The threshold only changes local scheduling.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/output_publication.rs",
+              "sites": {
+                "events.len() >= 256": 1
               }
             }
           ]
