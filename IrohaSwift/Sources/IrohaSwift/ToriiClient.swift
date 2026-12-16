@@ -17772,21 +17772,16 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
         field: String
     ) throws -> String {
         let value = try container.decode(String.self, forKey: key)
-        guard value.utf8.count == 64,
-              value.utf8.allSatisfy({ byte in
-                  (0x30 ... 0x39).contains(byte) || (0x61 ... 0x66).contains(byte)
-              }),
-              let marker = value.utf8.last,
-              [UInt8(ascii: "1"), UInt8(ascii: "3"), UInt8(ascii: "5"),
-               UInt8(ascii: "7"), UInt8(ascii: "9"), UInt8(ascii: "b"),
-               UInt8(ascii: "d"), UInt8(ascii: "f")].contains(marker) else {
+        // NoritoBridge emits checksummed HashOf literals. JSON receipts may use raw hex.
+        guard let normalized = ToriiCanonicalHashLiteral.normalizedHex(from: value)
+                ?? ToriiCanonicalHashLiteral.normalizedConvenienceHex(value) else {
             throw DecodingError.dataCorruptedError(
                 forKey: key,
                 in: container,
                 debugDescription: "\(field) must be one canonical typed transaction hash"
             )
         }
-        return value
+        return normalized
     }
 
     private static func decodeOptionalReceiptTransactionHash<K: CodingKey>(

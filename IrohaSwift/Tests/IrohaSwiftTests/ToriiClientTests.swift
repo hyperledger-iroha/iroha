@@ -4956,6 +4956,32 @@ final class ToriiClientTests: XCTestCase {
         }
     }
 
+    func testSubmitTransactionResponseDecodesNoritoReceiptHashes() throws {
+        // Hash and checksum from a local Torii HTTP 202 receipt decoded by NoritoBridge.
+        let hash = "765c0e84b209aae1806f7c20042a856c6fe19b5fdffe8c492f666b2936dbc7ad"
+        let literal = "hash:\(hash.uppercased())#ACB2"
+        let body = """
+        {"payload":{"entrypoint_hash":"\(literal)","signed_transaction_hash":"\(literal)",
+        "submitted_at_ms":1797401888068,"submitted_at_height":3,"signer":"node"},"signature":"sig"}
+        """
+        let receipt = try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: Data(body.utf8))
+        XCTAssertEqual(receipt.hash, hash)
+        XCTAssertEqual(receipt.payload.signedTransactionHash, hash)
+    }
+
+    func testSubmitTransactionResponseRejectsMalformedNoritoHashes() throws {
+        let hex = "765C0E84B209AAE1806F7C20042A856C6FE19B5FDFFE8C492F666B2936DBC7AD"
+        for invalid in ["hash:\(hex)#ACB3", "hash:\(hex.lowercased())#ACB2", "hash:\(hex)", hex] {
+            for (entrypoint, signed) in [(invalid, Self.pipelineHash), (Self.pipelineHash, invalid)] {
+                let body = """
+                {"payload":{"entrypoint_hash":"\(entrypoint)","signed_transaction_hash":"\(signed)",
+                "submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
+                """
+                XCTAssertThrowsError(try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: Data(body.utf8)))
+            }
+        }
+    }
+
     func testSubmitTransactionResponseDecodesCanonicalJsonReceiptFields() throws {
         let body = """
         {
