@@ -78,18 +78,33 @@ impl DurablePricedLocalV1 {
     }
 }
 
+fn read_priced_local_bytes_v1(
+    directory: &PrivateDirectory,
+    key: Hash,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+    read_private_journal_bytes_v1(
+        directory,
+        &priced_file_name_v1(key, PRICED_LOCAL_EXTENSION_V1),
+        PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
+    )
+}
+
+fn decode_priced_local_v1(
+    key: Hash,
+    bytes: &[u8],
+) -> Result<(DurablePricedLocalV1, PricedLocalIndexV1), Error> {
+    let record =
+        norito::decode_canonical::<DurablePricedLocalV1>(bytes).map_err(|_| Error::Corrupt)?;
+    let index = record.index(key, bytes)?;
+    Ok((record, index))
+}
+
 pub(super) fn read_priced_local_v1(
     directory: &PrivateDirectory,
     key: Hash,
 ) -> Result<PricedLocalIndexV1, Error> {
-    let bytes = read_private_journal_bytes_v1(
-        directory,
-        &priced_file_name_v1(key, PRICED_LOCAL_EXTENSION_V1),
-        PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
-    )?;
-    let record =
-        norito::decode_canonical::<DurablePricedLocalV1>(&bytes).map_err(|_| Error::Corrupt)?;
-    record.index(key, &bytes)
+    let bytes = read_priced_local_bytes_v1(directory, key)?;
+    Ok(decode_priced_local_v1(key, &bytes)?.1)
 }
 
 impl PricedLocalIndexV1 {
@@ -351,13 +366,14 @@ impl PrivateSettlementFileSidecarStoreV1 {
         self.admit_priced_material_v1(upload, body)?.persist()
     }
 
-    /// Match the exact local leg to the immutable pin rebuilt at store open.
-    /// The shared object is read separately by its certified address.
-    pub(crate) fn priced_material_v1(
+    /// Snapshot the file and its inventory pin together. Decode the owned bytes
+    /// outside the mutex so unrelated payments can acquire the writer.
+    fn pinned_priced_local_v1(
         &self,
         bundle: Hash,
         ordinal: u8,
-    ) -> Result<(PricedAvailabilityBodyV1, Hash), Error> {
+        expected: Option<&PricedAvailabilityBodyV1>,
+    ) -> Result<(DurablePricedLocalV1, Hash), Error> {
         let state = self.state.lock().map_err(|_| Error::Backend)?;
         ensure_healthy_v1(&state)?;
         let key = priced_staged_leg_key_v1(bundle, ordinal);
@@ -366,6 +382,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .held
             .get(&key)
             .ok_or(Error::InvalidTransition)?;
+        if expected.is_some_and(|body| body != &pinned.body) {
+            return Err(Error::Conflict);
+        }
         let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
         validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
         state.inventory.check_priced(
@@ -373,9 +392,49 @@ impl PrivateSettlementFileSidecarStoreV1 {
             PricedRecordV1::Local(key),
             pinned.file_digest,
         )?;
-        if &read_priced_local_v1(directory, key)? != pinned {
+        let bytes = read_priced_local_bytes_v1(directory, key)?;
+        let pinned = pinned.clone();
+        drop(state);
+        let (record, index) = decode_priced_local_v1(key, &bytes)?;
+        if index != pinned {
             return Err(Error::Corrupt);
         }
-        Ok((pinned.body, pinned.local_digest))
+        Ok((record, index.local_digest))
+    }
+
+    /// Return the retained leg for the exact certified intent. No caller
+    /// controls the policy, capsule or proof bytes used by Prepare.
+    pub(in crate::private_settlement) fn priced_local_for_prepare_v1(
+        &self,
+        intent: &PricedSettlementIntentV1,
+        expected: &PricedAvailabilityBodyV1,
+    ) -> Result<
+        (
+            PricedLocalLegV1,
+            PrivateSettlementAuditCapsuleV1,
+            PrivateSettlementAuditPolicyV1,
+        ),
+        Error,
+    > {
+        let (record, _) = self.pinned_priced_local_v1(
+            intent.bundle_id.0,
+            expected.local.leg_ordinal,
+            Some(expected),
+        )?;
+        if &record.intent != intent {
+            return Err(Error::Conflict);
+        }
+        Ok((record.local, record.capsule, record.policy))
+    }
+
+    /// Match the exact local leg to the immutable pin rebuilt at store open.
+    /// The shared object is read separately by its certified address.
+    pub(crate) fn priced_material_v1(
+        &self,
+        bundle: Hash,
+        ordinal: u8,
+    ) -> Result<(PricedAvailabilityBodyV1, Hash), Error> {
+        let (record, digest) = self.pinned_priced_local_v1(bundle, ordinal, None)?;
+        Ok((record.body, digest))
     }
 }

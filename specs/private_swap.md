@@ -300,9 +300,13 @@ and committee. It authenticates the routed capsule, opens it, validates the paym
 openings against the priced intent, reconstructs the governed asset binding and applies
 the local evaluator. Approval binds the auditor, policy, committee, statement, proof,
 delta, roots, capsule, context and expiry. Prepare requires a strictly ordered list of
-authorized approvals meeting the governed threshold. It recomputes both addresses,
-lengths and the deadline, checks the certificate and rereads the retained payment and
-shared object before the proof checks and durable staging described above.
+authorized approvals meeting the governed threshold. The sponsor sends the final
+manifest, both routes' authority catalog, leg ordinal, approvals and availability
+certificate. The member reads the payment, capsule and policy from the inventory-pinned
+local record and resolves the shared evidence at the address in that record. It
+recomputes both addresses, lengths and the deadline, checks the certificate and
+approvals, and performs the proof checks and durable staging described above. Missing
+or changed custody prevents a vote even when the member remembers verifying the proofs.
 
 The restricted store holds one `.apl1` per local payment, one `.apw1` per shared address
 and one `.apq1` per staged result. Admission charges the sponsor for both full records on
@@ -326,8 +330,9 @@ RAYON_NUM_THREADS=4 cargo test --profile local-release --locked -p iroha_core --
 ### Authenticated validator operations
 
 `Client::private_swap_request_v1` signs one canonical Norito POST under
-`/v1/nexus/private-swaps/`. The shared route table bounds evidence frames at 24 MiB
-and selectors at 256 bytes. Torii resolves the selected runtime and the committed
+`/v1/nexus/private-swaps/`. The shared route table bounds availability uploads at
+24 MiB, Prepare frames at 4.5 MiB and selectors at 256 bytes. Torii resolves
+the selected runtime and the committed
 height locally. The sponsor requests `availability-shares`, `prepare-votes` and
 `commit-votes` from the corresponding participant validators. The signed `pool`
 read returns a public book head and configuration. The `bundle` read is restricted

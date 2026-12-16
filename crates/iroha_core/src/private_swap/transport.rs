@@ -1,22 +1,24 @@
 //! Canonical Norito frames for signed requests to priced-settlement validators.
 //!
 //! Only a local leg and the common price evidence cross a committee boundary.
-//! An upload carries no approvals or final manifest. A Commit request names a
+//! An upload carries no approvals or final manifest. Prepare supplies those
+//! bindings and names the retained material by certificate. A Commit request names a
 //! leg of a committed registration; the caller cannot supply a replacement
 //! authority, a height, or a Prepare barrier. A view is a local observation,
 //! not a finality proof. Verify its signed chain evidence independently.
 
 use iroha_data_model::nexus::{
-    PricedBundleIdV1, PricedBundleStateV1, PricedSettlementIntentV1,
-    PrivateSettlementAuditCapsuleV1, PrivateSettlementAuditPolicyV1,
-    PrivateSettlementAuthorityCatalogV1, SwapPoolIdV1, SwapPoolRecordV1,
+    PricedBundleIdV1, PricedBundleStateV1, PricedPrivateSettlementV1, PricedSettlementIntentV1,
+    PrivateSettlementAuditApprovalV1, PrivateSettlementAuditCapsuleV1,
+    PrivateSettlementAuditPolicyV1, PrivateSettlementAuthorityCatalogV1, SwapPoolIdV1,
+    SwapPoolRecordV1,
 };
 use iroha_torii_shared::private_swap::{PrivateSwapRequestV1, PrivateSwapRouteV1};
 use norito::codec::{Decode, Encode};
 
 use super::{
-    availability::{PricedAvailabilityRequestV1, PricedPrepareEvidenceV1},
-    committee::{PricedLocalLegV1, PricedPrepareRequestV1, PricedSharedEvidenceV1},
+    availability::{PricedAvailabilityCertificateV1, PricedAvailabilityRequestV1},
+    committee::{PricedLocalLegV1, PricedSharedEvidenceV1},
 };
 
 /// Require the committed root to select the exact implementation addressed
@@ -117,14 +119,23 @@ impl PricedUploadV1 {
     }
 }
 
-/// The final manifest and the local evidence required for a priced Prepare vote.
-#[derive(Clone, Decode, Encode, norito::NoritoSchema)]
+/// Request one Prepare vote against the validator's own durable upload.
+///
+/// The validator reads the proofs, payment, capsule and policy from custody.
+/// A sponsor cannot resupply any of those objects in this frame.
+#[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::private_swap::transport::PricedPrepareV1")]
 pub struct PricedPrepareV1 {
-    /// The manifest, catalog, ordinal, shared evidence and local payment.
-    pub request: PricedPrepareRequestV1,
-    /// Original policy, capsule, approvals and availability certificate.
-    pub evidence: PricedPrepareEvidenceV1,
+    /// Final manifest binding both availability certificates.
+    pub manifest: PricedPrivateSettlementV1,
+    /// The compact authority catalog for both routes.
+    pub authorities: PrivateSettlementAuthorityCatalogV1,
+    /// Zero-based index of the retained payment in this bundle.
+    pub leg_ordinal: u8,
+    /// Local approvals in strictly increasing auditor order.
+    pub approvals: Vec<PrivateSettlementAuditApprovalV1>,
+    /// Local committee's joint commitment to payment and price evidence.
+    pub availability: PricedAvailabilityCertificateV1,
 }
 
 /// Request a Commit vote for one leg of an existing priced registration.
@@ -243,10 +254,14 @@ mod tests {
     #[test]
     fn priced_upload_and_prepare_preserve_the_two_material_addresses() {
         use crate::private_swap::{
-            availability::{PricedAvailabilityCertificateV1, PricedAvailabilityShareV1},
+            auditor::priced_approval_body_v1,
+            availability::PricedAvailabilityShareV1,
             committee_tests::three_proof_tests::{
                 ExchangeProofsV1, exchange_with_proofs, fixture_upload,
             },
+        };
+        use iroha_data_model::nexus::{
+            PRICED_SETTLEMENT_MAX_RECORD_BYTES_V1, PRIVATE_SETTLEMENT_MAX_AUDITORS_V1,
         };
         let (f, original, audits) = exchange_with_proofs(ExchangeProofsV1::CustodyOnly);
         for (i, audit) in audits.iter().enumerate() {
@@ -262,6 +277,7 @@ mod tests {
             };
             let bytes = norito::encode_canonical(&upload).unwrap();
             assert!(bytes.len() <= PRICED_EVIDENCE_REQUEST_MAX_BYTES_V1);
+            assert!(norito::decode_canonical::<PricedPrepareV1>(&bytes).is_err());
             let decoded = norito::decode_canonical::<PricedUploadV1>(&bytes).unwrap();
             let borrowed = decoded.as_request();
             assert_eq!(borrowed.intent, input.intent);
@@ -290,22 +306,37 @@ mod tests {
                 .collect::<Vec<_>>();
             let availability =
                 PricedAvailabilityCertificateV1::aggregate(&authority, &shares).unwrap();
+            // Sizing only. Reserve the largest supported signature at every
+            // auditor slot, in addition to the entire public barrier budget.
+            let approval = PrivateSettlementAuditApprovalV1 {
+                body: priced_approval_body_v1(
+                    borrowed.local,
+                    borrowed.capsule,
+                    &authority,
+                    &borrowed.policy.body.auditors[0].auditor_id,
+                )
+                .unwrap(),
+                signature: iroha_crypto::Signature::from_bytes(
+                    &[1; iroha_crypto::ML_DSA_87_SIGNATURE_BYTES],
+                ),
+            };
             let prepare = PricedPrepareV1 {
-                request,
-                evidence: PricedPrepareEvidenceV1 {
-                    capsule: decoded.capsule,
-                    policy: decoded.policy,
-                    approvals: Vec::new(),
-                    availability,
-                },
+                manifest: request.manifest,
+                authorities: request.authorities,
+                leg_ordinal: request.leg_ordinal,
+                approvals: vec![approval; PRIVATE_SETTLEMENT_MAX_AUDITORS_V1],
+                availability,
             };
             let bytes = norito::encode_canonical(&prepare).unwrap();
-            assert!(bytes.len() <= PRICED_EVIDENCE_REQUEST_MAX_BYTES_V1);
+            assert!(
+                bytes.len() + PRICED_SETTLEMENT_MAX_RECORD_BYTES_V1
+                    <= PricedPrepareV1::ROUTE.request_limit()
+            );
             assert!(norito::decode_canonical::<PricedUploadV1>(&bytes).is_err());
             let actual = norito::decode_canonical::<PricedPrepareV1>(&bytes).unwrap();
-            assert_eq!(actual.request, prepare.request);
-            assert_eq!(actual.evidence.availability, prepare.evidence.availability);
-            actual.evidence.availability.verify(&authority).unwrap();
+            assert!(actual == prepare);
+            assert_eq!(actual.availability.body, body);
+            actual.availability.verify(&authority).unwrap();
         }
     }
 

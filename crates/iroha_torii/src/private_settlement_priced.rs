@@ -238,16 +238,11 @@ impl Operation for PricedPrepareV1 {
         runtime: &PrivateSettlementToriiRuntimeV1,
         account: &AccountId,
     ) -> Result<Self::Response, Response> {
-        new_work(
-            &view,
-            height,
-            account,
-            &self.request.manifest.intent.material,
-        )?;
+        new_work(&view, height, account, &self.manifest.intent.material)?;
         let store = runtime.store()?;
         runtime
             .phase_signer()?
-            .priced_prepare_vote(&view, &store, &self.request, &self.evidence, height)
+            .priced_prepare_vote(&view, &store, self, height)
             .map_err(map_prepare_vote_error)
     }
 }

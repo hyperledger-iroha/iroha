@@ -52,10 +52,11 @@ use crate::{
         auditor::approve_priced_leg_v1,
         availability::{
             PricedAvailabilityBodyV1, PricedAvailabilityCertificateV1, PricedAvailabilityRequestV1,
-            PricedAvailabilityShareV1, PricedPrepareEvidenceV1,
+            PricedAvailabilityShareV1,
         },
         committee::{Apz1PricedLegProofSystemV1, PricedPrepareRequestV1},
         planner::plan_private_swap_pool_registration_v1,
+        transport::PricedPrepareV1,
     },
     state::{State, StateView},
 };
@@ -66,7 +67,7 @@ fn genesis() -> [u8; 32] {
 
 /// Kept on the auditor side until the two committees certify custody.
 pub(crate) struct AuditLegV1 {
-    capsule: PrivateSettlementAuditCapsuleV1,
+    pub(crate) capsule: PrivateSettlementAuditCapsuleV1,
     policy: PrivateSettlementAuditPolicyV1,
     credentials: ApsAuditorCredentialV1,
     amount: u128,
@@ -544,6 +545,13 @@ fn check_upload_refusals(
         };
         let snapshot = state.view();
         let view = PricedCommitteeViewV1::read(&snapshot, height).unwrap();
+        // Immutable hashes may survive verification. A live admission
+        // decision must be made again, even with identical custody bytes.
+        let checked = upload.checked_body(&view, signer.peer_id()).unwrap();
+        assert_eq!(checked.recheck(&view), Ok(()));
+        let mut expired = PricedCommitteeViewV1::read(&snapshot, height).unwrap();
+        expired.context.position.height = upload.intent.material.expiry_height + 1;
+        assert_eq!(checked.recheck(&expired), Err(Rejected));
         let mut intent = upload.intent.clone();
         let max = u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap();
         for (threshold, expected) in [(max, Ok(())), (max + 1, Err(Rejected))] {
@@ -872,7 +880,7 @@ pub(crate) fn certify_payments(
     members: &[IssuingMemberV1],
     height: u64,
     keys: [&[KeyPair]; 2],
-) -> [PricedPrepareEvidenceV1; 2] {
+) -> [PricedPrepareV1; 2] {
     let certificates = [0, 1].map(|i| {
         certify_leg(
             fixture,
@@ -912,9 +920,10 @@ pub(crate) fn certify_payments(
     changed[0].body.shared_bytes -= 1;
     assert!(assemble(&changed).is_err());
     check_joint_custody_quota(evidence, audits, &certificates);
-    [0, 1].map(|i| PricedPrepareEvidenceV1 {
-        policy: audits[i].policy.clone(),
-        capsule: audits[i].capsule.clone(),
+    [0, 1].map(|i| PricedPrepareV1 {
+        manifest: evidence.manifest.clone(),
+        authorities: evidence.authorities.clone(),
+        leg_ordinal: u8::try_from(i).unwrap(),
         approvals: vec![audit_leg(
             fixture,
             &evidence.request(i),
@@ -1009,43 +1018,63 @@ pub(crate) fn check_prepare_refusals(
     fixture: &PricedCoreFixtureV1,
     evidence: &PricedEvidenceV1,
     audit: &AuditLegV1,
-    proof: &PricedPrepareEvidenceV1,
+    proof: &PricedPrepareV1,
     view: &StateView<'_>,
     member: &IssuingMemberV1,
     height: u64,
 ) {
     let (store, signer) = member;
     let root = store.root().parent().unwrap();
-    let request = evidence.request(0);
-    let refuse = |request: &PricedPrepareRequestV1, proof: &PricedPrepareEvidenceV1, at| {
+    let refuse = |request: PricedPrepareV1, at| {
         assert_eq!(
-            signer.priced_prepare_vote(view, store, request, proof, at),
+            signer.priced_prepare_vote(view, store, request, at),
             Err(Rejected)
         );
         assert_eq!(
-            store.staged_priced_prepare_v1(request.manifest.intent.bundle_id.0, 0),
+            store.staged_priced_prepare_v1(proof.manifest.intent.bundle_id.0, 0),
             Ok(None)
         );
         assert_custody_files(root, &["apl1", "apw1"]);
     };
-    refuse(&request, proof, height + 1);
+    refuse(proof.clone(), height + 1);
+    for ordinal in [1, u8::MAX] {
+        let mut wrong_leg = proof.clone();
+        wrong_leg.leg_ordinal = ordinal;
+        refuse(wrong_leg, height);
+    }
     // After availability, rebinding the shared wire still leaves the signed
     // certificate tied to the original evidence address.
     let mut flipped = evidence.clone();
     let middle = flipped.apx.len() / 2;
     flipped.apx[middle] ^= 1;
     flipped.rebind(fixture);
-    refuse(&flipped.request(0), proof, height);
+    let mut rebound = proof.clone();
+    rebound.manifest = flipped.manifest;
+    refuse(rebound, height);
 
     let mut missing = proof.clone();
     missing.approvals.clear();
-    refuse(&request, &missing, height);
+    refuse(missing, height);
     let mut duplicate = proof.clone();
     duplicate.approvals.push(proof.approvals[0].clone());
-    refuse(&request, &duplicate, height);
-    let mut bad = proof.clone();
-    bad.capsule.ciphertext[0] ^= 1;
-    refuse(&request, &bad, height);
+    refuse(duplicate, height);
+    // The capsule can only come from custody. Corrupt its stored ciphertext
+    // while the positive proof verdict and the original inventory are live.
+    let file = fs::read_dir(root.join("sidecar/.priced"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "apl1"))
+        .unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    let offset = bytes
+        .windows(64)
+        .position(|chunk| chunk == &audit.capsule.ciphertext[..64])
+        .unwrap();
+    bytes[offset] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    refuse(proof.clone(), height);
+    bytes[offset] ^= 1;
+    fs::write(&file, &bytes).unwrap();
     let mut bad_signature = proof.clone();
     let foreign = KeyPair::from_seed(vec![0xF2; 32], Algorithm::Ed25519);
     bad_signature.approvals[0] = PrivateSettlementAuditApprovalV1::sign(
@@ -1053,7 +1082,7 @@ pub(crate) fn check_prepare_refusals(
         foreign.private_key(),
     )
     .unwrap();
-    refuse(&request, &bad_signature, height);
+    refuse(bad_signature, height);
     let mut unbound = proof.clone();
     let mut body = proof.approvals[0].body.clone();
     body.proof_digest = Hash::new(b"another payment proof");
@@ -1061,17 +1090,16 @@ pub(crate) fn check_prepare_refusals(
         PrivateSettlementAuditApprovalV1::sign(body, audit.credentials.signing.private_key())
             .unwrap();
     unbound.approvals[0]
-        .verify(&proof.policy, height)
+        .verify(&audit.policy, height)
         .expect("valid signature for another proof");
-    refuse(&request, &unbound, height);
+    refuse(unbound, height);
 
     let authority = fixture.authority(&fixture.market, 0);
     let refuse_certificate = |certificate: PricedAvailabilityCertificateV1| {
-        let mut changed = request.clone();
+        let mut changed = proof.clone();
         changed.manifest.legs[0].availability_certificate_digest = certificate.digest().unwrap();
-        let mut altered = proof.clone();
-        altered.availability = certificate;
-        refuse(&changed, &altered, height);
+        changed.availability = certificate;
+        refuse(changed, height);
     };
     let mut forged = proof.availability.clone();
     forged.aggregate_signature[0] ^= 1;

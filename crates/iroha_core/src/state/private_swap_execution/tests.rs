@@ -2509,7 +2509,23 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
         [0_usize, 1].map(|leg| {
             let authority = priced_authority_for_leg_v1(&evidence.authorities, &routes, leg)
                 .expect("leg authority");
-            let request = evidence.request(leg);
+            let request = &certified[leg];
+            let wire = norito::encode_canonical(request).unwrap();
+            assert!(
+                wire.len() < 64 * 1024,
+                "fixture Prepare must omit retained evidence"
+            );
+            for restricted in [
+                &evidence.apx[..64],
+                &evidence.apz[leg][..64],
+                &audits[leg].capsule.ciphertext[..64],
+            ] {
+                assert!(
+                    !wire
+                        .windows(restricted.len())
+                        .any(|window| window == restricted)
+                );
+            }
             let votes = [0_usize, 1, 2].map(|member| {
                 let root = stores[leg * 3 + member].path();
                 let (store, signer) = members.next().expect("availability issuer");
@@ -2518,38 +2534,19 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
                     let foreign =
                         PrivateSettlementPhaseSignerV1::new(keys[1 - leg][member].clone()).unwrap();
                     assert_eq!(
-                        foreign.priced_prepare_vote(
-                            &view,
-                            &store,
-                            &request,
-                            &certified[leg],
-                            PREPARE_HEIGHT
-                        ),
+                        foreign.priced_prepare_vote(&view, &store, request.clone(), PREPARE_HEIGHT),
                         Err(PrivateSettlementCommitteeErrorV1::Rejected)
                     );
                     let mut substituted = certified[leg].clone();
                     substituted.approvals = certified[1 - leg].approvals.clone();
                     assert_eq!(
-                        signer.priced_prepare_vote(
-                            &view,
-                            &store,
-                            &request,
-                            &substituted,
-                            PREPARE_HEIGHT
-                        ),
+                        signer.priced_prepare_vote(&view, &store, substituted, PREPARE_HEIGHT),
                         Err(PrivateSettlementCommitteeErrorV1::Rejected)
                     );
                     assert_custody_files(root, &["apl1", "apw1"]);
                 }
-                let prepare = || {
-                    signer.priced_prepare_vote(
-                        &view,
-                        &store,
-                        &request,
-                        &certified[leg],
-                        PREPARE_HEIGHT,
-                    )
-                };
+                let prepare =
+                    || signer.priced_prepare_vote(&view, &store, request.clone(), PREPARE_HEIGHT);
                 // The invalid approvals and certificates above must fail before reuse.
                 assert_eq!(store.priced_prepare_proof_hits_v1(), 0);
                 let vote = prepare().expect("a member's priced Prepare vote");
@@ -2592,13 +2589,7 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
                     let cold = open_store(root);
                     assert_eq!(cold.priced_prepare_proof_hits_v1(), 0);
                     assert_eq!(
-                        signer.priced_prepare_vote(
-                            &view,
-                            &cold,
-                            &request,
-                            &certified[leg],
-                            PREPARE_HEIGHT,
-                        ),
+                        signer.priced_prepare_vote(&view, &cold, request.clone(), PREPARE_HEIGHT,),
                         Ok(vote.clone())
                     );
                     assert_eq!(cold.priced_prepare_proof_hits_v1(), 0);
@@ -2628,9 +2619,9 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
     let public = norito::encode_canonical(&barrier).unwrap();
     let contains = |bytes: &[u8]| public.windows(bytes.len()).any(|window| window == bytes);
     assert!(!contains(&evidence.apx[..64]));
-    for (payment, proof) in certified.iter().zip(&evidence.apz) {
+    for ((payment, proof), audit) in certified.iter().zip(&evidence.apz).zip(&audits) {
         assert!(!contains(&proof[..64]));
-        assert!(!contains(&payment.capsule.ciphertext[..64]));
+        assert!(!contains(&audit.capsule.ciphertext[..64]));
         assert!(!contains(payment.approvals[0].signature.payload()));
     }
     let before_registration = harness.model.clone();
