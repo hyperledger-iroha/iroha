@@ -315,7 +315,8 @@ fn stale_fifo_forgery_spends_no_count_bytes_or_quota_and_retains_original_lease(
                 &MergeProposal::default(),
                 Duration::from_millis(3_102),
             )
-            .unwrap();
+            .unwrap()
+            .transactions;
             assert_eq!(
                 selected.len(),
                 1,

@@ -407,6 +407,10 @@ final class PetalMergeTests: XCTestCase {
                 XCTAssertTrue(result.merged.contains(letter), "\(name): the session did not recover lane \(letter) (merged \(result.merged))")
             }
             XCTAssertGreaterThan(result.stats.merges, 0, name)
+            if name == "noisy-480p" {
+                XCTAssertEqual(result.merged, "0132")
+                XCTAssertEqual(result.stats.merges, 2)
+            }
             XCTAssertEqual(Int(result.stats.mergedLanes), result.merged.count, name)
         }
     }

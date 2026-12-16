@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.sdk.offline.petal
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -16,11 +17,10 @@ import android.graphics.RectF
  * katakana tiles of the bands above and below the square. Every petal is drawn
  * antialiased with its notch, along its axis (its outward direction plus its
  * turn): the notch tells a petal from one turned by half a turn, and the turn
- * reader's templates include it. Each colour is one path draw: the finder and
- * backdrop paths, the notched unit petal and the sixteen glyphs are built once,
- * and a frame only gathers the lit petals (the unit petal turned and moved into
- * place), dots, light tiles and glyphs into reused paths, so drawing allocates
- * nothing. Uses API 19 or older graphics calls (`Path.op` for the clipped
+ * reader's templates include it. The square uses one reused path per colour.
+ * Small cards use [PetalKanaRaster] for the bands when the canvas maps each
+ * unit to a display pixel. Other sizes and transformed cards use vector tiles
+ * and glyphs. Uses API 19 or older graphics calls (`Path.op` for the clipped
  * backdrop). Not thread-safe: draw from the UI (or one render) thread.
  */
 class PetalCanvasRenderer {
@@ -65,6 +65,8 @@ class PetalCanvasRenderer {
     /** One petal pointing along `+x` and centred on the origin, minus its notch. */
     private val unitPetal = notchedPetal()
     private val placement = Matrix()
+    private val transform = FloatArray(9)
+    private var bands: BandBitmaps? = null
 
     private val lightPetals = Path()
     private val pinkPetals = Path()
@@ -79,6 +81,7 @@ class PetalCanvasRenderer {
     fun draw(canvas: Canvas, drawList: PetalDrawList, left: Float, top: Float, width: Float) {
         prepareShapes(drawList)
         val palette = drawList.palette
+        val raster = bandBitmaps(canvas, left, top, width.toDouble(), palette)
         val outer = canvas.save()
         canvas.translate(left, top)
         val scale = width / PetalDrawList.CANVAS.toFloat()
@@ -128,7 +131,72 @@ class PetalCanvasRenderer {
             canvas.drawPath(dots[ring], fill)
         }
 
-        // the katakana tiles: light tiles filled, then every glyph stroked in its tile's ink
+        if (raster == null) drawVectorBands(canvas, drawList)
+        canvas.restoreToCount(outer)
+        raster?.draw(canvas, drawList, left, top)
+    }
+
+    /** Include fractional parent translations when aligning the samples to the display. */
+    @Suppress("DEPRECATION") // Check the caller's transform before choosing a pixel grid.
+    private fun bandBitmaps(
+        canvas: Canvas,
+        left: Float,
+        top: Float,
+        width: Double,
+        palette: PetalPalette,
+    ): BandBitmaps? {
+        if (!PetalKanaRaster.supports(width)) return null
+        canvas.getMatrix(placement)
+        placement.getValues(transform)
+        if (transform[Matrix.MSCALE_X] != 1f || transform[Matrix.MSCALE_Y] != 1f ||
+            transform[Matrix.MSKEW_X] != 0f || transform[Matrix.MSKEW_Y] != 0f ||
+            transform[Matrix.MPERSP_0] != 0f || transform[Matrix.MPERSP_1] != 0f ||
+            transform[Matrix.MPERSP_2] != 1f
+        ) return null
+        val x = (left + transform[Matrix.MTRANS_X]).toDouble()
+        val y = (top + transform[Matrix.MTRANS_Y]).toDouble()
+        val phaseX = x - Math.floor(x)
+        val phaseY = y - Math.floor(y)
+        // A tiny negative translation can round to 1 after subtracting its floor.
+        if (!(phaseX < 1.0 && phaseY < 1.0)) return null
+        val current = bands
+        if (current != null && current.width == width && current.phaseX == phaseX &&
+            current.phaseY == phaseY && current.palette == palette
+        ) return current
+        return BandBitmaps(width, phaseX, phaseY, palette).also { bands = it }
+    }
+
+    /** A canvas may replay both draws later. Share scratch pixels but keep distinct images. */
+    private class BandBitmaps(
+        val width: Double,
+        val phaseX: Double,
+        val phaseY: Double,
+        val palette: PetalPalette,
+    ) {
+        private val raster = PetalKanaRaster(width, phaseX, phaseY, palette)
+        private val pixels = IntArray(raster.pixelWidth * maxOf(raster.height(0), raster.height(1)))
+        private val images = Array(PetalLayout.KANA_BANDS) { band ->
+            Bitmap.createBitmap(raster.pixelWidth, raster.height(band), Bitmap.Config.ARGB_8888).apply {
+                density = Bitmap.DENSITY_NONE
+                setHasAlpha(false)
+            }
+        }
+
+        fun draw(canvas: Canvas, drawList: PetalDrawList, left: Float, top: Float) {
+            val x = left - phaseX.toFloat() + raster.left
+            val y = top - phaseY.toFloat()
+            for (band in images.indices) {
+                val image = images[band]
+                raster.render(drawList, band, pixels)
+                image.setPixels(pixels, 0, raster.pixelWidth, 0, 0, raster.pixelWidth, raster.height(band))
+                canvas.drawBitmap(image, x, y + raster.top(band), null)
+            }
+        }
+    }
+
+    /** Light tiles filled, then every glyph stroked in its tile's ink. */
+    private fun drawVectorBands(canvas: Canvas, drawList: PetalDrawList) {
+        val palette = drawList.palette
         lightTiles.rewind()
         inkGlyphs.rewind()
         for (path in darkGlyphs) path.rewind()
@@ -153,7 +221,6 @@ class PetalCanvasRenderer {
             stroke.color = opaque(palette.darkGlyphColor(row))
             canvas.drawPath(darkGlyphs[row], stroke)
         }
-        canvas.restoreToCount(outer)
     }
 
     /** Builds the finder and backdrop paths the first time (draw lists share them between frames). */

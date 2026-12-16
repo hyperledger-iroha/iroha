@@ -35,24 +35,6 @@ use crate::{
 };
 
 #[inline]
-fn add_offset(base: usize, inc: usize) -> Result<usize, Error> {
-    base.checked_add(inc).ok_or_else(|| Error::LengthMismatch)
-}
-
-#[inline]
-fn mul_checked(a: usize, b: usize) -> Result<usize, Error> {
-    a.checked_mul(b).ok_or_else(|| Error::LengthMismatch)
-}
-
-#[inline]
-fn take_bytes<'a>(bytes: &'a [u8], off: &mut usize, len: usize) -> Result<&'a [u8], Error> {
-    let end = add_offset(*off, len)?;
-    let slice = bytes.get(*off..end).ok_or(Error::LengthMismatch)?;
-    *off = end;
-    Ok(slice)
-}
-
-#[inline]
 fn read_row_count_prefix(bytes: &[u8]) -> Result<usize, Error> {
     let raw = bytes.get(..4).ok_or_else(|| Error::LengthMismatch)?;
     let mut prefix = [0u8; 4];
@@ -69,115 +51,269 @@ fn read_row_count_prefix(bytes: &[u8]) -> Result<usize, Error> {
     Ok(count as usize)
 }
 
-#[inline]
-fn read_ncb_header(bytes: &[u8]) -> Result<(usize, u8, usize), Error> {
-    if bytes.len() < 5 {
-        return Err(Error::LengthMismatch);
-    }
-    Ok((read_row_count_prefix(bytes)?, bytes[4], 5))
+/// Reads columns in wire order, keeping the row count and alignment origin
+/// with the input. Returned slices borrow the block, never the cursor.
+struct ColumnReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+    rows: usize,
 }
 
-#[inline]
-fn align_offset_checked(bytes: &[u8], off: &mut usize, align: usize) -> Result<(), Error> {
-    debug_assert!(align.is_power_of_two());
-    let mask = align - 1;
-    let mis = *off & mask;
-    if mis != 0 {
-        let pad = align - mis;
-        let end = add_offset(*off, pad)?;
-        let padding = bytes.get(*off..end).ok_or_else(|| Error::LengthMismatch)?;
-        if padding.iter().any(|&b| b != 0) {
+impl<'a> ColumnReader<'a> {
+    #[inline]
+    fn block(bytes: &'a [u8]) -> Result<(Self, u8), Error> {
+        let &descriptor = bytes.get(4).ok_or_else(|| Error::LengthMismatch)?;
+        let reader = Self {
+            bytes,
+            offset: 5,
+            rows: read_row_count_prefix(bytes)?,
+        };
+        Ok((reader, descriptor))
+    }
+
+    fn standalone(bytes: &'a [u8], rows: usize) -> Result<Self, Error> {
+        core::enforce_decode_sequence_length(
+            u64::try_from(rows).map_err(|_| Error::LengthMismatch)?,
+        )?;
+        Ok(Self {
+            bytes,
+            offset: 0,
+            rows,
+        })
+    }
+
+    #[inline]
+    fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        let bytes = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        self.offset = end;
+        Ok(bytes)
+    }
+
+    #[inline]
+    fn array(&mut self, count: usize, width: usize) -> Result<&'a [u8], Error> {
+        let len = count
+            .checked_mul(width)
+            .ok_or_else(|| Error::LengthMismatch)?;
+        self.take(len)
+    }
+
+    #[inline]
+    fn padding(&mut self, position: usize, alignment: usize) -> Result<(), Error> {
+        let pad = position.next_multiple_of(alignment) - position;
+        if pad != 0 && self.take(pad)?.iter().any(|&byte| byte != 0) {
             return Err(Error::LengthMismatch);
         }
-        *off = end;
+        Ok(())
     }
-    Ok(())
+
+    #[inline]
+    fn align(&mut self, alignment: usize) -> Result<(), Error> {
+        self.padding(self.offset, alignment)
+    }
+
+    #[inline]
+    fn finish(self) -> Result<(), Error> {
+        if self.offset == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(Error::LengthMismatch)
+        }
+    }
+
+    #[inline]
+    fn bitmap(&mut self) -> Result<&'a [u8], Error> {
+        let bits = self.take(self.rows.div_ceil(8))?;
+        let used = self.rows % 8;
+        if used != 0 && bits[bits.len() - 1] >> used != 0 {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(bits)
+    }
+
+    #[inline]
+    fn flags(mut self) -> Result<&'a [u8], Error> {
+        let bits = self.bitmap()?;
+        self.finish()?;
+        Ok(bits)
+    }
+
+    fn presence(&mut self) -> Result<(&'a [u8], usize), Error> {
+        let bits = self.bitmap()?;
+        // This padding is relative to the bitmap, even after unaligned deltas.
+        self.padding(bits.len(), 4)?;
+        let present = bits.iter().map(|byte| byte.count_ones() as usize).sum();
+        Ok((bits, present))
+    }
+
+    fn optional_values(&mut self) -> Result<(&'a [u8], &'a [u8]), Error> {
+        let (presence, present) = self.presence()?;
+        Ok((presence, self.array(present, 4)?))
+    }
+
+    // Adjacent offsets delimit a field. Once the table is monotone, bounding
+    // its last entry bounds every field, including empty ones.
+    fn offsets(&mut self, count: usize) -> Result<(&'a [u8], u32), Error> {
+        let entries = count.checked_add(1).ok_or_else(|| Error::LengthMismatch)?;
+        let offsets = self.array(entries, 4)?;
+        let (words, _) = offsets.as_chunks::<4>();
+        if words[0] != [0; 4] {
+            return Err(Error::LengthMismatch);
+        }
+        let mut last = 0;
+        for &word in &words[1..] {
+            let next = u32::from_le_bytes(word);
+            if next < last {
+                return Err(Error::LengthMismatch);
+            }
+            last = next;
+        }
+        Ok((offsets, last))
+    }
+
+    #[inline]
+    fn byte_column(&mut self) -> Result<(&'a [u8], &'a [u8]), Error> {
+        self.align(4)?;
+        let (offsets, len) = self.offsets(self.rows)?;
+        Ok((offsets, self.take(len as usize)?))
+    }
+
+    fn name_data(&mut self, count: usize) -> Result<(&'a [u8], &'a [u8]), Error> {
+        let (offsets, len) = self.offsets(count)?;
+        core::enforce_decode_field_length(u64::from(len))?;
+        Ok((offsets, self.take(len as usize)?))
+    }
+
+    fn names(
+        &mut self,
+        rows: usize,
+        dictionary: Option<CheckCodes>,
+    ) -> Result<NameColumn<'a>, Error> {
+        self.align(4)?;
+        let count = if dictionary.is_some() {
+            let count = read_u32_at(self.take(4)?, 0);
+            core::enforce_decode_sequence_length(u64::from(count))?;
+            count as usize
+        } else {
+            rows
+        };
+        let (offsets, data) = self.name_data(count)?;
+        let codes = if let Some(check) = dictionary {
+            self.align(4)?;
+            let codes = self.array(rows, 4)?;
+            if matches!(check, CheckCodes::OnRead)
+                && codes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|&code| u32::from_le_bytes(code) as usize >= count)
+            {
+                return Err(Error::LengthMismatch);
+            }
+            Some(codes)
+        } else {
+            None
+        };
+        Ok(NameColumn {
+            offsets,
+            blob: validated_name_blob(offsets, data)?,
+            codes,
+        })
+    }
+
+    #[inline]
+    fn ids(&mut self, delta: bool) -> Result<Cow<'a, [u64]>, Error> {
+        self.integers(self.rows, delta, u64::from_le_bytes, |raw| {
+            // SAFETY: All u64 bit patterns are valid. align_to provides alignment.
+            unsafe { raw.align_to::<u64>() }
+        })
+    }
+
+    #[inline]
+    fn values(&mut self, count: usize, delta: bool) -> Result<Cow<'a, [u32]>, Error> {
+        self.integers(count, delta, u32::from_le_bytes, |raw| {
+            // SAFETY: All u32 bit patterns are valid. align_to provides alignment.
+            unsafe { raw.align_to::<u32>() }
+        })
+    }
+
+    // Keep the conversion statically dispatched so unaligned columns
+    // can compile to a bulk copy on little-endian hosts.
+    #[inline]
+    fn integers<T, const WIDTH: usize>(
+        &mut self,
+        count: usize,
+        delta: bool,
+        from_le_bytes: impl Fn([u8; WIDTH]) -> T,
+        align: impl FnOnce(&'a [u8]) -> (&'a [u8], &'a [T], &'a [u8]),
+    ) -> Result<Cow<'a, [T]>, Error>
+    where
+        T: Copy + Into<i128> + TryFrom<i128>,
+    {
+        self.align(WIDTH)?;
+        if delta {
+            return self.deltas(count, from_le_bytes).map(Cow::Owned);
+        }
+        let raw = self.array(count, WIDTH)?;
+        if cfg!(target_endian = "little")
+            && let ([], words, []) = align(raw)
+        {
+            return Ok(Cow::Borrowed(words));
+        }
+        Ok(Cow::Owned(
+            raw.as_chunks::<WIDTH>()
+                .0
+                .iter()
+                .copied()
+                .map(from_le_bytes)
+                .collect(),
+        ))
+    }
+
+    // The base has the column's width. Every subsequent delta is a signed i64,
+    // so addition in i128 is exact even at either end of the u64 range.
+    fn deltas<T, const WIDTH: usize>(
+        &mut self,
+        count: usize,
+        from_le_bytes: impl Fn([u8; WIDTH]) -> T,
+    ) -> Result<Vec<T>, Error>
+    where
+        T: Copy + Into<i128> + TryFrom<i128>,
+    {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let base = self.take(WIDTH)?.try_into().expect("fixed-width base");
+        let mut value = from_le_bytes(base);
+        let mut values = Vec::with_capacity(count);
+        values.push(value);
+        for _ in 1..count {
+            let (encoded, used) = core::decode_varint_from_slice(&self.bytes[self.offset..])?;
+            self.offset += used;
+            let next = value.into() + i128::from(zigzag_decode(encoded));
+            value = T::try_from(next).map_err(|_| Error::LengthMismatch)?;
+            values.push(value);
+        }
+        Ok(values)
+    }
 }
 
-#[inline]
-fn validate_bitset_padding(bits: &[u8], n: usize) -> Result<(), Error> {
-    let rem = n & 7;
-    if rem == 0 || bits.is_empty() {
-        return Ok(());
-    }
-    let mask = (1u8 << rem) - 1;
-    let last = bits[bits.len() - 1];
-    if (last & !mask) != 0 {
-        return Err(Error::LengthMismatch);
-    }
-    Ok(())
-}
-
-fn take_bitset_tail<'a>(bytes: &'a [u8], off: &mut usize, n: usize) -> Result<&'a [u8], Error> {
-    let bits = take_bytes(bytes, off, n.div_ceil(8))?;
-    validate_bitset_padding(bits, n)?;
-    ensure_no_trailing(bytes, *off)?;
-    Ok(bits)
-}
-
-fn take_presence<'a>(
-    bytes: &'a [u8],
-    off: &mut usize,
-    n: usize,
-) -> Result<(&'a [u8], usize), Error> {
-    // Padding is relative to the start of the optional column, even when
-    // a variable-width ID column precedes it.
-    let column = bytes.get(*off..).ok_or(Error::LengthMismatch)?;
-    let mut used = 0;
-    let presence = take_bytes(column, &mut used, n.div_ceil(8))?;
-    validate_bitset_padding(presence, n)?;
-    align_offset_checked(column, &mut used, 4)?;
-    *off += used;
-    let present = presence.iter().map(|byte| byte.count_ones() as usize).sum();
-    Ok((presence, present))
+/// Infallible scans require validated codes. Four-column string views only
+/// expose fallible lookups and check the requested code at that point.
+enum CheckCodes {
+    OnRead,
+    OnAccess,
 }
 
 #[inline]
 fn bit_at(bits: &[u8], i: usize) -> bool {
     bits[i / 8] & (1 << (i % 8)) != 0
-}
-
-#[inline]
-fn ensure_no_trailing(bytes: &[u8], off: usize) -> Result<(), Error> {
-    if off == bytes.len() {
-        Ok(())
-    } else {
-        Err(Error::LengthMismatch)
-    }
-}
-
-// Each field occupies the range between adjacent offsets. Once the table is
-// monotone, bounding its last entry bounds every field, including empty ones.
-fn take_offsets<'a>(
-    bytes: &'a [u8],
-    off: &mut usize,
-    count: usize,
-) -> Result<(&'a [u8], u32), Error> {
-    let entries = add_offset(count, 1)?;
-    let offsets = take_bytes(bytes, off, mul_checked(entries, 4)?)?;
-    let (words, _) = offsets.as_chunks::<4>();
-    if words[0] != [0; 4] {
-        return Err(Error::LengthMismatch);
-    }
-    let mut last = 0;
-    for &word in &words[1..] {
-        let next = u32::from_le_bytes(word);
-        if next < last {
-            return Err(Error::LengthMismatch);
-        }
-        last = next;
-    }
-    Ok((offsets, last))
-}
-
-fn take_name_data<'a>(
-    bytes: &'a [u8],
-    off: &mut usize,
-    count: usize,
-) -> Result<(&'a [u8], &'a [u8]), Error> {
-    let (offsets, len) = take_offsets(bytes, off, count)?;
-    core::enforce_decode_field_length(u64::from(len))?;
-    Ok((offsets, take_bytes(bytes, off, len as usize)?))
 }
 
 // A valid blob can still contain an offset inside a multibyte character.
@@ -191,90 +327,6 @@ fn validated_name_blob<'a>(offsets: &[u8], data: &'a [u8]) -> Result<&'a str, Er
     }
     Ok(blob)
 }
-
-// The base has the column's width. Every subsequent delta is a signed i64,
-// so addition in i128 is exact even at either end of the u64 range.
-fn decode_deltas<T, const WIDTH: usize>(
-    bytes: &[u8],
-    off: &mut usize,
-    n: usize,
-    from_le_bytes: fn([u8; WIDTH]) -> T,
-) -> Result<Vec<T>, Error>
-where
-    T: Copy + Into<i128> + TryFrom<i128>,
-{
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let base = take_bytes(bytes, off, WIDTH)?
-        .try_into()
-        .expect("fixed-width base");
-    let mut value = from_le_bytes(base);
-    let mut values = Vec::with_capacity(n);
-    values.push(value);
-    for _ in 1..n {
-        let (encoded, used) = core::decode_varint_from_slice(&bytes[*off..])?;
-        *off += used;
-        let next = value.into() + i128::from(zigzag_decode(encoded));
-        value = T::try_from(next).map_err(|_| Error::LengthMismatch)?;
-        values.push(value);
-    }
-    Ok(values)
-}
-
-fn decode_ids_column<'a>(
-    bytes: &'a [u8],
-    off: &mut usize,
-    n: usize,
-    use_delta: bool,
-) -> Result<Cow<'a, [u64]>, Error> {
-    align_offset_checked(bytes, off, 8)?;
-    if use_delta {
-        return decode_deltas(bytes, off, n, u64::from_le_bytes).map(Cow::Owned);
-    }
-    let raw = take_bytes(bytes, off, mul_checked(n, 8)?)?;
-    // SAFETY: All u64 bit patterns are valid. Only borrow a fully aligned
-    // slice when the host byte order matches the wire.
-    let (head, words, tail) = unsafe { raw.align_to::<u64>() };
-    if cfg!(target_endian = "little") && head.is_empty() && tail.is_empty() {
-        return Ok(Cow::Borrowed(words));
-    }
-    Ok(Cow::Owned(
-        raw.as_chunks::<8>()
-            .0
-            .iter()
-            .copied()
-            .map(u64::from_le_bytes)
-            .collect(),
-    ))
-}
-
-fn decode_u32_column<'a>(
-    bytes: &'a [u8],
-    off: &mut usize,
-    n: usize,
-    use_delta: bool,
-) -> Result<Cow<'a, [u32]>, Error> {
-    align_offset_checked(bytes, off, 4)?;
-    if use_delta {
-        return decode_deltas(bytes, off, n, u32::from_le_bytes).map(Cow::Owned);
-    }
-    let raw = take_bytes(bytes, off, mul_checked(n, 4)?)?;
-    // SAFETY: All u32 bit patterns are valid and align_to supplies alignment.
-    let (head, words, tail) = unsafe { raw.align_to::<u32>() };
-    if cfg!(target_endian = "little") && head.is_empty() && tail.is_empty() {
-        return Ok(Cow::Borrowed(words));
-    }
-    Ok(Cow::Owned(
-        raw.as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect(),
-    ))
-}
-
 /// Descriptor for `(u64, str, bool)` columns.
 const DESC_U64_STR_BOOL: u8 = 0x13;
 /// Descriptor for `(u64, dict(str), bool)` columns (dictionary-coded strings).
@@ -292,8 +344,8 @@ const DESC_U64_OPTU32_BOOL: u8 = 0x1C;
 const DESC_U64_DELTA_OPTU32_BOOL: u8 = 0x5C;
 
 /// Variant tags in the enum payload.
-const TAG_NAME: u8 = 0;
-const TAG_CODE: u8 = 1;
+pub(super) const TAG_NAME: u8 = 0;
+pub(super) const TAG_CODE: u8 = 1;
 
 /// Descriptor for `(u64, bytes, bool)` columns (offsets+blob; no dict).
 const DESC_U64_BYTES_BOOL: u8 = 0x14;
@@ -442,49 +494,6 @@ impl<'a> NameColumn<'a> {
     }
 }
 
-#[inline]
-fn decode_offset_names<'a>(
-    bytes: &'a [u8],
-    offset: &mut usize,
-    rows: usize,
-) -> Result<NameColumn<'a>, Error> {
-    align_offset_checked(bytes, offset, 4)?;
-    let (offs_bytes, data) = take_name_data(bytes, offset, rows)?;
-    Ok(NameColumn {
-        offsets: offs_bytes,
-        blob: validated_name_blob(offs_bytes, data)?,
-        codes: None,
-    })
-}
-
-#[inline]
-fn decode_dict_names<'a>(
-    bytes: &'a [u8],
-    offset: &mut usize,
-    rows: usize,
-    validate_codes: bool,
-) -> Result<NameColumn<'a>, Error> {
-    align_offset_checked(bytes, offset, 4)?;
-    let dict_len_raw = read_u32_at(take_bytes(bytes, offset, 4)?, 0);
-    core::enforce_decode_sequence_length(u64::from(dict_len_raw))?;
-    let dict_len = dict_len_raw as usize;
-    let (dict_offs_bytes, data) = take_name_data(bytes, offset, dict_len)?;
-    align_offset_checked(bytes, offset, 4)?;
-    let codes_bytes = take_bytes(bytes, offset, mul_checked(rows, 4)?)?;
-    if validate_codes {
-        for index in 0..rows {
-            if read_u32_at(codes_bytes, index) as usize >= dict_len {
-                return Err(Error::LengthMismatch);
-            }
-        }
-    }
-    Ok(NameColumn {
-        offsets: dict_offs_bytes,
-        blob: validated_name_blob(dict_offs_bytes, data)?,
-        codes: Some(codes_bytes),
-    })
-}
-
 // All NCB layouts decode exactly one ID per row, including delta-coded IDs.
 macro_rules! ncb_view_accessors {
     () => {
@@ -535,19 +544,15 @@ impl<'a> NcbU64StrBoolView<'a> {
 
 /// Parse a byte slice into an NCB `(u64, str, bool)` view.
 pub fn view_ncb_u64_str_bool(bytes: &[u8]) -> Result<NcbU64StrBoolView<'_>, Error> {
-    let (n, desc, mut off) = read_ncb_header(bytes)?;
-    // Column 1: ids (aligned to 8) or delta-coded
-    let ids = decode_ids_column(bytes, &mut off, n, desc == DESC_U64_DELTA_STR_BOOL)?;
-    // Column 2: strings
-    let names = if desc == DESC_U64_STR_BOOL || desc == DESC_U64_DELTA_STR_BOOL {
-        decode_offset_names(bytes, &mut off, n)?
-    } else if desc == DESC_U64_DICT_STR_BOOL {
-        decode_dict_names(bytes, &mut off, n, true)?
-    } else {
-        return Err(Error::Message("invalid NCB descriptor".into()));
+    let (mut reader, desc) = ColumnReader::block(bytes)?;
+    let ids = reader.ids(desc == DESC_U64_DELTA_STR_BOOL)?;
+    let dictionary = match desc {
+        DESC_U64_STR_BOOL | DESC_U64_DELTA_STR_BOOL => None,
+        DESC_U64_DICT_STR_BOOL => Some(CheckCodes::OnRead),
+        _ => return Err(Error::Message("invalid NCB descriptor".into())),
     };
-
-    let bits = take_bitset_tail(bytes, &mut off, n)?;
+    let names = reader.names(reader.rows, dictionary)?;
+    let bits = reader.flags()?;
 
     Ok(NcbU64StrBoolView { ids, names, bits })
 }
@@ -1015,18 +1020,18 @@ impl<'a> NcbU64OptStrBoolView<'a> {
 }
 
 pub fn view_ncb_u64_optstr_bool(bytes: &[u8]) -> Result<NcbU64OptStrBoolView<'_>, Error> {
-    let (n, desc, mut off) = read_ncb_header(bytes)?;
+    let (mut reader, desc) = ColumnReader::block(bytes)?;
     if desc != DESC_U64_OPTSTR_BOOL && desc != DESC_U64_DELTA_OPTSTR_BOOL {
         return Err(Error::Message("invalid NCB optstr descriptor".into()));
     }
-    let ids = decode_ids_column(bytes, &mut off, n, desc == DESC_U64_DELTA_OPTSTR_BOOL)?;
-    let (presence, present) = take_presence(bytes, &mut off, n)?;
-    let (offsets, len) = take_offsets(bytes, &mut off, present)?;
+    let ids = reader.ids(desc == DESC_U64_DELTA_OPTSTR_BOOL)?;
+    let (presence, present) = reader.presence()?;
+    let (offsets, len) = reader.offsets(present)?;
     // An embedded column must fit in the block before its field is charged.
-    let blob = take_bytes(bytes, &mut off, len as usize)?;
+    let blob = reader.take(len as usize)?;
     core::enforce_decode_field_length(u64::from(len))?;
-    let opt = OptStrColView::from_parts(n, presence, offsets, blob)?;
-    let bits = take_bitset_tail(bytes, &mut off, n)?;
+    let opt = OptStrColView::from_parts(reader.rows, presence, offsets, blob)?;
+    let bits = reader.flags()?;
     Ok(NcbU64OptStrBoolView { ids, opt, bits })
 }
 
@@ -1055,17 +1060,17 @@ impl<'a> NcbU64OptU32BoolView<'a> {
 }
 
 pub fn view_ncb_u64_optu32_bool(bytes: &[u8]) -> Result<NcbU64OptU32BoolView<'_>, Error> {
-    let (n, desc, mut off) = read_ncb_header(bytes)?;
+    let (mut reader, desc) = ColumnReader::block(bytes)?;
     if desc != DESC_U64_OPTU32_BOOL && desc != DESC_U64_DELTA_OPTU32_BOOL {
         return Err(Error::Message("invalid NCB optu32 descriptor".into()));
     }
-    let ids = decode_ids_column(bytes, &mut off, n, desc == DESC_U64_DELTA_OPTU32_BOOL)?;
-    let (presence, vals_bytes) = take_optional_values(bytes, &mut off, n)?;
+    let ids = reader.ids(desc == DESC_U64_DELTA_OPTU32_BOOL)?;
+    let (presence, vals_bytes) = reader.optional_values()?;
     let opt = OptU32ColView {
-        rank: Rank256Cache::build(presence, n)?,
+        rank: Rank256Cache::build(presence, reader.rows)?,
         vals_bytes,
     };
-    let bits = take_bitset_tail(bytes, &mut off, n)?;
+    let bits = reader.flags()?;
     Ok(NcbU64OptU32BoolView { ids, opt, bits })
 }
 
@@ -1169,15 +1174,13 @@ fn plan_bytes(rows: &[(u64, &[u8], bool)]) -> Option<NcbBlock<impl FnOnce(&mut B
 }
 
 pub fn view_ncb_u64_bytes_bool(bytes: &[u8]) -> Result<NcbU64BytesBoolView<'_>, Error> {
-    let (n, desc, mut off) = read_ncb_header(bytes)?;
+    let (mut reader, desc) = ColumnReader::block(bytes)?;
     if desc != DESC_U64_BYTES_BOOL && desc != DESC_U64_DELTA_BYTES_BOOL {
         return Err(Error::Message("invalid NCB bytes descriptor".into()));
     }
-    let ids = decode_ids_column(bytes, &mut off, n, desc == DESC_U64_DELTA_BYTES_BOOL)?;
-    align_offset_checked(bytes, &mut off, 4)?;
-    let (offs_bytes, len) = take_offsets(bytes, &mut off, n)?;
-    let blob = take_bytes(bytes, &mut off, len as usize)?;
-    let bits = take_bitset_tail(bytes, &mut off, n)?;
+    let ids = reader.ids(desc == DESC_U64_DELTA_BYTES_BOOL)?;
+    let (offs_bytes, blob) = reader.byte_column()?;
+    let bits = reader.flags()?;
     Ok(NcbU64BytesBoolView {
         ids,
         offs_bytes,
@@ -1248,13 +1251,13 @@ fn plan_integer_rows(
 }
 
 pub fn view_ncb_u64_u32_bool(bytes: &[u8]) -> Result<NcbU64U32BoolView<'_>, Error> {
-    let (n, desc, mut off) = read_ncb_header(bytes)?;
+    let (mut reader, desc) = ColumnReader::block(bytes)?;
     let (id_delta, value_delta, _) = U32_DESCRIPTORS
         .decode(desc)
         .ok_or_else(|| Error::Message("invalid NCB u64-u32 descriptor".into()))?;
-    let ids = decode_ids_column(bytes, &mut off, n, id_delta)?;
-    let vals = decode_u32_column(bytes, &mut off, n, value_delta)?;
-    let bits = take_bitset_tail(bytes, &mut off, n)?;
+    let ids = reader.ids(id_delta)?;
+    let vals = reader.values(reader.rows, value_delta)?;
+    let bits = reader.flags()?;
     Ok(NcbU64U32BoolView { ids, vals, bits })
 }
 
@@ -1540,18 +1543,14 @@ impl<'a> NcbU64StrU32BoolView<'a> {
 }
 
 pub fn view_ncb_u64_str_u32_bool(bytes: &[u8]) -> Result<NcbU64StrU32BoolView<'_>, Error> {
-    let (n, desc, mut off) = read_ncb_header(bytes)?;
+    let (mut reader, desc) = ColumnReader::block(bytes)?;
     let (id_delta, u32_delta, dictionary) = STR_U32_DESCRIPTORS
         .decode(desc)
         .ok_or_else(|| Error::Message("invalid NCB u64-str-u32-bool descriptor".into()))?;
-    let ids = decode_ids_column(bytes, &mut off, n, id_delta)?;
-    let names = if dictionary {
-        decode_dict_names(bytes, &mut off, n, false)?
-    } else {
-        decode_offset_names(bytes, &mut off, n)?
-    };
-    let vals = decode_u32_column(bytes, &mut off, n, u32_delta)?;
-    let bits = take_bitset_tail(bytes, &mut off, n)?;
+    let ids = reader.ids(id_delta)?;
+    let names = reader.names(reader.rows, dictionary.then_some(CheckCodes::OnAccess))?;
+    let vals = reader.values(reader.rows, u32_delta)?;
+    let bits = reader.flags()?;
     Ok(NcbU64StrU32BoolView {
         ids,
         names,
@@ -1700,16 +1699,14 @@ pub fn encode_ncb_u64_bytes_u32_bool(rows: &[(u64, &[u8], u32, bool)]) -> Vec<u8
 }
 
 pub fn view_ncb_u64_bytes_u32_bool(bytes: &[u8]) -> Result<NcbU64BytesU32BoolView<'_>, Error> {
-    let (n, desc, mut off) = read_ncb_header(bytes)?;
+    let (mut reader, desc) = ColumnReader::block(bytes)?;
     let (id_delta, u32_delta, _) = BYTES_U32_DESCRIPTORS
         .decode(desc)
         .ok_or_else(|| Error::Message("invalid NCB u64-bytes-u32-bool descriptor".into()))?;
-    let ids = decode_ids_column(bytes, &mut off, n, id_delta)?;
-    align_offset_checked(bytes, &mut off, 4)?;
-    let (offs_bytes, len) = take_offsets(bytes, &mut off, n)?;
-    let blob = take_bytes(bytes, &mut off, len as usize)?;
-    let vals = decode_u32_column(bytes, &mut off, n, u32_delta)?;
-    let bits = take_bitset_tail(bytes, &mut off, n)?;
+    let ids = reader.ids(id_delta)?;
+    let (offs_bytes, blob) = reader.byte_column()?;
+    let vals = reader.values(reader.rows, u32_delta)?;
+    let bits = reader.flags()?;
     Ok(NcbU64BytesU32BoolView {
         ids,
         offs_bytes,
@@ -1974,14 +1971,17 @@ pub fn view_aos_u64_optu32_bool(body: &[u8]) -> Result<AosU64OptU32BoolView, Err
     Ok(AosU64OptU32BoolView { rows })
 }
 
-/// An enum field borrowed from an AoS body.
-pub enum AosEnumRef<'a> {
+/// Enum payload shared by the row encoders and the AoS and NCB views.
+/// A borrowed name refers to the input bytes and can outlive the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumBorrow<'a> {
     /// Validated name.
     Name(&'a str),
     /// Numeric code.
     Code(u32),
 }
 
+// Preserve deferred UTF-8 validation for AoS views.
 enum AosEnumValue<'a> {
     Name(&'a [u8]),
     Code(u32),
@@ -1996,10 +1996,10 @@ impl<'a> AosU64EnumBoolView<'a> {
     aos_view_accessors!();
 
     /// Read this row's variant and validate the name if present.
-    pub fn payload(&'a self, i: usize) -> Result<AosEnumRef<'a>, Error> {
+    pub fn payload(&self, i: usize) -> Result<EnumBorrow<'a>, Error> {
         match self.rows[i].value {
-            AosEnumValue::Name(bytes) => validated_str(bytes).map(AosEnumRef::Name),
-            AosEnumValue::Code(code) => Ok(AosEnumRef::Code(code)),
+            AosEnumValue::Name(bytes) => validated_str(bytes).map(EnumBorrow::Name),
+            AosEnumValue::Code(code) => Ok(EnumBorrow::Code(code)),
         }
     }
 }
@@ -2010,8 +2010,8 @@ pub fn view_aos_u64_enum_bool(body: &[u8]) -> Result<AosU64EnumBoolView<'_>, Err
         body,
         aos::read_enum_len(body)?,
         |cursor| match cursor.read_byte()? {
-            0 => cursor.read_bytes().map(AosEnumValue::Name),
-            1 => cursor.read_u32().map(AosEnumValue::Code),
+            TAG_NAME => cursor.read_bytes().map(AosEnumValue::Name),
+            TAG_CODE => cursor.read_u32().map(AosEnumValue::Code),
             tag => Err(Error::invalid_tag(
                 "building AoS enum view discriminant",
                 tag,
@@ -2022,11 +2022,22 @@ pub fn view_aos_u64_enum_bool(body: &[u8]) -> Result<AosU64EnumBoolView<'_>, Err
     Ok(AosU64EnumBoolView { rows })
 }
 
-/// Owned enum used by the enum-shaped adaptive encoder/decoder.
-#[derive(Debug, Clone, PartialEq)]
+/// Owned payload returned by the AoS and adaptive row decoders.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowEnumOwned {
+    /// Validated name.
     Name(String),
+    /// Numeric code.
     Code(u32),
+}
+
+impl From<EnumBorrow<'_>> for RowEnumOwned {
+    fn from(value: EnumBorrow<'_>) -> Self {
+        match value {
+            EnumBorrow::Name(name) => Self::Name(name.to_owned()),
+            EnumBorrow::Code(code) => Self::Code(code),
+        }
+    }
 }
 
 /// Encode `(u64, enum{Name(String)|Code(u32)}, bool)` rows using an adaptive payload.
@@ -2061,11 +2072,7 @@ pub fn decode_rows_u64_enum_bool_adaptive(
         |body| {
             let view = view_ncb_u64_enum_bool(body)?;
             materialize_rows(view.len(), |i| {
-                let value = match view.payload(i)? {
-                    ColEnumRef::Name(name) => RowEnumOwned::Name(name.to_owned()),
-                    ColEnumRef::Code(code) => RowEnumOwned::Code(code),
-                };
-                Ok((view.id(i), value, view.flag(i)))
+                Ok((view.id(i), view.payload(i)?.into(), view.flag(i)))
             })
         },
     )
@@ -3182,13 +3189,10 @@ pub fn encode_opt_str_column(values: &[Option<&str>]) -> (Vec<u8>, usize) {
 /// Construct a borrowed optional string column view from `bytes`.
 /// Layout: [bitset ceil(n/8)] [pad→4] [u32 offs; present+1] [utf8 blob]
 pub fn view_opt_str_column(bytes: &[u8], n_rows: usize) -> Result<OptStrColView<'_>, Error> {
-    crate::core::enforce_decode_sequence_length(
-        u64::try_from(n_rows).map_err(|_| Error::LengthMismatch)?,
-    )?;
-    let mut off = 0;
-    let (presence, present) = take_presence(bytes, &mut off, n_rows)?;
-    let (offsets, blob) = take_name_data(bytes, &mut off, present)?;
-    ensure_no_trailing(bytes, off)?;
+    let mut reader = ColumnReader::standalone(bytes, n_rows)?;
+    let (presence, present) = reader.presence()?;
+    let (offsets, blob) = reader.name_data(present)?;
+    reader.finish()?;
     OptStrColView::from_parts(n_rows, presence, offsets, blob)
 }
 
@@ -3212,16 +3216,6 @@ impl OptU32ColView<'_> {
     }
 }
 
-fn take_optional_values<'a>(
-    bytes: &'a [u8],
-    off: &mut usize,
-    n: usize,
-) -> Result<(&'a [u8], &'a [u8]), Error> {
-    let (presence, present) = take_presence(bytes, off, n)?;
-    let values = take_bytes(bytes, off, mul_checked(present, 4)?)?;
-    Ok((presence, values))
-}
-
 /// Encode an optional u32 column: [bitset ceil(n/8)] [pad→4] [u32; present]
 pub fn encode_opt_u32_column(values: &[Option<u32>]) -> (Vec<u8>, usize) {
     encode_optional_column(values)
@@ -3229,12 +3223,9 @@ pub fn encode_opt_u32_column(values: &[Option<u32>]) -> (Vec<u8>, usize) {
 
 /// View an optional u32 column from bytes and logical row count.
 pub fn view_opt_u32_column(bytes: &[u8], n_rows: usize) -> Result<OptU32ColView<'_>, Error> {
-    crate::core::enforce_decode_sequence_length(
-        u64::try_from(n_rows).map_err(|_| Error::LengthMismatch)?,
-    )?;
-    let mut off = 0;
-    let (presence, vals_bytes) = take_optional_values(bytes, &mut off, n_rows)?;
-    ensure_no_trailing(bytes, off)?;
+    let mut reader = ColumnReader::standalone(bytes, n_rows)?;
+    let (presence, vals_bytes) = reader.optional_values()?;
+    reader.finish()?;
     Ok(OptU32ColView {
         rank: Rank256Cache::build(presence, n_rows)?,
         vals_bytes,
@@ -3242,12 +3233,6 @@ pub fn view_opt_u32_column(bytes: &[u8], n_rows: usize) -> Result<OptU32ColView<
 }
 
 // ===== Enum column support: BenchEnum(Name(String)|Code(u32)) rows =====
-
-/// Borrowed enum reference produced from the enum column.
-pub enum ColEnumRef<'a> {
-    Name(&'a str),
-    Code(u32),
-}
 
 /// One bit per Name row, plus the number of names in preceding words.
 /// Code rows are the complement within the validated row count.
@@ -3330,12 +3315,12 @@ impl<'a> NcbU64EnumBoolView<'a> {
         self.tags.tag(i)
     }
     /// Access payload variant for row `i` without allocation.
-    pub fn payload(&self, i: usize) -> Result<ColEnumRef<'a>, Error> {
+    pub fn payload(&self, i: usize) -> Result<EnumBorrow<'a>, Error> {
         let tag = self.tags.tag(i);
         let k = self.tags.dense_index_of(i, tag);
         match tag {
-            TAG_NAME => Ok(ColEnumRef::Name(self.names.name(k))),
-            TAG_CODE => Ok(ColEnumRef::Code(self.codes[k])),
+            TAG_NAME => Ok(EnumBorrow::Name(self.names.name(k))),
+            TAG_CODE => Ok(EnumBorrow::Code(self.codes[k])),
             other => Err(Error::invalid_tag("projecting enum payload variant", other)),
         }
     }
@@ -3502,7 +3487,7 @@ impl<'a> EnumRowRef<'a> {
     pub fn tag(&self) -> u8 {
         self.view.tag(self.idx)
     }
-    pub fn payload(&self) -> Result<ColEnumRef<'a>, Error> {
+    pub fn payload(&self) -> Result<EnumBorrow<'a>, Error> {
         self.view.payload(self.idx)
     }
     pub fn flag(&self) -> bool {
@@ -3596,21 +3581,16 @@ fn plan_enum_columns(
 
 /// Parse a byte slice into an enum NCB view.
 pub fn view_ncb_u64_enum_bool(bytes: &[u8]) -> Result<NcbU64EnumBoolView<'_>, Error> {
-    let (n, desc, mut off) = read_ncb_header(bytes)?;
+    let (mut reader, desc) = ColumnReader::block(bytes)?;
     let (is_delta, code_delta, dictionary) = ENUM_DESCRIPTORS
         .decode(desc)
         .ok_or_else(|| Error::Message("invalid enum NCB descriptor".into()))?;
-    let ids = decode_ids_column(bytes, &mut off, n, is_delta)?;
+    let ids = reader.ids(is_delta)?;
 
-    let tags = TagsView::build(take_bytes(bytes, &mut off, n)?)?;
-    let names = if dictionary {
-        decode_dict_names(bytes, &mut off, tags.name_count, true)?
-    } else {
-        decode_offset_names(bytes, &mut off, tags.name_count)?
-    };
-    let codes = decode_u32_column(bytes, &mut off, n - tags.name_count, code_delta)?;
-
-    let bits = take_bitset_tail(bytes, &mut off, n)?;
+    let tags = TagsView::build(reader.take(reader.rows)?)?;
+    let names = reader.names(tags.name_count, dictionary.then_some(CheckCodes::OnRead))?;
+    let codes = reader.values(reader.rows - tags.name_count, code_delta)?;
+    let bits = reader.flags()?;
 
     Ok(NcbU64EnumBoolView {
         ids,
@@ -3619,10 +3599,4 @@ pub fn view_ncb_u64_enum_bool(bytes: &[u8]) -> Result<NcbU64EnumBoolView<'_>, Er
         codes,
         bits,
     })
-}
-
-/// Borrowing enum reference for encoder API convenience.
-pub enum EnumBorrow<'a> {
-    Name(&'a str),
-    Code(u32),
 }

@@ -162,7 +162,6 @@ fn run_block(world: &World, height: u64, writes: impl FnOnce(&mut crate::state::
 }
 
 fn run_stages_for_testing(world: &mut WorldBlock<'_>, height: u64) -> MigrationBoundaryResult<()> {
-    let config = iroha_config::parameters::actual::LaneConfig::default();
     let lane_map = std::collections::BTreeMap::new();
     let mut quantity_candidate =
         crate::state::fastpq_quantity_capture::QuantityCandidateArchive::default();
@@ -170,7 +169,6 @@ fn run_stages_for_testing(world: &mut WorldBlock<'_>, height: u64) -> MigrationB
         world,
         height,
         &mut MigrationContext {
-            lane_config: &config,
             current_slot: 0,
             lane_map: &lane_map,
             quantity_candidate: &mut quantity_candidate,

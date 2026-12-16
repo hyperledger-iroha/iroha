@@ -1859,8 +1859,23 @@ fn decode_framed_versioned_signed_block_inner(
     }
     let view = norito::core::from_bytes_view(framed_payload)?;
     let block = view.decode::<SignedBlock>()?;
-    // Count using the canonical flags; authenticate the source without a second payload or
-    // source-sized frame allocation. Header and decoder limits have already bounded input.
+    let compare = || {
+        let frame = source
+            .strip_prefix(&[version])
+            .ok_or(NoritoFrameError::NonCanonicalEncoding)?;
+        norito::verify_exact_canonical_frame(&block, frame)
+    };
+    // A complete match proves every length, the header and the end of the source.
+    // The decoder has already bounded the archive. Avoid a separate counting pass
+    // only outside codec accounting, where it consumes no caller allowance.
+    let exact = (!norito::core::decode_limits_active()
+        && !norito::core::encode_work_accounting_active())
+    .then(compare);
+    if matches!(exact, Some(Ok(()))) {
+        return Ok(block);
+    }
+    // A mismatch can stop before the last field. Keep the original counting error
+    // and size check first on failure, and both traversals for metered callers.
     let canonical_len = {
         let _flags = norito::core::DecodeFlagsGuard::enter(default_encode_flags());
         norito::core::encoded_payload_len(&block)?
@@ -1870,10 +1885,7 @@ fn decode_framed_versioned_signed_block_inner(
     if canonical_len != source.len() {
         return Err(NoritoFrameError::NonCanonicalEncoding);
     }
-    let framed_source = source
-        .strip_prefix(&[version])
-        .ok_or(NoritoFrameError::NonCanonicalEncoding)?;
-    norito::verify_exact_canonical_frame(&block, framed_source)?;
+    exact.unwrap_or_else(compare)?;
     Ok(block)
 }
 pub mod prelude {

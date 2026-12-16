@@ -13,8 +13,52 @@
 
 use super::*;
 use crate::queue::RoutingDecision;
+use crate::state::output_publication::{ExternalEventSeal, FinalizedPublicationSurface};
 use crate::sumeragi::block_store::{AppendedWireIdentity, can_reuse_publication_wire};
 use iroha_data_model::block::SharedSignedBlock;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEASURED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Remeasure the retained rows independently of the producer's byte counter.
+/// Nonnegative checked sums are independent of grouping. On any refusal, replay
+/// the immutable rows in order so the original first error is preserved.
+pub(super) fn retained_row_bytes(
+    rows: &[ExecutionOutputV1],
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<u64, String> {
+    use rayon::prelude::*;
+
+    let measure = |chunk: &[ExecutionOutputV1]| {
+        chunk.iter().try_fold(0_u64, |total, row| {
+            #[cfg(test)]
+            MEASURED_ROWS.set(MEASURED_ROWS.get() + 1);
+            let bytes = norito::canonical_frame_len(row).map_err(|error| error.to_string())?;
+            total
+                .checked_add(u64::try_from(bytes).map_err(|_| "row length exceeds u64")?)
+                .ok_or_else(|| "retained row bytes overflow".to_owned())
+        })
+    };
+    if rows.len() >= 256
+        && norito::core::unmetered_encode_root()
+        && let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1)
+        && let Some(total) = pool.install(|| {
+            rows.par_chunks(64)
+                .map(|chunk| {
+                    if !norito::core::unmetered_encode_root() {
+                        return None;
+                    }
+                    measure(chunk).ok()
+                })
+                .try_reduce(|| 0_u64, u64::checked_add)
+        })
+    {
+        return Ok(total);
+    }
+    measure(rows)
+}
 
 /// Block validation supplies the actual fragment count before attachment.
 /// Rows, sources, receipts, transcripts and applying policy remain State-owned.
@@ -298,25 +342,30 @@ impl StateBlock<'_> {
         &mut self,
         witness: &iroha_data_model::block::consensus::ExecWitness,
     ) -> Result<(), String> {
-        self.bind_publication_witness(PublicationWitness::Borrowed(witness))
+        self.bind_publication_witness(PublicationWitness::Borrowed(witness), None)
     }
 
     /// The recorder has already hashed this immutable witness during retention.
     pub(in crate::state) fn bind_captured_execution_output_witness(
         &mut self,
         witness: &crate::state::CapturedExecWitness,
+        prepared_events: Option<ExternalEventSeal>,
     ) -> Result<(), String> {
         if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
             return self.bind_execution_output_witness(witness.wire());
         }
-        self.bind_publication_witness(PublicationWitness::Captured(witness))
+        self.bind_publication_witness(PublicationWitness::Captured(witness), prepared_events)
     }
 
-    fn bind_publication_witness(&mut self, witness: PublicationWitness<'_>) -> Result<(), String> {
+    fn bind_publication_witness(
+        &mut self,
+        witness: PublicationWitness<'_>,
+        prepared_events: Option<ExternalEventSeal>,
+    ) -> Result<(), String> {
         if self.execution_output_plan.is_none() {
             return Ok(());
         }
-        let surface = crate::state::output_publication::FinalizedPublicationSurface::capture(self)?;
+        let surface = FinalizedPublicationSurface::capture_against(self, None, prepared_events)?;
         let Some(plan) = self
             .fields
             .as_mut()
@@ -891,12 +940,10 @@ impl StateBlock<'_> {
             let policy = state.axt_policy_snapshot();
             let transitions = state.axt_authorization_transitioned().clone();
             let limits = state.frozen_output_capacity()?.policy.limits();
-            let measured = retained.rows.iter().try_fold(0_u64, |total, row| {
-                let bytes = norito::canonical_frame_len(row).map_err(|error| error.to_string())?;
-                total
-                    .checked_add(u64::try_from(bytes).map_err(|_| "row length exceeds u64")?)
-                    .ok_or_else(|| "retained row bytes overflow".to_owned())
-            })?;
+            let measured = retained_row_bytes(
+                &retained.rows,
+                state.state_ref.pipeline_parallelism().pool().as_deref(),
+            )?;
             if measured != retained.row_bytes {
                 return Err("retained rows differ from their consumed output budget".into());
             }

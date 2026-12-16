@@ -24,7 +24,7 @@ use super::{
     routing::RoutingSnapshot,
 };
 use crate::{
-    queue::Queue,
+    queue::{PendingScan, Queue},
     state::{State, StateReadOnly, WorldReadOnly},
 };
 
@@ -346,7 +346,7 @@ impl QueueLaneTransactions {
         let scan = *self.scan.lock();
         let (pending, next) = self
             .queue
-            .bounded_pending_window(&view, max_scan.min(window), Some(scan.next))
+            .bounded_pending_window(&view, max_scan.min(window), PendingScan::Lane(scan.next))
             .ok_or(LaneSelectionError::Changed)?;
         let routing = RoutingSnapshot::of(&view)?;
         let inputs = routing.inputs(view.world());

@@ -344,7 +344,7 @@ public sealed class PetalImageTests
             Ice = new(3, 196, 7),
         };
         var player = new PetalFramePlayer(encoder, firstFrame: 65_535, palette: palette);
-        foreach (var (size, s) in new[] { (256, 1), (384, 2), (256, 3), (192, 4), (257, 2) })
+        foreach (var (size, s) in new[] { (256, 1), (320, 4), (384, 2), (256, 3), (192, 4), (257, 2) })
         {
             var options = new PetalRenderOptions { Size = size, Supersample = s };
             Assert.Equal(size != 257, PetalRenderer.Prepared.Supports(options));
@@ -359,6 +359,26 @@ public sealed class PetalImageTests
         }
 
         Assert.False(PetalRenderer.Prepared.Supports(new PetalRenderOptions { Size = 1088 }));
+    }
+
+    [Fact]
+    public void CompactBandsReuseCoverageAcrossSupersamplingAndPaletteChanges()
+    {
+        var cells = new PetalStreamEncoder(PetalTestSupport.Payload(700, 2), 2).Cells(1);
+        var options = new PetalRenderOptions { Size = 320, Supersample = 1 };
+        var one = PetalRenderer.Render(cells, options);
+        var two = PetalRenderer.Render(cells, options with { Supersample = 2 });
+        var grey = new PetalColor(73, 73, 73);
+        var palette = new PetalPalette(grey, grey, grey, grey, grey) { Ice = grey };
+        var plain = PetalRenderer.Render(cells, options with { Palette = palette });
+        // The square occupies rows 100.625 to 420.625, including two partial rows.
+        foreach (var (from, to) in new[] { (0, 100), (421, one.Height) })
+        {
+            var start = from * 320 * 3;
+            var length = (to - from) * 320 * 3;
+            Assert.True(one.Data.AsSpan(start, length).SequenceEqual(two.Data.AsSpan(start, length)));
+            Assert.False(plain.Data.AsSpan(start, length).ContainsAnyExcept((byte)73));
+        }
     }
 
     [Fact]

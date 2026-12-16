@@ -47,25 +47,17 @@ fn aos_view_opt_str_bool_roundtrip() {
 }
 #[test]
 fn aos_enum_view_roundtrip() {
-    use norito::columnar::AosEnumRef;
-    let rows: Vec<(u64, norito::columnar::EnumBorrow<'_>, bool)> = vec![
-        (5, norito::columnar::EnumBorrow::Name("aaa"), true),
-        (6, norito::columnar::EnumBorrow::Code(42), false),
+    use norito::columnar::EnumBorrow;
+    let rows = [
+        (5, EnumBorrow::Name("aaa"), true),
+        (6, EnumBorrow::Code(42), false),
     ];
-    // For enum AoS, use columnar helper which accounts for the minimal header policy for enums.
-    let body = norito::aos::encode_rows_u64_enum_bool(&rows);
+    let body = aos::encode_rows_u64_enum_bool(&rows);
     let view = norito::columnar::view_aos_u64_enum_bool(&body).expect("view");
     assert_eq!(view.len(), rows.len());
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(view.id(i), row.0);
-        match view.payload(i).unwrap() {
-            AosEnumRef::Name(s) => {
-                assert!(matches!(row.1, norito::columnar::EnumBorrow::Name(_)) && s == "aaa")
-            }
-            AosEnumRef::Code(v) => {
-                assert!(matches!(row.1, norito::columnar::EnumBorrow::Code(_)) && v == 42)
-            }
-        }
+        assert_eq!(view.payload(i).unwrap(), row.1);
         assert_eq!(view.flag(i), row.2);
     }
 }

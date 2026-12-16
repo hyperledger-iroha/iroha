@@ -430,6 +430,13 @@ pub(crate) struct PendingLaneCursor {
     through: Option<u64>,
 }
 
+/// The global proposer can fill a short suffix from the front of the FIFO.
+/// A lane instead continues its own pass up to a frozen admission boundary.
+pub(crate) enum PendingScan {
+    Global { fill_slots: usize },
+    Lane(PendingLaneCursor),
+}
+
 /// Queue for admitted transactions.
 ///
 /// Producers publish under one mutation lock. Native lane and global payload builders sample
@@ -1839,6 +1846,23 @@ impl Queue {
         hashes: impl IntoIterator<Item = EntrypointHash>,
     ) -> usize {
         self.remove_committed_hashes(hashes, None)
+    }
+
+    /// Retire committed inputs and refresh the affected lane and data space
+    /// gauges even if the node receives no further transactions.
+    pub(crate) fn remove_committed_hashes_with_state(
+        &self,
+        hashes: impl IntoIterator<Item = EntrypointHash>,
+        state: &State,
+    ) -> usize {
+        #[cfg(feature = "telemetry")]
+        let telemetry = Some(&state.telemetry);
+        #[cfg(not(feature = "telemetry"))]
+        let telemetry = {
+            let _ = state;
+            None
+        };
+        self.remove_committed_hashes(hashes, telemetry)
     }
 
     /// Retire exact transaction identities after the authenticated G block is applied.
@@ -3734,12 +3758,13 @@ impl Queue {
     /// The handles are the queue's own accepted shells: builders copy only the inputs they
     /// actually include. Successive calls advance an advisory, node-local cursor through the
     /// admission FIFO; any removal restarts it at the front. It is never proposal validity.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn bounded_pending_inputs(
         self: &Arc<Self>,
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
     ) -> Option<Vec<QueuedTransaction>> {
-        self.bounded_pending_window(state_view, max_scan, None)
+        self.bounded_pending_window(state_view, max_scan, PendingScan::Global { fill_slots: 0 })
             .map(|(pending, _)| pending)
     }
 
@@ -3759,7 +3784,7 @@ impl Queue {
         self: &Arc<Self>,
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
-        lane: Option<PendingLaneCursor>,
+        scan: PendingScan,
     ) -> Option<(Vec<QueuedTransaction>, Option<PendingLaneCursor>)> {
         let _ = self.cull_expired_entries_if_due();
         if self.admission_faulted() {
@@ -3771,19 +3796,22 @@ impl Queue {
         }
         let (window, more, continuation) = {
             let mut index = self.pending_order.lock();
-            if let Some(cursor) = lane {
-                let through = cursor
-                    .through
-                    .unwrap_or_else(|| self.pending_ownership_generation.load(Ordering::Acquire));
-                let (window, next) = index.window_from(cursor.from..=through, max_scan.get());
-                let continuation = next.map(|from| PendingLaneCursor {
-                    from,
-                    through: Some(through),
-                });
-                (window, false, continuation)
-            } else {
-                let (window, more) = index.next_window(max_scan.get());
-                (window, more, None)
+            match scan {
+                PendingScan::Global { fill_slots } => {
+                    let (window, more) = index.next_window(max_scan.get(), fill_slots);
+                    (window, more, None)
+                }
+                PendingScan::Lane(cursor) => {
+                    let through = cursor.through.unwrap_or_else(|| {
+                        self.pending_ownership_generation.load(Ordering::Acquire)
+                    });
+                    let (window, next) = index.window_from(cursor.from..=through, max_scan.get());
+                    let continuation = next.map(|from| PendingLaneCursor {
+                        from,
+                        through: Some(through),
+                    });
+                    (window, false, continuation)
+                }
             }
         };
         let mut sccp_budget = SccpExemptBlockBudgetV1::new(state_view.world());

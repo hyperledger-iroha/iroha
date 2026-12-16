@@ -2696,6 +2696,7 @@ const STATE_READER_TYPES: &[&str] = &[
     "CellTransaction",
     "CellView",
     "CommittedLoadReceipts",
+    "DeferredTransaction",
     "DetachedBlockHashes",
     "DetachedSet",
     "DetachedStateTransactionDelta",
@@ -2742,6 +2743,7 @@ const STATE_READER_TYPES: &[&str] = &[
     "WorldBlockFields",
     "WorldData",
     "WorldHistory",
+    "WorldMap",
     "WorldReadOnly",
     "WorldStateSnapshot",
     "WorldTransaction",
@@ -9474,6 +9476,16 @@ fn state_hash_function_scan_lists_every_state_reader_that_returns_a_hash() {
         (
             "fn rows_digest(rows: &impl StorageReadOnly<Key, Row>) -> Hash { todo!() }",
             "rows_digest",
+        ),
+        // Ordinary World journals expose the same rows under both the mv type
+        // and its State import. Their reader impl lives outside the scan scope.
+        (
+            "fn deferred_digest(rows: &DeferredTransaction<'_, '_, Key, Row>) -> Hash { todo!() }",
+            "deferred_digest",
+        ),
+        (
+            "fn world_map_digest(rows: &WorldMap<'_, '_, Key, Row>) -> Hash { todo!() }",
+            "world_map_digest",
         ),
         (
             "fn cell_digest(cell: &CellView<'_, Row>) -> ShadowDigest { todo!() }",

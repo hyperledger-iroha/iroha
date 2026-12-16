@@ -121,7 +121,7 @@ fn bench_equation_evidence(c: &mut Criterion) {
             (key, message, signature)
         })
         .collect();
-    for count in [1, 2, 64, 256] {
+    for count in [1, 2, 64, 128, 256] {
         let mut inputs = cases[..count].iter().cycle();
         c.bench_function(&format!("ed25519/equation_evidence/keys/{count}"), |b| {
             b.iter(|| {

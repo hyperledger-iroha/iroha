@@ -127,6 +127,8 @@ return just the 90-byte core for each turn lane.
 `render_frame` reproduces the reference software renderer pixel for pixel: the
 card, `size` pixels wide and `card_height_px(size)` (`size * 1668 / 1024`,
 rounded) tall, its square `SQUARE_TOP` (322) units below the top edge.
+At widths of 256–438 px it samples the katakana bands on an 8 × 8 grid
+per pixel while keeping the requested supersampling for the square.
 `render_square` renders the square alone (what tests on bare squares use).
 `draw_list` describes the same card for vector backends, in square coordinates
 (the band above the square has negative `y`): finders (five light petals,
@@ -213,10 +215,11 @@ across the petal, normalised by the light and dark levels measured at the four
 finders. Each field lane takes a two-means threshold of its own, separately for
 the light petals inside the `天` and the pink ones, and the bytes whose bits sit
 closest to their threshold become the first Reed-Solomon erasures. A field lane
-this read leaves unreadable is read again from *local levels* (every petal
-rescaled by the darkest and brightest petals within 32 units of it), so shadows,
-glare, banding and veiling light, which the finder levels cannot describe,
-cancel. When the plain pose leaves a field lane unread, the lens distortion is
+that fails gets a second read. Local contrast correction uses the darkest
+and brightest petals within 32 units to reduce glare and shadows. Blur
+correction subtracts light from neighbouring petals within 16 units. The
+decoder picks the better-separated levels per sector and retries only those.
+When the plain pose leaves a field lane unread, the lens distortion is
 searched (`k` from -0.16 to +0.03, then refined): a cheap lens's barrel
 distortion moves the outer petals of a 480p capture by a third of their pitch.
 
@@ -268,8 +271,13 @@ petal templates with the lit neighbours subtracted at their own turns.
 `carriers` returns the 360 core positions. `physical_carriers` includes up to
 16 extra groups of four, one per additional parity byte. The reader tries
 the RS(90, 68) core first. On failure it can use the extra parity to decode
-RS(106, 68) with all unsent bytes erased. Both attempts require the check
-bound to the field header and sector. From a fitted blur of 3.2 canvas units on (a soft or
+RS(106, 68) with all unsent bytes erased. If the lane still fails, the
+reader splits the sector into four arcs and subtracts each orientation's
+mean score in the arc. It retries the punctured code using these corrected
+scores. If that fails, the reader estimates stronger light spill from the
+original and corrected scores. Consistent leads across the sector permit one
+more attempt. All attempts require the check bound to the field header and
+sector. From a fitted blur of 3.2 canvas units on (a soft or
 distant camera) it reads no turn lanes, and the field lanes and lane `D` carry
 the stream as before. `observed_turns` reports the fitted blur and every
 carrier's decision for diagnostics, and `turn_template` the reader's templates.
@@ -279,19 +287,42 @@ The turn lane codec is exported as well: `carrier_order`, `carriers`,
 `turn_label` and `turn_position`.
 
 The band reader (`read_kana(luma, frame, header, skip)`) places every tile with
-the square's pose, extended beyond the square. Each band's pilots are found by a
-coarse search on a 6 x 6 grid within their reach (4 units at the square's edge,
-growing away from it), then refined on the tile's 12 x 12 grid; they pick the
-blur of the glyph templates (σ 1.0-4.8 units), an affine shift field fitted to
-their offsets moves every tile, and their levels give the threshold between
-light and dark tiles. Each data tile then takes the polarity its mean level
-shows and the katakana whose light or dark template correlates best. The
-margins determine the byte confidences. The reader tries 0, 2, 4, 5, 8 and
+the square's pose, extended beyond the square. For glyphs projected at
+5–7.5 px it tries a 6 × 6 grid with integer weights. The reader can reuse
+these samples to estimate local brightness, spill from nearby strokes and
+varying blur. The reader uses Reed–Solomon parity to search for likely glyph
+changes. When optical scores are close, the reader uses the tile's verified
+colour to order alternatives. If no match fits the image, the reader can
+recalibrate the scores and correct for contrast across the band. It then
+ranks changes using pairs of plausible glyphs that differ by the same bits.
+The last ranking estimates light spread from nearby tiles. It tries
+alternatives earlier on weak tiles surrounded by the same colour. It also
+checks for two nearly tied alternatives when the tiles on both sides are
+light. Each ranking checks a different range of pairs when searching for
+four changes. For three or four changes, the reader uses the image scores
+to choose among up to 32 parity matches per ranking. It checks all 33
+parity bytes and the frame-bound CRC on one selected word. A complete
+pair from the same frame skips the pilot search.
+The full read locates each band's pilots on a 6 × 6 grid, then refines their
+positions on a 12 × 12 grid. Search reach starts at 4 units near the square
+and increases with distance. The pilots determine template blur (σ 1.0–4.8
+units), an affine correction to tile positions and the threshold for light and
+dark tiles. Each data tile then takes the polarity its mean level shows and
+the katakana whose light or dark template correlates best. The margins
+determine the byte confidences.
+The reader tries 0, 2, 4, 5, 8 and
 13 erasures for polarity and 0, 4, 8, 11 and 16 for glyphs. Each check
-binds the data to the square's frame or an adjacent frame. When polarity
+binds the data to the square's frame or an adjacent frame. If polarity
+fails, the reader fits a new two-means threshold to the visible polarity
+tiles and retries with 0, 7 and 13 erasures. When polarity
 passes and glyphs fail, the reader reconstructs the polarity bits and
 scores each glyph using all sixteen correlations for that polarity. It
 can try 7, 15, 23 and 29 erasures under the verified polarity frame only.
+If these trials fail, the reader can retry on the central 8 × 8 samples.
+At the strongest fitted blur it uses a 6 × 6 grid across each tile and
+templates that downweight light from neighbours. For weak bands it can
+reuse those samples to subtract the light predicted by the four neighbours'
+verified polarities. Each retry requires the same frame and checksum checks.
 It returns a `KanaResult` (the lane
 data and the header the check matched) or `None` per lane, in the order `P0`,
 `K0`, `P1`, `K1`; `kana_packet(result.header, lane, result.result.data)` turns
@@ -359,22 +390,20 @@ recorded inferred corner (`hidden-corner-540p`: 3, `cut-corner-720p`: 2), never
 with wrong data; both tracking pairs follow the first frame's pose into the
 second with exactly the lanes and inferred corner the reference tracked
 (`reference_tracked`); every capture and both tracking pairs read exactly the
-turn lanes the reference read (`reference_turned`): all four on the sharp,
-rotated, mirrored, covered and cut-off captures, the sharp upright phone and both
-tracking pairs, all four on the shadow band with 1 to 6 corrections, three on
-the older upright phone, one on the overexposed capture, and none on the soft,
-blurred, veiled and distorted captures; every capture reads exactly the kana
-lanes the reference read (`reference_kana`, with their data and the
-corrections the reference makes): all four on the three upright 720p phones,
-the clean card and the veiled capture, `P0`, `P1` and `K1` on the upright 480p
-phone, `P0` on `soft-480p-blur1.9` and the band in view on the tilted captures.
+turn lanes the reference read (`reference_turned`). The overexposed capture
+now recovers all four, including sector 1 with 23 corrections and 9 erasures.
+The shadow band needs 1 to 8 corrections. The veiled capture recovers sector 2.
+The light spill correction recovers sectors 0, 1 and 2 on `upright-soft-720p`.
+The kana checks compare the recorded lanes (`reference_kana`) and bytes,
+including all four lanes on the three upright 720p phones and both polarity
+lanes on `soft-480p-blur1.9`. The upright 480p phone also recovers `K1`.
 The negatives are rejected. Field lane 3 of `shadow-band-540p` is read only through the local
 read, and the field lanes of `barrel-480p` only under the distorted pose the
 search finds (`k = -0.12`). The renderer reproduces the `clean-512` capture (a
 whole card) byte for byte and the reference's CRC-32C of three cards at 512, 300
 and 777 pixels. The noisy merge set recovers exactly the field lanes the
 reference merged (`reference_merged`, `0123`), which no capture reads alone, and
-a session offers each of them once; the mixed-frame set recovers lanes whose
+a session offers each of them once by the third capture. The mixed-frame set recovers lanes whose
 header names another shown frame and verifies that a session refuses to offer
 their atoms. Fed the reference's 40 000 random words per lane, the Reed-Solomon
 erasure schedule accepts exactly the same three words of lane `D` and none of a

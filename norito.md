@@ -2023,6 +2023,11 @@ Rust writer reads both variants directly from the input. The Rust reader
 indexes each group of 64 tags with a name mask and the count of preceding
 names. It uses that same in-memory index for row lookups and filtered scans.
 
+Rust AoS and NCB views both return `EnumBorrow` from `payload(i)`. A name
+borrows the input bytes, so callers can drop the view and pass the payload
+directly to either encoder. Use `RowEnumOwned::from(payload)` to keep the
+value after releasing the input.
+
 Rust string and enum views expose double-ended row and column iterators.
 Borrowed scans such as `view.iter_names_flag_true_fast().rev()` traverse
 the input in reverse without allocating. The enum methods ending in

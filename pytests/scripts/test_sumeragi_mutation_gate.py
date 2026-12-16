@@ -3250,8 +3250,8 @@ MODEL_NAMES = {
     "DM58": "account::commitment::tests::numeric_conversion_refusal_ends_the_parse_before_a_later_reading",
     "DM59": "nexus::committee::tests::transition_id_streams_the_exact_bare_preparation_without_output_scratch",
     "DM60": "account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry",
-    "DM62": "sumeragi_amx::tests::sumeragi_amx_tracker_hands_off_epoch_by_epoch",
     "DM61": "sumeragi_amx::tests::sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success",
+    "DM62": "sumeragi_amx::tests::sumeragi_amx_tracker_hands_off_epoch_by_epoch",
 }
 MODEL_ALLOCATION_OBSERVER = "amx_prepare_streaming_allocations::observer_counts_all_three_allocation_routes_and_resets_after_unwind"
 
@@ -3540,6 +3540,7 @@ def model_build_script(tmp_path_factory):
     (True, "DM59", "", True, True), (False, "DM59", "", True, False),
     (True, "DM60", "", True, True), (False, "DM60", "", True, False),
     (True, "DM61", "", True, True), (False, "DM61", "", True, False),
+    (True, "DM62", "", True, True), (False, "DM62", "", True, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM41"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM42"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM43"', False, False),

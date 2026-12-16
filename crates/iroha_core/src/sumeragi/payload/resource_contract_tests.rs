@@ -762,8 +762,8 @@ fn populated_queue(
     queue
 }
 
-/// Verify that both the real FIFO traversal and the final lease can carry a full
-/// input window. The paid benchmark times assembly with preselected inputs.
+/// Verify that a retry with just one resident past the cursor can still select
+/// and lease a full window. The paid benchmark uses preselected inputs.
 #[test]
 #[ignore = "signs and admits 20,000 individual queue entries"]
 fn one_second_proposer_selects_and_leases_a_full_window() {
@@ -798,6 +798,10 @@ fn one_second_proposer_selects_and_leases_a_full_window() {
     );
     let state = chain.state();
     let view = state.view();
+    let prior = queue
+        .bounded_pending_inputs(&view, NonZeroUsize::new(count - 1).unwrap())
+        .unwrap();
+    assert_eq!(prior.len(), count - 1);
     let selection = queue
         .begin_pending_payload_selection(state, state.state_view_generation())
         .unwrap();
@@ -811,8 +815,17 @@ fn one_second_proposer_selects_and_leases_a_full_window() {
         &MergeProposal::default(),
         Duration::from_millis(2_000),
     )
-    .unwrap();
+    .unwrap()
+    .transactions;
     assert_eq!(selected.len(), count);
+    assert!(
+        prior
+            .iter()
+            .zip(&selected)
+            .all(|(old, new)| old.hash_as_entrypoint() == new.hash_as_entrypoint())
+    );
+    let tail = selected.last().unwrap().hash_as_entrypoint();
+    assert!(prior.iter().all(|old| old.hash_as_entrypoint() != tail));
     let lease = queue
         .capture_pending_payload_lease(
             state,
@@ -847,10 +860,30 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
     };
     let queue = populated_queue(&chain, &clock, cap + 2, Default::default());
     let budget = usize::try_from(INCLUDABLE).unwrap();
-    let residents = queue
-        .bounded_pending_inputs(&chain.state().view(), MAX_QUEUE_SCAN)
+    // A prior scan leaves only one resident beyond the cursor. The original
+    // FIFO still has enough eligible entries to fill all eleven global slots.
+    let prefix = queue
+        .bounded_pending_inputs(&chain.state().view(), NonZeroUsize::new(cap + 1).unwrap())
         .unwrap();
-    assert_eq!(residents.len(), cap + 2);
+    let retry = select_with_input_limit(
+        &chain.state().view(),
+        &queue,
+        budget,
+        usize::MAX,
+        &MergeProposal::default(),
+        iroha_primitives::time::TimeSource::new_system().now(),
+    )
+    .unwrap();
+    assert_eq!(prefix.len(), cap + 1);
+    assert_eq!(retry.transactions.len(), cap);
+    assert_eq!(retry.candidates, cap);
+    assert_eq!(retry.inspected, cap);
+    for (got, expected) in retry.transactions.iter().zip(&prefix).take(cap - 1) {
+        assert!(crate::queue::QueuedTransaction::ptr_eq(got, expected));
+    }
+    assert!(prefix.iter().all(
+        |tx| tx.hash_as_entrypoint() != retry.transactions.last().unwrap().hash_as_entrypoint()
+    ));
     for (input_limit, merged, expected_fresh) in [(1, 0, 1), (4, 2, 2), (1, 3, 0)] {
         let fresh = select_with_input_limit(
             &chain.state().view(),
@@ -864,12 +897,30 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
             iroha_primitives::time::TimeSource::new_system().now(),
         )
         .unwrap();
-        assert_eq!(fresh.len(), expected_fresh);
-        for (selected, original) in fresh.iter().zip(&residents) {
+        assert_eq!(fresh.transactions.len(), expected_fresh);
+        for (selected, original) in fresh.transactions.iter().zip(&prefix) {
             assert!(crate::queue::QueuedTransaction::ptr_eq(selected, original));
         }
+        assert_eq!(fresh.slots, expected_fresh);
+        assert_eq!(fresh.candidates, cap + 2);
+        assert_eq!(fresh.inspected, expected_fresh);
+        assert_eq!(fresh.byte_skips, 0);
+        assert_eq!(fresh.bytes == 0, expected_fresh == 0);
         assert_eq!(queue.queued_len(), cap + 2);
     }
+    let limited = select_with_input_limit(
+        &chain.state().view(),
+        &queue,
+        0,
+        usize::MAX,
+        &MergeProposal::default(),
+        iroha_primitives::time::TimeSource::new_system().now(),
+    )
+    .unwrap();
+    assert_eq!(limited.slots, cap);
+    assert_eq!(limited.inspected, cap + 2);
+    assert_eq!(limited.byte_skips, limited.inspected);
+    assert!(limited.transactions.is_empty());
     assert_eq!(
         select(
             &chain.state().view(),

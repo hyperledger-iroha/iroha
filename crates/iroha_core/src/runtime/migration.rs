@@ -63,7 +63,6 @@ pub(crate) type MigrationBoundaryResult<T> = Result<T, MigrationBoundaryError>;
 /// The actual block-start context, shared by each independently disposable World child.
 /// Migration callbacks never receive this context or the World itself.
 pub(crate) struct MigrationContext<'context, 'world> {
-    pub(crate) lane_config: &'context iroha_config::parameters::actual::LaneConfig,
     pub(crate) current_slot: u64,
     pub(crate) lane_map: &'context std::collections::BTreeMap<
         iroha_model_base::topology::DataSpaceId,
@@ -84,7 +83,7 @@ impl<'world> MigrationContext<'_, 'world> {
         world.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             self.telemetry,
-            self.lane_config.clone(),
+            None,
             self.current_slot,
             self.lane_map.clone(),
         )

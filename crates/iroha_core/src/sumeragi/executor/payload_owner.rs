@@ -868,7 +868,8 @@ mod tests {
             &merges,
             worker.context.time_source.now(),
         )
-        .unwrap();
+        .unwrap()
+        .transactions;
         assert_eq!(selected.len(), 1);
         let hash = selected[0].hash_as_entrypoint();
         let lease = queue
@@ -1822,7 +1823,8 @@ mod tests {
                 &payload::MergeProposal::default(),
                 worker.context.time_source.now(),
             )
-            .unwrap();
+            .unwrap()
+            .transactions;
             assert_eq!(selected.len(), 1);
             let original = selected[0].as_accepted().clone();
             let hash = original.hash_as_entrypoint();
@@ -2002,7 +2004,8 @@ mod tests {
                     &payload::MergeProposal::default(),
                     worker.context.time_source.now(),
                 )
-                .unwrap();
+                .unwrap()
+                .transactions;
                 assert_eq!(selected.len(), 1);
                 let hash = selected[0].hash_as_entrypoint();
                 let lease = queue
@@ -2335,8 +2338,8 @@ mod tests {
                 next.payload.as_slice().as_ptr()
             );
             assert_eq!(after_wake.payload.as_slice(), next.payload.as_slice());
-            // A genuinely changed request retires that completed selection and can
-            // select the callback's pending suffix. Mere arrival cannot revoke it.
+            // Only a changed request retires the completed selection. Its fresh
+            // window can fill from the older prefix and the callback's new suffix.
             advance_custody_fixture_clock(chain, worker, Duration::from_millis(2_002));
             let Some(changed_request) = worker.build(2, 0, 1 << 20, 102).unwrap() else {
                 panic!("a fresh request must see actual newly admitted signed work");
@@ -2345,17 +2348,16 @@ mod tests {
                 let after_wake_block = payload::decode(changed_request.payload.as_slice()).unwrap();
                 assert_eq!(
                     after_wake_block.network_entrypoint_count(),
-                    1,
-                    "the next bounded FIFO window selects the newly admitted suffix"
+                    2,
+                    "the fresh request has room for both pending admissions"
                 );
                 assert_eq!(
                     after_wake_block
                         .network_entrypoints()
-                        .next()
-                        .unwrap()
-                        .hash(),
-                    new_hash,
-                    "the actual refund callback's new signed input is selected exactly"
+                        .map(|input| input.hash())
+                        .collect::<Vec<_>>(),
+                    [original_hash, new_hash],
+                    "the fresh request includes the callback's exact input once, in FIFO order"
                 );
             }
             assert!(queue.contains_entrypoint_hash(original_hash));

@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
+use iroha_data_model::block::SignedBlock;
 use iroha_sumeragi::{availability::PayloadBytes, message::ByteAdmissionError};
 
 /// A local resource refusal preserves the original source and completed encoding.
@@ -114,6 +115,25 @@ impl<T> PayloadBuild<T> {
         }
     }
 
+    /// Give the original proposal access to its exact admitted backing. Keep
+    /// the same source and completed bytes across a shared-control refusal.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retain the actual original source and backing"
+    )]
+    pub(in crate::sumeragi) fn finish_proposal(
+        mut self,
+        block: impl Fn(&T) -> &SignedBlock,
+    ) -> Result<(T, PayloadBytes), (Self, PayloadBuildError)> {
+        match self.finish_with_backing(
+            |source| block(source).resultless_proposal_wire_len(),
+            |source, writer| writer.write_proposal(block(source)),
+        ) {
+            Ok(payload) => Ok((self.source, payload)),
+            Err(error) => Err((self, error)),
+        }
+    }
+
     /// Lend the same admitted output while this job retains its unchanged original source.
     /// Completed canonical work survives later same-source requests; this method grants no
     /// authority to reuse it under a changed parent, request, journal or selected input.
@@ -124,6 +144,14 @@ impl<T> PayloadBuild<T> {
         &mut self,
         length: impl FnOnce(&T) -> Result<usize, norito::Error>,
         encode: impl FnOnce(&T, &mut dyn Write) -> Result<(), norito::Error>,
+    ) -> Result<PayloadBytes, PayloadBuildError> {
+        self.finish_with_backing(length, |source, writer| encode(source, writer))
+    }
+
+    fn finish_with_backing(
+        &mut self,
+        length: impl FnOnce(&T) -> Result<usize, norito::Error>,
+        encode: impl FnOnce(&T, &mut FixedWriter<'_>) -> Result<(), norito::Error>,
     ) -> Result<PayloadBytes, PayloadBuildError> {
         if self.poisoned {
             return Err(PayloadBuildError::Poisoned);
@@ -204,6 +232,25 @@ impl<T> PayloadBuild<T> {
 }
 
 struct FixedWriter<'a>(&'a mut ChargedBuffer<u8>);
+
+impl FixedWriter<'_> {
+    fn write_proposal(&mut self, block: &SignedBlock) -> Result<(), norito::Error> {
+        // Scratch requires initialized bytes. Fill the already paid allocation
+        // in bounded chunks, retaining its exact owner and logical capacity.
+        const ZEROES: &[u8] = &[0; 4096];
+        let mut remaining = self.0.capacity();
+        while remaining != 0 {
+            let n = remaining.min(ZEROES.len());
+            self.0.append(&ZEROES[..n])?;
+            remaining -= n;
+        }
+        if block.try_write_resultless_proposal_wire_into(self.0.as_mut_slice()) {
+            return Ok(());
+        }
+        self.0.truncate(0);
+        block.write_resultless_proposal_wire(self)
+    }
+}
 
 impl Write for FixedWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

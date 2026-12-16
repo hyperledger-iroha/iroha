@@ -7,21 +7,18 @@ pub(super) fn assert_enum_rows(
     rows: &[(u64, ncb::EnumBorrow<'_>, bool)],
 ) {
     use super::ncb::assert_scan;
-    use ncb::{ColEnumRef, EnumBorrow};
+    use ncb::EnumBorrow;
 
     assert_eq!(view.len(), rows.len());
     assert_eq!(view.is_empty(), rows.is_empty());
     for (i, (id, payload, flag)) in rows.iter().enumerate() {
         assert_eq!((view.id(i), view.flag(i)), (*id, *flag), "row {i}");
-        match (payload, view.payload(i).unwrap()) {
-            (EnumBorrow::Name(expected), ColEnumRef::Name(actual)) => {
-                assert_eq!(actual, *expected, "name at row {i}");
-            }
-            (EnumBorrow::Code(expected), ColEnumRef::Code(actual)) => {
-                assert_eq!(actual, *expected, "code at row {i}");
-            }
-            _ => panic!("wrong variant at row {i}"),
-        }
+        let tag = match payload {
+            EnumBorrow::Name(_) => 0,
+            EnumBorrow::Code(_) => 1,
+        };
+        assert_eq!(view.tag(i), tag, "tag at row {i}");
+        assert_eq!(view.payload(i).unwrap(), *payload, "payload at row {i}");
     }
 
     let names = rows.iter().filter_map(|(_, value, flag)| match value {
@@ -57,6 +54,36 @@ pub(super) fn assert_enum_rows(
     assert!(view.iter_ids_flag_true_fast_rev().eq(ids.rev()));
     assert!(view.iter_names_flag_true_fast_rev().eq(names.rev()));
     assert!(view.iter_codes_flag_true_fast_rev().eq(codes.rev()));
+}
+
+/// Collect the flagged payloads in row order without copying names.
+pub(super) fn collect_flag_true_payloads<'a>(
+    view: &'a ncb::NcbU64EnumBoolView<'_>,
+) -> Vec<ncb::EnumBorrow<'a>> {
+    view.rows()
+        .filter(|row| row.flag())
+        .map(|row| row.payload().unwrap())
+        .collect()
+}
+
+/// Search exact, contiguous payloads, including overlapping matches.
+pub(super) fn has_pattern_window(
+    seq: &[ncb::EnumBorrow<'_>],
+    pattern: &[ncb::EnumBorrow<'_>],
+) -> bool {
+    !pattern.is_empty() && seq.windows(pattern.len()).any(|window| window == pattern)
+}
+
+/// Find a matching name immediately followed by a code in the requested range.
+pub(super) fn has_name_code(
+    seq: &[ncb::EnumBorrow<'_>],
+    accepts: impl Fn(&str) -> bool,
+    codes: std::ops::RangeInclusive<u32>,
+) -> bool {
+    use ncb::EnumBorrow::{Code, Name};
+    seq.windows(2).any(
+        |pair| matches!(pair, [Name(name), Code(code)] if accepts(name) && codes.contains(code)),
+    )
 }
 
 /// Compare against the checked-in hex. A missing fixture must fail the test.

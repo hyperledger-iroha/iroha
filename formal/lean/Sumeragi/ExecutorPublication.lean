@@ -754,7 +754,10 @@ def rustRules : List (String × String) := [
         self.results
             .retain(|_, (source, _)| source.height() > height);
         if let Some(queue) = &pending.queue {
-            queue.remove_committed_hashes(pending.hashes.as_slice().iter().copied(), None);
+            queue.remove_committed_hashes_with_state(
+                pending.hashes.as_slice().iter().copied(),
+                self.state,
+            );
         }
         self.admit_scheduled(height.saturating_add(1));
         self.admit_scheduled(height.saturating_add(2));

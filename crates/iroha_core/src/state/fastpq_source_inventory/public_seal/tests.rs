@@ -348,7 +348,7 @@ fn buffered_field_frames_equal_the_streamed_fields_with_and_without_a_codec_mete
     })
     .unwrap();
     assert_eq!(metered, reference);
-    // One field at a time: the reused buffer never carries bytes of an earlier field.
+    // Several complete frames may share a write, in their original order.
     let mut frames = Vec::new();
     let mut streamed = Vec::new();
     {
@@ -368,9 +368,36 @@ fn buffered_field_frames_equal_the_streamed_fields_with_and_without_a_codec_mete
                 }
             }
         }
+        fields.flush().unwrap();
     }
     assert!(!frames.is_empty());
     assert_eq!(frames, streamed);
+}
+
+#[test]
+fn repeated_frames_keep_every_occurrence_across_chunks_and_scratch_misses() {
+    let first = vec![1_u8; 8];
+    let other = vec![2_u8; 8];
+    let medium = vec![3_u8; FIELD_BYTES];
+    let large = vec![4_u8; CHUNK_BYTES];
+    let mut bytes = Vec::new();
+    let mut reference = Vec::new();
+    let mut fields = FieldFrames::new(&mut bytes);
+    let mut cached = LastFrame::new();
+    for _ in 0..64 {
+        cached.write(&mut fields, &first).unwrap();
+        append_frame(&mut reference, &first);
+    }
+    assert!(cached.last.is_some());
+    // The medium payload fits the chunk but overflows the cache. The large
+    // one forces a direct stream after flushing the pending frames.
+    for value in [&other, &medium, &other, &large, &other] {
+        cached.write(&mut fields, value).unwrap();
+        append_frame(&mut reference, value);
+        assert_eq!(cached.last.is_some(), value == &other);
+    }
+    fields.flush().unwrap();
+    assert_eq!(bytes, reference);
 }
 
 #[test]

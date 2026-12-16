@@ -1,7 +1,13 @@
 //! NCB enum projections, repeated values and golden wire fixtures.
 
-use super::ncb_enum::{assert_enum_rows, assert_hex_fixture};
-use norito::columnar::{self as ncb, EnumBorrow, RowEnumOwned};
+use super::ncb_enum::{
+    assert_enum_rows, assert_hex_fixture, collect_flag_true_payloads, has_name_code,
+    has_pattern_window,
+};
+use norito::columnar::{
+    self as ncb, EnumBorrow,
+    EnumBorrow::{Code, Name},
+};
 
 #[test]
 fn offsets_id_code_delta_iter_samples() {
@@ -156,115 +162,38 @@ fn dict_long_repeats_fixture() {
     );
 }
 
-fn collect_flag_true_payloads(view: &ncb::NcbU64EnumBoolView<'_>) -> Vec<RowEnumOwned> {
-    view.rows()
-        .filter(|row| row.flag())
-        .map(|row| match row.payload().unwrap() {
-            ncb::ColEnumRef::Name(name) => RowEnumOwned::Name(name.to_owned()),
-            ncb::ColEnumRef::Code(code) => RowEnumOwned::Code(code),
-        })
-        .collect()
-}
-
-fn has_alternating_name_code(
-    seq: &[RowEnumOwned],
-    expected_name: &str,
-    expected_code: u32,
-    min_pairs: usize,
-) -> bool {
-    if min_pairs == 0 {
-        return true;
-    }
-    seq.windows(min_pairs * 2).any(|window| {
-        let (pairs, _) = window.as_chunks::<2>();
-        pairs.iter().all(|pair| {
-            matches!(pair, [RowEnumOwned::Name(name), RowEnumOwned::Code(code)]
-                if name == expected_name && *code == expected_code)
-        })
-    })
-}
-
-fn has_pattern_window(seq: &[RowEnumOwned], pattern: &[RowEnumOwned]) -> bool {
-    !pattern.is_empty() && seq.windows(pattern.len()).any(|window| window == pattern)
-}
-
-// Predicate-based pattern matching
-#[derive(Debug, Clone)]
-enum Pred {
-    NameEq(String),
-    NameAny,
-    CodeEq(u32),
-    CodeGe(u32),
-    NameMatches(fn(&str) -> bool),
-    CodeIn(core::ops::RangeInclusive<u32>),
-}
-fn has_pattern_window_pred(seq: &[RowEnumOwned], pattern: &[Pred]) -> bool {
-    !pattern.is_empty()
-        && seq.windows(pattern.len()).any(|window| {
-            window
-                .iter()
-                .zip(pattern)
-                .all(|(value, predicate)| match (value, predicate) {
-                    (RowEnumOwned::Name(a), Pred::NameEq(b)) => a == b,
-                    (RowEnumOwned::Name(_), Pred::NameAny) => true,
-                    (RowEnumOwned::Name(a), Pred::NameMatches(predicate)) => predicate(a),
-                    (RowEnumOwned::Code(a), Pred::CodeEq(b)) => a == b,
-                    (RowEnumOwned::Code(a), Pred::CodeGe(b)) => a >= b,
-                    (RowEnumOwned::Code(a), Pred::CodeIn(r)) => r.contains(a),
-                    _ => false,
-                })
-        })
+fn has_alternating_name_code(seq: &[EnumBorrow<'_>], name: &str, code: u32, pairs: usize) -> bool {
+    let pair = [Name(name), Code(code)];
+    pairs == 0
+        || seq
+            .windows(2 * pairs)
+            .any(|w| w.as_chunks::<2>().0.iter().all(|item| *item == pair))
 }
 
 #[test]
 fn pattern_windows_handle_empty_and_shifted_matches() {
-    let seq = [
-        RowEnumOwned::Code(8),
-        RowEnumOwned::Name("aa".into()),
-        RowEnumOwned::Code(3),
-    ];
+    let seq = [Code(8), Name("aa"), Code(3)];
     assert!(has_alternating_name_code(&[], "aa", 3, 0));
     assert!(has_alternating_name_code(&seq, "aa", 3, 1));
     assert!(!has_alternating_name_code(&seq, "aa", 3, 2));
     assert!(!has_pattern_window(&seq, &[]));
     assert!(has_pattern_window(&seq, &seq[1..]));
     assert!(!has_pattern_window(&seq[1..], &seq));
-    assert!(!has_pattern_window_pred(&seq, &[]));
-    assert!(has_pattern_window_pred(&seq, &[Pred::NameAny, p_code(3)]));
-    assert!(!has_pattern_window_pred(&seq, &[Pred::NameAny, p_code(8)]));
+    assert!(!has_name_code(&[], |_| true, 3..=3));
+    assert!(has_name_code(&seq, |_| true, 3..=3));
+    assert!(!has_name_code(&seq, |_| true, 8..=8));
 }
 
-// Small builder helpers (function-based DSL)
-fn p_name(s: &str) -> Pred {
-    Pred::NameEq(s.to_string())
-}
-fn p_name_matches(predicate: fn(&str) -> bool) -> Pred {
-    Pred::NameMatches(predicate)
-}
-fn p_code(v: u32) -> Pred {
-    Pred::CodeEq(v)
-}
-fn p_code_ge(v: u32) -> Pred {
-    Pred::CodeGe(v)
-}
-fn p_code_in(start: u32, end: u32) -> Pred {
-    Pred::CodeIn(start..=end)
-}
 #[test]
 fn name_prefix_predicates_preserve_boundaries() {
-    for (predicate, prefix) in [
-        (p_name_matches(|name| name.starts_with('a')), "a"),
-        (p_name_matches(|name| name.starts_with("koto")), "koto"),
-        (p_name_matches(|name| name.starts_with("kot")), "kot"),
-        (p_name_matches(|name| name.starts_with('c')), "c"),
-        (p_name_matches(|name| name.starts_with('e')), "e"),
-    ] {
-        let pattern = [predicate, p_code_in(53, 54)];
+    for prefix in ["a", "koto", "kot", "c", "e"] {
+        let contains =
+            |seq: &[EnumBorrow<'_>]| has_name_code(seq, |s| s.starts_with(prefix), 53..=54);
         for suffix in ["", "suffix", "é", "\n", "\r\nmore", "\0"] {
             let name = format!("{prefix}{suffix}");
-            let seq = [RowEnumOwned::Name(name.clone()), RowEnumOwned::Code(53)];
-            assert!(has_pattern_window_pred(&seq, &pattern), "{name:?}");
-            assert!(!has_pattern_window_pred(&seq[..1], &pattern));
+            let seq = [Name(&name), Code(53)];
+            assert!(contains(&seq), "{name:?}");
+            assert!(!contains(&seq[..1]));
         }
         for name in [
             String::new(),
@@ -275,21 +204,24 @@ fn name_prefix_predicates_preserve_boundaries() {
             format!("\0{prefix}"),
             prefix.to_uppercase(),
         ] {
-            let seq = [RowEnumOwned::Name(name.clone()), RowEnumOwned::Code(53)];
-            assert!(!has_pattern_window_pred(&seq, &pattern), "{name:?}");
+            let seq = [Name(&name), Code(53)];
+            assert!(!contains(&seq), "{name:?}");
         }
-        assert!(!has_pattern_window_pred(
-            &[RowEnumOwned::Code(53), RowEnumOwned::Code(54)],
-            &pattern,
-        ));
+
+        assert!(!contains(&[Code(53), Code(54)]));
     }
 }
+
+fn has_alternative_prefix(seq: &[EnumBorrow<'_>]) -> bool {
+    has_name_code(
+        seq,
+        |s| s.starts_with("kokro") || s.starts_with("kokoro"),
+        74..=u32::MAX,
+    )
+}
+
 #[test]
 fn name_alternative_prefix_predicate_preserves_both_branches() {
-    let pattern = [
-        p_name_matches(|name| name.starts_with("kokro") || name.starts_with("kokoro")),
-        p_code_ge(74),
-    ];
     for (name, expected) in [
         ("kokro", true),
         ("kokoro", true),
@@ -307,51 +239,41 @@ fn name_alternative_prefix_predicate_preserves_both_branches() {
         ("\nkokro", false),
         ("\0kokoro", false),
     ] {
-        let seq = [RowEnumOwned::Name(name.to_owned()), RowEnumOwned::Code(74)];
-        assert_eq!(
-            has_pattern_window_pred(&seq, &pattern),
-            expected,
-            "{name:?}"
-        );
-        assert!(!has_pattern_window_pred(&seq[..1], &pattern));
+        let seq = [Name(name), Code(74)];
+        assert_eq!(has_alternative_prefix(&seq), expected, "{name:?}");
+        assert!(!has_alternative_prefix(&seq[..1]));
     }
+    assert!(!has_alternative_prefix(&[Name("kokoro"), Code(73)]));
 }
 
 #[test]
 fn offsets_alternating_pattern_regex_like() {
-    // Build a pure alternating pattern: [Name("aa"), Code(300)] * 8 with all flags true.
-    let mut rows: Vec<(u64, EnumBorrow<'_>, bool)> = Vec::new();
-    for i in 0..16u64 {
-        let id = 10 + i;
-        if i % 2 == 0 {
-            rows.push((id, EnumBorrow::Name("aa"), true));
-        } else {
-            rows.push((id, EnumBorrow::Code(300), true));
-        }
-    }
-    // Turn on id+code deltas (names are offsets-based; no dict)
+    let rows: [_; 16] =
+        std::array::from_fn(|i| (10 + i as u64, [Name("aa"), Code(300)][i % 2], true));
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, false, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    assert!(has_alternating_name_code(&seq, "aa", 300, 6)); // at least 6 pairs
+    let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
+    assert!(has_alternating_name_code(
+        &collect_flag_true_payloads(&view),
+        "aa",
+        300,
+        6
+    ));
 }
+
 #[test]
 fn dict_alternating_pattern_regex_like() {
-    // Alternating with dict ON: [Name("zz"), Code(77)] * 5 over id-delta, code-delta, dict.
-    let mut rows: Vec<(u64, EnumBorrow<'_>, bool)> = Vec::new();
-    for i in 0..10u64 {
-        let id = 1 + i;
-        if i % 2 == 0 {
-            rows.push((id, EnumBorrow::Name("zz"), true));
-        } else {
-            rows.push((id, EnumBorrow::Code(77), true));
-        }
-    }
+    let rows: [_; 10] =
+        std::array::from_fn(|i| (1 + i as u64, [Name("zz"), Code(77)][i % 2], true));
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, true, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    assert!(has_alternating_name_code(&seq, "zz", 77, 4));
+    let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
+    assert!(has_alternating_name_code(
+        &collect_flag_true_payloads(&view),
+        "zz",
+        77,
+        4
+    ));
 }
+
 #[test]
 fn offsets_complex_window_pattern() {
     // Construct a sequence containing the window [Name("aa"), Code(300), Code(300), Name("bb")]
@@ -366,12 +288,7 @@ fn offsets_complex_window_pattern() {
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, false, true);
     let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
     let seq = collect_flag_true_payloads(&view);
-    let pat = [
-        RowEnumOwned::Name("aa".to_string()),
-        RowEnumOwned::Code(300),
-        RowEnumOwned::Code(300),
-        RowEnumOwned::Name("bb".to_string()),
-    ];
+    let pat = [Name("aa"), Code(300), Code(300), Name("bb")];
     assert!(
         has_pattern_window(&seq, &pat),
         "sequence {seq:?} missing pattern"
@@ -417,12 +334,7 @@ fn dict_complex_window_pattern() {
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, true, true);
     let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
     let seq = collect_flag_true_payloads(&view);
-    let pat = [
-        RowEnumOwned::Name("aa".to_string()),
-        RowEnumOwned::Code(50),
-        RowEnumOwned::Code(50),
-        RowEnumOwned::Name("bb".to_string()),
-    ];
+    let pat = [Name("aa"), Code(50), Code(50), Name("bb")];
     assert!(
         has_pattern_window(&seq, &pat),
         "sequence {seq:?} missing pattern"
@@ -440,16 +352,14 @@ fn offsets_predicate_pattern_window() {
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, false, true);
     let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
     let seq = collect_flag_true_payloads(&view);
-    let pat = [
-        Pred::NameEq("aa".to_string()),
-        Pred::CodeGe(300),
-        Pred::NameAny,
-    ];
+
     assert!(
-        has_pattern_window_pred(&seq, &pat),
-        "sequence {seq:?} missing pred pattern"
+        seq.windows(3)
+            .any(|w| matches!(w, [Name("aa"), Code(300..), Name(_)])),
+        "sequence {seq:?}"
     );
 }
+
 fn mixed_nested_rows() -> [(u64, EnumBorrow<'static>, bool); 9] {
     [
         (1, EnumBorrow::Name("aa"), true),
@@ -464,31 +374,29 @@ fn mixed_nested_rows() -> [(u64, EnumBorrow<'static>, bool); 9] {
     ]
 }
 
+fn check_mixed_nested_windows(dict: bool) {
+    let rows = mixed_nested_rows();
+    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, dict, true);
+    let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
+    assert_enum_rows(&view, &rows);
+    let seq = collect_flag_true_payloads(&view);
+    assert!(has_pattern_window(
+        &seq,
+        &[Name("aa"), Code(50), Code(51), Name("bb")]
+    ));
+    assert!(has_name_code(&seq, |s| s.starts_with('a'), 53..=54));
+}
+
 #[test]
 fn dict_mixed_nested_windows_pattern_dsl() {
-    // Mixed windows with dict-coded names and changing codes.
-    // Sequence contains: [Name("aa"), Code(50), Code(51), Name("bb")] and
-    // a later window matching [Name starting with "a", Code in 53..=54].
-    let rows = mixed_nested_rows();
-    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, true, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    // Check for the complex nested window using the DSL
-    let pat1 = vec![p_name("aa"), p_code(50), p_code(51), p_name("bb")];
-    assert!(
-        has_pattern_window_pred(&seq, &pat1),
-        "missing pat1 in {seq:?}"
-    );
-    // Prefix + range-based match
-    let pat2 = vec![
-        p_name_matches(|name| name.starts_with('a')),
-        p_code_in(53, 54),
-    ];
-    assert!(
-        has_pattern_window_pred(&seq, &pat2),
-        "missing pat2 in {seq:?}"
-    );
+    check_mixed_nested_windows(true);
 }
+
+#[test]
+fn offsets_mixed_nested_windows_pattern_dsl() {
+    check_mixed_nested_windows(false);
+}
+
 #[test]
 fn dict_mixed_nested_windows_fixture() {
     // Same sequence as above; keep fixture stable for any codec/layout drift checks.
@@ -496,59 +404,7 @@ fn dict_mixed_nested_windows_fixture() {
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, true, true);
     assert_hex_fixture("tests/data/enum_dict_mixed_nested_windows.hex", &bytes);
 }
-#[test]
-fn dict_mixed_overlapping_windows_pattern_dsl_and_fixture() {
-    // Overlapping windows with dict-coded names and code deltas.
-    // Windows present:
-    //  - [Name("ko"), Code(60), Name("ko")]
-    //  - [Code in 60..=61, Name starting with "koto"]
-    let rows: Vec<(u64, EnumBorrow<'_>, bool)> = vec![
-        (1, EnumBorrow::Name("ko"), true),
-        (2, EnumBorrow::Code(60), true),
-        (3, EnumBorrow::Name("ko"), true),
-        (4, EnumBorrow::Code(60), true),
-        (5, EnumBorrow::Code(61), true),
-        (6, EnumBorrow::Name("kotodama"), true),
-    ];
-    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, true, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    let pat1 = vec![p_name("ko"), p_code(60), p_name("ko")];
-    assert!(
-        has_pattern_window_pred(&seq, &pat1),
-        "missing pat1 in {seq:?}"
-    );
-    let pat2 = vec![
-        p_code_in(60, 61),
-        p_name_matches(|name| name.starts_with("koto")),
-    ];
-    assert!(
-        has_pattern_window_pred(&seq, &pat2),
-        "missing pat2 in {seq:?}"
-    );
-    assert_hex_fixture("tests/data/enum_dict_mixed_overlapping_windows.hex", &bytes);
-}
-#[test]
-fn offsets_mixed_nested_windows_pattern_dsl() {
-    // Offsets-based names (no dict) variant of mixed nested windows.
-    let rows = mixed_nested_rows();
-    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, false, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    let pat1 = vec![p_name("aa"), p_code(50), p_code(51), p_name("bb")];
-    assert!(
-        has_pattern_window_pred(&seq, &pat1),
-        "missing pat1 in {seq:?}"
-    );
-    let pat2 = vec![
-        p_name_matches(|name| name.starts_with('a')),
-        p_code_in(53, 54),
-    ];
-    assert!(
-        has_pattern_window_pred(&seq, &pat2),
-        "missing pat2 in {seq:?}"
-    );
-}
+
 #[test]
 fn offsets_mixed_nested_windows_fixture() {
     // Fixture for offsets-based mixed nested windows.
@@ -556,244 +412,146 @@ fn offsets_mixed_nested_windows_fixture() {
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, false, true);
     assert_hex_fixture("tests/data/enum_offsets_mixed_nested_windows.hex", &bytes);
 }
+
+fn check_mixed_overlapping_windows(dict: bool, fixture: &str) {
+    let rows = [
+        (1, Name("ko"), true),
+        (2, Code(60), true),
+        (3, Name("ko"), true),
+        (4, Code(60), true),
+        (5, Code(61), true),
+        (6, Name("kotodama"), true),
+    ];
+    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, dict, true);
+    assert_hex_fixture(fixture, &bytes);
+    let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
+    assert_enum_rows(&view, &rows);
+    let seq = collect_flag_true_payloads(&view);
+    assert!(has_pattern_window(
+        &seq,
+        &[Name("ko"), Code(60), Name("ko")]
+    ));
+    assert!(
+        seq.windows(2)
+            .any(|w| matches!(w, [Code(60..=61), Name(s)] if s.starts_with("koto")))
+    );
+}
+
+#[test]
+fn dict_mixed_overlapping_windows_pattern_dsl_and_fixture() {
+    check_mixed_overlapping_windows(true, "tests/data/enum_dict_mixed_overlapping_windows.hex");
+}
+
 #[test]
 fn offsets_mixed_overlapping_windows_pattern_dsl_and_fixture() {
-    // Offsets-based names (no dict) overlapping windows variant.
-    let rows: Vec<(u64, EnumBorrow<'_>, bool)> = vec![
-        (1, EnumBorrow::Name("ko"), true),
-        (2, EnumBorrow::Code(60), true),
-        (3, EnumBorrow::Name("ko"), true),
-        (4, EnumBorrow::Code(60), true),
-        (5, EnumBorrow::Code(61), true),
-        (6, EnumBorrow::Name("kotodama"), true),
-    ];
-    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, false, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    let pat1 = vec![p_name("ko"), p_code(60), p_name("ko")];
-    assert!(
-        has_pattern_window_pred(&seq, &pat1),
-        "missing pat1 in {seq:?}"
-    );
-    let pat2 = vec![
-        p_code_in(60, 61),
-        p_name_matches(|name| name.starts_with("koto")),
-    ];
-    assert!(
-        has_pattern_window_pred(&seq, &pat2),
-        "missing pat2 in {seq:?}"
-    );
-    assert_hex_fixture(
+    check_mixed_overlapping_windows(
+        false,
         "tests/data/enum_offsets_mixed_overlapping_windows.hex",
-        &bytes,
     );
 }
+
+fn check_long_nested_windows_a(dict: bool, fixture: &str) {
+    let rows = [
+        (1, Name("aa"), true),
+        (2, Code(60), true),
+        (3, Code(60), true),
+        (4, Name("bb"), true),
+        (5, Code(61), false),
+        (6, Name("cc"), true),
+        (7, Code(61), true),
+        (8, Name("dd"), true),
+        (9, Code(63), true),
+        (10, Name("aa"), true),
+        (11, Code(62), true),
+        (12, Code(62), true),
+        (13, Name("cc"), true),
+        (14, Code(63), true),
+        (15, Code(63), true),
+        (16, Name("ee"), true),
+        (17, Code(64), false),
+        (18, Name("bb"), true),
+        (19, Code(65), true),
+        (20, Name("aa"), true),
+    ];
+    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, dict, true);
+    assert_hex_fixture(fixture, &bytes);
+    let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
+    assert_enum_rows(&view, &rows);
+    let seq = collect_flag_true_payloads(&view);
+    assert!(has_pattern_window(
+        &seq,
+        &[Name("aa"), Code(60), Code(60), Name("bb")]
+    ));
+    assert!(has_name_code(&seq, |s| s.starts_with('c'), 61..=62));
+    assert!(seq.windows(4).any(
+        |w| matches!(w, [Name("aa"), Code(62..=63), Code(62..=63), Name(s)] if s.starts_with('c'))
+    ));
+    assert!(
+        seq.windows(2)
+            .any(|w| matches!(w, [Code(63..=65), Name(s)] if s.starts_with('e')))
+    );
+}
+
 #[test]
 fn dict_long_nested_windows_a_pattern_and_fixture() {
-    // Longer nested windows with dict-coded names and varied code deltas (non-decreasing).
-    let rows: Vec<(u64, EnumBorrow<'_>, bool)> = vec![
-        (1, EnumBorrow::Name("aa"), true),
-        (2, EnumBorrow::Code(60), true),
-        (3, EnumBorrow::Code(60), true),
-        (4, EnumBorrow::Name("bb"), true),
-        (5, EnumBorrow::Code(61), false),
-        (6, EnumBorrow::Name("cc"), true),
-        (7, EnumBorrow::Code(61), true),
-        (8, EnumBorrow::Name("dd"), true),
-        (9, EnumBorrow::Code(63), true),
-        (10, EnumBorrow::Name("aa"), true),
-        (11, EnumBorrow::Code(62), true),
-        (12, EnumBorrow::Code(62), true),
-        (13, EnumBorrow::Name("cc"), true),
-        (14, EnumBorrow::Code(63), true),
-        (15, EnumBorrow::Code(63), true),
-        (16, EnumBorrow::Name("ee"), true),
-        (17, EnumBorrow::Code(64), false),
-        (18, EnumBorrow::Name("bb"), true),
-        (19, EnumBorrow::Code(65), true),
-        (20, EnumBorrow::Name("aa"), true),
-    ];
-    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, true, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    // Windows to assert
-    let p1 = vec![p_name("aa"), p_code(60), p_code(60), p_name("bb")];
-    assert!(has_pattern_window_pred(&seq, &p1));
-    let p2 = vec![
-        p_name_matches(|name| name.starts_with('c')),
-        p_code_in(61, 62),
-    ];
-    assert!(has_pattern_window_pred(&seq, &p2));
-    let p3 = vec![
-        p_name("aa"),
-        p_code_in(62, 63),
-        p_code_in(62, 63),
-        p_name_matches(|name| name.starts_with('c')),
-    ];
-    assert!(has_pattern_window_pred(&seq, &p3));
-    let p4 = vec![
-        p_code_in(63, 65),
-        p_name_matches(|name| name.starts_with('e')),
-    ];
-    assert!(has_pattern_window_pred(&seq, &p4));
-    assert_hex_fixture("tests/data/enum_dict_long_nested_windows_a.hex", &bytes);
+    check_long_nested_windows_a(true, "tests/data/enum_dict_long_nested_windows_a.hex");
 }
-#[test]
-fn dict_long_nested_windows_b_overlaps_and_fixture() {
-    // Even longer pattern-rich sequence with overlapping windows.
-    let rows: Vec<(u64, EnumBorrow<'_>, bool)> = vec![
-        (1, EnumBorrow::Name("ko"), true),
-        (2, EnumBorrow::Code(70), true),
-        (3, EnumBorrow::Code(70), true),
-        (4, EnumBorrow::Name("ko"), true),
-        (5, EnumBorrow::Name("koto"), true),
-        (6, EnumBorrow::Code(71), true),
-        (7, EnumBorrow::Name("koto2"), true),
-        (8, EnumBorrow::Code(71), true),
-        (9, EnumBorrow::Code(72), true),
-        (10, EnumBorrow::Name("kot"), true),
-        (11, EnumBorrow::Code(72), true),
-        (12, EnumBorrow::Code(73), true),
-        (13, EnumBorrow::Name("koto"), true),
-        (14, EnumBorrow::Code(73), true),
-        (15, EnumBorrow::Name("koto3"), false),
-        (16, EnumBorrow::Name("kokoro"), true),
-        (17, EnumBorrow::Code(74), true),
-        (18, EnumBorrow::Name("koto"), true),
-    ];
-    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, true, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    // Overlapping windows
-    let w1 = vec![p_name("ko"), p_code(70), p_code(70), p_name("ko")];
-    assert!(has_pattern_window_pred(&seq, &w1));
-    let w2 = vec![
-        p_name_matches(|name| name.starts_with("koto")),
-        p_code_in(71, 73),
-        p_name_matches(|name| name.starts_with("kot")),
-    ];
-    assert!(has_pattern_window_pred(&seq, &w2));
-    let w3 = vec![
-        p_code_in(72, 73),
-        p_name_matches(|name| name.starts_with("koto")),
-    ];
-    assert!(has_pattern_window_pred(&seq, &w3));
-    let w4 = vec![
-        p_name_matches(|name| name.starts_with("kokro") || name.starts_with("kokoro")),
-        p_code_ge(74),
-    ];
-    assert!(has_pattern_window_pred(&seq, &w4));
-    assert_hex_fixture("tests/data/enum_dict_long_nested_windows_b.hex", &bytes);
-}
+
 #[test]
 fn offsets_long_nested_windows_a_pattern_and_fixture() {
-    // Offsets-based names (no dict) variant of the long nested windows sequence.
-    let rows: Vec<(u64, EnumBorrow<'_>, bool)> = vec![
-        (1, EnumBorrow::Name("aa"), true),
-        (2, EnumBorrow::Code(60), true),
-        (3, EnumBorrow::Code(60), true),
-        (4, EnumBorrow::Name("bb"), true),
-        (5, EnumBorrow::Code(61), false),
-        (6, EnumBorrow::Name("cc"), true),
-        (7, EnumBorrow::Code(61), true),
-        (8, EnumBorrow::Name("dd"), true),
-        (9, EnumBorrow::Code(63), true),
-        (10, EnumBorrow::Name("aa"), true),
-        (11, EnumBorrow::Code(62), true),
-        (12, EnumBorrow::Code(62), true),
-        (13, EnumBorrow::Name("cc"), true),
-        (14, EnumBorrow::Code(63), true),
-        (15, EnumBorrow::Code(63), true),
-        (16, EnumBorrow::Name("ee"), true),
-        (17, EnumBorrow::Code(64), false),
-        (18, EnumBorrow::Name("bb"), true),
-        (19, EnumBorrow::Code(65), true),
-        (20, EnumBorrow::Name("aa"), true),
-    ];
-    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, false, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    let p1 = vec![p_name("aa"), p_code(60), p_code(60), p_name("bb")];
-    assert!(has_pattern_window_pred(&seq, &p1));
-    let p2 = vec![
-        p_name_matches(|name| name.starts_with('c')),
-        p_code_in(61, 62),
-    ];
-    assert!(has_pattern_window_pred(&seq, &p2));
-    let p3 = vec![
-        p_name("aa"),
-        p_code_in(62, 63),
-        p_code_in(62, 63),
-        p_name_matches(|name| name.starts_with('c')),
-    ];
-    assert!(has_pattern_window_pred(&seq, &p3));
-    let p4 = vec![
-        p_code_in(63, 65),
-        p_name_matches(|name| name.starts_with('e')),
-    ];
-    assert!(has_pattern_window_pred(&seq, &p4));
-    assert_hex_fixture("tests/data/enum_offsets_long_nested_windows_a.hex", &bytes);
+    check_long_nested_windows_a(false, "tests/data/enum_offsets_long_nested_windows_a.hex");
 }
+
+fn check_long_nested_windows_b(dict: bool, fixture: &str) {
+    let rows = [
+        (1, Name("ko"), true),
+        (2, Code(70), true),
+        (3, Code(70), true),
+        (4, Name("ko"), true),
+        (5, Name("koto"), true),
+        (6, Code(71), true),
+        (7, Name("koto2"), true),
+        (8, Code(71), true),
+        (9, Code(72), true),
+        (10, Name("kot"), true),
+        (11, Code(72), true),
+        (12, Code(73), true),
+        (13, Name("koto"), true),
+        (14, Code(73), true),
+        (15, Name("koto3"), false),
+        (16, Name("kokoro"), true),
+        (17, Code(74), true),
+        (18, Name("koto"), true),
+    ];
+    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, dict, true);
+    assert_hex_fixture(fixture, &bytes);
+    let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
+    assert_enum_rows(&view, &rows);
+    let seq = collect_flag_true_payloads(&view);
+    assert!(has_pattern_window(
+        &seq,
+        &[Name("ko"), Code(70), Code(70), Name("ko")]
+    ));
+    assert!(seq.windows(3).any(|w| matches!(w, [Name(left), Code(71..=73), Name(right)] if left.starts_with("koto") && right.starts_with("kot"))));
+    assert!(
+        seq.windows(2)
+            .any(|w| matches!(w, [Code(72..=73), Name(s)] if s.starts_with("koto")))
+    );
+    assert!(has_alternative_prefix(&seq));
+}
+
+#[test]
+fn dict_long_nested_windows_b_overlaps_and_fixture() {
+    check_long_nested_windows_b(true, "tests/data/enum_dict_long_nested_windows_b.hex");
+}
+
 #[test]
 fn offsets_long_nested_windows_b_overlaps_and_fixture() {
-    // Offsets-based names (no dict) variant of the overlapping windows sequence.
-    let rows: Vec<(u64, EnumBorrow<'_>, bool)> = vec![
-        (1, EnumBorrow::Name("ko"), true),
-        (2, EnumBorrow::Code(70), true),
-        (3, EnumBorrow::Code(70), true),
-        (4, EnumBorrow::Name("ko"), true),
-        (5, EnumBorrow::Name("koto"), true),
-        (6, EnumBorrow::Code(71), true),
-        (7, EnumBorrow::Name("koto2"), true),
-        (8, EnumBorrow::Code(71), true),
-        (9, EnumBorrow::Code(72), true),
-        (10, EnumBorrow::Name("kot"), true),
-        (11, EnumBorrow::Code(72), true),
-        (12, EnumBorrow::Code(73), true),
-        (13, EnumBorrow::Name("koto"), true),
-        (14, EnumBorrow::Code(73), true),
-        (15, EnumBorrow::Name("koto3"), false),
-        (16, EnumBorrow::Name("kokoro"), true),
-        (17, EnumBorrow::Code(74), true),
-        (18, EnumBorrow::Name("koto"), true),
-    ];
-    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, false, true);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let seq = collect_flag_true_payloads(&view);
-    let w1 = vec![p_name("ko"), p_code(70), p_code(70), p_name("ko")];
-    assert!(has_pattern_window_pred(&seq, &w1));
-    let w2 = vec![
-        p_name_matches(|name| name.starts_with("koto")),
-        p_code_in(71, 73),
-        p_name_matches(|name| name.starts_with("kot")),
-    ];
-    assert!(has_pattern_window_pred(&seq, &w2));
-    let w3 = vec![
-        p_code_in(72, 73),
-        p_name_matches(|name| name.starts_with("koto")),
-    ];
-    assert!(has_pattern_window_pred(&seq, &w3));
-    let w4 = vec![
-        p_name_matches(|name| name.starts_with("kokro") || name.starts_with("kokoro")),
-        p_code_ge(74),
-    ];
-    assert!(has_pattern_window_pred(&seq, &w4));
-    assert_hex_fixture("tests/data/enum_offsets_long_nested_windows_b.hex", &bytes);
+    check_long_nested_windows_b(false, "tests/data/enum_offsets_long_nested_windows_b.hex");
 }
+
 #[test]
 fn offsets_id_code_delta_alt_names_and_codes() {
-    // Alternating code deltas with repeated names; id-delta ON, code-delta ON, no dict
-    // Rows layout (id increments small; codes repeat then bump):
-    // 0: id=100, Name("aa"), flag=T
-    // 1: id+1,  Code(100),    flag=F
-    // 2: id+1,  Code(100),    flag=T
-    // 3: id+2,  Name("aa"),   flag=T
-    // 4: id+1,  Code(101),    flag=F
-    // 5: id+1,  Code(101),    flag=T
-    // 6: id+2,  Name("bb"),   flag=T
-    // 7: id+1,  Code(102),    flag=F
-    // 8: id+1,  Code(102),    flag=T
-    // 9: id+2,  Name("bb"),   flag=T
     let rows: Vec<(u64, EnumBorrow<'_>, bool)> = vec![
         (100, EnumBorrow::Name("aa"), true),
         (101, EnumBorrow::Code(100), false),
@@ -810,20 +568,12 @@ fn offsets_id_code_delta_alt_names_and_codes() {
     let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
     assert_eq!(view.len(), rows.len());
     // Validate specific subsequences via iterators
-    let names_true: Vec<String> = view
-        .iter_names_flag_true_fast()
-        .map(|s| s.to_string())
-        .collect();
+    let names_true: Vec<_> = view.iter_names_flag_true_fast().collect();
     assert_eq!(names_true, vec!["aa", "aa", "bb", "bb"]);
     let codes_true: Vec<u32> = view.iter_codes_flag_true_fast().collect();
     assert_eq!(codes_true, vec![100, 101, 102]);
     // Check subsequence: skip first name, next two are ["aa", "bb"]
-    let names_slice: Vec<String> = view
-        .iter_names_flag_true_fast()
-        .skip(1)
-        .take(2)
-        .map(|s| s.to_string())
-        .collect();
+    let names_slice: Vec<_> = view.iter_names_flag_true_fast().skip(1).take(2).collect();
     assert_eq!(names_slice, vec!["aa", "bb"]);
     // Codes subsequence: skip one, expect [101, 102]
     let codes_slice: Vec<u32> = view.iter_codes_flag_true_fast().skip(1).take(2).collect();
@@ -848,20 +598,12 @@ fn dict_id_code_delta_alt_names_and_codes() {
     let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
     assert_eq!(view.len(), rows.len());
     // Names via dict should resolve correctly
-    let names_true: Vec<String> = view
-        .iter_names_flag_true_fast()
-        .map(|s| s.to_string())
-        .collect();
+    let names_true: Vec<_> = view.iter_names_flag_true_fast().collect();
     assert_eq!(names_true, vec!["aa", "aa", "bb", "bb"]);
     let codes_true: Vec<u32> = view.iter_codes_flag_true_fast().collect();
     assert_eq!(codes_true, vec![10, 11, 12]);
     // Specific slices
-    let names_slice: Vec<String> = view
-        .iter_names_flag_true_fast()
-        .skip(2)
-        .take(2)
-        .map(|s| s.to_string())
-        .collect();
+    let names_slice: Vec<_> = view.iter_names_flag_true_fast().skip(2).take(2).collect();
     assert_eq!(names_slice, vec!["bb", "bb"]);
     let codes_slice: Vec<u32> = view.iter_codes_flag_true_fast().take(2).collect();
     assert_eq!(codes_slice, vec![10, 11]);

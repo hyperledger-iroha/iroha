@@ -65,7 +65,8 @@ public sealed record PetalRenderOptions
         }
     }
 
-    /// <summary>Samples per pixel side for anti-aliasing (1–4).</summary>
+    /// <summary>Samples per pixel side for anti-aliasing (1–4). At widths of 256–438 px
+    /// the kana bands always use eight samples per side.</summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is outside 1–4.</exception>
     public int Supersample
     {
@@ -178,6 +179,9 @@ public static partial class PetalRenderer
         var s = options.Supersample;
         var shader = new Shader(cells, options.Palette);
         var unit = PetalLayout.Canvas / size;
+        var bands = top == 0 ? null : CompactBands.ForOptions(options);
+        var first = bands?.FirstRow ?? 0;
+        var end = bands?.EndRow ?? height;
         var data = new byte[checked(size * height * 3)];
         var n = (uint)(s * s);
         // The same columns are sampled on every row. Keep the original calculation
@@ -219,12 +223,169 @@ public static partial class PetalRenderer
         // Workers share read-only inputs and own disjoint rows. Tiny renders
         // stay serial to avoid scheduling overhead.
         if ((long)size * height * s * s >= 256 * 1024 && Environment.ProcessorCount > 1)
-            Parallel.For(0, height, PaintRow);
+            Parallel.For(first, end, PaintRow);
         else
-            for (var py = 0; py < height; py++)
+            for (var py = first; py < end; py++)
                 PaintRow(py);
 
+        bands?.Draw(cells, data);
         return new PetalRgbImage(size, height, data);
+    }
+
+    /// <summary>Integrate glyphs and rounded tiles on an eighth-pixel grid.
+    /// Cache one width and palette. A palette change keeps the same coverage.</summary>
+    private sealed class CompactBands
+    {
+        private const int Sub = 8;
+        private const int Levels = Sub * Sub + 1;
+        private static readonly int[] Weights = Enumerable.Range(0, Levels)
+            .Select(c => (int)Math.Floor(4096 * Math.Pow((double)c / (Sub * Sub), 5.0 / 8) + 0.5)).ToArray();
+        private static readonly object Gate = new();
+        private static CompactBands? current;
+
+        private readonly int width;
+        private readonly double scale;
+        private readonly int pitch;
+        private readonly byte[][] coverage;
+        private readonly PetalPalette palette;
+        private readonly PetalColor[] light = new PetalColor[Levels * Levels];
+        private readonly PetalColor[][] dark = new PetalColor[PetalLayout.KanaTileCount][];
+        internal int FirstRow { get; }
+        internal int EndRow { get; }
+
+        internal static CompactBands? ForOptions(PetalRenderOptions options)
+        {
+            var width = options.Size;
+            // Adjacent tiles must be separated by a pixel. Wider strokes
+            // already have at least two pixels of support.
+            var scale = width / PetalLayout.Canvas;
+            if (scale * (PetalLayout.KanaPitch - PetalLayout.KanaTile) < 1 || scale * PetalDrawList.KanaStrokeWidth >= 2)
+                return null;
+            lock (Gate)
+            {
+                if (current?.width != width || current.palette != options.Palette)
+                    current = new CompactBands(width, options.Palette, current?.width == width ? current.coverage : null);
+                return current;
+            }
+        }
+
+        private CompactBands(int width, PetalPalette palette, byte[][]? masks)
+        {
+            this.width = width;
+            this.palette = palette;
+            var top = PetalLayout.SquareTop * width / PetalLayout.Canvas;
+            FirstRow = (int)Math.Floor(top);
+            EndRow = (int)Math.Ceiling(top) + width;
+            scale = width * Sub / PetalLayout.Canvas;
+            pitch = (int)Math.Ceiling(PetalLayout.KanaTile * scale) + Sub;
+            coverage = masks ?? BuildCoverage();
+
+            // Blend once for each coverage and colour, sharing the same
+            // accent table across every tile of a pair of mirrored rows.
+            PetalColor Blend(PetalColor bright, PetalColor dim, int total, int lit)
+            {
+                byte Channel(int a, int b, int c) =>
+                    (byte)((a * lit + b * (total - lit) + c * (4096 - total) + 2048) >> 12);
+                var bg = palette.Background;
+                return new(Channel(bright.R, dim.R, bg.R), Channel(bright.G, dim.G, bg.G), Channel(bright.B, dim.B, bg.B));
+            }
+
+            for (var total = 0; total < Levels; total++)
+                for (var ink = 0; ink <= total; ink++)
+                    light[total * Levels + ink] = Blend(palette.Light, palette.Ink, Weights[total], Weights[total - ink]);
+            var accents = new Dictionary<PetalColor, PetalColor[]>();
+            for (var i = 0; i < dark.Length; i++)
+            {
+                var accent = palette.DarkGlyphColor(i);
+                if (!accents.TryGetValue(accent, out var row))
+                {
+                    row = new PetalColor[Levels];
+                    for (var ink = 0; ink < Levels; ink++)
+                        row[ink] = Blend(accent, palette.Background, Weights[ink], Weights[ink]);
+                    accents.Add(accent, row);
+                }
+                dark[i] = row;
+            }
+        }
+
+        private byte[][] BuildCoverage()
+        {
+            // A summed-area table gives the count in the 8×8 window ending
+            // at each subpixel boundary. Samples beyond the tile contribute zero.
+            var sum = new int[pitch * pitch];
+            var masks = new byte[PetalGlyphs.GlyphCount + 1][];
+            for (var glyph = 0; glyph < masks.Length; glyph++)
+            {
+                var mask = masks[glyph] = new byte[sum.Length];
+                for (var v = 1; v < pitch; v++)
+                {
+                    var row = 0;
+                    var y = (v - 0.5) / scale;
+                    var above = Math.Max(0, v - Sub) * pitch;
+                    for (var u = 1; u < pitch; u++)
+                    {
+                        var x = (u - 0.5) / scale;
+                        var covered = glyph == PetalGlyphs.GlyphCount
+                            ? PetalLayout.KanaInside(x, y)
+                            : PetalLayout.KanaInkedUnchecked(glyph, x, y);
+                        if (covered)
+                            row++;
+                        var j = v * pitch + u;
+                        sum[j] = sum[j - pitch] + row;
+                        var left = Math.Max(0, u - Sub);
+                        mask[j] = (byte)(sum[j] - sum[v * pitch + left] - sum[above + u] + sum[above + left]);
+                    }
+                }
+            }
+
+            return masks;
+        }
+
+        internal void Draw(PetalFrameCells cells, byte[] data)
+        {
+            var background = palette.Background;
+            if (background != default)
+            {
+                FillBackground(data.AsSpan(0, FirstRow * width * 3), background);
+                FillBackground(data.AsSpan(EndRow * width * 3), background);
+            }
+
+            var shape = coverage[PetalGlyphs.GlyphCount];
+            for (var i = 0; i < PetalLayout.KanaTileCount; i++)
+            {
+                var tile = PetalLayout.KanaTiles[i];
+                var x = (int)Math.Floor(tile.X * scale + 0.5);
+                var y = (int)Math.Floor((tile.Y + PetalLayout.SquareTop) * scale + 0.5);
+                var symbol = cells.Kana[i];
+                var glyph = coverage[symbol.Glyph];
+                var accent = dark[i];
+                var start = (y / Sub * width + x / Sub) * 3;
+                for (var v = Sub - y % Sub; v < pitch; v += Sub)
+                {
+                    var at = start;
+                    for (var u = Sub - x % Sub; u < pitch; u += Sub)
+                    {
+                        var j = v * pitch + u;
+                        var ink = glyph[j];
+                        var colour = symbol.Light ? light[shape[j] * Levels + ink] : accent[ink];
+                        data[at++] = colour.R;
+                        data[at++] = colour.G;
+                        data[at++] = colour.B;
+                    }
+                    start += width * 3;
+                }
+            }
+        }
+
+        private static void FillBackground(Span<byte> data, PetalColor background)
+        {
+            for (var i = 0; i < data.Length; i += 3)
+            {
+                data[i] = background.R;
+                data[i + 1] = background.G;
+                data[i + 2] = background.B;
+            }
+        }
     }
 
     /// <summary>Refuses tiles whose glyph lies outside the alphabet before any of them is drawn.</summary>

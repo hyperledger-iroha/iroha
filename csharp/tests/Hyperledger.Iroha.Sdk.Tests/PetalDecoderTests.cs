@@ -349,6 +349,44 @@ public sealed class PetalDecoderTests
     }
 
     [Fact]
+    public void FieldQualityRewardsDistinctLevelsAndIgnoresTheirScale()
+    {
+        Assert.Equal(0.0, PetalDecoder.ContrastQuality([0.25, 0.25, 0.25]));
+        Assert.Equal(4.0, PetalDecoder.ContrastQuality([0.0, 1.0, 0.0, 1.0]));
+        Assert.Equal(4.0, PetalDecoder.ContrastQuality([0.5, 0.75, 0.5, 0.75]));
+        Assert.True(PetalDecoder.ContrastQuality([0.1, 0.6, 0.3, 0.9]) < 4);
+    }
+
+    [Fact]
+    public void Blurred480pCaptureRecoversTheMissingSectorWithoutChangingPrimaryReads()
+    {
+        // Upright 480p camera, qualification trial 135.
+        const ushort frame = 25981;
+        var encoder = new PetalStreamEncoder(SetupPayload[..900], 2);
+        var source = PetalRenderer.Render(encoder.Cells(frame), new PetalRenderOptions { Size = 768, Supersample = 2 });
+        var config = new PetalCaptureConfig
+        {
+            Width = 640, Height = 480, Fill = 0.8, Seed = 136,
+            RotationDeg = 255.98263698803268, TiltXDeg = 13.752476393737979, TiltYDeg = 4.873970887236332,
+            ShiftX = 0.024878452978762504, ShiftY = 0.022817777799051135,
+            LensK1 = -0.10, BlurSigma = 1.7, MotionPx = 1.5, MotionDeg = 35.0,
+            Bloom = 0.12, Exposure = 1.25, Ambient = 0.10, Gradient = 0.25,
+            GradientDeg = 113.69358721771455, Vignette = 0.35, Noise = 9.0, Sharpen = 0.5,
+        };
+        var image = PetalCaptureSimulator.Capture(source, PetalCaptureSimulator.FitToFrame(config, 4.0));
+        var decoded = PetalDecoder.Decode(image);
+        Assert.True(decoded.Success);
+        var evidence = PetalDecoder.FieldEvidence(image, decoded.Frame);
+        Assert.NotNull(evidence);
+        var primary = PetalDecoder.ReadFieldLanes(evidence.Levels, local: false);
+        Assert.Null(primary[2]);
+        Assert.NotNull(primary[3]);
+        Assert.Equal(primary[3], decoded.Frame.Fields[3]);
+        Assert.Equal(encoder.LaneData(frame).Fields[2], decoded.Frame.Fields[2]!.Data);
+        Assert.Equal(decoded.Frame.Fields, PetalDecoder.ReadFieldLanes(evidence.Levels, local: true));
+    }
+
+    [Fact]
     public void TotalOrderSortMatchesTheReferenceOrdering()
     {
         var rng = new PetalLcg(2026);

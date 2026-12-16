@@ -29,6 +29,7 @@ from iroha_petal.lanes import D_WORD, FIELD_DATA, FIELD_LANES, FIELD_WORD, encod
 from iroha_petal.layout import (
     BAND_COUNT,
     BAND_OFFSETS,
+    BAND_SLOTS,
     FIELD_CELLS,
     PETAL_HALF_LENGTH,
     PETAL_RADIUS,
@@ -51,6 +52,7 @@ from iroha_petal.turns import (
     _decode_turn_word,
     _extra_parity,
     _neighbours,
+    _recover_centered,
     _sample_window,
     _tables,
     carrier_order,
@@ -125,6 +127,53 @@ class TurnLaneTest(unittest.TestCase):
                 turn_label(bad)
             with self.assertRaises(ValueError):
                 turn_position(bad)
+
+    def test_spill_retry_uses_one_ranked_attempt_and_checks_frame(self) -> None:
+        data = turn_data(HEADER, 1, atoms(17))
+        word = encode_turn_lane(1, data)
+        full = word + _extra_parity(1, word)
+        for length in (90, 97, 106):
+            cells = carrier_order(1)[: 4 * length]
+            before, after = [], []
+            for i in range(len(cells)):
+                correct = carrier_position(full, i)
+                for rows, spill in ((before, 3.75), (after, 1.75)):
+                    row = [0.0] * 4
+                    row[correct] = 1.0
+                    row[correct ^ 1] = spill
+                    rows.append(row)
+            self.assertIsNone(_recover_centered(1, HEADER, cells, after))
+            got = _recover_centered(1, HEADER, cells, after, initial=before)
+            self.assertEqual((got.data, got.erasures), (data, (length - TURN_DATA) // 4))
+            wrong = LaneHeader(HEADER.tag, HEADER.frame + 1)
+            self.assertIsNone(_recover_centered(1, wrong, cells, after, initial=before))
+            flat = [[1.0] * 4] * len(cells)
+            self.assertIsNone(_recover_centered(1, HEADER, cells, flat, initial=flat))
+            # Even correct labels do not qualify if a single lead dominates.
+            uneven = [[0.0] * 4 for _ in cells]
+            for i, row in enumerate(uneven):
+                row[carrier_position(full, i)] = 1.0
+            uneven[0][carrier_position(full, 0)] += 24.0
+            self.assertIsNotNone(_recover_centered(1, HEADER, cells, uneven))
+            self.assertIsNone(_recover_centered(1, HEADER, cells, uneven, initial=uneven))
+
+    def test_arc_bias_recovery_respects_punctures_and_checks_header(self) -> None:
+        data = turn_data(HEADER, 2, atoms(11))
+        word = encode_turn_lane(2, data)
+        full = word + _extra_parity(2, word)
+        for length in (90, 97, 106):
+            cells = carrier_order(2)[: 4 * length]
+            scores = []
+            for i, cell in enumerate(cells):
+                band, slot = cell_band_slot(cell)
+                arc = ((2 * slot + band % 2) * 8 // BAND_SLOTS[band]) % 4
+                row = [0.0] * 4
+                row[arc] = 1.5
+                row[carrier_position(full, i)] += 1.0
+                scores.append(row)
+            result = _recover_centered(2, HEADER, cells, scores)
+            self.assertEqual((result.data, result.corrected, result.erasures), (data, 0, 0))
+            self.assertIsNone(_recover_centered(2, LaneHeader(1, 3), cells, scores))
 
     def test_carrier_orders_shuffle_each_sectors_codeword_cells(self) -> None:
         for sector in range(SECTORS):
@@ -399,7 +448,7 @@ class TurnReaderTest(unittest.TestCase):
             image = capture(source, forward, 1280, 720, noise_seed=seed)
             decoded = decode_frame(image)
             turns = read_turns(image, decoded)
-            for sector, (turn, field) in enumerate(zip(turns, decoded.fields)):
+            for sector, (turn, field) in enumerate(zip(turns, decoded.fields, strict=True)):
                 if field is not None:
                     self.assertIsNotNone(turn, f"seed {seed} sector {sector}")
                     self.assertEqual(turn.data, truth.turns[sector], f"seed {seed} sector {sector}")

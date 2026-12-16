@@ -404,7 +404,13 @@ final class PetalImageTests: XCTestCase {
         let encoder = try PetalStreamEncoder(payload: PetalTestSupport.payload(700, seed: 2), kind: 2)
         for (frame, size, supersample, crc) in [
             (UInt16(0), 512, 2, UInt32(0xA5FC_B896)),
-            (1, 300, 3, 0xC9C5_E549),
+            (1, 256, 1, 0x9147_6180),
+            (1, 300, 3, 0xA222_ACF2),
+            (1, 320, 2, 0x9842_C877),
+            (0, 320, 2, 0x9725_81F8),
+            (6, 320, 3, 0x315A_B5E0),
+            (0, 438, 2, 0xBB2F_3584),
+            (0, 439, 2, 0x38D7_E7DA),
             (6, 777, 4, 0xB717_F523),
         ] {
             let image = try PetalRenderer.render(
@@ -413,6 +419,21 @@ final class PetalImageTests: XCTestCase {
             )
             XCTAssertEqual(image.height, PetalRenderer.cardHeightPixels(size))
             XCTAssertEqual(IrohaPeerCRC32CV1.checksum(image.pixels), crc, "frame \(frame) at \(size) px, \(supersample)x")
+        }
+    }
+
+    func testCompactBandsReuseCoverageAcrossSupersamplingAndPaletteChanges() throws {
+        let frame = try PetalStreamEncoder(payload: PetalTestSupport.payload(700, seed: 2), kind: 2).cells(frame: 1)
+        let one = try PetalRenderer.render(frame, options: PetalRenderOptions(size: 320, supersample: 1))
+        let two = try PetalRenderer.render(frame, options: PetalRenderOptions(size: 320, supersample: 2))
+        let grey = PetalColor(red: 73, green: 73, blue: 73)
+        let palette = PetalPalette(background: grey, light: grey, pink: grey, backdrop: grey, ink: grey, ice: grey)
+        let plain = try PetalRenderer.render(frame, options: PetalRenderOptions(size: 320, supersample: 1, palette: palette))
+        // The square occupies rows 100.625 to 420.625, including two partial rows.
+        for rows in [0..<100, 421..<one.height] {
+            let bytes = (rows.lowerBound * 320 * 3)..<(rows.upperBound * 320 * 3)
+            XCTAssertTrue(one.pixels[bytes].elementsEqual(two.pixels[bytes]))
+            XCTAssertTrue(plain.pixels[bytes].allSatisfy { $0 == 73 })
         }
     }
 

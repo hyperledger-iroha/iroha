@@ -10,14 +10,12 @@
 //! Only the two private SMT witnesses of each delta are excluded. Empty bundles and transcripts
 //! are committed exactly; semantic validation and resource preflight belong to the caller.
 //!
-//! Each field is borrowed and streamed directly into the hasher. Canonical framing uses a
-//! count/checksum pass followed by a checked write pass, without retaining the complete archive,
-//! a public projection or an archive-sized encoded buffer. Outside a codec meter each field's
-//! frame is instead encoded once into one reused buffer bounded by the largest field, and
-//! written whole; the bytes are the same. Serializer scratch is not claimed to be zero:
-//! account controllers use count-first canonical field/sequence writers, hashes and asset IDs
-//! write fixed bytes, and `Quantity` serialization clones its bounded numeric mantissa and emits
-//! bounded two's-complement scratch. None of these operations inspect or clone private paths.
+//! Outside a codec meter, complete canonical field frames share a fixed stack buffer
+//! before entering the hasher. A few frequently repeated public fields can reuse their
+//! exact frames within this pass only. Each occurrence still contributes all its bytes.
+//! Metered fields and scratch misses stream directly with the normal count/checksum
+//! and checked write passes. No private paths are inspected or copied. A serializer
+//! may still use internal scratch, for instance for a wide quantity mantissa.
 
 use std::{
     collections::BTreeMap,
@@ -119,23 +117,37 @@ fn write_public_transcript_entries<'a>(
     fields.write(&add_count(0, entries.len())?)?;
     let mut transcript_count = 0;
     let mut delta_count = 0;
+    // The common case has one transcript per key, one delta per transcript, and
+    // matching batch and entry hashes. None of those equalities is required here.
+    let mut singleton = LastFrame::new();
+    let mut write_count = |fields: &mut FieldFrames<'_>, count: u64| {
+        if count == 1 {
+            singleton.write(fields, &1_u64)
+        } else {
+            fields.write(&count)
+        }
+    };
+    let mut batch = LastFrame::new();
+    let mut asset = LastFrame::new();
+    let mut amount = LastFrame::new();
+    let mut recipient = LastFrame::new();
     for (key, bundle) in entries {
-        fields.write(key)?;
+        batch.write(&mut fields, key)?;
         let bundle_count = add_count(0, bundle.len())?;
         transcript_count = add_count(transcript_count, bundle.len())?;
-        fields.write(&bundle_count)?;
+        write_count(&mut fields, bundle_count)?;
         for transcript in bundle {
-            fields.write(&transcript.batch_hash)?;
+            batch.write(&mut fields, &transcript.batch_hash)?;
             fields.write(&transcript.authority_digest)?;
             fields.write(&transcript.poseidon_preimage_digest)?;
             let deltas = add_count(0, transcript.deltas.len())?;
             delta_count = add_count(delta_count, transcript.deltas.len())?;
-            fields.write(&deltas)?;
+            write_count(&mut fields, deltas)?;
             for delta in &transcript.deltas {
                 fields.write(&delta.from_account)?;
-                fields.write(&delta.to_account)?;
-                fields.write(&delta.asset_definition)?;
-                fields.write(&delta.amount)?;
+                recipient.write(&mut fields, &delta.to_account)?;
+                asset.write(&mut fields, &delta.asset_definition)?;
+                amount.write(&mut fields, &delta.amount)?;
                 fields.write(&delta.from_balance_before)?;
                 fields.write(&delta.from_balance_after)?;
                 fields.write(&delta.to_balance_before)?;
@@ -145,19 +157,20 @@ fn write_public_transcript_entries<'a>(
     }
     fields.write(&transcript_count)?;
     fields.write(&delta_count)?;
+    fields.flush()?;
     Ok((transcript_count, delta_count))
 }
 
-/// The seal's field writer and the one frame buffer its fields reuse.
-///
-/// Without a codec meter (decode limits or bounded encode work) a field's canonical frame is
-/// encoded in one buffered pass and written whole. Those are the bytes the two-pass stream
-/// emits for a serializer that writes the same bytes on every pass, as every public field of
-/// a transcript does. A metered caller, and a field whose buffered encoding is refused, takes
-/// the stream itself, so the original error and its order are unchanged.
+/// Scratch thresholds only. A larger field still uses the ordinary stream.
+const FIELD_BYTES: usize = 128;
+const CHUNK_BYTES: usize = 2048;
+
+/// Pending complete frames, in grammar order. The writer never sees a partial
+/// scratch encoding, even when the last field needed more than the free space.
 struct FieldFrames<'writer> {
     writer: &'writer mut dyn Write,
-    frame: Vec<u8>,
+    bytes: [u8; CHUNK_BYTES],
+    used: usize,
     buffered: bool,
 }
 
@@ -165,24 +178,77 @@ impl<'writer> FieldFrames<'writer> {
     fn new(writer: &'writer mut dyn Write) -> Self {
         Self {
             writer,
-            frame: Vec::new(),
+            bytes: [0; CHUNK_BYTES],
+            used: 0,
             buffered: !norito::core::decode_limits_active()
                 && !norito::core::encode_work_accounting_active(),
         }
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        if self.used != 0 {
+            self.writer.write_all(&self.bytes[..self.used])?;
+            self.used = 0;
+        }
+        Ok(())
+    }
+
     fn write<T: NoritoSerialize>(&mut self, value: &T) -> io::Result<()> {
         if self.buffered {
-            let encoded = {
-                let _canonical =
-                    norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-                norito::core::to_bytes_in(value, &mut self.frame)
-            };
-            if encoded.is_ok() {
-                return self.writer.write_all(&self.frame);
+            if self.bytes.len() - self.used < FIELD_BYTES {
+                self.flush()?;
             }
+            if let Ok(Some(len)) =
+                norito::core::try_canonical_frame_into_scratch(value, &mut self.bytes[self.used..])
+            {
+                self.used += len;
+                return Ok(());
+            }
+            self.flush()?;
         }
         write_canonical_field(self.writer, value)
+    }
+}
+
+/// A single borrowed value and its canonical frame. Used only for public types
+/// whose equality compares the complete encoded value, including quantity scale.
+struct LastFrame<'a, T> {
+    bytes: [u8; FIELD_BYTES],
+    last: Option<(&'a T, usize)>,
+}
+impl<'a, T: Eq + NoritoSerialize> LastFrame<'a, T> {
+    fn new() -> Self {
+        Self {
+            bytes: [0; FIELD_BYTES],
+            last: None,
+        }
+    }
+
+    fn write(&mut self, out: &mut FieldFrames<'_>, value: &'a T) -> io::Result<()> {
+        if !out.buffered {
+            return out.write(value);
+        }
+        let len = if let Some((last, len)) = self.last
+            && last == value
+        {
+            len
+        } else {
+            // A miss can overwrite part of the prior frame. Invalidate before encoding.
+            self.last = None;
+            let Ok(Some(len)) =
+                norito::core::try_canonical_frame_into_scratch(value, &mut self.bytes)
+            else {
+                return out.write(value);
+            };
+            self.last = Some((value, len));
+            len
+        };
+        if out.bytes.len() - out.used < len {
+            out.flush()?;
+        }
+        out.bytes[out.used..out.used + len].copy_from_slice(&self.bytes[..len]);
+        out.used += len;
+        Ok(())
     }
 }
 

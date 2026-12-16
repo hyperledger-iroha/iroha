@@ -3555,6 +3555,7 @@
    "model": "Iroha.Isi.Amx.globalHandoff",
    "rust": [
     "crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for RelayGlobalAmxHandoffV1",
+    "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::pub fn verify_handoff",
     "crates/iroha_core/src/runtime/native_amx_capture.rs::fn guard_participant_cohort_checked"
    ],
    "obligations": [
@@ -3625,6 +3626,7 @@
    "model": "Iroha.Isi.Amx.handoff",
    "rust": [
     "crates/iroha_core/src/sumeragi/amx/mod.rs::impl Execute for RelayAmxHandoffV1",
+    "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::pub fn verify_handoff",
     "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::pub(super) fn apply_handoff_retaining_evicted",
     "crates/iroha_core/src/runtime/native_amx_capture.rs::fn guard_global_handoff_checked"
    ],

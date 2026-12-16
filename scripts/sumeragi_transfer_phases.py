@@ -11,7 +11,7 @@ from typing import Any
 from sumeragi_soak_logs import parse_signed, parse_timestamp_ms, split_event
 
 
-def candidate_events(log: Path) -> list[dict[str, Any]]:
+def candidate_events(log: Path, packing: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collect candidate observations from a validator's JSON stdout for one boot."""
     candidates: dict[tuple[str, int, str], dict] = {}
 
@@ -21,7 +21,7 @@ def candidate_events(log: Path) -> list[dict[str, Any]]:
             candidates[key] = {
                 "peer": log.parent.name, "boot": log.name,
                 "instance": instance, "height": height, "block": block,
-                "custody_ms": [], "worker": [], "votes": [], "queued": [], "applied": [],
+                "custody": [], "worker": [], "votes": [], "queued": [], "applied": [],
             }
         return candidates[key]
 
@@ -34,12 +34,24 @@ def candidate_events(log: Path) -> list[dict[str, Any]]:
             if name not in (
                 "sumeragi block applied", "sumeragi block worker completed",
                 "sumeragi certified block queued", "sumeragi payload custody verified",
-                "sumeragi record durable",
+                "sumeragi record durable", "sumeragi fresh proposal packed",
             ):
                 continue
             if not timestamp:
                 raise ValueError(f"missing timestamp for {name} in {log}")
             when = parse_timestamp_ms(timestamp)
+            if name == "sumeragi fresh proposal packed":
+                # The builder has no authenticated block hash yet. A retry or
+                # superseded build can share a height and view with a later one.
+                packing.append({
+                    "peer": log.parent.name, "boot": log.name, "at_ms": when,
+                    **{key: int(fields[key]) for key in (
+                        "height", "view", "exec_budget_ms", "input_limit", "pending_before",
+                        "slots", "candidates", "inspected", "byte_skips", "selected_bytes",
+                        "initially_selected", "included", "merged", "wire_bytes", "max_bytes",
+                    )},
+                })
+                continue
             instance, height = fields["instance"], int(fields["height"])
             if name == "sumeragi record durable":
                 signed = parse_signed(fields["signed"])
@@ -52,7 +64,10 @@ def candidate_events(log: Path) -> list[dict[str, Any]]:
                 continue
             candidate = entry(instance, height, fields["block"])
             if name == "sumeragi payload custody verified":
-                candidate["custody_ms"].append(when)
+                candidate["custody"].append({
+                    "at_ms": when, "origin": fields["origin"], "proposer": int(fields["proposer"]),
+                    "payload_bytes": int(fields["payload_bytes"]),
+                })
             elif name == "sumeragi block worker completed":
                 candidate["worker"].append({
                     "phase": fields["phase"], "outcome": fields["outcome"],
@@ -77,7 +92,7 @@ def applied_intervals(candidate: dict, applied: dict) -> dict:
             return None
         return round(end - start, 3)
 
-    custody = min(candidate["custody_ms"], default=None)
+    custody = min((e["at_ms"] for e in candidate["custody"]), default=None)
     queued = min((e["at_ms"] for e in candidate["queued"] if same_certificate(e)), default=None)
     votes = [e for e in candidate["votes"] if same_certificate(e)]
     prepare = min((e["at_ms"] for e in votes if e["kind"] == "prepare"), default=None)
@@ -103,7 +118,8 @@ def applied_intervals(candidate: dict, applied: dict) -> dict:
 def report(directory: Path) -> dict:
     """Read each validator boot independently, retaining retries and unfinished candidates."""
     logs = sorted(directory.glob("*/run-*-stdout.log"))
-    rows = [row for log in logs for row in candidate_events(log)]
+    packing = []
+    rows = [row for log in logs for row in candidate_events(log, packing)]
     if not any(row["worker"] for row in rows):
         raise ValueError(f"no per-block worker audit events under {directory}")
     for row in rows:
@@ -114,8 +130,10 @@ def report(directory: Path) -> dict:
         "attribution": (
             "Worker and custody observations identify a block. Votes and certificates also "
             "identify their view and result. The execution endpoint is the last successful "
-            "local execution of that block before the matching durable prepare vote."
+            "local execution of that block before the matching durable prepare vote. "
+            "Packing attempts are local and may be superseded before signing."
         ),
+        "packing": packing,
         "candidates": rows,
     }
 

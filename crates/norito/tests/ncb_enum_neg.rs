@@ -1,7 +1,7 @@
 //! Validation and dense indexing for NCB enum views.
 use norito::{
     DecodeLimits, Error,
-    columnar::{ColEnumRef, EnumBorrow, encode_ncb_u64_enum_bool, view_ncb_u64_enum_bool},
+    columnar::{EnumBorrow, encode_ncb_u64_enum_bool, view_ncb_u64_enum_bool},
     with_decode_limits,
 };
 
@@ -126,24 +126,22 @@ fn ncb_enum_dense_ranks_and_flagged_rows_cross_chunk_boundaries() {
         for (i, (id, expected, flag)) in rows.iter().enumerate() {
             let row = cursor.next().unwrap();
             assert_eq!((row.id(), row.flag(), row.tag()), (*id, *flag, view.tag(i)));
-            match (expected, row.payload().unwrap()) {
-                (EnumBorrow::Name(name), ColEnumRef::Name(actual)) => {
-                    assert_eq!(actual, *name);
+            assert_eq!(row.payload().unwrap(), *expected, "payload at row {i}");
+            match expected {
+                EnumBorrow::Name(name) => {
                     assert_eq!(view.name_k(names).unwrap(), *name);
                     names += 1;
                     if *flag {
                         flagged_names.push(*name);
                     }
                 }
-                (EnumBorrow::Code(code), ColEnumRef::Code(actual)) => {
-                    assert_eq!(actual, *code);
+                EnumBorrow::Code(code) => {
                     assert_eq!(view.code_k(codes).unwrap(), *code);
                     codes += 1;
                     if *flag {
                         flagged_codes.push(*code);
                     }
                 }
-                _ => panic!("wrong variant at row {i}"),
             }
         }
         assert!(cursor.next().is_none());

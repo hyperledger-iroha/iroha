@@ -13,6 +13,10 @@ use hex_literal::hex;
 const ORDER: [u8; 32] = hex!("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
 const WARMUP: u8 = 8;
 const KEY_LIMIT: usize = 64;
+// Give each resident a chance to warm up over one full cache's worth of
+// successful verifications per warmup step. A signer that disappears can
+// delay replacement for at most this many subsequent valid equations.
+const RETENTION: u64 = KEY_LIMIT as u64 * WARMUP as u64;
 
 /// Use q = x for odd x and q = x + L otherwise. Both represent x for a
 /// prime-order point, and q < 2L fits in 254 bits. Transpose (q-1)/2 into
@@ -129,6 +133,7 @@ impl Comb {
 
 struct RepeatedKey {
     bytes: [u8; 32],
+    // Above WARMUP, count consecutive returns within one cache sweep.
     successes: u8,
     last_used: u64,
     hot: Option<Comb>,
@@ -188,20 +193,41 @@ pub(super) fn matches(
         }
 
         cache.tick = cache.tick.wrapping_add(1);
+        let age = |entry: &RepeatedKey| cache.tick.wrapping_sub(entry.last_used);
         if let Some(entry) = slot {
-            entry.last_used = cache.tick;
             if entry.successes < WARMUP {
                 entry.successes += 1;
                 if entry.successes == WARMUP {
                     entry.hot = Comb::try_new(-point);
                 }
+            } else if age(entry) <= KEY_LIMIT as u64 {
+                entry.successes = entry.successes.saturating_add(1);
+            } else {
+                entry.successes = WARMUP;
             }
+            entry.last_used = cache.tick;
         } else {
+            // Immediate LRU replacement never warms a single table on a cyclic
+            // stream one key wider than the cache. Protect a working subset
+            // while it recurs. A miss already checked its exact equation above.
             let victim = cache
                 .slots
                 .iter_mut()
-                .min_by_key(|slot| slot.as_ref().map(|entry| entry.last_used))
+                .min_by_key(|slot| slot.as_ref().map(|entry| std::cmp::Reverse(age(entry))))
                 .expect("nonempty comb cache");
+            // A resident returning every sweep for another full warmup likely
+            // belongs to a small working set. Replace it sooner if that set
+            // changes. Keep one sweep of grace against an isolated new key.
+            if victim.as_ref().is_some_and(|entry| {
+                let limit = if entry.successes >= 2 * WARMUP {
+                    KEY_LIMIT as u64
+                } else {
+                    RETENTION
+                };
+                age(entry) <= limit
+            }) {
+                return true;
+            }
             *victim = Some(RepeatedKey {
                 bytes: *key,
                 successes: 1,
@@ -314,19 +340,114 @@ mod tests {
         assert!(check(0, 0));
         assert!(!check(1, 0));
 
-        // Fill every other slot, then displace the older of the two tables.
-        for n in 2..=KEY_LIMIT {
-            let point = ED25519_BASEPOINT_POINT * Scalar::from(n as u64);
+        // Fill every other slot. The two tables survive the first full
+        // sweep, then only the older ages out on the next eligible miss.
+        for n in 2..=RETENTION + 1 {
+            let point = ED25519_BASEPOINT_POINT * Scalar::from(n);
             let key = point.compress().to_bytes();
             let commitment = (ED25519_BASEPOINT_POINT * scalar - point * challenge)
                 .compress()
                 .to_bytes();
             assert!(matches(&key, &point, &challenge, &scalar, &commitment));
             assert!(hot(0));
-            assert_eq!(hot(1), n < KEY_LIMIT);
+            assert_eq!(hot(1), n <= RETENTION);
         }
         assert!(check(0, 0));
         assert!(check(1, 1));
         assert!(!hot(1));
+    }
+
+    #[test]
+    fn frequent_signers_get_one_sweep_of_grace_during_turnover() {
+        REPEATED.with_borrow_mut(|cache| *cache = RepeatedKeys::EMPTY);
+        // h = s = 1 gives the public equation R = B - A.
+        let cases: Vec<_> = (2..2 + 2 * KEY_LIMIT)
+            .map(|n| {
+                let point = ED25519_BASEPOINT_POINT * Scalar::from(n as u64);
+                let r = (ED25519_BASEPOINT_POINT - point).compress().to_bytes();
+                (point.compress().to_bytes(), point, r)
+            })
+            .collect();
+        let check = |index: usize| {
+            let (key, point, r) = &cases[index];
+            assert!(matches(key, point, &Scalar::ONE, &Scalar::ONE, r));
+        };
+        let resident = |index: usize| {
+            REPEATED.with_borrow(|cache| {
+                cache
+                    .slots
+                    .iter()
+                    .flatten()
+                    .find(|entry| entry.bytes == cases[index].0)
+                    .map(|entry| (entry.successes, entry.hot.is_some()))
+            })
+        };
+        for _ in 0..2 * WARMUP {
+            for index in 0..KEY_LIMIT {
+                check(index);
+            }
+        }
+        // A new signer at age KEY_LIMIT cannot displace the oldest.
+        check(KEY_LIMIT);
+        assert_eq!(resident(KEY_LIMIT), None);
+        assert_eq!(resident(0), Some((2 * WARMUP, true)));
+        // Returning one check late restores the longer grace without
+        // discarding the table. All other old signers leave at age 65.
+        check(0);
+        assert_eq!(resident(0), Some((WARMUP, true)));
+        for index in 1..KEY_LIMIT {
+            let incoming = KEY_LIMIT + index - 1;
+            check(incoming);
+            assert_eq!(resident(index), None);
+            assert_eq!(resident(incoming), Some((1, false)));
+        }
+        check(2 * KEY_LIMIT - 1);
+        check(2 * KEY_LIMIT - 1);
+        assert_eq!(resident(0), Some((WARMUP, true)));
+        assert_eq!(resident(2 * KEY_LIMIT - 1), None);
+    }
+
+    #[test]
+    fn twice_as_many_signers_as_slots_warm_a_bounded_subset_across_tick_wrap() {
+        REPEATED.with_borrow_mut(|cache| {
+            *cache = RepeatedKeys::EMPTY;
+            cache.tick = u64::MAX - KEY_LIMIT as u64;
+        });
+        let challenge = Scalar::from(37_u8);
+        let scalar = Scalar::from(71_u8);
+        let cases: Vec<_> = (1..=2 * KEY_LIMIT)
+            .map(|n| {
+                let point = ED25519_BASEPOINT_POINT * Scalar::from(n as u64);
+                let commitment = (ED25519_BASEPOINT_POINT * scalar - point * challenge)
+                    .compress()
+                    .to_bytes();
+                (point.compress().to_bytes(), point, commitment)
+            })
+            .collect();
+        for _ in 0..WARMUP {
+            for (key, point, commitment) in &cases {
+                assert!(matches(key, point, &challenge, &scalar, commitment));
+            }
+        }
+        REPEATED.with_borrow(|cache| {
+            for (slot, (key, _, _)) in cache.slots.iter().zip(&cases) {
+                let entry = slot.as_ref().expect("resident signer");
+                assert_eq!(&entry.bytes, key);
+                assert!(entry.hot.is_some());
+            }
+        });
+        // Neither a hot resident nor an uncached signer can use a different
+        // scalar. A failed equation does not advance the replacement clock.
+        let tick = REPEATED.with_borrow(|cache| cache.tick);
+        for (key, point, commitment) in &cases {
+            assert!(!matches(
+                key,
+                point,
+                &challenge,
+                &(scalar + Scalar::ONE),
+                commitment
+            ));
+        }
+        assert_eq!(REPEATED.with_borrow(|cache| cache.tick), tick);
     }
 }

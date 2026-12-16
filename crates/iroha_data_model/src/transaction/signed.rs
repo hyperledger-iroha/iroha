@@ -6,6 +6,7 @@ mod ivm_proved_intent;
 mod ordered_intent;
 /// Exact original-pool allocation custody for closed native pin/outbox transaction graphs.
 pub mod pin_allocation;
+mod transfer_fee_length;
 mod wire_v1;
 mod wire_v1_api;
 use super::{
@@ -3027,7 +3028,7 @@ pub fn fee_metered_draft_bytes(
     payload: &TransactionPayload,
     witness: &AuthorityWitness,
 ) -> Result<usize, norito::core::Error> {
-    let payload = norito::canonical_frame_len(payload)?;
+    let payload = transfer_fee_length::measure(payload)?;
     let witness = witness.try_encoded_len()?;
     payload
         .checked_add(witness)

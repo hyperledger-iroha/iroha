@@ -30,6 +30,10 @@
     <None Include="../../../fixtures/numeric_v1_golden.json" Link="Fixtures/numeric_v1_golden.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/petal/petal_stream_v6.json" Link="Fixtures/petal/petal_stream_v6.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../fixtures/petal/petal_captures_v6.json" Link="Fixtures/petal/petal_captures_v6.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../fixtures/petal/narrow_320_480p.y" Link="Fixtures/petal/narrow_320_480p.y" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../fixtures/petal/narrow_320_android.y" Link="Fixtures/petal/narrow_320_android.y" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../fixtures/petal/narrow_320_legacy.y" Link="Fixtures/petal/narrow_320_legacy.y" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../fixtures/petal/narrow_320_spatial.y" Link="Fixtures/petal/narrow_320_spatial.y" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../IrohaSwift/Fixtures/swift_parity_manifest.json" Link="Fixtures/swift_parity_manifest.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../IrohaSwift/Fixtures/swift_parity_payloads.json" Link="Fixtures/swift_parity_payloads.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../../IrohaSwift/Fixtures/swift_*.norito" Link="Fixtures/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

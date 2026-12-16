@@ -327,14 +327,20 @@ fn recover(root: &Path, transition: Transition, boundary: Boundary) {
         canonical.exists(),
         matches!(boundary, Boundary::CanonicalSynced | Boundary::Complete)
     );
-    #[cfg(not(windows))]
+    let linked = cfg!(all(
+        unix,
+        not(any(
+            target_vendor = "apple",
+            target_os = "linux",
+            target_os = "android"
+        ))
+    ));
     assert_eq!(
         stage.exists(),
-        matches!(boundary, Boundary::StageSynced | Boundary::CanonicalSynced)
+        boundary == Boundary::StageSynced || (linked && boundary == Boundary::CanonicalSynced)
     );
     #[cfg(windows)]
     {
-        assert_eq!(stage.exists(), boundary == Boundary::StageSynced);
         if canonical.exists() {
             let file = fs::File::open(&canonical).unwrap();
             assert_eq!(iroha_fs::FileMetadata::of(&file).unwrap().links(), 1);
@@ -342,13 +348,15 @@ fn recover(root: &Path, transition: Transition, boundary: Boundary) {
         }
     }
     #[cfg(unix)]
-    if boundary == Boundary::CanonicalSynced {
+    if canonical.exists() {
         use std::os::unix::fs::MetadataExt as _;
-        assert_eq!(
-            fs::metadata(&canonical).unwrap().ino(),
-            fs::metadata(&stage).unwrap().ino()
-        );
-        assert_eq!(fs::metadata(&canonical).unwrap().nlink(), 2);
+        let metadata = fs::metadata(&canonical).unwrap();
+        if stage.exists() {
+            assert_eq!(metadata.ino(), fs::metadata(&stage).unwrap().ino());
+            assert_eq!(metadata.nlink(), 2);
+        } else {
+            assert_eq!(metadata.nlink(), 1);
+        }
     }
     let original_bytes = if canonical.exists() {
         Some(fs::read(&canonical).unwrap())

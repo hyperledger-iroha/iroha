@@ -56,6 +56,68 @@ fn canonical_sidecar_directory_binds_the_direct_store_root() {
 }
 
 #[test]
+fn inline_da_cleanup_does_not_create_cache_and_removes_only_the_requested_height() {
+    let (_root, directory) = journal_directory_fixture();
+    let store = BlockStore::new(&directory);
+    let original = journal_image(&store);
+    store.remove_da_block_file(2).unwrap();
+    assert!(!store.da_blocks_dir.try_exists().unwrap());
+
+    store.write_da_block_bytes(1, b"retained").unwrap();
+    store.remove_da_block_file(2).unwrap();
+    store.write_da_block_bytes(2, b"stale").unwrap();
+    store.remove_da_block_file(2).unwrap();
+    assert!(!store.da_block_path(2).try_exists().unwrap());
+    store.remove_da_block_file(2).unwrap();
+    assert_eq!(std::fs::read(store.da_block_path(1)).unwrap(), b"retained");
+    assert_eq!(journal_image(&store), original);
+}
+
+#[test]
+fn inline_da_cleanup_refuses_missing_root_and_invalid_cache_entries() {
+    let (_root, directory) = journal_directory_fixture();
+    let missing = directory.join("missing");
+    assert!(matches!(
+        BlockStore::new(&missing).remove_da_block_file(2),
+        Err(Error::IO(error, path)) if error.kind() == ErrorKind::NotFound && path == missing
+    ));
+    let store = BlockStore::new(&directory);
+    std::fs::write(&store.da_blocks_dir, b"not a directory").unwrap();
+    assert!(matches!(
+        store.remove_da_block_file(2),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData
+    ));
+    std::fs::remove_file(&store.da_blocks_dir).unwrap();
+    let target = store.da_block_path(2);
+    std::fs::create_dir_all(&target).unwrap();
+    assert!(matches!(
+        store.remove_da_block_file(2),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData
+    ));
+    assert!(target.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn inline_da_cleanup_refuses_root_and_cache_symlinks_even_for_absent_entries() {
+    let (root, directory) = journal_directory_fixture();
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&directory, &alias).unwrap();
+    assert!(matches!(
+        BlockStore::new(alias).remove_da_block_file(2),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData
+    ));
+    let store = BlockStore::new(&directory);
+    let other = root.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, &store.da_blocks_dir).unwrap();
+    assert!(matches!(
+        store.remove_da_block_file(2),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData
+    ));
+}
+
+#[test]
 fn canonical_journal_snapshot_shares_directory_resolution_and_matches_individual_leaves() {
     let (root, directory) = journal_directory_fixture();
     SIDECAR_DIRECTORY_CANONICALIZATIONS.with(|probe| probe.set(Some(0)));

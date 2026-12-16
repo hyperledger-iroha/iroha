@@ -17,7 +17,7 @@
 //! - These helpers are intentionally `pub` so tests and other crates can use
 //!   them for building/inspecting AoS bodies in isolation when needed.
 use crate::{
-    columnar::{ColumnRow, EnumBorrow, RowEnumOwned},
+    columnar::{ColumnRow, EnumBorrow, RowEnumOwned, TAG_CODE, TAG_NAME},
     core::{self, Error},
 };
 
@@ -237,12 +237,12 @@ impl Row for (u64, EnumBorrow<'_>, bool) {
     fn fields(&self) -> Fields<'_> {
         match self.1 {
             EnumBorrow::Name(name) => Fields {
-                tag: Some(0),
+                tag: Some(TAG_NAME),
                 bytes: Some(name.as_bytes()),
                 number: None,
             },
             EnumBorrow::Code(code) => Fields {
-                tag: Some(1),
+                tag: Some(TAG_CODE),
                 number: Some(code),
                 bytes: None,
             },
@@ -500,8 +500,8 @@ pub fn encode_rows_u64_enum_bool(rows: &[(u64, EnumBorrow<'_>, bool)]) -> Vec<u8
 pub fn decode_rows_u64_enum_bool(body: &[u8]) -> Result<Vec<(u64, RowEnumOwned, bool)>, Error> {
     decode_rows(body, read_enum_len(body)?, |cursor| {
         match cursor.read_byte()? {
-            0 => cursor.read_string().map(RowEnumOwned::Name),
-            1 => cursor.read_u32().map(RowEnumOwned::Code),
+            TAG_NAME => cursor.read_string().map(RowEnumOwned::Name),
+            TAG_CODE => cursor.read_u32().map(RowEnumOwned::Code),
             tag => Err(Error::invalid_tag("decoding AoS enum discriminant", tag)),
         }
     })

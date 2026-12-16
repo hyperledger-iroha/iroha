@@ -21,8 +21,9 @@ import android.view.View
  * view keeps the screen on while it plays and pauses its timer while it is
  * detached from a window. Frames are encoded on the UI thread (about 0.5 ms per
  * frame for a 12 KB payload on a desktop JVM, the turn and kana lanes' repair
- * atoms included) and drawn by a [PetalCanvasRenderer], one path per colour,
- * every lit petal turned and notched. Use from the UI thread only.
+ * atoms included) and drawn by a [PetalCanvasRenderer]. It reuses paths for
+ * the square and caches katakana coverage for small cards. Use from the UI
+ * thread only.
  */
 class PetalStreamView @JvmOverloads constructor(
     context: Context,
@@ -115,15 +116,24 @@ class PetalStreamView @JvmOverloads constructor(
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val width = getDefaultSize(suggestedMinimumWidth, widthMeasureSpec)
-        val height = getDefaultSize(suggestedMinimumHeight, heightMeasureSpec)
-        // the largest card that fits, padding included
+        // A scrolling parent may leave one axis unbounded. The other axis then
+        // determines the whole card, including both bands. With neither bound,
+        // use the artwork's design size as the intrinsic size.
+        fun available(spec: Int, padding: Int): Double =
+            if (MeasureSpec.getMode(spec) == MeasureSpec.UNSPECIFIED) Double.POSITIVE_INFINITY
+            else (MeasureSpec.getSize(spec) - padding).coerceAtLeast(0).toDouble()
+
         val horizontal = paddingLeft + paddingRight
         val vertical = paddingTop + paddingBottom
-        val cardWidth = minOf((width - horizontal).toFloat(), (height - vertical) / CARD_ASPECT).coerceAtLeast(0f)
+        val limit = minOf(available(widthMeasureSpec, horizontal), available(heightMeasureSpec, vertical) / CARD_ASPECT)
+        val cardWidth = if (limit.isFinite()) limit else PetalDrawList.CANVAS
+        // Round outwards so a fractional last row cannot shrink the card on
+        // redraw. Honour exact parent bounds even when onDraw must centre it.
+        val width = Math.ceil(cardWidth).toInt() + horizontal
+        val height = Math.ceil(cardWidth * CARD_ASPECT).toInt() + vertical
         setMeasuredDimension(
-            Math.round(cardWidth) + horizontal,
-            Math.round(PetalCanvasRenderer.cardHeight(cardWidth)) + vertical,
+            resolveSize(maxOf(width, suggestedMinimumWidth), widthMeasureSpec),
+            resolveSize(maxOf(height, suggestedMinimumHeight), heightMeasureSpec),
         )
     }
 

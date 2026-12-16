@@ -67,24 +67,24 @@ for (const set of fixture.merges) {
       const outcome = session.push(imageOf(set, capture), 33 * i);
       assert.equal(outcome.error, null);
       assert.equal(outcome.lanes, capture.reference_decoded);
-      // The third capture recovers the rotating field beacon without a ring beacon.
-      assert.equal(outcome.phase, i < 2 ? "synchronizing" : "receiving");
+      // The second capture recovers the rotating field beacon without a ring beacon.
+      assert.equal(outcome.phase, i === 0 ? "synchronizing" : "receiving");
       recovered += outcome.merged;
     }
     for (const letter of set.must_merge) assert.equal(recovered.split(letter).length - 1, 1, `lane ${letter}`);
     assert.equal(new Set(recovered).size, recovered.length, "every lane is recovered once");
-    // merging two, then three, then four held captures, as the reference session does
+    // The fourth capture needs no merge once all four sectors have passed.
     assert.equal(recovered, REFERENCE_SESSION_MERGES[set.name]);
     const stats = session.stats();
     assert.equal(stats.mergedLanes, recovered.length);
     assert.equal(stats.fieldLanes, 0, "no capture reads a field lane alone");
-    assert.equal(stats.merges, 3);
+    assert.equal(stats.merges, 2);
     // merged lanes are not single-capture reads: no turn lane rides on them; the bands are tried
     // once for the shown frame, on its first capture
     assert.equal(stats.turnLanes, 0);
     assert.equal(stats.kanaTries, 2);
     assert.deepEqual(session.progress().meta, onePass().meta);
-    assert.equal(session.progress().atomsReceived, 22);
+    assert.equal(session.progress().atomsReceived, 23);
     assert.equal(session.progress().rank, 21);
   });
 }
@@ -244,12 +244,11 @@ test("petal session: a conflicting merged beacon blocks bands and a second switc
   session._assembler.pushBeacon(parseDLane(old.laneData(0).d).beacon);
   const set = fixture.merges[0];
   session.push(imageOf(set, set.captures[0]), 0);
-  session.push(imageOf(set, set.captures[1]), 33);
   // Let the next capture retry its bands if its beacon is accepted.
   session._forgetTurns();
   const attempts = session.stats().kanaTries;
-  const conflict = session.push(imageOf(set, set.captures[2]), 66);
-  assert.equal(conflict.merged, "13");
+  const conflict = session.push(imageOf(set, set.captures[1]), 33);
+  assert.equal(conflict.merged, "013");
   assert.deepEqual(conflict.progress.meta, old.meta);
   assert.equal(session.stats().kanaTries, attempts);
   const { image, frame } = ringsOnly(fresh, 22, 22);

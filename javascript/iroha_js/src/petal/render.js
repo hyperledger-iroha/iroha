@@ -34,6 +34,7 @@ import {
   FINDER_PETAL_RADIUS,
   KANA_CORNER,
   KANA_GLYPH_BOX,
+  KANA_PITCH,
   KANA_ROWS,
   KANA_TILE,
   KANA_TILE_COUNT,
@@ -277,6 +278,70 @@ function kanaShade(cells, x, y) {
   return inked ? rowColor(tile) : BACKGROUND;
 }
 
+// On small cards a stroke can be narrower than two pixels. Resolve the
+// outlines at eighth-pixel spacing and compensate for lost edge brightness.
+const SUB = 8;
+const COVERAGE_WEIGHT = Uint16Array.from({ length: SUB * SUB + 1 }, (_, count) =>
+  Math.round(4096 * (count / (SUB * SUB)) ** (5 / 8)),
+);
+let kanaCoverage = null;
+
+/** Counts in the 8×8 window ending at each grid point, shared across all tile positions. */
+function compactCoverage(size) {
+  if (kanaCoverage?.size === size) return kanaCoverage;
+  const scale = (size * SUB) / CANVAS;
+  const stride = Math.ceil(KANA_TILE * scale) + SUB;
+  const sum = new Uint16Array(stride * stride);
+  const masks = Array.from({ length: GLYPH_COUNT + 1 }, (_, glyph) => {
+    const mask = new Uint8Array(sum.length);
+    for (let v = 1; v < stride; v += 1) {
+      const y = (v - 0.5) / scale;
+      const top = Math.max(0, v - SUB) * stride;
+      let row = 0;
+      for (let u = 1; u < stride; u += 1) {
+        const x = (u - 0.5) / scale;
+        if (glyph === GLYPH_COUNT ? kanaInside(x, y) : kanaInkedAt(glyph, x, y)) row += 1;
+        const j = v * stride + u;
+        const left = Math.max(0, u - SUB);
+        sum[j] = sum[j - stride] + row;
+        mask[j] = sum[j] - sum[v * stride + left] - sum[top + u] + sum[top + left];
+      }
+    }
+    return mask;
+  });
+  // Retain only the last grid, independent of frame data and colours.
+  kanaCoverage = { size, scale, stride, masks };
+  return kanaCoverage;
+}
+
+function paintCompactKana(cells, size, colors, data) {
+  const { scale, stride, masks } = compactCoverage(size);
+  const tile = masks[GLYPH_COUNT];
+  for (let i = 0; i < KANA_TILE_COUNT; i += 1) {
+    const x = Math.round(TILE_X[i] * scale);
+    const y = Math.round((TILE_Y[i] + SQUARE_TOP) * scale);
+    const mask = masks[cells.kanaGlyphs[i]];
+    const light = cells.kanaLight[i] === 1;
+    const bright = (light ? LIGHT : rowColor(i)) * 3;
+    let start = (Math.floor(y / SUB) * size + Math.floor(x / SUB)) * 4;
+    for (let v = SUB - (y % SUB); v < stride; v += SUB) {
+      let at = start;
+      for (let u = SUB - (x % SUB); u < stride; u += SUB) {
+        const j = v * stride + u;
+        const ink = mask[j];
+        const total = COVERAGE_WEIGHT[light ? tile[j] : ink];
+        const lit = light ? COVERAGE_WEIGHT[tile[j] - ink] : total;
+        for (let c = 0; c < 3; c += 1) {
+          const sum = colors[bright + c] * lit + colors[INK * 3 + c] * (total - lit) + colors[c] * (4096 - total);
+          data[at + c] = (sum + 2048) >> 12;
+        }
+        at += 4;
+      }
+      start += size * 4;
+    }
+  }
+}
+
 /** Height in pixels of a card rendered `size` pixels wide: `size * 1668 / 1024`, rounded. */
 export function petalCardHeight(size) {
   if (!Number.isInteger(size) || size <= 0) {
@@ -301,9 +366,12 @@ function renderRows(cells, options, card) {
   }
   const height = card ? petalCardHeight(size) : size;
   const top = card ? SQUARE_TOP : 0;
+  const unit = CANVAS / size;
+  // The 256–438 px range has at least one pixel of gutter and strokes under two pixels.
+  const compact = card && unit <= KANA_PITCH - KANA_TILE && TILE_SHAPE.strokeWidth < 2 * unit;
+  const squareTop = (top * size) / CANVAS;
   const colors = Uint8Array.from(frameColors(resolvePalette(options.palette)).flat());
   const axis = axes();
-  const unit = CANVAS / size;
   const data = new Uint8ClampedArray(size * height * 4);
   const n = supersample * supersample;
   // Only one output row of samples is retained, even at 4x supersampling.
@@ -317,6 +385,15 @@ function renderRows(cells, options, card) {
     }
   }
   for (let py = 0; py < height; py += 1) {
+    if (compact && (py + 1 <= squareTop || py >= squareTop + size)) {
+      for (let at = py * size * 4; at < (py + 1) * size * 4; at += 4) {
+        data[at] = colors[0];
+        data[at + 1] = colors[1];
+        data[at + 2] = colors[2];
+        data[at + 3] = 255;
+      }
+      continue;
+    }
     for (let sy = 0; sy < supersample; sy += 1) {
       const y = (py + (sy + 0.5) / supersample) * unit - top;
       const offset = sy * width;
@@ -346,6 +423,7 @@ function renderRows(cells, options, card) {
       data[at + 3] = 255;
     }
   }
+  if (compact) paintCompactKana(cells, size, colors, data);
   return { width: size, height, data };
 }
 
@@ -357,7 +435,8 @@ function renderRows(cells, options, card) {
  * @param {PetalFrameCells} cells
  * @param {{size?: number, supersample?: number, palette?: object}} [options]
  *   output width in pixels (default 1024), samples per pixel side for
- *   anti-aliasing (1-4, default 3) and colours
+ *   anti-aliasing (1-4, default 3) and colours. Cards 256–438 px wide always
+ *   use 8×8 coverage in the bands.
  * @returns {{width: number, height: number, data: Uint8ClampedArray}} RGBA pixels, ready for `ImageData`
  */
 export function renderPetalFrame(cells, options = {}) {

@@ -8,8 +8,9 @@
 //! petals. Above and below that square, the card's two bands show rows of
 //! katakana tiles (see [`crate::kana`]): a light tile filled light with its glyph
 //! in ink, a dark tile black with its glyph shaded from pink to ice like the
-//! three rings. Platform SDKs may draw with
-//! their own 2D APIs as long as geometry, turns, glyphs and polarity match this
+//! three rings. When strokes span less than two pixels and the gap spans at
+//! least one, the bands integrate coverage at eighth-pixel resolution.
+//! Platform SDKs may draw with their own 2D APIs as long as geometry, turns, glyphs and polarity match this
 //! renderer.
 
 use crate::image::Rgb;
@@ -72,7 +73,7 @@ impl Palette {
 pub struct RenderOptions {
     /// Output width in pixels; the card is [`card_height_px`] pixels tall.
     pub size: usize,
-    /// Samples per pixel side for anti-aliasing (1–4).
+    /// Samples per pixel side (1–4). Narrow katakana use their own coverage grid.
     pub supersample: usize,
     /// Colours.
     pub palette: Palette,
@@ -88,6 +89,8 @@ impl Default for RenderOptions {
     }
 }
 
+mod kana;
+use kana::KanaRaster;
 mod prepared;
 pub use prepared::StreamRenderer;
 
@@ -279,6 +282,7 @@ pub fn render(cells: &FrameCells, options: &RenderOptions) -> Rgb {
         options,
         card_height_px(options.size),
         f64::from(SQUARE_TOP),
+        KanaRaster::new(options.size, options.palette).as_ref(),
     )
 }
 
@@ -286,7 +290,7 @@ pub fn render(cells: &FrameCells, options: &RenderOptions) -> Rgb {
 /// tests work on bare squares.
 #[cfg(test)]
 pub(crate) fn render_square(cells: &FrameCells, options: &RenderOptions) -> Rgb {
-    render_rows(cells, options, options.size, 0.0)
+    render_rows(cells, options, options.size, 0.0, None)
 }
 
 fn pixel_sum(
@@ -316,9 +320,22 @@ fn average(acc: [i16; 3], s: usize) -> [u8; 3] {
     acc.map(|v| ((v + n / 2) / n) as u8)
 }
 
+/// Rows fully outside the square can be filled before placing the two bands.
+/// Boundary pixels retain the requested supersampling of the square.
+fn band_row(y: usize, width: usize) -> bool {
+    let edge = f64::from(SQUARE_TOP) * width as f64 / f64::from(CANVAS);
+    y + 1 <= edge.floor() as usize || y >= width + edge.ceil() as usize
+}
+
 /// Renders `height` pixel rows of the card, the first `top` canvas units above the square's top
 /// edge.
-fn render_rows(cells: &FrameCells, options: &RenderOptions, height: usize, top: f64) -> Rgb {
+fn render_rows(
+    cells: &FrameCells,
+    options: &RenderOptions,
+    height: usize,
+    top: f64,
+    raster: Option<&KanaRaster>,
+) -> Rgb {
     assert!(options.size > 0 && (1..=4).contains(&options.supersample));
     let shader = Shader::new(options);
     let size = options.size;
@@ -326,6 +343,13 @@ fn render_rows(cells: &FrameCells, options: &RenderOptions, height: usize, top: 
     let unit = f64::from(CANVAS) / size as f64;
     let mut data = vec![0u8; size * height * 3];
     for py in 0..height {
+        if raster.is_some() && band_row(py, size) {
+            data[py * size * 3..(py + 1) * size * 3]
+                .as_chunks_mut::<3>()
+                .0
+                .fill(options.palette.background);
+            continue;
+        }
         for px in 0..size {
             let at = (py * size + px) * 3;
             data[at..at + 3].copy_from_slice(&average(
@@ -333,6 +357,9 @@ fn render_rows(cells: &FrameCells, options: &RenderOptions, height: usize, top: 
                 s,
             ));
         }
+    }
+    if let Some(raster) = raster {
+        raster.paint(cells, size, &mut data);
     }
     Rgb {
         width: size,
@@ -493,6 +520,28 @@ mod tests {
             }
         }
         assert_eq!(checked, TOTAL_SLOTS);
+    }
+
+    #[test]
+    fn compact_card_checksums_and_square_pixels_match_across_renderers() {
+        use crate::{crc::crc32c, prng::Xorshift32, stream::StreamEncoder};
+        let mut rng = Xorshift32::new(2);
+        let payload: Vec<u8> = (0..700).map(|_| rng.next_byte()).collect();
+        let cells = StreamEncoder::new(&payload, 2).unwrap().cells(1);
+        for (size, supersample, crc) in [(300, 3, 0xA222_ACF2), (320, 2, 0x9842_C877)] {
+            let options = RenderOptions {
+                size,
+                supersample,
+                ..RenderOptions::default()
+            };
+            let card = render(&cells, &options);
+            assert_eq!(crc32c(&card.data), crc);
+            assert_eq!(StreamRenderer::new(&options).render(&cells).data, card.data);
+            let uniform = render_rows(&cells, &options, card.height, f64::from(SQUARE_TOP), None);
+            let first = (f64::from(SQUARE_TOP) * size as f64 / f64::from(CANVAS)).floor() as usize;
+            let square = first * size * 3..(first + size + 1) * size * 3;
+            assert_eq!(card.data[square.clone()], uniform.data[square]);
+        }
     }
 
     #[test]
