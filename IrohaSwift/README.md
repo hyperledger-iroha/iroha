@@ -1806,8 +1806,12 @@ if #available(iOS 15.0, macOS 12.0, *) {
 
 If you need the immediate submission receipt without waiting for a terminal state,
 call `torii.submitTransaction(data: envelope.norito)` directly. The returned
-`ToriiSubmitTransactionResponse` includes the receipt payload and signature; use
-`receipt.hash` (or `receipt.payload.txHash`) to poll with `torii.getTransactionStatus(hashHex:)`.
+`ToriiSubmitTransactionResponse` includes the receipt payload and signature.
+Swift validates the checksummed hash literals in both JSON and NoritoBridge receipts
+and exposes them as lowercase hex. `receipt.hash` is the entrypoint hash
+(`receipt.payload.entrypointHash`). For signed transactions, pass
+`receipt.payload.signedTransactionHash` to `torii.getTransactionStatus(hashHex:)`
+after unwrapping it.
 `submitTransaction` validates the transaction submit schema from `/v1/node/capabilities`
 (`data_model_version` + `signed_transaction_schema_hash_hex`) and throws
 `ToriiClientError.dataModelMismatch` or
