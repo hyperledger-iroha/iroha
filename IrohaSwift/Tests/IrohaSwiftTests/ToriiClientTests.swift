@@ -251,6 +251,7 @@ final class ToriiClientTests: XCTestCase {
     }()
 
     private static let pipelineHash = String(repeating: "d", count: 64)
+    private static let pipelineHashLiteral = "hash:\(pipelineHash.uppercased())#F071"
     private let canonicalSigningSeed = Data(repeating: 0x41, count: 32)
     private let onboardingToken = String(repeating: "T", count: 32)
     private let encodedRoseAssetID = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
@@ -4858,7 +4859,7 @@ final class ToriiClientTests: XCTestCase {
                                                httpVersion: nil,
                                                headerFields: ["Content-Type": "application/json"])!
                 let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"signer"},"signature":"deadbeef"}
+                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"signer"},"signature":"deadbeef"}
                 """.data(using: .utf8)!
                 return (response, body)
             default:
@@ -4971,13 +4972,25 @@ final class ToriiClientTests: XCTestCase {
 
     func testSubmitTransactionResponseRejectsMalformedNoritoHashes() throws {
         let hex = "765C0E84B209AAE1806F7C20042A856C6FE19B5FDFFE8C492F666B2936DBC7AD"
-        for invalid in ["hash:\(hex)#ACB3", "hash:\(hex.lowercased())#ACB2", "hash:\(hex)", hex] {
-            for (entrypoint, signed) in [(invalid, Self.pipelineHash), (Self.pipelineHash, invalid)] {
+        let valid = Self.pipelineHashLiteral
+        let invalidHashes = [
+            "hash:\(hex)#ACB3", "hash:\(hex)#acb2", "hash:\(hex)", hex, hex.lowercased(),
+            // Correct checksums isolate the case and typed-hash marker checks.
+            "hash:\(hex.lowercased())#50BD", "hash:\(String(repeating: "D", count: 63))C#8096",
+        ]
+        for invalid in invalidHashes {
+            for (entrypoint, signed) in [(invalid, valid), (valid, invalid)] {
                 let body = """
                 {"payload":{"entrypoint_hash":"\(entrypoint)","signed_transaction_hash":"\(signed)",
                 "submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
                 """
-                XCTAssertThrowsError(try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: Data(body.utf8)))
+                XCTAssertThrowsError(try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: Data(body.utf8))) { error in
+                    guard case DecodingError.dataCorrupted(let context) = error else {
+                        return XCTFail("Unexpected error for \(invalid): \(error)")
+                    }
+                    let field = entrypoint == invalid ? "entrypoint_hash" : "signed_transaction_hash"
+                    XCTAssertEqual(context.codingPath.last?.stringValue, field)
+                }
             }
         }
     }
@@ -4986,8 +4999,8 @@ final class ToriiClientTests: XCTestCase {
         let body = """
         {
           "payload": {
-            "entrypoint_hash": "\(Self.pipelineHash)",
-            "signed_transaction_hash": "\(String(repeating: "b", count: 64))",
+            "entrypoint_hash": "\(Self.pipelineHashLiteral)",
+            "signed_transaction_hash": "hash:\(String(repeating: "B", count: 64))#ABA2",
             "submitted_at_ms": 1,
             "submitted_at_height": 2,
             "signer": {
@@ -5015,32 +5028,31 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(receipt.signature, #"{"algorithm":"ed25519","payload":"receipt-signature"}"#)
 
         let missingNullableHash = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: missingNullableHash)
         )
 
         let unknownPayloadField = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"node","legacy":null},"signature":"sig"}
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"node","legacy":null},"signature":"sig"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: unknownPayloadField)
         )
 
         let retiredStringNumber = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":"1","submitted_at_height":2,"signer":"node"},"signature":"sig"}
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":"1","submitted_at_height":2,"signer":"node"},"signature":"sig"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: retiredStringNumber)
         )
 
-        let evenHashMarker = String(Self.pipelineHash.dropLast()) + "c"
-        let retiredUntypedHash = """
-        {"payload":{"entrypoint_hash":"\(evenHashMarker)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
+        let bareEntrypointHash = """
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
-            try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: retiredUntypedHash)
+            try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: bareEntrypointHash)
         )
     }
 
@@ -5064,7 +5076,7 @@ final class ToriiClientTests: XCTestCase {
                                                httpVersion: nil,
                                                headerFields: ["Content-Type": "application/json"])!
                 let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"json-signer"},"signature":"cafe"}
+                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"json-signer"},"signature":"cafe"}
                 """.data(using: .utf8)!
                 return (response, body)
             default:
@@ -5672,7 +5684,7 @@ final class ToriiClientTests: XCTestCase {
                                                httpVersion: nil,
                                                headerFields: ["Content-Type": "application/json"])!
                 let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":3,"submitted_at_height":4,"signer":"entry-signer"},"signature":"feedface"}
+                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":3,"submitted_at_height":4,"signer":"entry-signer"},"signature":"feedface"}
                 """.data(using: .utf8)!
                 return (response, body)
             default:
@@ -16734,7 +16746,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                                httpVersion: nil,
                                                headerFields: ["Content-Type": "application/json"])!
                 let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"signer"},"signature":"deadbeef"}
+                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"signer"},"signature":"deadbeef"}
                 """.data(using: .utf8)!
                 return (response, body)
             default:

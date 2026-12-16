@@ -17772,13 +17772,12 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
         field: String
     ) throws -> String {
         let value = try container.decode(String.self, forKey: key)
-        // NoritoBridge emits checksummed HashOf literals. JSON receipts may use raw hex.
-        guard let normalized = ToriiCanonicalHashLiteral.normalizedHex(from: value)
-                ?? ToriiCanonicalHashLiteral.normalizedConvenienceHex(value) else {
+        // Torii JSON and NoritoBridge both encode HashOf as a checksummed literal.
+        guard let normalized = ToriiCanonicalHashLiteral.normalizedHex(from: value) else {
             throw DecodingError.dataCorruptedError(
                 forKey: key,
                 in: container,
-                debugDescription: "\(field) must be one canonical typed transaction hash"
+                debugDescription: "\(field) must be a canonical checksummed transaction hash"
             )
         }
         return normalized
