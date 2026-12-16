@@ -11,12 +11,11 @@ use super::{
     map_transparent_error_v1,
 };
 use crate::privacy_engines::{
-    aggregate_stark::batch_invert_fp4_nonzero_v1,
+    aggregate_stark::{batch_invert_fp4_nonzero_v1, map_verification_batch_v1},
     transparent_stark::{
         GOLDILOCKS_GENERATOR_V1, goldilocks_batch_invert_v1, goldilocks_primitive_root_v1,
     },
 };
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 /// At most four native cosets retain weight tables and inversion scratch at once.
@@ -309,17 +308,15 @@ impl Oracle {
         let cosets = cosets.into_iter().collect::<Vec<_>>();
         let mut rows = BTreeMap::new();
         for batch in cosets.chunks(COSET_BATCH) {
-            let results = batch
-                .par_iter()
-                .map(|(residue, indices)| {
-                    let x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(*residue as u128));
-                    let weights = self.base_weights(x)?;
-                    indices
-                        .par_iter()
-                        .map(|&index| Ok((index, self.base_row(&weights, index / stride)?)))
-                        .collect::<Result<Vec<_>, ProofManagedNoteStarkErrorV1>>()
+            let results = map_verification_batch_v1(batch, |_, (residue, indices)| {
+                let x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(*residue as u128));
+                let weights = self.base_weights(x)?;
+                map_verification_batch_v1(indices, |_, &index| {
+                    Ok((index, self.base_row(&weights, index / stride)?))
                 })
-                .collect::<Vec<_>>();
+                .into_iter()
+                .collect::<Result<Vec<_>, ProofManagedNoteStarkErrorV1>>()
+            });
             for result in results {
                 rows.extend(result?);
             }

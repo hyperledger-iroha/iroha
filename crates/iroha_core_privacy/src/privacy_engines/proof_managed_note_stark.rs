@@ -1178,26 +1178,35 @@ fn row_at_columns_v1(
 }
 /// Rows whose constraint residues one worker evaluates from one gathered block.
 const NOTE_ROW_BLOCK_V1: usize = 64;
-/// One worker's row-major current/next windows for a block of rows of column-major traces.
-///
-/// A block is gathered one column at a time, so each column is read in one short ascending run
-/// instead of one scattered load per row. The windows keep a fixed size: every slot is either
-/// overwritten by the current block or holds a value of an earlier block of the same worker, and
-/// Drop wipes all of them.
+/// One worker's row-major windows. A successor usually occurs later in the
+/// same block. Gather those rows once, appending only the missing tail (which
+/// can wrap to zero). Fixed columns have no successor window. Allocation is
+/// fixed for the worker and Drop wipes every slot, including an unused tail.
 struct NoteRowBlockV1 {
-    current_base: ZeroizingBaseFieldValuesV1,
-    next_base: ZeroizingBaseFieldValuesV1,
-    current_aux: ZeroizingBaseFieldValuesV1,
-    next_aux: ZeroizingBaseFieldValuesV1,
+    base: ZeroizingBaseFieldValuesV1,
+    aux: ZeroizingBaseFieldValuesV1,
     fixed: ZeroizingBaseFieldValuesV1,
     widths: (usize, usize, usize),
+    shift: usize,
     rows: usize,
 }
 impl NoteRowBlockV1 {
-    fn new(prepared: &PreparedNoteProfileV1) -> Result<Self, ProofManagedNoteStarkErrorV1> {
-        let zeroed = |width: usize| {
+    fn new(
+        prepared: &PreparedNoteProfileV1,
+        stride: usize,
+        next_stride: usize,
+    ) -> Result<Self, ProofManagedNoteStarkErrorV1> {
+        if stride == 0 {
+            return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
+        }
+        let shift = if next_stride.is_multiple_of(stride) {
+            (next_stride / stride).min(NOTE_ROW_BLOCK_V1)
+        } else {
+            NOTE_ROW_BLOCK_V1
+        };
+        let zeroed = |width: usize, extra: usize| {
             let slots = width
-                .checked_mul(NOTE_ROW_BLOCK_V1)
+                .checked_mul(NOTE_ROW_BLOCK_V1 + extra)
                 .ok_or(ProofManagedNoteStarkErrorV1::Resource)?;
             let mut values = ZeroizingBaseFieldValuesV1::from(Vec::new());
             values
@@ -1208,20 +1217,18 @@ impl NoteRowBlockV1 {
             Ok::<_, ProofManagedNoteStarkErrorV1>(values)
         };
         Ok(Self {
-            current_base: zeroed(prepared.base_width)?,
-            next_base: zeroed(prepared.base_width)?,
-            current_aux: zeroed(prepared.aux_width)?,
-            next_aux: zeroed(prepared.aux_width)?,
-            fixed: zeroed(prepared.fixed_width)?,
+            base: zeroed(prepared.base_width, shift)?,
+            aux: zeroed(prepared.aux_width, shift)?,
+            fixed: zeroed(prepared.fixed_width, 0)?,
             widths: (
                 prepared.base_width,
                 prepared.aux_width,
                 prepared.fixed_width,
             ),
+            shift,
             rows: 0,
         })
     }
-    /// Gather trace rows and their successors, with independently indexed fixed-policy rows.
     /// Composition evaluates fixed policy on its smaller quotient subgroup.
     fn gather(
         &mut self,
@@ -1230,20 +1237,25 @@ impl NoteRowBlockV1 {
         next: &[usize],
         fixed_current: &[usize],
     ) -> Result<(), ProofManagedNoteStarkErrorV1> {
-        if current.len() != next.len()
-            || current.len() != fixed_current.len()
-            || current.len() > NOTE_ROW_BLOCK_V1
-        {
+        self.rows = 0;
+        let count = current.len();
+        if count != next.len() || count != fixed_current.len() || count > NOTE_ROW_BLOCK_V1 {
             return Err(ProofManagedNoteStarkErrorV1::Internal);
         }
+        let offset = self.shift.min(count);
+        let overlap = count - offset;
+        if current[offset..] != next[..overlap] {
+            return Err(ProofManagedNoteStarkErrorV1::Internal);
+        }
+        let mut indices = [0; 2 * NOTE_ROW_BLOCK_V1];
+        indices[..count].copy_from_slice(current);
+        indices[count..count + offset].copy_from_slice(&next[overlap..]);
+        let indices = &indices[..count + offset];
         let (base_width, aux_width, fixed_width) = self.widths;
-        self.rows = 0;
-        transpose_rows_v1(base, base_width, current, &mut self.current_base)?;
-        transpose_rows_v1(base, base_width, next, &mut self.next_base)?;
-        transpose_rows_v1(aux, aux_width, current, &mut self.current_aux)?;
-        transpose_rows_v1(aux, aux_width, next, &mut self.next_aux)?;
+        transpose_rows_v1(base, base_width, indices, &mut self.base)?;
+        transpose_rows_v1(aux, aux_width, indices, &mut self.aux)?;
         transpose_rows_v1(fixed, fixed_width, fixed_current, &mut self.fixed)?;
-        self.rows = current.len();
+        self.rows = count;
         Ok(())
     }
     fn residues<A: ProofManagedNoteStarkAdapterV1>(
@@ -1262,12 +1274,12 @@ impl NoteRowBlockV1 {
             adapter,
             prepared,
             (
-                row_window_v1(&self.current_base, row, base_width),
-                row_window_v1(&self.next_base, row, base_width),
+                row_window_v1(&self.base, row, base_width),
+                row_window_v1(&self.base, row + self.shift.min(self.rows), base_width),
             ),
             (
-                row_window_v1(&self.current_aux, row, aux_width),
-                row_window_v1(&self.next_aux, row, aux_width),
+                row_window_v1(&self.aux, row, aux_width),
+                row_window_v1(&self.aux, row + self.shift.min(self.rows), aux_width),
             ),
             row_window_v1(&self.fixed, row, fixed_width),
             copy_challenges,
@@ -1908,7 +1920,7 @@ fn validate_native_constraints_v1<A: ProofManagedNoteStarkAdapterV1>(
         .into_par_iter()
         .step_by(NOTE_ROW_BLOCK_V1)
         .map_init(
-            || NoteRowBlockV1::new(prepared),
+            || NoteRowBlockV1::new(prepared, 1, 1),
             |block, first| -> Result<(), ProofManagedNoteStarkErrorV1> {
                 let block = block.as_mut().map_err(|error| *error)?;
                 let last = first
@@ -2054,7 +2066,7 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
             .into_par_iter()
             .step_by(NOTE_ROW_BLOCK_V1)
             .map_init(
-                || NoteRowBlockV1::new(prepared),
+                || NoteRowBlockV1::new(prepared, stride, next_stride),
                 |block, first| {
                     let block = block.as_mut().map_err(|error| *error)?;
                     let last = first.saturating_add(NOTE_ROW_BLOCK_V1).min(batch_end);
@@ -3809,6 +3821,59 @@ mod tests {
                 horner,
                 "{length} coefficients"
             );
+        }
+    }
+    #[test]
+    fn row_block_shares_only_exact_successors_and_handles_wrapped_tails() {
+        let prepared = prepare_note_profile_v1(&MockAdapterV1::default()).unwrap();
+        let columns = |width: usize| {
+            (0..width)
+                .map(|i| {
+                    (0..256)
+                        .map(|j| F((256 * i + j) as u64))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let base = columns(prepared.base_width);
+        let aux = columns(prepared.aux_width);
+        let fixed = columns(prepared.fixed_width);
+        for (stride, next_stride) in [(1, 1), (2, 8), (2, 3), (1, 96), (1, 0)] {
+            let mut block = NoteRowBlockV1::new(&prepared, stride, next_stride).unwrap();
+            for count in [64, 1, 3, 0, 63] {
+                let end = 256 / stride;
+                let (current, mut next, _) =
+                    block_rows_v1(end - count, end, stride, next_stride, 256);
+                let rows = &current[..count];
+                block
+                    .gather((&base, &aux, &fixed), rows, &next[..count], rows)
+                    .unwrap();
+                for row in 0..count {
+                    for (window, source) in [(&block.base, &base), (&block.aux, &aux)] {
+                        let width = source.len();
+                        for (slot, index) in [
+                            (row, current[row]),
+                            (row + block.shift.min(count), next[row]),
+                        ] {
+                            assert!(
+                                row_window_v1(window, slot, width)
+                                    .iter()
+                                    .copied()
+                                    .eq(source.iter().map(|column| column[index]))
+                            );
+                        }
+                    }
+                }
+                if block.shift < count {
+                    next[0] ^= 1;
+                    assert!(
+                        block
+                            .gather((&base, &aux, &fixed), rows, &next[..count], rows)
+                            .is_err()
+                    );
+                    assert_eq!(block.rows, 0);
+                }
+            }
         }
     }
     #[test]
@@ -5629,6 +5694,50 @@ mod tests {
             Err(ProofManagedNoteStarkErrorV1::Copy)
         ));
     }
+    /// The validator runs verification outside Rayon. Exercise that exact
+    /// caller with the only global worker occupied by an independent prover.
+    #[test]
+    fn verification_progresses_while_the_only_rayon_worker_is_busy() {
+        use std::{sync::mpsc, time::Duration};
+        const CHILD: &str = "IROHA_TEST_SINGLE_WORKER_VERIFIER";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("verification_progresses_while_the_only_rayon_worker_is_busy")
+                .arg("--test-threads=1")
+                .env(CHILD, "1")
+                .env("RAYON_NUM_THREADS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "child verifier failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_eq!(rayon::current_num_threads(), 1);
+        assert!(rayon::current_thread_index().is_none());
+        let (adapter, _, proof) = proof_fixture_v1();
+        let (ready, started) = mpsc::sync_channel(0);
+        let (release, gate) = mpsc::sync_channel(0);
+        let (done, result) = mpsc::sync_channel(1);
+        rayon::spawn(move || {
+            ready.send(()).unwrap();
+            // A regression must fail instead of hanging the test process.
+            let released = gate.recv_timeout(Duration::from_secs(10)).is_ok();
+            done.send(released).unwrap();
+        });
+        started.recv().unwrap();
+        verify_proof_managed_note_stark_v1(adapter, proof).expect("canonical proof verifies");
+        let _ = release.send(());
+        assert!(
+            result.recv().unwrap(),
+            "verification waited for the occupied pool"
+        );
+    }
+
     #[test]
     fn canonical_proof_roundtrips_and_is_statement_bound() {
         let (adapter, _base, proof) = proof_fixture_v1();
