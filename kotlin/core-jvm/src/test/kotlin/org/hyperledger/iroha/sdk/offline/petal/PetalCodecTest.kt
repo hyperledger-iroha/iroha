@@ -67,6 +67,45 @@ class PetalCodecTest {
     }
 
     @Test
+    fun incrementalErasureTrialsMatchFreshDecodesAfterBothSuccessAndFailure() {
+        val rng = Lcg(31)
+        for ((length, parity) in listOf(37 to 17, 149 to 33, 255 to 33)) {
+            val code = PetalReedSolomon(parity)
+            for (errors in intArrayOf(0, 3, parity / 2, parity - 2, parity + 7)) {
+                val input = code.encode(ByteArray(length - parity) { rng.byte().toByte() })
+                val indices = IntArray(length) { it }
+                for (j in indices.indices) {
+                    val i = j + rng.below(length - j)
+                    val old = indices[j]
+                    indices[j] = indices[i]
+                    indices[i] = old
+                }
+                for (i in 0 until errors) {
+                    val pos = indices[i]
+                    input[pos] = (input[pos].toInt() xor (rng.byte() or 1)).toByte()
+                }
+                val output = input.copyOf()
+                val trials = code.Trials(output)
+                for (count in 0..parity) {
+                    if (count > 0) {
+                        val pos = indices[count - 1]
+                        input[pos] = rng.byte().toByte()
+                        trials.replace(pos, input[pos])
+                        trials.replace(pos, input[pos])
+                    }
+                    val expected = input.copyOf()
+                    val result = code.decodeInPlace(expected, indices, count)
+                    // The caller can discard even a successful result after a CRC miss.
+                    output.fill(0x55)
+                    assertEquals(result, trials.decodeInto(output, indices, count))
+                    if (result >= 0) assertContentEquals(expected, output)
+                    else assertTrue(output.all { it.toInt() == 0x55 })
+                }
+            }
+        }
+    }
+
+    @Test
     fun reedSolomonCorrectsRandomErrorsAndErasuresUpToCapacity() {
         val rng = Lcg(7)
         for ((k, nsym) in listOf(16 to 16, 60 to 68, 12 to 18, 13 to 115)) {

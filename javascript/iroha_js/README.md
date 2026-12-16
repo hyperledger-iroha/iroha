@@ -607,21 +607,29 @@ Consistent winning margins across the sector allow one final attempt. Every
 attempt must pass the check against the sector's field header.
 
 For glyphs projected at 5–7.5 px, the band reader first tries a 6 × 6 grid
-with integer weights. If the glyph word passes the uncertainty check but fails
-error correction, the reader estimates local brightness and spill from
-neighbouring strokes. If that retry also fails within the uncertainty limit,
-the reader estimates how blur varies across the band and rescores only glyphs
-with confidence below 0.9. Both retries reuse the same pixels. Only a
-complete, frame-matched pair skips the pilot search. The full read extends the
-square's pose to locate each band's pilots. Their offsets guide an affine
-correction to the tile positions. The pilots also determine the glyph
-templates' blur and the threshold for light and dark tiles. The reader takes
-each tile's polarity from its level and its glyph from the best-correlating
-template.
-If polarity fails, the reader estimates a new
-threshold from visible data tiles and tries up to three more times. A rolling
-shutter can show a band from an adjacent frame, so the reader checks the
-square's frame and both neighbours. The atoms take the matching frame's ids.
+with integer weights. The reader can reuse these samples to estimate local
+brightness, spill from nearby strokes and varying blur. The reader uses
+Reed–Solomon parity to search for likely glyph changes. When optical scores
+are close, the reader uses the tile's verified colour to order alternatives.
+If no match fits the image, the reader can recalibrate the scores and
+correct for contrast across the band. It then ranks changes using pairs of
+plausible glyphs that differ by the same bits. The last ranking estimates
+light spread from nearby tiles. It tries alternatives earlier on weak tiles
+surrounded by the same colour. It also checks for two nearly tied
+alternatives when the tiles on both sides are light. Each ranking checks
+a different range of pairs when searching for four changes. For three
+or four changes, the reader uses the image scores to choose among up
+to 32 parity matches per ranking. It checks all 33 parity bytes and the
+frame-bound CRC on one selected word. Only a complete, frame-matched
+pair skips the pilot search. The full read extends the square's pose
+to locate each band's pilots. Their offsets guide an affine correction to the tile positions. The
+pilots also determine the glyph templates' blur and the threshold for light
+and dark tiles. The reader takes each tile's polarity from its level and its
+glyph from the best-correlating template. If polarity fails, the reader
+estimates a new threshold from visible data tiles and tries up to three more
+times. A rolling shutter can show a band from an adjacent frame, so the
+reader checks the square's frame and both neighbours.
+The atoms take the matching frame's ids.
 
 The scanner leaves camera settings to the caller. Follow the setup guidance
 in `specs/petal_stream.md` section 8.

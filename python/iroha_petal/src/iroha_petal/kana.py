@@ -57,7 +57,14 @@ from operator import add, mul, sub
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from ._kana_binary import solve_glyph_word
-from ._kana_weights import KANA_OPTICAL, KANA_PROFILES, KANA_REFINED, KANA_WEIGHTS
+from ._kana_weights import (
+    KANA_EXPECTED,
+    KANA_OPTICAL,
+    KANA_PROFILES,
+    KANA_RECALIBRATED,
+    KANA_REFINED,
+    KANA_WEIGHTS,
+)
 from ._numeric import F64_MAX, f64_max, f64_min, total_key
 from .crc import crc32c
 from .decode import DecodedFrame, LaneResult, _two_means
@@ -1406,7 +1413,11 @@ def _compact_scale(pose: Pose) -> bool:
     return 50 <= horizontal + vertical <= 112.5
 
 
-_PREDICTION_LIMIT = 56.0
+_PREDICTION_LIMIT = 68.0
+_OPTICAL_LIMIT = 52.0
+_RECALIBRATION_COLUMNS = tuple(
+    tuple(zip(*rows[:GLYPH_COUNT], strict=True)) for rows in KANA_RECALIBRATED
+)
 _STRIP_WIDTH = 12
 _STRIPS = math.ceil(KANA_COLUMNS / _STRIP_WIDTH)
 # The refined table starts with the same 36 taps, four mask rows and intercept.
@@ -1576,6 +1587,97 @@ def _optical_features(r: Sequence[int], light: bool, pedestals: Sequence[int]) -
     return [max(-32, min(32, value)) for value in features]
 
 
+def _adjust_scores(
+    scores: List[List[int]], tiles: Sequence[int], signs: bytes, taps: Sequence[Optional[List[int]]],
+) -> List[List[int]]:
+    """Estimate spatial score bias and confidence separately for dark and light tiles."""
+    for light in (False, True):
+        positions = []
+        residuals = []
+        for i, row in enumerate(scores):
+            if taps[i] is None or _verified_light(signs, i) != light:
+                continue
+            tile = _TILES[tiles[i]]
+            x, y = tile.column - 17, 2 * tile.row - 9
+            positions.append((i, (x, y, x * y, x * x, y * y)))
+            best = row.index(max(row))
+            expected = KANA_EXPECTED[light][best]
+            residual = [max(-32768, min(32767, a - b)) for a, b in zip(row, expected, strict=True)]
+            gap = row[best] - max(v for j, v in enumerate(row) if j != best)
+            residual.append(min(2048, gap))
+            residuals.append(residual)
+
+        n = len(positions)
+        if not n:
+            continue
+        # Fit each axis separately. Slopes and intercepts use eight
+        # fractional bits and truncate toward zero until the final rounding.
+        columns = tuple(zip(*residuals, strict=True))
+        totals = [sum(column) for column in columns]
+        sums = []
+        slopes = []
+        for axis in zip(*(p for _, p in positions), strict=True):
+            u = sum(axis)
+            sums.append(u)
+            d = n * sum(map(mul, axis, axis)) - u * u
+            slopes.append([
+                int(256 * (n * sum(map(mul, axis, column)) - u * total) / d) if d else 0
+                for column, total in zip(columns, totals, strict=True)
+            ])
+        offsets = [
+            int((256 * totals[j] - sum(map(mul, sums, weights))) / n)
+            for j, weights in enumerate(zip(*slopes, strict=True)) if j < GLYPH_COUNT
+        ]
+        # Confidence varies on the two linear axes. The sixteen score
+        # corrections also use both squared terms and their interaction.
+        for i, pos in positions:
+            h = sum((n * pos[k] - sums[k]) * slopes[k][-1] for k in (0, 1))
+            gain = max(128, min(384, 256 + int(h / max(1, totals[-1]))))
+            scale = (9 * gain + 4) // 8 if light else gain
+            row = scores[i]
+            for j, offset in enumerate(offsets):
+                bias = offset + sum(p * slope[j] for p, slope in zip(pos, slopes, strict=True))
+                corrected = row[j] - max(-32768, min(32767, (bias + 128) // 256))
+                row[j] = (corrected * scale + 128) // 256
+    return scores
+
+
+def _neighbour_scores(
+    scores: List[List[int]], signs: bytes, masks: bytearray, taps: Sequence[Optional[List[int]]],
+) -> List[List[int]]:
+    """Measure the residual effect of verified neighbour polarities on spatial scores."""
+    # Groups 0–7 split each direction by polarity and 8–15 by agreement
+    # with the tile. Both comparisons use the same whole-band mean.
+    totals = [[0] * GLYPH_COUNT for _ in range(17)]
+    counts = [0] * len(totals)
+    visible = []
+    for i, row in enumerate(scores):
+        if taps[i] is None:
+            continue
+        light = _verified_light(signs, i)
+        expected = KANA_EXPECTED[light][row.index(max(row))]
+        residual = [max(-3072, min(3072, a - b)) for a, b in zip(row, expected, strict=True)]
+        mask = masks[i]
+        agreement = mask if light else mask ^ 15
+        bits = mask | (agreement << 4)
+        groups = tuple(2 * k + ((bits >> k) & 1) for k in range(8))
+        visible.append((row, groups))
+        for group in (*groups, 16):
+            counts[group] += 1
+            totals[group] = list(map(add, totals[group], residual))
+
+    # Keep eight fractional bits and truncate signed means toward zero.
+    for group, count in enumerate(counts):
+        if count:
+            totals[group] = [int(256 * value / count) for value in totals[group]]
+    for row, groups in visible:
+        for j, mean in enumerate(totals[16]):
+            raw = sum(totals[k][j] for k in groups[:4]) - 4 * mean
+            same = sum(totals[k][j] for k in groups[4:]) - 4 * mean
+            row[j] -= (3 * raw + 6 * same + 512) // 1024
+    return scores
+
+
 def _optical_compact(
     lane: KanaLane, header: LaneHeader, signs: bytes, masks: bytearray,
     taps: Sequence[Optional[List[int]]], word: bytes, pedestals: Sequence[int],
@@ -1639,6 +1741,19 @@ def _optical_compact(
             return (word[i >> 1] & 15 if i & 1 else word[i >> 1] >> 4), confidence[i]
         return optical(i, samples)
 
+    def recalibrate() -> List[List[int]]:
+        # Preserve a neutral row for missing tiles, even with a nonzero intercept.
+        for i, samples in enumerate(taps):
+            if samples is None:
+                continue
+            light = _verified_light(signs, i)
+            bias = KANA_RECALIBRATED[light][GLYPH_COUNT]
+            scores[i] = [
+                bias[g] + (sum(map(mul, scores[i], weights), 128) >> 8)
+                for g, weights in enumerate(_RECALIBRATION_COLUMNS[light])
+            ]
+        return scores
+
     def retry(_: bytes) -> Optional[KanaResult]:
         # Only now score the confident tiles. A missing tile has no preference.
         for i, samples in enumerate(taps):
@@ -1646,19 +1761,34 @@ def _optical_compact(
                 scores[i] = [0] * GLYPH_COUNT
             elif not scores[i]:
                 optical(i, samples)
-        candidate = solve_glyph_word(scores, _WHITENING[lane])
-        if candidate is None:
-            return None
-        transmitted, corrected = candidate
-        try:
-            data, changes = decode_kana_lane_counted(lane, transmitted)
-        except RsError:
-            return None
-        if changes or kana_packet(header, lane, data) is None:
-            return None
-        return KanaResult(result=LaneResult(data=data, corrected=corrected, erasures=0), header=header)
+        return _recover_binary_glyphs(
+            lane, header, scores, recalibrate, lambda: _adjust_scores(scores, tiles, signs, taps),
+            lambda: _neighbour_scores(scores, signs, masks, taps),
+            lambda i: (_verified_light(signs, i), masks[i]) if taps[i] is not None else None,
+        )
 
-    return _soft_word(lane, header, classify, retry)
+    return _soft_word(lane, header, classify, retry, _OPTICAL_LIMIT)
+
+
+def _recover_binary_glyphs(
+    lane: KanaLane, header: LaneHeader, scores: Sequence[Sequence[int]],
+    recalibrate: Optional[Callable[[], Sequence[Sequence[int]]]] = None,
+    adjust: Optional[Callable[[], Sequence[Sequence[int]]]] = None,
+    neighbours: Optional[Callable[[], Sequence[Sequence[int]]]] = None,
+    context: Optional[Callable[[int], Optional[Tuple[bool, int]]]] = None,
+) -> Optional[KanaResult]:
+    """Check all 33 parity bytes and the exact frame once, after ranking candidates."""
+    candidate = solve_glyph_word(scores, _WHITENING[lane], recalibrate, adjust, neighbours, context)
+    if candidate is None:
+        return None
+    transmitted, corrected = candidate
+    try:
+        data, changes = decode_kana_lane_counted(lane, transmitted)
+    except RsError:
+        return None
+    if changes or kana_packet(header, lane, data) is None:
+        return None
+    return KanaResult(result=LaneResult(data=data, corrected=corrected, erasures=0), header=header)
 
 
 def _compact_pair(
@@ -1728,9 +1858,10 @@ def read_kana(
     lanes name).
 
     For glyphs around 5–7.5 pixels wide, a compact read first tries to verify both lanes
-    together. If the compact glyph word reaches Reed-Solomon and fails, its predictions
-    and samples correct local brightness and light from adjacent glyphs. If that word also
-    reaches Reed-Solomon and fails, a fitted lighting model rescores just the uncertain glyphs.
+    together. Complete predictions can guide corrections for local brightness and adjacent
+    glyphs, then a fitted lighting model can rescore uncertain tiles. If its erasure trials
+    fail, the binary solver can recalibrate scores and correct spatial bias. It selects one
+    word across up to four rankings for exact parity and frame checks.
     The pilot pass tries 0, 2, 4, 5, 8 and 13 erasures on polarity and 0, 4, 8, 11
     and 16 on glyphs. If polarity fails, fit a new threshold to the visible data
     tiles and retry at 0, 7 and 13 erasures. A failed glyph word may use verified polarity to

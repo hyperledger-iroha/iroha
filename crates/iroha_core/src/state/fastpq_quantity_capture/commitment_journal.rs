@@ -154,6 +154,12 @@ pub(super) struct PreparedQuantityJournal {
     pub(super) write_plan: Option<QuantityWritePlan<QuantityWriteKey, Quantity>>,
 }
 
+/// Ephemeral measurement, never retained with the journal or its allocation.
+pub(super) struct MeasuredQuantityFrame {
+    pub(super) ordinal: u32,
+    pub(super) bytes: usize,
+}
+
 impl PreparedQuantityJournal {
     pub(super) fn prepare<'a, I>(
         state: &StateTransaction<'_, '_>,
@@ -161,7 +167,7 @@ impl PreparedQuantityJournal {
         authority_digest: Hash,
         authorization_context: Hash,
         kinds: I,
-    ) -> Result<Self, PrepareError>
+    ) -> Result<(Self, Option<MeasuredQuantityFrame>), PrepareError>
     where
         I: Clone + ExactSizeIterator<Item = Result<QuantityKindInput<'a>, QuantityCaptureIssue>>,
     {
@@ -181,15 +187,20 @@ impl PreparedQuantityJournal {
         if commitment.context() != &context {
             return Err(QuantityCaptureIssue::InvalidFacts.into());
         }
+        let mut frame = None;
         for kind in kinds.clone() {
-            commitment
-                .append(FastpqExecutionEffectRefV1 {
-                    ordinal: commitment.count(),
+            let ordinal = commitment.count();
+            let measured = commitment
+                .append_measured(FastpqExecutionEffectRefV1 {
+                    ordinal,
                     authority_digest,
                     authorization_context,
                     kind: kind?.commitment_input(),
                 })
                 .map_err(|_| PrepareError::Unsupported(QuantityCaptureIssue::InvalidFacts))?;
+            if kinds.len() == 1 {
+                frame = measured.map(|bytes| MeasuredQuantityFrame { ordinal, bytes });
+            }
         }
         let budget: &AllocationBudget = state.pipeline_ivm_prepared_cache.execution_budget();
         let pending_capacity = pending
@@ -226,7 +237,7 @@ impl PreparedQuantityJournal {
         if !state.quantity_pre_state_matches(&write_plan) {
             return Err(QuantityCaptureIssue::InvalidFacts.into());
         }
-        Ok(Self {
+        let journal = Self {
             hash,
             before,
             pending_len: pending.entries.len(),
@@ -237,7 +248,8 @@ impl PreparedQuantityJournal {
             pending_backing,
             parent_backing,
             write_plan: Some(write_plan),
-        })
+        };
+        Ok((journal, frame))
     }
 
     /// Publish only after exact original permits and live poststate were verified.

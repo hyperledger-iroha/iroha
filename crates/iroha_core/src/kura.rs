@@ -7688,20 +7688,25 @@ impl BlockStore {
     fn da_block_path(&self, height: u64) -> PathBuf {
         self.da_blocks_dir.join(format!("{height:020}.norito"))
     }
+    fn da_block_root_metadata(&self) -> Result<SecureMetadata> {
+        let root = &self.path_to_blockchain;
+        let (_, metadata) =
+            Kura::canonical_sidecar_directory_for(root, root)?.ok_or_else(|| {
+                Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "canonical block directory is missing",
+                    ),
+                    root.clone(),
+                )
+            })?;
+        Ok(metadata)
+    }
     fn ensure_da_blocks_dir(&self) -> Result<()> {
         if self.da_blocks_dir.as_os_str().is_empty() {
             return Ok(());
         }
-        let (_, root_before) = Kura::canonical_sidecar_directory_for(
-            &self.path_to_blockchain,
-            &self.path_to_blockchain,
-        )?
-        .ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "canonical block directory is missing"),
-                self.path_to_blockchain.clone(),
-            )
-        })?;
+        let root_before = self.da_block_root_metadata()?;
         match std::fs::create_dir(&self.da_blocks_dir) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -8473,8 +8478,29 @@ impl BlockStore {
         Ok(())
     }
     fn remove_da_block_file(&self, height: u64) -> Result<()> {
-        self.ensure_da_blocks_dir()?;
         let path = self.da_block_path(height);
+        // Most inline appends have no stale sidecar. Prove absence under the
+        // same canonical root without creating a cache directory or syncing
+        // an unchanged parent. A missing cache must not hide a missing root.
+        let root_before = self.da_block_root_metadata()?;
+        if Kura::regular_sidecar_metadata_for(&self.path_to_blockchain, &path, &self.da_blocks_dir)?
+            .is_none()
+        {
+            let root_after = self.da_block_root_metadata()?;
+            if !Kura::sidecar_metadata_same_object(&root_before, &root_after) {
+                return Err(Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "canonical block directory changed during DA cache lookup",
+                    ),
+                    self.path_to_blockchain.clone(),
+                ));
+            }
+            return Ok(());
+        }
+        // For a real removal preserve the parent barrier and bind the target
+        // again after it, before unlinking and syncing the cache directory.
+        self.ensure_da_blocks_dir()?;
         let Some(before) = Kura::regular_sidecar_metadata_for(
             &self.path_to_blockchain,
             &path,

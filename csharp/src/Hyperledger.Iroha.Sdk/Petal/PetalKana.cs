@@ -937,7 +937,7 @@ public static class PetalKana
         }
 
         internal bool Active => !taps.IsEmpty;
-        internal bool CanRefine => Active && planes.IsEmpty;
+        internal double CompletionLimit => !Active ? 48.0 : planes.IsEmpty ? 68.0 : 52.0;
 
         internal (byte Glyph, double Probability) Score(int i, int tile, bool light, byte mask)
         {
@@ -1097,7 +1097,7 @@ public static class PetalKana
                     else if (confidence[i] >= 0.9)
                         optical[i] = OpticalScores(indices[i], IsLight(i, signs) ? 1 : 0, masks[i], taps[(i * ReaderTables.CoarsePoints)..]);
                 }
-                return ResolveGlyphs(Lane(band, true), header, optical);
+                return ResolveGlyphs(Lane(band, true), header, optical, read, signs, masks);
             }
             if (!guesses.IsEmpty)
                 return OpticalWord(band, header, signs, read, masks, word);
@@ -1191,9 +1191,280 @@ public static class PetalKana
         return sum;
     }
 
+    // Mix all 16 optical scores using the verified polarity. The arithmetic
+    // shift rounds ties toward positive infinity, including negative scores.
+    internal static Vector512<int> Recalibrate(Vector512<int> row, bool light)
+    {
+        var table = MemoryMarshal.Cast<int, Vector512<int>>(PetalKanaWeights.Recalibrated);
+        var start = light ? 17 : 0;
+        var sums = Vector512.Create(128);
+        for (var k = 0; k < 16; k++)
+            sums += table[start + k] * row[k];
+        return (sums >> 8) + table[start + 16];
+    }
+
+    /// <summary>Fit local score bias for one polarity. The 17th component is
+    /// the lead over the runner-up. Only its two linear slopes affect gain.</summary>
+    private struct GlyphField
+    {
+        [InlineArray(17)]
+        private struct Components
+        {
+            private long element;
+        }
+
+        private struct Axis
+        {
+            internal long Sum, Squares;
+            internal Components Cross;
+        }
+
+        [InlineArray(5)]
+        private struct Axes
+        {
+            private Axis element;
+        }
+
+        private long count;
+        private Components total;
+        private Axes axes;
+
+        internal void Add(Vector512<int> scores, ReadOnlySpan<int> position, int side)
+        {
+            var best = 0;
+            for (var g = 1; g < 16; g++)
+                if (scores[g] > scores[best])
+                    best = g;
+            var expected = PetalKanaWeights.Expected.Slice(16 * (16 * side + best), 16);
+            Components residual = default;
+            residual[16] = 2048;
+            for (var g = 0; g < 16; g++)
+            {
+                if (g != best)
+                    residual[16] = Math.Min(residual[16], (long)scores[best] - scores[g]);
+                residual[g] = Math.Clamp((long)scores[g] - expected[g], -32768, 32767);
+            }
+            count++;
+            for (var j = 0; j < 17; j++)
+                total[j] += residual[j];
+            for (var k = 0; k < 5; k++)
+            {
+                ref var axis = ref axes[k];
+                axis.Sum += position[k];
+                axis.Squares += position[k] * position[k];
+                for (var j = 0; j < 17; j++)
+                    axis.Cross[j] += position[k] * residual[j];
+            }
+        }
+
+        internal void Fit()
+        {
+            if (count == 0)
+                return;
+            for (var k = 0; k < 5; k++)
+            {
+                ref var axis = ref axes[k];
+                var d = count * axis.Squares - axis.Sum * axis.Sum;
+                for (var j = 0; j < 17; j++)
+                {
+                    var numerator = count * axis.Cross[j] - axis.Sum * total[j];
+                    axis.Cross[j] = d == 0 ? 0 : 256 * numerator / d;
+                }
+            }
+            for (var g = 0; g < 16; g++)
+            {
+                var offset = 256 * total[g];
+                for (var k = 0; k < 5; k++)
+                    offset -= axes[k].Sum * axes[k].Cross[g];
+                total[g] = offset / count;
+            }
+        }
+
+        internal readonly Vector512<int> Adjusted(Vector512<int> scores, ReadOnlySpan<int> position, bool light)
+        {
+            long change = 0;
+            for (var k = 0; k < 2; k++)
+                change += (count * position[k] - axes[k].Sum) * axes[k].Cross[16];
+            var gain = Math.Clamp(256 + change / Math.Max(1, total[16]), 128, 384);
+            var scale = light ? (9 * gain + 4) / 8 : gain;
+            Span<int> result = stackalloc int[16];
+            for (var g = 0; g < 16; g++)
+            {
+                var bias = total[g];
+                for (var k = 0; k < 5; k++)
+                    bias += axes[k].Cross[g] * position[k];
+                var value = scores[g] - Math.Clamp((bias + 128) >> 8, -32768, 32767);
+                result[g] = (int)((value * scale + 128) >> 8);
+            }
+            return Vector512.Create((ReadOnlySpan<int>)result);
+        }
+    }
+
+    private static void AdjustGlyphs(Span<Vector512<int>> scores, int band, ReadOnlySpan<bool> read, ReadOnlySpan<byte> signs)
+    {
+        var tiles = DataTiles(band);
+        Span<GlyphField> fields = stackalloc GlyphField[2];
+        fields.Clear();
+        Span<int> position = stackalloc int[5];
+        for (var pass = 0; pass < 2; pass++)
+        {
+            for (var i = 0; i < tiles.Length; i++)
+            {
+                if (!read[i])
+                    continue;
+                var tile = PetalLayout.KanaTiles[tiles[i]];
+                var x = tile.Column - 17;
+                var y = 2 * tile.Row - 9;
+                position[0] = x;
+                position[1] = y;
+                position[2] = x * y;
+                position[3] = x * x;
+                position[4] = y * y;
+                var side = IsLight(i, signs) ? 1 : 0;
+                if (pass == 0)
+                    fields[side].Add(scores[i], position, side);
+                else
+                    scores[i] = fields[side].Adjusted(scores[i], position, side == 1);
+            }
+            if (pass == 0)
+                foreach (ref var field in fields)
+                    field.Fit();
+        }
+    }
+
+    /// <summary>The low bits select each verified neighbour's polarity,
+    /// including pilots and clipped tiles. The high bits select whether
+    /// each neighbour matches the centre. Index 16 pools all visible tiles.</summary>
+    internal static void AdjustNeighbours(Span<Vector512<int>> scores,
+        ReadOnlySpan<bool> read, ReadOnlySpan<byte> signs, ReadOnlySpan<byte> masks)
+    {
+        static int Groups(int mask, bool light) => mask | ((light ? mask : mask ^ 15) << 4);
+        Span<Vector512<int>> means = stackalloc Vector512<int>[17];
+        Span<int> counts = stackalloc int[17];
+        means.Clear();
+        counts.Clear();
+        var expected = MemoryMarshal.Cast<int, Vector512<int>>(PetalKanaWeights.Expected);
+        for (var i = 0; i < scores.Length; i++)
+        {
+            if (!read[i])
+                continue;
+            var light = IsLight(i, signs);
+            var row = scores[i];
+            var best = 0;
+            for (var g = 1; g < 16; g++)
+                if (row[g] > row[best])
+                    best = g;
+            var difference = row - expected[(light ? 16 : 0) + best];
+            var residual = Vector512.Clamp(difference, Vector512.Create(-3072), Vector512.Create(3072));
+            means[16] += residual;
+            counts[16]++;
+            var bits = Groups(masks[i], light);
+            for (var k = 0; k < 8; k++)
+            {
+                var group = 2 * k + ((bits >> k) & 1);
+                means[group] += residual;
+                counts[group]++;
+            }
+        }
+        // Even 298 residuals at the clip limit fit a signed Q8 sum.
+        for (var k = 0; k < means.Length; k++)
+            if (counts[k] != 0)
+                means[k] = (means[k] << 8) / Vector512.Create(counts[k]);
+        var centre = means[16] * 4;
+        for (var i = 0; i < scores.Length; i++)
+        {
+            if (!read[i])
+                continue;
+            var bits = Groups(masks[i], IsLight(i, signs));
+            var raw = Vector512<int>.Zero;
+            var agreement = Vector512<int>.Zero;
+            for (var k = 0; k < 4; k++)
+            {
+                raw += means[2 * k + ((bits >> k) & 1)];
+                agreement += means[8 + 2 * k + ((bits >> (k + 4)) & 1)];
+            }
+            var correction = 3 * (raw - centre) + 6 * (agreement - centre);
+            scores[i] -= (correction + Vector512.Create(512)) >> 10;
+        }
+    }
+
+    // An XOR move exchanges each competing glyph with its mate. Use the
+    // strongest pair to order spatial moves, keeping the first on ties.
+    internal static int SpatialGap(in Vector512<int> row, int best, int glyph, int gap)
+    {
+        if (gap == 0)
+            return gap;
+        var delta = best ^ glyph;
+        var gain = 0L;
+        for (var k = 0; k < 16; k++)
+        {
+            if (k == best || k == glyph || row[k] < row[glyph])
+                continue;
+            var mate = delta ^ k;
+            if (row[mate] > row[glyph])
+                continue;
+            var support = Math.Max(0L, 320 - ((long)row[glyph] - row[mate]))
+                - Math.Max(0L, 320 - ((long)row[best] - row[k]));
+            if (Math.Abs(support) > Math.Abs(gain))
+                gain = support;
+        }
+        return (int)Math.Clamp(gap - gain / 4, 1L, 6143L);
+    }
+
+    // The scale is in sixty-fourths. It affects only the order of eligible
+    // moves for tiles with optical context. The raw gap still sets the cost.
+    internal static (int Best, int Scale) GlyphPeak(in Vector512<int> row, int pass, bool light, byte mask)
+    {
+        var best = 0;
+        var runnerUp = int.MinValue;
+        for (var g = 1; g < 16; g++)
+        {
+            if (row[g] > row[best])
+            {
+                runnerUp = row[best];
+                best = g;
+            }
+            else
+            {
+                runnerUp = Math.Max(runnerUp, row[g]);
+            }
+        }
+        if (pass == 0)
+        {
+            var margin = (long)row[best] - runnerUp;
+            if (margin > 0 && margin < 1024)
+                return (best, light ? 61 : 67);
+        }
+        else if (pass == 3 && row[best] < 6144)
+        {
+            if (row[best] < 4096 && mask == (light ? 15 : 0))
+            {
+                var positive = 0;
+                for (var g = 0; g < 16; g++)
+                    if (row[g] > 0)
+                        positive++;
+                if (positive >= 12)
+                    return (best, 40);
+            }
+            // With light tiles on both sides, check for a close third
+            // score behind a clear winner. The count includes the winner.
+            var margin = (long)row[best] - runnerUp;
+            if ((mask & 3) == 3 && margin >= 1024 && margin < 1536)
+            {
+                var cutoff = (long)runnerUp - 32;
+                var near = 0;
+                for (var g = 0; g < 16; g++)
+                    if (row[g] > cutoff && ++near == 3)
+                        return (best, 48);
+            }
+        }
+        return (best, 64);
+    }
+
     // Keep a basis of likely nibble changes at each tile. Sorting the packed
     // keys breaks ties by data order, then glyph. Missing tiles have 16 zeros.
-    private static int GlyphMoves(ReadOnlySpan<Vector512<int>> scores, Span<byte> hard, Span<int> moves)
+    private static int GlyphMoves(ReadOnlySpan<Vector512<int>> scores, Span<byte> hard, Span<int> moves,
+        int pass, ReadOnlySpan<bool> read, ReadOnlySpan<byte> signs, ReadOnlySpan<byte> masks)
     {
         var candidates = ArrayPool<int>.Shared.Rent(KanaDataTiles * 15);
         try
@@ -1202,16 +1473,17 @@ public static class PetalKana
             for (var i = 0; i < scores.Length; i++)
             {
                 var row = scores[i];
-                var best = 0;
-                for (var g = 1; g < 16; g++)
-                    if (row[g] > row[best])
-                        best = g;
+                var (best, weight) = GlyphPeak(row, pass, IsLight(i, signs), masks[i]);
+                var scale = read[i] ? weight : 64;
                 hard[i / 2] |= (byte)(i % 2 == 0 ? best << 4 : best);
                 for (var g = 0; g < 16; g++)
                 {
                     var gap = (long)row[best] - row[g];
-                    if (g != best && gap < 3072)
-                        candidates[count++] = ((int)gap << 13) | (i << 4) | g;
+                    if (g == best || gap >= 6144)
+                        continue;
+                    var rank = pass == 2 ? SpatialGap(row, best, g, (int)gap)
+                        : Math.Min(6143, ((int)gap * scale + 32) >> 6);
+                    candidates[count++] = (rank << 13) | (i << 4) | g;
                 }
             }
             var sorted = candidates.AsSpan(0, count);
@@ -1261,11 +1533,216 @@ public static class PetalKana
         return row;
     }
 
-    // Solve the 256 binary parity equations in the first 224 moves. Match
-    // any remaining syndrome with at most two additional moves, in score order.
-    private static bool SolveGlyphs(ReadOnlySpan<int> moves, Vector256<ulong> target, Span<byte> changes)
+    // The 15-bit key is linear over XOR. Single moves use its low 12 bits,
+    // while the larger pair index uses all 15.
+    private static int ResidualKey(Vector256<ulong> bits)
     {
-        var count = Math.Min(224, moves.Length);
+        var h = bits[0] ^ bits[1] ^ bits[2] ^ bits[3];
+        h ^= h >> 32;
+        h ^= h >> 16;
+        return (int)(h & 32767);
+    }
+
+    // Buckets run newest first. Keep the earliest exact match in range.
+    private static int FirstMatch(ReadOnlySpan<Equation> extras, ReadOnlySpan<short> next, int head,
+        Vector256<ulong> syndrome, int after = -1)
+    {
+        var best = -1;
+        for (var i = head; i > after; i = next[i])
+            if (extras[i].Syndrome == syndrome)
+                best = i;
+        return best;
+    }
+
+    private const int GlyphBasis = 230;
+    private const int GlyphLimit = GlyphBasis + 512;
+
+    private enum GlyphSolution { Exhausted, Dependent, Reserved, Solved }
+
+    // The 230 pivot choices and the extra moves together determine the
+    // actual nibble changes. Score them before spending the single check.
+    private ref struct GlyphCandidates(ReadOnlySpan<int> moves, ReadOnlySpan<Equation> extras,
+        Vector256<ulong> basis, ReadOnlySpan<Vector512<int>> scores, ReadOnlySpan<byte> hard, Span<byte> changes)
+    {
+        private readonly ReadOnlySpan<int> _moves = moves;
+        private readonly ReadOnlySpan<Equation> _extras = extras;
+        private readonly Vector256<ulong> _basis = basis;
+        private readonly ReadOnlySpan<Vector512<int>> _scores = scores;
+        private readonly ReadOnlySpan<byte> _hard = hard;
+        private readonly Span<byte> _changes = changes;
+        private int _matches;
+        public GlyphSolution Solution { get; private set; }
+
+        public bool Consider(scoped ReadOnlySpan<int> indices)
+        {
+            var count = _moves.Length - _extras.Length;
+            var selected = _basis;
+            Span<byte> trial = stackalloc byte[KanaGlyphWordLength];
+            trial.Clear();
+            foreach (var i in indices)
+            {
+                selected ^= _extras[i].Selected;
+                var move = _moves[count + i];
+                trial[move >> 8] ^= (byte)move;
+            }
+            for (var part = 0; part < 4; part++)
+            {
+                for (var bits = selected[part]; bits != 0; bits &= bits - 1)
+                {
+                    var move = _moves[64 * part + BitOperations.TrailingZeroCount(bits)];
+                    trial[move >> 8] ^= (byte)move;
+                }
+            }
+            var preferred = Plausible(_scores, _hard, trial);
+            if (preferred || _matches == 0)
+            {
+                trial.CopyTo(_changes);
+                Solution = preferred ? GlyphSolution.Solved : GlyphSolution.Reserved;
+            }
+            _matches++;
+            return preferred || _matches == 32;
+        }
+    }
+
+    // Early pairs satisfy i < j. Store the late spatial window above that
+    // triangle in columns 64..127 of rows 0..63, where i > j marks it.
+    internal static (int Start, int End, int Offset) QuadWindow(int pass, int j)
+    {
+        if (pass == 2 && j is >= 192 and < 256)
+            return (192, j, ((j - 192) << 7) - 128);
+        if (j >= 192)
+            return (0, 0, 0);
+        var width = pass switch
+        {
+            0 => 96,
+            2 => j < 160 ? 104 : 16,
+            3 when j >= 152 => j < 176 ? 80 : 40,
+            _ => j < 160 ? 128 : 48
+        };
+        return (0, Math.Min(j, width), j << 7);
+    }
+
+    internal static (int I, int J) QuadIndices(int pair)
+    {
+        var i = pair & 127;
+        var j = pair >> 7;
+        return i > j ? (i + 128, j + 192) : (i, j);
+    }
+
+    // Add (i, j) only as j passes behind k. Newest first gives descending
+    // j then i, including ties and bucket collisions. Pair zero is unused.
+    private static void MatchQuad(ReadOnlySpan<Equation> extras, scoped ReadOnlySpan<short> keys, int targetKey,
+        Vector256<ulong> target, int pass, ref GlyphCandidates candidates)
+    {
+        if (extras.Length < 4)
+            return;
+        const int buckets = 32768;
+        var scratch = ArrayPool<ushort>.Shared.Rent(buckets + 128 * Math.Min(extras.Length, 192));
+        try
+        {
+            var pairs = scratch.AsSpan(0, buckets);
+            var links = scratch.AsSpan(buckets);
+            pairs.Clear();
+            for (var k = 2; k < Math.Min(extras.Length - 1, 384); k++)
+            {
+                var j = k - 1;
+                var (start, end, offset) = QuadWindow(pass, j);
+                for (var i = start; i < end; i++)
+                {
+                    var slot = keys[i] ^ keys[j];
+                    var pair = offset + i;
+                    links[pair] = pairs[slot];
+                    pairs[slot] = (ushort)pair;
+                }
+                var needed = targetKey ^ keys[k];
+                var residual = target ^ extras[k].Syndrome;
+                for (var l = k + 1; l < extras.Length; l++)
+                {
+                    for (var pair = pairs[needed ^ keys[l]]; pair != 0; pair = links[pair])
+                    {
+                        var (left, right) = QuadIndices(pair);
+                        if ((extras[left].Syndrome ^ extras[right].Syndrome) != (residual ^ extras[l].Syndrome))
+                            continue;
+                        if (candidates.Consider([left, right, k, l]))
+                            return;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<ushort>.Shared.Return(scratch);
+        }
+    }
+
+    // A single or pair match ends this ranking. Otherwise score up to
+    // 32 exact triples and quadruples before moving to the next ranking.
+    private static void MatchExtras(ReadOnlySpan<int> moves, Span<Equation> extras, ReadOnlySpan<Equation> pivots,
+        Vector256<ulong> occupied, Vector256<ulong> target, int pass, ref GlyphCandidates candidates)
+    {
+        var heads = ArrayPool<short>.Shared.Rent(4096);
+        try
+        {
+            heads.AsSpan(0, 4096).Fill(-1);
+            Span<short> next = stackalloc short[moves.Length];
+            Span<short> keys = stackalloc short[moves.Length];
+            var targetKey = ResidualKey(target);
+            for (var j = 0; j < moves.Length; j++)
+            {
+                var move = moves[j];
+                var row = Reduce(GlyphSyndrome(move >> 8, (byte)move), pivots, occupied);
+                extras[j] = row;
+                var residual = target ^ row.Syndrome;
+                if (residual == Vector256<ulong>.Zero)
+                {
+                    candidates.Consider([j]);
+                    return;
+                }
+                var key = ResidualKey(row.Syndrome);
+                var i = FirstMatch(extras, next, heads[(targetKey ^ key) & 4095], residual);
+                if (i >= 0)
+                {
+                    candidates.Consider([i, j]);
+                    return;
+                }
+                keys[j] = (short)key;
+                next[j] = heads[key & 4095];
+                heads[key & 4095] = (short)j;
+            }
+
+            for (var j = 1; j < Math.Min(moves.Length, 320); j++)
+            {
+                var residual = target ^ extras[j].Syndrome;
+                var pairKey = targetKey ^ keys[j];
+                for (var i = 0; i < j; i++)
+                {
+                    var head = heads[(pairKey ^ keys[i]) & 4095];
+                    // Follow exact ties in ascending k, despite the reverse links.
+                    var after = j;
+                    while (head > after)
+                    {
+                        var k = FirstMatch(extras, next, head, residual ^ extras[i].Syndrome, after);
+                        if (k < 0)
+                            break;
+                        if (candidates.Consider([i, j, k]))
+                            return;
+                        after = k;
+                    }
+                }
+            }
+            MatchQuad(extras, keys, targetKey, target, pass, ref candidates);
+        }
+        finally
+        {
+            ArrayPool<short>.Shared.Return(heads);
+        }
+    }
+
+    // Reduce the first 230 moves against the 256 binary parity equations.
+    private static GlyphSolution SolveGlyphs(ReadOnlySpan<int> moves, Vector256<ulong> target,
+        ReadOnlySpan<Vector512<int>> scores, ReadOnlySpan<byte> hard, Span<byte> changes, int pass)
+    {
+        var count = Math.Min(GlyphBasis, moves.Length);
         var equations = ArrayPool<Equation>.Shared.Rent(256 + moves.Length - count);
         try
         {
@@ -1279,47 +1756,20 @@ public static class PetalKana
                 while (part < 4 && row.Syndrome[part] == 0)
                     part++;
                 if (part == 4)
-                    return false;
+                    return GlyphSolution.Dependent;
                 var bit = BitOperations.TrailingZeroCount(row.Syndrome[part]);
                 row.Selected = row.Selected.WithElement(i / 64, row.Selected[i / 64] | (1UL << (i % 64)));
                 pivots[64 * part + bit] = row;
                 occupied = occupied.WithElement(part, occupied[part] | (1UL << bit));
             }
             var answer = Reduce(target, pivots, occupied);
-            if (answer.Syndrome != Vector256<ulong>.Zero)
-            {
-                var extras = equations.AsSpan(256);
-                for (var j = 0; j < moves.Length - count; j++)
-                {
-                    var move = moves[count + j];
-                    var row = Reduce(GlyphSyndrome(move >> 8, (byte)move), pivots, occupied);
-                    var residual = answer.Syndrome ^ row.Syndrome;
-                    if (residual != Vector256<ulong>.Zero)
-                    {
-                        var i = 0;
-                        while (i < j && extras[i].Syndrome != residual)
-                            i++;
-                        if (i == j)
-                        {
-                            extras[j] = row;
-                            continue;
-                        }
-                        answer.Selected ^= extras[i].Selected;
-                        var prior = moves[count + i];
-                        changes[prior >> 8] ^= (byte)prior;
-                    }
-                    answer.Selected ^= row.Selected;
-                    changes[move >> 8] ^= (byte)move;
-                    answer.Syndrome = Vector256<ulong>.Zero;
-                    break;
-                }
-                if (answer.Syndrome != Vector256<ulong>.Zero)
-                    return false;
-            }
-            for (var i = 0; i < count; i++)
-                if ((answer.Selected[i / 64] & (1UL << (i % 64))) != 0)
-                    changes[moves[i] >> 8] ^= (byte)moves[i];
-            return true;
+            var extras = equations.AsSpan(256, moves.Length - count);
+            var candidates = new GlyphCandidates(moves, extras, answer.Selected, scores, hard, changes);
+            if (answer.Syndrome == Vector256<ulong>.Zero)
+                candidates.Consider([]);
+            else if (!extras.IsEmpty)
+                MatchExtras(moves[count..], extras, pivots, occupied, answer.Syndrome, pass, ref candidates);
+            return candidates.Solution;
         }
         finally
         {
@@ -1327,33 +1777,82 @@ public static class PetalKana
         }
     }
 
-    /// <summary>Accept only the first solution, with all 33 parity bytes and the check
-    /// for the verified polarity header intact. No further correction is allowed.</summary>
-    internal static PetalKanaResult? ResolveGlyphs(PetalKanaLane lane, PetalLaneHeader header, ReadOnlySpan<Vector512<int>> scores)
+    // The solver's XOR differences apply directly to the whitened hard word.
+    private static bool Plausible(ReadOnlySpan<Vector512<int>> scores, ReadOnlySpan<byte> hard, ReadOnlySpan<byte> changes)
     {
-        Span<byte> word = stackalloc byte[KanaGlyphWordLength];
-        Span<int> moves = stackalloc int[384];
-        word.Clear();
-        var count = GlyphMoves(scores, word, moves);
-        var mask = Whitenings[(int)lane];
-        var target = Vector256<ulong>.Zero;
-        for (var i = 0; i < word.Length; i++)
-        {
-            word[i] ^= mask[i];
-            target ^= GlyphSyndrome(i, word[i]);
-        }
-        Span<byte> changes = stackalloc byte[KanaGlyphWordLength];
-        changes.Clear();
-        if (!SolveGlyphs(moves[..count], target, changes))
-            return null;
-        var corrected = 0;
-        for (var i = 0; i < word.Length; i++)
+        long cost = 0;
+        for (var i = 0; i < hard.Length; i++)
         {
             if (changes[i] == 0)
                 continue;
-            word[i] ^= changes[i];
-            corrected++;
+            for (var half = 0; half < 2; half++)
+            {
+                var shift = 4 - 4 * half;
+                var a = (hard[i] >> shift) & 15;
+                var b = ((hard[i] ^ changes[i]) >> shift) & 15;
+                var row = scores[2 * i + half];
+                cost += (long)row[a] - row[b];
+                if (cost >= 65536)
+                    return false;
+            }
         }
+        return true;
+    }
+
+    /// <summary>Reuse the optical score buffer for the later rankings and keep
+    /// the earliest costly match in reserve. Only the selected word reaches
+    /// the final root and CRC checks.</summary>
+    internal static PetalKanaResult? ResolveGlyphs(PetalKanaLane lane, PetalLaneHeader header, Span<Vector512<int>> scores,
+        ReadOnlySpan<bool> read, ReadOnlySpan<byte> signs, ReadOnlySpan<byte> masks)
+    {
+        Span<byte> word = stackalloc byte[KanaGlyphWordLength];
+        Span<byte> hard = stackalloc byte[KanaGlyphWordLength];
+        Span<byte> changes = stackalloc byte[KanaGlyphWordLength];
+        Span<int> moves = stackalloc int[GlyphLimit];
+        var mask = Whitenings[(int)lane];
+        var corrected = -1;
+        for (var pass = 0; pass < 4; pass++)
+        {
+            if (pass == 1)
+            {
+                for (var i = 0; i < scores.Length; i++)
+                    if (read[i])
+                        scores[i] = Recalibrate(scores[i], IsLight(i, signs));
+            }
+            else if (pass == 2)
+            {
+                AdjustGlyphs(scores, Band(lane), read, signs);
+            }
+            else if (pass == 3)
+            {
+                AdjustNeighbours(scores, read, signs, masks);
+            }
+            hard.Clear();
+            var count = GlyphMoves(scores, hard, moves, pass, read, signs, masks);
+            var target = Vector256<ulong>.Zero;
+            for (var i = 0; i < hard.Length; i++)
+                target ^= GlyphSyndrome(i, (byte)(hard[i] ^ mask[i]));
+            var solution = SolveGlyphs(moves[..count], target, scores, hard, changes, pass);
+            if (solution == GlyphSolution.Dependent)
+                break;
+            if (solution == GlyphSolution.Exhausted)
+                continue;
+            var preferred = solution == GlyphSolution.Solved;
+            if (preferred || corrected < 0)
+            {
+                corrected = 0;
+                for (var i = 0; i < word.Length; i++)
+                {
+                    word[i] = (byte)(hard[i] ^ changes[i] ^ mask[i]);
+                    if (changes[i] != 0)
+                        corrected++;
+                }
+            }
+            if (preferred)
+                break;
+        }
+        if (corrected < 0)
+            return null;
         var data = word[..DataLength(lane)];
         Span<byte> parity = stackalloc byte[KanaGlyphParityLength];
         GlyphCode.EncodeParity(data, parity);
@@ -1400,7 +1899,7 @@ public static class PetalKana
         word.Clear();
         confidence.Fill(1.0);
         var uncertainty = 0.0;
-        var completionLimit = compact.CanRefine ? 56.0 : 48.0;
+        var completionLimit = compact.CompletionLimit;
         for (var i = 0; i < KanaDataTiles; i++)
         {
             var index = i / 2;

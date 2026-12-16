@@ -6747,10 +6747,10 @@ pub(crate) mod valid {
         /// intent memo is initialized here, as by the original preparation: from the identity
         /// computed at context alignment for that exact transaction. A record of locally
         /// verified evidence for the exact envelope, looked up only now and only for a covered
-        /// input, supplies its metadata; any other covered input keeps its framing, and its
-        /// identities are derived on first use. A metered caller keeps framing only and
-        /// retains its original serial codec operations and their original thread-local
-        /// budget.
+        /// input, supplies its metadata. Workers derive the remaining covered identities
+        /// for the immediately following replay lookup. Serial preparation leaves misses
+        /// lazy. A metered caller keeps framing only and retains the original serial codec
+        /// operations under its thread-local budget.
         fn prepare_external_transactions<'b>(
             block: &'b SignedBlock,
             evidence: Option<crate::tx::Ed25519EvidenceContext<'_>>,
@@ -6787,6 +6787,7 @@ pub(crate) mod valid {
                 }
             }
             let profile = chain_discriminant();
+            let pool = pool.filter(|_| owners.len() > 1);
             let prepare = |signed: Option<crate::tx::PreparedSigned<'b>>| {
                 let _profile = ChainDiscriminantGuard::enter(profile);
                 let Some(signed) = signed else {
@@ -6804,16 +6805,19 @@ pub(crate) mod valid {
                         equation: Some(equation),
                     };
                 }
+                if pool.is_some() {
+                    // The ordered committed-height lookup reads every covered identity.
+                    // Fill the same owner's OnceLock while it is on this worker.
+                    let _ = signed.block_input_identities(inputs_checked);
+                }
                 PreparedBlockTransaction {
                     signed: Some(signed),
                     equation: None,
                 }
             };
             match pool {
-                Some(pool) if owners.len() > 1 => {
-                    pool.install(|| owners.into_par_iter().map(prepare).collect())
-                }
-                _ => owners.into_iter().map(prepare).collect(),
+                Some(pool) => pool.install(|| owners.into_par_iter().map(prepare).collect()),
+                None => owners.into_iter().map(prepare).collect(),
             }
         }
         #[cfg(feature = "bls")]

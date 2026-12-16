@@ -1461,19 +1461,25 @@ fn canonical_wire_roundtrips_genesis_block() {
     assert_eq!(decoded, block);
 }
 #[test]
-fn framed_decode_counts_canonical_size_before_materialization() {
+fn framed_decode_requires_exact_canonical_size_and_content() {
     let keypair = checked_random_keypair();
     let block = builder::BlockBuilder::new(BlockHeader::new(NonZeroU64::MIN, None, None, 1, 0))
         .build_with_signature(0, keypair.private_key());
     let wire = block.encode_wire().unwrap();
     assert_eq!(decode_framed_signed_block(&wire).unwrap(), block);
     // Give the actual layered decoder a complete, valid payload but a
-    // smaller claimed original frame. Its canonical output would expand
-    // beyond that source: refuse before constructing comparison buffers.
+    // smaller claimed original frame. Neither an overrun nor a trailing
+    // byte can satisfy the streaming comparison.
     let error =
         decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &wire[..wire.len() - 1])
             .unwrap_err();
     assert!(error.to_string().contains("canonical"), "{error}");
+    let mut longer = wire.clone();
+    longer.push(0);
+    assert!(matches!(
+        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &longer),
+        Err(NoritoFrameError::NonCanonicalEncoding)
+    ));
     let mut wrong_identity = wire.clone();
     wrong_identity[0] ^= 1;
     assert!(
@@ -1491,6 +1497,60 @@ fn framed_decode_counts_canonical_size_before_materialization() {
         decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &different),
         Err(NoritoFrameError::NonCanonicalEncoding)
     ));
+}
+#[test]
+fn framed_decode_preserves_metered_count_and_comparison() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let key = checked_random_keypair();
+    let block = builder::BlockBuilder::new(BlockHeader::new(NonZeroU64::MIN, None, None, 1, 0))
+        .build_with_signature(0, key.private_key());
+    let wire = block.encode_wire().unwrap();
+    let measured = |reference: bool, operations| {
+        let mut budget = EncodeWorkBudget::new(usize::MAX, operations);
+        let result = with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(
+                EncodeWorkLimits {
+                    max_frame_bytes: 1 << 20,
+                    max_byte_visits: usize::MAX,
+                    max_operations: operations,
+                    max_depth: 256,
+                },
+                || {
+                    let frame = &wire[1..];
+                    let decoded = if reference {
+                        let block =
+                            norito::core::from_bytes_view(frame)?.decode::<SignedBlock>()?;
+                        let length = {
+                            let _flags =
+                                norito::core::DecodeFlagsGuard::enter(default_encode_flags());
+                            norito::core::encoded_payload_len(&block)?
+                        };
+                        assert_eq!(length + norito::core::Header::SIZE, frame.len());
+                        norito::verify_exact_canonical_frame(&block, frame)?;
+                        block
+                    } else {
+                        decode_framed_versioned_signed_block_inner(wire[0], frame, &wire)?
+                    };
+                    assert_eq!(decoded, block);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+        if operations == usize::MAX {
+            assert!(result.is_ok(), "{result:?}");
+        }
+        (
+            format!("{result:?}"),
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    for operations in [1, 64, usize::MAX] {
+        assert_eq!(measured(false, operations), measured(true, operations));
+    }
 }
 #[test]
 fn set_da_commitments_updates_header_hash() {

@@ -594,11 +594,17 @@ mod tests {
         // The optical fit recovers the missing first band on this pose.
         let recovered = checked_reads(&encoder, &renderer, &profile, 13_107);
         assert_eq!([recovered[2], recovered[3]], [0b11, 0b11]);
-        let partial = checked_reads(&encoder, &renderer, &profile, 10);
-        assert_eq!([partial[2], partial[3]], [0b11, 0b01]);
-        // Both polarities can still pass when neither glyph word verifies.
-        profile.base.blur_sigma = 1.8;
-        let unresolved = checked_reads(&encoder, &renderer, &profile, 44);
+        // The extended parity search also recovers the lower band on trial 10.
+        let resolved = checked_reads(&encoder, &renderer, &profile, 10);
+        assert_eq!([resolved[2], resolved[3]], [0b11, 0b11]);
+        // The lower band still verifies at both heavier blur levels.
+        for sigma in [1.8, 2.0] {
+            profile.base.blur_sigma = sigma;
+            let partial = checked_reads(&encoder, &renderer, &profile, 44);
+            assert_eq!([partial[2], partial[3]], [0b11, 0b10]);
+        }
+        // On the next pose both polarities pass but neither glyph word verifies.
+        let unresolved = checked_reads(&encoder, &renderer, &profile, 45);
         assert_eq!([unresolved[2], unresolved[3]], [0b11, 0]);
     }
 
@@ -700,7 +706,7 @@ mod tests {
         for (width, minimum) in [
             (
                 DEFAULT_SENDER_WIDTH,
-                [(120, 120), (120, 119), (119, 103), (119, 95)],
+                [(120, 120), (120, 120), (119, 103), (119, 95)],
             ),
             (320, [(120, 120), (120, 120), (119, 103), (119, 90)]),
         ] {
@@ -742,9 +748,9 @@ mod tests {
         }
     }
 
-    fn narrow_stream() -> (StreamEncoder, StreamRenderer) {
-        let mut rng = iroha_petal::prng::Xorshift32::new(20_261_215);
-        let payload: Vec<_> = (0..15_411).map(|_| rng.next_byte()).collect();
+    fn narrow_stream(seed: u32, length: usize) -> (StreamEncoder, StreamRenderer) {
+        let mut rng = iroha_petal::prng::Xorshift32::new(seed);
+        let payload: Vec<_> = (0..length).map(|_| rng.next_byte()).collect();
         let encoder = StreamEncoder::new(&payload, 2).unwrap();
         let renderer = StreamRenderer::new(&RenderOptions {
             size: 320,
@@ -772,7 +778,7 @@ mod tests {
 
     #[test]
     fn narrow_sender_recovers_both_glyphs_with_older_optics() {
-        let (encoder, renderer) = narrow_stream();
+        let (encoder, renderer) = narrow_stream(20_261_215, 15_411);
         let scenario = narrow_scenario(CaptureConfig::legacy());
         let (counter, config) = trial_pose(&scenario, 6182);
         assert_eq!(counter, 36937);
@@ -786,7 +792,7 @@ mod tests {
     #[test]
     #[ignore = "200 heavy-blur captures on a separate stream, run in release mode"]
     fn narrow_glyphs_with_older_camera_optics() {
-        let (encoder, renderer) = narrow_stream();
+        let (encoder, renderer) = narrow_stream(20_261_215, 15_411);
         for (camera, min_p, min_k) in [
             (
                 CaptureConfig {
@@ -796,7 +802,7 @@ mod tests {
                 200,
                 200,
             ),
-            (CaptureConfig::legacy(), 197, 162),
+            (CaptureConfig::legacy(), 200, 199),
         ] {
             let scenario = narrow_scenario(camera);
             let (mut polarity, mut glyphs) = (0, 0);
@@ -811,13 +817,157 @@ mod tests {
     }
 
     #[test]
+    fn narrow_spatial_pairs_recover_both_sides_across_blur_levels() {
+        for (seed, length, trial, sigma) in [
+            (20_261_215, 15_411, 6113, 1.6),
+            (5_916_729, 8_192, 20_151, 1.7),
+            (2_718_281, 12_182, 28_502, 1.8),
+            (2_718_281, 12_182, 28_529, 1.6),
+            // Near-tied alternatives after the spill correction.
+            (2_718_281, 12_182, 28_562, 1.8),
+            (31_415_926, 9_371, 36_075, 1.6),
+        ] {
+            let (encoder, renderer) = narrow_stream(seed, length);
+            let mut scenario = narrow_scenario(CaptureConfig::legacy());
+            scenario.base.blur_sigma = sigma;
+            let [_, _, p, k] = checked_reads(&encoder, &renderer, &scenario, trial);
+            assert_eq!((p, k), (3, 3), "trial {trial}");
+        }
+    }
+
+    #[test]
+    fn narrow_sender_recovers_each_blurred_band_on_an_independent_stream() {
+        let (encoder, renderer) = narrow_stream(20_261_216, 6_403);
+        let scenario = narrow_scenario(CaptureConfig::legacy());
+        // Cover both bands and poses with several close glyph alternatives.
+        for trial in [40_518, 40_542, 40_607, 40_670] {
+            let [_, _, p, k] = checked_reads(&encoder, &renderer, &scenario, trial);
+            assert_eq!((p, k), (3, 3), "trial {trial}");
+        }
+    }
+
+    #[test]
+    fn narrow_sender_recovers_each_band_with_the_bounded_list() {
+        let (encoder, renderer) = narrow_stream(14_142_135, 12_233);
+        let scenario = narrow_scenario(CaptureConfig::legacy());
+        for trial in [51_932, 52_016, 52_106] {
+            let [_, _, p, k] = checked_reads(&encoder, &renderer, &scenario, trial);
+            assert_eq!((p, k), (3, 3), "trial {trial}");
+        }
+    }
+
+    #[test]
+    #[ignore = "256 independent 320 px captures with older optics, run in release mode"]
+    fn narrow_sender_keeps_both_glyph_bands_under_heavy_blur() {
+        // Track complete pairs separately from the total number of lanes.
+        let (encoder, renderer) = narrow_stream(20_261_216, 6_403);
+        let scenario = narrow_scenario(CaptureConfig::legacy());
+        let (mut polarity, mut glyphs, mut pairs) = (0, 0, 0);
+        for trial in 40_500..40_756 {
+            let [_, _, p, k] = checked_reads(&encoder, &renderer, &scenario, trial);
+            polarity += p.count_ones();
+            glyphs += k.count_ones();
+            pairs += u32::from(k == 3);
+        }
+        assert_eq!(polarity, 512);
+        assert!(glyphs >= 497, "recovered {glyphs} glyph lanes");
+        assert!(pairs >= 241, "recovered both glyph lanes in {pairs} poses");
+    }
+
+    #[test]
+    fn narrow_sender_recovers_both_bands_with_variable_fill_and_blur() {
+        let (encoder, renderer) = narrow_stream(22_360_679, 11_807);
+        let mut scenario = narrow_scenario(CaptureConfig::legacy());
+        // The two additional draws after the gradient angle in the
+        // variable-fill sweep, before fitting the card to the frame.
+        for (trial, fill, blur) in [
+            (63_246, 0.612_919_133_280_391_4, 1.699_201_658_373_200_8),
+            (63_301, 0.601_067_855_030_135_9, 1.582_018_682_811_467_3),
+            (63_416, 0.591_384_434_731_432_1, 1.733_254_024_949_699_7),
+        ] {
+            scenario.base.fill = fill;
+            scenario.base.blur_sigma = blur;
+            let [_, _, p, k] = checked_reads(&encoder, &renderer, &scenario, trial);
+            assert_eq!((p, k), (0b11, 0b11), "trial {trial}");
+        }
+    }
+
+    #[test]
+    #[ignore = "1,024 additional 320 px captures with older optics, run in release mode"]
+    fn narrow_sender_preserves_each_verified_band_on_fresh_poses() {
+        // Never trade an existing success for one on a different pose
+        // or in the opposite band. The final stream uses an independent
+        // payload and poses outside the spatial ranking calibration set.
+        let scenario = narrow_scenario(CaptureConfig::legacy());
+        for (seed, length, start) in [
+            (16_180_339, 10_937, 48_300),
+            (14_142_135, 12_233, 51_900),
+            (17_320_508, 9_349, 58_700),
+            (24_494_897, 8_701, 82_500),
+        ] {
+            let (encoder, renderer) = narrow_stream(seed, length);
+            for trial in start..start + 256 {
+                let [_, _, p, k] = checked_reads(&encoder, &renderer, &scenario, trial);
+                let required = match trial {
+                    48_322 | 48_385 | 48_540 => 0b10,
+                    48_368 | 48_374 | 48_394 | 48_439 | 48_474 | 48_514 => 0b01,
+                    51_923 | 51_941 | 52_011 | 52_065 | 52_116 => 0b10,
+                    51_964 | 51_977 | 51_980 | 52_081 | 52_085 | 52_108 | 52_137 => 0b01,
+                    52_140 => 0,
+                    58_723 | 58_762 | 58_908 | 58_909 | 58_925 => 0b10,
+                    58_798 | 58_812 | 58_821 | 58_834 | 58_841 | 58_847 | 58_863 | 58_923
+                    | 58_951 => 0b01,
+                    82_553 | 82_618 | 82_652 | 82_755 => 0b10,
+                    82_659 | 82_663 => 0b01,
+                    82_621 => 0,
+                    _ => 0b11,
+                };
+                assert_eq!(p, 0b11, "trial {trial} lost polarity");
+                assert_eq!(
+                    k & required,
+                    required,
+                    "trial {trial} recovered K mask {k:02b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "320 paired 480p captures with older optics, run in release mode"]
+    fn narrow_sender_blur_sweep_preserves_checked_lanes() {
+        // Keep the same data and pose across the four blur radii. Each lane
+        // counts only after checking the original frame and every payload byte.
+        let (encoder, renderer) = narrow_stream(5_916_729, 8_192);
+        for (sigma, min_p, min_k) in [
+            (1.5, 160, 118),
+            (1.6, 160, 150),
+            (1.7, 158, 136),
+            (1.8, 151, 102),
+        ] {
+            let mut scenario = narrow_scenario(CaptureConfig::legacy());
+            scenario.base.blur_sigma = sigma;
+            let (mut polarity, mut glyphs) = (0, 0);
+            for trial in 20_132..20_212 {
+                let [_, _, p, k] = checked_reads(&encoder, &renderer, &scenario, trial);
+                polarity += p.count_ones();
+                glyphs += k.count_ones();
+            }
+            assert!(
+                polarity >= min_p,
+                "σ {sigma} recovered {polarity} polarity lanes"
+            );
+            assert!(glyphs >= min_k, "σ {sigma} recovered {glyphs} glyph lanes");
+        }
+    }
+
+    #[test]
     #[ignore = "1,920 full camera simulations, run in release mode"]
     fn recovery_matrix() {
         let (encoder, renderer) = test_stream(DEFAULT_SENDER_WIDTH);
         let profiles = recovery_scenarios();
         for (first, minimum) in [
-            (120, [3822, 916, 1807, 1479]),
-            (240, [3813, 881, 1816, 1478]),
+            (120, [3822, 916, 1807, 1483]),
+            (240, [3813, 881, 1816, 1479]),
         ] {
             let totals: [u32; 4] = std::thread::scope(|scope| {
                 // Spawn every camera before joining any of them.

@@ -4030,11 +4030,13 @@ impl<'s> Worker<'s> {
         // One reading governs FIFO filtering, final SCCP recheck and payload assembly.
         // Retries of a retained original never replace its already authenticated time.
         let proposed_time = self.context.time_source.now();
-        let mut selected = match payload::select_with_input_limit(
+        let input_limit = self.proposal_sizing.input_limit(exec_budget_ms);
+        let pending_before = queue.active_len();
+        let fresh = match payload::select_with_input_limit(
             &current_view,
             queue,
             max_bytes.saturating_sub(PAYLOAD_OVERHEAD),
-            self.proposal_sizing.input_limit(exec_budget_ms),
+            input_limit,
             &merges,
             proposed_time,
         ) {
@@ -4048,6 +4050,8 @@ impl<'s> Worker<'s> {
                 return Err(publication);
             }
         };
+        let mut selected = fresh.transactions;
+        let initially_selected = selected.len();
         iroha_logger::debug!(
             height,
             view,
@@ -4152,6 +4156,23 @@ impl<'s> Worker<'s> {
             };
             match block.resultless_proposal_wire_len() {
                 Ok(length) if length <= max_bytes => {
+                    // This records a local build attempt. Only subsequent custody and
+                    // certificate events identify an actual signed or applied proposal.
+                    iroha_logger::debug!(
+                        target: "iroha_core::sumeragi::driver::audit",
+                        height, view, exec_budget_ms, input_limit, pending_before,
+                        slots = fresh.slots,
+                        candidates = fresh.candidates,
+                        inspected = fresh.inspected,
+                        byte_skips = fresh.byte_skips,
+                        selected_bytes = fresh.bytes,
+                        initially_selected,
+                        included = selected.len(),
+                        merged = merges.transactions,
+                        wire_bytes = length,
+                        max_bytes,
+                        "sumeragi fresh proposal packed"
+                    );
                     let source = GlobalPayloadSource {
                         block,
                         pending_inputs,

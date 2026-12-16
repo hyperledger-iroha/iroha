@@ -99,3 +99,84 @@ fn world_sparse_map_children_retain_parent_application_counts() {
         (untouched.0, untouched.1 + 2)
     );
 }
+
+#[test]
+fn state_child_uses_effective_catalog_without_publishing_on_discard() {
+    let state = blank_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let original = block.world.dataspace_catalog.clone();
+    let effective = DataSpaceCatalog::new(vec![DataSpaceMetadata {
+        description: Some("effective State projection".into()),
+        ..DataSpaceMetadata::default()
+    }])
+    .expect("effective catalog");
+    block.nexus.dataspace_catalog = effective.clone();
+    assert_ne!(original, effective);
+    let discarded = block.transaction();
+    assert_eq!(discarded.world.dataspace_catalog, effective);
+    assert_eq!(discarded.nexus.dataspace_catalog, effective);
+    drop(discarded);
+    assert_eq!(block.world.dataspace_catalog, original);
+
+    // A direct World child continues to see the World projection.
+    let direct = block
+        .world
+        .transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    assert_eq!(direct.dataspace_catalog, original);
+    drop(direct);
+    block.transaction().apply();
+    assert_eq!(block.world.dataspace_catalog, effective);
+}
+
+#[test]
+fn directory_refresh_and_expiry_use_the_original_lane_projection() {
+    let world = World::default();
+    let mut block = world.block();
+    let uaid = UniversalAccountId::from_hash(Hash::new(b"transaction-lane-projection"));
+    let dataspace = DataSpaceId::new(73);
+    let lane = LaneId::new(19);
+    let mut record = SpaceDirectoryManifestRecord::new(AssetPermissionManifest {
+        version: ManifestVersion::default(),
+        uaid,
+        dataspace,
+        issued_ms: 0,
+        activation_epoch: 1,
+        expiry_epoch: Some(8),
+        entries: Vec::new(),
+    });
+    record.lifecycle.mark_activated(1);
+    let mut manifests = SpaceDirectoryManifestSet::default();
+    manifests.upsert(record);
+    block.space_directory_manifests.insert(uaid, manifests);
+
+    let mut child = block
+        .try_transaction_with_axt_lane_map(
+            #[cfg(feature = "telemetry")]
+            None,
+            None,
+            5,
+            BTreeMap::from([(dataspace, lane)]),
+        )
+        .expect("World admission");
+    child.refresh_axt_policies_from_directory();
+    let policy = child
+        .axt_policies
+        .get(&dataspace)
+        .expect("projected policy");
+    assert_eq!(policy.target_lane, lane);
+    assert_eq!(policy.current_slot, 5);
+    assert_eq!(child.expire_due_space_directory_manifests(8, 9), 1);
+    assert_eq!(child.axt_current_slot, 9);
+    assert_eq!(child.axt_lane_map.get(&dataspace), Some(&lane));
+    assert!(child.axt_policies.get(&dataspace).is_none());
+    drop(child);
+    assert!(
+        block
+            .space_directory_manifests
+            .get(&uaid)
+            .unwrap()
+            .get(&dataspace)
+            .unwrap()
+            .is_active()
+    );
+}

@@ -587,7 +587,13 @@ struct OriginalWriters<'target, K: Key, V: Value, M: StorageMode<K, V>> {
 }
 
 enum StorageWriterState<'a, K: Key, V: Value, M: StorageMode<K, V>> {
-    Attached(OriginalWriters<'a, K, V, M>),
+    Attached {
+        original: OriginalWriters<'a, K, V, M>,
+        // Only for untracked deferred children. This exact pair passed both
+        // checkpoint checks and neither writer has been lent mutably since.
+        // Consuming the pair (including suspension) discards the observation.
+        deferred_checked: bool,
+    },
     Preparing(PreparedStorageWriters<'a, K, V, M>),
     Published {
         _retirement: PublicationRetirement<K, V, M>,
@@ -613,31 +619,39 @@ impl<'target, K: Key, V: Value, M: StorageMode<K, V>> StorageWriters<'target, K,
         blocks: MapWriter<'target, K, V, M>,
     ) -> Self {
         Self {
-            state: Some(StorageWriterState::Attached(OriginalWriters {
-                revert,
-                blocks,
-            })),
+            state: Some(StorageWriterState::Attached {
+                original: OriginalWriters { revert, blocks },
+                deferred_checked: false,
+            }),
             target,
         }
     }
 
     fn as_ref(&self) -> &OriginalWriters<'target, K, V, M> {
         match self.state.as_ref() {
-            Some(StorageWriterState::Attached(original)) => original,
+            Some(StorageWriterState::Attached { original, .. }) => original,
             _ => panic!("original storage pair was released"),
         }
     }
 
     fn as_mut(&mut self) -> &mut OriginalWriters<'target, K, V, M> {
         match self.state.as_mut() {
-            Some(StorageWriterState::Attached(original)) => original,
+            Some(StorageWriterState::Attached {
+                original,
+                deferred_checked,
+            }) => {
+                // All mutable loans of the attached writers pass here. Clear
+                // before any edit, checkpoint or callback can fail or unwind.
+                *deferred_checked = false;
+                original
+            }
             _ => panic!("original storage pair was released"),
         }
     }
 
     fn into_original(mut self) -> OriginalWriters<'target, K, V, M> {
         match self.state.take() {
-            Some(StorageWriterState::Attached(original)) => original,
+            Some(StorageWriterState::Attached { original, .. }) => original,
             other => {
                 self.state = other;
                 panic!("original storage pair was released")
@@ -647,7 +661,7 @@ impl<'target, K: Key, V: Value, M: StorageMode<K, V>> StorageWriters<'target, K,
 
     fn prepare_publication(&mut self, predecessor: &CapturedPublication, dirty: bool) {
         self.as_ref();
-        let Some(StorageWriterState::Attached(original)) = self.state.take() else {
+        let Some(StorageWriterState::Attached { original, .. }) = self.state.take() else {
             unreachable!("original attached pair checked above");
         };
         self.state = Some(StorageWriterState::Preparing(
@@ -682,11 +696,13 @@ impl<'target, K: Key, V: Value, M: StorageMode<K, V>> StorageWriters<'target, K,
             writers.release();
             return;
         }
-        if !matches!(&self.state, Some(StorageWriterState::Attached(_))) {
+        if !matches!(&self.state, Some(StorageWriterState::Attached { .. })) {
             return;
         }
-        let Some(StorageWriterState::Attached(OriginalWriters { revert, blocks })) =
-            self.state.take()
+        let Some(StorageWriterState::Attached {
+            original: OriginalWriters { revert, blocks },
+            ..
+        }) = self.state.take()
         else {
             unreachable!()
         };

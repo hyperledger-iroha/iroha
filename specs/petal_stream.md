@@ -774,10 +774,14 @@ The reference algorithm, which the golden captures are calibrated to:
         differences fit signed 32-bit integers. Choose the first maximum.
         For lead `d` over the runner-up use `d²/(d² + 65536)` with the
         square computed in double precision. Use the byte weights,
-        uncertainty limit, erasure schedule and exact-frame check of step 9.
+        erasure schedule and exact-frame check of step 9. Apply its
+        uncertainty limit of 48 to every byte decode. For the first two
+        scores, keep predictions through uncertainty 68. Above 48 they
+        can still predict neighbouring strokes but skip byte decoding.
+        Above 68 abandon this paired read.
 
-      * If the complete glyph word is within the uncertainty limit but
-        fails correction, reuse its first guesses for a second score. Freeze
+      * If the first word does not verify and its predictions are available,
+        reuse its first guesses for a second score. Freeze
         those guesses before erasure or correction. No further sampling is
         needed. Group visible data tiles by verified polarity and by column
         ranges 0–11, 12–23 and 24–34 in the current band. For the polarity's
@@ -798,14 +802,16 @@ The reference algorithm, which the golden captures are calibrated to:
         uncertainty, Reed–Solomon and CRC rules. A guess never verifies a lane.
 
       **Optical correction for uncertain glyphs.** If the second complete
-      word also passes the uncertainty limit and fails correction, freeze
+      word has uncertainty at most 68 and does not verify, freeze
       its predictions and confidences. Use all visible data tiles to
       estimate how the observed strokes vary across this band. Keep each
       decision with confidence at least 0.9 (integer lead ≥ 768), including
       its original confidence. Rescore the other visible tiles once.
-      Missing tiles remain missing. Use the same uncertainty limit, erasure
-      counts and exact-frame check. The pilot search remains available on
-      failure.
+      Missing tiles remain missing. Use the same erasure counts and
+      exact-frame check through uncertainty 48. Above 48 and through 52
+      skip the byte trials but retain the scores for the binary solve.
+      Above 52 stop this paired read. The pilot search remains available
+      on failure.
 
       * Sum the four centred samples in each disjoint 2 × 2 block to get
         nine values `z` in row order. For prediction `g` and mask `m`, the
@@ -834,6 +840,181 @@ The reference algorithm, which the golden captures are calibrated to:
         four signed one-hot neighbour predictions as in the second score,
         now using its frozen guesses. Row 203 supplies the intercept.
 
+      **Resolve ambiguous glyphs with parity.** Only if the optical word
+      has uncertainty at most 52 and no byte trial verified it, compute
+      the remaining optical score rows using the same frozen predictions.
+      This last step uses no additional image samples. A missing tile has
+      16 zero scores. Use the first maximum in each row as the hard glyph.
+
+      1. For each alternative glyph, take its score gap `d` from the maximum.
+         Keep only raw gaps below 6144. The third ranking uses the key
+         under **Spatial correction**. For the other rankings use
+         `min(6143, floor((d × scale + 32) / 64))`. The default scale is
+         64. Apply the first matching rule below on visible tiles.
+
+         * On the first ranking, when the best optical score exceeds the
+           runner-up by 1–1023, use 61 on a verified light tile and 67 on
+           a verified dark tile. For close scores the same gap is weaker
+           evidence on a light tile.
+         * On the fourth ranking, use 40 when all four neighbours match
+           the centre polarity, the maximum score after spill correction
+           is below 4096 and at least 12 of 16 scores are strictly positive.
+           This gives more weight to alternatives when the response is
+           weak and there is little local contrast.
+         * Otherwise on the fourth ranking, use 48 if the left and right
+           neighbours are both light (`mask & 3 == 3`), the maximum score
+           is below 6144, the gap to the runner-up is 1024–1535 and the
+           second and third scores differ by less than 32. Blurred strokes
+           between two light tiles can leave several plausible readings
+           behind the winner. Count scores strictly above `runner − 32`,
+           including the winner, and stop at three. A larger winning margin
+           keeps the original key even when the alternatives tie.
+
+         These keys preserve zero gaps and leave the hard glyph and
+         solution costs unchanged. Missing tiles retain their zero keys.
+         Sort by increasing key, then data tile index, then alternative glyph
+         index. The candidate change is the XOR of the two glyph indices,
+         shifted into the tile's nibble. Within each tile skip changes
+         already in the binary span of cheaper changes
+         (including earlier ties). A missing tile contributes four independent
+         bits. Stop at 742 changes or when the list ends.
+      2. Unwhiten the hard word. For byte position `i` and byte change `d`,
+         form a 256-bit column from the first 32 syndrome bytes
+         `d · α^((148−i)j)`, for `j = 0…31` in the field of §3.2. The target
+         is the XOR of these columns for the unwhitened bytes. XORing any
+         selection of changes into the word adds their columns to the
+         target, so the desired selection must sum to the target.
+      3. Use binary Gaussian elimination on the first 230 columns (or all
+         if fewer). Stop on a dependent pivot. Reduce the target by the
+         same basis. A full basis leaves 26 residual bits. If the residual
+         is zero, take this one solution to step 6. Otherwise reduce up to
+         512 extra columns in order, numbering them from zero. At column
+         `j`, try its residual alone, then its XOR with each earlier extra
+         residual in increasing order. Take the first match to step 6.
+         Indexing by residual covers 512 singles and 130,816 pairs in at
+         most 512 lookups.
+      4. Only when step 3 has no solution, consider a list of at most 32
+         exact matches across steps 4 and 5, in the order given. First try
+         triples `i < j < k` of extra columns. For each `j` from 1 through
+         319 or the last available index, whichever is smaller, visit `i`
+         from 0 through `j−1`. Look up the target residual XOR the residuals
+         of `i` and `j`, visiting **all** matching `k > j` in increasing
+         order within the budget. The third index can reach 511.
+      5. Use the remaining slots for quadruples `i < j < k < l` with
+         `k < 384`. Indices start at zero and `l` can reach 511. Each
+         ranking distributes its pair budget differently. The spatial
+         ranking keeps a separate window for two changes that both
+         appear farther down the list. The other two corrected rankings
+         widen the first index for small `j` while retaining pairs with
+         one early change for larger `j`.
+
+         | Ranking | Allowed pairs, also requiring `i < j` | Maximum pairs |
+         | --- | --- | ---: |
+         | Optical | `i < 96` for `j < 192` | 13,776 |
+         | Recalibrated | `i < 128` for `j < 160`, then `i < 48` for `160 ≤ j < 192` | 13,760 |
+         | Spatial | `i < 104` for `j < 160`, `i < 16` for `160 ≤ j < 192`, or `192 ≤ i < j < 256` | 13,708 |
+         | Light spill | `i < 128` for `j < 152`, `i < 80` for `152 ≤ j < 176`, or `i < 40` for `176 ≤ j < 192` | 13,760 |
+
+         Visit `k` in increasing order from 2. Before each step, add
+         the eligible pairs with `j = k−1` to an index of the XOR of
+         their residuals, in increasing `i` order. Visit `l > k` in
+         increasing order. Look up the target
+         residual XOR the residuals of `k` and `l`. Visit matching pairs
+         in decreasing `j`, then decreasing `i` order. This requires at
+         most 13,776 stored pairs and 121,667 suffix lookups. Compare all
+         residual bits on a hit. A shared traversal of steps 4 and 5 must
+         preserve triple priority and the single 32-match budget.
+      6. For each solution in order, reconstruct its glyphs `c[i]`. Compute
+         the cost `Σ (max(s[i]) − s[i,c[i]])` using that ranking's rows
+         and the final glyphs after all XORs. A cost below 65,536 selects
+         the word immediately. Otherwise keep the **first** costly word
+         and its hard word in reserve across rankings. Continue through
+         the list until selection or exhaustion. If still undecided, try
+         the next ranking. A dependent pivot stops the search. When no
+         low-cost word was selected, take the reserved word, if any.
+      7. Use at most four rankings. Apply steps 1–6 first to the optical
+         scores. For the second ranking select the 17 × 16 `RECALIBRATED`
+         matrix `W` for the tile's verified polarity. Use the full original
+         row `s` to compute each score
+         `s′[g] = W[16,g] + floor((128 + Σ s[k] W[k,g]) / 256)`.
+         The third ranking uses the spatial correction below on `s′`.
+         The fourth corrects for residual light spill using the third
+         ranking's scores. All four use the same limits. Missing rows
+         stay zero and contribute no statistics. None of these steps
+         samples the image again.
+      8. Verify **one** selected word. Require all 33 syndrome bytes to be
+         zero without further correction, then check the CRC-32C against
+         the verified polarity tag, exact counter and glyph lane. Neither
+         the final root nor the CRC participates in selection. A failed
+         check ends this attempt. Report zero byte erasures and count
+         distinct changed bytes relative to the selected ranking's hard
+         word. The pilot search remains available.
+
+      **Spatial correction.** A stroke can look weaker near one end of
+      the band than at its centre. Estimate the variation separately for
+      each polarity using the visible tiles in this band. Use signed
+      64-bit intermediates, truncating division toward zero unless a floor
+      is specified. Write `Q(t) = floor((t + 128)/256)`.
+
+      * At each tile let `g` be the first maximum of `s′`. Subtract row
+        `g` of the polarity's 16 × 16 `EXPECTED` table from `s′` and clamp
+        each component to [−32768, 32767]. Also record the gap between
+        the two highest scores, capped at 2048. A tied maximum has gap zero.
+      * For each residual component `e` and each axis
+        `a ∈ {u, v, uv, u², v²}` with `u = column − 17`, `v = 2·row − 9`,
+        compute `bₐ = 256(n Σ(ae) − Σa Σe) / (n Σ(a²) − (Σa)²)`.
+        Use zero for a constant axis. For `n > 0`, set
+        `b₀ = (256 Σe − Σₐ (bₐ Σa)) / n`. Compute slopes `dᵤ, dᵥ` for
+        the gap by the same rule on the two linear axes only.
+      * At each tile compute `h = (nu − Σu)dᵤ + (nv − Σv)dᵥ`.
+        Clamp `256 + h / max(1, Σgap)` to [128, 384] to get gain `G`.
+        Use `L = G` for dark tiles and `L = (9G + 4)/8` for light tiles.
+        For each score, clamp `Q(b₀ + Σₐ a bₐ)` to [−32768, 32767]
+        to obtain its bias `B`. The corrected score is `Q((s′ − B)L)`.
+
+      On the third ranking only, account for other plausible readings
+      that differ by the same XOR. For the corrected score row `s`, let
+      `b` be the first maximum and `j` an eligible alternative. A zero
+      gap keeps key zero, including on a missing tile. For a positive
+      gap `d = s[b] − s[j]` use the following rule.
+
+      * For each `k` other than `b` and `j`, let `m = b XOR j XOR k`.
+        The change from `b` to `j` also takes `k` to `m`. Consider the
+        pair only when `s[k] ≥ s[j] ≥ s[m]`.
+      * Let `H(x) = max(0, 320 − x)`. Compute
+        `H(s[j] − s[m]) − H(s[b] − s[k])`. A close alternative to
+        `j` promotes the change and a close alternative to `b` delays it.
+        Keep the signed value `a` of greatest absolute magnitude, breaking
+        ties by smallest `k`. Use zero if there is no such pair.
+      * The key is `clamp(d − trunc(a/4), 1, 6143)`. Taking one pair
+        bounds the adjustment to 80 and avoids counting correlated
+        readings repeatedly. Keep the original corrected scores for the
+        hard glyph, the cost in step 6 and the fourth ranking.
+
+      **Residual light spill.** At heavy blur, the score error can depend
+      on which neighbours are lit and whether they agree with the centre
+      tile. Estimate this effect from visible data tiles in the same band,
+      pooling both polarities. All operations below are componentwise
+      over 16 scores and fit in signed 32-bit integers.
+
+      * For each visible tile take the first maximum `g` of its spatially
+        corrected scores `S`. Subtract row `g` of its polarity's `EXPECTED`
+        table from `S`. Clamp the resulting errors to [−3072, 3072].
+      * Use the four verified mask bits in left, right, up, down order.
+        The next four bits indicate agreement between each of those bits
+        and the centre tile's polarity. Use the existing mask even at the
+        band edges and next to pilots or clipped tiles.
+      * Compute the global mean `M` of the errors and two means for each
+        of the eight bits, grouping by its value. A mean of `n` tiles is
+        `trunc(256 Σerror / n)` toward zero. Empty groups are unused.
+        The largest numerator is `298 × 3072 × 256` in magnitude.
+      * For each tile, select the eight means matching its bits. Let
+        `A` be the sum of its four neighbour means less `4M` and `B` the
+        sum of its four agreement means less `4M`. The new score is
+        `S − floor((3A + 6B + 512) / 1024)`. Tiles with the same polarity
+        and mask share a correction, so the reader needs at most 32
+        distinct corrections per band.
+
       The matrices implement regularized linear discriminant analysis.
       The offline fit estimates 16 glyph means and four additive neighbour
       profiles jointly per polarity. It adds 1/32 of the average residual
@@ -852,9 +1033,21 @@ The reference algorithm, which the golden captures are calibrated to:
       105–160. On the same 360 captures the optical fit uses the second
       score's predictions. The ridge penalty uses residuals divided by 8
       and adjacent sums divided by 4. The fit reverses this scaling before
-      quantization. The generator bounds the strip accumulator and all
-      score differences in signed 32-bit arithmetic. All readers use the
-      same fixed coefficients. Only the per-band estimates run on a phone.
+      quantization.
+
+      For recalibration, use the bands from those 360 captures whose
+      mixed optical word has uncertainty above 28. This is a training
+      criterion only. Fit a separate 16-class discriminant per polarity
+      on the complete optical score vectors divided by 256, without
+      additional neighbour inputs. The ridge is 1/128 of the mean
+      within-class variance. Centre and quantize the 16 coefficient rows
+      and the intercept as above. On the same selected samples, apply the
+      quantized recalibration and average the 16 resulting scores by true
+      glyph and polarity. Round each mean to the nearest integer, breaking
+      ties toward positive infinity, to obtain `EXPECTED`. The receiver
+      indexes this table by its own prediction. The generator checks the
+      signed 32-bit bounds on dot products, packed intercepts and score
+      differences. All six readers use the same tables.
 
    3. *Templates.* For every blur, two coverage rasters of a tile: points `−4 + a/2` units (`a = 0 … 66`) on both axes, each
       the share of its 4 × 4 sub-points `(m − 1.5)/8` units around it that lie inside the rounded tile (the *inside*) or on the
@@ -1043,8 +1236,8 @@ With 10 extra bytes the tests also recover 14 unknown errors and four known eras
 The core is independently decodable even when the extra positions are damaged.
 
 The recovery test renders a 900-byte stream at 768 px with 2× supersampling.
-It uses eight conditions with 120 poses each, pairing identical images before
-and after the receiver changes. These include upright worst 480p, 480p with
+The table records the earlier comparison of receiver corrections, before
+the bounded list search. It uses eight conditions with 120 poses each. These include upright worst 480p, 480p with
 blur 1.2 and 1.4 px, 720p with blur 2.2 and 2.6 px, upright legacy 720p with
 blur 1.8 and 1.3 px, and legacy 720p at arbitrary rotation. Both readers use
 the extended turn encoder and soft glyph decisions. The revised reader adds
@@ -1055,12 +1248,12 @@ the field, turn and polarity corrections in §7 and the blur-dependent glyph ret
 | Field | 3,745 | 3,822 | 3,740 | 3,813 |
 | Turn | 808 | 916 | 762 | 881 |
 | Polarity | 1,748 | 1,807 | 1,756 | 1,816 |
-| Glyph | 995 | 1,479 | 1,008 | 1,478 |
+| Glyph | 995 | 1,483 | 1,008 | 1,479 |
 
 The additional reads matched the displayed bytes. Across both sets the
 neighbour correction kept all 2,928 glyph bands verified with edge suppression
-and added 28. The paired read added one more. Trials 240–359 were held out for validation. The worst 480p
-setting still yielded no turns or glyphs.
+and added 28. The paired read added six more. Trials 240–359 were held out
+for validation. The worst 480p setting still yielded no turns or glyphs.
 
 Step 9.10 alone added 150 turn lanes, raising the two
 sets from 846 to 916 and from 801 to 881. On the 240 legacy 720p captures
@@ -1086,13 +1279,14 @@ including clipped bands and failed reads. The profiles use noise 5 and up
 to 12° tilt. The fill target specifies square width relative to the short
 side before fitting the corners. The box sizes are averages at the
 square centre. Projected sizes vary across the card. Each column uses the
-same 768 px source and images. The last column includes all three scores of the
-paired read before the pilot fit and retains all subsequent attempts on failure.
+same 768 px source and images. The last column includes the paired read
+and its binary solve before the pilot fit and retains all subsequent
+attempts on failure.
 
 | Simulated capture | Glyph box | Blur σ | Interior only | Edge suppression | Neighbour correction | With paired read |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 480p, 60% fill | 6.4 px | 1.2 px | 88 | 115 | 115 | 120 |
-| 480p, 60% fill | 6.4 px | 1.6 px | 0 | 24 | 47 | 119 |
+| 480p, 60% fill | 6.4 px | 1.6 px | 0 | 24 | 47 | 120 |
 | 480p, 80% fill | 8.4 px | 1.2 px | 103 | 103 | 103 | 103 |
 | 480p, 80% fill | 8.4 px | 1.6 px | 62 | 93 | 95 | 95 |
 
@@ -1111,15 +1305,17 @@ cargo test --release -p iroha_petal --example qualify glyph_recovery_at_480p -- 
 ```
 
 For the same four profiles with new poses at 768 px (trials 1600–1719),
-the paired read raised verified glyph bands from 728 to 900 out of 960.
-At 60% fill with σ 1.6, the count rose from 69 to 238 out of 240. For
+the paired read raised verified glyph bands from 728 to 902 out of 960.
+At 60% fill with σ 1.6, the count rose from 69 to 240 out of 240. For
 another 150 poses under that blur (trials 13000–13149), the count rose
-from 98 to 296 out of 300 at 768 px and from 8 to 168 at 480 px. Both
-sender widths gave 300 verified polarity bands.
+from 98 to 300 out of 300 at 768 px and from 8 to 217 at 480 px. Both
+sender widths gave 300 verified polarity bands. The revised pair
+windows left every lane unchanged at both widths.
 
 The Kotlin reader centres samples while accumulating the first template
 product. It scores pairs of visible tiles against the same ink weights,
-retaining each sum's original order. An Android 14 ARM64 emulator replayed
+retaining each sum's original order. Before the binary solve was added,
+an Android 14 ARM64 emulator replayed
 the 180 heavy 60% captures from the 768 px sender ten times, alternating
 reader order. The median paired CPU ratio per frame was 0.938. The pooled
 95th percentile fell from 6.52 to 5.94 ms across 1,792 timed pairs after
@@ -1149,14 +1345,15 @@ cargo run --release -p iroha_petal --example qualify -- 60 '480p upright fill 0.
 The first line reports sender pixels. The table's `px/glyph` reports camera
 pixels. The default sender width is 768 px with 2× supersampling.
 
-At 320 px the following counts compare the same captures before and
-after optical correction. Both use the §6 renderer and retain all
-previous read attempts.
+At 320 px the following counts compare a fixed pair window
+(`i < 96`, `j < 192` on every ranking) with the windows in §7.
+Both use the §6 renderer, the same captures, fixed coefficients,
+230 pivots and a limit of 32 exact matches per ranking.
 
 | Simulated capture | Blur σ | Trials 0–59, out of 120 | Trials 1600–1689, out of 180 |
 | --- | ---: | ---: | ---: |
 | 480p, 60% fill | 1.2 px | 120 → 120 | 180 → 180 |
-| 480p, 60% fill | 1.6 px | 107 → 116 | 166 → 177 |
+| 480p, 60% fill | 1.6 px | 120 → 120 | 180 → 180 |
 | 480p, 80% fill | 1.2 px | 103 → 103 | 165 → 165 |
 | 480p, 80% fill | 1.6 px | 90 → 90 | 155 → 155 |
 
@@ -1167,31 +1364,117 @@ used the same poses. The last column reports a separate set of poses.
 
 | Optics | Trials 6100–6199, out of 200 | Trials 9400–9519, out of 240 |
 | --- | ---: | ---: |
-| Standard, noise 5 | 179 → 194 | 219 → 233 |
-| Older sensor, barrel distortion, bloom, sharpening and noise 6 | 101 → 129 | 122 → 162 |
-| Noise 6, lens −0.04, bloom 0.06, gradient 0.12, sharpening 0.2 | 133 → 155 | 169 → 192 |
-| Motion 1.8 px, exposure 0.72–1.28, ambient 0.01–0.08 | 66 → 77 | 83 → 106 |
+| Standard, noise 5 | 200 → 200 | 240 → 240 |
+| Older sensor, barrel distortion, bloom, sharpening and noise 6 | 199 → 199 | 233 → 233 |
+| Noise 6, lens −0.04, bloom 0.06, gradient 0.12, sharpening 0.2 | 200 → 200 | 238 → 238 |
+| Motion 1.8 px, exposure 0.72–1.28, ambient 0.01–0.08 | 136 → 136 | 178 → 178 |
 
 All six readers agreed on the 1,120 lane masks from trials 0–59 at
-320 px and both columns of the stress table. All 3,849 accepted lanes
+320 px and both columns of the stress table. All 4,262 accepted lanes
 matched the transmitted headers and payloads. No prior success was lost.
 
-The shared 640 × 480 luma planes in `fixtures/petal` cover all three
-scores. In `narrow_320_480p.y`, trial 1 shows frame 41881. In
+Two further replays varied blur on the older optics at 60% fill,
+holding the poses fixed across settings. The first used trials
+20132–20211 and 8,192 bytes from xorshift32 with seed 5916729. The
+second used trials 28500–28659 and 12,182 bytes with seed 2718281.
+Every previously verified lane survived.
+
+| Blur σ | Glyph bands / 160 | Glyph bands / 320 |
+| --- | ---: | ---: |
+| 1.5 px | 118 → 118 | 230 → 230 |
+| 1.6 px | 150 → 150 | 316 → 317 |
+| 1.7 px | 136 → 136 | 270 → 270 |
+| 1.8 px | 102 → 102 | 210 → 210 |
+
+Six independent streams used the older optics at σ 1.6 and 60% fill.
+Each contributed 256 poses. The release test
+`narrow_sender_keeps_both_glyph_bands_under_heavy_blur` checks the second
+stream. The test `narrow_sender_preserves_each_verified_band_on_fresh_poses`
+checks each verified band of the last four streams on its original pose.
+
+| Trials | Payload bytes | Seed | Glyphs / 512 | Both glyphs / 256 | Polarities / 512 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 36000–36255 | 9,371 | 31415926 | 501 → 501 | 245 → 245 | 511 → 511 |
+| 40500–40755 | 6,403 | 20261216 | 497 → 497 | 241 → 241 | 512 → 512 |
+| 48300–48555 | 10,937 | 16180339 | 503 → 503 | 247 → 247 | 512 → 512 |
+| 51900–52155 | 12,233 | 14142135 | 497 → 498 | 242 → 243 | 512 → 512 |
+| 58700–58955 | 9,349 | 17320508 | 497 → 498 | 241 → 242 | 512 → 512 |
+| 82500–82755 | 8,701 | 24494897 | 504 → 504 | 249 → 249 | 512 → 512 |
+
+A separate replay varied fill from 58% to 62% and blur σ from
+1.55 to 1.75 px on 512 older-optics poses. Trials 63200–63711 used
+11,807 bytes with seed 22360679, drawing fill and then blur uniformly
+after the gradient angle, before fitting the pose. Verified glyphs rose
+from 924 to 925 of 1,024 and polarities stayed at 1,012 of 1,024.
+Trial 63246 gained the lower glyph band at 61.29% fill and σ 1.70. The test
+`narrow_sender_recovers_both_bands_with_variable_fill_and_blur` checks
+both pairs on that capture and on trials 63301 and 63416.
+
+The shared 640 × 480 luma planes in `fixtures/petal` exercise the
+narrow reader. In `narrow_320_480p.y`, trial 1 shows frame 41881. In
 `narrow_320_legacy.y`, trial 6182 of the separate stream shows frame
 36937. Both glyph words require the second score there. After dimming
 each unsigned sample to `floor(9v/10)`, the upper glyph word also needs
-the optical correction. Each reader checks all four words. The Rust
-qualification tests recreate both planes from the sender and simulator.
+the optical correction. At `floor(4v/5)` the binary solve changes 23
+and 19 bytes in the upper and lower glyph words. At `14·floor(v/14)`
+it changes 19 and 23. With steps of 16 and 18 instead of 14 it changes
+20 and 25, then 19 and 27. Step 16 needs changes beyond the first 160
+extra columns in both bands. Step 18 needs two extra columns in the
+lower band. Quantizing at step 18 and then multiplying by 95/100 with
+truncation changes 22 and 30 bytes. The lower band needs four extra
+columns on the first ranking. Step 9 at 81% brightness requires recalibration
+(23 and 30 changes). Step 10 at 79% needs four extra columns in both
+bands (26 and 27 changes).
+With spatial correction, step 19 at full brightness gives 43 and 34
+changes. Step 15 at 79% gives 38 and 39. Step 19 at 95% gives 41 and
+32. At step 18 and 90% the neighbour correction restores the lower band
+(23 and 26 changes). At step 19 and 98% or 91% the lower band needs
+the fourteenth or fifth match of the spatial ranking, respectively
+(44 and 32 changes, then 44 and 30). At step 17 and 78% the paired
+ranking recovers the lower band on its second match (30 and 33 changes).
+Each reader checks all four words. The Rust qualification tests recreate
+these two planes from the reference sender and simulator.
+
+`narrow_320_android.y` uses the Android bitmap for frame 15447 of the
+900-byte stream and older-optics trial 8084 below. All four words verify
+with 0, 20, 2 and 41 corrected bytes in P0, K0, P1 and K1 and no erasures.
+The lower glyph band needs the near-tied alternatives on the fourth ranking.
+
+`narrow_320_spatial.y` uses the same Android renderer and stream,
+frame 44150 and trial 2058. The upper glyph band requires changes
+204, 252, 296 and 447 after the 230 pivots on the spatial ranking.
+The four words have 0, 34, 0 and 16 corrected bytes respectively.
+Only K1 uses erasures (seven).
+
+A Rust and Kotlin sweep of `narrow_320_legacy.y` covered 500 variants.
+For steps 1–19 it rounded each sample down to a multiple of the step,
+then scaled to each integer percentage from 76 through 100, rounding
+down again. Another 25 variants used the unquantized samples at 4%
+through 100% in increments of 4%. Both implementations agreed on every
+lane and every glyph correction and erasure count. The new reader recovered
+935 glyph bands, up from 934. At step 14 and 79% the spill ranking now
+restores K1 (32 and 22 changes). At step 15 and 77%
+the second optical match succeeded (28 and 39 changes). At step 19 and
+86% the eleventh match after spill correction recovered the lower band
+(38 changes). The upper glyph band remained unread.
+
+A second sweep rounded to the nearest step before scaling, then rounded
+to the nearest integer and clamped at 255. For step `s` and percentage
+`p`, use `min(255, floor((s × floor((v + floor(s/2))/s) × p + 50)/100))`.
+Steps 8–25 and percentages 72–100 gave 522 variants. Verified glyph
+bands rose from 886 to 889. Both versions verified all 1,044 polarity
+bands. At step 25 and
+82%, limiting the winning margin to 1535 preserves K0 (35 corrections,
+no erasures). K1 remains unread.
 
 ```sh
-cargo test --release -p iroha_petal --example qualify narrow_glyphs_with_older_camera_optics -- --ignored
+cargo test --release -p iroha_petal --example qualify narrow_ -- --include-ignored
 cargo test --release -p iroha_petal --lib narrow_discriminants_match_calibration -- --ignored
 python3 scripts/petal_weights.py --check
 ```
 
-A separate Android 14 emulator study before the paired read used `PetalCanvasRenderer` on an
-ARGB_8888 bitmap at each width, with the 900-byte stream and upright poses
+A separate Android 14 emulator study of the sender used
+`PetalCanvasRenderer` on an ARGB_8888 bitmap at each width, with the 900-byte stream and upright poses
 0–23 from `qualify`. The clean column uses direct bitmap readback. The other
 columns project those Android bitmaps through the four 480p profiles above
 and the legacy 720p profile at 80% fill with up to 15° tilt. Each entry
@@ -1218,42 +1501,233 @@ poses yielded 680 of 960 glyph bands, up from 504. The Android and Rust
 decoders agreed on lane masks across all 1,440 simulated captures.
 Every accepted lane matched its frame and bytes.
 
-**Android optical correction.** The 320 px Android bitmap sender stayed
+**Android glyph recovery.** The 320 px Android bitmap sender stayed
 fixed. An Android 14 ARM64 emulator replayed the same 640 × 480 captures
-at 60% fill and σ 1.6, with and without the final optical correction.
+at 60% fill and σ 1.6, before and after the decoder changes.
 The first 384 poses use trials 0–23, 2048–2167, 4096–4215 and 8000–8119.
 The last 120 use trials 12288–12407. Each uses the 900-byte stream.
 
 | Optics | First 384, glyphs / 768 | Last 120, glyphs / 240 | All glyphs / 1008 | All polarities / 1008 |
 | --- | ---: | ---: | ---: | ---: |
-| Standard, noise 5 | 691 → 738 | 219 → 232 | 910 → 970 | 1001 → 1005 |
-| Older, noise 6 | 358 → 476 | 121 → 157 | 479 → 633 | 1002 → 1003 |
+| Standard, noise 5 | 767 → 767 | 240 → 240 | 1007 → 1007 | 1008 → 1008 |
+| Older, noise 6 | 755 → 756 | 237 → 237 | 992 → 993 | 1008 → 1008 |
 
-Including the three other 480p settings and 24 legacy 720p controls,
-Android and Rust agreed on all 1,584 lane masks. No earlier verified lane
-was lost. Every accepted header and payload matched.
+Under older optics both glyph bands verified in 490 of 504 poses,
+up from 489. Trial 2058 gained the upper glyph band. At least one
+band verified in 503 poses in both runs. Including the three other 480p
+settings and 24 legacy 720p controls, Android and Rust agreed on all
+1,584 lane masks. All 6,138 accepted lanes matched the transmitted
+header and bytes. No previously verified lane was lost.
 
-For an 8,192-byte playback sampled every 200 ms from time zero, both
-readers took 16 captures under standard optics and 18 under older
-optics at 60% fill and σ 1.6 (3.0 and 3.4 simulated seconds). Both
-took 15 captures at 60% fill and σ 1.2 and 16 in both 80% profiles.
-Each setting used a single playback. Additional usable words need not
-reduce the number of captures for a particular payload.
+A trace of the 1,008 older-optics bands found 368 binary searches.
+Of these, 64 reached recalibration, 37 reached spatial correction and
+24 reached neighbour correction. The four rankings recovered 304, 27,
+13 and ten bands respectively. Fourteen searches did not yield a
+verified band. One more missing band never reached binary search.
 
-At 60% fill and σ 1.6, aggregate kana CPU time fell by 6.4% under
-standard optics and 9.8% under older optics. For the latter, the
-median fell from 2.701 to 2.381 ms. An unsuccessful retry costs
-extra work. On the 332 older-optics poses that still yielded partial
-reads with no gain, median kana CPU time rose from 2.569 to 2.806 ms.
+Trial 2131 finished one ranking earlier, and trial 2058 verified on
+the spatial ranking. Across the 504 poses Kotlin evaluated 493 rankings,
+down from 495. It examined 303,939 alternatives and prepared 252,142
+independent changes, down from 305,720 and 253,562 respectively.
+These counts cover only the binary search.
 
-Full decode time was similar. Across all 1,584 poses the median CPU
-time for square and kana together changed from 13.357 to 13.056 ms,
-and the 95th percentile from 20.723 to 19.943 ms. The median paired
-ratio was 0.997. Aggregate full decode CPU time fell 0.4% overall and
-rose 1.2% in the subset of 368 narrow captures with unchanged partial
-reads. The warmed comparison reversed reader order on the second run
-and excluded luma loading and test comparisons. Cold starts varied with
-table initialization and whether a pilot search was needed.
+Additional older-optics trials projected the same 504 Android bitmaps
+in their original order, cycling twice in each of the first two sets
+and four times in the third. The generator consumed the frame draw but
+retained the bitmap's frame counter. Each set gained one glyph band.
+Trials 127986 and 152441 exposed misses during development and helped
+set the bounds for widely separated changes. These poses exercise the
+design and do not provide an independent estimate of phone performance.
+
+| Trials | Glyphs | Both glyphs | Polarities in both versions |
+| --- | ---: | ---: | ---: |
+| 96200–97207 | 1962 → 1963 / 2016 | 955 → 956 / 1008 | 2014 / 2016 |
+| 127008–128015 | 1969 → 1970 / 2016 | 961 → 962 / 1008 | 2016 / 2016 |
+| 151000–153015 | 3937 → 3938 / 4032 | 1924 → 1925 / 2016 | 4028 / 4032 |
+
+The 9,168 simulated captures at 320 px comprise 1,120 reference and
+stress cases, the 320 and 640 blur sweeps, 5,040 Android bitmap captures,
+six 256-pose streams and 512 poses with varying fill and blur. They
+yielded 35,636 verified lanes, up from 35,628. K0 was new in trials
+2058, 28529, 52016, 58705, 96572, 127426 and 151067. K1 was new in
+trial 63246. Every verified header and payload matched the sender.
+No prior read was lost. The 1,022 brightness and quantization variants
+above are separate and gained four more glyph bands. Rust and Kotlin
+agreed on all 10,190 masks. All six readers checked the Android
+regression frames. For cross-reader replays, unchanged results could
+be reused when a capture never reached the modified search.
+
+The Android emulator replayed 8,192 bytes sampled every 200 ms from
+time zero. At 60% fill and σ 1.6, both versions verified the transfer in
+15 captures (2.8 simulated seconds) under older and standard optics.
+Both recovered 115 glyph bands and all 120 polarity bands from the
+60 older-optics captures read independently. Both needed 15 captures
+at 60% fill and σ 1.2 and 16 in both 80% profiles. Each setting used
+one simulated playback.
+
+Both readers verified all 24 distinct skip patterns on the older-optics
+playback at the same timestamps. Phases number samples from zero.
+
+| Sampling pattern | Phases | Completion, s |
+| --- | --- | --- |
+| Omit one sample | 0–15 | 2.8–3.2 |
+| Omit every third | 0, 1, 2 | 4.4, 4.4, 4.2 |
+| Omit alternate samples | 0, 1 | 5.8, 6.0 |
+| Keep only every third | 0, 1, 2 | 8.4, 8.6, 8.8 |
+
+Two further Kotlin/JVM checks used the same 60 older-optics captures.
+All 162 scans verified the original metadata and payload without an
+integrity failure. Both versions finished on the same capture in every
+scan. These overlapping windows share one playback.
+
+* At 5 fps, starting a new scan at each sample from 0 through 40 gave
+  41 completions in 15 captures. At 2.5 fps, starts 0–20 gave 16
+  completions in 15 captures and five in 16 captures.
+* Dropping 30 of 60 samples at random in each of 100 schedules gave
+  79 completions in 15 captures and 21 in 16. Mean time was 5.776 s.
+  For schedule `j = 1…100`, seed xorshift32 with
+  `0x15174eb3 XOR (j × 0x9e3779b9 mod 2³²)`. Start with indices 0–59
+  and swap entry `i` with `i + next_u32() mod (60−i)` for `i = 0…29`.
+  Drop the first 30 entries and replay the rest in timestamp order.
+
+A Kotlin/JVM replay of ten other 8,192-byte streams used the 320 px
+reference renderer and independent older-optics poses at 60% fill and
+σ 1.6. For each seed `70700 + 100i`, `i = 0…9`, xorshift32 supplied
+the payload. Sample `n = 0…59` used trial `seed + n` and the automatic
+playback counter at `n/5` seconds. Scans began at samples 0, 7 and 17.
+At 5 fps, 29 scans took 15 captures and one took 16. At 2.5 fps all
+30 took 15 captures. Both versions verified every payload on the same
+capture with the same glyph and polarity counts. Trial 71033 requires
+the spill ranking to consider the pair (64, 164) with suffix (202, 285).
+The replay checks this frame in two of the 2.5 fps scans.
+
+The Kotlin decoder bounds the projected band before testing individual
+tile corners. It rounds and sums each compact sample as it interpolates.
+It evaluates the 16 dot products in four groups of three and two pairs,
+packing each group into a 64-bit integer. The three signed fields have
+21, 21 and 22 bits. Offsets in the lower fields prevent carries between
+the final sums. The tests bound each field from its feature limits and
+the absolute coefficients. Recalibration uses pairs of signed 32-bit
+accumulators. The Kotlin solver shares a table of the 67 binary
+subspaces of a nibble. Each entry tells whether a change is independent
+and, if so, which subspace it produces. Packing syndrome columns in
+two-bit groups lets the solver form any nibble change with two lookups.
+The subspace table adds 4,288 bytes and the grouped columns add 38,144
+bytes, shared across readers. To test both score inequalities in the
+spatial ranking, Kotlin checks the sign of the bitwise OR of the two
+differences. For a positive gap, `k = j` fails this check and `k = b`
+contributes zero. For each complete group of four pivots,
+Kotlin tabulates the effect of eliminating all 16 possible input
+patterns. The 57 groups occupy 29,184 bytes. Incomplete groups retain
+individual pivot operations. The solver projects each syndrome byte
+onto the 26 bits remaining after 230 independent pivots. It collects
+the initial 230 changes first, then resumes in batches of 32 only if
+needed. It retains the current gap bucket and each tile's subspace
+between batches, preserving the order even across ties. Singles and
+pairs share an index so the same suffix lookup covers triples and
+quadruples. A membership filter checks four suffixes together. Each
+64-bit bucket stores bits starting at the sign bit. A left shift by the
+low six bits of a hash places its flag in the sign bit, so a single
+sign check on the combined result can skip four misses. On a possible
+hit, the solver reuses the first matching hash in suffix order. It checks
+all 26 bits on every hit, evaluates triples in order and defers up to
+32 matching quadruples. Only the budget left by triples is available
+for quadruples. Combining the extra moves before reduction saves
+repeated work when reconstructing a candidate. Reverse substitution
+keeps the four 64-bit coefficient words in local variables.
+The reader reuses the projection, index buffers, reserved word and
+two sets of spatial statistics across bands. It allocates the
+neighbour statistics only on the first use of the fourth ranking.
+It bins the tile errors by the five bits of polarity and mask, then
+computes the means from these 32 bins.
+The index allocates a 128 KiB membership filter, 24,896 two-byte
+links and 128 four-byte slots for deferred matches on first use.
+The regular pairs occupy row `j`, column `i` in 192 rows of 128 links.
+For spatial pairs with `192 ≤ i < j < 256`, Kotlin uses row `j−192`,
+column `i−128`. These columns exceed the row index, so no regular pair
+can occupy those slots. The reader also stores the previous winning
+glyph and its clipped lead in each tile's unused zero-difference slot
+to avoid searching the score row again during spatial correction.
+It reuses the next winner during the spill correction.
+
+For full-sized finder windows Kotlin tabulates the largest passing integer
+sum for each brightness level. It checks the boundary with the original
+floating-point comparison. Interior pixels need one integer comparison.
+Clipped windows use the direct mean. Bilinear samples inside the image
+read four adjacent pixels directly. Border samples retain clamping.
+The reader also scores all five pilot blurs in one pass through the samples.
+The dot, field and kana readers rank only the prefix of least confident
+bytes that the erasure schedule can use. They update the original
+syndromes for each newly erased byte. Local field contrast uses only
+the five smallest and five largest brightness levels per neighbourhood.
+Kotlin maintains those ends in ascending order using the raw bits mapped
+to signed integer keys. It preserves the original summation order and
+the distinction between positive and negative zero.
+
+Thread CPU measurements on the Android 14 ARM64 emulator and OpenJDK
+21 cover square detection, header selection and kana reading. They
+exclude setup, loading luma planes and comparing decoded data. Each
+warmed Android run used 24 warm-ups, then alternated ABBA and BAAB by
+pose, with two full decodes per block. The second run reversed the
+starting order. The dedicated comparison of the 15 previously incomplete
+poses used four cycles per run. OpenJDK 21 used two passes over the
+1,584 poses with 96 warm-ups. Its dedicated comparison used 48 warm-ups
+and eight cycles per run.
+
+The table shows CPU per decode after averaging positive paired timings
+within each pose. The last column gives the median ratio of new to
+previous CPU per pose. The 95% bootstrap intervals use 5,000 resamples
+of the poses with seed 43. They do not capture variation between runs
+or devices. All poses counted toward accuracy.
+
+| Runtime and poses | Median CPU, ms | 95th percentile, ms | Paired ratio |
+| --- | ---: | ---: | ---: |
+| Android, older optics | 12.254 → 12.085 | 18.815 → 17.978 | 0.992 (0.968–1.016) |
+| Android, 15 previously incomplete poses | 26.849 → 24.260 | 30.998 → 31.651 | 1.008 (0.928–1.125) |
+| OpenJDK 21, older optics | 8.482 → 8.484 | 12.128 → 12.204 | 1.010 (0.978–1.031) |
+| OpenJDK 21, 15 previously incomplete poses | 10.340 → 9.285 | 12.845 → 12.151 | 0.911 (0.880–0.922) |
+| OpenJDK 21, all poses | 7.212 → 7.289 | 11.672 → 11.718 | 1.025 (1.015–1.034) |
+
+All 1,008 warmed Android timing pairs had positive durations.
+The paired ratios were 0.996 (0.962–1.048) in the first run and
+0.985 (0.963–1.001) in the second. The pooled estimate is consistent
+with a small speedup or slowdown.
+
+In the dedicated Android replay all 120 pairs had positive timings.
+The 95th percentile in that group is the slowest pose. Trial 2058,
+the newly readable pose, averaged 28.471 → 24.260 ms across eight
+pairs. Emulator timing varied with host load and cannot establish
+speed on an older handset.
+
+On OpenJDK 21, the 1,584-pose comparison gave a paired ratio of 1.030
+(1.018–1.038) for the unchanged square decoder and 0.992 (0.987–0.997)
+for kana reading alone. A second comparison shared all unchanged
+decoder code and selected the solver at runtime. With this setup
+the paired ratio for the full read was 1.002 (0.996–1.007) across
+all poses and 0.999 (0.982–1.017) for older optics. For kana alone,
+the ratio on older optics was 1.000 (0.991–1.006).
+
+A separate check isolated the solver starting with saved optical scores.
+It included recalibration, spatial and spill correction as needed, and
+retained early exits. It excluded image sampling and final verification.
+The 392 score sets came from the 368 older-optics and 24 standard-optics
+bands that reached binary search. The smaller set covered 25 difficult
+bands. Each process warmed up on 64 sets, and the second process on
+each runtime reversed the starting order. OpenJDK 21 used three cycles
+per process and ten solves per block for the mixed set. For the difficult
+set Android used three cycles and 20 solves per block, and OpenJDK 21
+used eight cycles and four solves per block.
+
+| Runtime and score sets | Valid pairs | Median CPU per solve, ms | Paired ratio |
+| --- | ---: | ---: | ---: |
+| Android, 25 | 150 / 150 | 4.041 → 3.603 | 0.954 (0.853–1.041) |
+| OpenJDK 21, 25 | 400 / 400 | 1.352 → 1.327 | 1.008 (0.954–1.069) |
+| OpenJDK 21, 392 | 2,352 / 2,352 | 0.084 → 0.087 | 1.013 (1.006–1.020) |
+
+On the mixed set the median paired time increased by 1.3%, while
+summed CPU time fell by 2.1%. These figures weight the slower searches
+differently. The playback comparisons above measure completion on
+scheduled captures.
 
 In the earlier sender comparison, encoding and drawing a 320 px frame
 after warm-up took 4.67 → 2.82 ms of median CPU time across 600 pairs.
@@ -1586,6 +2060,12 @@ lens distortion and the beacon of one frame. `simulate` holds the receiving phon
 * Regenerate with `cargo run -p iroha_petal --example gen_fixtures -- fixtures/petal/petal_stream_v6.json` and
   `cargo run --release -p iroha_petal --example gen_captures -- fixtures/petal/petal_captures_v6.json`; `cargo test -p iroha_petal`
   fails if the files and the reference drift apart.
+* The four `fixtures/petal/narrow_320_*.y` files are raw 640 × 480
+  row-major luma planes, one unsigned byte per pixel. Section 8 lists
+  the source streams, frames and expected corrections. Two Android
+  planes preserve `PetalCanvasRenderer` bitmaps projected through the
+  simulator. Only the two reference-renderer planes can be recreated
+  directly by the Rust qualification tests.
 
 Implementations: Rust (`crates/iroha_petal`, `iroha offline petal`), Swift (`IrohaSwift`), Kotlin/Java (`kotlin/core-jvm`,
 `kotlin/client-android`), JavaScript (`javascript/iroha_js`), Python (`python/iroha_petal`), C# (`csharp`).
@@ -1603,9 +2083,11 @@ Implementations: Rust (`crates/iroha_petal`, `iroha offline petal`), Swift (`Iro
   match the check for its tag, counter and lane. Each additional trial is another chance
   for a spurious match. Limit turn trials to five core, five extended, three
   directionally corrected and one conditional light spill attempt. Limit
-  polarity to six ordinary and three refitted
-  attempts, and glyphs to five ordinary and four soft attempts. The soft attempts
-  test only the verified polarity counter. Never relax the final payload check.
+  each polarity read to six ordinary and three refitted attempts. Each
+  ordinary glyph read gets five attempts. Each weighted glyph word gets
+  up to four erasure trials. The narrow read can also check one binary
+  solution per band. Both weighted and binary attempts require the exact
+  verified polarity counter. Never relax the final payload check.
 * The payload CRC-32C and the Reed–Solomon codes detect corruption, not forgery. A screen in front of the camera can always show
   garbage or a different stream; the application must authenticate the payload (KAGEMUSHA messages carry their own proofs and
   signatures) and must not treat a completed Petal stream as authentic.

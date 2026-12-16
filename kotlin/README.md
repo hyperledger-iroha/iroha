@@ -916,8 +916,9 @@ its codeword checks out. Each petal is judged by its brightness against a
 two-means threshold of its sector and colour. For unread sectors the decoder
 searches the pose for radial lens distortion (`PetalDecodedFrame.pose.distortion`).
 It compares two ways to compensate for uneven light and blur. One rescales
-each petal by the darkest and brightest petals within 32 units. The other
-subtracts estimated light from neighbours within 16 units. Only the more
+each petal using the five darkest and five brightest levels within 32 units.
+It keeps these two groups in order and skips sorting the middle values.
+The other subtracts estimated light from neighbours within 16 units. Only the more
 uniformly separated result gets a second Reed–Solomon search per sector,
 including when captures are averaged. The decoder computes four Reed–Solomon
 syndromes together and delays ranking field bytes until the first attempt
@@ -971,18 +972,36 @@ subtraction on that sector's saved samples. If score margins are consistent,
 it retries Reed–Solomon once with one low-confidence byte erased per four
 available parity bytes. Every attempt requires the field-bound CRC-32C.
 The band reader (`PetalKana.readKana`) extends the square's pose to place
-every tile. At 5–7.5 camera pixels per glyph it first tries a 6 × 6 grid with
-integer weights. Comparing brightness across tiles of the same polarity
-retains information about strokes even after blur. If the glyph word passes
-the uncertainty check but fails error correction, the reader estimates local
-brightness and spill from neighbouring strokes. If that retry also fails
-within the uncertainty limit, the reader estimates how blur varies across the
-band and rescores only glyphs with confidence below 0.9. Both retries reuse
-the same pixels. Both words must verify for the same frame. Otherwise the
-reader searches near each pilot and fits an affine correction to the measured
-offsets. The pilots also determine the blur of the glyph templates and the
-levels that tell light tiles from dark ones. The reader scores eight katakana
-templates together, preserving each sum's sample order.
+every tile. At 5–7.5 camera pixels per glyph it first tries a 6 × 6 grid
+with integer weights. Comparing brightness across tiles of the same polarity
+retains information about strokes even after blur. The reader can reuse
+these samples to estimate local brightness, spill from nearby strokes and
+varying blur. The reader uses Reed–Solomon parity to search for likely glyph
+changes. When optical scores are close, the reader uses the tile's verified
+colour to order alternatives. If no match fits the image, the reader can
+recalibrate the scores and correct for contrast across the band. It then
+ranks changes using pairs of plausible glyphs that differ by the same bits.
+The last ranking estimates light spread from nearby tiles. It tries
+alternatives earlier on weak tiles surrounded by the same colour. It also
+checks for two nearly tied alternatives when the tiles on both sides are
+light. When several combinations of three or four changes fit the remaining
+parity bits, the reader uses the image scores to choose among up to 32
+matches per ranking. It checks all 33 parity bytes and the frame-bound CRC
+on one selected word. The Android reader evaluates two or three signed dot
+products per 64-bit multiply and reuses syndrome calculations across
+erasure trials.
+It allocates the binary solver only when needed. After eliminating 230
+pivots, the solver collects extra changes in batches of 32, stopping on a
+direct match. It uses a lookup table to compute the remaining 26 parity bits
+for each candidate. A shared index lets it check up to four changes outside
+the basis without repeating elimination. Each ranking checks a different
+range of pairs. The spatial pass uses otherwise empty slots in the index
+for pairs farther down the list, keeping its memory limit unchanged.
+Both words must verify for the same frame.
+Otherwise the reader searches near each pilot and fits an affine correction
+to the measured offsets. The pilots also determine the blur of the glyph
+templates and the levels that tell light tiles from dark ones. The reader
+scores eight katakana templates together, preserving each sum's sample order.
 It checks the sample grid's bounds once for tiles entirely inside the
 image. Border tiles retain per-sample clamping. The decoder reuses the
 trial buffers and ranks bytes only when a trial needs erasures.

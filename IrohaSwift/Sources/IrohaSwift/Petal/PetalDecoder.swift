@@ -18,8 +18,9 @@ public struct PetalDecodeOptions: Equatable, Sendable {
 public struct PetalLaneResult: Equatable, Sendable {
     /// Lane data bytes (header and atoms, or the beacon).
     public let data: [UInt8]
-    /// Byte positions the Reed–Solomon decoder rewrote (erased bytes plus
-    /// unflagged errors).
+    /// Byte positions rewritten by error and erasure correction. For a
+    /// binary glyph solve this counts the distinct bytes changed from
+    /// the optical predictions, with zero byte erasures.
     public let corrected: Int
     /// Bytes that were passed to the Reed–Solomon decoder as erasures.
     public let erasures: Int

@@ -5,9 +5,12 @@ use super::*;
 use weights::{OPTICAL, PROFILES};
 
 pub(super) const INPUTS: usize = 135;
+// Complete a moderately uncertain optical word for the bit solver.
+// WeightedWord::decode still skips byte trials above 48.
+const OPTICAL_LIMIT: f64 = 52.0;
 type Patch = [i32; 9];
 
-fn position(index: usize) -> (i32, i32) {
+pub(super) fn position(index: usize) -> (i32, i32) {
     let tile = kana_tiles()[index];
     (i32::from(tile.column) - 17, 2 * i32::from(tile.row) - 9)
 }
@@ -164,6 +167,32 @@ impl Model {
     }
 }
 
+/// Use exactly the same rounded optical projection for offline calibration.
+pub(super) fn project(
+    s: usize,
+    mask: u8,
+    features: [i32; INPUTS],
+    adjacent: [Option<u8>; 4],
+) -> Scores {
+    let rows = &OPTICAL[s];
+    let mut scores = rows[INPUTS + 4 + 4 * GLYPH_COUNT].map(i32::from);
+    masked(&mut scores, mask, &rows[INPUTS..]);
+    for (j, guess) in adjacent.into_iter().enumerate() {
+        if let Some(g) = guess {
+            let sign = if mask & (1 << j) == 0 { -1 } else { 1 };
+            accumulate(
+                &mut scores,
+                sign,
+                &rows[INPUTS + 4 + GLYPH_COUNT * j + usize::from(g)],
+            );
+        }
+    }
+    for (v, w) in features.into_iter().zip(rows) {
+        accumulate(&mut scores, v, w);
+    }
+    scores
+}
+
 pub(super) fn retry(
     band: u8,
     tiles: &[Option<Tile>],
@@ -177,27 +206,11 @@ pub(super) fn retry(
     let model = Model::new(band, tiles, signs, means, masks, |i| glyph_at(refined, i));
     let rescore = |i: usize, tile: &Tile| {
         let s = usize::from(verified_light(signs, i));
-        let rows = &OPTICAL[s];
         let (features, adjacent) = model.inputs(data[i], tile, s);
-        let mut scores = rows[INPUTS + 4 + 4 * GLYPH_COUNT].map(i32::from);
-        masked(&mut scores, masks[i], &rows[INPUTS..]);
-        for (j, guess) in adjacent.into_iter().enumerate() {
-            if let Some(g) = guess {
-                let sign = if masks[i] & (1 << j) == 0 { -1 } else { 1 };
-                accumulate(
-                    &mut scores,
-                    sign,
-                    &rows[INPUTS + 4 + GLYPH_COUNT * j + usize::from(g)],
-                );
-            }
-        }
-        for (v, w) in features.into_iter().zip(rows) {
-            accumulate(&mut scores, v, w);
-        }
-        scores
+        project(s, masks[i], features, adjacent)
     };
     let mut rows = vec![[0; GLYPH_COUNT]; KANA_DATA_TILES];
-    let word = weighted_word(|i| {
+    let word = predict_word(OPTICAL_LIMIT, |i| {
         let tile = tiles[i].as_ref()?;
         if probabilities[i] >= 0.9 {
             return Some((glyph_at(refined, i), probabilities[i]));
@@ -213,7 +226,11 @@ pub(super) fn retry(
                 rows[i] = rescore(i, tile);
             }
         }
-        binary::recover(&rows, lane, header)
+        binary::recover(&mut rows, lane, header, |i| {
+            tiles[i]
+                .as_ref()
+                .map(|_| (verified_light(signs, i), masks[i]))
+        })
     })
 }
 

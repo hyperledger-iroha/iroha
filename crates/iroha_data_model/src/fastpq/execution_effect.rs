@@ -271,16 +271,18 @@ fn canonical_effect_digest<T: norito::NoritoSerialize>(
 /// second-pass checks, so its digest is the hash of the domain followed by that one frame.
 /// Under a codec meter (decode limits or bounded encode work), and on any buffered encoding
 /// refusal, the stream itself runs and reports the original error in its original order.
-/// The 1 KiB staging size sets no limit on an effect or context.
+/// The optional length comes only from a complete scratch frame at an unmetered
+/// root. The 1 KiB staging size sets no limit on an effect or context.
 fn immutable_effect_digest<T: norito::NoritoSerialize>(
     domain: &[u8],
     value: &T,
-) -> Result<Hash, norito::Error> {
+) -> Result<(Hash, Option<usize>), norito::Error> {
     let mut frame = [0; 1024];
     if let Ok(Some(used)) = norito::core::try_canonical_frame_into_scratch(value, &mut frame) {
-        return Ok(Hash::new_from_chunks(&[domain, &frame[..used]]));
+        let hash = Hash::new_from_chunks(&[domain, &frame[..used]]);
+        return Ok((hash, norito::core::unmetered_encode_root().then_some(used)));
     }
-    canonical_effect_digest(domain, value)
+    canonical_effect_digest(domain, value).map(|hash| (hash, None))
 }
 
 #[cfg(test)]

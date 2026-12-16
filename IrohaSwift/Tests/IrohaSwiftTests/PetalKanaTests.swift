@@ -491,12 +491,27 @@ final class PetalKanaTests: XCTestCase {
 
     func testCompactReadRecoversBothBandsFromBlurred320PixelCardAt480p() throws {
         // 60% fill at 259°, sigma 1.6 px. The pilot search alone reads only the polarity lanes.
-        let pixels = try Data(contentsOf: Support.fixtureURL("narrow_320_480p.y"))
+        try checkCompactRead("narrow_320_480p.y", frameNumber: 41_881, corrected: [0, 10, 0, 8], erasures: [0, 7, 0, 7])
+    }
+
+    func testCompactReadRecoversBothBandsFromBlurredAndroidCard() throws {
+        // The Android ARGB render under simulated blur needs the final spill ranking for K1.
+        try checkCompactRead("narrow_320_android.y", frameNumber: 15_447, corrected: [0, 20, 2, 41], erasures: [0, 0, 0, 0])
+    }
+
+    func testCompactReadRecoversK0WithTheSpatialPairWindow() throws {
+        try checkCompactRead("narrow_320_spatial.y", frameNumber: 44_150, corrected: [0, 34, 0, 16], erasures: [0, 0, 0, 7])
+    }
+
+    private func checkCompactRead(
+        _ fixture: String, frameNumber: UInt16, corrected: [Int], erasures: [Int]
+    ) throws {
+        let pixels = try Data(contentsOf: Support.fixtureURL(fixture))
         let image = try PetalLuma(width: 640, height: 480, pixels: Array(pixels))
         let frame = try PetalDecoder.decode(image)
         let payload = (0..<900).map { UInt8(truncatingIfNeeded: (UInt32($0) &* 2_654_435_761) >> 11) }
         let stream = try PetalStreamEncoder(payload: payload, kind: 2)
-        let header = PetalLaneHeader(tag: stream.meta.tag, frame: 41_881)
+        let header = PetalLaneHeader(tag: stream.meta.tag, frame: frameNumber)
         let truth = stream.laneData(frame: header.frame)
         let next = PetalLaneHeader(tag: header.tag, frame: header.frame &+ 1)
         let lanes = PetalKana.readKana(image, frame: frame, header: next)
@@ -504,8 +519,8 @@ final class PetalKanaTests: XCTestCase {
             let result = try XCTUnwrap(lanes[lane.rawValue])
             XCTAssertEqual(result.header, header)
             XCTAssertEqual(result.result.data, truth.kana(lane))
-            XCTAssertEqual(result.result.corrected, [0, 10, 0, 8][lane.rawValue])
-            XCTAssertEqual(result.result.erasures, lane.isGlyph ? 7 : 0)
+            XCTAssertEqual(result.result.corrected, corrected[lane.rawValue])
+            XCTAssertEqual(result.result.erasures, erasures[lane.rawValue])
         }
         let skipped = PetalKana.readKana(image, frame: frame, header: header, skip: [true, false])
         XCTAssertNil(skipped[0])
@@ -550,6 +565,341 @@ final class PetalKanaTests: XCTestCase {
             XCTAssertEqual(result.result.corrected, [0, 24, 0, 19][lane.rawValue])
             XCTAssertEqual(result.result.erasures, [0, 15, 0, 7][lane.rawValue])
         }
+    }
+
+    func testOpticalChoicesRecoverDimAndQuantizedGlyphsForTheVerifiedFrame() throws {
+        let pixels = try Data(contentsOf: Support.fixtureURL("narrow_320_legacy.y"))
+        let stream = try PetalStreamEncoder(payload: Support.payload(15_411, seed: 20_261_215), kind: 2)
+        let header = PetalLaneHeader(tag: stream.meta.tag, frame: 36_937)
+        let truth = stream.laneData(frame: header.frame)
+        let adjacent = PetalLaneHeader(tag: header.tag, frame: header.frame &- 1)
+        let wrong = PetalLaneHeader(tag: header.tag, frame: header.frame &+ 2)
+        let variants: [(Int, Int, [Int?])] = [
+            (1, 80, [0, 23, 0, 19]),
+            (14, 100, [0, 19, 0, 23]),
+            (16, 100, [0, 20, 0, 25]),
+            (18, 100, [0, 19, 0, 27]),
+            (18, 95, [0, 22, 0, 30]),
+            (13, 91, [0, 34, 0, 31]),
+            (9, 81, [0, 23, 0, 30]),
+            (10, 79, [0, 26, 0, 27]),
+            (19, 100, [0, 43, 0, 34]),
+            (15, 79, [0, 38, 0, 39]),
+            (19, 95, [0, 41, 0, 32]),
+            (18, 90, [0, 23, 0, 26]),
+            (19, 98, [0, 44, 0, 32]),
+            (19, 91, [0, 44, 0, 30]),
+            (17, 78, [0, 30, 0, 33]),
+            (15, 77, [0, 28, 0, 39]),
+            (19, 86, [0, nil, 0, 38])
+        ]
+        func check(_ plane: [UInt8], corrected: [Int?]) throws {
+            let image = try PetalLuma(width: 640, height: 480, pixels: plane)
+            let frame = try PetalDecoder.decode(image)
+            let lanes = PetalKana.readKana(image, frame: frame, header: adjacent)
+            for lane in PetalKanaLane.allCases {
+                guard let count = corrected[lane.rawValue] else {
+                    XCTAssertNil(lanes[lane.rawValue])
+                    continue
+                }
+                let result = try XCTUnwrap(lanes[lane.rawValue])
+                XCTAssertEqual(result.header, header)
+                XCTAssertEqual(result.result.data, truth.kana(lane))
+                XCTAssertEqual(result.result.corrected, count)
+                XCTAssertEqual(result.result.erasures, 0)
+            }
+            XCTAssertTrue(PetalKana.readKana(image, frame: frame, header: wrong).allSatisfy { $0 == nil })
+        }
+        for (quantum, percent, corrected) in variants {
+            let plane = pixels.map { UInt8(Int($0) / quantum * quantum * percent / 100) }
+            try check(plane, corrected: corrected)
+        }
+        // Coarse rounding should preserve K0 while leaving K1 absent.
+        let rounded = pixels.map { UInt8(((Int($0) + 12) / 25 * 25 * 82 + 50) / 100) }
+        try check(rounded, corrected: [0, 35, 0, nil])
+    }
+
+    func testOpticalCalibrationRoundsSignedTiesTowardPositiveInfinity() {
+        var row = SIMD16<Int32>.zero
+        row[0] = -128
+        let dark = PetalKana.recalibrate(row, light: false)
+        let light = PetalKana.recalibrate(row, light: true)
+        XCTAssertEqual(dark[0], 3068)
+        XCTAssertEqual(dark[1], -3713)
+        XCTAssertEqual(light[0], 1770)
+        XCTAssertEqual(light[1], 2496)
+    }
+
+    func testNeighbourCorrectionClipsBothPolaritiesAndSkipsMissingTiles() {
+        // Glyph 0 wins the first tie. The residuals for glyph 1 after
+        // clipping are 3072, -3072, -1, 77, -5. The last row is absent.
+        let values: [Int32] = [8192, -18242, -8535, -14092, -8539, 7777]
+        var rows = values.map { value in
+            var row = SIMD16<Int32>.zero
+            row[0] = 8192
+            row[1] = value
+            return row
+        }
+        let absent = rows[5]
+        PetalKana.adjustNeighbours(&rows, read: [true, true, true, true, true, false],
+                                   signs: [0x50], masks: [0, 3, 0, 1, 4, 15])
+        XCTAssertEqual(rows.map { $0[1] }, [3084, -10985, -13643, -9846, -9826, 7777])
+        XCTAssertEqual(rows[5], absent)
+    }
+
+    func testGlyphScaleUsesTheOpticalMarginAndVerifiedNeighbourhood() {
+        var row = SIMD16<Int32>.zero
+        row[3] = 4095
+        row[8] = 3072
+        func scale(_ pass: Int, _ light: Bool, _ mask: UInt8) -> Int {
+            PetalKana.glyphPeak(row, pass: pass, light: light, mask: mask).scale
+        }
+        XCTAssertEqual(scale(0, true, 0), 61)
+        XCTAssertEqual(scale(0, false, 15), 67)
+        XCTAssertEqual(scale(1, true, 15), 64)
+        row[8] = 3071
+        XCTAssertEqual(scale(0, true, 0), 64)
+        row[8] = 4095
+        XCTAssertEqual(scale(0, false, 0), 64)
+        XCTAssertEqual(PetalKana.glyphPeak(row, pass: 0, light: false, mask: 0).best, 3)
+        for i in 0..<11 where row[i] == 0 { row[i] = 1 }
+        XCTAssertEqual(scale(3, true, 15), 64)
+        row[11] = 1
+        XCTAssertEqual(scale(3, true, 15), 40)
+        XCTAssertEqual(scale(3, false, 0), 40)
+        XCTAssertEqual(scale(3, false, 1), 64)
+        XCTAssertEqual(scale(3, true, 14), 64)
+        XCTAssertEqual(scale(2, true, 15), 64)
+        row[3] = 4096
+        XCTAssertEqual(scale(3, true, 15), 64)
+    }
+
+    func testSpillScaleChecksBothHorizontalNeighboursAndTheThirdScore() {
+        var row = SIMD16<Int32>.zero
+        row[3] = 5119
+        row[6] = 5088
+        row[13] = 6143
+        func scale(_ pass: Int, _ light: Bool, _ mask: UInt8) -> Int {
+            PetalKana.glyphPeak(row, pass: pass, light: light, mask: mask).scale
+        }
+        XCTAssertEqual(scale(3, false, 3), 48) // Lead 1024, third place trails by 31.
+        XCTAssertEqual(scale(3, true, 15), 48)
+        XCTAssertEqual(scale(3, true, 14), 64)
+        XCTAssertEqual(scale(3, false, 13), 64)
+        for pass in 0..<3 { XCTAssertEqual(scale(pass, false, 3), 64) }
+        row[6] = 5087
+        XCTAssertEqual(scale(3, false, 3), 64)
+        row[6] = 5119
+        XCTAssertEqual(scale(3, false, 3), 48)
+        row[13] = 6142
+        XCTAssertEqual(scale(3, false, 3), 64)
+        row[13] = 6144
+        XCTAssertEqual(scale(3, false, 3), 64)
+        row = .init(repeating: 1)
+        row[3] = 2560
+        row[6] = 2560
+        row[13] = 4095
+        XCTAssertEqual(scale(3, true, 15), 40) // Uniform light takes precedence.
+        XCTAssertEqual(scale(3, false, 15), 48) // Lead 1535.
+        row[13] = 4096
+        XCTAssertEqual(scale(3, false, 15), 64)
+    }
+
+    func testSpatialGapRanksXorPairsWithoutMovingTiesOrCrossingTheCutoff() {
+        // The change from 5 to 12 maps 7 to 14 and 6 to 15.
+        var row = SIMD16<Int32>(repeating: -9000)
+        row[5] = 1000
+        row[12] = 700
+        func rank() -> Int {
+            PetalKana.spatialGap(row, best: 5, glyph: 12, gap: Int(row[5] - row[12]))
+        }
+        row[7] = 955
+        row[14] = 600
+        XCTAssertEqual(rank(), 313) // A gain of -55 truncates toward zero.
+        row[7] = 900
+        row[14] = 725
+        XCTAssertEqual(rank(), 300) // Both members beat the candidate.
+        row[14] = 655
+        XCTAssertEqual(rank(), 287)
+        row[6] = 910
+        row[15] = 600
+        XCTAssertEqual(rank(), 287) // The second pair has stronger support.
+        row[6] = 955
+        XCTAssertEqual(rank(), 313) // Equal magnitudes favor the lower index.
+        row[7] = 1000
+        row[14] = -9000
+        XCTAssertEqual(rank(), 380) // The maximum adjustment is 80.
+        row[12] = -5143
+        XCTAssertEqual(rank(), 6143)
+        row[12] = 1000
+        XCTAssertEqual(rank(), 0)
+        row[7] = 999
+        row[14] = 999
+        row[12] = 999
+        XCTAssertEqual(rank(), 1)
+    }
+
+    func testRankingCostReservesTheFirstExpensiveMatch() throws {
+        let lane = PetalKanaLane.k0
+        let header = PetalLaneHeader(tag: 4, frame: 0)
+        let data = try PetalKana.kanaData(header, lane: lane, atoms: [UInt8](repeating: 0, count: lane.dataLength - 4))
+        let word = try PetalKana.encodeKanaLane(lane, data: data)
+        let read = [Bool](repeating: true, count: PetalKana.dataTiles)
+        let signs = [UInt8](repeating: 255, count: PetalKanaLane.p0.wordLength)
+        let masks = PetalKana.neighbourMasks(band: lane.band, signs: signs)
+        func corrections(parity: Int, firstGap: Int32) throws -> Int {
+            var rows = [SIMD16<Int32>](repeating: .zero, count: read.count)
+            var count = 0
+            for (i, byte) in word.enumerated() {
+                let high = Int(byte >> 4)
+                rows[2 * i][high] = 262144
+                rows[2 * i + 1][Int(byte & 15)] = 262144
+                if count < 16 && high >= 2 && high % 2 == parity {
+                    rows[2 * i][high ^ 1] = 262144 + (count == 0 ? firstGap : 4096)
+                    count += 1
+                }
+            }
+            XCTAssertEqual(count, 16)
+            let result = try XCTUnwrap(PetalKana.resolveGlyphs(lane, header: header, scores: rows, read: read, signs: signs, masks: masks))
+            XCTAssertEqual(result.result.data, data)
+            return result.result.corrected
+        }
+        // At 65536 the recalibrated ranking fixes all sixteen even
+        // guesses. With odd glyphs only the reserved match succeeds.
+        XCTAssertEqual(try corrections(parity: 0, firstGap: 4095), 16)
+        XCTAssertEqual(try corrections(parity: 0, firstGap: 4096), 0)
+        XCTAssertEqual(try corrections(parity: 1, firstGap: 4096), 16)
+    }
+
+    func testQuadWindowsFitTheOpticalPairBudgetInEveryRanking() {
+        for pass in 0..<4 {
+            var links = 0
+            for j in 1..<383 {
+                let window = PetalKana.quadWindow(pass: pass, j: j)
+                let expected = (0..<j).filter { i in
+                    switch pass {
+                    case 0: return i < 96 && j < 192
+                    case 2: return (i < 104 && j < 160) || (i < 16 && j < 192) || (i >= 192 && j < 256)
+                    case 3: return (i < 128 && j < 152) || (i < 80 && j < 176) || (i < 40 && j < 192)
+                    default: return (i < 128 && j < 160) || (i < 48 && j < 192)
+                    }
+                }
+                XCTAssertEqual(Array(window), expected)
+                if !window.isEmpty { XCTAssertLessThan(j, 256) }
+                links += window.count
+                // The smallest possible list has k = j + 1 and l = j + 2.
+                let count = j + 3
+                XCTAssertLessThanOrEqual(links, min(count * (count - 1) / 2, 13_776))
+            }
+            XCTAssertEqual(links, [13_776, 13_760, 13_708, 13_760][pass])
+        }
+    }
+
+    func testAmbiguousResidualChecksOnlyTheFirstPlausibleMatch() throws {
+        let lane = PetalKanaLane.k0
+        let header = PetalLaneHeader(tag: 4, frame: 0)
+        let data = try PetalKana.kanaData(header, lane: lane, atoms: [UInt8](repeating: 0, count: lane.dataLength - 4))
+        let word = try PetalKana.encodeKanaLane(lane, data: data)
+        // Synthetic ranks have no optical context. Preserve their exact order.
+        let read = [Bool](repeating: false, count: PetalKana.dataTiles)
+        let signs = [UInt8](repeating: 0, count: PetalKanaLane.p0.wordLength)
+        let masks = PetalKana.neighbourMasks(band: lane.band, signs: signs)
+        func attempt(_ stride: Int, _ extras: [Int], scale: Int32 = 1) -> PetalKanaResult? {
+            // Independent bit changes ranked by a permutation of the 298 nibbles.
+            func bit(_ rank: Int) -> Int { rank * stride % (4 * read.count) }
+            var hard = word.flatMap { [Int($0 >> 4), Int($0 & 15)] }
+            for index in extras {
+                let p = bit(230 + index)
+                hard[p / 4] ^= 1 << (p % 4)
+            }
+            var rows = [SIMD16<Int32>](repeating: .init(repeating: 8192 - 743 * scale), count: read.count)
+            for i in hard.indices { rows[i][hard[i]] = 8192 }
+            for rank in 0..<742 {
+                let p = bit(rank)
+                let other = hard[p / 4] ^ (1 << (p % 4))
+                rows[p / 4][other] = 8192 - Int32(rank + 1) * scale
+            }
+            return PetalKana.resolveGlyphs(lane, header: header, scores: rows, read: read, signs: signs, masks: masks)
+        }
+        // Equal residuals for two triples, two quads, and a triple and quad.
+        // A cheap first match spends the only verification. With expensive
+        // combined changes the second word can win on optical cost instead.
+        for (stride, first, second) in [
+            (37, [3, 9, 418], [1, 10, 290]),
+            (3, [27, 100, 102, 511], [30, 34, 102, 511]),
+            (37, [0, 319, 511], [1, 72, 78, 376])
+        ] {
+            let early = try XCTUnwrap(attempt(stride, first))
+            XCTAssertEqual(early.result.data, data)
+            XCTAssertEqual(early.result.corrected, first.count)
+            XCTAssertNil(attempt(stride, second))
+            let late = try XCTUnwrap(attempt(stride, second, scale: 8))
+            XCTAssertEqual(late.result.data, data)
+            XCTAssertEqual(late.result.corrected, second.count)
+        }
+        // These changes share a residual. Counting triples, optical match
+        // 33 becomes match 32 after recalibration. The next pair is outside
+        // both other windows and never fits the 32-match budget.
+        XCTAssertEqual(attempt(3, [40, 116, 251, 435], scale: 8)?.result.data, data)
+        XCTAssertEqual(attempt(3, [64, 114, 263, 490], scale: 8)?.result.data, data)
+        XCTAssertNil(attempt(3, [126, 127, 268, 333], scale: 8))
+    }
+
+    func testOpticalSolutionRequiresTheLastParityByteAndExactHeader() throws {
+        let stream = try PetalStreamEncoder(payload: Support.payload(15_411, seed: 20_261_215), kind: 2)
+        let header = PetalLaneHeader(tag: stream.meta.tag, frame: 36_937)
+        let data = stream.laneData(frame: header.frame).kana(.k0)
+        let lane = PetalKanaLane.k0
+        let mask = lane.whitening
+        func scores(_ word: [UInt8]) -> [SIMD16<Int32>] {
+            var rows = [SIMD16<Int32>](repeating: .zero, count: PetalKana.dataTiles)
+            for (i, byte) in word.enumerated() {
+                let glyphs = Int(byte ^ mask[i])
+                rows[2 * i][glyphs >> 4] = 6144
+                rows[2 * i + 1][glyphs & 15] = 6144
+            }
+            return rows
+        }
+        let signs = try PetalKana.encodeKanaLane(.p0, data: stream.laneData(frame: header.frame).kana(.p0))
+        let masks = PetalKana.neighbourMasks(band: lane.band, signs: signs)
+        var read = [Bool](repeating: true, count: PetalKana.dataTiles)
+        let word = try lane.codec.encode(data)
+        var rows = scores(word)
+        // Two unread nibbles of one nonzero byte count as one change.
+        let i = try XCTUnwrap(word.indices.first { word[$0] != mask[$0] })
+        rows[2 * i] = .zero
+        rows[2 * i + 1] = .zero
+        read[2 * i] = false
+        read[2 * i + 1] = false
+        let recovered = try XCTUnwrap(PetalKana.resolveGlyphs(lane, header: header, scores: rows, read: read, signs: signs, masks: masks))
+        XCTAssertEqual(recovered.result.data, data)
+        XCTAssertEqual(recovered.result.corrected, 1)
+        let wrong = PetalLaneHeader(tag: header.tag, frame: header.frame &+ 1)
+        XCTAssertNil(PetalKana.resolveGlyphs(lane, header: wrong, scores: rows, read: read, signs: signs, masks: masks))
+
+        // Construct a valid CRC and 32 zero syndromes, with a nonzero 33rd.
+        read[2 * i] = true
+        read[2 * i + 1] = true
+        let partial = try PetalReedSolomon(parityLength: 32).encode(data + [word[data.count] ^ 1])
+        XCTAssertNil(PetalKana.resolveGlyphs(lane, header: header, scores: scores(partial), read: read, signs: signs, masks: masks))
+
+        // Offering just the differences between the two words makes the
+        // pivots dependent, even though the hard word itself is valid.
+        rows = scores(word)
+        for (tile, alternative) in scores(partial).enumerated() {
+            for g in 0..<16 where alternative[g] > 0 && rows[tile][g] == 0 {
+                rows[tile][g] = 1
+            }
+        }
+        XCTAssertNil(PetalKana.resolveGlyphs(lane, header: header, scores: rows, read: read, signs: signs, masks: masks))
+
+        // The only valid alternative must be strictly inside the score gap.
+        rows = scores(word)
+        let other = Int((word[0] ^ mask[0]) >> 4) ^ 1
+        rows[0][other] = 12288
+        XCTAssertNil(PetalKana.resolveGlyphs(lane, header: header, scores: rows, read: read, signs: signs, masks: masks))
+        rows[0][other] = 12287
+        XCTAssertEqual(PetalKana.resolveGlyphs(lane, header: header, scores: rows, read: read, signs: signs, masks: masks)?.result.data, data)
     }
 
     func testStrongBlurRetryReadsBothSmallGlyphBandsUnderPolarityFrame() throws {

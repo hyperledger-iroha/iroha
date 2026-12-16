@@ -25,11 +25,13 @@ TABLES = (
     ("REFINED", 161, 16, "refined", "Refined"),
     ("OPTICAL", 204, 16, "optical", "Optical"),
     ("PROFILES", 20, 9, "profiles", "Profiles"),
+    ("RECALIBRATED", 17, 16, "recalibrated", "Recalibrated"),
+    ("EXPECTED", 16, 16, "expected", "Expected"),
 )
 
 
 def coefficients(log: Path | None) -> list[str]:
-    """Validate both polarities and the signed score bounds at all three stages."""
+    """Validate both polarities and the signed score bounds at every stage."""
     prefix = "KANA " if log else "        "
     source = log if log else ROOT / RUST
     matches = re.findall(rf"^{prefix}\[([0-9, -]+)\],?$", source.read_text(), re.MULTILINE)
@@ -54,14 +56,26 @@ def coefficients(log: Path | None) -> list[str]:
                 raise ValueError("the glyph score difference can overflow")
     # The 3 × 3 residuals are clipped at 512. A pooled 2 × 2 sum
     # and its rounded product with a factor in [-32,32]/32 are at most 1020.
-    for start in (404, 608):
+    for side, start in enumerate((404, 608)):
+        limits = []
         for column in zip(*rows[start : start + 204], strict=True):
             bound = 255 * sum(map(abs, column[:36])) + 512 * sum(map(abs, column[36:45]))
             bound += 1020 * sum(map(abs, column[45:135]))
             bound += sum(map(abs, column[135:]))
             if 2 * bound > 2**31 - 1:
                 raise ValueError("the optical score difference can overflow")
-    if any(abs(v) > 2048 for row in rows[812:] for v in row):
+            limits.append(bound)
+        # Each recalibrated score uses all 16 optical scores, followed
+        # by a rounded shift and a separate intercept.
+        offset = 852 + 17 * side
+        for column in zip(*rows[offset : offset + 17], strict=True):
+            # Cover both the rounded dot product and Android's packed
+            # accumulator, which also includes the signed intercept.
+            total = 128 + 256 * abs(column[-1])
+            total += sum(n * abs(w) for n, w in zip(limits, column[:-1], strict=True))
+            if total > 2**31 - 1:
+                raise ValueError("the recalibrated score can overflow")
+    if any(abs(v) > 2048 for row in rows[812:852] for v in row):
         raise ValueError("a residual profile exceeds its fixed-point bound")
     return [", ".join(map(str, row)) for row in rows]
 
@@ -104,7 +118,7 @@ def sources(rows: list[str]) -> dict[Path, str]:
             part = rows[start : start + size]
             rs.extend(["    [", *(f"        [{row}]," for row in part), "    ],"])
             if not profiles:
-                kt_key = f"REFINED_{name}" if key == "REFINED" else name
+                kt_key = name if key in ("WEIGHTS", "OPTICAL") else f"{key}_{name}"
                 kt.extend(["    @JvmField", f"    val {kt_key} = intArrayOf("])
             kt.extend(f"        {row}," for row in part)
             if not profiles or name == "LIGHT":

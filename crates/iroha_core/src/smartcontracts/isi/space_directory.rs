@@ -84,7 +84,6 @@ impl Execute for ExpireSpaceDirectoryManifest {
                 uaid,
                 dataspace,
                 self.expired_epoch,
-                &state_transaction.nexus.lane_config,
                 state_transaction.axt_current_slot(),
             )?;
         state_transaction.refresh_axt_policies_from_directory();

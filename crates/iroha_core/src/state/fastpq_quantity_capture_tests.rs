@@ -437,7 +437,9 @@ fn actual_signed_interleaving_keeps_scoped_lifecycle_and_complete_order_without_
         )
         .unwrap();
     block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let before = REUSED_EFFECT_FRAMES.get();
     block.execute_ordinary_output_plan(&source, None).unwrap();
+    assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 4);
     assert_eq!(
         block.world.assets.get(&alice).unwrap().as_ref(),
         &Quantity::from(11_u32)
@@ -525,8 +527,10 @@ fn singleton_and_atomic_transfers_keep_distinct_before_and_after_balances() {
         .unwrap();
     block.reserve_ordinary_execution_outputs(&source).unwrap();
     let before = SINGLETON_TRANSFER_RESOLUTIONS.get();
+    let frames_before = REUSED_EFFECT_FRAMES.get();
     block.execute_ordinary_output_plan(&source, None).unwrap();
     assert_eq!(SINGLETON_TRANSFER_RESOLUTIONS.get() - before, 2);
+    assert_eq!(REUSED_EFFECT_FRAMES.get() - frames_before, 2);
     let archive = &block.fastpq_quantity_candidate;
     assert_eq!(archive.issue, None);
     assert_exact_applied_measurement(archive);
@@ -1731,6 +1735,61 @@ fn original_signed_owner_typed_writes_and_state_application_match_mv_lineage() {
             block.fastpq_quantity_candidate.require_complete(),
             Err(QuantityCaptureIssue::IncompleteCoverage)
         );
+    });
+}
+
+#[test]
+fn singleton_frame_uses_the_validated_view_and_only_its_exact_ordinal_at_an_unmetered_root() {
+    with_signed_quantity_block(|block, alice, _, call| {
+        let mut transaction = block.transaction();
+        let original = prepare_owned_test_mint(&mut transaction, alice, call);
+        let archive = original.archive.unwrap();
+        let expected = archive.accounting.measurement;
+        let effect = &archive.tape.effects[1];
+        let before = REUSED_EFFECT_FRAMES.get();
+        // Cloning this iterator would let later consumers see a different result.
+        let resolutions = std::cell::Cell::new(0);
+        let kinds = std::iter::once(()).map(|()| {
+            assert_eq!(resolutions.replace(1), 0);
+            Ok(QuantityKindInput::from(&effect.kind))
+        });
+        let prepared = transaction
+            .prepare_quantity_candidate_inputs(&ALICE_ID, call, effect.authorization_context, kinds)
+            .unwrap();
+        assert_eq!(resolutions.get(), 1);
+        let actual = prepared.archive.unwrap();
+        assert_eq!(actual.tape.wire(), archive.tape.wire());
+        assert_eq!(actual.accounting.measurement, expected);
+        assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 1);
+
+        // An unusable measurement must be ignored even if its length is wrong.
+        let replay = |ordinal| {
+            let actual = transaction
+                .prepare_quantity_archive_inputs(
+                    archive.tape.context,
+                    effect.authority_digest,
+                    effect.authorization_context,
+                    Some(MeasuredQuantityFrame { ordinal, bytes: 1 }),
+                    std::iter::once(Ok(QuantityKindInput::from(&effect.kind))),
+                )
+                .unwrap();
+            assert_eq!(actual.accounting.measurement, expected);
+        };
+        replay(effect.ordinal - 1);
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            replay(effect.ordinal);
+        });
+        {
+            let _depth = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            replay(effect.ordinal);
+        }
+        assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 1);
+        drop(transaction);
+        assert_eq!(
+            block.fastpq_quantity_candidate.entries[&call].effects.len(),
+            1
+        );
+        assert_exact_applied_measurement(&block.fastpq_quantity_candidate);
     });
 }
 

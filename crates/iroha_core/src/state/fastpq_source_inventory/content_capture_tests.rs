@@ -770,10 +770,10 @@ fn captured_witness_binding_rechecks_metered_and_reconstructed_wires() {
             let mut captured = block.take_exec_witness().unwrap();
             let bind = |block: &mut crate::state::StateBlock<'_>,
                         captured: &crate::state::CapturedExecWitness| {
-                let direct = block.bind_captured_execution_output_witness(captured);
+                let direct = block.bind_captured_execution_output_witness(captured, None);
                 let metered = norito::with_decode_limits_scope(
                     norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
-                    || block.bind_captured_execution_output_witness(captured),
+                    || block.bind_captured_execution_output_witness(captured, None),
                 );
                 assert_eq!(direct, metered);
                 direct

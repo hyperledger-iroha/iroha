@@ -26,7 +26,11 @@ struct Shape {
 }
 
 thread_local! {
-    static LAST: Cell<Option<(Shape, usize)>> = const { Cell::new(None) };
+    // Zero through nine bytes cover every signed encoding of a u64.
+    // Keep different widths from evicting each other on ordinary payments
+    // that alternate across a sign boundary. Each hit checks the full shape.
+    static BY_AMOUNT_WIDTH: [Cell<Option<(Shape, usize)>>; 10] =
+        const { [const { Cell::new(None) }; 10] };
 }
 
 // Quantity's compact unsigned-limb encoding has fixed width and scale fields.
@@ -95,7 +99,8 @@ pub(super) fn measure(payload: &TransactionPayload) -> Result<usize, norito::Err
     let Some((shape, instruction)) = classify(payload) else {
         return norito::canonical_frame_len(payload);
     };
-    if let Some((previous, bytes)) = LAST.get()
+    let index = usize::from(shape.amount_bytes);
+    if let Some((previous, bytes)) = BY_AMOUNT_WIDTH.with(|slots| slots[index].get())
         && previous == shape
     {
         return Ok(bytes);
@@ -111,7 +116,7 @@ pub(super) fn measure(payload: &TransactionPayload) -> Result<usize, norito::Err
         _ => false,
     };
     if unchanged && binding == Some(shape.wire_id_bytes) {
-        LAST.set(Some((shape, bytes)));
+        BY_AMOUNT_WIDTH.with(|slots| slots[index].set(Some((shape, bytes))));
     }
     Ok(bytes)
 }
@@ -154,7 +159,6 @@ mod tests {
 
     #[test]
     fn compact_transfer_lengths_follow_every_sign_boundary_and_presence_bit() {
-        LAST.set(None);
         for n in std::iter::once(0)
             .chain((7..64).step_by(8).flat_map(|bit| {
                 let edge = 1_u64 << bit;
@@ -170,7 +174,8 @@ mod tests {
                     let shape = classify(&payload).unwrap().0;
                     assert_eq!(measure(&payload).unwrap(), bytes.len());
                     assert!(
-                        LAST.get()
+                        BY_AMOUNT_WIDTH
+                            .with(|slots| slots[usize::from(shape.amount_bytes)].get())
                             .is_some_and(|(key, len)| key == shape && len == bytes.len())
                     );
                     payload.creation_time_ms = payload.creation_time_ms.wrapping_add(100);
@@ -190,6 +195,31 @@ mod tests {
         );
         payload.instructions = Executable::Instructions(Vec::<InstructionBox>::new().into());
         assert!(classify(&payload).is_none());
+    }
+
+    #[test]
+    fn alternating_amount_widths_retain_independent_checked_lengths() {
+        let small = draft(127_u64.into(), 1_u64.into(), false);
+        let large = draft(128_u64.into(), 1_u64.into(), false);
+        let different_limit = draft(128_u64.into(), 128_u64.into(), false);
+        let expected = [&small, &large].map(|payload| {
+            let shape = classify(payload).unwrap().0;
+            let bytes = norito::encode_canonical(payload).unwrap().len();
+            assert_eq!(measure(payload).unwrap(), bytes);
+            (shape, bytes)
+        });
+        assert_ne!(expected[0].1, expected[1].1);
+        BY_AMOUNT_WIDTH.with(|slots| {
+            for (shape, bytes) in expected {
+                assert!(slots[usize::from(shape.amount_bytes)].get() == Some((shape, bytes)));
+            }
+        });
+        for payload in [&different_limit, &small, &large] {
+            assert_eq!(
+                measure(payload).unwrap(),
+                norito::canonical_frame_len(payload).unwrap()
+            );
+        }
     }
 
     #[test]
@@ -231,7 +261,7 @@ mod tests {
         std::thread::spawn(|| {
             let tx = draft(1_u64.into(), 10_u64.into(), false);
             let original = measure(&tx).unwrap();
-            assert!(LAST.get().is_some());
+            assert!(BY_AMOUNT_WIDTH.with(|slots| slots[1].get().is_some()));
             let mut refused = false;
             let _ = norito::core::with_bounded_encode_work(
                 norito::core::EncodeWorkLimits {

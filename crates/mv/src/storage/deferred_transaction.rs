@@ -1,7 +1,7 @@
 //! Compact, exclusively borrowed slots for sparse journals of ordinary maps.
 //!
-//! Both writer and generation checks happen when the slot is acquired. The
-//! original block cannot change while it is lent to the slot. First access
+//! Each slot requires a checked writer pair with available generations. Siblings
+//! can share that check while the same attached pair stays untouched. First access
 //! constructs the ordinary journal, including its existing rollback guards.
 //! Prepaid maps keep their own eager admission and never use these slots.
 
@@ -11,7 +11,9 @@ use std::{
     ops::{Deref, DerefMut, RangeBounds},
 };
 
-use super::{Block, Key, StorageReadOnly, Transaction, Value, advance_unopened};
+use super::{
+    Block, Key, StorageReadOnly, StorageWriterState, Transaction, Value, advance_unopened,
+};
 
 /// An ordinary map child that materializes its journal on first access.
 ///
@@ -30,13 +32,40 @@ impl<'store, K: Key, V: Value> Block<'store, K, V> {
     /// The same parent failure or generation exhaustion as [`Self::transaction`].
     #[inline(always)]
     pub fn deferred_transaction(&mut self) -> DeferredTransaction<'_, 'store, K, V> {
-        // Exercise exactly the ordinary admission path. Neither checkpoint
-        // advances a generation or captures a root until the first edit.
-        self.transaction().finish_unopened(false);
+        // An unopened apply can poison the parent by exhausting its counter
+        // without borrowing either writer. Always check the parent separately.
+        if self.failed || !self.has_checked_deferred_pair() {
+            self.check_deferred_pair();
+        }
         DeferredTransaction {
             parent: Cell::new(Some(self)),
             journal: OnceCell::new(),
         }
+    }
+
+    #[inline]
+    fn has_checked_deferred_pair(&self) -> bool {
+        matches!(
+            self.writers.state,
+            Some(StorageWriterState::Attached {
+                deferred_checked: true,
+                ..
+            })
+        )
+    }
+
+    // Keep the full admission path out of each of the hundreds of inlined
+    // slots. Neither checkpoint advances a generation until the first edit.
+    #[inline(never)]
+    fn check_deferred_pair(&mut self) {
+        self.transaction().finish_unopened(false);
+        let Some(StorageWriterState::Attached {
+            deferred_checked, ..
+        }) = self.writers.state.as_mut()
+        else {
+            unreachable!("checked transaction requires the original attached pair")
+        };
+        *deferred_checked = true;
     }
 }
 
@@ -80,20 +109,23 @@ impl<K: Key, V: Value> DeferredTransaction<'_, '_, K, V> {
     /// no edits or rollback owners, but still counts as one applied child.
     #[inline(always)]
     pub fn apply(self) {
-        if let Some(parent) = self.parent.take() {
-            assert!(!parent.failed, "parent block is unusable");
-            advance_unopened(&mut parent.failed, &mut parent.applied_transactions);
-        } else {
-            self.apply_initialized();
+        // Consume the journal first. Leaving an empty OnceCell to drop here
+        // makes a wide World apply save cleanup flags for the remaining maps
+        // at every slot, even when none of the maps have been accessed.
+        if let Some(journal) = self.journal.into_inner() {
+            return Self::apply_initialized(journal);
         }
+        let parent = self
+            .parent
+            .into_inner()
+            .expect("original deferred map parent");
+        assert!(!parent.failed, "parent block is unusable");
+        advance_unopened(&mut parent.failed, &mut parent.applied_transactions);
     }
 
     #[inline(never)]
-    fn apply_initialized(self) {
-        self.journal
-            .into_inner()
-            .expect("initialized map journal")
-            .apply();
+    fn apply_initialized(journal: Box<Transaction<'_, K, V>>) {
+        journal.apply();
     }
 }
 
@@ -155,15 +187,73 @@ mod tests {
         );
         let storage = Storage::from_iter([(1_u64, 10_u64)]);
         let mut block = storage.block();
+        assert!(!block.has_checked_deferred_pair());
         let child = block.deferred_transaction();
         assert!(child.journal.get().is_none());
         drop(child);
+        assert!(block.has_checked_deferred_pair());
         assert_eq!(block.write_observation(), (false, 0));
         block.deferred_transaction().apply();
+        assert!(block.has_checked_deferred_pair());
         assert_eq!(block.write_observation(), (false, 1));
         assert!(!block.is_dirty());
         assert!(block.revert_map().is_empty());
         assert_eq!(block.get(&1), Some(&10));
+    }
+
+    #[test]
+    fn every_mutable_writer_loan_invalidates_the_deferred_check() {
+        let storage = Storage::from_iter([(1_u64, 10_u64)]);
+        let mut block = storage.block();
+        // Even a shared read through a child materializes a mutable checkpoint.
+        assert_eq!(block.deferred_transaction().get(&1), Some(&10));
+        assert!(!block.has_checked_deferred_pair());
+        drop(block.deferred_transaction());
+        assert_eq!(block.get(&1), Some(&10));
+        assert!(block.has_checked_deferred_pair());
+        drop(block.transaction());
+        assert!(!block.has_checked_deferred_pair());
+
+        drop(block.deferred_transaction());
+        block.insert(1, 11);
+        assert!(!block.has_checked_deferred_pair());
+        drop(block.deferred_transaction());
+        *block.get_mut(&1).unwrap() = 12;
+        assert!(!block.has_checked_deferred_pair());
+        drop(block.deferred_transaction());
+        assert_eq!(block.remove(1), Some(12));
+        assert!(!block.has_checked_deferred_pair());
+        let mut child = block.deferred_transaction();
+        child.insert(1, 13);
+        child.apply();
+        assert!(!block.has_checked_deferred_pair());
+        assert_eq!(block.get_before_block(&1), Some(&10));
+        assert_eq!(block.get(&1), Some(&13));
+        assert_eq!(block.write_observation(), (true, 1));
+    }
+
+    #[test]
+    fn deferred_check_cannot_survive_suspension_or_release() {
+        use crate::{BlockResumption, BlockRetirement, BlockSuspension};
+
+        let storage = Storage::from_iter([(1_u64, 10_u64)]);
+        let mut block = storage.block();
+        block.deferred_transaction().apply();
+        assert!(block.has_checked_deferred_pair());
+        let mut suspension = block.suspension_slot();
+        suspension.suspend();
+        let (original, cleanup) = suspension.into_suspended();
+        drop(cleanup);
+        let mut resume = original.resumption_slot(&storage);
+        resume.try_resume().unwrap();
+        let mut block = resume.take_block();
+        assert!(!block.has_checked_deferred_pair());
+        block.deferred_transaction().apply();
+        assert_eq!(block.write_observation(), (false, 2));
+        assert!(block.has_checked_deferred_pair());
+        block.release_writers();
+        assert!(!block.has_checked_deferred_pair());
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(block.deferred_transaction()))).is_err());
     }
 
     #[test]
@@ -226,6 +316,7 @@ mod tests {
             }))
             .is_err()
         );
+        assert!(!block.has_checked_deferred_pair());
         assert_eq!(block.write_observation(), (false, 0));
         assert_eq!(block.get("payer"), Some(&10));
         assert!(block.revert_map().is_empty());
@@ -235,9 +326,11 @@ mod tests {
     fn exhausted_lineage_poison_is_checked_before_any_map_access() {
         let storage = Storage::from_iter([(1_u64, 10_u64)]);
         let mut block = storage.block();
+        drop(block.deferred_transaction());
         block.applied_transactions = u64::MAX;
         assert!(catch_unwind(AssertUnwindSafe(|| block.deferred_transaction().apply())).is_err());
         assert!(block.failed);
+        assert!(block.has_checked_deferred_pair());
         assert!(catch_unwind(AssertUnwindSafe(|| drop(block.deferred_transaction()))).is_err());
         drop(block);
         assert_eq!(storage.view().get(&1), Some(&10));

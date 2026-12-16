@@ -84,11 +84,11 @@ internal class PetalWorkspace {
     val wordBytes = ByteArray(PetalLanes.FIELD_WORD)
     val wordConfidence = DoubleArray(PetalLanes.FIELD_WORD)
 
-    private var neighbours = DoubleArray(0)
+    private var neighbours = LongArray(0)
 
-    /** Sorting scratch for the levels of one neighbourhood of [size] cells. */
-    fun neighbourValues(size: Int): DoubleArray {
-        if (neighbours.size < size) neighbours = DoubleArray(size)
+    /** Sorting scratch for the [size] retained neighbourhood keys. */
+    fun neighbourValues(size: Int): LongArray {
+        if (neighbours.size < size) neighbours = LongArray(size)
         return neighbours
     }
 

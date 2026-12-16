@@ -112,8 +112,14 @@ impl PendingOrderIndex {
     /// Returns the window and whether further resident inputs follow it. The cursor always
     /// stays after the last scanned input, so inputs admitted after a window that reached the
     /// FIFO end are sampled next; only when nothing follows the cursor does sampling start
-    /// again at the front.
-    pub(super) fn next_window(&mut self, max: usize) -> (Vec<(u64, EntrypointHash)>, bool) {
+    /// again at the front. A global proposer can request enough distinct entries to
+    /// fill its usable slots when the suffix alone is short. This does not move the
+    /// cursor again or arm another wake for the already visited prefix.
+    pub(super) fn next_window(
+        &mut self,
+        max: usize,
+        fill_slots: usize,
+    ) -> (Vec<(u64, EntrypointHash)>, bool) {
         let start = self
             .scan_from
             .take()
@@ -136,6 +142,21 @@ impl PendingOrderIndex {
                 .last()
                 .and_then(|(incarnation, _)| incarnation.checked_add(1))
         });
+        let shortfall = max.min(fill_slots).saturating_sub(window.len());
+        if shortfall > 0
+            && let Some(first) = start
+        {
+            // These ranges are disjoint. Keep admission order and the original
+            // single allocation, even when the whole FIFO fits in one window.
+            let suffix = window.len();
+            window.extend(
+                self.fifo
+                    .range(..first)
+                    .take(shortfall)
+                    .map(|(&incarnation, entry)| (incarnation, entry.hash)),
+            );
+            window.rotate_left(suffix);
+        }
         (window, next.is_some())
     }
 
@@ -301,49 +322,67 @@ mod tests {
         for seed in 1..=5 {
             assert!(index.insert(u64::from(seed), entry(seed, None)));
         }
-        let (first, more) = index.next_window(2);
+        let (first, more) = index.next_window(2, 0);
         assert_eq!((hashes(&first), more), (vec![1, 2], true));
-        let (second, more) = index.next_window(2);
+        let (second, more) = index.next_window(2, 0);
         assert_eq!((hashes(&second), more), (vec![3, 4], true));
-        let (third, more) = index.next_window(2);
+        let (third, more) = index.next_window(2, 0);
         assert_eq!((hashes(&third), more), (vec![5], false));
-        let (wrapped, more) = index.next_window(2);
+        let (wrapped, more) = index.next_window(2, 0);
         assert_eq!(
             (hashes(&wrapped), more),
             (vec![1, 2], true),
             "an exhausted window restarts at the FIFO front"
         );
         assert!(index.remove(1).is_some());
-        let (restarted, more) = index.next_window(2);
+        let (restarted, more) = index.next_window(2, 0);
         assert_eq!(
             (hashes(&restarted), more),
             (vec![2, 3], true),
             "removal restarts sampling at the oldest resident input"
         );
-        let (all, more) = index.next_window(usize::MAX);
+        let (all, more) = index.next_window(usize::MAX, 0);
         assert_eq!((hashes(&all), more), (vec![4, 5], false));
-        assert_eq!(index.next_window(usize::MAX).0.len(), 4);
+        assert_eq!(index.next_window(usize::MAX, 0).0.len(), 4);
     }
 
     #[test]
     fn a_window_that_reached_the_end_continues_with_inputs_admitted_after_it() {
         let mut index = PendingOrderIndex::default();
         assert!(index.insert(1, entry(1, None)));
-        let (first, more) = index.next_window(8);
+        let (first, more) = index.next_window(8, 0);
         assert_eq!((hashes(&first), more), (vec![1], false));
         assert!(index.insert(2, entry(2, None)));
-        let (suffix, more) = index.next_window(8);
+        let (suffix, more) = index.next_window(8, 0);
         assert_eq!(
             (hashes(&suffix), more),
             (vec![2], false),
             "inputs admitted after an exhausted window are sampled next"
         );
-        let (wrapped, _) = index.next_window(8);
+        let (wrapped, _) = index.next_window(8, 0);
         assert_eq!(
             hashes(&wrapped),
             vec![1, 2],
             "with nothing new after the cursor, sampling wraps to the front"
         );
+    }
+
+    #[test]
+    fn short_suffix_tops_up_in_fifo_order_without_duplicates_or_an_extra_wake() {
+        let mut index = PendingOrderIndex::default();
+        for seed in 1..=5 {
+            assert!(index.insert(u64::from(seed), entry(seed, None)));
+        }
+        assert_eq!(hashes(&index.next_window(4, 0).0), vec![1, 2, 3, 4]);
+        let (last, more) = index.next_window(4, 3);
+        assert_eq!((hashes(&last), more), (vec![1, 2, 5], false));
+        assert!(index.insert(6, entry(6, None)));
+        let (added, more) = index.next_window(3, usize::MAX);
+        assert_eq!((hashes(&added), more), (vec![1, 2, 6], false));
+        let (front, more) = index.next_window(5, 5);
+        assert_eq!((hashes(&front), more), (vec![1, 2, 3, 4, 5], true));
+        let (all, more) = index.next_window(8, 8);
+        assert_eq!((hashes(&all), more), (vec![1, 2, 3, 4, 5, 6], false));
     }
 
     #[test]
@@ -387,7 +426,7 @@ mod tests {
             hashes(&index.expired(Duration::from_millis(5), 8)),
             vec![1, 2]
         );
-        let (window, _) = index.next_window(8);
+        let (window, _) = index.next_window(8, 0);
         assert_eq!(hashes(&window), vec![1, 2]);
     }
 }

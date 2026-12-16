@@ -115,9 +115,9 @@ class LaneResult:
 
     #: Lane data bytes (header and atoms, or the beacon).
     data: bytes
-    #: Byte positions the Reed-Solomon decoder rewrote: the erased bytes plus
-    #: any errors it found among the others (a measure of how close the lane
-    #: was to failing).
+    #: Byte positions rewritten by error and erasure correction. For a
+    #: binary glyph solve this counts the distinct bytes changed from
+    #: the optical predictions, with zero byte erasures.
     corrected: int
     #: Bytes that were passed to the decoder as erasures.
     erasures: int

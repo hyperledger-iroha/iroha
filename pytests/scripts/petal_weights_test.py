@@ -56,7 +56,23 @@ class PetalWeightsTest(unittest.TestCase):
                 log.write_text("".join(f"KANA [{row}]\n" for row in bad))
                 with self.assertRaisesRegex(ValueError, "optical score"):
                     petal_weights.coefficients(log)
-            rows[-1] = "-2049, " + rows[-1].split(", ", 1)[1]
+            # The final 9-component row is the last light residual profile.
+            rows[851] = "-2049, " + rows[851].split(", ", 1)[1]
             log.write_text("".join(f"KANA [{row}]\n" for row in rows))
             with self.assertRaisesRegex(ValueError, "residual profile"):
                 petal_weights.coefficients(log)
+
+    def test_recalibration_bounds_cover_both_packed_fields_and_polarities(self):
+        rows = petal_weights.coefficients(None)
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "fit.log"
+            for offset in (852, 869):
+                for field in (0, 1):
+                    with self.subTest(offset=offset, field=field):
+                        bad = rows.copy()
+                        weights = bad[offset].split(", ")
+                        weights[field] = "-32768"
+                        bad[offset] = ", ".join(weights)
+                        log.write_text("".join(f"KANA [{row}]\n" for row in bad))
+                        with self.assertRaisesRegex(ValueError, "recalibrated score"):
+                            petal_weights.coefficients(log)

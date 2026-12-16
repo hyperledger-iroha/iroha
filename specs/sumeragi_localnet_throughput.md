@@ -38,10 +38,19 @@ changes the nominal rate.
 
 For a fresh proposal the native proposer estimates how many optional queue inputs
 fit the execution-time hint in Sumeragi §9.1. It times complete speculative
-executions of queue-only blocks and uses the longest observation since its last
-fresh selection. When a block takes longer than the hint, the next estimate is
-its input count multiplied by the ratio of the hint to its elapsed time. A
-block that fills the estimate within budget allows the proposer to probe upward.
+executions of queue-only blocks, including follower work since its last fresh
+selection. Its capacity estimate is the floor of total inputs times the hint
+divided by total elapsed time, with a minimum of one. This weights each
+sample by its service time. An affordable singleton leaves a cold worker
+uncapped because it mostly measures fixed block work. The first affordable
+multi-input batch seeds the limit with the estimated capacity, at least the
+largest size served within budget. This bounds a burst even before an overrun.
+If every attempt at the largest size exceeds
+the hint, the fastest attempt at that size also bounds the estimate. An
+overrun of at least twice the hint triggers immediate backoff using the
+slowest sample. Otherwise an affordable block reaching the learned limit
+can permit a probe of up to twice the limit when the aggregate rate supports
+it. Sparse affordable blocks alone leave the limit unchanged.
 Mandatory merged inputs take priority. The estimate affects local packing only.
 Every validator still executes and validates each received block under the
 committed limits. Benchmark results should report actual signed block sizes
@@ -56,7 +65,10 @@ with 1,024 signed inputs per 100 ms, for a nominal 10,240 inputs per second.
 The proposer scans 4,096 queue candidates for small blocks. For larger
 blocks the scan grows with usable input slots up to 32,768. The global
 proposer applies the local execution hint and reserves merged transactions
-before sizing the window. The lease has the same hard ceiling. Routing,
+before sizing the window. If the remaining FIFO suffix is shorter than the
+available slots, it adds distinct entries from the front in admission order,
+within the scan ceiling. Only the original suffix advances the retry cursor.
+The lease has the same hard ceiling. Routing,
 expiry, byte budgets and the committed input policies still govern selection.
 Transaction gossip can select 500 queue entries per poll. Kagami and the
 payment harness take both transfer profiles' settings from
@@ -256,6 +268,14 @@ The execution commitment also reuses the verified root and counts the actual
 inputs after checking the output cache or the exact sealed body. A new
 attachment must pass validation again. Under codec accounting the original
 traversals still run at their original comparison points.
+
+For a batch of signed inputs, the preparation workers derive replay
+identities on a local evidence miss only after the block's input gate has
+covered that exact envelope. Each result stays with its original input.
+The caller looks up committed heights in order, including the separate
+carrier lookup for a reveal. Held refusals have no prepared owner.
+Serial preparation leaves misses lazy, and active codec budgets keep
+the work on the caller's thread.
 
 ## Transfer digest work
 
@@ -478,7 +498,10 @@ the result. The census independently reconstructs and hashes the complete
 tape. If its context, count and ordered chain exactly equal the live
 journal, both final digests have identical inputs. Other inputs retain
 the separate digest comparison. Active codec budgets and nested encodings
-retain their ordinary work.
+retain their ordinary work. For a single effect, the journal can reuse the
+exact standalone frame length measured while hashing the same frozen effect
+in unmetered compact scratch. Batch entries, ordinal mismatches and streaming
+encodings still measure their own frames. The independent census is unchanged.
 
 The compact empty tape has two fixed framing sizes, one per route shape.
 An unmetered root can reuse these codec measurements. During publication,
@@ -493,6 +516,12 @@ positions in chunks of 64 and combine only checked nonnegative counts.
 A refused pass discards its rows and replays in source order to report
 the original first failure. Serial and parallel passes use the same
 inventory order and allocation credit.
+
+Before sealing outputs, State independently remeasures the retained rows
+against the producer's byte counter. At an unmetered root with at least 256
+rows, the pipeline pool can sum canonical lengths in chunks of 64 without
+allocating a second row array. Any worker refusal or overflow replays the
+measurement in row order. The attachment still checks every policy limit.
 
 When a block's external execution contexts share the same lane, data space,
 routing digest and ordered route legs, the compact encoder can stage one
@@ -517,8 +546,9 @@ identity checks.
 
 For a single network asset transfer with a direct Nexus limit, no gas
 limit, no attachments and empty metadata, equal compact leaf widths
-imply equal enclosing lengths. Each thread can reuse its last successful
-payload measurement for the same instruction form, registered wire ID
+imply equal enclosing lengths. Each thread keeps one successful payload
+measurement per amount width, from zero through nine bytes. Reuse
+requires the same instruction form, registered wire ID
 length, scope, nonce and lifetime presence, and signed widths of both
 quantities. Registry replacement during measurement prevents caching.
 Every witness is still measured. Direct account burns with equal
@@ -533,13 +563,19 @@ merged suffix or active codec budget uses the ordinary writer. This
 preserves the original custody and availability checks.
 
 The World journal opens 298 ordinary map children as two-pointer slots.
-Each checks both writer cursors and generations at entry and retains
-exclusive use of its block. First access creates the boxed ordinary
-journal with its cleanup and rollback guards. An untouched child still
-checks the parent and advances its applied count once on application.
+An untouched pair of attached writers can reuse its successful cursor
+and generation checks across siblings. Any mutable loan clears that
+result before use. Releasing, suspending or publishing the pair also
+discards it. Each child checks the parent failure flag and retains
+exclusive use of its block. First access opens the ordinary journal
+with its cleanup and rollback guards. Applying an untouched child
+still advances the checked parent counter exactly once.
 Sparse transfers move fewer bytes at entry. Reading every map pays for
 one allocation per map. Prepaid maps, cells, triggers and quantity
 journals retain their existing reservation and rollback paths.
+When opening a child, State supplies the effective data space catalog directly
+so the child copies one catalog. Directory refresh and expiry use the child's
+active lane map and slot without copying the full lane configuration.
 
 Native state keys use account text. The formatter converts each 50-byte ID
 in 32-bit words using Horner's rule in radix `105^4`. Each update fits in a
@@ -555,6 +591,14 @@ same immutable witness and inventory can reuse that result. A different
 inventory, reconstructed wire or active codec budget causes a fresh check.
 Current State, allocation ownership, write order and the D7 manifest remain
 independently checked.
+
+For a dense source with one nonempty journal row per input, the statement
+index equals the entry index. At 16,384 or more rows the pipeline pool can
+compute the independent effect digests directly into the prepaid leaf slots
+and check them again against the original journal. The State thread keeps
+the source census and manifest in order. Sparse inventories, active codec
+accounting and smaller blocks use the serial passes. A failed worker check
+repeats the ordered pass to preserve the first error.
 
 An unmetered public transcript seal collects complete canonical field
 frames in 2 KiB of scratch. The last batch hash, recipient, asset and
@@ -577,8 +621,18 @@ tree separately hashes the bare bytes of each leaf. Each traversal
 can stage a small data or time event in one reusable buffer. Larger
 events stream through the original encoder. Neither digest authorizes
 the other. Active work, count or decode limits retain ordinary encoding.
+For at least 256 events, a pool worker can hash the publication vector while
+State retains the quantity witness. Reuse requires an unmetered encoding
+root, the same archive limit and the same ordered data payloads and time
+events. Any miss leaves the ordinary publication traversal in place.
 
 ## Durable publication
+
+An ordinary unmetered framed block read checks the decoded block
+directly against every byte of its canonical frame. A complete match
+also proves the length. A mismatch keeps the original sizing error
+precedence. Metered reads retain both the count and the comparison.
+Prepared native reads still use their original funded decoder.
 
 On Apple platforms, Linux and Android the native context archive promotes
 the synced private stage by an exclusive rename. One directory sync covers
@@ -591,7 +645,17 @@ For FASTPQ transport on Unix, new promotions and retries use one common
 receipt check under the Kura storage locks. It binds the exact file and
 bytes, syncs the file and directory chain, verifies the same descriptor
 and bytes again and audits the inventory. A visible name alone cannot
-produce a durability receipt.
+produce a durability receipt. An existing canonical directory skips the
+creation helper's extra parent sync. Each inventory scan binds its canonical
+parent at both ends, checks the directory generation at every entry and
+still verifies each regular file's canonical parent and link count.
+
+An inline Kura append checks for a stale data availability sidecar under
+the canonical block directory. Confirming absence under the same root
+avoids creating an empty cache and syncing an unchanged parent. Removing
+an existing sidecar still requires the parent barrier, a fresh lookup and
+the cache directory sync. The block, index, hashes and commit marker keep
+their existing durability order.
 
 ## Authenticated ordinary asset transfer gate
 
@@ -779,6 +843,12 @@ To replay the timings, pass the directory containing each peer's
 The output retains peer identity, retries and incomplete candidates. The
 authenticated-height line in the client log includes the candidate's
 `core_hash` for joining validator timings to the paid-transfer count.
+The separate `packing` series records successful fresh builds, including
+attempts that can later be superseded. Compare available slots with queue
+candidates, byte skips, initial selection and the count after wire fitting.
+The pending counter is an approximate snapshot. Height and view alone cannot
+identify a committed candidate. The `custody` series records each body's
+arrival time, source, proposer and byte count.
 
 The release qualification cases use the same commands with `--release` on both builds
 and `disjoint_pairs_20000_committed_tps` or `shared_recipient_20000_committed_tps`
@@ -897,6 +967,18 @@ relative change, how many pairs favoured each binary and the exact two-sided sig
 p-value. Each run executes under `/usr/bin/time -l`. The report records its page faults and
 swaps, together with the host's load, swap in use and free memory percentage before and after
 the run. A run with at least 1,000 page faults is flagged `PAGING`.
+
+The comparison requires matching block sequences and `wire_hash` values within
+each pair, including warmup. Independently of `--metric`, the final table and
+`summary.json` field `budgets` use individual measured blocks. They report
+median elapsed execution, State CPU and combined pipeline worker CPU in
+µs/transfer, plus median elapsed `block_path` and `block_path − execute` in ms.
+The subtraction is per block. Thread costs are unavailable if any State
+snapshot is missing. The two counts track blocks that meet 50 µs/transfer
+for execution and blocks whose full estimated path fits the signed cadence.
+These counts include blocks whose background work did not settle before the
+sampling deadline. The report gives their number separately as `unsettled`.
+Smaller blocks can fit the cadence without carrying 20,000 transfers per second.
 
 The benchmark does not measure ingress, gossip, queue selection, vote exchange, peer
 validation of a received block, or the network's finality. It bounds what one validator's

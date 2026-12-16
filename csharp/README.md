@@ -696,17 +696,26 @@ extra parity. `PetalTurns.Carriers` and `PetalFrameCells.TurnWord` expose the co
 `PetalKana.ReadKana` reads the kana lanes of a capture whose square decoded, under the
 `(tag, frame)` header its lanes name: the square's pose, extended beyond the square,
 places every tile. For glyphs projected at 5–7.5 px the reader tries a 6 × 6
-grid with integer weights. If the glyph word passes the uncertainty check but
-fails error correction, the reader estimates local brightness and spill from
-neighbouring strokes. If that retry also fails within the uncertainty limit,
-the reader estimates how blur varies across the band and rescores only glyphs
-with confidence below 0.9. Both retries reuse the same pixels. Only a
+grid with integer weights. The reader can reuse these samples to estimate
+local brightness, spill from nearby strokes and varying blur. The reader
+uses Reed–Solomon parity to search for likely glyph changes. When optical
+scores are close, the reader uses the tile's verified colour to order
+alternatives. If no match fits the image, the reader can recalibrate the
+scores and correct for contrast across the band. It then ranks changes using
+pairs of plausible glyphs that differ by the same bits. The last ranking
+estimates light spread from nearby tiles. It tries alternatives earlier on
+weak tiles surrounded by the same colour. It also checks for two nearly tied
+alternatives when the tiles on both sides are light. For combinations of
+four changes, the ranking determines which pairs the reader tries together.
+When three or four changes fit the remaining parity bits, the reader uses
+image scores to choose among up to 32 matches per ranking. It checks all
+33 parity bytes and the frame-bound CRC on one selected word. Only a
 complete, frame-matched pair skips the pilot search. The full read searches
-for pilots farther afield as distance from the square increases. The pilots
-set the blur of the glyph templates, correct every tile by an affine shift
-fitted to their offsets, and calibrate the levels that tell light tiles from
-dark ones. Each data tile then takes the polarity its level shows and the
-glyph whose template correlates best.
+for pilots farther afield as distance from
+the square increases. The pilots set the blur of the glyph templates,
+correct every tile by an affine shift fitted to their offsets, and calibrate
+the levels that tell light tiles from dark ones. Each data tile then takes
+the polarity its level shows and the glyph whose template correlates best.
 A lane passes when its Reed–Solomon codeword
 decodes (with an erasure schedule) into data whose check matches the square's frame,
 the frame after it or the frame before it (a rolling shutter or a stale display can

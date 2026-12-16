@@ -49,7 +49,14 @@ import { PetalPose } from "./geometry.js";
 import { GLYPH_COUNT } from "./glyphs.js";
 import { sampleLuma } from "./image.js";
 import { solveGlyphWord } from "./kanaBinary.js";
-import { KANA_OPTICAL, KANA_PROFILES, KANA_REFINED, KANA_WEIGHTS } from "./kanaWeights.js";
+import {
+  KANA_EXPECTED,
+  KANA_OPTICAL,
+  KANA_PROFILES,
+  KANA_RECALIBRATED,
+  KANA_REFINED,
+  KANA_WEIGHTS,
+} from "./kanaWeights.js";
 import {
   CANVAS,
   KANA_BANDS,
@@ -1547,7 +1554,8 @@ function compactScale(pose) {
 }
 
 const COMPACT_TAPS = new Uint8Array(KANA_DATA_TILES * COARSE_POINTS);
-const PREDICTION_LIMIT = 56;
+const PREDICTION_LIMIT = 68;
+const OPTICAL_LIMIT = 52;
 const COMPACT_DIRECTIONS = [-1, 1, -LATTICE_STRIDE, LATTICE_STRIDE];
 const STRIP_WIDTH = 12;
 const STRIPS = Math.ceil(KANA_COLUMNS / STRIP_WIDTH);
@@ -1695,6 +1703,138 @@ function opticalFeature(value, divisor) {
   return Math.min(32, Math.max(-32, Math.floor((value + divisor / 2) / divisor)));
 }
 
+/** Estimate residual bias per glyph and a confidence gradient per polarity.
+ * Cross-products can exceed 32 bits. Keep them as exact Number integers. */
+function adjustScores(tiles, signs, scores) {
+  const pos = new Int32Array(5);
+  function position(tile) {
+    const x = TILE_COLUMN[tile] - 17;
+    const y = 2 * TILE_ROW[tile] - 9;
+    pos[0] = x;
+    pos[1] = y;
+    pos[2] = x * y;
+    pos[3] = x * x;
+    pos[4] = y * y;
+  }
+  const residual = new Float64Array(GLYPH_COUNT + 1);
+  for (let side = 0; side < 2; side += 1) {
+    const expected = KANA_EXPECTED[side];
+    const sums = new Float64Array(pos.length);
+    const squares = new Float64Array(pos.length);
+    const total = new Float64Array(residual.length);
+    const cross = Array.from(pos, () => new Float64Array(residual.length));
+    let n = 0;
+    for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+      if (!TILE_READ[i] || Number(verifiedLight(signs, i)) !== side) continue;
+      const base = i * GLYPH_COUNT;
+      let best = 0;
+      for (let g = 1; g < GLYPH_COUNT; g += 1) {
+        if (scores[base + g] > scores[base + best]) best = g;
+      }
+      let gap = 2048;
+      for (let g = 0; g < GLYPH_COUNT; g += 1) {
+        if (g !== best) gap = Math.min(gap, scores[base + best] - scores[base + g]);
+        const diff = scores[base + g] - expected[best * GLYPH_COUNT + g];
+        residual[g] = Math.max(-32768, Math.min(32767, diff));
+      }
+      residual[GLYPH_COUNT] = gap;
+      n += 1;
+      position(tiles[i]);
+      for (let g = 0; g < residual.length; g += 1) total[g] += residual[g];
+      for (let k = 0; k < pos.length; k += 1) {
+        sums[k] += pos[k];
+        squares[k] += pos[k] * pos[k];
+        for (let g = 0; g < residual.length; g += 1) cross[k][g] += pos[k] * residual[g];
+      }
+    }
+    if (!n) continue;
+    // Fit each axis independently with eight fractional bits.
+    for (let k = 0; k < pos.length; k += 1) {
+      const d = n * squares[k] - sums[k] * sums[k];
+      for (let g = 0; g < total.length; g += 1) {
+        const v = 256 * (n * cross[k][g] - sums[k] * total[g]);
+        cross[k][g] = d ? Math.trunc(v / d) : 0;
+      }
+    }
+    for (let g = 0; g < GLYPH_COUNT; g += 1) {
+      let offset = 0;
+      for (let k = 0; k < pos.length; k += 1) offset += sums[k] * cross[k][g];
+      total[g] = Math.trunc((256 * total[g] - offset) / n);
+    }
+    for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+      if (!TILE_READ[i] || Number(verifiedLight(signs, i)) !== side) continue;
+      position(tiles[i]);
+      // Confidence uses the linear terms only. The score bias uses all five.
+      const h = (n * pos[0] - sums[0]) * cross[0][GLYPH_COUNT]
+        + (n * pos[1] - sums[1]) * cross[1][GLYPH_COUNT];
+      const change = Math.trunc(h / Math.max(1, total[GLYPH_COUNT]));
+      const gain = Math.max(128, Math.min(384, 256 + change));
+      const scale = side ? Math.floor((9 * gain + 4) / 8) : gain;
+      for (let g = 0; g < GLYPH_COUNT; g += 1) {
+        let bias = total[g];
+        for (let k = 0; k < pos.length; k += 1) bias += pos[k] * cross[k][g];
+        const index = i * GLYPH_COUNT + g;
+        const diff = Math.max(-32768, Math.min(32767, Math.floor((bias + 128) / 256)));
+        scores[index] = Math.floor(((scores[index] - diff) * scale + 128) / 256);
+      }
+    }
+  }
+  return scores;
+}
+
+/** Measure the residual effect of verified neighbour polarities on spatial scores. */
+function neighbourScores(signs, scores) {
+  // Groups 0–7 split each direction by polarity and 8–15 by agreement
+  // with the tile. Both comparisons use the same whole-band mean.
+  const totals = Array.from({ length: 17 }, () => new Int32Array(GLYPH_COUNT));
+  const counts = new Uint16Array(totals.length);
+  const bits = new Uint8Array(KANA_DATA_TILES);
+  for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+    if (!TILE_READ[i]) continue;
+    const base = i * GLYPH_COUNT;
+    let best = 0;
+    for (let g = 1; g < GLYPH_COUNT; g += 1) {
+      if (scores[base + g] > scores[base + best]) best = g;
+    }
+    const light = verifiedLight(signs, i);
+    const expected = KANA_EXPECTED[light ? 1 : 0];
+    const mask = NEIGHBOUR_MASKS[i];
+    const agreement = light ? mask : mask ^ 15;
+    bits[i] = mask | (agreement << 4);
+    for (let g = 0; g < GLYPH_COUNT; g += 1) {
+      const diff = scores[base + g] - expected[best * GLYPH_COUNT + g];
+      SCORES[g] = Math.max(-3072, Math.min(3072, diff));
+      totals[16][g] += SCORES[g];
+    }
+    counts[16] += 1;
+    for (let k = 0; k < 8; k += 1) {
+      const group = 2 * k + ((bits[i] >> k) & 1);
+      counts[group] += 1;
+      for (let g = 0; g < GLYPH_COUNT; g += 1) totals[group][g] += SCORES[g];
+    }
+  }
+  // Keep eight fractional bits and truncate signed means toward zero.
+  for (let k = 0; k < totals.length; k += 1) {
+    if (!counts[k]) continue;
+    for (let g = 0; g < GLYPH_COUNT; g += 1) {
+      totals[k][g] = Math.trunc((256 * totals[k][g]) / counts[k]);
+    }
+  }
+  for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+    if (!TILE_READ[i]) continue;
+    for (let g = 0; g < GLYPH_COUNT; g += 1) {
+      let raw = -4 * totals[16][g];
+      let same = raw;
+      for (let k = 0; k < 4; k += 1) {
+        raw += totals[2 * k + ((bits[i] >> k) & 1)][g];
+        same += totals[8 + 2 * k + ((bits[i] >> (k + 4)) & 1)][g];
+      }
+      scores[i * GLYPH_COUNT + g] -= Math.floor((3 * raw + 6 * same + 512) / 1024);
+    }
+  }
+  return scores;
+}
+
 /** Use the same verified frame and taps. Start with just the weak decisions. */
 function opticalCompact(band, header, signs, light, dark) {
   const tiles = KANA_DATA_TILE_LIST[band];
@@ -1755,21 +1895,48 @@ function opticalCompact(band, header, signs, light, dark) {
     }
   }
 
+  function recalibrate() {
+    // Preserve a neutral row for missing tiles, even with a nonzero intercept.
+    for (let i = 0; i < KANA_DATA_TILES; i += 1) {
+      if (!TILE_READ[i]) continue;
+      const weights = KANA_RECALIBRATED[verifiedLight(signs, i) ? 1 : 0];
+      const base = i * GLYPH_COUNT;
+      SCORES.fill(128);
+      for (let k = 0; k < GLYPH_COUNT; k += 1) {
+        addCompactRow(SCORES, weights, k, opticalScores[base + k]);
+      }
+      for (let g = 0; g < GLYPH_COUNT; g += 1) {
+        opticalScores[base + g] = weights[GLYPH_COUNT * GLYPH_COUNT + g] + (SCORES[g] >> 8);
+      }
+    }
+    return opticalScores;
+  }
+
   function retry() {
     // Only now score the confident tiles. A missing tile has no preference.
     for (let i = 0; i < KANA_DATA_TILES; i += 1) {
       if (!TILE_READ[i]) opticalScores.fill(0, i * GLYPH_COUNT, (i + 1) * GLYPH_COUNT);
       else if (TILE_LEAD[i] >= 0.9) score(i, verifiedLight(signs, i));
     }
-    const spec = KANA_SPECS[2 * band + 1];
-    const candidate = solveGlyphWord(opticalScores, spec.whitening);
-    if (!candidate) return null;
-    const result = decodeStatus(spec, candidate.word, []);
-    if (typeof result === "number" || result.corrected !== 0) return null;
-    if (!checks(header.tag, header.frame, spec, result.data)) return null;
-    return Object.freeze({ data: result.data, corrected: candidate.corrected, erasures: 0, header });
+    return recoverBinaryGlyphs(
+      band, header, opticalScores, recalibrate,
+      () => adjustScores(tiles, signs, opticalScores),
+      () => neighbourScores(signs, opticalScores),
+      (i) => TILE_READ[i] ? { light: verifiedLight(signs, i), mask: NEIGHBOUR_MASKS[i] } : null,
+    );
   }
-  return softGlyphWord(band, header, signs, classify, retry);
+  return softGlyphWord(band, header, signs, classify, retry, OPTICAL_LIMIT);
+}
+
+/** Check all 33 parity bytes and the exact frame once, after ranking candidates. */
+export function recoverBinaryGlyphs(band, header, scores, recalibrate, adjust, neighbours, context) {
+  const spec = KANA_SPECS[2 * band + 1];
+  const candidate = solveGlyphWord(scores, spec.whitening, recalibrate, adjust, neighbours, context);
+  if (!candidate) return null;
+  const result = decodeStatus(spec, candidate.word, []);
+  if (typeof result === "number" || result.corrected !== 0) return null;
+  if (!checks(header.tag, header.frame, spec, result.data)) return null;
+  return Object.freeze({ data: result.data, corrected: candidate.corrected, erasures: 0, header });
 }
 
 /** All products and sums are exact integers. */
@@ -1854,9 +2021,10 @@ function compactPair(image, pose, band, header) {
  * capture whose square `frame` decoded under `header` (the stream tag and frame its lanes name).
  *
  * For glyphs around 5–7.5 pixels wide a compact read first tries to verify both lanes together.
- * If the compact glyph word reaches Reed-Solomon and fails, its predictions and samples
- * correct local brightness and light from adjacent glyphs. If that word also reaches
- * Reed-Solomon and fails, a fitted lighting model rescores just the uncertain glyphs.
+ * Complete predictions can guide corrections for local brightness and adjacent glyphs,
+ * then a fitted lighting model can rescore uncertain tiles. If its erasure trials fail,
+ * the binary solver can recalibrate scores and correct spatial bias. It selects one
+ * word across up to four rankings for exact parity and frame checks.
  * On the full read a coarse search finds pilots near their projected positions. The
  * pilots pick the band's blur, an affine shift field fitted to their offsets moves every tile and
  * their levels set the threshold between light and dark tiles; each data tile then takes the

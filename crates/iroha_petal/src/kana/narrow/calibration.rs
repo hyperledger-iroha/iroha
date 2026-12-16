@@ -1,5 +1,5 @@
 //! Reproduce the narrow-band discriminants offline. The receiver estimates
-//! local residuals in integers and needs no training data or matrix solver.
+//! local residuals in integers and uses fixed discriminant weights.
 
 use super::optical::INPUTS;
 use super::*;
@@ -10,7 +10,7 @@ use crate::{
     sim::{CaptureConfig, capture, fit_to_frame},
     stream::StreamEncoder,
 };
-use weights::{OPTICAL, PROFILES};
+use weights::{EXPECTED, OPTICAL, PROFILES, RECALIBRATED};
 
 const FEATURES: usize = GLYPH_COUNT + 4;
 const REFINED_FEATURES: usize = FEATURES + 4 * GLYPH_COUNT;
@@ -112,8 +112,8 @@ impl<const N: usize, const M: usize> Moments<N, M> {
     }
 
     /// Fit symbol means and spill profiles jointly, then whiten the means
-    /// with pooled within-class covariance and a 1/32 mean-variance ridge.
-    fn fit(self) -> ([Weights; M], [Weights; N], Weights) {
+    /// with pooled within-class covariance and a mean-variance ridge.
+    fn fit(self, ridge_divisor: f64) -> ([Weights; M], [Weights; N], Weights) {
         let beta = solve(self.xx, self.xy);
         let mut covariance = self.yy;
         for (i, row) in covariance.iter_mut().enumerate() {
@@ -129,7 +129,7 @@ impl<const N: usize, const M: usize> Moments<N, M> {
             .enumerate()
             .map(|(i, row)| row[i])
             .sum::<f64>()
-            / (32. * M as f64);
+            / (ridge_divisor * M as f64);
         let mut eye = [[0.; M]; M];
         for (i, row) in covariance.iter_mut().enumerate() {
             row[i] += ridge;
@@ -157,6 +157,7 @@ impl<const N: usize, const M: usize> Moments<N, M> {
 type Base = Moments<FEATURES, COARSE_POINTS>;
 type Refined = Moments<REFINED_FEATURES, { 2 * COARSE_POINTS }>;
 type Optical = Moments<REFINED_FEATURES, INPUTS>;
+type Calibration = Moments<GLYPH_COUNT, GLYPH_COUNT>;
 type Profiles = Matrix<FEATURES, COARSE_POINTS>;
 
 /// Deliberately separate payload, counters, poses and noise from qualification.
@@ -232,7 +233,16 @@ struct Observation {
     taps: [i16; COARSE_POINTS],
 }
 
-fn training_bands(optics: &mut [Optical; 2]) -> Vec<Vec<Observation>> {
+struct TrainingScore {
+    side: usize,
+    glyph: usize,
+    row: Scores,
+}
+
+fn training_bands(
+    optics: &mut [Optical; 2],
+    selected: &mut Vec<TrainingScore>,
+) -> Vec<Vec<Observation>> {
     use crate::qualify::Rng;
     let mut random = Xorshift32::new(0x5354_4f4e);
     let payload: Vec<_> = (0..8192).map(|_| random.next_byte()).collect();
@@ -293,6 +303,7 @@ fn training_bands(optics: &mut [Optical; 2]) -> Vec<Vec<Observation>> {
             let model = optical::Model::new(band, &tiles, &signs, means, &masks, |i| {
                 predict(i).unwrap().0
             });
+            let mut scores = [[0; GLYPH_COUNT]; KANA_DATA_TILES];
             let observations = data
                 .iter()
                 .enumerate()
@@ -303,6 +314,7 @@ fn training_bands(optics: &mut [Optical; 2]) -> Vec<Vec<Observation>> {
                     let x = context(cells.kana[index].glyph, masks[i], adjacent);
                     let y = std::array::from_fn(|p| f64::from(values[p]) / optical_scale(p));
                     optics[side].add(x, y);
+                    scores[i] = optical::project(side, masks[i], values, adjacent);
                     Some(Observation {
                         side,
                         strip: strip(index),
@@ -314,6 +326,31 @@ fn training_bands(optics: &mut [Optical; 2]) -> Vec<Vec<Observation>> {
                     })
                 })
                 .collect();
+            // Concentrate the second fit on blurred words. Select them
+            // from the same mixed predictions as the receiver, without
+            // inspecting any labels or parity checks for this decision.
+            if predict_word(28., |i| {
+                let refined = predict(i)?;
+                Some(if refined.1 >= 0.9 {
+                    refined
+                } else {
+                    classify(scores[i])
+                })
+            })
+            .is_none()
+            {
+                for (i, &index) in data.iter().enumerate() {
+                    if tiles[i].is_none() {
+                        continue;
+                    }
+                    let symbol = cells.kana[index];
+                    selected.push(TrainingScore {
+                        side: usize::from(symbol.light),
+                        glyph: usize::from(symbol.glyph),
+                        row: scores[i],
+                    });
+                }
+            }
             bands.push(observations);
         }
     }
@@ -364,7 +401,7 @@ fn optical_scale(p: usize) -> f64 {
 }
 
 fn optical_rows(m: Optical) -> [Row; INPUTS + 4 + 4 * GLYPH_COUNT + 1] {
-    let (w, b, bias) = m.fit();
+    let (w, b, bias) = m.fit(32.);
     let mut rows = [[0; GLYPH_COUNT]; INPUTS + 4 + 4 * GLYPH_COUNT + 1];
     for (p, v) in w.into_iter().enumerate() {
         rows[p] = quantize(v.map(|c| c / optical_scale(p)));
@@ -392,7 +429,7 @@ fn calibrate_refined(bands: &[Vec<Observation>], profiles: &[Profiles; 2]) -> [[
     let stats = augmented(bands, profiles);
     let mut result = [[[0; GLYPH_COUNT]; MASK + 4]; 2];
     for ((m, means), table) in stats.into_iter().zip(profiles).zip(&mut result) {
-        let (w, b, bias) = m.fit();
+        let (w, b, bias) = m.fit(32.);
         let mut rows = [[0.; GLYPH_COUNT]; MASK + 4];
         rows[..COARSE_POINTS].copy_from_slice(&w[..COARSE_POINTS]);
         rows[COARSE_POINTS..SPILL - 1].copy_from_slice(&b[GLYPH_COUNT..FEATURES]);
@@ -430,7 +467,7 @@ fn narrow_discriminants_match_calibration() {
 
 fn reproduce() {
     let fitted = calibrate().map(|m| {
-        let (w, b, bias) = m.fit();
+        let (w, b, bias) = m.fit(32.);
         let mut rows = [[0.; GLYPH_COUNT]; SPILL];
         rows[..COARSE_POINTS].copy_from_slice(&w);
         rows[COARSE_POINTS..SPILL - 1].copy_from_slice(&b[GLYPH_COUNT..]);
@@ -438,7 +475,38 @@ fn reproduce() {
         rows.map(quantize)
     });
     let mut optics = [Optical::new(), Optical::new()];
-    let bands = training_bands(&mut optics);
+    let mut selected = Vec::new();
+    let bands = training_bands(&mut optics, &mut selected);
+    let mut calibration = [Calibration::new(), Calibration::new()];
+    for t in &selected {
+        let mut label = [0.; GLYPH_COUNT];
+        label[t.glyph] = 1.;
+        calibration[t.side].add(label, t.row.map(|v| f64::from(v) / 256.));
+    }
+    let recalibrated = calibration.map(|m| {
+        let (w, _, bias) = m.fit(128.);
+        let mut rows = [[0.; GLYPH_COUNT]; GLYPH_COUNT + 1];
+        rows[..GLYPH_COUNT].copy_from_slice(&w);
+        rows[GLYPH_COUNT] = bias;
+        rows.map(quantize)
+    });
+    // Group by the true glyph only offline. Use the quantized projection
+    // here so the receiver subtracts a mean in exactly the same units.
+    let mut sums = [[[0_i64; GLYPH_COUNT]; GLYPH_COUNT]; 2];
+    let mut counts = [[0_i64; GLYPH_COUNT]; 2];
+    for t in selected {
+        counts[t.side][t.glyph] += 1;
+        let projected = binary::recalibrate(t.row, &recalibrated[t.side]);
+        for (sum, v) in sums[t.side][t.glyph].iter_mut().zip(projected) {
+            *sum += i64::from(v);
+        }
+    }
+    let expected = std::array::from_fn(|side| {
+        std::array::from_fn(|glyph| {
+            let n = counts[side][glyph];
+            sums[side][glyph].map(|s| i16::try_from((s + n / 2).div_euclid(n)).unwrap())
+        })
+    });
     let mut base = [Base::new(), Base::new()];
     for t in bands.iter().flatten() {
         base[t.side].add(features(t.glyph, t.mask), t.taps.map(f64::from));
@@ -458,6 +526,15 @@ fn reproduce() {
     for row in patches.iter().flatten() {
         println!("KANA {row:?}");
     }
+    for row in recalibrated
+        .iter()
+        .flatten()
+        .chain(expected.iter().flatten())
+    {
+        println!("KANA {row:?}");
+    }
+    assert_eq!(recalibrated, RECALIBRATED);
+    assert_eq!(expected, EXPECTED);
     assert_eq!(fitted, WEIGHTS);
     assert_eq!(refined, REFINED);
     assert_eq!(patches, PROFILES);

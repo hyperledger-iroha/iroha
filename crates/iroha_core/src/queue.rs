@@ -3751,6 +3751,17 @@ impl Queue {
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
     ) -> Option<Vec<QueuedTransaction>> {
+        self.pending_input_window(state_view, max_scan, 0)
+    }
+
+    /// Scan at most `max_scan` residents, topping up a short FIFO suffix for the
+    /// requested number of slots before running the ordinary eligibility checks.
+    pub(crate) fn pending_input_window(
+        self: &Arc<Self>,
+        state_view: &StateView<'_>,
+        max_scan: NonZeroUsize,
+        fill_slots: usize,
+    ) -> Option<Vec<QueuedTransaction>> {
         let _ = self.cull_expired_entries_if_due();
         if self.admission_faulted() {
             return None;
@@ -3759,7 +3770,10 @@ impl Queue {
         if self.admission_faulted() {
             return None;
         }
-        let (window, more) = self.pending_order.lock().next_window(max_scan.get());
+        let (window, more) = self
+            .pending_order
+            .lock()
+            .next_window(max_scan.get(), fill_slots);
         let mut sccp_budget = SccpExemptBlockBudgetV1::new(state_view.world());
         let mut sccp_committed_time_ms = None;
         let mut ballots = anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(

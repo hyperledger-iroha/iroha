@@ -25,17 +25,27 @@ once more only if the winning scores have consistent leads across the sector.
 For unread field sectors, the decoder chooses between correcting uneven
 lighting and subtracting light from nearby petals before a single retry.
 
-For glyphs projected at 5–7.5 camera pixels, the band reader first samples a 6
-× 6 grid at the square pose. It measures brightness relative to tiles of the
-same verified polarity and scores strokes and neighbour light together. If the
-glyph word passes the uncertainty check but fails error correction, the reader
-estimates local brightness and spill from neighbouring strokes. If that retry
-also fails within the uncertainty limit, the reader estimates how blur varies
-across the band and rescores only glyphs with confidence below 0.9. Both
-retries reuse the same pixels. Only a complete, frame-matched pair skips the
-pilot search.
-Run `python3 scripts/petal_weights.py --check` from the workspace root to
-verify the SDK copies of the fixed coefficients.
+For glyphs projected at 5–7.5 camera pixels, the band reader first samples a
+6 × 6 grid at the square pose. It measures brightness relative to tiles of
+the same verified polarity and scores strokes and neighbour light together.
+The reader can reuse these samples to estimate local brightness, spill from
+nearby strokes and varying blur. The reader uses Reed–Solomon parity to
+search for likely glyph changes. When optical scores are close, the reader
+uses the tile's verified colour to order alternatives. If no match fits the
+image, the reader can recalibrate the scores and correct for contrast across
+the band. It then ranks changes using pairs of plausible glyphs that differ
+by the same bits. The last ranking estimates light spread from nearby tiles.
+It tries alternatives earlier on weak tiles surrounded by the same colour.
+It also checks for two nearly tied alternatives when the tiles on both sides
+are light. Each ranking checks a different range of pairs when searching
+for four changes. The spatial ranking reserves room for two changes
+farther down the list. For combinations of three or four changes that fit
+the remaining parity bits, the reader uses the image scores to choose
+among up to 32 matches per ranking. It checks all 33 parity bytes and the
+frame-bound CRC on one selected word. Only a complete, frame-matched
+pair skips the pilot search.
+Run `python3 scripts/petal_weights.py --check` from
+the workspace root to verify the SDK copies of the fixed coefficients.
 
 When the pilot threshold fails, the band reader estimates the light and dark
 levels directly from the visible polarity tiles. A verified polarity lets it

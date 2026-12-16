@@ -676,7 +676,7 @@ public enum PetalKana {
             corrections[group] = value / counts[group]
         }
         var confidence = [Double](repeating: 0, count: dataTiles)
-        return softWord(lane, header: header, read: read, signs: signs, completionLimit: 56, onFailure: { prediction in
+        return softWord(lane, header: header, read: read, signs: signs, completionLimit: 68, onFailure: { prediction in
             opticalWord(
                 lane, header: header, read: read, signs: signs, taps: taps, pedestals: pedestals,
                 masks: masks, word: prediction, confidence: confidence
@@ -842,12 +842,12 @@ public enum PetalKana {
             return scores
         }
         var scores = [SIMD16<Int32>](repeating: .zero, count: dataTiles)
-        return softWord(lane, header: header, read: read, signs: signs, onFailure: { _ in
+        return softWord(lane, header: header, read: read, signs: signs, completionLimit: 52, onFailure: { _ in
             // Only now score the strong predictions retained from the previous pass.
             for i in tiles.indices where read[i] && confidence[i] >= 0.9 {
                 scores[i] = opticalScores(i, isLight(i, signs: signs))
             }
-            return resolveGlyphs(lane, header: header, scores: scores)
+            return resolveGlyphs(lane, header: header, scores: scores, read: read, signs: signs, masks: masks)
         }) { i, light in
             if confidence[i] >= 0.9 { return (abs(Int(guesses[slot(tiles[i])])) - 1, confidence[i]) }
             scores[i] = opticalScores(i, light)
@@ -873,17 +873,225 @@ public enum PetalKana {
         var selected = Bits.zero
     }
 
-    /// Keep a basis of likely nibble changes at each tile. Sorting the packed
-    /// keys breaks ties by data order, then glyph. Missing tiles have 16 zeros.
-    private static func glyphMoves(_ scores: [SIMD16<Int32>], hard: inout [UInt8]) -> [Int] {
-        var candidates = [Int]()
-        for (i, row) in scores.enumerated() {
+    /// Mix all 16 optical scores using the verified polarity. The arithmetic
+    /// shift rounds ties toward positive infinity, including negative scores.
+    static func recalibrate(_ row: SIMD16<Int32>, light: Bool) -> SIMD16<Int32> {
+        let table = PetalKanaWeights.recalibrated
+        let base = light ? 17 : 0
+        var sums = SIMD16<Int32>(repeating: 128)
+        for k in 0..<16 { sums &+= table[base + k] &* row[k] }
+        return (sums &>> 8) &+ table[base + 16]
+    }
+
+    /// Fit the local bias of all 16 recalibrated scores independently per
+    /// polarity. Only the two linear axes affect the lead over the runner-up.
+    private struct GlyphField {
+        var count: Int64 = 0
+        var sum = SIMD8<Int64>.zero
+        var squares = SIMD8<Int64>.zero
+        var total = SIMD16<Int64>.zero
+        var cross = [SIMD16<Int64>](repeating: .zero, count: 5)
+        var lead: Int64 = 0
+        var gradient = SIMD2<Int64>.zero
+
+        static func axes(_ index: Int) -> SIMD8<Int64> {
+            let tile = PetalLayout.kanaTiles[index]
+            let x = Int64(tile.column - 17)
+            let y = Int64(2 * tile.row - 9)
+            return SIMD8(x, y, x * y, x * x, y * y, 0, 0, 0)
+        }
+
+        mutating func add(_ scores: SIMD16<Int32>, at position: SIMD8<Int64>, side: Int) {
+            var best = 0
+            for g in 1..<16 where scores[g] > scores[best] { best = g }
+            let expected = PetalKanaWeights.expected[side * 16 + best]
+            var residual = SIMD16<Int64>.zero
+            var gap: Int64 = 2048
+            for g in 0..<16 {
+                if g != best { gap = min(gap, Int64(scores[best]) - Int64(scores[g])) }
+                let delta = Int64(scores[g]) - Int64(expected[g])
+                residual[g] = max(-32768, min(32767, delta))
+            }
+            count += 1
+            sum &+= position
+            squares &+= position &* position
+            total &+= residual
+            for k in cross.indices { cross[k] &+= residual &* position[k] }
+            lead += gap
+            for k in 0..<2 { gradient[k] += gap * position[k] }
+        }
+
+        mutating func fit() {
+            guard count > 0 else { return }
+            for k in cross.indices {
+                let d = count * squares[k] - sum[k] * sum[k]
+                let numerator = (cross[k] &* count) &- (total &* sum[k])
+                cross[k] = d == 0 ? .zero : (numerator &* 256) / d
+                if k < 2 {
+                    let v = 256 * (count * gradient[k] - sum[k] * lead)
+                    gradient[k] = d == 0 ? 0 : v / d
+                }
+            }
+            total &*= 256
+            for k in cross.indices { total &-= cross[k] &* sum[k] }
+            total /= count
+        }
+
+        func adjusted(_ scores: SIMD16<Int32>, at position: SIMD8<Int64>, light: Bool) -> SIMD16<Int32> {
+            var change: Int64 = 0
+            for k in 0..<2 { change += (count * position[k] - sum[k]) * gradient[k] }
+            let gain = max(128, min(384, 256 + change / max(1, lead)))
+            let scale = light ? (9 * gain + 4) / 8 : gain
+            var bias = total
+            for k in cross.indices { bias &+= cross[k] &* position[k] }
+            var result = SIMD16<Int32>.zero
+            for g in 0..<16 {
+                let offset = max(-32768, min(32767, (bias[g] + 128) >> 8))
+                let value = Int64(scores[g]) - offset
+                result[g] = Int32((value * scale + 128) >> 8)
+            }
+            return result
+        }
+    }
+
+    private static func adjustGlyphs(
+        _ rows: inout [SIMD16<Int32>], band: Int, read: [Bool], signs: [UInt8]
+    ) {
+        let tiles = PetalLayout.kanaDataTable[band]
+        var fields = [GlyphField(), GlyphField()]
+        for (i, index) in tiles.enumerated() where read[i] {
+            let side = isLight(i, signs: signs) ? 1 : 0
+            fields[side].add(rows[i], at: GlyphField.axes(index), side: side)
+        }
+        for side in fields.indices { fields[side].fit() }
+        for (i, index) in tiles.enumerated() where read[i] {
+            let light = isLight(i, signs: signs)
+            rows[i] = fields[light ? 1 : 0].adjusted(rows[i], at: GlyphField.axes(index), light: light)
+        }
+    }
+
+    /// Use the verified neighbours, including pilots and clipped tiles.
+    /// The low bits select each neighbour's polarity, the high bits select
+    /// whether it matches the centre. Index 16 pools all visible tiles.
+    static func adjustNeighbours(
+        _ scores: inout [SIMD16<Int32>], read: [Bool], signs: [UInt8], masks: [UInt8]
+    ) {
+        var means = [SIMD16<Int32>](repeating: .zero, count: 17)
+        var counts = [Int32](repeating: 0, count: 17)
+        func groups(_ i: Int, _ light: Bool) -> Int {
+            let mask = Int(masks[i])
+            return mask | ((light ? mask : mask ^ 15) << 4)
+        }
+        for i in scores.indices where read[i] {
+            let light = isLight(i, signs: signs)
+            let row = scores[i]
             var best = 0
             for g in 1..<16 where row[g] > row[best] { best = g }
+            let expected = PetalKanaWeights.expected[(light ? 16 : 0) + best]
+            var residual = SIMD16<Int32>.zero
+            for g in 0..<16 { residual[g] = max(-3072, min(3072, row[g] - expected[g])) }
+            means[16] &+= residual
+            counts[16] += 1
+            let bits = groups(i, light)
+            for k in 0..<8 {
+                let group = 2 * k + ((bits >> k) & 1)
+                means[group] &+= residual
+                counts[group] += 1
+            }
+        }
+        // Even 298 residuals at the clip limit fit a signed Q8 sum.
+        for k in means.indices where counts[k] > 0 {
+            means[k] = (means[k] &* 256) / counts[k]
+        }
+        let centre = means[16] &* 4
+        for i in scores.indices where read[i] {
+            let bits = groups(i, isLight(i, signs: signs))
+            var raw = SIMD16<Int32>.zero
+            var agreement = SIMD16<Int32>.zero
+            for k in 0..<4 {
+                raw &+= means[2 * k + ((bits >> k) & 1)]
+                agreement &+= means[8 + 2 * k + ((bits >> (k + 4)) & 1)]
+            }
+            let correction = ((raw &- centre) &* 3) &+ ((agreement &- centre) &* 6)
+            scores[i] &-= (correction &+ 512) &>> 10
+        }
+    }
+
+    private static let glyphBasis = 230
+    private static let glyphLimit = glyphBasis + 512
+
+    /// An XOR move exchanges each competing glyph with its mate. Use the
+    /// strongest pair to order spatial moves, keeping the first on ties.
+    static func spatialGap(_ row: SIMD16<Int32>, best: Int, glyph: Int, gap: Int) -> Int {
+        guard gap > 0 else { return gap }
+        let delta = best ^ glyph
+        var gain = 0
+        for k in 0..<16 where k != best && k != glyph && row[k] >= row[glyph] {
+            let mate = delta ^ k
+            guard row[mate] <= row[glyph] else { continue }
+            let support = max(0, 320 - (Int(row[glyph]) - Int(row[mate])))
+                - max(0, 320 - (Int(row[best]) - Int(row[k])))
+            if abs(support) > abs(gain) { gain = support }
+        }
+        return min(6143, max(1, gap - gain / 4))
+    }
+
+    /// The scale is in sixty-fourths. It affects only the order of eligible
+    /// moves for tiles with optical context. The raw gap still sets the cost.
+    static func glyphPeak(
+        _ row: SIMD16<Int32>, pass: Int, light: Bool, mask: UInt8
+    ) -> (best: Int, scale: Int) {
+        var best = 0
+        var runnerUp = Int32.min
+        for g in 1..<16 {
+            if row[g] > row[best] {
+                runnerUp = row[best]
+                best = g
+            } else {
+                runnerUp = max(runnerUp, row[g])
+            }
+        }
+        if pass == 0 {
+            let margin = Int(row[best]) - Int(runnerUp)
+            if margin > 0 && margin < 1024 { return (best, light ? 61 : 67) }
+        } else if pass == 3 && row[best] < 6144 {
+            if row[best] < 4096 && mask == (light ? 15 : 0) {
+                var positive = 0
+                for g in 0..<16 where row[g] > 0 { positive += 1 }
+                if positive >= 12 { return (best, 40) }
+            }
+            // With light tiles on both sides, check for a close third
+            // score behind a clear winner. The count includes the winner.
+            let margin = Int(row[best]) - Int(runnerUp)
+            if mask & 3 == 3 && margin >= 1024 && margin < 1536 {
+                let cutoff = Int(runnerUp) - 32
+                var near = 0
+                for g in 0..<16 where Int(row[g]) > cutoff {
+                    near += 1
+                    if near == 3 { return (best, 48) }
+                }
+            }
+        }
+        return (best, 64)
+    }
+
+    /// Keep a basis of likely nibble changes at each tile. Sorting the packed
+    /// keys breaks ties by data order, then glyph. Missing tiles have 16 zeros.
+    private static func glyphMoves(
+        _ scores: [SIMD16<Int32>], hard: inout [UInt8], pass: Int,
+        read: [Bool], signs: [UInt8], masks: [UInt8]
+    ) -> [Int] {
+        var candidates = [Int]()
+        for (i, row) in scores.enumerated() {
+            let (best, weight) = glyphPeak(row, pass: pass, light: isLight(i, signs: signs), mask: masks[i])
+            let scale = read[i] ? weight : 64
             hard[i / 2] |= UInt8(i % 2 == 0 ? best << 4 : best)
             for g in 0..<16 where g != best {
                 let gap = Int(row[best]) - Int(row[g])
-                if gap < 3072 { candidates.append((gap << 13) | (i << 4) | g) }
+                guard gap < 6144 else { continue }
+                let rank = pass == 2 ? spatialGap(row, best: best, glyph: g, gap: gap)
+                    : min(6143, (gap * scale + 32) >> 6)
+                candidates.append((rank << 13) | (i << 4) | g)
             }
         }
         candidates.sort()
@@ -901,15 +1109,131 @@ public enum PetalKana {
                 span &= span - 1
             }
             moves.append((pos << 8) | (delta << shift))
-            if moves.count == 384 { break }
+            if moves.count == glyphLimit { break }
         }
         return moves
     }
 
-    /// Solve the 256 binary parity equations in the first 224 moves. Match
-    /// any remaining syndrome with at most two additional moves, in score order.
-    private static func solveGlyphs(_ moves: [Int], target: Bits) -> [UInt8]? {
-        let count = min(224, moves.count)
+    /// The spatial ranking also tries pairs from a later block of moves.
+    static func quadWindow(pass: Int, j: Int) -> Range<Int> {
+        if pass == 2 && (192..<256).contains(j) { return 192..<j }
+        guard j < 192 else { return 0..<0 }
+        switch pass {
+        case 0: return 0..<min(j, 96)
+        case 2: return 0..<(j < 160 ? min(j, 104) : 16)
+        case 3 where j >= 152: return 0..<(j < 176 ? 80 : 40)
+        default: return 0..<(j < 160 ? min(j, 128) : 48)
+        }
+    }
+
+    /// Index up to 512 reduced moves. The key is linear over XOR so the
+    /// triple and four-move searches can combine keys before comparing full syndromes.
+    private struct Extras {
+        private var heads = [Int16](repeating: -1, count: 4096)
+        private var next = [Int16]()
+        private var keys = [Int]()
+        private(set) var rows = [Equation]()
+
+        static func key(_ bits: Bits) -> Int {
+            var h = bits[0] ^ bits[1] ^ bits[2] ^ bits[3]
+            h ^= h >> 32
+            h ^= h >> 16
+            return Int(h & 32767)
+        }
+
+        mutating func append(_ row: Equation) {
+            let key = Self.key(row.syndrome)
+            let bucket = key & 4095
+            next.append(heads[bucket])
+            heads[bucket] = Int16(rows.count)
+            keys.append(key)
+            rows.append(row)
+        }
+
+        // Buckets run newest first. Keep the earliest exact match in range.
+        func first(_ syndrome: Bits, key: Int, after: Int = -1) -> Int? {
+            var best: Int?
+            var i = Int(heads[key & 4095])
+            while i > after {
+                if rows[i].syndrome == syndrome { best = i }
+                i = Int(next[i])
+            }
+            return best
+        }
+
+        func triples(_ target: Bits, visit: ([Int]) -> Bool) -> Bool {
+            let key = Self.key(target)
+            for j in rows.indices.prefix(320).dropFirst() {
+                let residual = target ^ rows[j].syndrome
+                let pairKey = key ^ keys[j]
+                for i in 0..<j {
+                    let needed = pairKey ^ keys[i]
+                    // A bucket can contain several exact ties. Visit k in
+                    // ascending order even though the links run backwards.
+                    let head = Int(heads[needed & 4095])
+                    var after = j
+                    while head > after, let k = first(residual ^ rows[i].syndrome, key: needed, after: after) {
+                        if visit([i, j, k]) { return true }
+                        after = k
+                    }
+                }
+            }
+            return false
+        }
+
+        /// Add (i, j) only as j passes behind k. Newest first gives descending
+        /// j then i, including ties and bucket collisions. Pair zero is unused.
+        func quads(_ target: Bits, pass: Int, visit: ([Int]) -> Bool) {
+            guard rows.count >= 4 else { return }
+            let key = Self.key(target)
+            var pairs = [UInt16](repeating: 0, count: 32768)
+            // Pack each (i, j) in two bytes and keep the chains contiguous.
+            // Optical has the largest window: 96 * 95 / 2 + 96 * 96 links.
+            var offsets = [Int](repeating: 0, count: min(rows.count, 256))
+            var links = [UInt16]()
+            links.reserveCapacity(min(rows.count * (rows.count - 1) / 2, 13_776))
+            for k in 2..<min(rows.count - 1, 384) {
+                let j = k - 1
+                let window = quadWindow(pass: pass, j: j)
+                if !window.isEmpty {
+                    offsets[j] = links.count - window.lowerBound
+                    for i in window {
+                        let slot = keys[i] ^ keys[j]
+                        links.append(pairs[slot])
+                        pairs[slot] = UInt16((j << 8) | i)
+                    }
+                }
+                let needed = key ^ keys[k]
+                let residual = target ^ rows[k].syndrome
+                for l in (k + 1)..<rows.count {
+                    var pair = Int(pairs[needed ^ keys[l]])
+                    while pair != 0 {
+                        let i = pair & 255
+                        let j = pair >> 8
+                        if rows[i].syndrome ^ rows[j].syndrome == residual ^ rows[l].syndrome {
+                            if visit([i, j, k, l]) { return }
+                        }
+                        pair = Int(links[offsets[j] + i])
+                    }
+                }
+            }
+        }
+    }
+
+    private enum GlyphSolution {
+        case dependent
+        case exhausted
+        case reserved([UInt8])
+        case solved([UInt8])
+    }
+
+    /// Reduce the first 230 moves against the 256 binary parity equations.
+    /// A zero, single or pair match ends this ranking. Otherwise score up to
+    /// 32 exact triples and quadruples before moving to the next ranking.
+    private static func solveGlyphs(
+        _ moves: [Int], target: Bits, scores: [SIMD16<Int32>], hard: [UInt8], pass: Int
+    ) -> GlyphSolution {
+        let count = min(glyphBasis, moves.count)
         var pivots = [Equation](repeating: Equation(), count: 256)
         var occupied = Bits.zero
         func reduce(_ syndrome: Bits) -> Equation {
@@ -927,41 +1251,62 @@ public enum PetalKana {
         for i in 0..<count {
             let move = moves[i]
             var row = reduce(glyphSyndrome(move >> 8, UInt8(truncatingIfNeeded: move)))
-            guard let part = (0..<4).first(where: { row.syndrome[$0] != 0 }) else { return nil }
+            guard let part = (0..<4).first(where: { row.syndrome[$0] != 0 }) else { return .dependent }
             let bit = row.syndrome[part].trailingZeroBitCount
             row.selected[i / 64] |= 1 << (i % 64)
             pivots[64 * part + bit] = row
             occupied[part] |= 1 << bit
         }
-        var answer = reduce(target)
-        var changes = [UInt8](repeating: 0, count: glyphWordLength)
-        func apply(_ move: Int) {
-            changes[move >> 8] ^= UInt8(truncatingIfNeeded: move)
-        }
-        if answer.syndrome != .zero {
-            var extras = [Equation]()
-            for move in moves.dropFirst(count) {
-                let row = reduce(glyphSyndrome(move >> 8, UInt8(truncatingIfNeeded: move)))
-                let residual = answer.syndrome ^ row.syndrome
-                if residual != .zero {
-                    guard let i = extras.firstIndex(where: { $0.syndrome == residual }) else {
-                        extras.append(row)
-                        continue
-                    }
-                    answer.selected ^= extras[i].selected
-                    apply(moves[count + i])
-                }
-                answer.selected ^= row.selected
-                apply(move)
-                answer.syndrome = .zero
-                break
+        let answer = reduce(target)
+        var extras = Extras()
+        var result = GlyphSolution.exhausted
+        var matches = 0
+        func consider(_ indices: [Int]) -> Bool {
+            var selected = answer.selected
+            var changes = [UInt8](repeating: 0, count: glyphWordLength)
+            func apply(_ move: Int) {
+                changes[move >> 8] ^= UInt8(truncatingIfNeeded: move)
             }
-            guard answer.syndrome == .zero else { return nil }
+            for i in indices {
+                selected ^= extras.rows[i].selected
+                apply(moves[count + i])
+            }
+            for i in 0..<count where selected[i / 64] & (1 << (i % 64)) != 0 {
+                apply(moves[i])
+            }
+            if plausible(scores, hard: hard, changes: changes) {
+                result = .solved(changes)
+                return true
+            }
+            if matches == 0 { result = .reserved(changes) }
+            matches += 1
+            return matches == 32
         }
-        for i in 0..<count where answer.selected[i / 64] & (1 << (i % 64)) != 0 {
-            apply(moves[i])
+        if answer.syndrome == .zero {
+            _ = consider([])
+            return result
         }
-        return changes
+        guard moves.count > count else { return .exhausted }
+        for move in moves.dropFirst(count) {
+            let row = reduce(glyphSyndrome(move >> 8, UInt8(truncatingIfNeeded: move)))
+            let residual = answer.syndrome ^ row.syndrome
+            let j = extras.rows.count
+            if residual == .zero {
+                extras.append(row)
+                _ = consider([j])
+                return result
+            }
+            if let i = extras.first(residual, key: Extras.key(residual)) {
+                extras.append(row)
+                _ = consider([i, j])
+                return result
+            }
+            extras.append(row)
+        }
+        if !extras.triples(answer.syndrome, visit: consider) {
+            extras.quads(answer.syndrome, pass: pass, visit: consider)
+        }
+        return result
     }
 
     private static func glyphSyndrome(_ position: Int, _ byte: UInt8) -> Bits {
@@ -974,24 +1319,62 @@ public enum PetalKana {
         return sum
     }
 
-    /// Accept only the first solution, with all 33 parity bytes and the check
-    /// for the verified polarity header intact. No further correction is allowed.
-    static func resolveGlyphs(
-        _ lane: PetalKanaLane, header: PetalLaneHeader, scores: [SIMD16<Int32>]
-    ) -> PetalKanaResult? {
-        var word = [UInt8](repeating: 0, count: glyphWordLength)
-        let moves = glyphMoves(scores, hard: &word)
-        let mask = lane.whitening
-        var target = Bits.zero
-        for i in word.indices {
-            word[i] ^= mask[i]
-            target ^= glyphSyndrome(i, word[i])
+    /// Sum the optical cost of changed nibbles in this ranking. The
+    /// solver's XOR differences apply directly to the whitened hard word.
+    private static func plausible(
+        _ scores: [SIMD16<Int32>], hard: [UInt8], changes: [UInt8]
+    ) -> Bool {
+        var cost: Int64 = 0
+        for i in hard.indices where changes[i] != 0 {
+            for half in 0..<2 {
+                let shift = 4 - 4 * half
+                let a = Int((hard[i] >> shift) & 15)
+                let b = Int(((hard[i] ^ changes[i]) >> shift) & 15)
+                let row = scores[2 * i + half]
+                cost += Int64(row[a]) - Int64(row[b])
+                if cost >= 65536 { return false }
+            }
         }
-        guard let changes = solveGlyphs(moves, target: target) else { return nil }
+        return true
+    }
+
+    /// Keep the earliest costly match in reserve while trying the other
+    /// rankings. Only the selected word reaches the last root and the CRC.
+    static func resolveGlyphs(
+        _ lane: PetalKanaLane, header: PetalLaneHeader, scores: [SIMD16<Int32>],
+        read: [Bool], signs: [UInt8], masks: [UInt8]
+    ) -> PetalKanaResult? {
+        var rows = scores
+        let mask = lane.whitening
+        var saved: (hard: [UInt8], changes: [UInt8])?
+        for pass in 0..<4 {
+            if pass == 1 {
+                for i in rows.indices where read[i] {
+                    rows[i] = recalibrate(rows[i], light: isLight(i, signs: signs))
+                }
+            } else if pass == 2 {
+                adjustGlyphs(&rows, band: lane.band, read: read, signs: signs)
+            } else if pass == 3 {
+                adjustNeighbours(&rows, read: read, signs: signs, masks: masks)
+            }
+            var hard = [UInt8](repeating: 0, count: glyphWordLength)
+            let moves = glyphMoves(rows, hard: &hard, pass: pass, read: read, signs: signs, masks: masks)
+            var target = Bits.zero
+            for i in hard.indices { target ^= glyphSyndrome(i, hard[i] ^ mask[i]) }
+            let solution = solveGlyphs(moves, target: target, scores: rows, hard: hard, pass: pass)
+            if case .dependent = solution { break }
+            if case .solved(let changes) = solution {
+                saved = (hard, changes)
+                break
+            }
+            if case .reserved(let changes) = solution, saved == nil { saved = (hard, changes) }
+        }
+        guard let (hard, changes) = saved else { return nil }
+        var word = [UInt8](repeating: 0, count: glyphWordLength)
         var corrected = 0
-        for i in word.indices where changes[i] != 0 {
-            word[i] ^= changes[i]
-            corrected += 1
+        for i in hard.indices {
+            word[i] = hard[i] ^ changes[i] ^ mask[i]
+            if changes[i] != 0 { corrected += 1 }
         }
         let data = Array(word.prefix(lane.dataLength))
         guard lane.codec.encodeValidated(data) == word, checkMatches(header, lane: lane, data: data) else { return nil }
@@ -1537,7 +1920,7 @@ public enum PetalKana {
             let dark = (sums[0] + counts[0] / 2) / counts[0]
             let light = (sums[1] + counts[1] / 2) / counts[1]
             let masks = neighbourMasks(band: polarity.band, signs: signs)
-            let result = softWord(glyphs, header: verified.header, read: tileRead, signs: signs, completionLimit: 56, onFailure: { word in
+            let result = softWord(glyphs, header: verified.header, read: tileRead, signs: signs, completionLimit: 68, onFailure: { word in
                 refinedWord(
                     glyphs, header: verified.header, read: tileRead, signs: signs, taps: compactTaps,
                     pedestals: [dark, light], masks: masks, word: word

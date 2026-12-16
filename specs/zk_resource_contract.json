@@ -30687,12 +30687,18 @@
           ]
         },
         {
-          "reason": "The FASTPQ quantity census dispatches independent rows to the local execution pool at 256 entries. Smaller inventories use the same ordered seals and prepaid backing. A refused parallel pass replays serially to preserve the first failure. The threshold changes scheduling only.",
+          "reason": "The FASTPQ quantity census and retained output byte check can dispatch independent rows to the local execution pool at 256 entries. Smaller inputs use the same ordered seals or canonical row lengths. A refused parallel pass replays serially to preserve the first failure. The threshold changes scheduling only.",
           "files": [
             {
               "path": "crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs",
               "sites": {
                 "inputs.len() >= 256": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/output_seal.rs",
+              "sites": {
+                "rows.len() >= 256": 1
               }
             }
           ]
@@ -32052,7 +32058,7 @@
           ]
         },
         {
-          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit. A Parliament ranking keeps a working buffer of twice the demanded prefix before it discards the less preferred half (the ranked prefix is exact either way), and a proposer's learned input limit probes upward to at most twice its current value. A quantity archive sizes its short run by the cube root of its row count. With no spare backing it can switch from rotations to an in-place sort above 32 tail entries. Both preserve the exact frozen key order. A proposer scales its scan to usable slots with a 4,096-entry lookahead floor and a fixed local ceiling. Peers validate the proposal independently.",
+          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit. A Parliament ranking keeps a working buffer of twice the demanded prefix before it discards the less preferred half (the ranked prefix is exact either way), and a proposer's learned input limit probes upward to at most twice its current value. Execution taking at least twice the local hint causes immediate backoff. A quantity archive sizes its short run by the cube root of its row count. With no spare backing it can switch from rotations to an in-place sort above 32 tail entries. Both preserve the exact frozen key order. A proposer scales its scan to usable slots with a 4,096-entry lookahead floor and a fixed local ceiling. Peers validate the proposal independently.",
           "files": [
             {
               "path": "crates/iroha_torii/src/collections/engine.rs",
@@ -32184,7 +32190,8 @@
             {
               "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
               "sites": {
-                "estimate.clamp(current.saturating_add(1), current.saturating_mul(2))": 1
+                "estimate.clamp(current.saturating_add(1), current.saturating_mul(2))": 1,
+                "seen.slowest.1 >= budget * 2": 1
               }
             }
           ]

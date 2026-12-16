@@ -50,8 +50,9 @@ enum class PetalDecodeError(
 class PetalLaneResult internal constructor(
     private val bytes: ByteArray,
     /**
-     * Byte positions the Reed–Solomon decoder rewrote: the erased bytes plus any
-     * errors it found among the others (a measure of how close the lane was to failing).
+     * Byte positions rewritten by error and erasure correction. For a
+     * binary glyph solve this counts the distinct bytes changed from
+     * the optical predictions, with zero byte erasures.
      */
     val corrected: Int,
     /** Bytes that were passed to the decoder as erasures. */
@@ -816,31 +817,27 @@ object PetalDecoder {
      * random words).
      */
     internal fun decodeWithErasures(lane: PetalLane, word: ByteArray, confidence: DoubleArray): PetalLaneResult? {
-        PetalLanes.decodeLaneCountedOrNull(lane, word, NO_ERASURES, 0)?.let { return it }
-        val n = word.size
-        // Stable sort of byte positions by confidence (`sort_by` with `total_cmp`).
-        val order = IntArray(n) { it }
-        for (i in 1 until n) {
-            val position = order[i]
-            val key = confidence[position]
-            var j = i - 1
-            while (j >= 0 && PetalNumerics.totalCompare(confidence[order[j]], key) > 0) {
-                order[j + 1] = order[j]
-                j -= 1
-            }
-            order[j + 1] = position
-        }
+        if (word.size != lane.wordLength) return null
+        val mask = lane.whiteningBytes
+        val trial = ByteArray(word.size) { (word[it].toInt() xor mask[it].toInt()).toByte() }
+        val trials = lane.codec.Trials(trial)
+        val first = trials.decodeInto(trial, NO_ERASURES, 0)
+        if (first >= 0) return PetalLaneResult(trial.copyOf(lane.dataLength), first, 0)
+
         val nsym = lane.parityLength
-        val schedule = intArrayOf(nsym / 8, nsym / 4, nsym / 3, nsym / 2)
-        val trial = ByteArray(n)
+        val order = IntArray(nsym / 2)
+        PetalNumerics.leastConfident(confidence, word.size, order, order.size)
         var previous = 0
-        for (erasures in schedule) {
-            if (erasures == previous) continue // `dedup` of consecutive repeats
+        for (erasures in intArrayOf(nsym / 8, nsym / 4, nsym / 3, nsym / 2)) {
+            // Zeroing a transmitted byte leaves its mask after unwhitening.
+            // Update only newly erased symbols in the received word.
+            for (index in previous until erasures) {
+                val at = order[index]
+                trials.replace(at, mask[at])
+            }
             previous = erasures
-            word.copyInto(trial)
-            // zero the erased bytes so stale values cannot leak through
-            for (index in 0 until erasures) trial[order[index]] = 0
-            return PetalLanes.decodeLaneCountedOrNull(lane, trial, order, erasures) ?: continue
+            val corrected = trials.decodeInto(trial, order, erasures)
+            if (corrected >= 0) return PetalLaneResult(trial.copyOf(lane.dataLength), corrected, erasures)
         }
         return null
     }
@@ -897,7 +894,6 @@ object PetalDecoder {
     private object Neighbourhoods {
         val START = IntArray(PetalLayout.FIELD_CELLS + 1)
         val CELLS: ShortArray
-        val LARGEST: Int
 
         // Positive weights for the closer neighbours, in the original cell order.
         val CLOSE_START = IntArray(PetalLayout.FIELD_CELLS + 1)
@@ -908,7 +904,6 @@ object PetalDecoder {
         init {
             var cells = ShortArray(PetalLayout.FIELD_CELLS * 32)
             var count = 0
-            var largest = 0
             var close = ShortArray(PetalLayout.FIELD_CELLS * 6)
             var weights = DoubleArray(close.size)
             var used = 0
@@ -941,11 +936,9 @@ object PetalDecoder {
                     }
                 }
                 TOTAL_WEIGHT[cell] = PetalNumerics.max(TOTAL_WEIGHT[cell], 1e-8)
-                largest = maxOf(largest, count - START[cell])
             }
             START[PetalLayout.FIELD_CELLS] = count
             CELLS = cells.copyOf(count)
-            LARGEST = largest
             CLOSE_START[PetalLayout.FIELD_CELLS] = used
             CLOSE_CELLS = close.copyOf(used)
             WEIGHTS = weights.copyOf(used)
@@ -961,28 +954,50 @@ object PetalDecoder {
     private fun localLevels(levels: DoubleArray, out: DoubleArray, workspace: PetalWorkspace, skip: Int) {
         val start = Neighbourhoods.START
         val neighbours = Neighbourhoods.CELLS
-        val values = workspace.neighbourValues(Neighbourhoods.LARGEST)
+        val values = workspace.neighbourValues(2 * NEIGHBOURHOOD_ENDS)
         for (position in PetalLayout.SECTOR_ORDER.indices) {
             if (skip and (1 shl (position / PetalLayout.SECTOR_CELLS)) != 0) continue
             val cell = PetalLayout.SECTOR_ORDER[position]
             val from = start[cell]
             val n = start[cell + 1] - from
-            // insertion sort by `total_cmp` (equal keys are identical values)
-            for (index in 0 until n) {
-                val value = levels[neighbours[from + index].toInt()]
+            // Only the two ends enter the local contrast estimate. Sort
+            // the first ten levels together, then maintain each end in
+            // ascending order so the floating-point sums stay identical.
+            // Compute the total-order key once per level, not per comparison.
+            val count = minOf(n, 2 * NEIGHBOURHOOD_ENDS)
+            for (index in 0 until count) {
+                val value = PetalNumerics.orderedBits(levels[neighbours[from + index].toInt()].toRawBits())
                 var at = index
-                while (at > 0 && PetalNumerics.totalCompare(values[at - 1], value) > 0) {
+                while (at > 0 && values[at - 1] > value) {
                     values[at] = values[at - 1]
                     at -= 1
                 }
                 values[at] = value
             }
-            val ends = maxOf(minOf(NEIGHBOURHOOD_ENDS, n / 2), 1)
+            val ends = maxOf(count / 2, 1)
+            for (index in count until n) {
+                val value = PetalNumerics.orderedBits(levels[neighbours[from + index].toInt()].toRawBits())
+                if (value < values[ends - 1]) {
+                    var at = ends - 1
+                    while (at > 0 && values[at - 1] > value) {
+                        values[at] = values[at - 1]
+                        at -= 1
+                    }
+                    values[at] = value
+                } else if (value > values[ends]) {
+                    var at = ends
+                    while (at + 1 < count && values[at + 1] < value) {
+                        values[at] = values[at + 1]
+                        at += 1
+                    }
+                    values[at] = value
+                }
+            }
             var low = -0.0
-            for (index in 0 until ends) low += values[index]
+            for (index in 0 until ends) low += Double.fromBits(PetalNumerics.orderedBits(values[index]))
             low /= ends.toDouble()
             var high = -0.0
-            for (index in n - ends until n) high += values[index]
+            for (index in count - ends until count) high += Double.fromBits(PetalNumerics.orderedBits(values[index]))
             high /= ends.toDouble()
             out[cell] = (levels[cell] - low) / PetalNumerics.max(high - low, 0.05)
         }

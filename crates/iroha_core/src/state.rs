@@ -1818,7 +1818,7 @@ macro_rules! build_world_transaction_from_fields {
     (
         $state:expr,
         $telemetry:expr,
-        $axt_lane_config:expr,
+        $effective_catalog:expr,
         $axt_current_slot:expr,
         $axt_lane_map:expr;
         [$($prefix:ident,)*]
@@ -1835,14 +1835,16 @@ macro_rules! build_world_transaction_from_fields {
             execution_deferral: std::cell::RefCell::default(),
             uid_binding_execution,
             policy_decode_controls,
-            dataspace_catalog: fields.dataspace_catalog.clone(),
+            // A State child uses the current effective catalog, even when its
+            // World parent still holds an earlier projection. Clone only the
+            // chosen catalog and keep the original parent as the apply sink.
+            dataspace_catalog: $effective_catalog.unwrap_or(&fields.dataspace_catalog).clone(),
             quantity_mutation_observation: fastpq_quantity_capture::QuantityMutationObservation::default(),
             axt_last_authorization_identities: authorization_identities,
             axt_authorization_transitioned: BTreeSet::new(),
             $($prefix: world_field_transaction!(fields.$prefix, $prefix),)*
             $($privacy: world_field_transaction!(fields.$privacy, $privacy),)*
             $($suffix: world_field_transaction!(fields.$suffix, $suffix),)*
-            axt_lane_config: $axt_lane_config,
             axt_current_slot: $axt_current_slot,
             axt_lane_map: $axt_lane_map,
             current_dataspace_id: None,
@@ -1868,7 +1870,7 @@ macro_rules! build_world_transaction {
     (
         $state:expr,
         $telemetry:expr,
-        $axt_lane_config:expr,
+        $effective_catalog:expr,
         $axt_current_slot:expr,
         $axt_lane_map:expr
     ) => {
@@ -1876,7 +1878,7 @@ macro_rules! build_world_transaction {
             build_world_transaction_from_fields,
             $state,
             $telemetry,
-            $axt_lane_config,
+            $effective_catalog,
             $axt_current_slot,
             $axt_lane_map
         )
@@ -8429,11 +8431,11 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) external_event_sink: &'block mut Vec<EventBox>,
     /// Transaction-local buffer of external events. Dropping a transaction drops its events.
     pub(crate) external_event_buf: Vec<EventBox>,
-    /// Lane catalog snapshot used when deriving AXT policy caches.
-    pub(crate) axt_lane_config: LaneConfig,
     /// Current slot snapshot used when deriving AXT policy caches.
     pub(crate) axt_current_slot: u64,
-    /// Dataspace-to-lane map used when deriving AXT policy caches.
+    /// Exact data space to lane projection used when deriving AXT policies.
+    /// This includes the active-height filter on a State transaction. Event
+    /// refreshes reuse these bindings without retaining the entire configuration.
     pub(crate) axt_lane_map: BTreeMap<DataSpaceId, LaneId>,
     /// Last authorization identity observed inside this transaction.
     axt_last_authorization_identities: BTreeMap<DataSpaceId, AxtAuthorizationId>,
@@ -24480,7 +24482,7 @@ impl<'world> WorldBlock<'world> {
         self.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             telemetry,
-            axt_lane_config,
+            None,
             axt_current_slot,
             axt_lane_map,
         )
@@ -24488,14 +24490,14 @@ impl<'world> WorldBlock<'world> {
     pub(crate) fn try_transaction_with_axt_lane_map(
         &mut self,
         #[cfg(feature = "telemetry")] telemetry: Option<&'world StateTelemetry>,
-        axt_lane_config: LaneConfig,
+        effective_catalog: Option<&DataSpaceCatalog>,
         axt_current_slot: u64,
         axt_lane_map: BTreeMap<DataSpaceId, LaneId>,
     ) -> Result<Box<WorldTransaction<'_, 'world>>, StateStorageAdmissionError> {
         Ok(build_world_transaction!(
             self,
             telemetry,
-            axt_lane_config,
+            effective_catalog,
             axt_current_slot,
             axt_lane_map
         ))
@@ -25174,12 +25176,10 @@ impl WorldTransaction<'_, '_> {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn rebuild_axt_policies_from_space_directory(
         &mut self,
-        lane_config: &LaneConfig,
         current_slot: u64,
     ) -> Option<AxtPolicySnapshot> {
         use std::collections::btree_map::Entry;
         self.axt_current_slot = current_slot;
-        self.axt_lane_config = lane_config.clone();
         let durable_counters: BTreeMap<_, _> = self
             .axt_handle_counters
             .view()
@@ -25187,7 +25187,7 @@ impl WorldTransaction<'_, '_> {
             .map(|(dsid, record)| (*dsid, *record))
             .collect();
         let mut had_active_manifest = false;
-        let lane_for_dataspace = self.axt_lane_map.clone();
+        let lane_for_dataspace = &self.axt_lane_map;
         let active_lanes: BTreeSet<_> = lane_for_dataspace.values().copied().collect();
         if lane_for_dataspace.is_empty() {
             let stale: Vec<_> = self
@@ -25354,7 +25354,6 @@ impl WorldTransaction<'_, '_> {
         uaid: UniversalAccountId,
         dataspace: DataSpaceId,
         expired_epoch: u64,
-        lane_config: &LaneConfig,
         current_slot: u64,
     ) -> Result<SpaceDirectoryManifestExpired, Error> {
         let mut set = self
@@ -25374,7 +25373,7 @@ impl WorldTransaction<'_, '_> {
         set.upsert(record);
         self.space_directory_manifests.insert(uaid, set);
         self.rebuild_space_directory_bindings(uaid);
-        let _ = self.rebuild_axt_policies_from_space_directory(lane_config, current_slot);
+        let _ = self.rebuild_axt_policies_from_space_directory(current_slot);
         let payload = SpaceDirectoryManifestExpired {
             dataspace,
             uaid,
@@ -25391,7 +25390,6 @@ impl WorldTransaction<'_, '_> {
     pub(crate) fn expire_due_space_directory_manifests(
         &mut self,
         current_epoch: u64,
-        lane_config: &LaneConfig,
         current_slot: u64,
     ) -> usize {
         let mut due: Vec<(UniversalAccountId, DataSpaceId, u64)> = Vec::new();
@@ -25421,7 +25419,6 @@ impl WorldTransaction<'_, '_> {
                     uaid,
                     dataspace,
                     expired_epoch,
-                    lane_config,
                     current_slot,
                 ) {
                     Ok(payload) => {
@@ -25448,7 +25445,7 @@ impl WorldTransaction<'_, '_> {
             })
             .count();
         if expired > 0 {
-            let _ = self.rebuild_axt_policies_from_space_directory(lane_config, current_slot);
+            let _ = self.rebuild_axt_policies_from_space_directory(current_slot);
         }
         expired
     }
@@ -25459,18 +25456,14 @@ impl WorldTransaction<'_, '_> {
                     record.lifecycle.mark_activated(payload.activation_epoch);
                 });
                 self.rebuild_space_directory_bindings(payload.uaid);
-                let lane_config = self.axt_lane_config.clone();
-                let current_slot = self.axt_current_slot;
-                let _ = self.rebuild_axt_policies_from_space_directory(&lane_config, current_slot);
+                self.refresh_axt_policies_from_directory();
             }
             SpaceDirectoryEvent::ManifestExpired(payload) => {
                 self.update_space_directory_manifest(payload.uaid, payload.dataspace, |record| {
                     record.lifecycle.mark_expired(payload.expired_epoch);
                 });
                 self.rebuild_space_directory_bindings(payload.uaid);
-                let lane_config = self.axt_lane_config.clone();
-                let current_slot = self.axt_current_slot;
-                let _ = self.rebuild_axt_policies_from_space_directory(&lane_config, current_slot);
+                self.refresh_axt_policies_from_directory();
             }
             SpaceDirectoryEvent::ManifestRevoked(payload) => {
                 self.update_space_directory_manifest(payload.uaid, payload.dataspace, |record| {
@@ -25479,9 +25472,7 @@ impl WorldTransaction<'_, '_> {
                         .mark_revoked(payload.revoked_epoch, payload.reason.clone());
                 });
                 self.rebuild_space_directory_bindings(payload.uaid);
-                let lane_config = self.axt_lane_config.clone();
-                let current_slot = self.axt_current_slot;
-                let _ = self.rebuild_axt_policies_from_space_directory(&lane_config, current_slot);
+                self.refresh_axt_policies_from_directory();
             }
         }
     }
@@ -26928,7 +26919,6 @@ impl WorldTransaction<'_, '_> {
             #[cfg(feature = "telemetry")]
                 telemetry: _,
             internal_event_buf: _,
-            axt_lane_config: _,
             axt_current_slot: _,
             axt_lane_map: _,
             axt_last_authorization_identities: _,
@@ -27838,9 +27828,7 @@ impl WorldTransaction<'_, '_> {
     }
     /// Refresh cached AXT policies from Space Directory manifests and lane bindings.
     fn refresh_axt_policies_from_directory(&mut self) {
-        let lane_config = self.axt_lane_config.clone();
-        let current_slot = self.axt_current_slot;
-        let _ = self.rebuild_axt_policies_from_space_directory(&lane_config, current_slot);
+        let _ = self.rebuild_axt_policies_from_space_directory(self.axt_current_slot);
     }
 }
 #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -30359,17 +30347,14 @@ impl State {
                 .world
                 .try_block(&s.ivm_execution_budget())
                 .map_err(StateStorageAdmissionError::World)?;
-            #[cfg(feature = "telemetry")]
             let mut wtx = wblock.try_transaction_with_axt_lane_map(
+                #[cfg(feature = "telemetry")]
                 Some(&s.telemetry),
-                lane_config.clone(),
+                None,
                 0,
                 axt_lane_map,
             )?;
-            #[cfg(not(feature = "telemetry"))]
-            let mut wtx =
-                wblock.try_transaction_with_axt_lane_map(lane_config.clone(), 0, axt_lane_map)?;
-            let _ = wtx.rebuild_axt_policies_from_space_directory(&lane_config, 0);
+            let _ = wtx.rebuild_axt_policies_from_space_directory(0);
             wtx.apply();
             wblock.commit();
         }
@@ -31596,7 +31581,7 @@ impl State {
         let mut wtx = sb.world.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             Some(sb.telemetry),
-            sb.nexus.lane_config.clone(),
+            None,
             current_slot,
             axt_lane_map,
         )?;
@@ -31667,11 +31652,8 @@ impl State {
             program.lifecycle = FeeSponsorProgramLifecycle::Active;
             wtx.fee_sponsor_programs.insert(program_id, program);
         }
-        let _expired_manifests = wtx.expire_due_space_directory_manifests(
-            now_h.saturating_sub(1),
-            &sb.nexus.lane_config,
-            current_slot,
-        );
+        let _expired_manifests =
+            wtx.expire_due_space_directory_manifests(now_h.saturating_sub(1), current_slot);
         apply_confidential_transitions(&mut wtx, &transitions, sb.zk.registry_max_delta_per_block);
         // Governed runtime change sets take effect before ordinary execution of their height.
         let committee =
@@ -31708,7 +31690,6 @@ impl State {
             sb.fastpq_quantity_candidate.apply(quantity_candidate);
             let fields = &mut *sb;
             let mut context = crate::runtime::migration::MigrationContext {
-                lane_config: &fields.nexus.lane_config,
                 current_slot,
                 lane_map: &axt_lane_map,
                 quantity_candidate: &mut fields.fastpq_quantity_candidate,
@@ -31732,7 +31713,7 @@ impl State {
             wtx = sb.world.try_transaction_with_axt_lane_map(
                 #[cfg(feature = "telemetry")]
                 Some(sb.telemetry),
-                sb.nexus.lane_config.clone(),
+                None,
                 current_slot,
                 axt_lane_map,
             )?;
@@ -32029,7 +32010,7 @@ impl State {
         let mut wtx = sb.world.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             Some(sb.telemetry),
-            sb.nexus.lane_config.clone(),
+            None,
             current_slot,
             axt_lane_map,
         )?;
@@ -40876,7 +40857,19 @@ impl<'state> StateBlock<'state> {
                     .sort_by(|left, right| left.key.cmp(&right.key));
                 // D7 is one mandatory original source write; retain exact physical
                 // backing before any witness/result owner can outlive this State.
-                let witness = state.retain_quantity_source_witness(witness)?;
+                // The immutable event buffer is independent of witness retention.
+                // Keep recorder access and every fallible ownership step on State.
+                let pool = state
+                    .execution_output_plan
+                    .as_ref()
+                    .and_then(|_| state.state_ref.pipeline_parallelism().pool());
+                let (witness, prepared_events) =
+                    output_publication::ExternalEventSeal::prepare_during(
+                        &state.world.external_event_buf,
+                        pool.as_deref(),
+                        || state.retain_quantity_source_witness(witness),
+                    );
+                let witness = witness?;
                 let entry_dsid_bytes: BTreeMap<Hash, [u8; 16]> = state
                     .fastpq_entry_dataspaces
                     .iter()
@@ -40904,7 +40897,7 @@ impl<'state> StateBlock<'state> {
                     entry_dataspaces: entry_dsid_bytes,
                     _source_inventory: Some(source_inventory),
                 });
-                state.bind_captured_execution_output_witness(&witness)?;
+                state.bind_captured_execution_output_witness(&witness, prepared_events)?;
                 // Publish only after every fallible preparation and binding check.
                 state
                     .fields
@@ -41308,7 +41301,7 @@ impl<'state> StateBlock<'state> {
         let mut world = match fields.world.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             ingest_event_telemetry.then_some(fields.telemetry),
-            fields.nexus.lane_config.clone(),
+            Some(&fields.nexus.dataspace_catalog),
             axt_current_slot,
             axt_lane_map,
         ) {
@@ -41320,7 +41313,6 @@ impl<'state> StateBlock<'state> {
                 return Err(error);
             }
         };
-        world.dataspace_catalog = fields.nexus.dataspace_catalog.clone();
         world.retail_fee_now_ms =
             u64::try_from(fields._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX);
         world.retail_fee_height = fields._curr_block.height().get();
@@ -44728,10 +44720,8 @@ impl StateTransaction<'_, '_> {
     pub fn refresh_axt_policies_from_directory(&mut self) -> Option<AxtPolicySnapshot> {
         let block_height = self.block_height();
         self.world.axt_lane_map = axt_active_lane_map_at_height(&self.nexus, block_height);
-        self.world.rebuild_axt_policies_from_space_directory(
-            &self.nexus.lane_config,
-            self.axt_current_slot(),
-        )
+        self.world
+            .rebuild_axt_policies_from_space_directory(self.axt_current_slot())
     }
     /// Register a confidential proof verification, enforcing per-transaction and per-block quotas.
     ///

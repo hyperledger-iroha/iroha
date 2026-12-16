@@ -89,10 +89,10 @@ fn effect_scratch_limit_does_not_limit_canonical_digest() {
     for length in [0, 10, 1024, 8192] {
         let value = vec![0x81_u8; length];
         let domain = b"test-effect-frame";
-        assert_eq!(
-            immutable_effect_digest(domain, &value).unwrap(),
-            Hash::new_from_chunks(&[domain, &norito::encode_canonical(&value).unwrap()])
-        );
+        let frame = norito::encode_canonical(&value).unwrap();
+        let (digest, measured) = immutable_effect_digest(domain, &value).unwrap();
+        assert_eq!(digest, Hash::new_from_chunks(&[domain, &frame]));
+        assert_eq!(measured, (frame.len() <= 1024).then_some(frame.len()));
     }
 }
 
@@ -108,7 +108,7 @@ fn immutable_effect_digest_equals_the_stream_with_and_without_a_codec_meter() {
             let borrowed = Effect::from(FastpqExecutionEffectRefV1::from(effect));
             let streamed = canonical_effect_digest(effect_domain, &borrowed).unwrap();
             assert_eq!(
-                immutable_effect_digest(effect_domain, &borrowed).unwrap(),
+                immutable_effect_digest(effect_domain, &borrowed).unwrap().0,
                 streamed
             );
             // A metered caller runs the stream itself and reaches the same digest.
@@ -116,19 +116,69 @@ fn immutable_effect_digest_equals_the_stream_with_and_without_a_codec_meter() {
                 assert!(norito::core::decode_limits_active());
                 immutable_effect_digest(effect_domain, &borrowed)
             });
-            assert_eq!(metered.unwrap(), streamed);
+            assert_eq!(metered.unwrap(), (streamed, None));
         }
         let context_domain = b"fastpq:execution-effects:v1:context|";
         let streamed = canonical_effect_digest(context_domain, &tape.context).unwrap();
         assert_eq!(
-            immutable_effect_digest(context_domain, &tape.context).unwrap(),
+            immutable_effect_digest(context_domain, &tape.context)
+                .unwrap()
+                .0,
             streamed
         );
         let metered = norito::core::with_decode_limits_scope(limits, || {
             immutable_effect_digest(context_domain, &tape.context)
         });
-        assert_eq!(metered.unwrap(), streamed);
+        assert_eq!(metered.unwrap(), (streamed, None));
     }
+}
+
+#[test]
+fn measured_append_reuses_only_complete_unmetered_frames_and_preserves_the_chain() {
+    let tape = frames();
+    let mut journal = FastpqExecutionEffectCommitmentV1::new(tape.context);
+    for effect in &tape.effects {
+        let frame = norito::encode_canonical(effect).unwrap();
+        let before = journal;
+        assert_eq!(
+            journal.append_measured(effect.into()).unwrap(),
+            Some(frame.len())
+        );
+        let mut metered = before;
+        let work = norito::core::EncodeWorkLimits {
+            max_operations: usize::MAX,
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_depth: 256,
+        };
+        norito::core::with_bounded_encode_work(work, || {
+            assert_eq!(metered.append_measured(effect.into())?, None);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(metered, journal);
+        let mut nested = before;
+        {
+            let _depth = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            assert_eq!(nested.append_measured(effect.into()).unwrap(), None);
+        }
+        assert_eq!(nested, journal);
+        let mut refused = before;
+        let mut failed = false;
+        let _ = norito::core::with_bounded_encode_work(
+            norito::core::EncodeWorkLimits {
+                max_operations: 0,
+                ..work
+            },
+            || {
+                failed = refused.append_measured(effect.into()).is_err();
+                Ok(())
+            },
+        );
+        assert!(failed);
+        assert_eq!(refused, before);
+    }
+    assert_eq!(journal.digest().unwrap(), owned_oracle(&tape));
 }
 
 #[test]

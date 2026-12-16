@@ -115,11 +115,7 @@ object PetalLocator {
         if (mask.isEmpty()) return mask
         val threshold = Threshold(image, PetalWorkspace())
         threshold.start(sensitivity)
-        for (y in 0 until image.height) {
-            threshold.beginRow(y)
-            val base = y * image.width
-            for (x in 0 until image.width) mask[base + x] = threshold.bright(x, base + x)
-        }
+        for (y in 0 until image.height) threshold.writeRow(y, mask, y * image.width)
         return mask
     }
 
@@ -283,7 +279,8 @@ object PetalLocator {
                 stage += 1
                 val local = threshold ?: Threshold(image, workspace).also { threshold = it }
                 local.start(sensitivity)
-                val count = label(image.width, image.height, workspace, local::beginRow, local::bright)
+                val row = local.mask
+                val count = label(image.width, image.height, workspace, { local.writeRow(it, row, 0) }) { x, _ -> row[x] }
                 val finders = blossoms(workspace, count)
                 val strong = strongFinders(finders)
                 if (inferred == null) {
@@ -341,7 +338,10 @@ object PetalLocator {
         private val columns: IntArray
         private val prefix: IntArray
         private val range: Double
-        private val floor: Double
+        private val floor: Int
+        // Luma values at or below the floor keep -1, which rejects
+        // every nonnegative box sum in the interior loop.
+        private val cutoffs = IntArray(256) { -1 }
         private var margin = 0.0
         private var rows = 0
 
@@ -355,12 +355,31 @@ object PetalLocator {
             val total = pixels.size.toDouble()
             val low = percentile(histogram, total, 0.02)
             range = PetalNumerics.max(percentile(histogram, total, 0.995) - low, 8.0)
-            floor = low + 0.2 * range
+            floor = (low + 0.2 * range).toInt()
         }
 
         /** Reset on each sensitivity pass. The first row adds the lower edge. */
         fun start(sensitivity: Double) {
             margin = PetalNumerics.max(sensitivity * range, 5.0)
+            // Interior boxes share one area. Tabulate the last passing
+            // integer sum for each luma using the original floating-point
+            // comparison at the boundary, including exact equality.
+            // One sum step changes the mean by at least 1 / 129², so
+            // rounding can affect only a neighbour of the estimated cutoff.
+            val side = 2 * radius + 1
+            val area = (side * side).toDouble()
+            for (v in floor + 1..255) {
+                if (v <= margin) {
+                    cutoffs[v] = -1
+                    continue
+                }
+                val sum = ((v - margin) * area).toInt()
+                cutoffs[v] = when {
+                    v <= sum / area + margin -> sum - 1
+                    v > (sum + 1) / area + margin -> sum + 1
+                    else -> sum
+                }
+            }
             columns.fill(0, 0, w)
             for (y in 0 until minOf(h, radius)) {
                 val base = y * w
@@ -368,9 +387,24 @@ object PetalLocator {
             }
         }
 
-        fun beginRow(y: Int) {
+        private fun beginRow(y: Int) {
             val entering = y + radius
             val leaving = y - radius - 1
+            rows = minOf(h, entering + 1) - maxOf(0, y - radius)
+            // Most rows have both edges. Update the column window and
+            // its prefix in one pass while each new sum is in a register.
+            if (entering < h && leaving >= 0) {
+                val add = entering * w
+                val sub = leaving * w
+                var sum = 0
+                for (x in 0 until w) {
+                    val value = columns[x] + (pixels[add + x].toInt() and 255) - (pixels[sub + x].toInt() and 255)
+                    columns[x] = value
+                    sum += value
+                    prefix[x + 1] = sum
+                }
+                return
+            }
             if (entering < h) {
                 val base = entering * w
                 for (x in 0 until w) columns[x] += pixels[base + x].toInt() and 255
@@ -379,7 +413,6 @@ object PetalLocator {
                 val base = leaving * w
                 for (x in 0 until w) columns[x] -= pixels[base + x].toInt() and 255
             }
-            rows = minOf(h, entering + 1) - maxOf(0, y - radius)
             var sum = 0
             for (x in 0 until w) {
                 sum += columns[x]
@@ -387,8 +420,25 @@ object PetalLocator {
             }
         }
 
-        fun bright(x: Int, index: Int): Boolean {
-            val value = (pixels[index].toInt() and 255).toDouble()
+        val mask = BooleanArray(w)
+
+        fun writeRow(y: Int, out: BooleanArray, offset: Int) {
+            beginRow(y)
+            val base = y * w
+            // The interior uses the precomputed thresholds throughout.
+            // Keep clipping and floating-point comparisons at the edges.
+            val first = if (rows == 2 * radius + 1 && 2 * radius < w) radius else w
+            val end = if (first == w) w else w - radius
+            for (x in 0 until first) out[offset + x] = edge(x, base + x)
+            for (x in first until end) {
+                val value = pixels[base + x].toInt() and 255
+                out[offset + x] = prefix[x + radius + 1] - prefix[x - radius] <= cutoffs[value]
+            }
+            for (x in end until w) out[offset + x] = edge(x, base + x)
+        }
+
+        private fun edge(x: Int, index: Int): Boolean {
+            val value = pixels[index].toInt() and 255
             if (value <= floor) return false
             val left = maxOf(0, x - radius)
             val right = minOf(w, x + radius + 1)
@@ -442,7 +492,7 @@ object PetalLocator {
                     parent[next] = next
                     next += 1
                     next - 1
-                } else if (up == 0) {
+                } else if (up == 0 || left == up) {
                     left
                 } else if (left == 0) {
                     up
@@ -456,6 +506,9 @@ object PetalLocator {
                 }
             }
         }
+        // Union links always point to earlier labels. Ascending order
+        // resolves every root once before accumulating its pixel moments.
+        for (id in 1 until next) parent[id] = parent[parent[id]]
         workspace.ensureComponents(next)
         val area = workspace.area
         val minX = workspace.minX
@@ -479,18 +532,16 @@ object PetalLocator {
             for (x in 0 until w) {
                 val labelValue = labels[base + x]
                 if (labelValue == 0) continue
-                val root = findRoot(parent, labelValue)
+                val root = parent[labelValue]
                 if (area[root] == 0) {
                     minX[root] = x
                     maxX[root] = x
                     minY[root] = y
-                    maxY[root] = y
                 }
                 area[root] += 1
                 if (x < minX[root]) minX[root] = x
                 if (x > maxX[root]) maxX[root] = x
-                if (y < minY[root]) minY[root] = y
-                if (y > maxY[root]) maxY[root] = y
+                maxY[root] = y
                 val px = x + 0.5
                 sumX[root] += px
                 sumY[root] += py

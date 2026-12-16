@@ -72,6 +72,7 @@ from iroha_petal.kana import (
     _neighbour_bias,
     _neighbour_masks,
     _observe_band,
+    _recover_binary_glyphs,
     _recover_glyphs,
     _recover_polarity,
     _soft_glyph,
@@ -109,6 +110,7 @@ from iroha_petal.layout import (
     kana_tiles,
 )
 from iroha_petal.render import Palette, card_height_px, draw_list, kana_glyph_strokes
+from iroha_petal.rs import ReedSolomon
 from iroha_petal.session import KANA_BACKOFF, KANA_MEMORY
 from iroha_petal.turns import turn_first_id
 
@@ -337,6 +339,309 @@ class KanaLaneTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             kana_first_id(65_536, KanaLane.P0)
 
+    def test_binary_recovery_requires_all_parity_roots_and_the_exact_frame(self) -> None:
+        header = LaneHeader(42, 900)
+        lane = KanaLane.K1
+        data = kana_data(header, lane, bytes([0xA3]) * 112)
+        word = bytearray(encode_kana_lane(lane, data))
+
+        def hard_scores() -> List[List[int]]:
+            rows = [[-6144] * 16 for _ in range(KANA_DATA_TILES)]
+            for i, row in enumerate(rows):
+                row[(word[i // 2] >> (0 if i & 1 else 4)) & 15] = 0
+            return rows
+
+        scores = hard_scores()
+        for i in range(0, 50, 2):
+            scores[i] = [0] * 16
+        read = _recover_binary_glyphs(lane, header, scores)
+        self.assertEqual(read.result.data, data)
+        self.assertEqual(read.result.erasures, 0)
+        self.assertEqual(read.result.corrected, sum(v >= 16 for v in word[:25]))
+        self.assertIsNone(_recover_binary_glyphs(lane, LaneHeader(42, 901), scores, self.fail))
+        self.assertIsNone(_recover_binary_glyphs(lane, LaneHeader(43, 900), scores))
+        self.assertIsNone(_recover_binary_glyphs(KanaLane.K0, header, scores))
+        # The right first glyph is outside the gap limit. With one retry supplied,
+        # the search starts over once and counts changes from the new hard word.
+        wrong = hard_scores()
+        first = word[0] >> 4
+        wrong[0][first] = -6144
+        wrong[0][first ^ 1] = 0
+        retry = _recover_binary_glyphs(lane, header, wrong, hard_scores)
+        self.assertEqual(retry.result.data, data)
+        self.assertEqual((retry.result.corrected, retry.result.erasures), (0, 0))
+        retries = 0
+
+        def exhausted() -> List[List[int]]:
+            nonlocal retries
+            retries += 1
+            return wrong
+
+        self.assertIsNone(_recover_binary_glyphs(lane, header, wrong, exhausted))
+        self.assertEqual(retries, 1)
+
+        # A 65535 penalty ends the search. At 65536, keep the first match in
+        # reserve while later rankings can offer a less costly match.
+        def costly(count: int, discount: int = 0) -> List[List[int]]:
+            values = hard_scores()
+            for i in range(count):
+                glyph = word[i] >> 4
+                values[2 * i][glyph] = -4096
+                values[2 * i][glyph ^ 1] = 0
+            values[0][first] += discount
+            return values
+
+        reserved = costly(16)
+        fallback = _recover_binary_glyphs(lane, header, costly(16, 1), self.fail)
+        self.assertEqual((fallback.result.data, fallback.result.corrected), (data, 16))
+        self.assertEqual(
+            _recover_binary_glyphs(lane, header, reserved, lambda: costly(17), lambda: wrong),
+            fallback,
+        )
+        self.assertEqual(
+            _recover_binary_glyphs(lane, header, reserved, lambda: wrong, hard_scores), retry,
+        )
+
+        # The 32-root codeword makes these competing nibble changes dependent.
+        # Neither that ambiguity nor a failure at root 33 may retry the search.
+        dependent = hard_scores()
+        for i, delta in enumerate(ReedSolomon(32).encode(bytes([1]))):
+            p = len(data) + i
+            word[p] ^= delta
+            if delta >> 4:
+                dependent[2 * p][word[p] >> 4] = -1
+            if delta & 15:
+                dependent[2 * p + 1][word[p] & 15] = -1
+        self.assertIsNone(_recover_binary_glyphs(lane, header, dependent, self.fail))
+        self.assertIsNone(_recover_binary_glyphs(lane, header, hard_scores(), self.fail))
+        self.assertEqual(
+            _recover_binary_glyphs(lane, header, reserved, lambda: dependent, self.fail), fallback,
+        )
+        # Once the preferred word fails verification, the reserved word cannot be tried.
+        self.assertIsNone(_recover_binary_glyphs(lane, header, reserved, hard_scores, self.fail))
+
+    def test_each_ranking_stops_after_742_moves(self) -> None:
+        header = LaneHeader(4, 0)
+        lane = KanaLane.K0
+        data = kana_data(header, lane, bytes(112))
+        word = encode_kana_lane(lane, data)
+
+        # One wrong bit, with eligible moves ordered by tile then bit.
+        def ranked(error: int, allow_moves: bool = True) -> List[List[int]]:
+            rows = [[-6144] * 16 for _ in range(KANA_DATA_TILES)]
+            for i, row in enumerate(rows):
+                best = (word[i // 2] >> (0 if i & 1 else 4)) & 15
+                if i == error // 4:
+                    best ^= 1 << (error % 4)
+                row[best] = 0
+                if allow_moves:
+                    for bit in range(4):
+                        row[best ^ (1 << bit)] = -(4 * i + bit + 1)
+            return rows
+
+        def miss() -> List[List[int]]:
+            return ranked(0, False)
+
+        earlier = _recover_binary_glyphs(lane, header, ranked(741), self.fail)
+        self.assertEqual((earlier.result.data, earlier.result.corrected), (data, 1))
+        self.assertEqual(
+            _recover_binary_glyphs(lane, header, miss(), miss, miss, lambda: ranked(741)), earlier,
+        )
+        self.assertIsNone(_recover_binary_glyphs(lane, header, ranked(742)))
+        self.assertIsNone(_recover_binary_glyphs(lane, header, miss(), miss, miss, lambda: ranked(742)))
+
+        # Fill the list ahead of the true glyph at gap 500. Two XOR pairs give
+        # equal and opposite support (+319 and -319). The lower glyph wins the tie,
+        # so only the spatial pass can move the true glyph to gap 421.
+        target = 186
+        scores = ranked(target * 4, False)
+        for bit in range(741):
+            tile = bit // 4
+            best = (word[tile // 2] >> (0 if tile & 1 else 4)) & 15
+            scores[tile][best ^ (1 << (bit % 4))] = -422
+        row = scores[target]
+        best = row.index(0)
+        lower, higher = sorted((best ^ 2, best ^ 4))
+        row[best ^ 1] = -500
+        row[lower] = -400
+        row[lower ^ 1] = -501
+        row[higher] = -1
+        original = [row.copy() for row in scores]
+        self.assertIsNone(
+            _recover_binary_glyphs(lane, header, scores, lambda: scores, miss, lambda: scores),
+        )
+        self.assertEqual(
+            _recover_binary_glyphs(lane, header, miss(), miss, lambda: scores, self.fail), earlier,
+        )
+        self.assertEqual(scores, original)
+
+    def test_confidence_weights_use_only_the_intended_ranking(self) -> None:
+        header = LaneHeader(4, 0)
+        lane = KanaLane.K0
+        data = kana_data(header, lane, bytes(112))
+        word = encode_kana_lane(lane, data)
+        glyphs = [g for v in word for g in (v >> 4, v & 15)]
+        target = len(glyphs) - 1
+        glyphs[target] ^= 1
+        missing = [[-6144] * 16 for _ in glyphs]
+        for row, best in zip(missing, glyphs, strict=True):
+            row[best] = 0
+        def read(
+            light: bool, mask: int, gap: int, *, peak: int = 0, positive: int = 0,
+            spread: int | None = None, cutoff: int = 1000,
+        ):
+            # Fill the move list at the cutoff ahead of one wrong final tile.
+            scores = [row.copy() for row in missing]
+            for row, best in zip(scores, glyphs, strict=True):
+                for bit in range(4):
+                    row[best ^ (1 << bit)] = -cutoff
+            row = scores[target] = [-6144] * 16
+            best = glyphs[target]
+            row[best], row[best ^ 1] = peak, peak - gap
+            for delta in range(2, positive):
+                row[best ^ delta] = 1
+            if spread is not None:
+                row[best ^ 2] = peak - gap - spread
+
+            def context(i: int):
+                return (light, mask) if i == target else None
+
+            if peak:
+                return _recover_binary_glyphs(
+                    lane, header, missing, lambda: missing, lambda: missing, lambda: scores, context,
+                )
+            return _recover_binary_glyphs(lane, header, scores, context=context)
+
+        optical = read(True, 15, 1023)
+        self.assertEqual((optical.result.data, optical.result.corrected), (data, 1))
+        self.assertIsNone(read(True, 15, 1024))
+        self.assertIsNone(read(False, 0, 999))
+        for light, mask in ((True, 15), (False, 0)):
+            self.assertEqual(read(light, mask, 1200, peak=4095, positive=12), optical)
+            self.assertIsNone(read(light, mask ^ 1, 1200, peak=4095, positive=12))
+            self.assertIsNone(read(light, mask, 1200, peak=4096, positive=12))
+            self.assertIsNone(read(light, mask, 1200, peak=4095, positive=11))
+
+        # Two light horizontal neighbours can promote nearly tied alternatives.
+        # A gap of 1332 scales to 999, while 1333 ties the earlier moves at 1000.
+        self.assertEqual(read(False, 3, 1024, peak=6143, spread=31), optical)
+        self.assertIsNone(read(False, 3, 1024, peak=6143, spread=32))
+        self.assertIsNone(read(False, 3, 1023, peak=6143, spread=31))
+        self.assertIsNone(read(False, 3, 1024, peak=6144, spread=31))
+        for mask in (1, 2):
+            self.assertIsNone(read(False, mask, 1024, peak=6143, spread=31))
+        self.assertEqual(read(True, 7, 1332, peak=5000, spread=0), optical)
+        self.assertIsNone(read(True, 7, 1333, peak=5000, spread=0))
+        self.assertEqual(read(False, 3, 1535, peak=5000, spread=0, cutoff=1200), optical)
+        self.assertIsNone(read(False, 3, 1536, peak=5000, spread=0, cutoff=1200))
+        # Both rules apply here. Only the stronger flat-tile adjustment fits.
+        self.assertEqual(read(True, 15, 1400, peak=4095, positive=12, spread=31), optical)
+
+    def test_binary_ties_follow_rank_order_until_one_word_is_plausible(self) -> None:
+        header = LaneHeader(4, 0)
+        lane = KanaLane.K0
+        data = kana_data(header, lane, bytes(112))
+        word = encode_kana_lane(lane, data)
+        # Permute the bit positions so each single-bit change has a distinct rank.
+        def recover(
+            ranks: list[int], stride: int, scale: int, unranked_gap: int = 743, *, repeat: bool = False,
+        ):
+            bits = [rank * stride % (8 * len(word)) for rank in range(230 + 512)]
+            glyphs = [g for v in word for g in (v >> 4, v & 15)]
+            for rank in ranks:
+                b = bits[rank]
+                glyphs[b >> 2] ^= 1 << (b & 3)
+            scores = [[8192 - unranked_gap * scale] * 16 for _ in glyphs]
+            for row, glyph in zip(scores, glyphs, strict=True):
+                row[glyph] = 8192
+            for rank, b in enumerate(bits):
+                i = b >> 2
+                scores[i][glyphs[i] ^ (1 << (b & 3))] = 8192 - (rank + 1) * scale
+            return _recover_binary_glyphs(lane, header, scores, (lambda: scores) if repeat else None)
+
+        # These pairs have the same residual. After the preferred word fails its
+        # independent checks, trying the other pair would incorrectly yield a pass.
+        read = recover([261, 402, 403, 735], 429, 1, 8192)
+        self.assertEqual(read.result.data, data)
+        self.assertEqual((read.result.corrected, read.result.erasures), (4, 0))
+        self.assertIsNone(recover([288, 383, 403, 735], 429, 1, 8192))
+
+        # Tied triples, tied pairs within a quadruple and a triple before a quadruple.
+        # Scaling all score gaps disqualifies the first solution
+        # when the second one is the true word, without changing the move order.
+        for stride, first, second in (
+            (37, [3, 9, 418], [1, 10, 290]),
+            (3, [27, 100, 102, 511], [30, 34, 102, 511]),
+            (37, [0, 319, 511], [1, 72, 78, 376]),
+        ):
+            a = [230 + i for i in first]
+            b = [230 + i for i in second]
+            preferred = recover(a, stride, 1)
+            self.assertEqual((preferred.result.data, preferred.result.corrected), (data, len(a)))
+            self.assertIsNone(recover(b, stride, 1))
+            later = recover(b, stride, 8)
+            self.assertEqual((later.result.data, later.result.corrected), (data, len(b)))
+
+        # The true word is the 32nd exact match in the first case and the 33rd in the second.
+        last = recover([230 + i for i in (40, 116, 251, 435)], 3, 8)
+        self.assertEqual((last.result.data, last.result.corrected), (data, 4))
+        outside = [230 + i for i in (64, 114, 263, 490)]
+        self.assertIsNone(recover(outside, 3, 8))
+        # With the same scores the second ranking reaches that word at match 32.
+        # Its own 33rd match remains outside the per-ranking budget.
+        self.assertEqual(recover(outside, 3, 8, repeat=True), last)
+        beyond = [230 + i for i in (126, 127, 268, 333)]
+        self.assertIsNone(recover(beyond, 3, 8, repeat=True))
+
+    def test_each_ranking_joins_only_the_intended_quadruple_pairs(self) -> None:
+        header = LaneHeader(4, 0)
+        lane = KanaLane.K0
+        data = kana_data(header, lane, bytes(112))
+        word = encode_kana_lane(lane, data)
+        bits = [rank * 37 % (8 * len(word)) for rank in range(742)]
+
+        # Hold the last two extras at their limits. All gaps stay at least 320
+        # apart from the best and excluded glyphs so spatial scoring keeps the order.
+        def read(ranking: int, i: int, j: int):
+            glyphs = [g for v in word for g in (v >> 4, v & 15)]
+            for extra in (i, j, 383, 511):
+                b = bits[230 + extra]
+                glyphs[b >> 2] ^= 1 << (b & 3)
+            missing = [[-6144] * 16 for _ in glyphs]
+            for row, g in zip(missing, glyphs, strict=True):
+                row[g] = 0
+            scores = [row.copy() for row in missing]
+            for rank, b in enumerate(bits):
+                tile = b >> 2
+                scores[tile][glyphs[tile] ^ (1 << (b & 3))] = -320 - 7 * rank
+            passes = [lambda: missing] * ranking + [lambda: scores]
+            return _recover_binary_glyphs(lane, header, passes[0](), *passes[1:])
+
+        expected = read(0, 95, 191)
+        self.assertEqual((expected.result.data, expected.result.corrected, expected.result.erasures), (data, 4, 0))
+        self.assertIsNone(read(0, 96, 191))
+        self.assertEqual(read(1, 127, 159), expected)
+        self.assertIsNone(read(1, 128, 159))
+        self.assertEqual(read(1, 47, 191), expected)
+        self.assertIsNone(read(1, 48, 160))
+        self.assertIsNone(read(1, 47, 192))
+        self.assertEqual(read(2, 103, 159), expected)
+        self.assertIsNone(read(2, 104, 159))
+        self.assertEqual(read(2, 15, 191), expected)
+        self.assertIsNone(read(2, 16, 160))
+        self.assertIsNone(read(2, 15, 192))
+        self.assertIsNone(read(2, 191, 193))
+        self.assertEqual(read(2, 192, 193), expected)
+        self.assertEqual(read(2, 254, 255), expected)
+        self.assertIsNone(read(2, 192, 256))
+        self.assertEqual(read(3, 127, 151), expected)
+        self.assertIsNone(read(3, 128, 151))
+        self.assertEqual(read(3, 79, 175), expected)
+        self.assertIsNone(read(3, 80, 152))
+        self.assertEqual(read(3, 39, 191), expected)
+        self.assertIsNone(read(3, 40, 176))
+        self.assertIsNone(read(3, 39, 192))
+
     def test_whitening_is_balanced_and_distinct_per_lane(self) -> None:
         whitening = [lane.whitening() for lane in KANA_LANES]
         for lane, sequence in zip(KANA_LANES, whitening):
@@ -499,16 +804,61 @@ class BandReaderTest(unittest.TestCase):
             self.assertEqual(result.result.data, data)
         self.assertEqual(read_kana(image, frame, replace(header, tag=header.tag ^ 1)), (None,) * 4)
 
+    def test_320px_senders_recover_both_blurred_bands(self) -> None:
+        encoder = StreamEncoder(decode_test_payload()[:900], 2)
+        for name, index, corrected, erasures in (
+            ("narrow_320_android.y", 15447, (0, 20, 2, 41), (0, 0, 0, 0)),
+            ("narrow_320_spatial.y", 44150, (0, 34, 0, 16), (0, 0, 0, 7)),
+        ):
+            image = Luma(640, 480, (FIXTURES / name).read_bytes())
+            frame = decode_frame(image)
+            header = frame.atom_packets()[0].header
+            self.assertEqual(header, LaneHeader(encoder.meta.tag, index))
+            lanes = read_kana(image, frame, replace(header, frame=header.frame - 1))
+            expected = encoder.lane_data(header.frame).kana
+            for lane, data, count, erased in zip(lanes, expected, corrected, erasures, strict=True):
+                self.assertIsNotNone(lane)
+                self.assertEqual(lane.header, header)
+                self.assertEqual(lane.result.data, data)
+                self.assertEqual((lane.result.corrected, lane.result.erasures), (count, erased))
+            self.assertEqual(read_kana(image, frame, replace(header, tag=header.tag ^ 1)), (None,) * 4)
+
     def test_legacy_480p_checks_refined_optical_and_binary_reads_under_the_band_frame(self) -> None:
         encoder = StreamEncoder(payload(15411, 20261215), 2)
         plane = (FIXTURES / "narrow_320_legacy.y").read_bytes()
+
+        def quantize(step: int, percent: int = 100) -> bytes:
+            return bytes(v // step * step * percent // 100 for v in plane)
+
+        # Rounding at both steps exercises the upper margin limit on the first band.
+        rounded = bytes(((v + 12) // 25 * 25 * 82 + 50) // 100 for v in plane)
         # At 90% brightness K0 needs optical correction. At 80% both words need binary
-        # recovery, using two extra moves and none. Quantization exercises one extra move.
+        # recovery, using two extra moves and none. Quantization at step 16 needs
+        # moves beyond the first 160 extras. Step 18 needs a pair in the lower band.
         for samples, corrections in (
             (plane, [(0, 0), (19, 7), (0, 0), (18, 7)]),
             (bytes(9 * v // 10 for v in plane), [(0, 0), (24, 15), (0, 0), (19, 7)]),
             (bytes(4 * v // 5 for v in plane), [(0, 0), (23, 0), (0, 0), (19, 0)]),
-            (bytes(v // 14 * 14 for v in plane), [(0, 0), (19, 0), (0, 0), (23, 0)]),
+            (quantize(14), [(0, 0), (19, 0), (0, 0), (23, 0)]),
+            (quantize(16), [(0, 0), (20, 0), (0, 0), (25, 0)]),
+            (quantize(18), [(0, 0), (19, 0), (0, 0), (27, 0)]),
+            (quantize(18, 95), [(0, 0), (22, 0), (0, 0), (30, 0)]),
+            # Step 9 needs recalibration in the lower band. Step 10 needs four extras in both.
+            (quantize(9, 81), [(0, 0), (23, 0), (0, 0), (30, 0)]),
+            (quantize(10, 79), [(0, 0), (26, 0), (0, 0), (27, 0)]),
+            # Residual score bias varies across these two blurred bands.
+            (quantize(19), [(0, 0), (43, 0), (0, 0), (34, 0)]),
+            (quantize(15, 79), [(0, 0), (38, 0), (0, 0), (39, 0)]),
+            (quantize(19, 95), [(0, 0), (41, 0), (0, 0), (32, 0)]),
+            (quantize(18, 90), [(0, 0), (23, 0), (0, 0), (26, 0)]),
+            # The lower band needs the 14th, 5th and 2nd exact matches on the spatial ranking.
+            (quantize(19, 98), [(0, 0), (44, 0), (0, 0), (32, 0)]),
+            (quantize(19, 91), [(0, 0), (44, 0), (0, 0), (30, 0)]),
+            (quantize(17, 78), [(0, 0), (30, 0), (0, 0), (33, 0)]),
+            # The first and final rankings respectively recover these lower bands.
+            (quantize(15, 77), [(0, 0), (28, 0), (0, 0), (39, 0)]),
+            (quantize(19, 86), [(0, 0), None, (0, 0), (38, 0)]),
+            (rounded, [(0, 0), (35, 0), (0, 0), None]),
         ):
             image = Luma(640, 480, samples)
             frame = decode_frame(image)
@@ -517,6 +867,9 @@ class BandReaderTest(unittest.TestCase):
             lanes = read_kana(image, frame, replace(header, frame=header.frame - 1))
             expected = encoder.lane_data(header.frame).kana
             for lane, data, counts in zip(lanes, expected, corrections, strict=True):
+                if counts is None:
+                    self.assertIsNone(lane)
+                    continue
                 self.assertIsNotNone(lane)
                 self.assertEqual(lane.header, header)
                 self.assertEqual(lane.result.data, data)

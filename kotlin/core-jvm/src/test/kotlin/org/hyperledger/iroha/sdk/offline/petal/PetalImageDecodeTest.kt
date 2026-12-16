@@ -82,6 +82,27 @@ class PetalImageDecodeTest {
     }
 
     @Test
+    fun bilinearInteriorAndEdgesMatchClampedSamplingExactly() {
+        fun points(size: Int) = doubleArrayOf(
+            -1.0, 0.49, 0.5, 0.51, 0.75, 1.125, size / 2.0,
+            Math.nextDown(size - 0.5), size - 0.5, Math.nextUp(size - 0.5), size + 1.0,
+        )
+        for ((w, h) in listOf(1 to 1, 1 to 7, 5 to 1, 2 to 2, 13 to 17, 640 to 480)) {
+            val image = assertNotNull(PetalLuma.fromRaw(w, h, ByteArray(w * h) { (it * 109 + it / w).toByte() }))
+            for (x in points(w)) for (y in points(h)) {
+                val u = (x - 0.5).coerceIn(0.0, w - 1.0)
+                val v = (y - 0.5).coerceIn(0.0, h - 1.0)
+                val i = u.toInt()
+                val j = v.toInt()
+                fun row(y0: Int) = (1.0 - (u - i)) * image.at(i, y0) +
+                    (u - i) * image.at(minOf(w - 1, i + 1), y0)
+                val expected = row(j) * (1.0 - (v - j)) + row(minOf(h - 1, j + 1)) * (v - j)
+                assertEquals(expected.toRawBits(), image.sample(x, y).toRawBits(), "($x, $y) in $w × $h")
+            }
+        }
+    }
+
+    @Test
     fun rgbLumaUsesRec601Weights() {
         val rgb = assertNotNull(PetalRgb.fromRaw(3, 1, byteArrayOf(-1, 0, 0, 0, -1, 0, 0, 0, -1)))
         assertContentEquals(byteArrayOf(76, 150.toByte(), 29), rgb.toLuma().data())
@@ -166,9 +187,46 @@ class PetalImageDecodeTest {
     }
 
     @Test
+    fun finderThresholdRejectsExactTiesInFullAndClippedWindows() {
+        // The two outliers leave the percentile range at its minimum of 8.
+        // Changing one neighbour by a single luma unit moves the box sum
+        // just below, exactly onto, or just above the threshold.
+        val side = 27
+        for ((sensitivity, margin) in listOf(0.12 to 5, 0.75 to 6)) {
+            for (p in listOf(0, 11, 12, 13, 14, 15, 26)) {
+                val at = p * side + p
+                for (delta in -1..1) {
+                    val pixels = ByteArray(side * side) { 100 }
+                    pixels[at] = (100 + margin).toByte()
+                    pixels[if (p == 0) at + 1 else at - 1] = (100 - margin + delta).toByte()
+                    val image = assertNotNull(PetalLuma.fromRaw(side, side, pixels))
+                    val mask = PetalLocator.adaptiveBinarize(image, sensitivity)
+                    assertEquals(delta < 0, mask[at], "p=$p, margin=$margin, delta=$delta")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun finderMomentsSurviveTransitiveComponentMerges() {
+        // Four runs merge from right to left over successive rows.
+        val rows = listOf("#.#.#.#", "#.#.###", "#.#####", "#######")
+        val mask = BooleanArray(28) { rows[it / 7][it % 7] == '#' }
+        val component = PetalLocator.labelComponents(mask, 7, 4).single()
+        val points = mask.indices.filter { mask[it] }.map { it % 7 + 0.5 to it / 7 + 0.5 }
+        assertEquals(points.size, component.area)
+        assertEquals(listOf(0, 6, 0, 3), listOf(component.minX, component.maxX, component.minY, component.maxY))
+        assertEquals(points.sumOf { (x, _) -> x }, component.sumX)
+        assertEquals(points.sumOf { (_, y) -> y }, component.sumY)
+        assertEquals(points.sumOf { (x, _) -> x * x }, component.sumXX)
+        assertEquals(points.sumOf { (_, y) -> y * y }, component.sumYY)
+        assertEquals(points.sumOf { (x, y) -> x * y }, component.sumXY)
+    }
+
+    @Test
     fun slidingFinderThresholdMatchesClippedBoxesAtAllSensitivities() {
         assertTrue(PetalLocator.adaptiveBinarize(PetalLuma(0, 0), 0.12).isEmpty())
-        for ((w, h) in listOf(1 to 1, 5 to 35, 43 to 7, 53 to 47, 520 to 523)) {
+        for ((w, h) in listOf(1 to 1, 5 to 35, 43 to 7, 24 to 25, 25 to 26, 26 to 25, 53 to 47, 520 to 523)) {
             val bytes = ByteArray(w * h) { ((it * 113 + (it / w) * 79) xor (it ushr 5)).toByte() }
             val image = assertNotNull(PetalLuma.fromRaw(w, h, bytes))
             val sorted = IntArray(bytes.size) { bytes[it].toInt() and 255 }.apply { sort() }
@@ -564,6 +622,50 @@ class PetalImageDecodeTest {
     }
 
     @Test
+    fun erasurePrefixMatchesStableTotalOrderAtEveryCut() {
+        val confidence = doubleArrayOf(
+            Double.NaN, 3.0, -0.0, 0.0, 2.0, 2.0, -0.0, 1.0,
+            Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -1.0, 1.0,
+        )
+        val expected = confidence.indices.sortedWith { a, b ->
+            PetalNumerics.totalCompare(confidence[a], confidence[b])
+        }.toIntArray()
+        val positions = IntArray(confidence.size + 1) { -1 }
+        for (keep in 1..confidence.size) {
+            PetalNumerics.leastConfident(confidence, confidence.size, positions, keep)
+            assertContentEquals(expected.copyOf(keep), positions.copyOf(keep))
+            assertEquals(-1, positions[keep])
+        }
+    }
+
+    @Test
+    fun incrementalFieldAndDotRetriesMatchIndependentDecodes() {
+        val rng = PetalXorshift32(0x5200)
+        for (lane in PetalLane.ALL) {
+            val parity = lane.parityLength
+            val counts = intArrayOf(0, parity / 8, parity / 4, parity / 3, parity / 2)
+            repeat(80) { trial ->
+                val data = ByteArray(lane.dataLength) { rng.nextByte().toByte() }
+                val word = PetalLanes.encodeLane(lane, data)
+                val confidence = DoubleArray(word.size) { (rng.nextByte().toInt() and 7).toDouble() }
+                val order = word.indices.sortedBy { confidence[it] }.toIntArray()
+                val damaged = trial % (parity + 1)
+                for (i in 0 until damaged) flip(word, order[i], 0x5A)
+                val original = word.copyOf()
+                var expected: PetalLaneResult? = null
+                for (count in counts) {
+                    val erased = word.copyOf()
+                    for (i in 0 until count) erased[order[i]] = 0
+                    expected = PetalLanes.decodeLaneCountedOrNull(lane, erased, order, count)
+                    if (expected != null) break
+                }
+                assertEquals(expected, PetalDecoder.decodeWithErasures(lane, word, confidence))
+                assertContentEquals(original, word)
+            }
+        }
+    }
+
+    @Test
     fun randomWordsAreAlmostNeverAccepted() {
         // Reed–Solomon with erasures can accept a word that is not a transmission. Lane D has only
         // 11 parity bytes, so its schedule stops at five erasures; a field lane has 22 and stops at
@@ -627,6 +729,48 @@ class PetalImageDecodeTest {
         assertContentEquals(data, result.data)
         assertEquals(3, result.erasures)
         assertEquals(7, result.corrected)
+    }
+
+    @Test
+    fun orderedLevelKeysPreserveSignedZeroAndNanPayloads() {
+        val bits = longArrayOf(
+            -1L, Double.NEGATIVE_INFINITY.toRawBits(), (-0.5).toRawBits(),
+            (-0.0).toRawBits(), 0L, 0.5.toRawBits(), Double.POSITIVE_INFINITY.toRawBits(),
+            Double.NaN.toRawBits(), Long.MAX_VALUE,
+        )
+        val keys = bits.map { PetalNumerics.orderedBits(it) }
+        for (i in keys.indices) {
+            assertEquals(bits[i], PetalNumerics.orderedBits(keys[i]))
+            if (i > 0) assertTrue(keys[i - 1] < keys[i])
+        }
+    }
+
+    @Test
+    fun localContrastMatchesFullySortedNeighbourhoodsWithTies() {
+        val workspace = PetalWorkspace()
+        val levels = DoubleArray(PetalLayout.FIELD_CELLS) { i ->
+            // Clipped highlights, ties and small variations at both ends.
+            val step = (i * 13 % 7).coerceIn(1, 5) / 256.0
+            if (i % 2 == 0) step else 1.0 - step
+        }
+        for (sector in 0 until 4) {
+            val out = PetalDecoder.retryLevels(levels, 15 xor (1 shl sector), workspace)
+            for (cell in PetalLayout.sectorCells(sector).take(PetalLanes.FIELD_BITS)) {
+                val band = PetalLayout.cellBand(cell)
+                val first = PetalLayout.BAND_OFFSETS[maxOf(0, band - 3)]
+                val end = PetalLayout.BAND_OFFSETS[minOf(PetalLayout.BAND_COUNT, band + 4)]
+                val neighbours = (first until end).filter { other ->
+                    val dx = PetalLayout.CELL_X[cell] - PetalLayout.CELL_X[other]
+                    val dy = PetalLayout.CELL_Y[cell] - PetalLayout.CELL_Y[other]
+                    dx * dx + dy * dy <= 32.0 * 32.0
+                }.map { levels[it] }.sorted()
+                val count = minOf(5, neighbours.size / 2)
+                val low = neighbours.take(count).average()
+                val high = neighbours.takeLast(count).average()
+                val expected = (levels[cell] - low) / maxOf(high - low, 0.05)
+                assertEquals(expected.toRawBits(), out[cell].toRawBits(), "cell $cell")
+            }
+        }
     }
 
     @Test

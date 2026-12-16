@@ -6,10 +6,12 @@ use weights::{REFINED, WEIGHTS};
 
 mod binary;
 mod optical;
+mod spatial;
+mod spill;
 
 // A weak intermediate word can still predict the blur in nearby tiles.
 // Only words within the original uncertainty limit enter byte decoding.
-const PREDICTION_LIMIT: f64 = 56.;
+const PREDICTION_LIMIT: f64 = 68.0;
 
 /// Root-mean-square projected glyph side between 5 and 7.5 camera pixels.
 pub(super) fn in_range(frame: &DecodedFrame) -> bool {
@@ -92,7 +94,7 @@ fn score(tile: &Tile, level: i32, mask: u8, weights: &[Row]) -> Scores {
     scores
 }
 
-fn classify(scores: Scores) -> (u8, f64) {
+fn peak(scores: &Scores) -> (usize, i32) {
     let mut best = 0;
     let mut next = i32::MIN;
     for i in 1..GLYPH_COUNT {
@@ -103,7 +105,12 @@ fn classify(scores: Scores) -> (u8, f64) {
             next = next.max(scores[i]);
         }
     }
-    let gap = f64::from(scores[best] - next);
+    (best, scores[best] - next)
+}
+
+fn classify(scores: Scores) -> (u8, f64) {
+    let (best, gap) = peak(&scores);
+    let gap = f64::from(gap);
     let power = gap * gap;
     (best as u8, power / (power + 65536.0))
 }
@@ -326,6 +333,28 @@ mod tests {
             assert_eq!(pair[1].result.data, data[1]);
             assert!(pair.iter().all(|r| r.header == header));
         }
+    }
+
+    #[test]
+    fn weak_predictions_are_available_without_relaxing_the_byte_decode_limit() {
+        let lane = KanaLane::ALL[1];
+        let header = LaneHeader { tag: 9, frame: 93 };
+        let data = kana_data(header, lane, &[12; KANA_GLYPH_ATOMS * ATOM_LEN]);
+        let encoded = encode_kana_lane(lane, &data);
+        let predict = |weak: usize| {
+            predict_word(PREDICTION_LIMIT, |i| {
+                let glyph = (encoded[i / 2] >> (4 - (i % 2) * 4)) & 15;
+                Some((glyph, if i / 2 < weak { 0.0 } else { 1.0 }))
+            })
+        };
+        let good = predict(48).unwrap();
+        assert_eq!(good.decode(lane, header).unwrap().result.data, data);
+        for n in [49, 52, 60, 68] {
+            let weak = predict(n).unwrap();
+            assert_eq!(weak.word.as_slice(), encoded);
+            assert!(weak.decode(lane, header).is_none());
+        }
+        assert!(predict(69).is_none());
     }
 
     #[test]

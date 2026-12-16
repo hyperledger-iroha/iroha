@@ -1608,6 +1608,10 @@ fn soft_word(
         .decode(lane, header)
 }
 
+// A prediction can help estimate neighbouring strokes even when it is too
+// uncertain to decode directly. Keep the byte-decoding guard shared by all paths.
+const MAX_WORD_UNCERTAINTY: f64 = 48.0;
+
 struct WeightedWord {
     uncertainty: f64,
     word: [u8; KANA_GLYPH_WORD],
@@ -1617,7 +1621,7 @@ struct WeightedWord {
 impl WeightedWord {
     /// All soft attempts use the same erasure schedule and exact-frame check.
     fn decode(&self, lane: KanaLane, header: LaneHeader) -> Option<KanaResult> {
-        if self.uncertainty > 48.0 {
+        if self.uncertainty > MAX_WORD_UNCERTAINTY {
             return None;
         }
         crate::rs::retry_counts(
@@ -1630,7 +1634,7 @@ impl WeightedWord {
 }
 
 fn weighted_word(classify: impl FnMut(usize) -> Option<(u8, f64)>) -> Option<WeightedWord> {
-    predict_word(48., classify)
+    predict_word(MAX_WORD_UNCERTAINTY, classify)
 }
 
 fn predict_word(
