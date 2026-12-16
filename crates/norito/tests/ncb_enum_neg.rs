@@ -66,6 +66,43 @@ fn ncb_enum_charges_rows_and_dictionary_entries_once() {
 }
 
 #[test]
+fn ncb_enum_flag_scans_skip_empty_words_and_keep_owned_results() {
+    // Word 0 has only a flagged code, word 1 only names, and word 2
+    // ends with both variants in a partial byte.
+    let rows: Vec<_> = (0..130)
+        .map(|i| {
+            let payload = match i {
+                64 => EnumBorrow::Name("東京"),
+                127 => EnumBorrow::Name(""),
+                128 => EnumBorrow::Name("last"),
+                _ => EnumBorrow::Code(i),
+            };
+            (
+                u64::from(i) + 100,
+                payload,
+                matches!(i, 63 | 64 | 127..=129),
+            )
+        })
+        .collect();
+    for compressed in [false, true] {
+        let (names, codes, ids) = {
+            let body = encode_ncb_u64_enum_bool(&rows, compressed, compressed, compressed);
+            let view = view_ncb_u64_enum_bool(&body).unwrap();
+            assert!(view.iter_names_flag_true_indexed().eq(["東京", "", "last"]));
+            assert!(view.iter_codes_flag_true_indexed().eq([63, 129]));
+            (
+                view.iter_names_flag_true_fast_rev(),
+                view.iter_codes_flag_true_fast_rev(),
+                view.iter_ids_flag_true_fast_rev(),
+            )
+        };
+        assert!(names.eq(["last", "", "東京"]));
+        assert!(codes.eq([129, 63]));
+        assert!(ids.eq([229, 228, 227, 164, 163]));
+    }
+}
+
+#[test]
 fn ncb_enum_dense_ranks_and_flagged_rows_cross_chunk_boundaries() {
     let rows: Vec<_> = (0..517u32)
         .map(|i| {
@@ -83,8 +120,13 @@ fn ncb_enum_dense_ranks_and_flagged_rows_cross_chunk_boundaries() {
         let (mut names, mut codes) = (0, 0);
         let mut flagged_names = Vec::new();
         let mut flagged_codes = Vec::new();
-        for (i, (_, expected, flag)) in rows.iter().enumerate() {
-            match (expected, view.payload(i).unwrap()) {
+        assert_eq!(view.len(), rows.len());
+        assert!(!view.is_empty());
+        let mut cursor = view.rows();
+        for (i, (id, expected, flag)) in rows.iter().enumerate() {
+            let row = cursor.next().unwrap();
+            assert_eq!((row.id(), row.flag(), row.tag()), (*id, *flag, view.tag(i)));
+            match (expected, row.payload().unwrap()) {
                 (EnumBorrow::Name(name), ColEnumRef::Name(actual)) => {
                     assert_eq!(actual, *name);
                     assert_eq!(view.name_k(names).unwrap(), *name);
@@ -104,6 +146,7 @@ fn ncb_enum_dense_ranks_and_flagged_rows_cross_chunk_boundaries() {
                 _ => panic!("wrong variant at row {i}"),
             }
         }
+        assert!(cursor.next().is_none());
         assert_eq!((view.names_count(), view.codes_count()), (names, codes));
         assert!(matches!(
             view.name_k(usize::MAX),

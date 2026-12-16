@@ -45,10 +45,11 @@ requires self-bond coverage and verifier runway for new exposure. Coverage
 excludes lots still subject to earlier pending penalties. The candidate
 checks completion paths across upgrades and emergency containment, bounds
 gross releases and verifies pending counts and reserves on restore. Restore
-also binds transfers to their original network and indexes and replays
-pricing and individual settlement debits across the latest block. It adds
-signed voluntary contributions and verifies paired deployment events
-against original Taira rotation results. The EVM and TON candidates emit
+replays the transfer and control commitments through both history images.
+It checks the parent verifier at reconciliation, protects unpriced backing
+and replays pricing and individual settlement debits across the latest block.
+Signed voluntary contributions are available. Paired deployment events
+are checked against original Taira rotation results. The EVM and TON candidates emit
 the checkpoint immediately before each rotation, including handoffs stored
 inline. The rebuilt contracts change the derived deployment addresses.
 Restore checks new rotation evidence against the original parent successor,
@@ -147,9 +148,11 @@ The runtime and trigger permission guards reject malformed recognized payloads b
 delegation; decoder refusals preserve local deferral. Recorded upstream-source checks
 passed strict workspace Clippy with default and supported features, and strict Clippy
 for the standalone daemon. The November findings in native escrow capture, the
-Parliament world pass and checkpoint capture did not recur. Strict Clippy for
-the Core library and tests cleared the eleven comparison-grouping errors on
-the isolated merge, but exceeded the build budget.
+Parliament world pass and checkpoint capture did not recur. All 28 related
+tests passed on the completed Core test executable. Strict Clippy for the
+Core library and tests passed within budget with a warm cache and unchanged
+source. The combined consumer check and Core test build exceeded the budget
+while the source was changing.
 Strict all-target validation on one frozen candidate remains open.
 The repaired Rust SDK client source
 passes its unit suite and strict lint. The [signed RS16 daemon runs](docs/validation/sumeragi_rs16_daemon/README.md)
@@ -344,9 +347,11 @@ per-pool throughput and end-to-end latency campaign remain open
 The file wallet replays certified pool receipts and updates membership paths.
 It retains encrypted change keys after input consumption until an authenticated
 scan confirms the actual append order. The [N=3 local process harness](integration_tests/README.md)
-covered restart and backup restore before the anchored-spend changes.
-[Same-pool reuse](roadmap.md#ledger-consensus-and-configuration) on the combined
-candidate still needs qualification.
+has repeatedly finalized spends of received outputs after restart and backup
+restore on fresh networks with anchored spends. Each spend followed an
+intervening payment on the same three pools. Intermittent availability
+transport failures under load and qualification of concurrent disjoint
+[same-pool spends](roadmap.md#ledger-consensus-and-configuration) remain open.
 See the [protocol](specs/private_settlement.md).
 
 The flattened derived indexes store one row per key/member, with separate
@@ -374,8 +379,10 @@ lifecycle-witness and release qualification remain open.
 
 Taira is live on chain `fc56984b-2be7-431d-840e-21514d1883f0`, network
 `hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774`, with four
-validators on one OVH host. On 2026-11-14 10:50 UTC its public `/status` reported build
-`a34b1e7a60`, wire schema `072924c3…` and 12,795 blocks, and its ABI hash was `7531b45d…`.
+validators and the nginx edge on one OVH Linux x86_64 host. On 2026-12-15
+the public `/status` reported build `bda9ddc0cd`, wire schema `2af8e6be…` and
+22,075 blocks. The [reset tooling](specs/runbooks/sumeragi_taira_reset.md)
+targets this single-host layout. Live cutover and release qualification remain open.
 When last read (2026-11-09, height 12565) its selection was `f4f73c12…`, the repaired
 SoraFS selection; the binary each unit runs awaits the deployment owner's confirmation.
 Units 1-3 keep SoraFS data on `/data`. Stopping one unit takes the others' network time
@@ -390,7 +397,7 @@ accounts under both named prefixes and the numeric prefix 65535. Local Taira
 genesis generation, signing and all four configuration checks passed. The
 [IVM replay](crates/ivm/tests/fixtures/baseline_cutover/README.md) records
 215 reviewed differences against the unchanged 499-case reference.
-Release qualification remains open. The candidate cannot run on Taira's
+The candidate cannot run on Taira's
 existing history.
 
 Minamoto uses a separate governed checkpoint. The isolated
@@ -444,6 +451,18 @@ Preserve the installed codecs or ship [governed additions and a storage
 migration](specs/runtime_upgrades.md#release-additions). The
 [account ID cutover](specs/account_id_commitment.md) does not authorize
 these changes.
+
+The Core snapshot release check rejects the compiled wire identity
+`33e4778b…` against the [coordinated decoder rollout](specs/ironwood_runtime_transition.md#mandatory-decoder-rollout-gate)
+pin `89515a0c…`. The identity covers the changed signature schemas, availability
+frame bound and certified result bounds. IVM ABI V1 still matches `9efc1799…`.
+
+The KAGEMUSHA ledger-finality test rejects the 2,113,536-byte frame
+derived from the current Sumeragi certificate limit. The [wallet wire
+contract](specs/kagemusha_wallet_wire_v1.md) caps the
+frame at 1,327,104 bytes. [Sumeragi consumer qualification](specs/sumeragi_pq_finality.md)
+must reconcile the certificate and envelope limits across Torii and SDKs.
+
 The repaired daemon and Nexus harness build with the original optimized compiler
 settings. Their observed Core compiler invocations stay below the unchanged 13 GiB
 kernel-measured ceiling, but both builds exceed the 20-minute target. Other feature
@@ -611,11 +630,12 @@ CorePrivacy from its own crate; the reverse SDK execution edge is removed. All
 22 current ownership selections, including native preparation, pass. The exact
 dependency budget accounts for the shared Zstandard decoder and the SoraFS
 library's manifest and chunk dependencies. Versioned CLI publication and SHA-3
-helpers are selected by `cli-orchestrator`. Shipping graphs fit their limits.
-The SCCP wallet uses the journal directly and excludes CorePrivacy. The
-all-target graph has 141 workspace members against 140 and exceeds both
-the required and declared edge limits by 15, including four
-external edges. Dependency approval and release source review remain open.
+helpers are selected by `cli-orchestrator`. The SCCP wallet uses the journal
+directly and excludes CorePrivacy. The CLI, data model, model base, SDK and
+daemon shipping graphs exceed their dependency budgets. The all-target graph
+has 141 workspace members against 140 and exceeds the required and declared
+edge limits by 16 and 22 respectively. Manifest, dependency approval and
+release source review remain open.
 Shipping Oracle denials and the aggregate-model test
 exception remain intact. Core retains consensus ownership
 after the unused direct daemon Sumeragi edge was removed.

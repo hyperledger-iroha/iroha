@@ -207,6 +207,94 @@ fn fixture() -> (
 }
 
 #[test]
+fn stock_join_binds_each_signed_term_to_the_admitted_lobby() {
+    use crate::stock::tests::synthetic_record;
+    use iroha_data_model::{
+        game::{
+            GameParticipantV1, GamePayoutPolicyV1, GamePhaseV1, game_dispute_root_v1,
+            game_message_hash_v1,
+        },
+        isi::game::JoinGameSessionV1,
+    };
+    use iroha_model_base::domain::DomainId;
+
+    let mut chain = NativeFinalityFixture::start_pq(CHAIN);
+    let mut lobby = synthetic_record(chain.network_id());
+    lobby.manifest.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;
+    lobby.manifest_hash =
+        game_message_hash_v1(&lobby.network_id, "session-manifest", &lobby.manifest);
+    lobby.phase = GamePhaseV1::Lobby;
+    lobby.stake = 3_u32.into();
+    lobby.roster_hash = Hash::new([]);
+    lobby.revision = 1;
+    lobby.epoch = 0;
+    lobby.next_tick = 0;
+    lobby.dispute_root = game_dispute_root_v1(&lobby);
+    let source = CertifiedRow::certify(&mut chain, lobby, None);
+    let lobby = &source.row;
+    let before = source.read().unwrap();
+
+    let signer = key(32);
+    let account = AccountId::new(signer.public_key().clone());
+    let join = JoinGameSessionV1 {
+        session_id: lobby.session_id,
+        input_key: key(16).public_key().clone(),
+        application_data: vec![0],
+        resources: vec![],
+        invitation: None,
+        expected_manifest_hash: lobby.manifest_hash,
+        expected_asset_definition: lobby.asset_definition.clone(),
+        expected_stake: lobby.stake.clone(),
+    };
+    let mut admitted = lobby.clone();
+    admitted.participants.push(GameParticipantV1 {
+        account: account.clone(),
+        input_key: join.input_key.clone(),
+        application_data: join.application_data.clone(),
+        dnf_at_tick: None,
+    });
+    admitted.liability = lobby.stake.clone();
+    admitted.revision += 1;
+    admitted.dispute_root = game_dispute_root_v1(&admitted);
+
+    // Certify each alternative on a fresh copy of the same prefix. Even a
+    // successful receipt cannot authorize different terms for this row.
+    let check = |instruction: JoinGameSessionV1| {
+        let mut tx = TransactionBuilder::new(
+            lobby.network_id,
+            account.clone(),
+            FeePaymentIntent::authority(vec![], None),
+        );
+        tx.set_creation_time(Duration::from_millis(
+            chain.next_header().creation_time_ms - 1,
+        ));
+        let signed = tx
+            .with_instructions([instruction])
+            .sign(signer.private_key());
+        let result = source.commit(&mut chain.clone(), admitted.clone(), signed);
+        let after = result.read().unwrap();
+        let committed = committed_at(&after, 0);
+        after.verify_entry(&before, *committed.entrypoint_hash(), &committed)
+    };
+    check(join.clone()).unwrap();
+    let mut wrong_manifest = join.clone();
+    wrong_manifest.expected_manifest_hash = Hash::new(b"another manifest");
+    let mut wrong_asset = join.clone();
+    wrong_asset.expected_asset_definition = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("other", "universal").unwrap(),
+        "xor".parse().unwrap(),
+    );
+    let mut wrong_stake = join;
+    wrong_stake.expected_stake = 4_u32.into();
+    for changed in [wrong_manifest, wrong_asset, wrong_stake] {
+        assert_eq!(
+            check(changed).unwrap_err().to_string(),
+            "unexpected Stock admission"
+        );
+    }
+}
+
+#[test]
 fn stock_signs_only_the_replayed_settlement_and_remaining_owner_claim() {
     let (_temporary, store, relayer, before, after) = fixture();
     for (view, action, height) in [

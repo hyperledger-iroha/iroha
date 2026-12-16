@@ -89,6 +89,64 @@ fn read_only_frame_inspection_retains_original_funding_across_refusal() {
     assert_eq!(budget.reserved_bytes(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn read_only_first_frame_pins_the_verified_bytes_across_decode_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (body, qc, source, budget, crypto) = fixture(1025);
+    let crypto: SharedCrypto = Arc::new(crypto);
+    let store = open(
+        dir.path(),
+        &source,
+        Arc::clone(&crypto),
+        &budget,
+        Arc::new(NoFaults),
+    );
+    store.append(&body, &qc).unwrap();
+    let path = store.dir.join(frame_name(1));
+    let original = dir.path().join("original");
+    let bytes = fs::read(&path).unwrap();
+    drop((store, body, qc));
+    let limit = budget.limit_bytes();
+    let mut read =
+        LaneFrameRead::open(&path, 1, crypto, budget.clone(), schedule(&source)).unwrap();
+
+    // Before EOF even identical replacement bytes cannot satisfy this read.
+    fs::rename(&path, &original).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(read.poll().is_err());
+    assert_eq!(budget.reserved_bytes(), 0);
+    fs::rename(&original, &path).unwrap();
+    budget.set_limit_bytes(bytes.len());
+    assert!(matches!(read.poll(), Err(Attempt::Deferred(_))));
+    assert_eq!(budget.reserved_bytes(), bytes.len());
+
+    // Now the original descriptor must stay locked, with no second admission
+    // and no dependency on the replacement leaf. An ancestor still matters.
+    fs::rename(&path, &original).unwrap();
+    fs::write(&path, b"unrelated").unwrap();
+    let pin = File::open(&original).unwrap();
+    assert!(matches!(pin.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    let branch = path.parent().unwrap();
+    let moved = dir.path().join("branch");
+    fs::rename(branch, &moved).unwrap();
+    fs::create_dir(branch).unwrap();
+    budget.set_limit_bytes(limit);
+    assert!(read.poll().is_err());
+    assert_eq!(budget.reserved_bytes(), bytes.len());
+    fs::remove_dir(branch).unwrap();
+    fs::rename(&moved, branch).unwrap();
+    let (body, certificate) = read.poll().unwrap();
+    assert!(body.admitted_to(&budget));
+    assert_eq!(body.source(), &source);
+    assert_eq!(certificate.block_hash, source.block_hash());
+    assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+    assert!(matches!(pin.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    drop((read, body, certificate));
+    pin.try_lock().unwrap();
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
 #[test]
 fn read_only_frame_inspection_rejects_wrong_height_and_historical_instance() {
     let dir = tempfile::tempdir().unwrap();

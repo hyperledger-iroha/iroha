@@ -497,6 +497,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'malformed_original_deadline_cannot_release_retained_custody',
         'original_signer_binding_requires_positive_custody_and_survives_policy_member_order',
         'retirement_marks_exact_boundary_and_policy_extension_precedes_withdrawal',
+        'settlement_hold_defers_custody_clocks_until_actual_removal',
         'creation_pins_once_and_capacity_is_reclaimed_only_after_retirement_delay',
         'pending_original_evidence_delays_reclamation_without_native_height_arithmetic',
         'retirement_keeps_the_final_same_carrier_merge_after_the_live_record_is_removed',

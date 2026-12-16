@@ -866,6 +866,20 @@ fn sumeragi_amx_tracker_hands_off_epoch_by_epoch() {
         tracker.apply_handoff(&handoff).unwrap(),
         AmxHandoffOutcome::Stale
     );
+    let installed = tracker.clone();
+    assert!(
+        tracker.apply_handoff(&early).is_err(),
+        "a certified non-boundary must not become a stale handoff"
+    );
+    let conflicting = AmxHandoffProofV1 {
+        block: certify(instance(DS1), &first, 10, &[], Some(&kept(&first)), 3),
+    };
+    tracker.verify_block(&conflicting.block).unwrap();
+    assert!(
+        tracker.apply_handoff(&conflicting).is_err(),
+        "a replay must reproduce the installed successor"
+    );
+    assert_eq!(tracker, installed);
     assert!(tracker.verify_record(&in_third).is_err());
     assert_eq!(
         tracker

@@ -101,13 +101,30 @@ fn stale_skipped_duplicate_and_reordered_receipts_preserve_the_last_good_scan() 
         first.legs[0].delta.anchor_epoch
     );
     leaves.extend_from_slice(&second.legs[0].delta.output_commitments);
+    let frontier = cut::pool(governance, &leaves, 3);
+    // Certify the same outputs on separate copies of this prefix. A future
+    // epoch or a different root at the current epoch must not advance the file.
+    let current = &received.proof.pool;
+    for (epoch, root_hash) in [
+        (frontier.epoch, current.root),
+        (current.epoch, activation.pool().root),
+    ] {
+        let mut anchor = current.clone();
+        anchor.epoch = epoch;
+        anchor.root = root_hash;
+        let spent = second.legs[0].delta.nullifiers[0];
+        let updates = [first.clone(), cut::advance(first, 0, &anchor, Some(spent))];
+        let fork = cut::certify(&mut chain.clone(), governance, frontier.clone(), &updates);
+        let verified = fork.verified();
+        verified.verify_receipt(&updates[1]).unwrap();
+        assert!(matches!(
+            wallet.scan_pool(&verified, &fork.block, &[], &updates, &[RECIPIENT]),
+            Err(Error::IncompleteHistory)
+        ));
+        assert_unchanged(&root, &activated, &before);
+    }
     let history = [first.clone(), second.clone()];
-    let latest = cut::certify(
-        &mut chain,
-        governance,
-        cut::pool(governance, &leaves, 3),
-        &history,
-    );
+    let latest = cut::certify(&mut chain, governance, frontier, &history);
     let head = latest.verified();
     let mut forged = first.clone();
     forged.legs[1].commit.aggregate_signature[0] ^= 1;

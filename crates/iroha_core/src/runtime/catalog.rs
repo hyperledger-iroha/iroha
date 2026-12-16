@@ -19,6 +19,8 @@
 //! published and activated by a change set, and a changed World type, gas schedule or ABI is a new
 //! storage or host-profile definition. Every identity depends only on declared schemas and fixed
 //! labels, never on the build, so every build of the same source produces the same catalog.
+//! The initial bytes of `iroha.parameters.v1` bind the founding consensus key list. The
+//! signed genesis and committed policy determine which keys a network actually admits.
 //!
 //! Its second part is what the release adds after the baseline (`additions`): instructions and
 //! World fields compiled into this release but not into the baseline, each addition published as
@@ -757,10 +759,14 @@ impl ReleaseCatalog {
                         iroha_data_model::parameter::system::Parameters,
                     >()
                 )),
-                initial: norito::encode_canonical(
-                    &iroha_data_model::parameter::system::Parameters::default(),
-                )
-                .map_err(|error| CatalogError::Parameters(error.to_string()))?,
+                initial: {
+                    // Changing the genesis defaults must preserve the baseline bundle's ID.
+                    let mut initial = iroha_data_model::parameter::system::Parameters::default();
+                    initial.sumeragi.key_allowed_algorithms =
+                        vec![iroha_crypto::Algorithm::BlsNormal];
+                    norito::encode_canonical(&initial)
+                        .map_err(|error| CatalogError::Parameters(error.to_string()))?
+                },
             }))?;
 
         let mut interfaces = BTreeMap::new();

@@ -12,7 +12,7 @@ fn encoded(world: &World) -> String {
 
 fn restore(text: &str, world: &mut World) -> Result<(), StateRestoreError> {
     let budget = world.sccp_committee_generations.allocation_budget().clone();
-    json::from_json::<SnapshotSccpState>(text)?.restore(world, &budget)
+    json::from_json::<SnapshotSccpState>(text)?.restore(world, &budget, &DEFAULT_TEST_NETWORK_ID)
 }
 
 // Every constructor keeps the original finite-pool refusal. The first refusing owner
@@ -563,7 +563,7 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
         query::store::LiveQueryStore,
         runtime::{activate_additions_for_testing, catalog::additions::SCCP_RISK},
         smartcontracts::isi::sccp::{risk::DAY_MS, test_support::sample_route},
-        state::deserialize::KuraSeed,
+        state::deserialize::decode_sccp_projection_for_testing,
     };
     use iroha_data_model::sccp::{
         inbound::{SccpInboundSettledV1, SccpInboundStatusV1},
@@ -592,6 +592,7 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
         )
         .unwrap();
         let mut claim = held_burn(network, 3);
+        claim.proven_at_height = revision.registered_at_height;
         let mut id = iroha_sccp::v1::payload::SccpTransferPayloadV1::decode(&claim.payload)
             .unwrap()
             .message_id(DEFAULT_TEST_NETWORK_ID.as_bytes())
@@ -622,7 +623,7 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
         current.sccp_routes.insert(network, route);
         current.sccp_pending_counts.remove(pair);
         claim.status = SccpInboundStatusV1::Released(SccpInboundSettledV1 {
-            height: 2,
+            height: 3,
             payout: paid,
         });
         current.sccp_inbound_messages.insert(id, claim);
@@ -638,29 +639,20 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
         current.commit();
 
         // The two governed tables and the core envelope have different snapshot
-        // owners. Exercise the actual State decoder so neither sees an empty peer.
-        let kura = Kura::blank_kura_for_testing();
+        // owners. Decode both at the actual release height, without claiming
+        // that this component fixture has certified native history.
         let state = State::try_new(
             world.sccp_committee_generations.allocation_budget().clone(),
             world,
-            kura.clone(),
+            Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
             #[cfg(feature = "telemetry")]
             Default::default(),
         )
         .expect("initialize the snapshot owner without modifying either cut");
         let snapshot = json::to_json(&state).unwrap();
-        let result = KuraSeed {
-            execution_budget: AllocationBudget::new(
-                iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
-            ),
-            lane_manifests: state.lane_manifests.read().clone(),
-            kura,
-            query_handle: LiveQueryStore::start_test(),
-            #[cfg(feature = "telemetry")]
-            telemetry: Default::default(),
-        }
-        .into_state_from_json_str(&snapshot);
+        let result =
+            decode_sccp_projection_for_testing(&snapshot, 3, &state.ivm_execution_budget());
         if wrong_id {
             let error = result
                 .err()
@@ -680,16 +672,10 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
         }
         let restored = result.expect("matching risk and settlement history");
         assert_eq!(
-            restored
-                .world
-                .sccp_risk
-                .view()
-                .get(&key)
-                .unwrap()
-                .released_today,
+            restored.sccp_risk.view().get(&key).unwrap().released_today,
             3
         );
-        let prior = restored.world.block_and_revert();
+        let prior = restored.block_and_revert();
         assert_eq!(prior.sccp_pending_counts.get(&pair), Some(&(1, 0)));
         assert_eq!(prior.sccp_release_at.get(&hex::encode(id)), Some(&DAY_MS));
         assert_eq!(prior.sccp_risk.get(&key).unwrap().pending_inbound_amount, 3);
@@ -1276,6 +1262,8 @@ fn sccp_destinations_restore_dense_permanent_reservations_even_after_removal() {
             let error = destinations::validate(
                 &mut state.sccp_routes,
                 &mut state.sccp_destination_words,
+                &mut state.sccp_control_messages,
+                &DEFAULT_TEST_NETWORK_ID,
                 &budget,
             )
             .unwrap_err();
@@ -1292,6 +1280,8 @@ fn sccp_destinations_restore_dense_permanent_reservations_even_after_removal() {
             destinations::validate(
                 &mut state.sccp_routes,
                 &mut state.sccp_destination_words,
+                &mut state.sccp_control_messages,
+                &DEFAULT_TEST_NETWORK_ID,
                 &budget,
             )
             .unwrap();
@@ -2505,6 +2495,37 @@ fn sccp_snapshot_rejects_every_storage_invariant_violation() {
         certificate_id: [1; 32],
         effect_hash: [5; 32],
     };
+    // Controls are permanent. A valid neighbour must retain the word,
+    // the exact control hash and the deployment's post-control state.
+    let valid_control = || {
+        use iroha_sccp::v1::control::{ControlLeafV1, control_leaf};
+        world_with(|block| {
+            let mut route = sample_route(network);
+            let revision = route.revisions.get_mut(&1).unwrap();
+            let word = revision.destination_word;
+            let mut row = control(0);
+            revision.destination_paused = row.parliament_paused;
+            revision.next_control_nonce += 1;
+            row.leaf = control_leaf(
+                DEFAULT_TEST_NETWORK_ID.as_bytes(),
+                network,
+                &word,
+                &ControlLeafV1 {
+                    route_revision: 1,
+                    control_nonce: control_key.2,
+                    track: row.track,
+                    parliament_paused: u8::from(row.parliament_paused),
+                    fast_pause_until_ms: row.fast_pause_until_ms,
+                    certificate_id: row.certificate_id,
+                    effect_hash: row.effect_hash,
+                },
+            )
+            .unwrap();
+            block.sccp_control_messages.insert(control_key, row);
+            block.sccp_destination_words.insert(word, (network, 1));
+            block.sccp_routes.insert(network, route);
+        })
+    };
     let profile_activation = |profile_hash| SccpLcProfileActivationV1 {
         profile_hash,
         activation_height: 9,
@@ -2560,9 +2581,7 @@ fn sccp_snapshot_rejects_every_storage_invariant_violation() {
                     .sccp_control_messages
                     .insert(control_key, control(SCCP_MESSAGES_MAX_PER_BLOCK_V1));
             }),
-            world_with(|block| {
-                block.sccp_control_messages.insert(control_key, control(0));
-            }),
+            valid_control(),
         ),
         (
             "sccp_routes",
@@ -2695,9 +2714,7 @@ fn sccp_snapshot_rejects_every_storage_invariant_violation() {
             world_with(|block| {
                 block.sccp_control_messages.insert(key, record);
             }),
-            world_with(|block| {
-                block.sccp_control_messages.insert(control_key, control(0));
-            }),
+            valid_control(),
         ));
     }
     for (field, invalid, valid) in cases {
@@ -2824,7 +2841,7 @@ fn snapshot_original_pool_refusal_preserves_destination_and_retries_exact_envelo
     let expected = budget.reserved_bytes();
     let error = json::from_json::<SnapshotSccpState>(&source)
         .unwrap()
-        .restore(&mut target, &budget)
+        .restore(&mut target, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap_err();
     let iroha_allocation::AllocationRefusal::Capacity {
         requested_bytes,
@@ -2843,7 +2860,7 @@ fn snapshot_original_pool_refusal_preserves_destination_and_retries_exact_envelo
     drop(blocker);
     json::from_json::<SnapshotSccpState>(&source)
         .unwrap()
-        .restore(&mut target, &budget)
+        .restore(&mut target, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap();
     assert_eq!(encoded(&target), source);
     assert!(budget.reserved_bytes() > 0);
@@ -2950,7 +2967,7 @@ fn pause_snapshot_admits_complete_current_and_undo_graph_once_and_holds_final_re
     let mut world = World::default();
     json::from_json::<SnapshotSccpState>(&source)
         .unwrap()
-        .restore(&mut world, &measured)
+        .restore(&mut world, &measured, &DEFAULT_TEST_NETWORK_ID)
         .unwrap();
     let bytes = measured.reserved_bytes();
     let peak_bytes = measured.peak_reserved_bytes();
@@ -2973,7 +2990,7 @@ fn pause_snapshot_admits_complete_current_and_undo_graph_once_and_holds_final_re
     let probe = AllocationBudget::new(0);
     let error = json::from_json::<SnapshotSccpState>(&source)
         .unwrap()
-        .restore(&mut target, &probe)
+        .restore(&mut target, &probe, &DEFAULT_TEST_NETWORK_ID)
         .unwrap_err();
     let AllocationRefusal::ExceedsLimit {
         requested_bytes: first_bytes,
@@ -2989,7 +3006,7 @@ fn pause_snapshot_admits_complete_current_and_undo_graph_once_and_holds_final_re
     let blocker = refused_budget.try_reserve_bytes(1).unwrap();
     let error = json::from_json::<SnapshotSccpState>(&source)
         .unwrap()
-        .restore(&mut target, &refused_budget)
+        .restore(&mut target, &refused_budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap_err();
     let AllocationRefusal::Capacity {
         requested_bytes,
@@ -3013,7 +3030,7 @@ fn pause_snapshot_admits_complete_current_and_undo_graph_once_and_holds_final_re
     drop(blocker);
     let error = json::from_json::<SnapshotSccpState>(&source)
         .unwrap()
-        .restore(&mut target, &refused_budget)
+        .restore(&mut target, &refused_budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap_err();
     assert!(matches!(
         original_allocation_refusal(&error),
@@ -3030,7 +3047,7 @@ fn pause_snapshot_admits_complete_current_and_undo_graph_once_and_holds_final_re
     let budget = AllocationBudget::new(peak_bytes);
     json::from_json::<SnapshotSccpState>(&source)
         .unwrap()
-        .restore(&mut target, &budget)
+        .restore(&mut target, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap();
     assert_eq!(budget.reserved_bytes(), bytes);
     assert_eq!(encoded(&target), source);

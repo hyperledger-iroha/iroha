@@ -4008,7 +4008,7 @@ mod tests {
         assert_eq!(manifest.sponsor(), &sponsor);
         assert!(manifest.sponsor_policy().unwrap().is_none());
         manifest.network_id = *app.state.network_id_ref();
-        manifest.authority_context_height = authoritative_height(&app).unwrap();
+        manifest.authority_context_height = view_height_v1(&app.state.view()).unwrap();
         manifest.bundle_id = manifest.computed_bundle_id().unwrap();
         let deltas = (0..manifest.legs.len())
             .map(|index| finalization_delta_v1(&manifest, index))

@@ -210,7 +210,7 @@ def has_literal_syntax(source: str, attribute: str) -> bool:
 
 
 def selects_complete_layout(item: Function) -> bool:
-    """Find comparisons of complete layouts, including a measured, unwritten AoS body."""
+    """Find comparisons of complete layout sizes, including unwritten bodies."""
     size = r"(?:_len|\.len\(\))"
     return re.search(rf"ncb{size}[<>]=?aos{size}|aos{size}[<>]=?ncb{size}", item.code) is not None
 
@@ -220,12 +220,21 @@ def validate_columnar(sources: dict[str, str]) -> None:
     for name, expected in COLUMNAR_WIRE_VALUES.items():
         match = re.search(rf"\bconst\s+{name}\s*:\s*u8\s*=\s*(0x[0-9A-Fa-f]+|[0-9]+)(?:u8)?\s*;", code)
         require(match is not None and int(match.group(1), 0) == expected, f"columnar.wire_value:{name}")
+    for name, expected in COLUMNAR_WIRE_TABLES.items():
+        # A permutation changes which compression choices each byte advertises.
+        entries = r"\s*,\s*".join(rf"(?:0x(?i:{byte:02x})|{byte})(?:u8)?" for byte in expected)
+        pattern = rf"\bconst\s+{name}\s*:\s*(\w+)\s*=\s*\1\s*\(\s*&\s*\[\s*{entries}\s*,?\s*\]\s*\)\s*;"
+        require(re.search(pattern, code) is not None, f"columnar.wire_table:{name}")
     selection = role(sources, COLUMNAR, selects_complete_layout, "columnar.selection_owner")
     require("lettag=ifncb_len<aos_len{ADAPTIVE_TAG_NCB}else{ADAPTIVE_TAG_AOS};" in selection.code,
             "columnar.aos_wins_equal_length")
-    require("iftag==ADAPTIVE_TAG_NCB{" in selection.code
-            and "(tag,ncb))}else{letaos=aos::" in selection.code
-            and "(rows,flags,aos_len,Some(tag));" in selection.code, "columnar.tag_matches_layout")
+    # Both candidates are measured first. Only the selected writer may emit the tag.
+    before, _, branches = selection.code.partition("iftag==ADAPTIVE_TAG_NCB{")
+    ncb, _, aos = branches.partition("}else{")
+    require("letncb_len=ncb.len;" in before
+            and re.search(r"ncb\.\w+\(Some\(tag\)\)", ncb) is not None
+            and re.match(r"letaos=aos::\w+\(rows,flags,aos_len,Some\(tag\)\);", aos) is not None
+            and selection.code.count("Some(tag)") == 2, "columnar.tag_matches_layout")
     require(has_literal_syntax(selection.raw_body, '#[cfg(feature="adaptive-telemetry")]') and has_literal_syntax(selection.raw_body, '#[cfg(feature="adaptive-telemetry-log")]'), "columnar.telemetry_feature_isolation")
     utf8 = role(sources, COLUMNAR, lambda item: "simdutf8::basic::from_utf8" in item.code, "columnar.utf8_owner")
     require(has_literal_syntax(utf8.raw_body, '#[cfg(feature="simdutf8-validate")]') and has_literal_syntax(utf8.raw_body, '#[cfg(not(feature="simdutf8-validate"))]') and "std::str::from_utf8(bytes).map_err(|_|Error::InvalidUtf8)" in utf8.code and "simdutf8::basic::from_utf8(bytes).map_err(|_|Error::InvalidUtf8)" in utf8.code, "columnar.utf8_deterministic_fallback")
@@ -644,36 +653,20 @@ COLUMNAR_WIRE_VALUES = {
     'DESC_U64_DELTA_OPTSTR_BOOL': 91,
     'DESC_U64_OPTU32_BOOL': 28,
     'DESC_U64_DELTA_OPTU32_BOOL': 92,
-    'DESC_U64_ENUM_BOOL': 97,
-    'DESC_U64_DELTA_ENUM_BOOL': 99,
-    'DESC_U64_ENUM_BOOL_CODEDELTA': 101,
-    'DESC_U64_DELTA_ENUM_BOOL_CODEDELTA': 103,
-    'DESC_U64_ENUM_BOOL_DICT': 225,
-    'DESC_U64_DELTA_ENUM_BOOL_DICT': 227,
-    'DESC_U64_ENUM_BOOL_DICT_CODEDELTA': 229,
-    'DESC_U64_DELTA_ENUM_BOOL_DICT_CODEDELTA': 231,
     'DESC_U64_BYTES_BOOL': 20,
     'DESC_U64_DELTA_BYTES_BOOL': 84,
-    'DESC_U64_U32_BOOL': 33,
-    'DESC_U64_DELTA_U32_BOOL': 35,
-    'DESC_U64_U32DELTA_BOOL': 37,
-    'DESC_U64_DELTA_U32DELTA_BOOL': 39,
-    'DESC_U64_STR_U32_BOOL': 51,
-    'DESC_U64_DELTA_STR_U32_BOOL': 115,
-    'DESC_U64_STR_U32DELTA_BOOL': 55,
-    'DESC_U64_DELTA_STR_U32DELTA_BOOL': 119,
-    'DESC_U64_DICT_STR_U32_BOOL': 179,
-    'DESC_U64_DELTA_DICT_STR_U32_BOOL': 243,
-    'DESC_U64_DICT_STR_U32DELTA_BOOL': 183,
-    'DESC_U64_DELTA_DICT_STR_U32DELTA_BOOL': 247,
-    'DESC_U64_BYTES_U32_BOOL': 52,
-    'DESC_U64_DELTA_BYTES_U32_BOOL': 116,
-    'DESC_U64_BYTES_U32DELTA_BOOL': 56,
-    'DESC_U64_DELTA_BYTES_U32DELTA_BOOL': 120,
     'ADAPTIVE_TAG_AOS': 0,
     'ADAPTIVE_TAG_NCB': 1,
     'ADAPTIVE_ENUM_TAG_AOS': 0,
     'ADAPTIVE_ENUM_TAG_NCB': 1,
+}
+
+
+COLUMNAR_WIRE_TABLES = {
+    'U32_DESCRIPTORS': (0x21, 0x23, 0x25, 0x27),
+    'ENUM_DESCRIPTORS': (0x61, 0x63, 0x65, 0x67, 0xE1, 0xE3, 0xE5, 0xE7),
+    'STR_U32_DESCRIPTORS': (0x33, 0x73, 0x37, 0x77, 0xB3, 0xF3, 0xB7, 0xF7),
+    'BYTES_U32_DESCRIPTORS': (0x34, 0x74, 0x38, 0x78),
 }
 
 

@@ -28,7 +28,7 @@ SPEC.loader.exec_module(release)
 import taira_release_check as development_gate
 
 
-def elf(machine=183):
+def elf(machine=62):
     header = bytearray(64)
     header[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HH", header, 16, 3, machine)
@@ -122,12 +122,12 @@ class TairaPrepareTests(unittest.TestCase):
         for row in result["artifacts"]:
             image = Path(row["path"]).read_bytes()
             self.assertTrue(release.linux_gnu_elf_matches_target(image, self.args.target))
-            self.assertFalse(release.linux_gnu_elf_matches_target(image, release.TARGET))
+            self.assertFalse(release.linux_gnu_elf_matches_target(image, "aarch64-unknown-linux-gnu"))
         repeated, _, compiled = self.prepare()
         self.assertEqual(repeated, result)
         compiled.assert_not_called()
         original_request = (self.out / "request.json").read_bytes()
-        self.args.target = release.TARGET
+        self.args.target = "aarch64-unknown-linux-gnu"
         with self.assertRaisesRegex(release.PrepareError, "checkpoint belongs to different inputs"):
             self.prepare(build=lambda *_: self.fail("changed target rebuilt into original custody"))
         self.assertEqual((self.out / "request.json").read_bytes(), original_request)
@@ -228,9 +228,9 @@ class TairaPrepareTests(unittest.TestCase):
 
     def test_wrong_architecture_cannot_publish_result(self):
         def build(_root, _command, _env, log):
-            self.binaries(machine=62)
+            self.binaries(machine=183)
             log.write_bytes(b"fixture wrong architecture\n")
-        with self.assertRaisesRegex(release.PrepareError, "ELF differs from requested target aarch64-unknown-linux-gnu"):
+        with self.assertRaisesRegex(release.PrepareError, "ELF differs from requested target x86_64-unknown-linux-gnu"):
             self.prepare(build=build)
         self.assertFalse((self.out / "result.json").exists())
 
@@ -746,7 +746,7 @@ class TairaPrepareTests(unittest.TestCase):
                    "--cargo-zigbuild", str(self.zigbuild),
                    "--cargo-zigbuild-sha256", self.args.cargo_zigbuild_sha256]
         self.assertEqual(release.parser().parse_args(["prepare", *options]).native_check_scope, "build-only")
-        self.assertEqual(release.parser().parse_args(["prepare", *options]).target, release.TARGET)
+        self.assertEqual(release.parser().parse_args(["prepare", *options]).target, "x86_64-unknown-linux-gnu")
         self.assertEqual(release.parser().parse_args(["prepare", *options, "--target", "x86_64-unknown-linux-gnu"]).target,
                          "x86_64-unknown-linux-gnu")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

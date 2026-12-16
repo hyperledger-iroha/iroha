@@ -133,6 +133,36 @@ pub(super) fn checkpoint(
     Ok(read_from_world(world, &state_key(binding, "HistoryCheckpoint")?)?.unwrap_or_default())
 }
 
+/// At block H, settlement has already compacted the previous block's journal.
+/// Only H's own receipts can remain journaled, even when funding is inactive.
+/// The receipt-level reconciliation separately checks journal keys and hashes.
+pub(super) fn validate_cut(
+    world: &impl WorldReadOnly,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    height: u64,
+) -> Result<(), ExecutionAttemptError<Error>> {
+    let compacted = checkpoint(world, binding)?.height;
+    if compacted != 0 && compacted >= height {
+        return Err(fail("reward history checkpoint must precede the restored block").into());
+    }
+    let prefix = state_key(binding, "HistoryJournal/")?;
+    let current = state_key(binding, &format!("HistoryJournal/{height:020}/"))?;
+    for (index, (key, _)) in world
+        .smart_contract_state()
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.as_ref().starts_with(prefix.as_ref()))
+        .enumerate()
+    {
+        if index >= MAX_FEE_EVIDENCE_RECORDS_V1 as usize {
+            return Err(fail("reward retirement journal exceeds block capacity").into());
+        }
+        if height == 0 || !key.as_ref().starts_with(current.as_ref()) {
+            return Err(fail("reward retirement journal belongs to another block").into());
+        }
+    }
+    Ok(())
+}
+
 /// Require an exact, bounded journal for every uncheckpointed immutable receipt.
 /// The only archived receipt allowed to remain hot is the active allocation.
 pub(super) fn validate_journals(

@@ -24,7 +24,7 @@ macro_rules! crash_case {
             let daemon = std::env::var_os("TEST_NETWORK_BIN_IROHAD_AMX_CRASH")
                 .ok_or_else(|| eyre!("missing disposable AMX probe binary"))?;
             let daemon = Path::new(&daemon).canonicalize()?;
-            let exchange = Exchange::start()?;
+            let exchange = Exchange::start(InitialRelays::Banks)?;
             recover(&exchange, &daemon, $index, State::$state)
         }
     };
@@ -168,7 +168,6 @@ fn recover(exchange: &Exchange, daemon: &Path, index: u8, state: State) -> Resul
     ensure!(!receipt.try_exists()?);
     // Commit Begin before launching the probe. The ordinary relay cannot
     // race this first delivery, and the probe has no role in signing Begin.
-    exchange.runtime.block_on(global.pause_service())?;
     let (transaction, approvals) = exchange.begin(300, 0xB0 + index, false)?;
     let peer = &global.network.validators()[0];
     let deadline = exchange.runtime.block_on(async {

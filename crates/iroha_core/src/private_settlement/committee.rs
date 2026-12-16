@@ -637,6 +637,19 @@ mod tests {
         block
             .private_settlement_governance
             .insert(pool, fixture.governance.clone());
+        // Keep the funded anchor valid in all three cases so only the
+        // declaration changes between refusal and successful Prepare.
+        block.private_settlement_roots.insert(
+            PrivateSettlementRootKeyV1 {
+                pool,
+                epoch: fixture.pool.epoch(),
+                root: fixture.pool.root(),
+            },
+            crate::private_settlement::global_state::PrivateSettlementRootProvenanceV1::Governance {
+                governance_digest: fixture.governance.governance_digest,
+                admitted_at_height: fixture.governance.lifecycle.activation_height,
+            },
+        );
         block.commit();
         let class = fixture.restricted.sidecar.policy.body.capsule_padding;
         let before = store

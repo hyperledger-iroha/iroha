@@ -1,6 +1,7 @@
 //! Storage controls; synthetic keys/ids do not authenticate a forgery or instruction.
 use super::*;
 use crate::smartcontracts::isi::sccp::test_support::publish_fixture_evidence;
+use crate::state::DEFAULT_TEST_NETWORK_ID;
 use mv::storage::StorageReadOnly as _;
 use norito::codec::Encode as _;
 
@@ -211,7 +212,7 @@ fn snapshot_requires_both_exact_offence_cuts_and_matching_maximum() {
         .clone();
     norito::json::from_json::<SnapshotSccpState>(&encoded)
         .unwrap()
-        .restore(&mut restored, &budget)
+        .restore(&mut restored, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap();
     let mut roundtrip = String::new();
     serialize_envelope(&restored, &mut roundtrip);
@@ -236,7 +237,7 @@ fn snapshot_requires_both_exact_offence_cuts_and_matching_maximum() {
     let error =
         norito::json::from_json::<SnapshotSccpState>(&norito::json::to_json(&malformed).unwrap())
             .unwrap()
-            .restore(&mut restored, &budget)
+            .restore(&mut restored, &budget, &DEFAULT_TEST_NETWORK_ID)
             .unwrap_err();
     assert!(
         error.to_string().contains("maximum does not match"),
@@ -280,7 +281,7 @@ fn snapshot_maximum_follows_records_without_offenders() {
         .clone();
     norito::json::from_json::<SnapshotSccpState>(&recorded)
         .unwrap()
-        .restore(&mut restored, &budget)
+        .restore(&mut restored, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap();
     assert!(restored.sccp_forgery_offences.view().is_empty());
     assert_eq!(*restored.sccp_forgery_max_generation.view().get(), Some(7));
@@ -293,7 +294,7 @@ fn snapshot_maximum_follows_records_without_offenders() {
         .clone();
     let error = norito::json::from_json::<SnapshotSccpState>(&released)
         .unwrap()
-        .restore(&mut restored, &budget)
+        .restore(&mut restored, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap_err();
     assert!(
         error.to_string().contains("maximum does not match"),
@@ -353,7 +354,9 @@ fn snapshot_rejects_each_mixed_predecessor_cut_and_keeps_original_world() {
             &if mismatch { Some(None) } else { Some(Some(7)) }
         );
         let budget = world.sccp_committee_generations.allocation_budget().clone();
-        let error = snapshot.restore(&mut world, &budget).unwrap_err();
+        let error = snapshot
+            .restore(&mut world, &budget, &DEFAULT_TEST_NETWORK_ID)
+            .unwrap_err();
         assert!(error.to_string().contains("current/undo cut"), "{error}");
         assert!(world.sccp_forgery_offences.view().is_empty());
         assert_eq!(*world.sccp_forgery_max_generation.view().get(), None);
@@ -378,7 +381,7 @@ fn snapshot_rejects_native_record_raw_id_payload_and_evidence_key_substitutions(
     publish_fixture_evidence(&world, iroha_crypto::Hash::prehashed(id), native);
     let error = norito::json::from_json::<SnapshotSccpState>(&encoded)
         .unwrap()
-        .restore(&mut world, &budget)
+        .restore(&mut world, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap_err();
     assert!(error.to_string().contains("native evidence cannot back"));
     let mut bad_id = id;
@@ -388,7 +391,7 @@ fn snapshot_rejects_native_record_raw_id_payload_and_evidence_key_substitutions(
     assert!(
         norito::json::from_json::<SnapshotSccpState>(&encoded)
             .unwrap()
-            .restore(&mut world, &budget)
+            .restore(&mut world, &budget, &DEFAULT_TEST_NETWORK_ID)
             .is_err()
     );
     // The maintained envelope emits a Norito array payload; raw32 bytes are not accepted.
@@ -399,7 +402,7 @@ fn snapshot_rejects_native_record_raw_id_payload_and_evidence_key_substitutions(
     assert!(
         norito::json::from_json::<SnapshotSccpState>(&malformed)
             .unwrap()
-            .restore(&mut world, &budget)
+            .restore(&mut world, &budget, &DEFAULT_TEST_NETWORK_ID)
             .is_err()
     );
 }

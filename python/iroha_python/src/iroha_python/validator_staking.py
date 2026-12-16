@@ -116,7 +116,7 @@ StakingMonetaryPreconditionV1 = (
 
 @dataclass(frozen=True)
 class StakingMonetaryPlanV1(_Value):
-    """Exact positive transfer and operation-specific signed precondition."""
+    """Positive global XOR transfer with at most nine decimal places and its signed precondition."""
 
     network_scope: StakingScopeV1
     valid_until_height: int
@@ -453,8 +453,16 @@ def _normalize(kind, value):
     return value
 
 
-def _same_asset(left, right):
-    return left.definition == right.definition and left.scope == right.scope
+def _positive_xor_amount(amount: KotodamaQuantity) -> bool:
+    return amount.mantissa > 0 and amount.scale <= 9
+
+
+def _same_global_asset(left, right):
+    return (
+        left.definition == right.definition
+        and left.scope.dataspace is None
+        and right.scope.dataspace is None
+    )
 
 
 def _account_order(text):
@@ -477,23 +485,21 @@ def _validate(value):
         raise ValueError("preparation expiry offset must be positive")
     if (
         type(value) in (StakingPrepareRegistrationV1, StakingPrepareBondV1)
-        and value.amount.mantissa == 0
+        and not _positive_xor_amount(value.amount)
     ):
-        raise ValueError("preparation amount must be positive")
+        raise ValueError("preparation amount must be positive XOR with at most nine decimal places")
     if type(value) is StakingMonetaryPlanV1:
         if (
             value.valid_until_height == 0
-            or value.amount.mantissa == 0
-            or not _same_asset(value.source_asset, value.destination_asset)
+            or not _positive_xor_amount(value.amount)
+            or not _same_global_asset(value.source_asset, value.destination_asset)
         ):
             raise ValueError("invalid staking monetary plan")
     elif type(value) is StakingFeeRewardClaimV1:
         if (
             not any(value.lifecycle_seal)
-            or value.amount.mantissa == 0
-            or value.source_asset.scope.dataspace is not None
-            or value.destination_asset.scope.dataspace is not None
-            or not _same_asset(value.source_asset, value.destination_asset)
+            or not _positive_xor_amount(value.amount)
+            or not _same_global_asset(value.source_asset, value.destination_asset)
         ):
             raise ValueError("invalid fee reward custody or amount")
     elif type(value) is StakingRewardClaimPlanV1:

@@ -267,7 +267,7 @@ impl PayloadDissemination {
             .shape();
         shape
             .next_interleaved_chunk(index)
-            .unwrap_or(shape.chunk_count())
+            .unwrap_or_else(|| shape.chunk_count())
     }
 
     /// Materialize an indexed original signed row from the single retained funded codeword.
@@ -427,6 +427,7 @@ mod indexed_tests {
             "independently signed table has a different owner"
         );
         let count = stream.codeword.as_ref().unwrap().shape().chunk_count();
+        assert_eq!(stream.next_row_index(count - 1), count);
         assert_eq!(crypto.1.get(), 1 + count);
         let mut original_rows = Vec::new();
         for index in 0..count {

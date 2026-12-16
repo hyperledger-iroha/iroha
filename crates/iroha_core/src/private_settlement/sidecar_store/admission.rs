@@ -2250,18 +2250,15 @@ mod tests {
         );
         let committed_policy = &committed.material.audit_policy;
         let committed_statement = &committed.material.statement;
-        for (label, fixture) in [
-            (
-                "another class",
-                sidecar_fixture_with_padding(other_capsule_padding(
-                    committed_policy.body.capsule_padding,
-                )),
-            ),
-            ("the same class", sidecar_fixture()),
-        ] {
+        let class = committed_policy.body.capsule_padding;
+        let other = other_capsule_padding(class);
+        assert_ne!(other, class);
+        for (label, padding) in [("another class", other), ("the same class", class)] {
+            let fixture = sidecar_fixture_with_padding(padding);
             let substitute = aligned_upload_extending(fixture, &committed);
             let material = &substitute.material;
             let policy = &material.audit_policy;
+            assert_eq!(policy.body.capsule_padding, padding, "{label}");
             material.validate().expect("a self-consistent substitute");
             assert_ne!(
                 policy.policy_digest, committed_policy.policy_digest,

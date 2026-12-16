@@ -11,7 +11,7 @@ fn prepared_inrou_stage_identity_fixture(
         .inrou
         .as_ref()
         .expect("canonical Taira Inrou manifest")
-        .guest_images[&SoraInrouGuestIsaV1::Aarch64]
+        .guest_images[&SoraInrouGuestIsaV1::X8664]
         .published_artifact;
     let (discovery, _, _) = prepare_public_service_discovery(
         bundle,

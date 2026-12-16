@@ -245,13 +245,80 @@ fn settlement_proof_is_reusable_only_for_the_same_authenticated_bank_cut() {
     assert!(retain_settlement_at(&mut proved[0], next));
 }
 
+/// Start only the services that may relay the first certified Begin.
+/// All routes and durable owners are provisioned regardless of launch order.
+pub(crate) enum InitialRelays {
+    All,
+    Banks,
+    Deferred,
+}
+
+impl InitialRelays {
+    fn owners(self) -> &'static [usize] {
+        match self {
+            Self::All => &[0, 1, 2],
+            Self::Banks => &[1, 2],
+            Self::Deferred => &[],
+        }
+    }
+}
+
+#[test]
+fn first_delivery_has_only_the_selected_service_owners() {
+    assert_eq!(InitialRelays::All.owners(), &[0, 1, 2]);
+    assert_eq!(InitialRelays::Banks.owners(), &[1, 2]);
+    assert!(InitialRelays::Deferred.owners().is_empty());
+}
+
+// Require two complete aligned rounds separated by the observation interval.
+// A slow read or a lagging validator cannot contribute time to that interval.
+fn stable_heights(
+    previous: &mut Option<([u64; 3], tokio::time::Instant)>,
+    aligned: bool,
+    heights: [u64; 3],
+    round_start: tokio::time::Instant,
+) -> bool {
+    if !aligned {
+        *previous = None;
+    } else if let Some((last, since)) = *previous
+        && last == heights
+    {
+        return round_start.saturating_duration_since(since) >= Duration::from_secs(3);
+    } else {
+        *previous = Some((heights, tokio::time::Instant::now()));
+    }
+    false
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_requires_two_aligned_rounds_and_a_full_quiet_interval() {
+    use tokio::time::{Instant, advance};
+    let mut previous = None;
+    let tip = [6, 3, 3];
+    let start = Instant::now();
+    assert!(!stable_heights(&mut previous, true, tip, start));
+    advance(Duration::from_secs(4)).await;
+    assert!(!stable_heights(&mut previous, true, tip, start));
+    assert!(!stable_heights(&mut previous, false, tip, Instant::now()));
+    advance(Duration::from_secs(4)).await;
+    assert!(!stable_heights(&mut previous, true, tip, Instant::now()));
+    advance(Duration::from_secs(3)).await;
+    assert!(stable_heights(&mut previous, true, tip, Instant::now()));
+    assert!(!stable_heights(
+        &mut previous,
+        true,
+        [7, 3, 3],
+        Instant::now()
+    ));
+}
+
 pub struct Exchange {
     pub(crate) roots: Vec<Root>,
     pub(crate) runtime: tokio::runtime::Runtime,
     pub(crate) custody: std::path::PathBuf,
 }
 impl Exchange {
-    pub(crate) fn start() -> Result<Self> {
+    pub(crate) fn start(initial: InitialRelays) -> Result<Self> {
         let permits = std::env::var("IROHA_TEST_NETWORK_PARALLELISM")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -273,6 +340,7 @@ impl Exchange {
             &successor,
             [BankFeeProfile::Metered; 2],
             600_000,
+            initial,
         )
     }
     pub(crate) fn attach(
@@ -282,6 +350,7 @@ impl Exchange {
         successor: &[u8],
         fees: [BankFeeProfile; 2],
         relay_ttl_ms: i64,
+        initial: InitialRelays,
     ) -> Result<Self> {
         let first = Root::new_with_fee_profile(1, Some((&global, genesis, successor)), fees[0])?;
         let second = Root::new_with_fee_profile(2, Some((&global, genesis, successor)), fees[1])?;
@@ -309,8 +378,10 @@ impl Exchange {
         );
         roots[1].relay_layer = service(custody.as_path(), 1, vec![global_route.clone()]);
         roots[2].relay_layer = service(custody.as_path(), 2, vec![global_route]);
-        for root in &roots {
-            runtime.block_on(root.restart_service())?;
+        // A deferred service must never race the probe or load a journal
+        // before the test has established its first authorized source cut.
+        for &index in initial.owners() {
+            runtime.block_on(roots[index].restart_service())?;
         }
         for root in &roots {
             ensure!(root.network.validators().len() == 4 && root.pins.roster.len() == 4);
@@ -740,8 +811,8 @@ impl Exchange {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             Box::pin(tokio::time::timeout_at(deadline, async {
                 let mut previous = None;
-                let mut stable_since = tokio::time::Instant::now();
                 loop {
+                    let round_start = tokio::time::Instant::now();
                     let mut heights = [0; 3];
                     let mut aligned = true;
                     for (index, root) in self.roots.iter().enumerate() {
@@ -756,10 +827,7 @@ impl Exchange {
                             }
                         }
                     }
-                    if !aligned || previous != Some(heights) {
-                        stable_since = tokio::time::Instant::now();
-                        previous = Some(heights);
-                    } else if stable_since.elapsed() >= Duration::from_secs(3) {
+                    if stable_heights(&mut previous, aligned, heights, round_start) {
                         let mut advanced = false;
                         if audit_fees {
                             for (root, height) in self.roots.iter().zip(heights) {
@@ -794,7 +862,6 @@ impl Exchange {
                         // Retain the original phase deadline and wait for another
                         // aligned quiet candidate. No audit error is retried here.
                         previous = None;
-                        stable_since = tokio::time::Instant::now();
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }

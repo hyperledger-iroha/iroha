@@ -5108,19 +5108,39 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         "still requires exactly the actual committee's quorum. The separate "
         "transport.max_committee_size sizes generic frames."
     )
-    # The fixed BLS key width in the query committee's allocation geometry is pinned the same way.
-    bls_term = ("crates/iroha_crypto/src/signature/bls/consensus.rs", "PUBLIC_KEY_LEN")
-    bls_holder, bls_reason = holders[bls_term]
-    assert bls_holder["symbols"] == ["PUBLIC_KEY_LEN"]
-    assert bls_holder["exprs"] == {"PUBLIC_KEY_LEN": "48"}
-    assert bls_holder["term_of"] == {
-        "PUBLIC_KEY_LEN": ["crates/iroha_core/src/sumeragi/crypto.rs: maximum_query_committee_allocation_bytes"]
-    }
-    assert excluded_terms[bls_term] == bls_holder["term_of"]["PUBLIC_KEY_LEN"]
-    assert bls_reason.startswith(
-        "Closed native BLS authority allocation geometry, not a new request or protocol ceiling."
-    )
-    assert "The 48-byte constant is the fixed canonical BLS-normal compressed public-key width" in bls_reason
+    # The allocation now compares both layouts directly. Only BLS needs pairing storage.
+    committee = "crates/iroha_core/src/sumeragi/crypto.rs"
+    allocation = "maximum_query_committee_allocation_bytes"
+    owner, allocation_reason = holders[committee, allocation]
+    expression = owner["exprs"][allocation]
+    assert "demand(iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES, false)?" in expression
+    assert ".max(demand(consensus::PUBLIC_KEY_LEN, true)?)" in expression
+    assert CHECKER["comparison_scan"](expression)["plain"] == {"ML_DSA_65_PUBLIC_KEY_BYTES", "PUBLIC_KEY_LEN"}
+    assert bound(CONTRACT, "transport.ml_dsa_65_public_key_bytes")["value"] == 1952
+    # Conservative import resolution includes both public definitions of PUBLIC_KEY_LEN.
+    bls = "crates/iroha_crypto/src/signature/bls/consensus.rs"
+    mldsa = "crates/iroha_crypto/src/signature/mldsa_consensus.rs"
+    for path, width in ((bls, "48"), (mldsa, "ML_DSA_65_PUBLIC_KEY_BYTES")):
+        key = (path, "PUBLIC_KEY_LEN")
+        holder, _ = holders[key]
+        assert holder["symbols"] == ["PUBLIC_KEY_LEN"]
+        assert holder["exprs"] == {"PUBLIC_KEY_LEN": width}
+        assert "PUBLIC_KEY_LEN" in imported[path]
+        assert "term_of" not in holder and key not in excluded_terms
+        source = CHECKER["_read"](ROOT, path, "test")
+        old = f"PUBLIC_KEY_LEN: usize = {width};"
+        assert source.count(old) == 1
+        found = _with_override(path, source.replace(old, "PUBLIC_KEY_LEN: usize = 1;"))
+        assert any(f"{path}: the excluded limit `PUBLIC_KEY_LEN` is now `1`" in item for item in found), found
+    assert holders[bls, "PUBLIC_KEY_LEN"][1] == allocation_reason
+    assert "larger of the 31-member ML-DSA and BLS layouts, including pairing storage for BLS" in allocation_reason
+    assert "The BLS key encoding is fixed at 48 bytes." in allocation_reason
+    assert "transport.ml_dsa_65_public_key_bytes" in holders[mldsa, "PUBLIC_KEY_LEN"][1]
+    source = CHECKER["_read"](ROOT, committee, "test")
+    paired = "demand(consensus::PUBLIC_KEY_LEN, true)"
+    assert source.count(paired) == 1
+    found = _with_override(committee, source.replace(paired, "demand(consensus::PUBLIC_KEY_LEN, false)"))
+    assert any(f"{committee}: the excluded limit `{allocation}`" in item for item in found), found
     swap_path = "crates/iroha_data_model/src/nexus/private_swap.rs"
     swap_depth = (swap_path, "PRIVATE_SWAP_DEPTH_V1")
     assert excluded_terms[swap_depth] == [f"{swap_path}: PRIVATE_SWAP_BIN_COUNT_V1"]
@@ -5166,19 +5186,19 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         assert excluded_terms[key] == [consumer]
         assert holder["exprs"][key[1]] == expression
         assert reason.startswith("The SoraFS services of Torii")
+    keys = "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs"
+    key_width, key_reason = holders[keys, "WIDTH"]
+    assert "fixed 42-column order and 37-column bit traces" in key_reason
+    assert terms[keys] == key_width["term_of"]
     # Every other term retains the general term classification.
     for key in excluded_terms:
-        if key not in (geometry_term, bls_term, swap_depth, slots, pin_margin) and key not in por_terms:
+        if key[0] == keys:
+            assert holders[key] == (key_width, key_reason)
+        elif key not in (geometry_term, swap_depth, slots, pin_margin) and key not in por_terms:
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.
     for path, old, new, symbol in (
-        (
-            "crates/iroha_crypto/src/signature/bls/consensus.rs",
-            "PUBLIC_KEY_LEN: usize = 48;",
-            "PUBLIC_KEY_LEN: usize = 1;",
-            "PUBLIC_KEY_LEN",
-        ),
         (
             "crates/iroha_data_model/src/soranet/vpn.rs",
             "const VPN_HEADER_LEN: usize = 42;",
@@ -6868,9 +6888,48 @@ def test_every_constant_the_path_crates_import_is_classified() -> None:
     assert ("crates/sorafs_manifest/src/token.rs", "STREAM_TOKEN_MAX_STREAMS_V1") in excluded
 
 
+def test_imported_circuit_widths_pin_both_key_gadgets_and_their_terms() -> None:
+    """Keep every circuit dimension found by the conservative WIDTH import scan."""
+    prototype = "crates/fastpq_prover/src/state_commitment_prototypes/"
+    keys = prototype + "key_gadgets.rs"
+    widths = {
+        keys: "ORDER_RIGHT_LIMB + 2 | BIT_VALUE + ENCODED_BITS_PER_BYTE",
+        prototype + "poseidon2.rs": "12",
+        prototype + "rescue.rs": "12",
+        "crates/iroha_pasta/src/poseidon/mod.rs": "3",
+        "crates/iroha_plonk_gadgets/src/range/algebraic15.rs": "9",
+    }
+    holders = {
+        holder["path"]: holder
+        for group in CONTRACT["completeness"]["excluded"]
+        for holder in group.get("files", [group])
+        if holder.get("path") in widths and "WIDTH" in holder["symbols"]
+    }
+    assert {path: row["exprs"]["WIDTH"] for path, row in holders.items()} == widths
+    terms = holders[keys]["term_of"]
+    assert set(terms) == set(holders[keys]["symbols"]) - {"WIDTH"}
+    assert len(terms) == 11
+    assert terms["LANE_WIDTH"] == [f"{keys}: BIT_LIMB", f"{keys}: ORDER_PREFIX"]
+    assert terms["ORDER_RIGHT_LIMB"] == terms["BIT_VALUE"] == [f"{keys}: WIDTH"]
+    assert terms["ENCODED_BITS_PER_BYTE"] == [f"{keys}: BIT_VALUE", f"{keys}: WIDTH"]
+    # Dropping a term changes both the width and the list of columns that use it.
+    source = CHECKER["_read"](ROOT, keys, "test")
+    found = _with_override(keys, source.replace(
+        "WIDTH: usize = BIT_VALUE + ENCODED_BITS_PER_BYTE;", "WIDTH: usize = BIT_VALUE + 1;"
+    ))
+    assert len(found) == 2, found
+    assert any("the excluded limit `WIDTH`" in problem for problem in found), found
+    assert any("the term `ENCODED_BITS_PER_BYTE`" in problem for problem in found), found
+
+
 def test_changing_an_imported_constant_in_memory_fails_the_checker() -> None:
     """A constant another crate defines is pinned: its change is reported by name."""
     cases = (
+        # Change the second WIDTH without changing its terms, then a term shared by both AIRs.
+        ("crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs",
+         "WIDTH: usize = BIT_VALUE + ENCODED_BITS_PER_BYTE;", "WIDTH: usize = BIT_VALUE + ENCODED_BITS_PER_BYTE + 1;", "`WIDTH`"),
+        ("crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs",
+         "LANE_WIDTH: usize = 11;", "LANE_WIDTH: usize = 10;", "`LANE_WIDTH`"),
         ("crates/iroha_model_base/src/name.rs", "MAX_NAME_BYTES: usize = 255;", "MAX_NAME_BYTES: usize = 256;", "transaction.name_max_bytes"),
         ("crates/sorafs_manifest/src/token.rs", "STREAM_TOKEN_MAX_STREAMS_V1: u16 = 1_024;", "STREAM_TOKEN_MAX_STREAMS_V1: u16 = 1_025;", "`STREAM_TOKEN_MAX_STREAMS_V1`"),
         ("crates/iroha_crypto/src/merkle_map/ordered_range.rs", "MAX_NORITO_TREE_ENTRIES: usize = 65_536;", "MAX_NORITO_TREE_ENTRIES: usize = 1;", "`MAX_NORITO_TREE_ENTRIES`"),

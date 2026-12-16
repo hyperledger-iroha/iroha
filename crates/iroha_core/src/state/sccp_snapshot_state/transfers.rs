@@ -15,6 +15,12 @@ use iroha_data_model::{
 };
 use iroha_sccp::v1::{hashes, payload::SccpTransferPayloadRefV1};
 
+#[derive(Clone, Copy)]
+struct ChainTip<'a> {
+    network_id: &'a NetworkId,
+    height: u64,
+}
+
 /// Decode by borrowing the stored bytes. Re-encoding an untrusted account graph
 /// is unnecessary, and the original bytes are what the signer committed to.
 fn payload<'a>(
@@ -27,11 +33,12 @@ fn payload<'a>(
     (hashes::message_id(&lane, &hashes::payload_hash(bytes)) == *id).then_some(value)
 }
 
-fn valid_status(record: &SccpOutboundMessageRecordV1) -> bool {
+fn valid_status(record: &SccpOutboundMessageRecordV1, tip: u64, prior: bool) -> bool {
     match record.status {
         Outbound::Recorded => true,
         Outbound::Voided(v) => {
             v.proven_at_height >= record.height
+                && history::event_height(v.proven_at_height, tip, prior)
                 && matches!(
                     v.refund_pending,
                     Some(
@@ -44,7 +51,9 @@ fn valid_status(record: &SccpOutboundMessageRecordV1) -> bool {
                     )
                 )
         }
-        Outbound::Refunded(v) | Outbound::Stranded(v) => v.height >= record.height,
+        Outbound::Refunded(v) | Outbound::Stranded(v) => {
+            v.height >= record.height && history::event_height(v.height, tip, prior)
+        }
     }
 }
 
@@ -61,7 +70,6 @@ fn valid_transition(old: &SccpOutboundMessageRecordV1, new: &SccpOutboundMessage
         || old.amount != new.amount
         || old.payload != new.payload
         || old.leaf != new.leaf
-        || !valid_status(old)
     {
         return false;
     }
@@ -127,7 +135,7 @@ fn check_counts<'a>(
 /// Prior membership is checked independently of the current indexes. Since
 /// transfers are permanent, every prior payload must still exist unchanged.
 fn check_outbox(
-    network_id: &NetworkId,
+    tip: ChainTip<'_>,
     routes: &Routes<'_>,
     outbound: &Outbox<'_>,
     nonces: &mv::storage::History<'_, (SccpNetworkV1, u32, u64), [u8; 32]>,
@@ -148,7 +156,8 @@ fn check_outbox(
             || prior.is_some_and(|r| r.activation == Activation::Retired);
         match old {
             Some(old)
-                if !valid_transition(old, now)
+                if !valid_status(old, tip.height, true)
+                    || !valid_transition(old, now)
                     || (closed && old.status.is_recorded() && !now.status.is_recorded()) =>
             {
                 return Err(mismatch());
@@ -161,15 +170,29 @@ fn check_outbox(
     }
     let mut bounces = 0;
     let mut previous = 0;
-    for (id, record) in outbound.current().iter() {
-        let key = (record.network, record.revision, record.nonce);
+    // Walk in deployment and nonce order. Checking the reverse mapping
+    // and cardinality still proves a bijection. This also ties the order
+    // of each deployment's nonces to its serial execution positions.
+    let mut last = None;
+    for (&key, id) in nonces.current().iter() {
+        let record = outbound.current().get(id).ok_or_else(mismatch)?;
         let position = (record.height, record.commitment_index);
         let leaf = SccpLeafRefV1::transfer(*id);
         let route = routes.current().get(&record.network).ok_or_else(mismatch)?;
         let revision = route.revisions.get(&record.revision).ok_or_else(mismatch)?;
-        let p = payload(network_id, id, &record.payload).ok_or_else(mismatch)?;
-        if record.height == 0
-            || !valid_status(record)
+        let p = payload(tip.network_id, id, &record.payload).ok_or_else(mismatch)?;
+        let undo = outbound.revert_map().get(id);
+        let existed = !matches!(undo, Some(None));
+        // A retry can change the hold reason without proving a new void.
+        let prior_status = undo.is_none_or(|old| {
+            old.as_ref().is_some_and(|old| {
+                old.status == record.status
+                    || (old.status.is_refund_pending() && record.status.is_refund_pending())
+            })
+        });
+        if !history::event_height(record.height, tip.height, existed)
+            || record.height < revision.registered_at_height
+            || !valid_status(record, tip.height, prior_status)
             || !p.is_outbound()
             || p.target() != Some(record.network)
             || p.route_revision != record.revision
@@ -180,18 +203,22 @@ fn check_outbox(
             || record.leaf != hashes::transfer_leaf(id, &revision.destination_word)
             || !revision.ever_activated
             || record.nonce >= revision.next_outbound_nonce
-            || nonces.current().get(&key) != Some(id)
+            || key != (record.network, record.revision, record.nonce)
+            || last.is_some_and(|(deployment, earlier)| {
+                deployment == (key.0, key.1) && earlier >= position
+            })
             || leaves.current().get(&position) != Some(&leaf)
         {
             return Err(mismatch());
         }
+        last = Some(((key.0, key.1), position));
         if record.sender == route.escrow {
             if matches!(record.status, Outbound::Refunded(_)) {
                 return Err(mismatch());
             }
             bounces += 1;
         }
-        if outbound.revert_map().get(id).is_some_and(Option::is_none) {
+        if !existed {
             continue;
         }
         previous += 1;
@@ -200,6 +227,7 @@ fn check_outbox(
             .and_then(|r| r.revisions.get(&record.revision))
             .ok_or_else(mismatch)?;
         if !old.ever_activated
+            || record.height < old.registered_at_height
             || record.nonce >= old.next_outbound_nonce
             || nonces.get_before_block(&key) != Some(id)
             || leaves.get_before_block(&position) != Some(&leaf)
@@ -247,7 +275,7 @@ pub(super) fn check_burn_changes(
 }
 
 fn check_burns(
-    network_id: &NetworkId,
+    tip: ChainTip<'_>,
     routes: &Routes<'_>,
     outbound: &Outbox<'_>,
     inbound: &mv::storage::History<'_, [u8; 32], SccpInboundRecordV1>,
@@ -262,21 +290,28 @@ fn check_burns(
     // burn referring to one transfer cannot consume another transfer's slot.
     let mut targets = index_buffer::<[u8; 32]>(bounces, budget)?;
     for (id, burn) in inbound.current().iter() {
-        let p = payload(network_id, id, &burn.payload).ok_or_else(bad_burn)?;
+        let p = payload(tip.network_id, id, &burn.payload).ok_or_else(bad_burn)?;
         let key = (burn.network, burn.revision);
         let route = routes.current().get(&key.0).ok_or_else(bad_burn)?;
         let revision = route.revisions.get(&key.1).ok_or_else(bad_burn)?;
         let old = routes
             .get_before_block(&key.0)
             .and_then(|r| r.revisions.get(&key.1));
-        let fresh = inbound.revert_map().get(id).is_some_and(Option::is_none);
+        let undo = inbound.revert_map().get(id);
+        let fresh = matches!(undo, Some(None));
+        let settled_now =
+            undo.is_some_and(|old| old.as_ref().is_none_or(|b| b.status.is_pending()));
         if p.is_outbound()
             || p.source() != Some(key.0)
             || p.route_revision != key.1
             || burn.fee_due >= p.amount
-            || burn.proven_at_height == 0
+            || !history::event_height(burn.proven_at_height, tip.height, !fresh)
+            || burn.proven_at_height < revision.registered_at_height
             || !revision.ever_activated
-            || (!fresh && old.is_none_or(|r| !r.ever_activated))
+            || (!fresh
+                && old.is_none_or(|r| {
+                    !r.ever_activated || burn.proven_at_height < r.registered_at_height
+                }))
             || (fresh
                 && (rate(key.0, key.1).is_some()
                     || old.is_some_and(|r| r.activation == Activation::Retired)))
@@ -301,6 +336,7 @@ fn check_burns(
             Inbound::Pending(_) => {}
             Inbound::Released(v) | Inbound::Stranded(v) => {
                 if v.height < burn.proven_at_height
+                    || !history::event_height(v.height, tip.height, !settled_now)
                     || !valid_payout(v.payout)
                     || (v.payout == 0 && !matches!(burn.status, Inbound::Released(_)))
                 {
@@ -317,16 +353,12 @@ fn check_burns(
                     .ok_or_else(bad_burn)?;
                 let emitted =
                     SccpTransferPayloadRefV1::decode(&target.payload).map_err(|_| bad_burn())?;
-                let new_bounce = inbound
-                    .revert_map()
-                    .get(id)
-                    .is_some_and(|old| old.as_ref().is_none_or(|b| b.status.is_pending()));
                 if (target.network, &target.sender) != (burn.network, &route.escrow)
                     || target.amount != v.payout
                     || !valid_payout(v.payout)
                     || emitted.recipient.bytes != p.sender.bytes
                     || target.height < burn.proven_at_height
-                    || new_bounce
+                    || settled_now
                         != outbound
                             .revert_map()
                             .get(&v.bounce_message_id)
@@ -350,7 +382,12 @@ fn check_burns(
 pub(in crate::state) fn validate(
     world: &mut WorldData,
     network_id: &NetworkId,
+    committed_height: u64,
 ) -> Result<(), SccpRestoreError> {
+    let tip = ChainTip {
+        network_id,
+        height: committed_height,
+    };
     let routes = world.sccp_routes.history();
     for (&network, route) in routes.current().iter() {
         if route_id_for(network) != Some(route.route_id.as_str())
@@ -358,6 +395,23 @@ pub(in crate::state) fn validate(
                 != Some(&route.escrow)
         {
             return Err(invalid("sccp_routes", "route id or network escrow differs").into());
+        }
+        // A staged deployment need never send. Check its registration even
+        // when the last block removed it and only its undo image remains.
+        let prior = routes.get_before_block(&network);
+        if prior.is_some_and(|r| {
+            r.revisions
+                .values()
+                .any(|v| !history::event_height(v.registered_at_height, committed_height, true))
+        }) || route.revisions.iter().any(|(id, v)| {
+            prior.is_none_or(|r| !r.revisions.contains_key(id))
+                && !history::event_height(v.registered_at_height, committed_height, false)
+        }) {
+            return Err(invalid(
+                "sccp_routes",
+                "registration height differs from execution history",
+            )
+            .into());
         }
     }
     let records = world.sccp_reconciliations.history();
@@ -369,7 +423,7 @@ pub(in crate::state) fn validate(
     };
     let outbound = world.sccp_outbound_messages.history();
     let bounces = check_outbox(
-        network_id,
+        tip,
         &routes,
         &outbound,
         &world.sccp_outbound_by_nonce.history(),
@@ -377,7 +431,7 @@ pub(in crate::state) fn validate(
         |network, revision| rate(network, revision).is_some(),
     )?;
     check_burns(
-        network_id,
+        tip,
         &routes,
         &outbound,
         &world.sccp_inbound_messages.history(),

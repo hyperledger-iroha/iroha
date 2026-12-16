@@ -766,6 +766,8 @@ class BeaconGateTests(unittest.TestCase):
         controls = {
             "core": (
                 "smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_minimum_and_capacity_including_pending",
+                "smartcontracts::isi::staking::tests::bond_preparation_respects_self_only_registration_and_closed_status",
+                "smartcontracts::isi::staking::tests::bond_preparation_counts_pending_nominations_only_toward_capacity",
                 "smartcontracts::isi::staking::tests::matured_nomination_returns_while_signed_incumbent_self_stake_remains_held",
                 "smartcontracts::isi::staking::tests::slash_first_loss_and_proportional_delegation_preserve_late_and_released_lots",
                 "state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window",
@@ -773,12 +775,24 @@ class BeaconGateTests(unittest.TestCase):
                 "sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats",
                 "sumeragi::lanes::custody::tests::stake_compaction_uses_last_retained_cut_of_original_registration",
                 "validation_fee_rewards::exposure::historical_operator_payment_changes_start_a_new_cohort",
+                "validation_fee_rewards::tests::reward_restore_binds_journal_and_checkpoint_to_their_block",
+                "validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim",
+                "validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots",
+                "validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims",
                 "state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts",
+                "state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights",
             ),
-            "cli": ("staking::tests::delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides",),
+            "cli": (
+                "staking::tests::delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides",
+                "staking::tests::bond_rejects_matching_data_space_balances_before_submission",
+            ),
             "torii-unit": ("routing::withdrawal_readback_preserves_the_original_lots_and_commitment",
                            "openapi::tests::registration_metadata_requires_the_complete_delegation_contract"),
-            "data-model": ("nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution",),
+            "data-model": (
+                "nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution",
+                "nexus::staking::monetary_codec_tests::monetary_plan_requires_global_balances_for_every_operation",
+                "nexus::staking::monetary_codec_tests::staking_plans_require_whole_xor_minor_units",
+            ),
             "primitives-quantity": ("numeric::quantity_accumulator::tests::xor_basis_points_use_currency_precision_and_preserve_refused_inputs",),
         }
         for scope in gate.QUALIFICATION_SCOPES:
@@ -1620,7 +1634,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                 self.assertEqual(len(library), 103)
                 for prefix, count in library_groups.items():
                     self.assertEqual(sum(name.startswith(prefix) for name in library), count)
-                for harness, count in (("allocation", 39), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 134)):
+                for harness, count in (("allocation", 39), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 135)):
                     names = [test for _, tests in selected[harness] for test in tests]
                     self.assertEqual(len(names), count)
                     self.assertEqual(len(set(names)), count)
@@ -1738,7 +1752,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                       (root / "vendor/concread/src/ebrcell/mod.rs").read_text())
         self.assertIn('#[cfg(test)]\nmod abandonment_tests;',
                       (root / "vendor/concread/src/bptree/mod.rs").read_text())
-        self.assertEqual((len(admitted), len(storage), len(mapped), len(names(ordinary)), len(names(writer)), len(checkpoint), len(paired), len(borrowed), len(clear)), (36, 30, 24, 46, 6, 12, 9, 7, 7))
+        self.assertEqual((len(admitted), len(storage), len(mapped), len(names(ordinary)), len(names(writer)), len(checkpoint), len(paired), len(borrowed), len(clear)), (36, 30, 24, 46, 6, 13, 9, 7, 7))
         self.assertIn('#[path = "admitted_map_custody/storage.rs"]\nmod storage_custody;',
                       (root / "crates/mv/tests/admitted_map_custody.rs").read_text())
         self.assertEqual(len(capture), 6)
@@ -3311,7 +3325,7 @@ class FocusedPrequalificationTests(unittest.TestCase):
             selected = gate.qualification_stages(scope)
             requested = tuple(harness + "=" + test for harness in gate.MV_OWNERSHIP_HARNESSES
                               for _, tests in selected[harness] for test in tests)
-            self.assertEqual(len(requested), 378)
+            self.assertEqual(len(requested), 379)
             copies = FixtureCopies({name: "/copies/" + name for name in gate.HARNESS_TARGETS})
             output = io.StringIO()
             with self.subTest(scope=scope), \
@@ -3337,7 +3351,7 @@ class FocusedPrequalificationTests(unittest.TestCase):
             shipping.assert_not_called()
             network.assert_not_called()
             evidence.assert_not_called()
-            self.assertIn("378 focused regressions", output.getvalue())
+            self.assertIn(f"{len(requested)} focused regressions", output.getvalue())
             self.assertIn("Development diagnostic only; prepare builds without regression checks.", output.getvalue())
             self.assertNotIn("[taira-check] PASS:", output.getvalue())
 
@@ -5159,6 +5173,19 @@ class CargoQuietBuildProgressTests(unittest.TestCase):
                     with gate.native_artifact_guard(Path("/frozen"), target, env):
                         self.fail("unsafe existing lock was admitted")
                 self.assertEqual(stat.S_IMODE((target / "debug/.cargo-lock").stat().st_mode), 0o664)
+
+    def test_captured_native_guard_locks_ovh_and_local_artifacts(self):
+        import taira_cargo_cache as cache
+        target = Path("/target")
+        root = target / "source"
+        packages = {"iroha_cli"}
+        with patch.object(cache, "local_package_names", return_value=packages), \
+             patch.object(cache, "source_fingerprints") as lock:
+            with gate.native_artifact_guard(root, target, {}):
+                lock.assert_called_once_with(root, target, "x86_64-unknown-linux-gnu", packages, repair=False)
+                lock.return_value.__enter__.assert_called_once()
+                lock.return_value.__exit__.assert_not_called()
+            lock.return_value.__exit__.assert_called_once()
 
     def test_quiet_real_children_report_before_output_and_preserve_all_phase_outcomes(self):
         real_popen = subprocess.Popen

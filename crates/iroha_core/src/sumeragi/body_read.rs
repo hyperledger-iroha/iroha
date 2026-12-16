@@ -222,7 +222,9 @@ impl BodyReadJob for FileBodyRead {
                     });
                     match completed {
                         Ok(None) => self.state = ReadState::Absent,
-                        Ok(Some(bytes)) => self.state = ReadState::Decoding(BodyRecordDecode::new(bytes)),
+                        Ok(Some(bytes)) => {
+                            self.state = ReadState::Decoding(BodyRecordDecode::new(bytes))
+                        }
                         Err((read, error)) => {
                             self.state = ReadState::Reading(read, released);
                             return match error {

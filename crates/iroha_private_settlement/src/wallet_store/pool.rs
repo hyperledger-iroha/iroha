@@ -29,7 +29,7 @@ use iroha_data_model::{
     },
     sumeragi_finality::VerifiedSumeragiBlock,
 };
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 /// One authorized one-time address. Both secrets must match the same encrypted output.
 /// The caller retains its own backup until the scan or settlement is durable.
@@ -264,12 +264,16 @@ impl Pool {
         keys: &mut Keys,
     ) -> Result<(), Error> {
         let pool = &mut self.frontier;
+        // A registered leg can outlive the admission window. Only an anchor
+        // at the current epoch must match the head we are appending to.
+        let valid_anchor = match delta.anchor_epoch.cmp(&pool.epoch) {
+            Ordering::Less => true,
+            Ordering::Equal => delta.anchor_root == pool.root,
+            Ordering::Greater => false,
+        };
         if pool.route != delta.route
             || pool.pool_id != delta.pool_id
-            // A registered leg can outlive the admission window.
-            // Its certified anchor may precede the head it appends to.
-            || delta.anchor_epoch > pool.epoch
-            || (delta.anchor_epoch == pool.epoch && delta.anchor_root != pool.root)
+            || !valid_anchor
             || delta.encrypted_outputs.len() != PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1
             || delta.output_commitments.len() != PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1
         {

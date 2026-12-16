@@ -283,11 +283,16 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   by the active cursor or a still-uncompacted entitlement. This covers restart
   immediately after the last page removes the cursor. The next compaction
   retires that page's receipt and the completed allocation together.
-  Retirement journals require the original authenticated evidence
-  before removing any receipt. Superseded beneficiary revisions enter the recovery
-  block's retirement journal; compaction verifies the original predecessor and
-  successor evidence before retiring them alongside that block's claims. The
-  current owner and every alias needed by delayed exposure remain live.
+  On restore, the checkpoint must precede the restored block and all pending
+  retirement entries must belong to that block. The same checks apply separately
+  to the undo state. Every retained exposure head and beneficiary authorization
+  must already exist at its own cut, including owners who have never claimed.
+  Retirement requires the original authenticated evidence.
+  Superseded beneficiary revisions enter the recovery block's retirement journal.
+  A claim may precede recovery in that block. Later claims must use the new
+  owner. Compaction verifies the original predecessor and successor evidence
+  before retiring them alongside that block's claims. The current owner and
+  every alias needed by delayed exposure remain live.
   Restore checks the original alias, one additional alias per recovery
   revision and the predecessor links of retained revisions, including for
   beneficiaries with zero outstanding credit. Original native archives retain

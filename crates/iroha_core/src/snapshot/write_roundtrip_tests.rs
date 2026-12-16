@@ -1346,7 +1346,7 @@ async fn snapshot_missing_space_directory_section_rejects_without_manifest_histo
     ));
 }
 #[tokio::test]
-async fn signed_snapshot_roundtrip_preserves_every_sccp_map() {
+async fn signed_snapshot_rejects_sccp_events_before_genesis_and_preserves_their_projection() {
     use crate::state::WorldReadOnly as _;
     use mv::storage::StorageReadOnly as _;
 
@@ -1379,6 +1379,35 @@ async fn signed_snapshot_roundtrip_preserves_every_sccp_map() {
             .unwrap(),
         &monetary,
     );
+    let key_pair = checked_random_snapshot_keypair();
+    let read = |directory: &std::path::Path| {
+        try_read_snapshot(
+            &state.ivm_execution_budget(),
+            directory,
+            &Kura::blank_kura_for_testing(),
+            &state.lane_manifests.read().clone(),
+            &state.nexus_snapshot(),
+            LiveQueryStore::start_test,
+            BlockCount(state.view().height()),
+            TEST_CHUNK_SIZE,
+            key_pair.public_key(),
+            &state.chain_id,
+            &state.network_id,
+            &crate::state::default_zk_config(),
+            #[cfg(feature = "telemetry")]
+            StateTelemetry::new(<_>::default(), true),
+            &snapshot_read_budget_for_testing(),
+        )
+    };
+    let empty_dir = tmp_root.path().join("pre-genesis");
+    try_write_snapshot(&state, &empty_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+    let restored = read(&empty_dir).expect("empty SCCP history is valid before genesis");
+    assert_eq!(
+        canonical_state_snapshot_bytes_for_tests(&restored),
+        canonical_state_snapshot_bytes_for_tests(&state),
+        "snapshot roundtrip must preserve canonical WSV bytes"
+    );
+    drop(restored);
     for seed in [1, 2] {
         let mut block = state.world.block();
         crate::smartcontracts::isi::sccp::test_support::populate_every_sccp_map(
@@ -1389,7 +1418,6 @@ async fn signed_snapshot_roundtrip_preserves_every_sccp_map() {
         );
         block.commit();
     }
-    let key_pair = checked_random_snapshot_keypair();
     try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
     let snapshot_bytes = std::fs::read(current_generation_artifact(&store_dir, SNAPSHOT_FILE_NAME))
         .expect("snapshot bytes");
@@ -1399,35 +1427,26 @@ async fn signed_snapshot_roundtrip_preserves_every_sccp_map() {
         matches!(&snapshot_value, json::Value::Object(map) if map.contains_key("sccp")),
         "new snapshots must carry the SCCP envelope"
     );
-    let restored = try_read_snapshot(
+    let error = read(&store_dir)
+        .err()
+        .expect("a signed file cannot introduce events before genesis");
+    assert!(matches!(&error, TryReadError::StateSccp(_)), "{error:?}");
+    assert!(error.to_string().contains("registration height"), "{error}");
+
+    // The fixture executes heights 11 and 12. Check its populated
+    // projection at that boundary, without creating a native execution tip.
+    let restored = crate::state::deserialize::decode_sccp_projection_for_testing(
+        std::str::from_utf8(&snapshot_bytes).unwrap(),
+        12,
         &state.ivm_execution_budget(),
-        &store_dir,
-        &Kura::blank_kura_for_testing(),
-        &state.lane_manifests.read().clone(),
-        &state.nexus_snapshot(),
-        LiveQueryStore::start_test,
-        BlockCount(state.view().height()),
-        TEST_CHUNK_SIZE,
-        key_pair.public_key(),
-        &state.chain_id,
-        &state.network_id,
-        &crate::state::default_zk_config(),
-        #[cfg(feature = "telemetry")]
-        StateTelemetry::new(<_>::default(), true),
-        &snapshot_read_budget_for_testing(),
     )
-    .expect("snapshot with SCCP state reads back");
-    assert_eq!(
-        canonical_state_snapshot_bytes_for_tests(&restored),
-        canonical_state_snapshot_bytes_for_tests(&state),
-        "snapshot roundtrip must preserve canonical WSV bytes"
-    );
+    .expect("restore both SCCP images at the fixture's execution height");
     let mut original_envelope = String::new();
     crate::state::sccp_snapshot_state::serialize_envelope(&state.world, &mut original_envelope);
     let mut restored_envelope = String::new();
-    crate::state::sccp_snapshot_state::serialize_envelope(&restored.world, &mut restored_envelope);
+    crate::state::sccp_snapshot_state::serialize_envelope(&restored, &mut restored_envelope);
     assert_eq!(restored_envelope, original_envelope);
-    let world = restored.world.view();
+    let world = restored.view();
     assert_eq!(world.parameters().staking_policy(), Some(&monetary));
     assert_eq!(
         world.parameters().require_staking_policy().unwrap(),
@@ -1436,7 +1455,8 @@ async fn signed_snapshot_roundtrip_preserves_every_sccp_map() {
     assert_eq!(world.sccp_committee_generations().len(), 2);
     assert_eq!(world.sccp_anchor_chunks().len(), 2);
     assert_eq!(world.sccp_anchor_open().as_slice().len(), 1);
-    assert_eq!(world.sccp_block_leaves().len(), 2);
+    assert_eq!(world.sccp_block_leaves().len(), 4);
+    assert_eq!(world.sccp_control_messages().len(), 2);
     assert_eq!(*world.sccp_committee_current(), 2);
     assert_eq!(world.sccp_block_commitments().len(), 2);
     assert_eq!(world.sccp_history_leaves().len(), 2);

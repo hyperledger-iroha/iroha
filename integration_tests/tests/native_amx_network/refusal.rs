@@ -140,7 +140,7 @@ fn unsigned_prepare(exchange: &Exchange, tx: [u8; 32]) -> Result<Option<Hash>> {
 #[test]
 #[ignore = "12 validators across 3 roots; needs three isolated network permits and --test-threads=1"]
 fn revoked_before_signing_preserves_unsigned_prepare_until_exact_owner_regrant() -> Result<()> {
-    let exchange = Exchange::start()?;
+    let exchange = Exchange::start(InitialRelays::Banks)?;
     run_revocation(&exchange)
 }
 
@@ -148,7 +148,6 @@ fn revoked_before_signing_preserves_unsigned_prepare_until_exact_owner_regrant()
 fn run_revocation(exchange: &Exchange) -> Result<()> {
     let global = &exchange.roots[0];
     let bank = &exchange.roots[2];
-    exchange.runtime.block_on(global.pause_service())?;
     let (transaction, approvals) = exchange.begin(420, 0xA5, false)?;
     let tx = transaction.id()?;
     let mut changed = transaction.clone();
@@ -284,7 +283,7 @@ fn interrupt_refusal(exchange: &Exchange, tx: [u8; 32], yes_height: u64) -> Resu
 #[test]
 #[ignore = "12 validators across 3 roots; needs three isolated network permits and --test-threads=1"]
 fn bank_refusal_survives_quorum_loss_and_delayed_abort_after_owner_revocation() -> Result<()> {
-    let exchange = Exchange::start()?;
+    let exchange = Exchange::start(InitialRelays::Deferred)?;
     run_refusal(&exchange)
 }
 
@@ -294,9 +293,6 @@ fn run_refusal(exchange: &Exchange) -> Result<()> {
     let [global, first, second] = exchange.roots.as_slice() else {
         return Err(eyre!("expected Global and two independent bank roots"));
     };
-    for root in &exchange.roots {
-        exchange.runtime.block_on(root.pause_service())?;
-    }
     let (mut transaction, mut approvals) = exchange.intent(420, 0xA4)?;
     // Exact consent is present at both banks. Only B's principal is insufficient.
     let mut leg: AmxTransferLegV1 = norito::decode_canonical(&transaction.legs[1].payload)?;

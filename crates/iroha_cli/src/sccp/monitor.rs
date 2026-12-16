@@ -101,6 +101,9 @@ struct Report {
     warnings: Vec<String>,
     candidates: Vec<evidence::Candidate>,
     suggested_action: Option<SccpGovernanceActionV1>,
+    // An idle EVM pass can return the same cursor as a failed pass. Completion
+    // only describes this bounded inspection, independent of any divergence.
+    page_inspection_complete: bool,
     next_evm: Option<String>,
     next_ton: Option<String>,
     // RPC observations compared to original native results, never source proofs.
@@ -126,6 +129,7 @@ impl Report {
             warnings: Vec::new(),
             candidates: Vec::new(),
             suggested_action: None,
+            page_inspection_complete: false,
             // Transport or parsing can fail before certificate inspection.
             next_evm: after_evm.map(EvmCursor::argument),
             next_ton: after_ton.map(TonCursor::argument),
@@ -159,6 +163,7 @@ impl Report {
     // Publish a new position only after every page check has succeeded. Preserve
     // independently verified evidence even when a subsequent comparison fails.
     fn finish_page(&mut self, page: Result<Option<Discovery>>) {
+        self.page_inspection_complete = matches!(&page, Ok(Some(_)));
         match page {
             Ok(Some(discovery)) => {
                 self.next_evm = discovery.next_evm.map(EvmCursor::argument);
@@ -1017,12 +1022,13 @@ mod tests {
     }
 
     #[test]
-    fn failed_page_keeps_verified_candidates_and_the_exact_retry_position() {
+    fn candidates_survive_both_completed_pages_and_retries_at_the_exact_position() {
         let start = TonCursor {
             lt: u64::MAX,
             hash: [0xab; 32],
         };
-        for failed_certificate in [true, false] {
+        for (failed_certificate, failed_successor) in [(true, false), (false, true), (false, false)]
+        {
             let mut report = Report::new(SccpNetworkV1::TonMainnet, 1, 100, None, Some(start));
             let mut discovery = Discovery {
                 certificates: [1, 2, 3]
@@ -1054,17 +1060,23 @@ mod tests {
                 }))
             });
             assert_eq!(verified, !failed_certificate);
-            if failed_certificate {
-                report.finish_page(Ok(verified.then_some(discovery)));
-            } else {
+            if failed_successor {
                 report.finish_page(Err(eyre!("unavailable installed successor")));
+            } else {
+                report.finish_page(Ok(verified.then_some(discovery)));
             }
-            assert_eq!(report.warnings.len(), 1);
+            let complete = !failed_certificate && !failed_successor;
+            assert_eq!(report.warnings.len(), usize::from(!complete));
             assert_eq!(report.candidates.len(), 2);
             assert_eq!(report.candidates[0].evidence_id, [1; 32]);
             assert_eq!(report.candidates[1].evidence_id, [3; 32]);
-            assert!(!report.ton_history_end_reached);
+            assert_eq!(report.ton_history_end_reached, complete);
             let json = norito::json::to_value(&report).unwrap();
+            assert_eq!(json["page_inspection_complete"].as_bool(), Some(complete));
+            if complete {
+                assert!(report.next_ton.is_none());
+                continue;
+            }
             let argument = json["next_ton"].as_str().unwrap();
             assert_eq!(
                 argument,
@@ -1072,6 +1084,34 @@ mod tests {
             );
             assert_eq!(ton_cursor(argument).unwrap(), start);
         }
+    }
+
+    #[test]
+    fn page_completion_distinguishes_idle_polls_from_retries() {
+        let network = SccpNetworkV1::EthereumMainnet;
+        let cursor = evm_cursor("20:18446744073709551615").unwrap();
+        let complete = |report: &Report| {
+            norito::json::to_value(report).unwrap()["page_inspection_complete"]
+                .as_bool()
+                .unwrap()
+        };
+        let mut first = Report::new(network, 1, 100, None, None);
+        first.finish_page(Err(eyre!("missing receipt")));
+        assert!(!complete(&first));
+        assert!(first.next_evm.is_none());
+        for page in [Ok(None), Err(eyre!("transport unavailable"))] {
+            let mut retry = Report::new(network, 1, 100, Some(cursor), None);
+            retry.finish_page(page);
+            assert!(!complete(&retry));
+            assert_eq!(retry.next_evm.unwrap(), cursor.argument());
+        }
+        let mut idle = Report::new(network, 1, 100, Some(cursor), None);
+        idle.finish_page(Ok(Some(Discovery {
+            next_evm: Some(cursor),
+            ..Discovery::default()
+        })));
+        assert!(complete(&idle));
+        assert_eq!(idle.next_evm.unwrap(), cursor.argument());
     }
 
     #[test]

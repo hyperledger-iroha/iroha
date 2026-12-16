@@ -75,10 +75,12 @@ unexpected members, replacement ancestors or original-name reappearance stop wor
 and retain the archive/quarantine.
 
 Capacity charges actual admission/intent publication overlap and bounded progress
-records, filesystem slack, and separate256MiB guest/physical operating reserves.
-Deployment headroom remains unchanged. Supported sync/TRIM and fresh guest/Mac
-observations follow retirement; anticipated freed blocks never count as capacity
-admission and guest removed-byte totals do not claim physical backing reclaim.
+records, filesystem slack and one 256 MiB operating reserve on the OVH host.
+The x86_64 Linux worker uses the [pinned OVH login](taira_retry.md#ovh-ssh-routes)
+and noninteractive sudo for the root validator role. The deployment record
+also binds the edge role under its separate unprivileged account. Deployment headroom
+remains unchanged. The worker records sync, TRIM and a new filesystem observation
+after retirement. Admission never credits anticipated free blocks.
 
 Focused offline checks, using isolated signed Git fixtures without SSH or Cargo:
 

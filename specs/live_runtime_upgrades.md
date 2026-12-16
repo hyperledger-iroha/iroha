@@ -117,6 +117,12 @@ the identities it depends on.
 | Kernel | Sequencing, framing, atomic publication and restricted recovery |
 | Migration | A bounded implementation between storage definitions, with a cursor schema, metering and deterministic failure behaviour |
 
+The baseline `iroha.parameters.v1` descriptor fixes the original consensus key list
+to `[BlsNormal]`. Its canonical bytes contribute to every selection that includes it.
+Fresh-network defaults also allow `MlDsa`. The signed genesis and subsequent committed
+policy determine which keys a network admits. Changing those defaults must preserve
+the [baseline descriptor](runtime_baseline_catalog.json).
+
 **Native identity.** Machine code differs across compilers and targets, so a native definition's
 descriptor binds its observable semantics (errors, events, metering) and a reference-source closure
 digest: the handler plus every shared helper, generated code and dependency implementation it

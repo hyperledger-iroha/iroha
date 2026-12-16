@@ -4,11 +4,107 @@
 """Wire layouts, encoding choices, and validation for NCB columns."""
 
 import unittest
+from itertools import product
 
-from norito import aos, columnar as col
+from norito import aos
+from norito import columnar as col
 
 
 class ColumnarTests(unittest.TestCase):
+    def test_enum_writers_accept_each_value_form_and_single_pass_rows(self) -> None:
+        values = ("雪", 3, ("name", 42), ("code", "7"), col.EnumName("z"), col.EnumCode(0))
+        canonical = ("雪", 3, "42", 7, "z", 0)
+        for count in (0, 1, 64, 65):
+            with self.subTest(count=count):
+                rows = [(i, values[i % len(values)], i % 2 == 0) for i in range(count)]
+                plain = [(i, canonical[i % len(canonical)], flag) for i, _, flag in rows]
+                body = col.encode_ncb_u64_enum_bool(plain)
+                self.assertEqual(col.encode_ncb_u64_enum_bool(iter(rows)), body)
+                adaptive = col.encode_rows_u64_enum_bool_adaptive(iter(rows))
+                self.assertEqual(adaptive, col.encode_rows_u64_enum_bool_adaptive(plain))
+                if count == 1:
+                    self.assertEqual(adaptive[0], col.ADAPTIVE_TAG_AOS)
+                if count > 64:
+                    self.assertEqual(adaptive, b"\x01" + body)
+
+    def test_dictionary_cutoff_counts_only_names_and_unicode_characters(self) -> None:
+        for names, expected in (
+            (["雪" * 8] * 2 + ["月" * 8] * 3, True),  # Exactly two distinct names in five.
+            (["雪" * 7] * 5, False),  # Seven characters despite 21 UTF-8 bytes.
+            (["雪" * 20, "月" * 20] + ["日" * 20] * 3, False),
+        ):
+            with self.subTest(names=names):
+                rows = [(i, name, False) for i, name in enumerate(names)]
+                mixed = rows + [(10 + i, i, True) for i in range(5)]
+                self.assertEqual(bool(col.encode_ncb_u64_str_bool(rows)[4] & 0x80), expected)
+                self.assertEqual(bool(col.encode_ncb_u64_enum_bool(mixed)[4] & 0x80), expected)
+                forced = col.encode_ncb_u64_enum_bool(mixed, use_name_dict=True)
+                self.assertTrue(forced[4] & 0x80)
+
+        # A third distinct name rules out a dictionary, but later names are still checked.
+        rows = [(i, str(i), False) for i in range(4)]
+        for malformed in (None, []):
+            with self.assertRaises(TypeError):
+                col.encode_ncb_u64_str_bool([*rows, (4, malformed, True)])
+
+    def test_enum_writers_reject_bad_markers_and_integer_overflow(self) -> None:
+        for encode in (col.encode_ncb_u64_enum_bool, col.encode_rows_u64_enum_bool_adaptive):
+            with self.subTest(encoder=encode.__name__):
+                with self.assertRaises(TypeError):
+                    encode([(0, ("unknown", 1), False)])
+                for row in ((0, -1, True), (0, 1 << 32, True), (-1, 1, True), (1 << 64, 1, True)):
+                    with self.assertRaises(OverflowError):
+                        encode([(0, 0, True), row])
+
+    def test_decoders_consume_one_complete_block(self) -> None:
+        for shape, values in (
+            ("str", ("雪", "")),
+            ("bytes", (b"", b"\xff")),
+            ("optstr", (None, "雪")),
+            ("optu32", (0xFFFFFFFF, None)),
+            ("enum", (col.EnumName("雪"), col.EnumCode(0))),
+        ):
+            encode = getattr(col, f"encode_ncb_u64_{shape}_bool")
+            decode = getattr(col, f"decode_ncb_u64_{shape}_bool")
+            self.assertEqual(decode(encode([])), [])
+            # Nine rows cross a bitmap boundary. Wide gaps force fixed-width IDs.
+            for gap in (1, 2**64 - 1):
+                with self.subTest(shape=shape, gap=gap):
+                    rows = [((i % 2) * gap, values[i % 2], i % 3 != 0) for i in range(9)]
+                    body = encode(rows)
+                    self.assertEqual(decode(body), rows)
+                    for end in range(len(body)):
+                        with self.assertRaises(ValueError, msg=f"truncated at {end}"):
+                            decode(body[:end])
+                    with self.assertRaises(ValueError):
+                        decode(body + b"\0")
+                    with self.assertRaisesRegex(ValueError, "descriptor"):
+                        decode(body[:4] + b"\xff" + body[5:])
+                    with self.assertRaisesRegex(ValueError, "IDs"):
+                        decode(b"\xff" * 4 + body[4:])
+
+    def test_enum_descriptor_bits_select_independent_columns(self) -> None:
+        rows = [
+            (7, col.EnumName(""), False),
+            (6, col.EnumCode(0xFFFFFFFF), True),
+            (6, col.EnumName("雪"), True),
+            (9, col.EnumCode(0), False),
+            (5, col.EnumName(""), True),
+        ]
+        for ids, names, codes in product((False, True), repeat=3):
+            with self.subTest(id_delta=ids, dictionary=names, code_delta=codes):
+                body = col.encode_ncb_u64_enum_bool(
+                    rows, use_delta_ids=ids, use_name_dict=names, use_code_delta=codes
+                )
+                self.assertEqual(body[4], 0x61 | (ids << 1) | (codes << 2) | (names << 7))
+                self.assertEqual(col.decode_ncb_u64_enum_bool(body), rows)
+
+        # Replace a code tag without changing either dense column's length.
+        bad = bytearray(col.encode_ncb_u64_enum_bool(rows, use_delta_ids=False))
+        bad[8 + 8 * len(rows) + 1] = 2
+        with self.assertRaisesRegex(ValueError, "invalid enum tag"):
+            col.decode_ncb_u64_enum_bool(bytes(bad))
+
     def test_adaptive_decoders_require_a_known_layout(self) -> None:
         for decode in (
             col.decode_rows_u64_str_bool_adaptive,
@@ -18,9 +114,11 @@ class ColumnarTests(unittest.TestCase):
             col.decode_rows_u64_enum_bool_adaptive,
         ):
             for payload in (b"", b"\xff\x01"):
-                with self.subTest(decode=decode.__name__, payload=payload):
-                    with self.assertRaisesRegex(ValueError, "adaptive"):
-                        decode(payload)
+                with (
+                    self.subTest(decode=decode.__name__, payload=payload),
+                    self.assertRaisesRegex(ValueError, "adaptive"),
+                ):
+                    decode(payload)
 
     def test_optional_columns_share_id_presence_and_flag_bytes(self) -> None:
         # ID deltas -2 and 0. Presence bits are padded relative to the column start.
@@ -223,6 +321,18 @@ class ColumnarTests(unittest.TestCase):
         body[-5:-1] = (1).to_bytes(4, "little")
         with self.assertRaisesRegex(ValueError, "dictionary code"):
             col.decode_ncb_u64_str_bool(bytes(body))
+
+    def test_invalid_text_is_rejected_before_later_columns(self) -> None:
+        rows = [(1, "雪", True), (2, "unused", False)]
+        for dictionary in (False, True):
+            with self.subTest(dictionary=dictionary):
+                body = bytearray(col.encode_ncb_u64_enum_bool(rows, use_name_dict=dictionary))
+                if dictionary:
+                    # Point both codes at the first entry. The second still requires valid UTF-8.
+                    body[-5:-1] = bytes(4)
+                body[body.index(b"unused")] = 0xFF
+                with self.assertRaises(UnicodeDecodeError):
+                    col.decode_ncb_u64_enum_bool(bytes(body[:-1]))  # Flag byte also missing.
 
     def test_empty_names_and_absent_values(self) -> None:
         for rows in ([], [(1, "", False), (2, "", True)]):

@@ -1344,7 +1344,7 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
     fs::remove_file(&ready).unwrap();
     publish().unwrap();
     assert!(!ready.exists());
-    persistence::load_da_pin_intent(
+    let stored = persistence::load_da_pin_intent(
         temp_dir.path(),
         request.lane_id,
         request.epoch,
@@ -1354,6 +1354,10 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         &commitment_digest,
     )
     .expect("producer-authorized pin intent must be durable");
+    assert_eq!(
+        &stored,
+        finalized_artifacts.pin_intent.as_ref().unwrap().intent()
+    );
 }
 
 /// Finalization verifies the submitted pin scope once and never verifies the request's

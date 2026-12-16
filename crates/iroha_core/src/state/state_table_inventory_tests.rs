@@ -2014,6 +2014,11 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Roots(&["retail_contract_state_map_root"]),
     },
     ConstructionUse {
+        path: "crates/iroha_core/src/state/sccp_snapshot_state/history.rs",
+        uses: &[("HistoryAccumulator", 5)],
+        owner: UseOwner::Accumulator("sccp_message_accumulator"),
+    },
+    ConstructionUse {
         path: "crates/iroha_core/src/state/storage_transactions/block/membership_append.rs",
         uses: &[("MerkleMap", 13)],
         owner: UseOwner::Roots(&["transaction_membership_root"]),

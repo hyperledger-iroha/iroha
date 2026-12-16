@@ -178,7 +178,8 @@ Unix crash cases require the probe. Failed startup fails the test.
 scripts/cargo_fast.sh --stable-local-metadata --incremental -- build --locked -p irohad --bin iroha3d
 scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
   build --locked -p irohad --bin iroha_test_amx_crash --features test-network-disposable-broker
-amx_run=$(mktemp -d)
+umask 077
+amx_run=$(mktemp -d "$HOME/.amx.XXXXXXXX")
 mkdir "$amx_run/permits" "$amx_run/networks"
 env -u IROHA_TEST_SERIALIZE_NETWORKS \
   IROHA_TEST_NETWORK_PARALLELISM=3 \
@@ -192,17 +193,28 @@ env -u IROHA_TEST_SERIALIZE_NETWORKS \
   -- --ignored --test-threads=1 --nocapture
 ```
 
-Each `native_amx_network::crashes::` case commits Begin with the Global relay
-paused. One disposable Global validator then exits at the selected publication
-of Bank A's Prepare. The harness requires exit 71, an owner-only workflow ID
+Each `native_amx_network::crashes::` case commits Begin before the first Global
+relay launch. Only the bank relays run during setup. One disposable Global
+validator then exits at the selected publication of Bank A's Prepare.
+The harness requires exit 71, an owner-only workflow ID
 receipt and the expected on-disk journal state. It resumes with the ordinary
 validator, checks the original identity and any retained signed wire against
 the certified Prepare, and reconciles the three roots' fees and balances.
 Each of the ten cuts uses new roots and ends without successor traffic.
+After a peer restart the diagnostic status GET may lose a pooled connection.
+The fixture allows one fresh GET within the same observation deadline. A second
+transport failure reports both error categories and stops the read. Only a
+successful response schedules proof reads. Neither a status height nor a
+transport failure establishes delivery or authorizes a transaction retry.
 
 The healthy case restarts all twelve validators and the relay journals at the
 final quiescent tips, rechecks the exact settlement carriers and requires no
-successor blocks. Observers compare the complete signed wire digest as well as
+successor blocks. The final polling round starts after the entire quiet interval
+so each validator is checked again. Misaligned heights reset the interval.
+Every validator reopens its own signed genesis under the
+original expected hash. Service restart requires current-run HTTP readiness
+and applied State on all four validators within the same 120-second deadline.
+Observers compare the complete signed wire digest as well as
 the transaction identifier and reject a second successful Prepare or Settle.
 The fee audit authenticates principal supply and checks the full inventory of
 asset keys for residual escrow or an unexpected holder.
@@ -236,6 +248,11 @@ the original successful carrier, execution-output hash, fee receipt and Decision
 This P0 isolation deliberately pauses the Global relay and is separate from the
 autonomous healthy/idle-finality cases above.
 
+Each bank must accept the authenticated Global header and result for each of
+the three boundaries in order. The final fee audit checks the same signed
+handoff carriers exactly once, including their heights and wire digests.
+A repeated earlier boundary cannot substitute for its successor.
+
 The rotation audit authenticates every H2-through-tip input and execution output
 under finite bounds (193 Global blocks; at most ten per bank). It derives initial fee
 supply from original signed-genesis mints, verifies complete `world.assets` key
@@ -246,6 +263,11 @@ Bank fee accounts are reconstructed
 from exact genesis funding, successful transfers and carrier fees. Global staking
 custody remains under the existing native committee monetary owner; this audit
 does not duplicate its executor. Ordinary query errors never establish absence.
+Use a short absolute path under a trusted home directory for the Unix broker.
+Every ancestor must be owned by the current user or root and must exclude
+group and other writes. A private child of a shared temporary directory still
+fails this check. The full socket path must fit the platform limit.
+
 The rotation case uses the same isolated three-root permit settings, replacing
 `--test core_api native_amx_network::` above with
 `--test sumeragi_npos_committee_transition amx_rotation::original_epoch_zero_commit_releases_paid_escrow_after_real_four_seven_four_rotation_and_restart`.
@@ -361,9 +383,13 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Wallet steps and payment preparation retain the 300 s finality timeout and
   remaining case budget. Every finality GET, including a permitted retry after
   a typed capacity refusal, counts against the same 64 reads for that scan.
-  Before approving each leg the auditor waits for all four committee members
-  to present the same signed view at the selected height, then checks each
-  member's audited proof. This observation uses the original payment deadline.
+  Before the first wallet starts, all 16 validators must agree on the funded
+  state at the exact activation height. Each wallet step requires the latest
+  completed cut. The wallet still verifies finality and the private context
+  independently. Before approving each leg the auditor waits for all four committee members
+  to present the same signed view at the payment's `authority_context_height`,
+  then checks each member's audited proof. Even unanimous agreement at a
+  different height fails. This observation uses the original payment deadline.
   Eleven `APS_N16_V1` records report reopened wallet positions.
   Five `APS_N16_FINALIZED_V1` records report verified proofs and exactly-once
   effects. Require the test to pass after the final recipient scans the history.
@@ -372,6 +398,12 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Count every attempt, including startup failures. Record only public counters
   and closed failure categories. A failed wallet child can report its phase
   and category in `APS_N16_FAILURE_V1`. Keep its private streams out of reports.
+  A context read can report `http_429`, `http_503` or `http_other` after
+  admission handling. These statuses cannot establish a cause or authorize a retry.
+  For a failed availability quorum, record the verified share count and the
+  SDK's per-roster transport categories. Distinguish that failure from an
+  auditor waiting for the quorum view or for a particular member's view.
+  A transport error cannot establish whether a signed upload took effect.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon

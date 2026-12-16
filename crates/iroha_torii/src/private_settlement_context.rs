@@ -100,6 +100,24 @@ fn admitted<T>(grant: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
+// Only a refused physical reader or writer acquisition is contention. A
+// changed cut, an invalid original or an exhausted decoder stays terminal.
+fn admitted_snapshot<T>(
+    result: Result<T, iroha_core::state::WorldStateSnapshotError>,
+) -> Result<Option<T>, Error> {
+    use iroha_core::state::{StateViewError, WorldStateSnapshotError};
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            WorldStateSnapshotError::View(StateViewError::Busy(_))
+            | WorldStateSnapshotError::Acquisition(mv::storage::AdmittedStorageError::Busy {
+                ..
+            }),
+        ) => Ok(None),
+        Err(_) => Err(unavailable()),
+    }
+}
+
 // Capture the precise publication that refused the view. Zero wait means one
 // synchronous attempt. In particular the handler never replays a signed POST.
 async fn current_authorization<T>(
@@ -257,17 +275,18 @@ pub async fn handler(
                 )
             })?;
             drop(view);
-            let mut body = state
-                .with_native_private_settlement_context_v1(
-                    &tip,
-                    &original_selectors,
-                    &budget,
-                    |proof| {
-                        crate::native_projection_response::encode(&proof, format, maximum, &budget)
-                            .map_err(|_| "private context output unavailable".to_owned())
-                    },
-                )
-                .map_err(|_| unavailable())?;
+            let snapshot = state.with_native_private_settlement_context_v1(
+                &tip,
+                &original_selectors,
+                &budget,
+                |proof| {
+                    crate::native_projection_response::encode(&proof, format, maximum, &budget)
+                        .map_err(|_| "private context output unavailable".to_owned())
+                },
+            );
+            let Some(mut body) = admitted_snapshot(snapshot)? else {
+                return Ok(None);
+            };
             body.memory = Some(memory);
             let mut response = AxResponse::new(Body::from(Bytes::from_owner(body)));
             response.headers_mut().insert(
@@ -277,9 +296,14 @@ pub async fn handler(
                     ResponseFormat::Json => "application/json",
                 }),
             );
-            Ok(response)
+            Ok(Some(response))
         })
         .await?;
+    let Some(response) = response else {
+        // The worker has released its permits. Only the client can decide
+        // whether its existing deadline and signed-read budget allow a retry.
+        return Ok(context_busy());
+    };
     if current_authorization(&app, permission).await?.is_none() {
         return Ok(context_busy());
     }
@@ -304,6 +328,43 @@ pub async fn handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_context_snapshot_only_classifies_physical_contention_as_busy() {
+        use iroha_core::state::{StateViewError, WorldStateSnapshotError as Snapshot};
+        use mv::storage::{AdmittedStorageError as Storage, StorageRole};
+        let release = iroha_allocation::release::ReleaseNotification::new_charged(());
+        assert_eq!(admitted_snapshot(Ok(7)).unwrap(), Some(7));
+        for error in [
+            Snapshot::View(StateViewError::Busy(release.observe())),
+            Snapshot::Acquisition(Storage::Busy {
+                role: StorageRole::Current,
+                release: release.observe(),
+            }),
+        ] {
+            assert!(admitted_snapshot::<()>(Err(error)).unwrap().is_none());
+        }
+        for error in [
+            Snapshot::View(StateViewError::Changed),
+            Snapshot::Acquisition(Storage::Changed),
+            Snapshot::Acquisition(Storage::Poisoned {
+                role: StorageRole::Current,
+            }),
+            Snapshot::CutChanged {
+                requested_height: 7,
+                observed_height: 8,
+            },
+            Snapshot::Invalid("invalid private context".to_owned()),
+        ] {
+            assert!(matches!(
+                admitted_snapshot::<()>(Err(error)),
+                Err(Error::AppServiceUnavailable {
+                    code: "private_settlement_context_unavailable",
+                    ..
+                })
+            ));
+        }
+    }
+
     #[test]
     fn private_context_exact_height_and_route_are_canonical() {
         assert_eq!(height_selector("2").unwrap(), 2);
@@ -577,6 +638,36 @@ mod tests {
             ));
             check_free();
         }
+
+        // A concurrent State block owns the World writer without publishing a
+        // new cut. Authentication remains valid, but capture must fail closed.
+        let headers = signed();
+        let writer = app
+            .state
+            .try_block(iroha_data_model::block::BlockHeader::new(
+                std::num::NonZeroU64::new(3).unwrap(),
+                None,
+                None,
+                2_001,
+                0,
+            ))
+            .unwrap();
+        let refused = call(headers.clone()).await;
+        drop(writer);
+        check_free();
+        assert_context_busy(refused.unwrap()).await;
+        check_free();
+        assert!(matches!(
+            call(headers).await,
+            Err(Error::AppUnauthorized {
+                code: "canonical_authentication_invalid",
+                ..
+            })
+        ));
+        let original = call(signed()).await.unwrap();
+        assert_eq!(original.status(), StatusCode::OK);
+        drop(original);
+        check_free();
     }
 
     #[tokio::test]

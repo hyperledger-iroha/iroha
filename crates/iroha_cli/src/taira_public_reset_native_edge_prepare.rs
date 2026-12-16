@@ -1,29 +1,29 @@
-//! Native Mac predecessor capture and independently authorized Darwin candidate.
+//! Native OVH edge predecessor capture and independently authorized Linux candidate.
 //!
 //! The existing nginx owner admits its retained journal and publication. Rust
 //! retains public inputs and metadata-only private-main custody, signs the native
 //! records with inherited keys, and publishes all outputs as one fresh directory.
 
 use super::*;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use host_pair::NativeOwnedPublicationV1;
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 use host_pair::{
     NativeEdgeCandidateClaimsV1, NativeEdgeCaptureClaimsV1, NativeEdgeCompletionProvenanceV1,
     NativePublicFileV1, ResetHostPairV1, SignedNativeEdgeCandidateV1, SignedNativeEdgeCaptureV1,
 };
-#[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
 use host_pair::{NativeFileIdentityV1, NativeObservedFileV1};
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 use iroha_crypto::KeyPair;
-#[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
 use iroha_fs::OwnerDirectory;
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 const REQUEST_SCHEMA: &str = "iroha.taira.public-reset.native-edge-prepare-request.v1";
-#[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
 const MAX_REQUEST: u64 = 128 * 1024;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MAX_PUBLIC_PLAN: u64 = 1024 * 1024;
 
 /// Prepare public native records without changing nginx, validators or ledger state.
@@ -46,7 +46,7 @@ pub(super) struct PrepareNativeEdge {
     output: PathBuf,
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 struct TerminalAuthorityV1 {
@@ -54,7 +54,7 @@ struct TerminalAuthorityV1 {
     authorization: NativePublicFileV1,
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 struct PrepareRequestV1 {
@@ -73,31 +73,28 @@ struct PrepareRequestV1 {
     controller_cli_projection: String,
     current_nginx_request: NativePublicFileV1,
     new_nginx_apply_plan: NativePublicFileV1,
-    forwarding_plan: NativePublicFileV1,
-    forwarding_identity_receipt: NativePublicFileV1,
-    forwarding_journal: NativePublicFileV1,
     completion: NativeEdgeCompletionProvenanceV1,
     #[norito(required)]
     terminal_authority: Option<TerminalAuthorityV1>,
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 /// Sole maintained owner output; private-main content has no representation here.
 type OwnerObservationV1 = native_edge_protocol::NativeOwnerObservationV1;
 
-#[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
 struct RetainedInput {
     parent: OwnerDirectory,
     pin: PinnedInput,
     identity: NativeFileIdentityV1,
 }
 
-#[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
 fn native_identity(metadata: &fs::Metadata) -> Result<NativeFileIdentityV1> {
     native_edge_protocol::native_file_identity(metadata)
 }
 
-#[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
 impl RetainedInput {
     /// Metadata-only acquisition also retains every native ancestor; no body is read.
     fn metadata(expected: &NativeObservedFileV1, owner: u32) -> Result<Self> {
@@ -168,7 +165,7 @@ impl RetainedInput {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn retain_public(
     refs: &mut Vec<RetainedInput>,
     reference: &NativePublicFileV1,
@@ -181,7 +178,7 @@ fn retain_public(
     Ok(bytes)
 }
 
-#[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
 fn read_request(args: &PrepareNativeEdge) -> Result<(PrepareRequestV1, PinnedInput)> {
     validate_lower_hex("native request pin", &args.expected_request_sha256, 64)?;
     let pin = pin_owner_private_file(&args.request, "native prepare request")?;
@@ -200,7 +197,7 @@ fn read_request(args: &PrepareNativeEdge) -> Result<(PrepareRequestV1, PinnedInp
     Ok((request, pin))
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 fn validate_selected_refs(request: &PrepareRequestV1) -> Result<()> {
     request.hosts.validate()?;
     let host = &request.hosts.native_edge;
@@ -220,9 +217,6 @@ fn validate_selected_refs(request: &PrepareRequestV1) -> Result<()> {
         &request.trusted_public_key,
         &request.current_nginx_request,
         &request.new_nginx_apply_plan,
-        &request.forwarding_plan,
-        &request.forwarding_identity_receipt,
-        &request.forwarding_journal,
     ] {
         reference.validate_public(host.owner_uid)?;
         if reference.file.identity.uid != host.owner_uid
@@ -237,7 +231,7 @@ fn validate_selected_refs(request: &PrepareRequestV1) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_owner(
     host: &host_pair::ResetHostV1,
     action: &str,
@@ -252,7 +246,7 @@ fn run_owner(
     host::inspect_native_owner_inputs(host, action, request, scratch.path())
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn inspect_owner(
     host: &host_pair::ResetHostV1,
     request: &[u8],
@@ -270,7 +264,7 @@ fn inspect_owner(
     Ok(observed)
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn validate_new_plan(
     host: &host_pair::ResetHostV1,
     current: &[u8],
@@ -293,7 +287,7 @@ fn validate_new_plan(
         .get("prior")
         .and_then(Value::as_object)
         .ok_or_else(|| eyre!("native replacement lacks its admitted incumbent"))?;
-    if next.get("host_kind").and_then(Value::as_str) != Some("macos")
+    if next.get("host_kind").and_then(Value::as_str) != Some("linux")
         || publication.get("kind").and_then(Value::as_str) != Some("replace")
         || prior.get("operation_id") != current.get("operation_id")
         || next.get("operation_id") == current.get("operation_id")
@@ -315,7 +309,7 @@ fn validate_new_plan(
     Ok(())
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn derive_revision(request: &PrepareRequestV1, bytes: &[u8]) -> Result<RevisionV1> {
     let manifest: SourceManifestV1 = json::from_slice(bytes)?;
     let revision = RevisionV1 {
@@ -336,21 +330,23 @@ fn derive_revision(request: &PrepareRequestV1, bytes: &[u8]) -> Result<RevisionV
     Ok(revision)
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
-fn validate_darwin_header(bytes: &[u8]) -> Result<()> {
-    if bytes.len() < 32
-        || bytes[..4] != [0xcf, 0xfa, 0xed, 0xfe]
-        || bytes[4..8] != [0x0c, 0x00, 0x00, 0x01]
-        || bytes[12..16] != [0x02, 0x00, 0x00, 0x00]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn validate_linux_header(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < 64
+        || bytes[..7] != *b"\x7fELF\x02\x01\x01"
+        || !matches!(u16::from_le_bytes([bytes[16], bytes[17]]), 2 | 3)
+        || u16::from_le_bytes([bytes[18], bytes[19]]) != 62
+        || bytes[20..24] != 1_u32.to_le_bytes()
+        || bytes[24..32] == [0; 8]
     {
         return Err(eyre!(
-            "native candidate must be a thin Darwin AArch64 executable"
+            "native candidate must be an executable Linux x86_64 ELF"
         ));
     }
     Ok(())
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 #[derive(Clone, Copy)]
 struct NativeEdgeSigningKeys<'a> {
     trusted: &'a TrustedKeyV1,
@@ -358,7 +354,7 @@ struct NativeEdgeSigningKeys<'a> {
     owner_key: &'a KeyPair,
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 fn sign_records(
     request: &PrepareRequestV1,
     revision: &RevisionV1,
@@ -406,9 +402,6 @@ fn sign_records(
             master: observation.master,
             owned_publication: observation.owned_publication,
             completion: request.completion.clone(),
-            forwarding_plan: request.forwarding_plan.clone(),
-            forwarding_identity_receipt: request.forwarding_identity_receipt.clone(),
-            forwarding_journal: request.forwarding_journal.clone(),
             helper_source_closure_sha256: host_pair::helper_source_closure_sha256(),
             captured_at_unix_ms,
         },
@@ -461,8 +454,6 @@ fn sign_records(
         incumbent: capture.clone(),
         incumbent_nginx_request: request.current_nginx_request.clone(),
         nginx_apply_plan: request.new_nginx_apply_plan.clone(),
-        forwarding_plan: request.forwarding_plan.clone(),
-        forwarding_identity_receipt: request.forwarding_identity_receipt.clone(),
     };
     capability.validate(&request.hosts)?;
     Ok((capture, candidate, capability))
@@ -470,20 +461,20 @@ fn sign_records(
 
 /// Native-only preparation; output has no claim of reset completion or live qualification.
 pub(super) fn prepare(args: &PrepareNativeEdge, writer: &mut impl Write) -> Result<()> {
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
         let _ = (args, writer);
         Err(eyre!(
-            "native edge preparation requires its admitted Darwin AArch64 host"
+            "native edge preparation requires its admitted Linux x86_64 host"
         ))
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         prepare_native(args, writer)
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn prepare_native(args: &PrepareNativeEdge, writer: &mut impl Write) -> Result<()> {
     #[derive(JsonSerialize)]
     struct Receipt {
@@ -576,11 +567,11 @@ fn prepare_native(args: &PrepareNativeEdge, writer: &mut impl Write) -> Result<(
         ));
     }
     let cli = RetainedInput::public(&request.candidate_cli, native.owner_uid, 512 * 1024 * 1024)?;
-    let mut header = [0u8; 32];
+    let mut header = [0u8; 64];
     let mut opened = cli.pin.file.try_clone()?;
     opened.rewind()?;
     opened.read_exact(&mut header)?;
-    validate_darwin_header(&header)?;
+    validate_linux_header(&header)?;
     cli.revalidate()?;
     pins.push(cli);
     let observed_raw = retain_public(
@@ -608,13 +599,6 @@ fn prepare_native(args: &PrepareNativeEdge, writer: &mut impl Write) -> Result<(
         MAX_PUBLIC_PLAN,
     )?;
     validate_new_plan(native, &observed_raw, &proposed, parent_path)?;
-    for reference in [
-        &request.forwarding_plan,
-        &request.forwarding_identity_receipt,
-        &request.forwarding_journal,
-    ] {
-        retain_public(&mut pins, reference, native.owner_uid, MAX_PUBLIC_PLAN)?;
-    }
     let dispatcher_path = PathBuf::from(&native.dispatcher_path);
     let (mut dispatcher_file, dispatcher_snapshot) =
         open_pinned_regular(&dispatcher_path, "native installed dispatcher")?;
@@ -687,7 +671,7 @@ fn prepare_native(args: &PrepareNativeEdge, writer: &mut impl Write) -> Result<(
         ));
     }
     incumbent.read_exact(&mut header)?;
-    validate_darwin_header(&header)?;
+    validate_linux_header(&header)?;
     incumbent.rewind()?;
     if sha256_reader(&mut incumbent, &incumbent_path)? != request.incumbent.cli_sha256 {
         return Err(eyre!(
@@ -784,7 +768,7 @@ fn prepare_native(args: &PrepareNativeEdge, writer: &mut impl Write) -> Result<(
     Ok(())
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn validate_completion(
     request: &PrepareRequestV1,
     trusted: &TrustedKeyV1,
@@ -881,7 +865,7 @@ mod tests {
     ) {
         let hosts = host_pair::fixture_pair();
         let revision = sample_inventory_fixture().revision;
-        let native_key = KeyPair::from_seed(b"mac-native-capture".to_vec(), Algorithm::Ed25519);
+        let native_key = KeyPair::from_seed(b"edge-native-capture".to_vec(), Algorithm::Ed25519);
         let owner_key =
             KeyPair::from_seed(b"independent-producer-owner".to_vec(), Algorithm::Ed25519);
         let trusted = TrustedKeyV1 {
@@ -910,12 +894,12 @@ mod tests {
         let candidate = host_pair::fixture_native_edge_candidate(
             &hosts,
             &revision,
-            "/native/retained-controller/iroha-darwin".into(),
+            "/native/retained-controller/iroha-linux".into(),
         );
         let mut cli = capture.claims.dispatcher.clone();
         cli.file.path = candidate.claims.iroha_cli.remote_path;
         cli.file.identity.inode = 20;
-        let mut apply = capture.claims.forwarding_plan.clone();
+        let mut apply = capture.claims.native_guard.clone();
         apply.file.path = format!(
             "{}/new-nginx-apply-plan.json",
             hosts.native_edge.custody_root
@@ -930,15 +914,12 @@ mod tests {
             next_genesis_hash: capture.claims.next_genesis_hash.clone(),
             incumbent,
             source_root: revision.source_root.clone(),
-            source_manifest: capture.claims.forwarding_plan.clone(),
-            trusted_public_key: capture.claims.forwarding_plan.clone(),
+            source_manifest: capture.claims.native_guard.clone(),
+            trusted_public_key: capture.claims.native_guard.clone(),
             candidate_cli: cli,
-            controller_cli_projection: "/native/retained-controller/iroha-darwin".into(),
-            current_nginx_request: capture.claims.forwarding_plan.clone(),
+            controller_cli_projection: "/native/retained-controller/iroha-linux".into(),
+            current_nginx_request: capture.claims.native_guard.clone(),
             new_nginx_apply_plan: apply,
-            forwarding_plan: capture.claims.forwarding_plan.clone(),
-            forwarding_identity_receipt: capture.claims.forwarding_identity_receipt.clone(),
-            forwarding_journal: capture.claims.forwarding_journal.clone(),
             completion: capture.claims.completion.clone(),
             terminal_authority: None,
         };
@@ -1017,7 +998,7 @@ mod tests {
                 .is_err()
         );
         let mut substituted = candidate;
-        substituted.claims.iroha_cli.target = BUILD_TARGET.into();
+        substituted.claims.iroha_cli.target = "aarch64-unknown-linux-gnu".into();
         assert!(
             substituted
                 .verify(
@@ -1069,7 +1050,7 @@ mod tests {
     fn native_selected_public_paths_cannot_hash_private_nginx_main_or_foreign_release() {
         let (mut request, ..) = signed_fixture();
         validate_selected_refs(&request).unwrap();
-        request.forwarding_plan.file.path = "/opt/homebrew/etc/nginx/nginx.conf".into();
+        request.new_nginx_apply_plan.file.path = "/etc/nginx/nginx.conf".into();
         assert!(validate_selected_refs(&request).is_err());
         let (mut request, ..) = signed_fixture();
         request.incumbent.release_root = "/foreign/private-custody".into();
@@ -1184,7 +1165,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     #[test]
     fn native_edge_prepare_refuses_unsupported_hosts_before_input_admission() {
         let args = PrepareNativeEdge {
@@ -1198,24 +1179,36 @@ mod tests {
         let error = prepare(&args, &mut output).expect_err("unsupported native owner");
         assert_eq!(
             error.to_string(),
-            "native edge preparation requires its admitted Darwin AArch64 host"
+            "native edge preparation requires its admitted Linux x86_64 host"
         );
         assert!(output.is_empty());
     }
 
     #[test]
-    fn native_edge_candidate_header_refuses_linux_wrong_arch_and_library() {
-        let mut bytes = [0u8; 32];
-        bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
-        bytes[4..8].copy_from_slice(&[0x0c, 0, 0, 1]);
-        bytes[12..16].copy_from_slice(&[2, 0, 0, 0]);
-        assert!(validate_darwin_header(&bytes).is_ok());
-        for (offset, value) in [(0, 0x7f), (4, 7), (12, 6)] {
+    fn native_edge_candidate_requires_a_linux_x86_64_executable() {
+        let mut bytes = [0u8; 64];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[16] = 2;
+        bytes[18] = 62;
+        bytes[20] = 1;
+        bytes[25] = 16;
+        validate_linux_header(&bytes).unwrap();
+        bytes[16] = 3;
+        validate_linux_header(&bytes).unwrap();
+        for (offset, value) in [
+            (0, 0xcf),
+            (4, 1),
+            (5, 2),
+            (16, 1),
+            (18, 183),
+            (20, 0),
+            (25, 0),
+        ] {
             let mut wrong = bytes;
             wrong[offset] = value;
-            assert!(validate_darwin_header(&wrong).is_err());
+            assert!(validate_linux_header(&wrong).is_err());
         }
-        assert!(validate_darwin_header(&bytes[..31]).is_err());
+        assert!(validate_linux_header(&bytes[..63]).is_err());
     }
 
     #[test]

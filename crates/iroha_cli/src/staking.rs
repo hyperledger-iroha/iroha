@@ -631,7 +631,7 @@ fn validate_monetary_plan<C: RunContext>(
     validate_plan_network(context, &plan.network_scope, "--monetary-plan")?;
     eyre::ensure!(
         plan.has_canonical_shape(),
-        "--monetary-plan must have a positive amount and deadline, matching asset definition and scope, and a valid precondition"
+        "--monetary-plan must have a positive XOR amount with at most nine decimal places, a positive deadline, global balances of the same asset definition, and a valid precondition"
     );
     Ok(())
 }
@@ -1840,6 +1840,35 @@ mod tests {
         ] {
             assert!(validate_monetary_plan(&context, &invalid).is_err());
         }
+    }
+
+    #[test]
+    fn bond_rejects_matching_data_space_balances_before_submission() {
+        use iroha::data_model::asset::{AssetBalanceScope, AssetId};
+        use iroha_model_base::topology::DataSpaceId;
+
+        let mut plan = bond_plan(ALICE_ID.clone(), "1");
+        for asset in [&mut plan.source_asset, &mut plan.destination_asset] {
+            *asset = AssetId::with_scope(
+                asset.definition().clone(),
+                asset.account().clone(),
+                AssetBalanceScope::Dataspace(DataSpaceId::new(42)),
+            );
+        }
+        let file = plan_file(&plan);
+        let mut context = TestContext::new();
+        let args = BondArgs {
+            lane_id: 0,
+            validator: alice_literal(),
+            staker: Some(alice_literal()),
+            amount: 1_u64.into(),
+            metadata: None,
+            delegation: DelegationArgs::default(),
+            monetary_plan: file.path().to_path_buf(),
+        };
+        let err = args.run(&mut context).unwrap_err();
+        assert!(err.to_string().contains("global balances"));
+        assert!(context.submitted.is_none());
     }
 
     #[test]

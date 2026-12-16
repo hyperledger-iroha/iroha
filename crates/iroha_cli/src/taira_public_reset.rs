@@ -38,7 +38,17 @@ const REPORT_SCHEMA_V1: &str = "iroha.taira.public-reset.report.v1";
 const AUTHORIZATION_DOMAIN_V1: &[u8] = b"iroha:taira:public-reset:authorization:v1\0";
 const CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 const CHAIN_DISCRIMINANT: u16 = 369;
-const BUILD_TARGET: &str = "aarch64-unknown-linux-gnu";
+const BUILD_TARGET: &str = "x86_64-unknown-linux-gnu";
+// OVH Sydney operator route. The deployment inventory independently pins
+// the Ed25519 host key and the owner of each fixed remote dispatcher.
+const OVH_HOST: &str = "51.161.218.175";
+const OVH_PORT: u16 = 2222;
+const OVH_LOGIN: &str = "ubuntu";
+const OVH_HOST_KEY_FINGERPRINT: &str = "SHA256:5+uorphhgp9scV9Ipyah5xbqgoDlec9Jh/bZZQdz190";
+// Public OpenSSH server identity, also checked by the transfer controller.
+#[cfg(test)]
+const OVH_PUBLIC_SERVER_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnKZMj/fef2fwwt73zaS+UGiIbqtv0wQjPzcoxF6reF";
 const BUILD_PROFILE: &str = "release";
 const SOURCE_BRANCH: &str = "optimizations";
 const PUBLIC_ROOT: &str = "https://taira.sora.org";
@@ -133,7 +143,7 @@ pub struct PublicReset {
 
 #[derive(clap::Subcommand, Debug)]
 enum PublicResetCommand {
-    /// Initialize the fixed native Mac custodian from independently pinned executable and public key.
+    /// Initialize the fixed native Linux edge custodian from independently pinned executable and public key.
     InitializeNativeEdgeCustody(host::InitializeNativeEdgeCustody),
     /// Capture the pinned native Python image and supported version without changing services.
     CaptureNativePython(host::CaptureNativePython),
@@ -143,7 +153,7 @@ enum PublicResetCommand {
     PrepareNativeEdgeOwner(host::PrepareNativeEdgeOwner),
     /// Adopt the unchanged native public include under a fresh authenticated owner.
     AdoptNativeEdgeOwner(host::AdoptNativeEdgeOwner),
-    /// Capture the native Mac edge and authorize its same-source Darwin candidate.
+    /// Capture the native Linux edge and authorize its same-source Linux candidate.
     PrepareNativeEdge(native_edge_prepare::PrepareNativeEdge),
     /// Reversibly advance the fixed dispatcher after a sealed occupied deployment.
     DispatcherTransition(host::dispatcher_transition::DispatcherTransition),
@@ -946,6 +956,7 @@ struct RevisionV1 {
 struct EndpointV1 {
     hostname: String,
     port: u16,
+    /// Account executing the dispatcher after the fixed noninteractive sudo step.
     user: String,
     known_host_line_sha256: String,
     host_identity_sha256: String,
@@ -2487,8 +2498,8 @@ fn validate_edge(
                 .publication
                 .file
                 .path
-        || edge.platform.os != "macos"
-        || edge.platform.arch != "aarch64"
+        || edge.platform.os != "linux"
+        || edge.platform.arch != "x86_64"
         || edge.platform.kvm_api_version != 0
         || edge.endpoint.hostname != native.endpoint.hostname
         || edge.endpoint.user != native.endpoint.user
@@ -2498,7 +2509,7 @@ fn validate_edge(
         || edge.endpoint.upload_guard_sha256 != native.guard_sha256
     {
         return Err(eyre!(
-            "edge does not use the exact independently guarded native Mac identity and roots"
+            "edge does not use the exact independently guarded native Linux identity and roots"
         ));
     }
     if let EdgeInitialStateV1::AdmittedRelease(release) = &edge.initial_state {
@@ -2553,8 +2564,8 @@ fn validate_edge(
 }
 
 fn validate_platform(platform: &PlatformV1, required_kvm_api_version: Option<u32>) -> Result<()> {
-    if platform.os != "linux" || platform.arch != "aarch64" {
-        return Err(eyre!("public Taira hosts must be Linux/AArch64"));
+    if platform.os != "linux" || platform.arch != "x86_64" {
+        return Err(eyre!("public Taira hosts must be Linux/x86_64"));
     }
     // Core validators report observed KVM availability without requiring a guest runtime.
     if !matches!(platform.kvm_api_version, 0 | 12)
@@ -2637,9 +2648,9 @@ fn validate_endpoint(
     revision: &RevisionV1,
 ) -> Result<()> {
     validate_hostname(&endpoint.hostname)?;
-    if endpoint.port != 22 || endpoint.user != "root" {
+    if endpoint.hostname != OVH_HOST || endpoint.port != OVH_PORT || endpoint.user != "root" {
         return Err(eyre!(
-            "public-reset SSH endpoints require exact root@host:22"
+            "validator dispatcher requires the OVH route and root service account"
         ));
     }
     validate_lower_hex(
@@ -3281,68 +3292,42 @@ fn validate_known_host_endpoints(endpoints: &[&EndpointV1], path: &Path) -> Resu
             "known-hosts must be an exact non-empty newline-terminated closure"
         ));
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let mut physical = BTreeMap::new();
-    for endpoint in endpoints {
-        let route = (&endpoint.hostname, endpoint.port, &endpoint.user);
-        if let Some(previous) = physical.insert(route, *endpoint)
-            && (previous.host_identity_sha256 != endpoint.host_identity_sha256
-                || previous.known_host_line_sha256 != endpoint.known_host_line_sha256)
-        {
-            return Err(eyre!(
-                "roles sharing one SSH route disagree on its independently admitted pins"
-            ));
-        }
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let line = text
+        .strip_suffix('\n')
+        .ok_or_else(|| eyre!("missing host-key terminator"))?;
+    let prefix = format!("[{OVH_HOST}]:{OVH_PORT} ssh-ed25519 ");
+    let key = line
+        .strip_prefix(&prefix)
+        .ok_or_else(|| eyre!("expected a single exact OVH Ed25519 known-host line"))?;
+    let wire = STANDARD
+        .decode(key)
+        .wrap_err("invalid Ed25519 host-key encoding")?;
+    if wire.len() != 51
+        || !wire.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20")
+        || STANDARD.encode(&wire) != key
+        || endpoints.is_empty()
+    {
+        return Err(eyre!("invalid OVH Ed25519 host-key record"));
     }
-    if physical.len() != 2 || lines.len() != physical.len() {
+    let fingerprint =
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&wire));
+    if format!("SHA256:{fingerprint}") != OVH_HOST_KEY_FINGERPRINT {
         return Err(eyre!(
-            "known-hosts must contain exactly two admitted physical host lines"
+            "OVH host-key fingerprint differs from the approved server"
         ));
     }
-    let mut seen_hosts = BTreeSet::new();
-    let mut seen_lines = BTreeSet::new();
-    for line in &lines {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.len() != 3
-            || fields[0].starts_with('@')
-            || fields[0]
-                .bytes()
-                .any(|byte| matches!(byte, b',' | b'*' | b'?' | b'!' | b'[' | b']'))
-            || fields[1] != "ssh-ed25519"
-            || !seen_hosts.insert(fields[0])
-            || !seen_lines.insert(sha256_hex(line.as_bytes()))
-        {
-            return Err(eyre!(
-                "known-hosts lines must be unique exact host ssh-ed25519 key triples"
-            ));
-        }
-    }
-    for endpoint in physical.values() {
-        let expected_host = endpoint.hostname.as_str();
-        let mut matched = false;
-        for line in &lines {
-            if sha256_hex(line.as_bytes()) == endpoint.known_host_line_sha256 {
-                let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-                let host_field = fields[0];
-                if host_field != expected_host {
-                    return Err(eyre!(
-                        "pinned known-host line does not name `{expected_host}` exactly"
-                    ));
-                }
-                let identity = format!("{} {}", fields[1], fields[2]);
-                if sha256_hex(identity.as_bytes()) != endpoint.host_identity_sha256 {
-                    return Err(eyre!(
-                        "pinned known-host key identity for `{expected_host}` does not match inventory"
-                    ));
-                }
-                matched = true;
-            }
-        }
-        if !matched {
-            return Err(eyre!(
-                "known-hosts is missing the pinned line for `{expected_host}`"
-            ));
-        }
+    let line_sha = sha256_hex(line.as_bytes());
+    let host_sha = sha256_hex(format!("ssh-ed25519 {key}").as_bytes());
+    if endpoints.iter().any(|endpoint| {
+        endpoint.hostname != OVH_HOST
+            || endpoint.port != OVH_PORT
+            || endpoint.known_host_line_sha256 != line_sha
+            || endpoint.host_identity_sha256 != host_sha
+    }) {
+        return Err(eyre!(
+            "OVH roles must share the exact independently pinned SSH route"
+        ));
     }
     ensure_pinned_unchanged(path, "OpenSSH known-hosts", &file, &snapshot)?;
     Ok(PinnedInput {
@@ -6987,7 +6972,7 @@ mod executor_model {
             let root = directory.path().canonicalize().expect("artifact root");
             let mut materialized = BTreeSet::new();
             let mut materialize = |slug: &str, artifact: &mut ArtifactV1| {
-                let source_name = if artifact.target == host_pair::NATIVE_EDGE_TARGET {
+                let source_name = if slug == "taira-edge" {
                     format!("native-{slug}-{}", artifact.role)
                 } else if matches!(artifact.role.as_str(), "config" | "validator_unit") {
                     format!("{slug}-{}", artifact.role)
@@ -8998,15 +8983,14 @@ mod executor_model {
         }
 
         #[test]
-        fn inventory_requires_four_guest_roles_and_independently_bound_native_mac() {
+        fn inventory_requires_four_guest_roles_and_independently_bound_edge() {
             for vacant in [false, true] {
                 let original = if vacant {
                     vacant_execution_fixture()
                 } else {
                     sample_inventory()
                 };
-                validate_inventory_structure(&original)
-                    .expect("complete admitted MacStadium host pair");
+                validate_inventory_structure(&original).expect("complete admitted OVH host pair");
                 for mask in 0_u8..15 {
                     let mut inventory = original.clone();
                     for (index, validator) in inventory.validators.iter_mut().enumerate() {
@@ -9056,7 +9040,7 @@ mod executor_model {
                     };
                     match field {
                         "user" => endpoint.user = "operator".to_owned(),
-                        "port" => endpoint.port = 2222,
+                        "port" => endpoint.port = 22,
                         "remote_cli" => endpoint.remote_cli.push_str(".other"),
                         "service_root" => service_root.push_str(".other"),
                         "state_root" => state_root.push_str(".other"),
@@ -9090,13 +9074,13 @@ mod executor_model {
             let error = admit_signed_inputs(&path, &absent, &absent, &absent, &absent)
                 .err()
                 .expect("unsupported placement fails before any private input");
-            assert_compiled_admission_error(&error, "independently guarded native Mac");
+            assert_compiled_admission_error(&error, "independently guarded native Linux");
             assert!(!absent.exists());
             assert_eq!(fs::read_dir(&root).expect("fixture directory").count(), 1);
         }
 
         #[test]
-        fn host_pair_known_hosts_binds_two_independent_actual_native_keys() {
+        fn known_hosts_binds_all_five_roles_to_one_ovh_key() {
             use base64::Engine as _;
             let directory = private_tempdir();
             let root = directory
@@ -9112,16 +9096,8 @@ mod executor_model {
                     base64::engine::general_purpose::STANDARD.encode(wire)
                 )
             };
-            let guest_identity = public_identity(1);
-            let native_identity = public_identity(2);
-            let guest_line = format!(
-                "{} {guest_identity}",
-                inventory.hosts.validator_guest.endpoint.hostname
-            );
-            let native_line = format!(
-                "{} {native_identity}",
-                inventory.hosts.native_edge.endpoint.hostname
-            );
+            let guest_identity = OVH_PUBLIC_SERVER_KEY;
+            let guest_line = format!("[{OVH_HOST}]:{OVH_PORT} {guest_identity}");
             inventory
                 .hosts
                 .validator_guest
@@ -9133,9 +9109,9 @@ mod executor_model {
                 .endpoint
                 .known_host_line_sha256 = sha256_hex(guest_line.as_bytes());
             inventory.hosts.native_edge.endpoint.host_identity_sha256 =
-                sha256_hex(native_identity.as_bytes());
+                sha256_hex(guest_identity.as_bytes());
             inventory.hosts.native_edge.endpoint.known_host_line_sha256 =
-                sha256_hex(native_line.as_bytes());
+                sha256_hex(guest_line.as_bytes());
             for validator in &mut inventory.validators {
                 validator.endpoint = endpoint(
                     &inventory.hosts.validator_guest,
@@ -9156,15 +9132,22 @@ mod executor_model {
             );
             let path = root.join("known-hosts");
             let mut file = create_private_new(&path).expect("private known-host fixture");
-            file.write_all(format!("{guest_line}\n{native_line}\n").as_bytes())
+            file.write_all(format!("{guest_line}\n").as_bytes())
                 .expect("write known-hosts");
             drop(file);
-            validate_inventory_structure(&inventory)
-                .expect("canonical two-host structural inventory");
+            validate_inventory_structure(&inventory).expect("canonical OVH inventory");
             drop(
-                validate_known_hosts(&inventory, &path)
-                    .expect("each native physical host pins its own key"),
+                validate_known_hosts(&inventory, &path).expect("all roles share the OVH host pin"),
             );
+            for invalid in [
+                format!("{OVH_HOST} {guest_identity}\n"),
+                format!("[{OVH_HOST}]:22 {guest_identity}\n"),
+                format!("[{OVH_HOST}]:{OVH_PORT} ssh-ed25519 YWJj\n"),
+            ] {
+                fs::write(&path, invalid).unwrap();
+                assert!(validate_known_hosts(&inventory, &path).is_err());
+            }
+            fs::write(&path, format!("{guest_line}\n")).unwrap();
             let mut disagreement = inventory.clone();
             disagreement.validators[1].endpoint.known_host_line_sha256 = "f".repeat(64);
             assert!(
@@ -9173,7 +9156,7 @@ mod executor_model {
             );
 
             let foreign_identity = public_identity(3);
-            let foreign_line = format!("{} {foreign_identity}", inventory.edge.endpoint.hostname);
+            let foreign_line = format!("[{OVH_HOST}]:{OVH_PORT} {foreign_identity}");
             inventory.edge.endpoint.known_host_line_sha256 = sha256_hex(foreign_line.as_bytes());
             fs::write(&path, format!("{guest_line}\n{foreign_line}\n"))
                 .expect("substitute native edge key");
@@ -9182,10 +9165,11 @@ mod executor_model {
                 "a line digest cannot authenticate another native host key"
             );
             inventory.edge.endpoint.host_identity_sha256 = sha256_hex(foreign_identity.as_bytes());
-            drop(
-                validate_known_hosts(&inventory, &path)
-                    .expect("transport can measure the substituted public key"),
-            );
+            assert!(validate_known_hosts(&inventory, &path).is_err());
+            fs::write(&path, format!("{foreign_line}\n")).unwrap();
+            assert!(validate_known_hosts(&inventory, &path).is_err());
+            // Even a matching line and host digest cannot authorize a different OVH server.
+            assert!(validate_known_host_endpoints(&[&inventory.edge.endpoint], &path).is_err());
             assert!(
                 validate_inventory_structure(&inventory).is_err(),
                 "transport observation cannot replace the independently admitted native host pair"
@@ -9548,7 +9532,7 @@ mod executor_model {
             for validator in &mut inventory.validators {
                 validator.initial_state = ValidatorInitialStateV1::Vacant;
             }
-            // Mac publication remains independently owned even before guest lanes exist.
+            // Edge publication remains independently owned even before guest lanes exist.
             inventory.artifact_closure_sha256 = artifact_closure_sha256(&inventory);
             inventory
         }
@@ -9927,7 +9911,7 @@ mod executor_model {
                         endpoint: endpoint(&hosts.validator_guest, &service_root, &revision),
                         platform: PlatformV1 {
                             os: "linux".to_owned(),
-                            arch: "aarch64".to_owned(),
+                            arch: "x86_64".to_owned(),
                             kvm_api_version: 12,
                         },
                         service_root: service_root.clone(),
@@ -10068,16 +10052,14 @@ mod executor_model {
                     slug: "taira-edge".to_owned(),
                     endpoint: endpoint(&hosts.native_edge, &edge_root, &revision),
                     platform: PlatformV1 {
-                        os: "macos".to_owned(),
-                        arch: "aarch64".to_owned(),
+                        os: "linux".to_owned(),
+                        arch: "x86_64".to_owned(),
                         kvm_api_version: 0,
                     },
                     service_root: edge_root.clone(),
                     state_root: format!("{edge_root}/state"),
                     reset_guard: format!("{}/taira-edge", hosts.native_edge.custody_root),
-                    nginx_config:
-                        "/opt/homebrew/etc/nginx/servers/taira-public-validator-listeners.conf"
-                            .into(),
+                    nginx_config: "/etc/nginx/conf.d/taira-public-validator-listeners.conf".into(),
                     artifacts: native_artifacts,
                     native_capability: native_edge_protocol::fixture_capability(
                         &hosts,

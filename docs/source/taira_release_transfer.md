@@ -2,23 +2,37 @@
 
 `scripts/taira_release_transfer.py` imports the four executables from a completed
 `taira_release.py prepare` result, its public check/build evidence and the exact signed Git source into fresh,
-inactive custody on the approved MacStadium Dublin Linux guest. It runs no
-validator, deployment, reset, service, transaction or activation command.
+inactive custody on the OVH x86_64 Linux host that runs all four validators and the edge.
+The import operation has no activation or service effects.
 
-Prerequisites: Python 3.11+, Git and GnuPG locally; AArch64 Linux root with Python,
-Git and GnuPG on the guest; an existing guest-owned mode 0700 runtime directory;
-and the explicitly approved, pinned guest and Mac backing-host SSH routes. The
-local evidence parent must be an existing mode 0700 directory with safe ancestors.
-The driver and all its controller dependencies must match the same signed commit
-as the completed preparation. Use the full GPG signing-key fingerprint. The
-source owner carries only the exported public key and verifies the actual commit
-signature again in an isolated keyring on import.
+Use Python 3.11+, Git and the relevant signature verifiers (OpenSSH, GnuPG or both).
+Both roles connect directly as `ubuntu@51.161.218.175` with `-T -p 2222`. The
+approved known-hosts file contains exactly one newline-terminated line,
+`[51.161.218.175]:2222 ssh-ed25519 BASE64_KEY`, with no comments.
+The retry controller checks both the file digest and the provisioned host-key
+fingerprint. The runtime root on OVH and the local evidence parent must be existing
+mode 0700 directories with safe ancestors.
 
-Run from the canonical `optimizations` checkout:
+The transfer plan pins two signed commits. The script verifies its own controller
+checkout and every module it sends to OVH against the controller commit. It then
+verifies the candidate commit independently in the exact checkout used for release
+preparation, selected by `--repo-root`. Both checkouts must use `optimizations`.
+Only the candidate supplies the four Linux executables and imported Git tree.
+A controller update cannot change a candidate's embedded CLI or confer reset authority.
+
+For an SSH-signed controller, include `--controller-public-key` with an absolute owner-held
+`.pub` file. The controller checks the Git signature in temporary trust scoped to the
+Git namespace and compares the full SHA256 fingerprint to the plan. Omit that
+option for a GPG-signed controller. The verified source helper authenticates an
+SSH-signed candidate using its independently pinned fingerprint. The receiver
+verifies the candidate again from the exported public key.
+
+Run the controller from its signed checkout.
 
 ```sh
 python3 -B scripts/taira_release_transfer.py \
-  --repo-root /Users/takemiyamakoto/dev/iroha \
+  --repo-root /absolute/prepared-candidate/iroha \
+  --controller-public-key /absolute/owner/controller.pub \
   --plan /absolute/private/transfer-plan.json \
   --output-dir /absolute/private/fresh-transfer-evidence
 ```
@@ -28,33 +42,41 @@ The owner-private mode 0600 plan has exactly these fields:
 | Field | Required value |
 | --- | --- |
 | `schema` | `taira.release-transfer.v1` |
-| `provider` | `macstadium-dublin` |
+| `provider` | `ovh` |
 | `preparation` | `{ "path": "/absolute/preparation/result.json", "sha256": "actual SHA256 of that file" }` |
-| `expected_commit` | Full 40-character signed Git commit |
-| `expected_signer` | Full uppercase GPG signing-key fingerprint |
-| `runtime_root` | Existing approved private guest runtime directory |
-| `backing_path` | Explicit approved Mac directory containing the guest disk |
-| `guest_ssh`, `backing_ssh` | Exact pinned route objects documented for [Taira retry](taira_retry.md), ending in `/usr/bin/python3 -I -` |
+| `controller_commit`, `controller_signer` | Signed transfer controller commit and full signer fingerprint |
+| `expected_commit`, `expected_signer` | Signed release candidate commit and full signer fingerprint |
+| `runtime_root` | Existing approved private validator runtime directory |
+| `guest_ssh` | Single pinned validator route object documented for [Taira retry](taira_retry.md), ending in `/usr/bin/sudo -n -H -u root -- /usr/bin/python3 -I -` |
 
-Routes require explicit identity paths, strict host-key checks, the exact pinned
-public known-host files, no ambient SSH configuration, and no agent forwarding.
-The driver validates that fixed route, then substitutes only its own constant
-Python bootstrap command to carry a bounded binary stream. It accepts no remote
-command from the plan. SSH handles its authentication; the driver reads no
-runtime private key, token, password or validator configuration.
+Commit IDs are 40 lowercase hexadecimal characters. Use a full uppercase OpenPGP
+fingerprint or an OpenSSH `SHA256:` fingerprint. Keep the reviewed plan private.
+The local evidence directory retains the plan with both signer pins.
+
+Routes require an explicit identity, strict host-key checks, no ambient SSH
+configuration, and no agent forwarding. A local agent may authenticate the
+selected identity. Aliases and proxy hops are forbidden. For the binary stream
+the driver preserves the approved noninteractive sudo invocation, replacing only
+Python's stdin script argument with its own fixed bootstrap. SSH handles
+authentication. The driver reads no private key, token, password or validator
+configuration.
+
+The native deployment descriptor also binds `edge_ssh` to the same SSH arguments
+and pins. Its final command is
+`/usr/bin/sudo -n -H -u EDGE_USER -- /usr/bin/python3 -I -`. Set `EDGE_USER` to
+the approved non-root service account, distinct from `ubuntu`. The nginx check
+and publication scripts run as that account and verify the observed owner UID
+before touching the native configuration.
 
 Before remote I/O, the command verifies the signed controller sources, the exact
 preparation request/result/capture and its actual typed check evidence, the
-frozen source snapshot, and all four captured ELF hashes and headers against the exact target in the
-preparation result. Both `aarch64-unknown-linux-gnu` and
-`x86_64-unknown-linux-gnu` are artifact targets; the pinned result digest binds
-that selection through transfer and native invocation records. The current
-MacStadium receiver and native execution authority remain AArch64-only. An x86
-artifact cannot execute there, and this artifact policy does not admit OVH or
-change a signed host pair. The original
-mode 0500 captures are retained unchanged. The signed-source owner exports only
-the selected commit and complete tree/object closure, excluding parent history,
-working-tree changes and gitlink contents.
+frozen source snapshot and all four captured ELF hashes and headers.
+The only OVH target is `x86_64-unknown-linux-gnu`. Every capacity, import and native
+operation checks the receiver platform and effective UID. The receiver checks all
+four ELF files and the bound preparation target before publishing or reusing an
+import. The original mode 0500 captures remain unchanged. Source export covers
+only the selected commit and its complete tree and object closure. Parent history,
+working-tree changes and gitlink contents stay local.
 
 Current `prepare` always records `native_check_scope: "build-only"` and
 `checks.passed: false` because regression checks were not run. Transfer preserves
@@ -74,14 +96,14 @@ whole-pack checksum pass; small objects do not trigger repeated large disk
 reads. Object lengths, identities, hashes, deadlines and file custody checks
 remain mandatory on every verification pass.
 
-The shared capacity checker first probes the Mac backing host, then the guest's
-actual filesystem, then rechecks the Mac against the guest's full allocation
-bound. The receiver rechecks guest capacity under its private import lock before
-writing payloads. Capacity observations are not reservations. Required space
+The capacity checker probes the actual OVH runtime filesystem and rechecks
+it under the private import lock before writing payloads. The plan contains
+no backing machine or virtual disk route. Capacity observations cannot reserve
+space. Required space
 includes retained transport files, materialized source and Git objects, metadata,
 filesystem allocation slack and operating headroom; nothing is deleted.
 
-The guest creates `release-import-COMMIT-RESULT_SHA256` under `runtime_root`.
+The OVH host creates `release-import-COMMIT-RESULT_SHA256` under `runtime_root`.
 Executables are independent, single-link mode 0755 files in `artifacts/bin`.
 `source/source` is the verified, clean, shallow signed source artifact. Transport
 files remain in mode 0600 `source/source.pack` (the retained-import retirement
@@ -102,14 +124,14 @@ publish `artifacts/verified-manifest.json`, `source/verified-manifest.json` and
 `activated` remains false; these are import observations, not deployment success.
 
 Repeating the same plan with a fresh local evidence directory revalidates the
-completed guest import without overwriting it. It still authenticates the
+completed OVH import without overwriting it. It still authenticates the
 incoming stream. A changed request, corrupted existing file, unexpected entry,
 partial import, hardlink, symlink substitution or unsafe mode fails closed.
 Partial files and logs remain for diagnosis; this command does not repair or
 adopt them. Keep failure evidence and select a separately reviewed destination
 only after resolving the cause.
 
-Next use the same-revision guest `iroha taira public-reset source-manifest` and
+Next use the same-revision OVH `iroha taira public-reset source-manifest` and
 native public-input/configuration, supervisor-plan and inventory assembly
 commands documented in [Taira release](taira_release.md). Native assembly derives
 its own pins from the actual imported files. The transfer receipts can later be
@@ -122,7 +144,8 @@ Use the same maintained controller with an explicit, mutually exclusive mode:
 
 ```sh
 python3 -B scripts/taira_release_transfer.py \
-  --repo-root /Users/takemiyamakoto/dev/iroha \
+  --repo-root /absolute/prepared-candidate/iroha \
+  --controller-public-key /absolute/owner/controller.pub \
   --native-plan /absolute/private/native-invocation.json \
   --output-dir /absolute/private/fresh-native-evidence
 ```
@@ -137,27 +160,28 @@ The mode 0600 plan is a closed JSON object with exactly these fields:
 
 | Field | Value |
 | --- | --- |
-| `schema`, `provider` | `taira.native-invocation.v1`, `macstadium-dublin` |
+| `schema`, `provider` | `taira.native-invocation.v1`, `ovh` |
 | `invocation_id` | Fresh random 32-character lowercase hexadecimal ID |
-| `expected_commit`, `expected_signer` | Exact signed source commit and full GPG signer fingerprint |
-| `descriptor` | Path/SHA256 reference to the independently approved mode 0600 `taira.runtime-deployment.v1` descriptor; it supplies the pinned SSH route |
+| `controller_commit`, `controller_signer` | Signed transfer controller commit and full signer fingerprint |
+| `expected_commit`, `expected_signer` | Signed release candidate commit and full signer fingerprint |
+| `descriptor` | Path/SHA256 reference to the independently approved mode 0600 `taira.runtime-deployment.v1` descriptor with `provider` set to `ovh` and pinned same-host `guest_ssh` and `edge_ssh` routes |
 | `preparation` | Path/SHA256 reference to the completed preparation's `result.json` |
 | `import_request`, `import_completed` | Path/SHA256 references to `request.json` and `completed.json` in the successful **local transfer evidence directory** |
 | `program` | `iroha` or `kagami`, never an executable path |
 | `argv` | Native argument array, without argv[0]; at most 128 entries, 8 KiB each, 64 KiB total; no control characters |
 | `files` | Array of `{ "fd": 198, "path": "/private/runtime/taira-public-reset/.../config.toml" }` mappings; at most 16 distinct descriptors in 3–65535 |
-| `stdout_file` | `null` for bounded public output, or a fresh absolute guest-private output file |
+| `stdout_file` | `null` for bounded public output, or a fresh absolute host-private output file |
 | `timeout_seconds` | Explicit native deadline, 1–86400 seconds |
 
 Each path/SHA256 reference has exactly `path` and `sha256` fields. Binary hashes
 and the import root are derived from the receipts, not maintained separately for
 each invocation. The controller authenticates its signed source and the bounded
 preparation/request/check-evidence/completion records, then rehashes only the selected
-guest ELF. It does **not** revalidate all other imported payloads or traverse the
+host ELF. It does **not** revalidate all other imported payloads or traverse the
 source tree on each command. Native source-manifest and assembly retain their own
 source checks; an invocation receipt is not renewed whole-import qualification.
 
-Runtime inputs remain on the guest. Opened inputs must be read-only, regular,
+Runtime inputs remain on the host. Opened inputs must be read-only, regular,
 single-link, owner-controlled mode 0400/0600 files beneath the approved runtime
 root, with safe directory ancestry and a mode 0700 immediate parent. The transport
 does not read them. Use the corresponding native `--config-fd`,
@@ -167,15 +191,15 @@ all unrelated descriptors and executes the held ELF descriptor with a fixed
 environment. Neither key bytes nor private configurations belong in the plan.
 
 Select `stdout_file` for any command whose output may be private. The native
-child writes stdout directly to that fresh mode 0600 guest file and stderr
-directly to its private guest attempt; Python reads neither stream and returns
+child writes stdout directly to that fresh mode 0600 host file and stderr
+directly to its private host attempt; Python reads neither stream and returns
 neither stream's bytes. For explicitly public commands, null captures at most
 256 KiB per stream, returns base64 bytes and reports truncation. These public
-bytes are also retained in private guest evidence. This mode is suitable for
+bytes are also retained in private host evidence. This mode is suitable for
 public native help, manifests and observations; it is not a secret-output mode.
 
 Before SSH, the controller durably creates local `plan.json` and `started.json`.
-Before execution, the guest exclusively creates
+Before execution, the host exclusively creates
 `native-invocations/INVOCATION_ID` and retains the admitted request and start
 record. Reusing an invocation ID cannot launch again, even with different
 arguments or a fresh local output directory. Use a new ID for an intentional
@@ -192,10 +216,8 @@ The wrapper exits nonzero for native failure or an indeterminate result. Even
 exit zero proves only process completion: require native reset completion or
 the exact transaction's verified Applied evidence for the actual operation.
 
-Public-reset preflight/apply and dispatcher transitions require the Linux guest;
-the Mac CLI cannot substitute for their descriptor and root custody. Current Mac
-Musubi can independently perform the ordinary wallet/deploy/call demonstration
-against public Taira. Musubi is not part of this four-binary import contract.
+Public-reset preflight, apply and dispatcher transitions run on the OVH validator
+host under Linux descriptor custody. Musubi stays outside the four-binary import.
 
 Offline checks (no SSH or Cargo):
 

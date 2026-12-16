@@ -786,21 +786,38 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
     assert!(waiting_source.upgrade().is_none());
 }
 
-#[test]
-fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
-    use crate::gossiper::{GossipRoute, GossipTransaction};
-    use crate::queue::{RoutingDecision, RoutingPlan};
-    use iroha_crypto::{Algorithm, CryptoOperation};
-    use iroha_data_model::transaction::TransactionEntrypoint;
+/// Encode the same registration with a known and an unknown controller key tag.
+fn registration_parser_frames(algorithm: iroha_crypto::Algorithm) -> (Vec<u8>, Vec<u8>) {
+    use crate::gossiper::GossipTransaction;
+    use iroha_data_model::{
+        account::{Account, AccountController},
+        isi::{Register, RegisterBox},
+        transaction::{TransactionBuilder, TransactionEntrypoint},
+    };
+    use iroha_test_samples::{ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
     use norito::{codec::Encode as _, core as ncore};
 
-    let (signed, _) = crate::gossiper::tests::build_transaction("unavailable gossip key parser");
+    // The authority is a commitment and its witness carries unparsed bytes.
+    // A revealed registration controller actually invokes the key decoder.
+    let key = BOB_KEYPAIR.public_key();
+    let register = RegisterBox::Account(Register::account(
+        Account::new((*BOB_ID).clone())
+            .with_controller(Some(AccountController::single(key.clone()))),
+    ));
+    let registered = norito::to_bytes(&register).unwrap();
+    let inner = ncore::from_bytes_view(&registered).unwrap();
+    let (base, _) = crate::gossiper::tests::build_transaction("gossip registration");
+    let signed = TransactionBuilder::from_payload(base.payload().clone())
+        .unwrap()
+        .with_instructions([register])
+        .sign(ALICE_KEYPAIR.private_key());
     let item = GossipTransaction::from(signed);
     let original_frame = item.payload();
+    norito::decode_canonical::<TransactionEntrypoint>(&original_frame).unwrap();
     let view = ncore::from_bytes_view(&original_frame).unwrap();
     let flags = view.flags();
     assert_eq!(flags, ncore::default_encode_flags());
-    let key = iroha_test_samples::ALICE_KEYPAIR.public_key();
+    assert_eq!(inner.flags(), flags);
     let encoded_key = key.encode();
     let (_, key_payload) = key.try_to_bytes().unwrap();
     let mut algorithm_offset = None;
@@ -810,33 +827,55 @@ fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
     })
     .unwrap();
     let algorithm_offset = algorithm_offset.unwrap();
-    let matches = view
-        .as_bytes()
-        .windows(encoded_key.len())
-        .enumerate()
-        .filter_map(|(offset, bytes)| (bytes == encoded_key).then_some(offset))
-        .collect::<Vec<_>>();
-    assert!(
-        !matches.is_empty(),
-        "fixture must reach the actual authority key decoder"
-    );
+    let unique_offset = |bytes: &[u8], field: &[u8]| {
+        let mut offsets = bytes
+            .windows(field.len())
+            .enumerate()
+            .filter_map(|(offset, value)| (value == field).then_some(offset));
+        let offset = offsets
+            .next()
+            .expect("fixture must contain the encoded field");
+        assert!(offsets.next().is_none(), "fixture field must be unique");
+        offset
+    };
+    let registration_offset = unique_offset(view.as_bytes(), &registered);
+    let key_offset = unique_offset(inner.as_bytes(), &encoded_key);
     let reframe = |tag| {
+        let mut instruction = inner.as_bytes().to_vec();
+        instruction[key_offset + algorithm_offset] = tag;
+        let frame = ncore::frame_bare_with_header_flags::<RegisterBox>(&instruction, inner.flags())
+            .unwrap();
+        assert_eq!(frame.len(), registered.len());
         let mut payload = view.as_bytes().to_vec();
-        for &offset in &matches {
-            payload[offset + algorithm_offset] = tag;
-        }
+        payload[registration_offset..registration_offset + frame.len()].copy_from_slice(&frame);
         ncore::frame_bare_with_header_flags::<TransactionEntrypoint>(&payload, flags).unwrap()
     };
-    // The unchanged lengths and fresh checksum form an actual canonical codec input.
+    // Both declared frames retain their original layout and get fresh checksums.
     // Parser availability precedes cryptographic key validation; no validity of the
     // deliberately retagged key or its signature is claimed by this readiness test.
-    let frame = reframe(Algorithm::Gost3410_2012_256ParamSetA as u8);
+    (reframe(algorithm as u8), reframe(u8::MAX))
+}
+
+#[test]
+fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
+    use crate::gossiper::{GossipRoute, GossipTransaction};
+    use crate::queue::{RoutingDecision, RoutingPlan};
+    use iroha_crypto::{Algorithm, CryptoOperation};
+    use iroha_data_model::transaction::TransactionEntrypoint;
+
     let algorithm = Algorithm::Gost3410_2012_256ParamSetA;
+    let (frame, unknown) = registration_parser_frames(algorithm);
     let capability = algorithm.require_implementation(CryptoOperation::ParsePublicKey);
     let decoded = norito::decode_canonical::<TransactionEntrypoint>(&frame);
     let error = decoded.expect_err("retagged 32-byte Ed25519 key is not a valid GOST key");
     match capability {
         Ok(()) => {
+            assert!(matches!(
+                error,
+                norito::Error::InvalidValue {
+                    context: "public key"
+                }
+            ));
             assert!(crate::execution_attempt::crypto_public_key_decode_deferred(&error).is_none())
         }
         Err(original) => assert_eq!(
@@ -904,7 +943,6 @@ fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
             );
         }
     }
-    let unknown = reframe(u8::MAX);
     let error = norito::decode_canonical::<TransactionEntrypoint>(&unknown).unwrap_err();
     assert!(crate::execution_attempt::crypto_public_key_decode_deferred(&error).is_none());
 }

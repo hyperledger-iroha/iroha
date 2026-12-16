@@ -132,7 +132,9 @@ impl BodyReadCustody {
     pub(super) fn track(&self, identity: FileIdentity) -> io::Result<Arc<AtomicBool>> {
         let mut readers = self.readers.lock();
         readers.retain(|(_, flag)| flag.strong_count() != 0);
-        readers.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        readers
+            .try_reserve(1)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         let released = Arc::new(AtomicBool::new(false));
         readers.push((identity, Arc::downgrade(&released)));
         Ok(released)

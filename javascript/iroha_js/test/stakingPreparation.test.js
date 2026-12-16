@@ -73,6 +73,19 @@ test("preparation reproduces every Rust request/response frame and pinned Global
   }
 });
 
+test("preparation deposits require whole XOR minor units", () => {
+  for (const name of ["registration", "bond"]) {
+    const { request } = fixture(name);
+    const withAmount = (amount) => ({
+      ...request,
+      operation: { ...request.operation, value: { ...request.operation.value, amount } },
+    });
+    const wire = encode("PreparationRequest", withAmount("0.000000001"));
+    assert.equal(decode("PreparationRequest", wire).operation.value.amount, "0.000000001");
+    assert.throws(() => encode("PreparationRequest", withAmount("1.0000000001")), /nine decimal places/);
+  }
+});
+
 test("preparation exact frames reject truncation, schema, layout, CRC, padding and oversize", () => {
   const f = fixture();
   for (let end = 0; end < f.responseBytes.length; end += 1) assert.throws(() => decode("Preparation", f.responseBytes.subarray(0, end)));
@@ -105,7 +118,7 @@ test("preparation response cannot change intent, network, XOR, scope, expiry or 
   const scoped = { ...p.source_asset, scope: { kind: "dataspace", value: 7n } };
   const badScope = { ...f.response, plan: { kind: "monetary", value: { ...p, source_asset: scoped, destination_asset: { ...p.destination_asset, scope: scoped.scope } } },
     balances: f.response.balances.map((row) => ({ ...row, asset: { ...row.asset, scope: scoped.scope } })) };
-  reject(badScope, /global_xor/);
+  reject(badScope, /invalid staking monetary plan/);
   assert.throws(() => validate(f.response, f.request, f.network, "invalid-xor"));
 });
 

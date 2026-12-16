@@ -203,7 +203,7 @@ pub enum Command {
     ParliamentBootstrap(crate::taira_parliament_bootstrap::ParliamentBootstrap),
     /// Prepare, submit, or recover exactly one authorized public-reset child.
     WriteCanary(WriteCanary),
-    /// Generate the canonical deploy-mode Inrou canary workspace from `AArch64` guest assets.
+    /// Generate the canonical deploy-mode Inrou canary workspace from `x86_64` guest assets.
     InrouWorkspace(InrouWorkspace),
     /// Build and bind the canonical offline artifact stage through the Unix host coordinator.
     InrouStage(InrouStage),
@@ -1065,13 +1065,13 @@ fn write_canary_child_idempotency_key(
 /// Canonical deploy-mode Taira Inrou canary workspace generator.
 #[derive(clap::Args, Debug)]
 pub struct InrouWorkspace {
-    /// Direct regular `AArch64` kernel image prepared for `PortableVM`.
+    /// Direct regular `x86_64` kernel image prepared for `PortableVM`.
     #[arg(long, value_name = "PATH")]
     pub kernel: PathBuf,
-    /// Direct regular `AArch64` ext4 root filesystem image prepared for `PortableVM`.
+    /// Direct regular `x86_64` ext4 root filesystem image prepared for `PortableVM`.
     #[arg(long, value_name = "PATH")]
     pub rootfs: PathBuf,
-    /// Direct regular `AArch64` initrd image prepared for `PortableVM`.
+    /// Direct regular `x86_64` initrd image prepared for `PortableVM`.
     #[arg(long, value_name = "PATH")]
     pub initrd: PathBuf,
     /// Fresh owner-only directory to create with the exact canonical workspace layout.
@@ -1250,7 +1250,7 @@ const PREPARED_INROU_OPERATION_SCHEMA_V1: &str = "iroha.taira.prepared-soracloud
 pub enum InrouCanaryOperation {
     /// Register the canonical service-bundle manifest.
     BundlePin,
-    /// Register the canonical `AArch64` guest-image manifest.
+    /// Register the canonical `x86_64` guest-image manifest.
     GuestPin,
     /// Register the canonical public-discovery manifest.
     DiscoveryPin,
@@ -3228,7 +3228,7 @@ fn exact_inrou_local_placement(
         "runtime manager snapshot is missing the retained canary revision".to_owned()
     })?;
     let inrou = plan.inrou.as_ref().ok_or_else(|| {
-        "runtime manager is missing the exact AArch64 Inrou canary plan".to_owned()
+        "runtime manager is missing the exact x86_64 Inrou canary plan".to_owned()
     })?;
     if plan.service_name != deployment.service_name
         || plan.service_version != deployment.service_version
@@ -3246,14 +3246,14 @@ fn exact_inrou_local_placement(
         || plan.health_status != iroha::data_model::soracloud::SoraServiceHealthStatusV1::Healthy
         || plan.local_replicas.len() != 1
         || plan.rollout_handle.is_some()
-        || inrou.selected_guest_isa != iroha::data_model::soracloud::SoraInrouGuestIsaV1::Aarch64
-        || inrou.kernel_image_path != "/inrou/aarch64/vmlinux"
-        || inrou.rootfs_image_path != "/inrou/aarch64/rootfs.ext4"
-        || inrou.initrd_image_path.as_deref() != Some("/inrou/aarch64/initrd.img")
+        || inrou.selected_guest_isa != iroha::data_model::soracloud::SoraInrouGuestIsaV1::X8664
+        || inrou.kernel_image_path != "/inrou/x86_64/vmlinux"
+        || inrou.rootfs_image_path != "/inrou/x86_64/rootfs.ext4"
+        || inrou.initrd_image_path.as_deref() != Some("/inrou/x86_64/initrd.img")
         || inrou.root_volume_name != "root_disk"
     {
         return Err(
-            "runtime manager does not expose the exact retained healthy AArch64 Inrou canary revision"
+            "runtime manager does not expose the exact retained healthy x86_64 Inrou canary revision"
                 .to_owned(),
         );
     }
@@ -11096,9 +11096,9 @@ mod tests {
         let kernel = temp.path().join("kernel.source");
         let rootfs = temp.path().join("rootfs.source");
         let initrd = temp.path().join("initrd.source");
-        fs::write(&kernel, b"aarch64-kernel").expect("write kernel fixture");
-        fs::write(&rootfs, b"aarch64-rootfs").expect("write rootfs fixture");
-        fs::write(&initrd, b"aarch64-initrd").expect("write initrd fixture");
+        fs::write(&kernel, b"x86_64-kernel").expect("write kernel fixture");
+        fs::write(&rootfs, b"x86_64-rootfs").expect("write rootfs fixture");
+        fs::write(&initrd, b"x86_64-initrd").expect("write initrd fixture");
         let workspace = temp.path().join("workspace");
         crate::soracloud::create_taira_inrou_canary_workspace(
             &kernel, &rootfs, &initrd, &workspace,
@@ -11196,10 +11196,10 @@ mod tests {
             bundle_path: "/app/server.py".to_owned(),
             entrypoint: "/app/server.py".to_owned(),
             inrou: Some(SoracloudRuntimeInrouPlan {
-                selected_guest_isa: SoraInrouGuestIsaV1::Aarch64,
-                kernel_image_path: "/inrou/aarch64/vmlinux".to_owned(),
-                rootfs_image_path: "/inrou/aarch64/rootfs.ext4".to_owned(),
-                initrd_image_path: Some("/inrou/aarch64/initrd.img".to_owned()),
+                selected_guest_isa: SoraInrouGuestIsaV1::X8664,
+                kernel_image_path: "/inrou/x86_64/vmlinux".to_owned(),
+                rootfs_image_path: "/inrou/x86_64/rootfs.ext4".to_owned(),
+                initrd_image_path: Some("/inrou/x86_64/initrd.img".to_owned()),
                 root_volume_name: "root_disk".to_owned(),
             }),
             bundle_cache_path: "/runtime/cache/taira-inrou".to_owned(),
@@ -11290,7 +11290,7 @@ mod tests {
                         host_availability: SoraInrouReplicaHostAvailabilityV1::Available,
                         validator_account_id: AccountId::new(key.public_key().clone()),
                         peer_id: key.public_key().to_string(),
-                        selected_guest_isa: SoraInrouGuestIsaV1::Aarch64,
+                        selected_guest_isa: SoraInrouGuestIsaV1::X8664,
                     }
                 })
                 .collect(),
@@ -11878,14 +11878,11 @@ mod tests {
         for (field, value) in [
             (
                 "selected_guest_isa",
-                json::to_value(&iroha::data_model::soracloud::SoraInrouGuestIsaV1::X8664)
+                json::to_value(&iroha::data_model::soracloud::SoraInrouGuestIsaV1::Aarch64)
                     .expect("serialize substituted guest ISA"),
             ),
-            ("kernel_image_path", Value::from("/inrou/aarch64/other")),
-            (
-                "rootfs_image_path",
-                Value::from("/inrou/aarch64/other.ext4"),
-            ),
+            ("kernel_image_path", Value::from("/inrou/x86_64/other")),
+            ("rootfs_image_path", Value::from("/inrou/x86_64/other.ext4")),
             ("initrd_image_path", Value::Null),
             ("root_volume_name", Value::from("retired_root")),
         ] {
@@ -11895,7 +11892,7 @@ mod tests {
                 .expect("snapshot Inrou plan contains bound field") = value;
             assert!(
                 validate_exact_inrou_canary_status(&substituted, &deployment).is_err(),
-                "substituted AArch64 Inrou plan field {field} must fail closed"
+                "substituted x86_64 Inrou plan field {field} must fail closed"
             );
         }
 

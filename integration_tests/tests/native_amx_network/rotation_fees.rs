@@ -11,7 +11,7 @@ use iroha_data_model::{
     block::consensus::NexusFeeSettlementV1,
     isi::{
         Burn, BurnBox, Mint, MintBox, TransferBox,
-        sumeragi_amx::{PrepareAmxV1, SettleAmxV1},
+        sumeragi_amx::{PrepareAmxV1, RelayGlobalAmxHandoffV1, SettleAmxV1},
     },
     nexus::FeeDebitSource,
     query::asset::FindAssetDefinitionById,
@@ -26,7 +26,7 @@ type Balances = BTreeMap<AssetId, Quantity>;
 // transfers, three authenticated handoffs, the original Settle and one paid
 // rejection. Each signed carrier can add at most one block; no other bank work
 // is authorized by this scenario. The healthy bank requires fewer carriers.
-const MAX_BANK_HISTORY_HEIGHT: u64 = 1 + 1 + 1 + 2 + 3 + 1 + 1;
+pub(super) const MAX_BANK_HISTORY_HEIGHT: u64 = 1 + 1 + 1 + 2 + 3 + 1 + 1;
 
 fn mint(instruction: &InstructionBox) -> Option<&Mint<Quantity, Asset>> {
     instruction
@@ -137,15 +137,12 @@ fn genesis_funding(root: &amx::Root) -> Result<(Quantity, Balances)> {
 // The independent observer matched both signed carriers to the original AMX
 // transaction and certified Commit. Require those exact executions, once each,
 // through the last handoff, including any blocks after the observer's last cut.
-fn consume_phase(
-    expected: &mut Option<amx::CarrierReceipt>,
-    actual: amx::CarrierReceipt,
-) -> Result<()> {
+fn consume_phase(expected: &mut &[amx::CarrierReceipt], actual: amx::CarrierReceipt) -> Result<()> {
     ensure!(
-        *expected == Some(actual),
+        expected.first() == Some(&actual),
         "duplicate or substituted successful AMX carrier at the final rotation cut"
     );
-    *expected = None;
+    *expected = &expected[1..];
     Ok(())
 }
 
@@ -171,6 +168,7 @@ pub(super) fn audit(
     height: u64,
     runtime: &tokio::runtime::Runtime,
     receipts: &amx::ExchangeReceipt,
+    handoffs: &evidence::BankHandoffs,
 ) -> Result<()> {
     let maximum = if root.index == 0 {
         ROTATION_HISTORY_BOUND
@@ -183,29 +181,21 @@ pub(super) fn audit(
     );
     let (initial_supply, mut bank_balances) = genesis_funding(root)?;
     let bank = root.index.checked_sub(1);
-    let mut prepare = bank.and_then(|bank| receipts.preparations[bank]);
-    let mut settle = bank.and_then(|bank| receipts.deliveries[bank]);
+    let mut prepare = bank.map_or(&[][..], |bank| receipts.preparations[bank].as_slice());
+    let mut settle = bank.map_or(&[][..], |bank| receipts.deliveries[bank].as_slice());
+    let mut handoff = bank.map_or(&[][..], |bank| handoffs[bank].as_slice());
     ensure!(
-        bank.is_none() || (prepare.is_some() && settle.is_some()),
+        bank.is_none() || (!prepare.is_empty() && !settle.is_empty()),
         "the recovered bank lacks original AMX receipts"
     );
     runtime.block_on(async {
         // Quiescence counts committed blocks; the cut is served from applied State,
         // which a loaded node may still be finishing for the last block. Wait, within
         // a finite bound, for the exact quiescent height; a newer cut is a failure.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let cut = loop {
-            let cut = amx::fees::world_cut(root).await?;
-            let observed = cut.attestation.body.finality_proof.block_header.height().get();
-            ensure!(observed <= height,
-                "rotation fee audit must retain its exact quiescent cut: expected {height}, observed newer {observed}");
-            if observed == height {
-                break cut;
-            }
-            ensure!(tokio::time::Instant::now() < deadline,
-                "rotation fee audit cut stayed at {observed}, below its quiescent height {height}");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        };
+        let cut = amx::fees::world_cut(root, height).await?;
+        let observed = cut.attestation.body.finality_proof.block_header.height().get();
+        ensure!(observed == height,
+            "rotation fee audit must retain its exact quiescent cut: expected {height}, observed {observed}");
         let mut verifier = root.verifier()?;
         let mut burned = Quantity::zero();
         let mut charged_carriers = 0_u64;
@@ -249,6 +239,8 @@ pub(super) fn audit(
                             for instruction in instructions {
                                 let phase = if instruction.as_any().is::<PrepareAmxV1>() {
                                     Some(&mut prepare)
+                                } else if instruction.as_any().is::<RelayGlobalAmxHandoffV1>() {
+                                    Some(&mut handoff)
                                 } else if instruction.as_any().is::<SettleAmxV1>() {
                                     ensure!(receipts.fees[bank].as_ref() == Some(fee)
                                         && receipts.results[bank] == Some(iroha_crypto::HashOf::new(&original.output)),
@@ -278,7 +270,7 @@ pub(super) fn audit(
             tip = Some(block);
         }
         ensure!(charged_carriers > 0 && !burned.is_zero());
-        ensure!(prepare.is_none() && settle.is_none(), "the final rotation history lacks a recovered AMX execution");
+        ensure!(prepare.is_empty() && settle.is_empty() && handoff.is_empty(), "the final rotation history lacks a recovered AMX execution");
         let tip = tip.ok_or_else(|| eyre!("rotation has no authenticated final cut"))?;
         let world = cut.world_snapshot.authenticate(&tip)?;
         ensure!(world.schema_hash() == iroha_core::state::State::native_world_schema_hash_v1().map_err(|e| eyre!(e))?);
@@ -349,7 +341,12 @@ fn final_rotation_cut_requires_the_original_signed_phase_once() {
         hash: iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"original intent")),
         wire: Hash::new(b"original signed carrier"),
     };
-    let mut expected = Some(original);
+    let successor = amx::CarrierReceipt {
+        height: 4,
+        ..original
+    };
+    let history = [original, successor];
+    let mut expected = history.as_slice();
     for replacement in [
         amx::CarrierReceipt {
             height: 4,
@@ -365,10 +362,13 @@ fn final_rotation_cut_requires_the_original_signed_phase_once() {
         },
     ] {
         assert!(consume_phase(&mut expected, replacement).is_err());
-        assert_eq!(expected, Some(original));
+        assert_eq!(expected, history.as_slice());
     }
     consume_phase(&mut expected, original).unwrap();
-    assert!(expected.is_none());
+    assert_eq!(expected, &[successor]);
+    assert!(consume_phase(&mut expected, original).is_err());
+    consume_phase(&mut expected, successor).unwrap();
+    assert!(expected.is_empty());
     assert!(consume_phase(&mut expected, original).is_err());
 }
 

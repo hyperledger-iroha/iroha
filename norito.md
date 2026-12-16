@@ -2004,6 +2004,10 @@ value stores its signed difference from the previous unsigned value as a
 ZigZag-encoded, shortest-form `u64` varint. An ID gap outside the `i64`
 range requires fixed-width IDs for the whole block, even when deltas were
 requested. Decoders reject a step outside the destination's unsigned range.
+The Rust writer counts the base and varints before allocating the block.
+Automatic selection keeps fixed width as soon as the delta size reaches
+the fixed size. Empty columns, single values and ties use fixed width.
+Explicit delta selection can increase the size.
 
 Optional strings and integers begin with one presence bit per row, low bit
 first. Pad that bitmap to a multiple of four bytes relative to the start of
@@ -2011,6 +2015,21 @@ the optional column, even if delta IDs end mid-word. Only present rows
 contribute values. Strings have one more `u32` offset than present rows,
 followed by their UTF-8 bytes. A present empty string repeats an offset.
 The Rust adaptive writer uses AoS if the combined string bytes exceed `u32`.
+
+Enum rows store one byte per tag after the IDs, with `0` for `Name` and
+`1` for `Code`. Each variant stores its values in row order in a separate
+four-byte-aligned column. Code deltas span intervening `Name` rows. The
+Rust writer reads both variants directly from the input. The Rust reader
+indexes each group of 64 tags with a name mask and the count of preceding
+names. It uses that same in-memory index for row lookups and filtered scans.
+
+Rust string and enum views expose double-ended row and column iterators.
+Borrowed scans such as `view.iter_names_flag_true_fast().rev()` traverse
+the input in reverse without allocating. The enum methods ending in
+`_fast_rev()` return owned results that can outlive the view and its input.
+The string views' `name(i)` and the enum view's `name_k(k)` return
+`Error::LengthMismatch` for an out-of-range index. Four-column string views
+also check dictionary codes on access.
 
 For Rust NCB rows `(u64, &str, u32, bool)` and `(u64, Name | Code, bool)`,
 automatic name encoding compares the existing offsets and dictionary layouts.
@@ -2038,15 +2057,6 @@ Tagged adaptive encoding falls back to AoS if neither representation fits.
 For three-column `(u64, &[u8], bool)` rows, the Rust NCB encoder sizes the
 body and writes offsets and borrowed fields directly into its output. The
 adaptive encoder uses AoS if the NCB row count or byte offsets exceed `u32`.
-
-For enum `Code(u32)` values, the Rust adaptive encoder counts the ZigZag
-varint bytes between consecutive codes, including codes separated by `Name`
-rows. The first code occupies four bytes in either layout. For `c >= 2`
-codes, delta coding wins only when the remaining varints total less than
-`4 * (c - 1)` bytes. Each delta occupies one to five bytes. With `s` bytes
-saved so far and `r` deltas left, the final savings lie in `[s - r, s + 3r]`.
-The encoder can stop counting once that interval decides the layout. Ties,
-empty columns and single codes use raw u32s.
 
 For four-column string rows, an overflowing plain name blob can still use
 a dictionary if its offsets fit. The tagged adaptive helper can use AoS
@@ -2078,9 +2088,11 @@ when the caller requests a name.
 
 The Rust writer sizes each standalone AoS body before allocating it. The size
 includes the active length prefixes, discriminants and present fields. A small
-adaptive probe compares that size with the encoded NCB block. It writes the
-tagged AoS body only when AoS wins, including ties. The probe counts the AoS
+adaptive probe compares that size with the planned NCB body size. It writes
+the tag and the winning body directly into one output buffer. AoS wins ties.
+NCB alignment is relative to the body after the tag. The probe counts the AoS
 length prefix toward the enclosing frame's compact-length flag in either case.
+When the row count exceeds the NCB `u32` limit, adaptive writers use AoS.
 
 The Python and Kotlin helpers use compact lengths. They check the row count
 against the remaining body before allocating rows, bound each variable-length

@@ -69,10 +69,16 @@ class NoritoCodecContractsTest(unittest.TestCase):
         selection_owner = GATE.role(self.sources, GATE.COLUMNAR, GATE.selects_complete_layout, "columnar.selection_owner").name
         cases = (
             (GATE.validate_columnar, GATE.COLUMNAR, None, "DESC_U64_STR_BOOL: u8 = 0x13", "DESC_U64_STR_BOOL: u8 = 0x12", "columnar.wire_value:DESC_U64_STR_BOOL"),
+            (GATE.validate_columnar, GATE.COLUMNAR, None, "0x23, 0x25", "0x25, 0x23", "columnar.wire_table:U32_DESCRIPTORS"),
+            (GATE.validate_columnar, GATE.COLUMNAR, None, "0xE5, 0xE7", "0xE5, 0xE6", "columnar.wire_table:ENUM_DESCRIPTORS"),
+            (GATE.validate_columnar, GATE.COLUMNAR, None, "0xB7, 0xF7", "0xB7", "columnar.wire_table:STR_U32_DESCRIPTORS"),
+            (GATE.validate_columnar, GATE.COLUMNAR, None, "0x38, 0x78", "0x38, 0x78, 0xB4", "columnar.wire_table:BYTES_U32_DESCRIPTORS"),
             (GATE.validate_columnar, GATE.COLUMNAR, None, "ncb_len < aos_len", "ncb_len <= aos_len", "columnar.aos_wins_equal_length"),
             (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "ADAPTIVE_TAG_AOS", "ADAPTIVE_TAG_NCB", "columnar.aos_wins_equal_length"),
             (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "if tag == ADAPTIVE_TAG_NCB", "if tag != ADAPTIVE_TAG_NCB", "columnar.tag_matches_layout"),
-            (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "Some(tag)", "None", "columnar.tag_matches_layout"),
+            (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "ncb.len;", "ncb.len + 1;", "columnar.tag_matches_layout"),
+            (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "ncb.encode(Some(tag))", "ncb.encode(None)", "columnar.tag_matches_layout"),
+            (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, "aos_len, Some(tag)", "aos_len, None", "columnar.tag_matches_layout"),
             (GATE.validate_columnar, GATE.COLUMNAR, selection_owner, 'feature = "adaptive-telemetry-log"', 'feature = "wrong-telemetry-log"', "columnar.telemetry_feature_isolation"),
             (GATE.validate_columnar, GATE.COLUMNAR, None, '#[cfg(not(feature = "simdutf8-validate"))]', '#[cfg(feature = "simdutf8-validate")]', "columnar.utf8_deterministic_fallback"),
             (GATE.validate_columnar, GATE.COLUMNAR, None, "bytes.len().saturating_sub(prefix.len())", "usize::MAX", "columnar.row_count_bounds"),

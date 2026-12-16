@@ -7,19 +7,20 @@ fn fixture_sccp_liability_generation(
     stx: &mut StateTransaction<'_, '_>,
     record: &PublicLaneValidatorRecord,
 ) {
-    fixture_sccp_liability_generation_at(stx, record, record.activation_height);
+    let number = if record.activation_height == 1 { 1 } else { 7 };
+    fixture_sccp_liability_generation_at(stx, record, number, record.activation_height);
 }
 
 fn fixture_sccp_liability_generation_at(
     stx: &mut StateTransaction<'_, '_>,
     record: &PublicLaneValidatorRecord,
+    number: u64,
     start: u64,
 ) {
     use crate::smartcontracts::isi::sccp::{
         committee_storage::CommitteeFixtureStorage as _, test_support::sample_generation_at,
     };
     use iroha_data_model::sccp::generation::SccpGenerationMemberV1;
-    let number = if start == 1 { 1 } else { 7 };
     let mut generation = sample_generation_at(number, start);
     generation.members[0] = Some(SccpGenerationMemberV1 {
         lane_id: record.lane_id,
@@ -33,8 +34,31 @@ fn fixture_sccp_liability_generation_at(
     *stx.world.sccp_committee_current.get_mut() = number;
 }
 
+fn fixture_lane_liability(
+    binding: iroha_data_model::sumeragi_lanes::SumeragiLaneStakeBinding,
+    created_at: u64,
+) -> iroha_data_model::sumeragi_lanes::SumeragiLaneCustody {
+    use iroha_data_model::sumeragi_lanes::{SumeragiLaneCustody, SumeragiLaneSignerCustody};
+    SumeragiLaneCustody {
+        lane: LaneId::new(7),
+        incarnation: [1; 32],
+        instance: [2; 32],
+        created_at,
+        merged: Default::default(),
+        signer_count: 4,
+        signers: vec![SumeragiLaneSignerCustody { signer: 1, binding }]
+            .try_into()
+            .unwrap(),
+        evidence_horizon: 7,
+        slashing_delay: 3,
+        retired_at: None,
+    }
+}
+
 #[test]
 fn deposit_at_capacity_preserves_original_generation_and_native_exposure() {
+    use iroha_data_model::sumeragi_lanes::SumeragiLaneStakeBinding;
+
     let validator = stake_index_demand_account(64);
     let cap = u64::try_from(PublicLaneStakeShare::MAX_LOTS).unwrap();
     let through = cap - 1;
@@ -51,41 +75,81 @@ fn deposit_at_capacity_preserves_original_generation_and_native_exposure() {
         election_exit_height: None,
         deactivation_height: None,
     };
-    let policy = staking_fixture_npos_policy(3);
-    let height = through + 1 + policy.evidence_horizon_blocks() + policy.slashing_delay_blocks();
-    let state = original_npos_staking_state(policy);
-    for cut in [17, through - 1, through] {
+    for (mature, cuts, lane_cut, merge) in [
+        (through, &[17][..], None, Some(18..=through)),
+        (through, &[through - 1], None, Some(1..=through - 1)),
+        (through, &[through], None, Some(1..=through)),
+        // The newest start stands alone. Earlier lane and SCCP assignments
+        // constrain how far the preceding run may extend.
+        (
+            through,
+            &[5, 30, through - 1],
+            Some(40),
+            Some(41..=through - 1),
+        ),
+        // A duplicate cut protects one gap. A distinct cut closes the last gap.
+        (4, &[1, 3], Some(3), Some(2..=3)),
+        (4, &[1, 3], Some(2), None),
+        (1, &[], None, None),
+    ] {
+        let mut policy = staking_fixture_npos_policy(cap);
+        policy.evidence_horizon_blocks = cap - mature;
+        let height = mature + 1 + policy.evidence_horizon_blocks() + policy.slashing_delay_blocks();
+        let escrow = AssetId::new(policy.xor_asset_definition_id.clone(), validator.clone());
+        let state = original_npos_staking_state(policy);
         let mut block = state.block(block_header_with_height(cap));
         let mut tx = block.transaction_for_callback_testing();
-        fixture_sccp_liability_generation_at(&mut tx, &record, cut);
+        for &cut in cuts {
+            fixture_sccp_liability_generation_at(&mut tx, &record, cut, cut);
+        }
         tx.apply();
         block.commit_world_overlay_for_testing().unwrap();
 
         let mut block = state.block(block_header_with_height(height));
         let mut tx = block.transaction_for_callback_testing();
+        if let Some(cut) = lane_cut {
+            let binding = SumeragiLaneStakeBinding::from_record(&record, &escrow).unwrap();
+            tx.world
+                .sumeragi_lanes
+                .get_mut()
+                .custody
+                .push(fixture_lane_liability(binding, cut));
+        }
         let (_, mut share) = stake_index_demand_row(LaneId::SINGLE, &validator, &validator);
         share.bonded = cap.into();
         share.lots = (1..=cap).map(|n| (n, Quantity::one())).collect();
         let before = share.clone();
         let result = delegation::deposit(&mut tx, &record, &mut share, &Quantity::one());
-        if cut == through - 1 {
-            // Only one mature start above this cut. No pair can be merged there.
+        let Some(merge) = merge else {
             assert!(
                 matches!(result, Err(Error::InvariantViolation(message)) if message.contains("lot capacity"))
             );
             assert_eq!(share, before);
             continue;
-        }
+        };
         result.unwrap();
         share.bonded = (cap + 1).into();
         share.validate_lots().unwrap();
+        for cut in cuts
+            .iter()
+            .copied()
+            .chain(lane_cut)
+            .chain(mature + 1..=height)
+        {
+            assert_eq!(
+                share_exposure(&share, Some(cut)).unwrap(),
+                share_exposure(&before, Some(cut)).unwrap(),
+                "liability changed at cut {cut}"
+            );
+        }
         assert_eq!(
-            share_exposure(&share, Some(cut)).unwrap(),
-            Quantity::from(cut)
+            share.lots[merge.end()],
+            Quantity::from(merge.end() - merge.start() + 1)
         );
-        let prefix = if cut == through { 0 } else { cut };
-        assert_eq!(share.lots[&through], Quantity::from(through - prefix));
-        assert_eq!(share.lots[&cap], Quantity::one());
+        assert_eq!(
+            share.lots.range(mature + 1..=cap).count(),
+            usize::try_from(cap - mature).unwrap()
+        );
         assert_eq!(share.lots[&(height + 1)], Quantity::one());
     }
 }
@@ -446,9 +510,7 @@ fn sccp_liability_does_not_refuse_exit_or_change_the_captured_registration() {
 
 #[test]
 fn controller_replacement_preserves_live_lane_validator_and_pinned_escrow() {
-    use iroha_data_model::sumeragi_lanes::{
-        SumeragiLaneCustody, SumeragiLaneSignerCustody, SumeragiLaneStakeBinding,
-    };
+    use iroha_data_model::sumeragi_lanes::SumeragiLaneStakeBinding;
     let state = setup_state();
     let mut block = state.block(block_header_with_height(3));
     let mut stx = block.transaction_for_callback_testing();
@@ -475,20 +537,7 @@ fn controller_replacement_preserves_live_lane_validator_and_pinned_escrow() {
         .sumeragi_lanes
         .get_mut()
         .custody
-        .push(SumeragiLaneCustody {
-            lane: LaneId::new(7),
-            incarnation: [1; 32],
-            instance: [2; 32],
-            created_at: 1,
-            merged: Default::default(),
-            signer_count: 4,
-            signers: vec![SumeragiLaneSignerCustody { signer: 1, binding }]
-                .try_into()
-                .unwrap(),
-            evidence_horizon: 7,
-            slashing_delay: 3,
-            retired_at: None,
-        });
+        .push(fixture_lane_liability(binding, 1));
     for account in [&operator, &escrow] {
         let refusal = ensure_rekey_preserves_liability(&mut stx, account).unwrap_err();
         assert!(

@@ -46,11 +46,12 @@ fn valid_service_start(reference: &ValidationFeeExposureArchiveRef) -> bool {
     }
 }
 
-/// Validate current rights against their archived checkpoint and original hot suffix.
+/// Reconcile current rights and return the latest exposure or owner height.
+/// These records can outlive the bounded receipt journal.
 pub(super) fn validate(
     world: &impl WorldReadOnly,
     binding: &ValidationFeeTreasuryPayoutBindingV1,
-) -> Result<(), ExecutionAttemptError<Error>> {
+) -> Result<u64, ExecutionAttemptError<Error>> {
     let root = state_key(binding, "State")?;
     let prefix = root
         .as_ref()
@@ -85,6 +86,7 @@ pub(super) fn validate(
         world,
         &state_key(binding, "AllocationCursor")?,
     )?;
+    let mut latest_right = 0;
     let mut funded = checkpoint.funded.clone();
     let mut credited = checkpoint.credited.clone();
     let mut paid = checkpoint.paid.clone();
@@ -242,6 +244,7 @@ pub(super) fn validate(
             {
                 return Err(fail("noncanonical archived reward exposure head").into());
             }
+            latest_right = latest_right.max(head.latest.recorded_at_height);
             heads.insert(key.clone(), head);
         } else if leaf.starts_with("Exposure/") {
             let page: ValidationFeeExposurePage =
@@ -311,6 +314,10 @@ pub(super) fn validate(
         } else if leaf.starts_with("BeneficiaryHistory/") {
             let revision: ValidationFeeRewardBeneficiaryRevision =
                 read_from_world(world, key)?.ok_or_else(|| fail("reward revision disappeared"))?;
+            if revision.authorized_at_height == 0 {
+                return Err(fail("reward beneficiary revision has no authorization height").into());
+            }
+            latest_right = latest_right.max(revision.authorized_at_height);
             if let Some(previous) = &revision.previous_account_id {
                 if revision.revision == 0
                     || (revision.revision == 1) != (*previous == revision.beneficiary_id)
@@ -612,6 +619,13 @@ pub(super) fn validate(
         {
             return Err(fail("reward claim beneficiary revision is inconsistent").into());
         }
+        // A claim may precede recovery in the same block. No later block
+        // can authorize a claim against the superseded revision.
+        if beneficiary::retirement_height(world, binding, &revision)?
+            .is_some_and(|height| claim.claimed_at_height > height)
+        {
+            return Err(fail("reward claim postdates beneficiary recovery").into());
+        }
         let balance = outstanding
             .get_mut(&claim.beneficiary_id)
             .ok_or_else(|| fail("reward claim has no entitlement"))?;
@@ -709,7 +723,7 @@ pub(super) fn validate(
         )
         .into());
     }
-    Ok(())
+    Ok(latest_right)
 }
 
 #[cfg(test)]
@@ -917,6 +931,51 @@ mod tests {
             write(stx, credit_key, &credit).unwrap();
             validate(&stx.world, &binding).unwrap();
             assert_eq!(read_state(stx, &binding).unwrap().reserved_xor, 101);
+        });
+    }
+
+    #[test]
+    fn restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim() {
+        use crate::validation_fee_rewards::tests::{
+            network_xor_claim_fixture, seed_claim_credit, signed_claim_all,
+        };
+
+        crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, policy| {
+            let (_, binding) = network_xor_claim_fixture(stx, policy);
+            let original = account(2);
+            seed_claim_credit(stx, &binding, &original, 200, 200);
+            signed_claim_all(stx, &binding, &original);
+            beneficiary::rekey_beneficiary(stx, &original, &account(4)).unwrap();
+            validate(&stx.world, &binding).unwrap();
+
+            let key = state_key(&binding, "Claim/0").unwrap();
+            let mut claim: ValidationFeeRewardClaim = read(stx, &key).unwrap().unwrap();
+            let height = stx.block_height();
+            assert_eq!(claim.claimed_at_height, height);
+            assert_eq!(claim.account_id, original);
+            assert_eq!(claim.beneficiary_revision, 0);
+
+            // Move both the receipt and its matching journal to the next block.
+            // Only the original owner's authorization has expired.
+            let digest = hex::encode(Hash::new(key.as_ref().as_bytes()).as_ref());
+            let journal = |at: u64| {
+                state_key(&binding, &format!("HistoryJournal/{at:020}/{digest}")).unwrap()
+            };
+            let rows = &mut stx.world.smart_contract_state;
+            rows.remove(journal(height)).unwrap();
+            claim.claimed_at_height = height + 1;
+            write(stx, key, &claim).unwrap();
+            let rows = &mut stx.world.smart_contract_state;
+            let bytes = rows.remove(journal(height)).unwrap();
+            rows.insert(journal(claim.claimed_at_height), bytes);
+            history::validate_journals(&stx.world, &binding, &history::Checkpoint::default())
+                .unwrap();
+            let error = validate(&stx.world, &binding).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("reward claim postdates beneficiary recovery")
+            );
         });
     }
 

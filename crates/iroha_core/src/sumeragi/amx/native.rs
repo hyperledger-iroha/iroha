@@ -934,35 +934,23 @@ impl Execute for RelayGlobalAmxHandoffV1 {
         let original = original(state, self.dataspace)?;
         let source = original.canonical().expect("checked participant");
         let global = &source.participant.global;
-        let verified = global
-            .verify_block(&self.proof.block)
-            .map_err(|error| super::amx_error(&error, state))?;
-        if verified.epoch != global.epoch() {
+        let Some(next) = global
+            .verify_handoff(&self.proof)
+            .map_err(|error| super::amx_error(&error, state))?
+        else {
             return Ok(());
-        }
-        if verified.height != global.current.authorization.last_height {
-            return Err(invalid(
-                "native AMX global handoff needs the certified last epoch block",
-            ));
-        }
-        let boundary = verified
-            .commitment()
-            .schedule
-            .boundary
-            .as_ref()
-            .ok_or_else(|| invalid("native AMX global handoff has no certified boundary"))?;
-        boundary
-            .validate_against(&global.current)
-            .map_err(invalid)?;
+        };
         let budget = state.pipeline_ivm_prepared_cache.execution_budget().clone();
-        let mut candidate = Candidate::copy(source, &budget, 0, 0, None, Some(&boundary.next))
+        let mut candidate = Candidate::copy(source, &budget, 0, 0, None, Some(&next))
             .map_err(|error| graph_error(&error, state))?;
         let participant = &mut candidate
             .value
             .as_mut()
             .expect("original prepaid candidate")
             .participant;
-        participant.global_height = participant.global_height.max(verified.height);
+        participant.global_height = participant
+            .global_height
+            .max(global.current.authorization.last_height);
         participant.prepared.retain(|entry| {
             entry.deadline >= participant.global_height
                 || entry.settled.is_none()

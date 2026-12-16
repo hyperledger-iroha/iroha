@@ -82,13 +82,15 @@ pub(super) fn validate_stake_lot_heights_at_cut(
     Ok(())
 }
 
-/// Reconcile durable reward history as well as live staking and fee backing at a restore cut.
+/// Reconcile durable reward history and live backing. Return the latest retained
+/// right's height so the snapshot reader can check its own cut without rescanning.
 pub fn validate_public_lane_stake_reserves_for_restore(
     world: &impl WorldReadOnly,
-) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
-    crate::validation_fee_rewards::validate_fee_reward_history(world)
+) -> Result<u64, crate::execution_attempt::ExecutionAttemptError<String>> {
+    let latest = crate::validation_fee_rewards::validate_fee_reward_history(world)
         .map_err(|error| error.map_rejection(|error| error.to_string()))?;
-    validate_public_lane_stake_reserves(world)
+    validate_public_lane_stake_reserves(world)?;
+    Ok(latest)
 }
 
 /// Reconcile pinned custody with all bonded and pending shares and exact asset backing.

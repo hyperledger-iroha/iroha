@@ -440,6 +440,31 @@ pub struct EvmLog {
     pub removed: bool,
 }
 
+/// Decode a published certificate for independent original-state verification.
+/// The endpoint and the decoded signature carry no authority on their own.
+///
+/// # Errors
+/// Refuses removed logs, malformed certificate events and invalid EVM signature points.
+pub fn decode_certificate(
+    log: &EvmLog,
+) -> Result<iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1, RpcError> {
+    use iroha_sccp::v1::{committee::signature_from_evm192, evm_abi::CertificateLogV1};
+
+    if log.removed {
+        return Err(invalid_response("removed SCCP certificate log"));
+    }
+    let certificate = CertificateLogV1::decode(&log.topics, &log.data)
+        .map_err(|error| invalid_response(format!("SCCP certificate log: {error}")))?;
+    let signature = signature_from_evm192(&certificate.signature)
+        .map_err(|error| invalid_response(format!("SCCP certificate signature: {error}")))?;
+    Ok(iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1 {
+        qc: certificate.qc,
+        header: certificate.header,
+        aggregate_signature: signature,
+        anchor: None,
+    })
+}
+
 /// A transaction receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvmReceipt {
@@ -1260,6 +1285,34 @@ mod tests {
 
     fn parse(text: &str) -> Value {
         norito::json::parse_value(text).expect("test JSON")
+    }
+
+    #[test]
+    fn certificate_discovery_rejects_removed_and_malformed_logs() {
+        let mut log = EvmLog {
+            address: [2; 20],
+            topics: vec![iroha_sccp::v1::destination_abi::TOPIC_CERTIFICATE],
+            data: Vec::new(),
+            log_index: Some(1),
+            transaction_index: Some(0),
+            transaction_hash: Some([3; 32]),
+            block_hash: Some([4; 32]),
+            block_number: Some(15),
+            removed: true,
+        };
+        assert!(
+            decode_certificate(&log)
+                .unwrap_err()
+                .to_string()
+                .contains("removed")
+        );
+        log.removed = false;
+        assert!(
+            decode_certificate(&log)
+                .unwrap_err()
+                .to_string()
+                .contains("SCCP certificate log")
+        );
     }
 
     #[test]

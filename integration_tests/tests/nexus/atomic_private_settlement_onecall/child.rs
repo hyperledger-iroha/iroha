@@ -973,7 +973,9 @@ fn wallet_failure_marker(stderr: &[u8]) -> Option<&str> {
                 | "context_verify"
                 | "wallet"
         )
-        && matches!(category, "timeout" | "connection" | "admission" | "other"))
+        && (matches!(category, "timeout" | "connection" | "admission" | "other")
+            || (phase == "context_read"
+                && matches!(category, "http_429" | "http_503" | "http_other"))))
     .then_some(line)
 }
 
@@ -982,12 +984,24 @@ fn wallet_failure_diagnostics_reject_untrusted_or_ambiguous_output() {
     let marker = "APS_N16_FAILURE_V1 phase=finality_read category=connection";
     let stderr = format!("private canary\n{marker}\nmore private text\n");
     assert_eq!(wallet_failure_marker(stderr.as_bytes()), Some(marker));
+    for category in ["http_429", "http_503", "http_other"] {
+        let line = format!("APS_N16_FAILURE_V1 phase=context_read category={category}");
+        assert_eq!(
+            wallet_failure_marker(format!("{line}\n").as_bytes()),
+            Some(line.as_str())
+        );
+        assert_eq!(
+            wallet_failure_marker(format!("{line} private\n").as_bytes()),
+            None
+        );
+    }
     for invalid in [
         marker.to_owned(),
         format!("{marker}\n{marker}\n"),
         format!("{marker} secret\n"),
         format!("{marker}\nAPS_N16_FAILURE_V1"),
         format!("{}\n", marker.replace("connection", "secret")),
+        format!("{}\n", marker.replace("connection", "http_503")),
         format!("{}\n", marker.replace("finality_read", "secret")),
         format!("prefix {marker}\n"),
     ] {

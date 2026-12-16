@@ -369,6 +369,105 @@ class NoritoColumnarTest {
         }
     }
 
+    @Test
+    fun `optional offsets distinguish null and empty fields after buffer growth`() {
+        val fields = listOf(null, "", "雪💫", null)
+        val strings = fields.mapIndexed { i, text ->
+            NoritoColumnar.OptionalStringBoolRow(i + 1L, text, i % 2 == 0)
+        }
+        val bytes = fields.mapIndexed { i, text ->
+            NoritoColumnar.BytesOptionalRow(i + 1L, text?.encodeToByteArray())
+        }
+        // Optional strings have one offset per present row after the leading zero.
+        val names = NoritoColumnar.encodeNcbU64OptionalStringBool(strings)
+        assertEquals(
+            "040000005b000000010000000000000002020206000000" +
+                "000000000000000007000000e99baaf09f92ab05",
+            names.toHex(),
+        )
+        assertEquals(strings, NoritoColumnar.decodeNcbU64OptionalStringBool(names))
+        // Optional bytes keep an offset per row, including absent entries.
+        val binary = NoritoColumnar.encodeNcbU64OptionalBytes(bytes)
+        assertEquals(
+            "04000000710000000100000000000000020000000000000003000000000000000400000000000000" +
+                "0000000000000000000000000700000007000000e99baaf09f92ab06",
+            binary.toHex(),
+        )
+        assertEquals(bytes, NoritoColumnar.decodeNcbU64OptionalBytes(binary))
+    }
+
+    @Test
+    fun `mixed enum columns retain row order across the JVM adaptive threshold`() {
+        for (count in listOf(63, 64, 65, 257)) {
+            val rows = java.util.LinkedList<NoritoColumnar.EnumBoolRow>()
+            repeat(count) { i ->
+                val value = if (i % 3 == 0) {
+                    NoritoColumnar.EnumName("${i}雪💫")
+                } else {
+                    NoritoColumnar.EnumCode(i.toLong())
+                }
+                rows.add(NoritoColumnar.EnumBoolRow(i.toLong(), value, i % 5 == 0))
+            }
+            val raw = NoritoColumnar.encodeNcbU64EnumBool(rows)
+            assertEquals(0x67, raw[4].toInt())
+            assertEquals(rows, NoritoColumnar.decodeNcbU64EnumBool(raw))
+            val adaptive = NoritoColumnar.encodeRowsU64EnumBoolAdaptive(rows)
+            assertEquals(if (count <= 64) 1 else 0, adaptive[0].toInt())
+            assertEquals(rows, NoritoColumnar.decodeRowsU64EnumBoolAdaptive(adaptive))
+        }
+    }
+
+    @Test
+    fun `fixed byte columns require exact framing and checked offsets`() {
+        // One ID, offsets [0, 2], two bytes and (for optional bytes only) a presence bit.
+        val bytes = "010000002100000001000000000000000000000002000000cafe".hexToByteArray()
+        val optional = bytes.copyOf().also { it[4] = 0x71 } + 1.toByte()
+        val payload = "cafe".hexToByteArray()
+        assertEquals(listOf(NoritoColumnar.BytesRow(1, payload)), NoritoColumnar.decodeNcbU64Bytes(bytes))
+        assertEquals(
+            listOf(NoritoColumnar.BytesOptionalRow(1, payload)),
+            NoritoColumnar.decodeNcbU64OptionalBytes(optional),
+        )
+        for ((data, decode) in listOf(
+            bytes to NoritoColumnar::decodeNcbU64Bytes,
+            optional to NoritoColumnar::decodeNcbU64OptionalBytes,
+        )) {
+            for (length in data.indices) {
+                assertFailsWith<IllegalArgumentException>("truncated at $length") { decode(data.copyOf(length)) }
+            }
+            assertFailsWith<IllegalArgumentException> { decode(data.withTrailing()) }
+            for ((index, value) in listOf(
+                3 to 0x7f, 4 to 0, 5 to 1, // oversized row count, descriptor, alignment
+                16 to 1, 19 to 0x80, 20 to 4, 23 to 0x80, // nonzero start, negative or out-of-bounds offsets
+            )) {
+                assertFailsWith<IllegalArgumentException>("byte $index") {
+                    decode(data.copyOf().also { it[index] = value.toByte() })
+                }
+            }
+        }
+        for (flags in listOf(0, 3)) { // absent with data, unused presence bit
+            assertFailsWith<IllegalArgumentException> {
+                NoritoColumnar.decodeNcbU64OptionalBytes(optional.copyOf().also { it[it.lastIndex] = flags.toByte() })
+            }
+        }
+    }
+
+    @Test
+    fun `enum descriptor allows only the three independent encoding options`() {
+        // Empty columns are valid with every option and still require the offset sentinel.
+        for (descriptor in 0..255) {
+            val dictionary = descriptor and 0x80 != 0
+            val data = ByteArray(if (dictionary) 16 else 12).also { it[4] = descriptor.toByte() }
+            if (descriptor in listOf(0x61, 0x63, 0x65, 0x67, 0xe1, 0xe3, 0xe5, 0xe7)) {
+                assertEquals(emptyList(), NoritoColumnar.decodeNcbU64EnumBool(data))
+            } else {
+                assertFailsWith<IllegalArgumentException>("descriptor $descriptor") {
+                    NoritoColumnar.decodeNcbU64EnumBool(data)
+                }
+            }
+        }
+    }
+
     private fun ByteArray.withTrailing(): ByteArray = copyOf(size + 1).also { it[it.size - 1] = 0x55 }
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 0xFF) }

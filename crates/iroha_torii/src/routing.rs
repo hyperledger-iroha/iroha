@@ -58400,7 +58400,6 @@ fn mark_explorer_econometrics_participant(
     participants.insert(participant.clone(), membership_bit);
     Ok(true)
 }
-#[expect(clippy::cast_precision_loss, reason = "holder counts and Lorenz curve indices enter only approximate display statistics")]
 #[expect(clippy::suboptimal_flops, reason = "preserve the existing separately rounded analytics instead of changing output through fused arithmetic")]
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_explorer_asset_definition_snapshot(

@@ -212,6 +212,14 @@ policy remains fixed through cloning, authority views and `to_builder()`, and
 validates every HTTP request before dispatch, including injected transports. Remote
 clients retain ordinary HTTP/HTTPS handling. This policy has no environment override.
 
+The built-in blocking transport uses a fixed-length reader for private settlement
+availability shares and leg uploads larger than 1 MiB at the exact cleartext
+loopback routes without a prefix or query. This limits bursts of socket-buffer
+use during parallel proof uploads. The bytes, `Content-Length`, headers, transport
+policy and deadline stay unchanged. Torii authenticates the full body before
+settlement admission. A connection closed earlier may surface as an upload
+error. A lost response never authorizes the transport to replay a POST.
+
 Bind account operations with `client.account_client()?` and privileged operations
 with `client.operator_client(operator_key_pair)?`. Synchronous applications use
 `iroha::blocking`, which owns a reusable runtime and rejects calls from an async

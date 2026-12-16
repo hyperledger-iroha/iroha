@@ -17,7 +17,7 @@ structure FeePlan where
   deriving DecidableEq
 
 def FeePlan.shape (p : FeePlan) (a : AccountId) :=
-  p.sealHash != 0 && p.amount > 0 && p.src.scope == .global &&
+  p.sealHash != 0 && p.amount > 0 && p.amount % nanoXor == 0 && p.src.scope == .global &&
     p.dst == (⟨a,p.src.definition,.global⟩ : AssetKey)
 
 structure ClaimRequest where
@@ -214,6 +214,7 @@ theorem claim_conservation (a x) {w v : World State} (h : (claim a x).run w = .o
 
 isi "iroha.instruction.v1::staking::ClaimPublicLaneRewards" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for ClaimPublicLaneRewards",
+    "crates/iroha_data_model/src/nexus/staking.rs::impl PublicLaneFeeRewardClaimV1",
     "crates/iroha_core/src/validation_fee_rewards.rs::pub(crate) fn prepare_fee_reward_claim(",
     "crates/iroha_core/src/validation_fee_rewards.rs::fn observed_fee_reward_claim(",
     "crates/iroha_core/src/validation_fee_rewards.rs::fn claim_sequence(",

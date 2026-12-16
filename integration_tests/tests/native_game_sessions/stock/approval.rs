@@ -15,7 +15,7 @@ pub(super) async fn sign(
     network: &Network,
     relay: &Client,
     wallet: &RelayWallet,
-    finality: &TestFinality,
+    finality: &mut TestFinality,
     trust: &StockTrustV1,
     request: Request<'_>,
 ) -> Result<SignedTransaction> {

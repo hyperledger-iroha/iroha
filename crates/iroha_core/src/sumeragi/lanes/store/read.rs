@@ -316,7 +316,23 @@ impl RestoreFrame {
                 custody.revalidate()?;
             }
             if let Some((directory, first)) = &self.history {
-                directory.require_same_regular_file(super::frame_name(1), first)?;
+                // ArtifactRead joins the original leaf at EOF. When that leaf is
+                // the pin itself, the funded bytes and locked descriptor survive
+                // a later rename. Never consult a replacement for this retry.
+                // Higher frames still need their independent first-frame anchor.
+                if self.height != 1
+                    || matches!(
+                        &self.state,
+                        RestoreState::Reading(ReadRecord {
+                            state: RecordState::Reading(_),
+                            ..
+                        })
+                    )
+                {
+                    directory.require_same_regular_file(super::frame_name(1), first)?;
+                } else {
+                    directory.revalidate()?;
+                }
             }
             match std::mem::replace(&mut self.state, RestoreState::Consumed) {
                 RestoreState::Reading(mut read) => match read.poll(budget) {

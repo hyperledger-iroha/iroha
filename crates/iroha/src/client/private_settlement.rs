@@ -99,6 +99,10 @@ enum PrivateSettlementAvailabilityFailureV1 {
     TransportTimeout,
     #[error("transport_connection")]
     TransportConnection,
+    #[error("transport_io={0:?}")]
+    TransportIo(std::io::ErrorKind),
+    #[error("transport_{0}")]
+    TransportStage(&'static str),
     #[error("http_status={status}, public_code={public_code:?}")]
     Http {
         status: u16,
@@ -120,7 +124,17 @@ enum PrivateSettlementAvailabilityFailureV1 {
 
 impl PrivateSettlementAvailabilityFailureV1 {
     fn transport(error: &eyre::Report) -> Self {
-        if error.chain().any(|cause| {
+        // io::Error::source skips the payload itself. A blocking response
+        // reader can put the only typed HTTP error inside that payload.
+        let causes = || {
+            std::iter::successors(error.chain().next(), |&cause| {
+                if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                    return Some(io.get_ref()?);
+                }
+                cause.source()
+            })
+        };
+        if causes().any(|cause| {
             cause
                 .downcast_ref::<reqwest::Error>()
                 .is_some_and(reqwest::Error::is_timeout)
@@ -134,7 +148,47 @@ impl PrivateSettlementAvailabilityFailureV1 {
             // dispatch failures. A lost reply never authorizes replay of the POST.
             Self::TransportConnection
         } else {
-            Self::Transport
+            // Keep the most specific typed cause. In particular a local I/O
+            // refusal can be wrapped in a generic HTTP request error. These
+            // categories are diagnostic only and never drive retry policy.
+            let mut failure = Self::Transport;
+            for cause in causes() {
+                if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                    failure = Self::TransportIo(io.kind());
+                    if io.kind() != std::io::ErrorKind::Other {
+                        return failure;
+                    }
+                }
+                if cause.is::<crate::blocking::BlockingCallError>() {
+                    return Self::TransportStage("blocking_guard");
+                }
+                if matches!(
+                    cause.downcast_ref::<crate::Error>(),
+                    Some(crate::Error::ResponseTooLarge { .. })
+                ) {
+                    return Self::TransportStage("response_limit");
+                }
+                if let Some(http) = cause.downcast_ref::<hyper::Error>() {
+                    if http.is_parse() {
+                        return Self::TransportStage("http_parse");
+                    }
+                    if http.is_body_write_aborted() {
+                        return Self::TransportStage("body_write_aborted");
+                    }
+                }
+                if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
+                    failure = Self::TransportStage(if request.is_connect() {
+                        "connect"
+                    } else if request.is_builder() {
+                        "builder"
+                    } else if request.is_body() || request.is_decode() {
+                        "body"
+                    } else {
+                        "request"
+                    });
+                }
+            }
+            failure
         }
     }
 }
@@ -4628,7 +4682,7 @@ mod tests {
         let availability = format!("{availability:#}");
         assert!(availability.contains("valid_shares=0"));
         for index in 0..4 {
-            assert!(availability.contains(&format!("roster[{index}]=transport_failed")));
+            assert!(availability.contains(&format!("roster[{index}]=transport_blocking_guard")));
         }
         assert!(
             client
@@ -8841,10 +8895,34 @@ mod tests {
             assert_eq!(diagnostic.to_string(), "transport_connection");
             assert!(!format!("{diagnostic:?}").contains(CANARY));
         }
-        let local = eyre::Report::new(std::io::Error::new(std::io::ErrorKind::InvalidData, CANARY));
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::AddrNotAvailable,
+        ] {
+            let inner = std::io::Error::new(kind, CANARY);
+            let local = eyre::Report::new(std::io::Error::other(inner)).wrap_err(CANARY);
+            assert_eq!(
+                PrivateSettlementAvailabilityFailureV1::transport(&local).to_string(),
+                format!("transport_io={kind:?}")
+            );
+        }
+        let bounded = eyre::Report::new(crate::Error::ResponseTooLarge {
+            maximum: 1,
+            actual: Some(2),
+        })
+        .wrap_err(CANARY);
         assert_eq!(
-            PrivateSettlementAvailabilityFailureV1::transport(&local).to_string(),
-            "transport_failed"
+            PrivateSettlementAvailabilityFailureV1::transport(&bounded).to_string(),
+            "transport_response_limit"
+        );
+        let invalid = reqwest::Client::new()
+            .get(format!("http://[/{CANARY}"))
+            .build()
+            .expect_err("invalid host");
+        let build = eyre::Report::new(invalid).wrap_err(CANARY);
+        assert_eq!(
+            PrivateSettlementAvailabilityFailureV1::transport(&build).to_string(),
+            "transport_builder"
         );
         let arbitrary = eyre!(CANARY);
         assert!(matches!(

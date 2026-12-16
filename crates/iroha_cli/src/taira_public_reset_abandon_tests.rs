@@ -49,11 +49,7 @@ fn abandonment_admits_original_signed_revision_without_relaxing_current_dispatch
             .remote_path
             .replace(&fixture.revision.commit, ORIGINAL_COMMIT);
     }
-    let host_key =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHRhaXJhLWZpeHR1cmUtaG9zdC1rZXktMDAwMDAwMDAw";
-    let native_host_key =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHRhaXJhLWZpeHR1cmUtaG9zdC1rZXktMDAwMDAwMDAx";
-    let native_hostname = inventory.hosts.native_edge.endpoint.hostname.clone();
+    let host_key = OVH_PUBLIC_SERVER_KEY;
     let mut known_hosts = String::new();
     let mut known_lines = BTreeSet::new();
     for endpoint in inventory
@@ -62,12 +58,7 @@ fn abandonment_admits_original_signed_revision_without_relaxing_current_dispatch
         .map(|validator| &mut validator.endpoint)
         .chain(std::iter::once(&mut inventory.edge.endpoint))
     {
-        let host_key = if endpoint.hostname == native_hostname {
-            native_host_key
-        } else {
-            host_key
-        };
-        let line = format!("{} {host_key}", endpoint.hostname);
+        let line = format!("[{}]:{} {host_key}", endpoint.hostname, endpoint.port);
         endpoint.known_host_line_sha256 = sha256_hex(line.as_bytes());
         endpoint.host_identity_sha256 = sha256_hex(host_key.as_bytes());
         if known_lines.insert(line.clone()) {

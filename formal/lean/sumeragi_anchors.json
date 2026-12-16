@@ -22,7 +22,7 @@
     "crates/iroha_core/src/sumeragi/driver/barrier.rs::fn release(": "7d26597c88220b76c2a48b462396b0342d503196976343ddfb19217b0f091854",
     "crates/iroha_core/src/sumeragi/driver/mod.rs::fn route(": "c6429a66a3e01c2388bd73f8af20429046d74387d145dcbc891e0b1cb2172da3",
     "crates/iroha_core/src/sumeragi/driver/payload_jobs.rs::fn chunk(": "9c4a3d5551066f8f8cca0ddf59c2db2f5555f8ba1c3a4bf6393782f7cca19879",
-    "crates/iroha_core/src/sumeragi/driver/payload_jobs.rs::fn next_row_index(": "bef1d6b3b944817c03a469eab16a727347d7ba628b85c88348a4c839c9973995",
+    "crates/iroha_core/src/sumeragi/driver/payload_jobs.rs::fn next_row_index(": "28c709135975ece968dbaf5ce8fcd80a5c1fa9ebaceb80effcb89b4cf12babbe",
     "crates/iroha_core/src/sumeragi/driver/payload_worker.rs::fn send(": "ce6c75f2d3fabfcb7ca8e05918e765b32eb76557ad367271522cef2dfe934d6e",
     "crates/iroha_core/src/sumeragi/driver/persist.rs::fn done(": "3aced099d445dde2504c0729b483c87e0792e9f49142c453a4bc160ceec0fc22",
     "crates/iroha_primitives/src/erasure/rs16/compact.rs::fn new(payload:": "613c7f8b2d7958c92d34784e22f1e13f94efe2b6b98c5c1c075523aa23c14f3c",
@@ -100,7 +100,7 @@
   },
   "Sumeragi.AvailabilityEncoder": {
     "crates/iroha_core/src/sumeragi/driver/payload_jobs.rs::fn chunk(": "9c4a3d5551066f8f8cca0ddf59c2db2f5555f8ba1c3a4bf6393782f7cca19879",
-    "crates/iroha_core/src/sumeragi/driver/payload_jobs.rs::fn next_row_index(": "bef1d6b3b944817c03a469eab16a727347d7ba628b85c88348a4c839c9973995",
+    "crates/iroha_core/src/sumeragi/driver/payload_jobs.rs::fn next_row_index(": "28c709135975ece968dbaf5ce8fcd80a5c1fa9ebaceb80effcb89b4cf12babbe",
     "crates/iroha_primitives/src/erasure/rs16.rs::fn interpolation_row(": "8f9256efcf6e623c0721afd112ce6abab6978e1a40c86fa213a5d05efe026222",
     "crates/iroha_primitives/src/erasure/rs16.rs::fn prepare(": "ab91e18085ccb6c82e16a8654968f2b32c4eb1b11c3857cf04c033ee1c2509c3",
     "crates/iroha_primitives/src/erasure/rs16/compact.rs::fn encode_into(": "1b40edbb21fa00f324b6e4be7ee9b3f8695e06990f1657dbb8b44a7ea0613edb",

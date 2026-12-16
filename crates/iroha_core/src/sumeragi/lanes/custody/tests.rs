@@ -78,27 +78,20 @@ fn stake_compaction_uses_last_retained_cut_of_original_registration() {
     let mut second = obligation(&original, 2);
     second.created_at = 20;
     world.sumeragi_lanes.get_mut().custody = vec![first, second];
-    assert_eq!(
-        last_retained_stake_cut(&world, &original, 30, &policy, 1..21),
-        Some(20)
-    );
-    assert_eq!(
-        last_retained_stake_cut(&world, &original, 30, &policy, 10..20),
-        Some(10)
-    );
-    assert_eq!(
-        last_retained_stake_cut(&world, &original, 30, &policy, 11..20),
-        None
+    assert!(retained_stake_cuts(&world, &original, 30, &policy, 1..21).eq([10, 20]));
+    assert!(retained_stake_cuts(&world, &original, 30, &policy, 10..20).eq([10]));
+    assert!(
+        retained_stake_cuts(&world, &original, 30, &policy, 11..20)
+            .next()
+            .is_none()
     );
     world.sumeragi_lanes.get_mut().custody[1].retired_at = Some(21);
-    assert_eq!(
-        last_retained_stake_cut(&world, &original, u64::MAX, &policy, 1..21),
-        Some(10)
-    );
+    assert!(retained_stake_cuts(&world, &original, u64::MAX, &policy, 1..21).eq([10]));
     original.activation_height = 2;
-    assert_eq!(
-        last_retained_stake_cut(&world, &original, 30, &policy, 1..21),
-        None
+    assert!(
+        retained_stake_cuts(&world, &original, 30, &policy, 1..21)
+            .next()
+            .is_none()
     );
 }
 #[test]

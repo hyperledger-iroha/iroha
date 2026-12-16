@@ -25,7 +25,9 @@ use crate::state::deserialize::StateRestoreError;
 use iroha_allocation::{AllocationBudget, AllocationRefusal, AllocationReservation};
 
 mod destinations;
+pub(super) mod history;
 mod pricing;
+mod proof_sources;
 pub(super) mod transfers;
 
 /// Snapshot syntax and original resource refusal remain distinct through the State reader.
@@ -1684,6 +1686,7 @@ impl SnapshotSccpState {
         self,
         world: &mut World,
         budget: &AllocationBudget,
+        network_id: &iroha_data_model::NetworkId,
     ) -> Result<(), StateRestoreError> {
         validate_cell(&self.sccp_parameters, "sccp_parameters", |value| {
             valid_parameters(value.as_ref())
@@ -1890,7 +1893,7 @@ impl SnapshotSccpState {
         let outbound_by_nonce = self
             .sccp_outbound_by_nonce
             .decode::<(SccpNetworkV1, u32, u64), [u8; 32]>("sccp_outbound_by_nonce", |_, _| true)?;
-        let control_messages = self
+        let mut control_messages = self
             .sccp_control_messages
             .decode::<(SccpNetworkV1, u32, u64), SccpControlRecordV1>(
                 "sccp_control_messages",
@@ -2022,7 +2025,13 @@ impl SnapshotSccpState {
             &mut pending_counts,
             risk_selected.then_some(&mut world.sccp_risk),
         )?;
-        destinations::validate(&mut routes, &mut destination_words, budget)?;
+        destinations::validate(
+            &mut routes,
+            &mut destination_words,
+            &mut control_messages,
+            network_id,
+            budget,
+        )?;
         let mut light_clients = self
             .sccp_light_clients
             .decode::<SccpNetworkV1, SccpLightClientV1>("sccp_light_clients", |_, _| true)?;
@@ -2055,6 +2064,15 @@ impl SnapshotSccpState {
             &mut light_client_profiles,
             budget,
         )?;
+        if risk_selected {
+            proof_sources::validate(
+                &mut reconciliations,
+                &mut world.sccp_risk,
+                &mut light_clients,
+                &mut light_client_checkpoints,
+                &self.sccp_parameters,
+            )?;
+        }
         // Every structural check and graph admission precedes the first World publication.
         let bytes = snapshot_graph_demand(
             &self.sccp_anchor_open,

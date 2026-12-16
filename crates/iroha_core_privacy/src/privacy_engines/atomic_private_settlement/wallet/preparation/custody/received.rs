@@ -346,7 +346,8 @@ mod tests {
         },
         ivm_private_note::ivm_private_recipient_public_key_v1,
         proof_managed_accumulator::{
-            build_proof_managed_frontier_v1, private_settlement_funding_path_v1,
+            append_proof_managed_commitments_v1, build_proof_managed_frontier_v1,
+            private_settlement_funding_path_v1,
         },
     };
 

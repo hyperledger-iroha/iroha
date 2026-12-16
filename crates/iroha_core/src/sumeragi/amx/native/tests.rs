@@ -1547,7 +1547,7 @@ fn native_amx_global_handoff_requires_real_boundary_and_preserves_original_sourc
         &payer(),
         [RelayGlobalAmxHandoffV1 {
             dataspace: FIRST,
-            proof: early,
+            proof: early.clone(),
         }
         .into()],
         1_999,
@@ -1613,24 +1613,26 @@ fn native_amx_global_handoff_requires_real_boundary_and_preserves_original_sourc
     assert_eq!(next.global_genesis, original.global_genesis);
     assert_eq!(next.global_successor, original.global_successor);
     assert_eq!(next.global_chain_label, original.global_chain_label);
-    let signed_payload = participant.sign(
-        &payer(),
-        [RelayGlobalAmxHandoffV1 {
-            dataspace: FIRST,
-            proof: boundary,
-        }
-        .into()],
-        3_099,
-    );
-    assert_eq!(
-        participant.commit_at(3_100, vec![signed_payload]),
-        vec![true]
-    );
-    assert_eq!(
-        native(&participant),
-        next,
-        "a valid old-epoch handoff is stale"
-    );
+    // Both blocks still verify under the previous committee. Only H10
+    // certified the installed successor. Sign fresh carriers to exercise
+    // handoff verification even for the previously rejected H9 proof.
+    for (time, proof, accepted) in [(3_100, early, false), (3_200, boundary, true)] {
+        let signed_payload = participant.sign(
+            &payer(),
+            [RelayGlobalAmxHandoffV1 {
+                dataspace: FIRST,
+                proof,
+            }
+            .into()],
+            time - 1,
+        );
+        assert_eq!(
+            participant.commit_at(time, vec![signed_payload]),
+            vec![accepted],
+            "only the certified boundary may succeed as a stale handoff"
+        );
+        assert_eq!(native(&participant), next);
+    }
     let mut restored = CertifiedTestChain::start(private_config(&global, FIRST)).unwrap();
     restored.replay_from(&participant).unwrap();
     assert_eq!(native(&restored), next);

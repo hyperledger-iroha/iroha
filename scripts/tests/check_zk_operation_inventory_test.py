@@ -1983,16 +1983,24 @@ class RouteLinks(Base):
 
     def test_handlers_are_torii_functions(self) -> None:
         for route in INVENTORY["routes"]["list"]:
-            self.assertRegex(route["handler"]["symbol"], r"\bfn \w+\(", route["id"])
+            if route["id"].startswith("private_swap."):
+                self.assertEqual(route["handler"], {
+                    "path": "crates/iroha_torii/src/private_settlement_priced.rs",
+                    "symbol": "async fn handler<R: Operation>(",
+                }, route["id"])
+            else:
+                self.assertRegex(route["handler"]["symbol"], r"\bfn \w+\(", route["id"])
             self.assertTrue(route["handler"]["path"].startswith("crates/iroha_torii/src/"), route["id"])
 
         def edit(inventory: dict) -> None:
             routes = {route["id"]: route for route in inventory["routes"]["list"]}
             routes["private_settlement.leg.upload"]["handler"] = routes["private_settlement.leg.upload"]["catalog_row"]
             routes["zk.roots.read"]["handler"] = {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn handler_gone("}
+            routes["private_swap.availability.share"]["handler"]["symbol"] = "async fn handler<R: Unrelated>("
         errors = run("check_routes", edited(edit))
         self.assert_fails(errors, "routes[private_settlement.leg.upload]: handler must be the Torii handler function")
         self.assert_fails(errors, "routes[zk.roots.read]: handler `async fn handler_gone(` has no body")
+        self.assert_fails(errors, "routes[private_swap.availability.share]: handler `async fn handler<R: Unrelated>(` has no body")
 
     def test_a_route_that_builds_an_instruction_is_linked_to_it(self) -> None:
         self.assertIn("application.soracloud_state_mutate_post", operation(INVENTORY, "soracloud::MutateSoracloudState")["routes"])

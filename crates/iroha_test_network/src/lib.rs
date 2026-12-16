@@ -3039,8 +3039,8 @@ impl Network {
     /// Restart a stopped network with one node-local service on the first validator.
     ///
     /// The service opens its durable state on the first replay. The other validators
-    /// never receive its extra configuration. Keep the ordinary bootstrap watchdogs
-    /// and require current-run HTTP readiness from the service owner.
+    /// never receive its extra configuration. Every peer reuses its retained signed
+    /// genesis and must report current-run HTTP readiness under the usual watchdogs.
     ///
     /// # Errors
     /// Returns an error for a running or uninitialized network or failed startup.
@@ -3055,6 +3055,19 @@ impl Network {
             ));
         }
         self.start_with_layers([0], Some(layer)).await
+    }
+
+    // Only initial bootstrap needs a fresh wire. On service restart all peers
+    // must use the retained artifacts checked above, with the original expected
+    // hash. A fresh wire would also enable the Kura-only bootstrap fallback.
+    async fn prepare_start_genesis(
+        &self,
+        first_validator_layer: Option<&Table>,
+    ) -> Result<Option<PreparedPeerGenesis>> {
+        match first_validator_layer {
+            Some(_) => Ok(None),
+            None => PreparedPeerGenesis::prepare(self.genesis()).await.map(Some),
+        }
     }
 
     async fn start_with_layers<I>(
@@ -3105,9 +3118,7 @@ impl Network {
                 self.peers.len()
             ));
         }
-        // Canonical encoding can be expensive in debug integration builds. Finish
-        // it once, off the async worker, before any validator starts its clock.
-        let prepared_genesis = PreparedPeerGenesis::prepare(self.genesis()).await?;
+        let prepared_genesis = self.prepare_start_genesis(first_validator_layer).await?;
         // Bind every published observer endpoint before validators start. The
         // relay retains accepted sockets and retries the private upstream until
         // the validators-first bootstrap reaches the observer stage.
@@ -3151,7 +3162,9 @@ impl Network {
                     "replica"
                 };
                 info!(index, %mnemonic, role, "starting peer bootstrap");
-                if let Some(stage_idx) = stage {
+                if prepared_genesis.is_none() {
+                    info!(index, %mnemonic, role, "restarting with retained signed genesis");
+                } else if let Some(stage_idx) = stage {
                     info!(
                         index,
                         %mnemonic,
@@ -3188,21 +3201,14 @@ impl Network {
                         tokio::time::sleep(delay).await;
                     }
                 }
-                if index == 0
-                    && let Some(layer) = first_validator_layer
-                {
-                    // The existing signed genesis is pinned in the peer's run directory.
-                    // Passing None disables the Kura-only startup fallback on this peer.
-                    peer.start_checked_prepared(
-                        self.config_layers_for_peer(peer)
-                            .chain([Cow::Borrowed(layer)]),
-                        None,
-                    )
-                    .await?;
-                } else {
-                    peer.start_checked_prepared(self.config_layers(), Some(&prepared_genesis))
-                        .await?;
-                }
+                let service = first_validator_layer
+                    .filter(|_| index == 0)
+                    .map(Cow::Borrowed);
+                peer.start_checked_prepared(
+                    self.config_layers_for_peer(peer).chain(service),
+                    prepared_genesis.as_ref(),
+                )
+                .await?;
                 info!(
                     index,
                     %mnemonic,
@@ -3245,7 +3251,7 @@ impl Network {
                         );
                         peer.start_checked_prepared(
                             self.config_layers_for_peer(peer),
-                            Some(&prepared_genesis),
+                            prepared_genesis.as_ref(),
                         )
                         .await?;
                         Self::wait_for_block_1_with_watchdog(
@@ -3295,7 +3301,7 @@ impl Network {
                             peer.start_checked_prepared(
                                 self.config_layers()
                                     .chain(iter::once(Cow::Owned(observer_role))),
-                                Some(&prepared_genesis),
+                                prepared_genesis.as_ref(),
                             )
                             .await?;
                             Self::wait_for_block_1_with_watchdog(
@@ -17177,6 +17183,33 @@ mod tests {
             assert_eq!(wire, expected);
         }
         assert_eq!(preparations.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_restart_requires_every_retained_genesis_and_prepares_no_fresh_copy()
+    -> Result<()> {
+        let network = NetworkBuilder::new().with_peers(4).build();
+        let initial = network
+            .prepare_start_genesis(None)
+            .await?
+            .expect("first launch");
+        let layer = Table::new();
+        for peer in network.all_peers() {
+            assert!(
+                network
+                    .restart_with_first_validator_layer(&layer)
+                    .await
+                    .is_err()
+            );
+            fs::write(peer.dir.join("run-1-genesis.nrt"), initial.bytes.as_ref())?;
+        }
+        assert!(network.prepare_start_genesis(Some(&layer)).await?.is_none());
+        for peer in network.all_peers() {
+            let retained = peer.restart_genesis_file(false).expect("retained genesis");
+            assert_eq!(fs::read(retained)?, initial.bytes.as_ref());
+            assert!(!peer.is_running());
+        }
         Ok(())
     }
 

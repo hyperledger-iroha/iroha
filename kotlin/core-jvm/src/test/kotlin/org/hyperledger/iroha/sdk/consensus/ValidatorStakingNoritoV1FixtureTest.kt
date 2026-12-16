@@ -144,6 +144,7 @@ class ValidatorStakingNoritoV1FixtureTest {
     fun assetScopeRequiresCanonicalDataSpaceId() {
         val plan = fields(fixtureRows().getValue("monetary_plan"))
         val source = fields(plan[2])
+        val destination = fields(plan[3])
         val tag = uint(1, 32)
         for (id in listOf(0L, 42L, -1L)) {
             val scope = tag + record(listOf(record(listOf(uint(id, 64)))))
@@ -156,6 +157,10 @@ class ValidatorStakingNoritoV1FixtureTest {
             assertEquals(id, asset.scopeDataspace)
             assertContentEquals(payload, asset.encode())
             assertFails { ValidatorStakingNoritoV1.MonetaryPlan.decode(replacing(plan, 2, payload)) }
+            val bothScoped = plan.toMutableList()
+            bothScoped[2] = payload
+            bothScoped[3] = replacing(destination, 2, scope)
+            assertFails { ValidatorStakingNoritoV1.MonetaryPlan.decode(record(bothScoped)) }
         }
         for (body in listOf(
             uint(42, 64), record(listOf(ByteArray(7))), record(listOf(ByteArray(9))),
@@ -599,6 +604,26 @@ class ValidatorStakingNoritoV1FixtureTest {
 
     private fun quantity(mantissa: ByteArray, scale: Long): ByteArray =
         record(listOf(uint(mantissa.size.toLong(), 32) + mantissa, uint(scale, 32)))
+
+    @Test
+    fun stakingTransfersAndFeeClaimsRequireWholeXorMinorUnits() {
+        val rows = fixtureRows()
+        val minor = quantity(byteArrayOf(1), 9)
+        val subMinor = quantity(byteArrayOf(1), 10)
+        assertEquals(10L, ValidatorStakingNoritoV1.Quantity.decode(subMinor).scale)
+        for (name in listOf("monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan")) {
+            val plan = fields(rows.getValue(name))
+            val valid = replacing(plan, 4, minor)
+            assertContentEquals(valid, ValidatorStakingNoritoV1.MonetaryPlan.decode(valid).encode())
+            assertFails { ValidatorStakingNoritoV1.MonetaryPlan.decode(replacing(plan, 4, subMinor)) }
+        }
+        val reward = fields(rows.getValue("fee_reward_claim_plan"))
+        val fee = fields(reward[2])
+        val valid = replacing(reward, 2, replacing(fee, 5, minor))
+        val invalid = replacing(reward, 2, replacing(fee, 5, subMinor))
+        assertContentEquals(valid, ValidatorStakingNoritoV1.RewardClaimPlan.decode(valid).encode())
+        assertFails { ValidatorStakingNoritoV1.RewardClaimPlan.decode(invalid) }
+    }
 
     @Test
     fun monetaryPlansRetainFullUnsignedExpiry() {

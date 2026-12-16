@@ -317,6 +317,9 @@ def test_restored_proposal_mutation_requires_original_block_binding_failure():
     ("MX14", "sim::amx::tests::det_amx_time_expiry_orders_last_yes_and_expire_identically",
      "signed time expiry must dominate the last Yes at the exact boundary regardless of payload order",
      "crates/iroha_sumeragi/src/sim/amx/tests.rs"),
+    ("MX16", "sim::amx::tests::det_amx_stale_handoff_requires_the_exact_authenticated_boundary",
+     "a previous-epoch certificate alone cannot prove a stale handoff",
+     "crates/iroha_sumeragi/src/sim/amx/tests.rs"),
     ("MX15", "sim::amx::tests::det_amx_time_sensitive_carriers_refuse_stale_time_but_certified_replay_is_exempt",
      "Begin and Vote carriers must enforce certified-time freshness alongside Expire",
      "crates/iroha_sumeragi/src/sim/amx/tests.rs"),
@@ -666,6 +669,9 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (892, "sumeragi/runtime_availability/history/retired.rs"),
     (893, "sumeragi/lanes/store/retirement.rs"),
     (894, "sumeragi/lanes/merge.rs"),
+    (895, "sumeragi/runtime_availability/history.rs"),
+    (896, "queue/pending_order.rs"),
+    (997, "queue/pending_order.rs"),
     (890, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -3244,6 +3250,7 @@ MODEL_NAMES = {
     "DM58": "account::commitment::tests::numeric_conversion_refusal_ends_the_parse_before_a_later_reading",
     "DM59": "nexus::committee::tests::transition_id_streams_the_exact_bare_preparation_without_output_scratch",
     "DM60": "account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry",
+    "DM62": "sumeragi_amx::tests::sumeragi_amx_tracker_hands_off_epoch_by_epoch",
     "DM61": "sumeragi_amx::tests::sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success",
 }
 MODEL_ALLOCATION_OBSERVER = "amx_prepare_streaming_allocations::observer_counts_all_three_allocation_routes_and_resets_after_unwind"

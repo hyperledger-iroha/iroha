@@ -37,8 +37,9 @@ def verifyPlan (s : State) (p : Plan) (src dst : AssetKey) (q : Nat) (f : Precon
   let shape := match p.pre with
     | .registration h | .bond h _ | .unbond h _ => h > 0
     | .slash h x => h > 0 && x >= p.amount
-  check (p.expiry > 0 && p.amount > 0 && p.src.definition == p.dst.definition &&
-    p.src.scope == p.dst.scope && shape && p.src == src && p.dst == dst && p.amount == q && p.pre == f)
+  check (p.expiry > 0 && p.amount > 0 && p.amount % nanoXor == 0 && p.src.definition == p.dst.definition &&
+    p.src.scope == .global && p.dst.scope == .global && shape &&
+    p.src == src && p.dst == dst && p.amount == q && p.pre == f)
 
 def networkAsset (s : State) (l : Ledger) (d : AssetDefId) : Except Err Unit := do
   let n ← get (← policy s)
@@ -75,30 +76,35 @@ def admitNomination (s : State) (v : Validator) (x : BondRequest) : Except Err U
   let delegated ← pending.foldlM (init := delegated) fun z (_,u) => subQuantity z u.amount
   check ((← addQuantity delegated x.amount) <= terms.1 * nanoXor)
 
-/-- A retained assignment starting at the newest mature lot cannot distinguish it
-from the other mature lots. Older cuts protect the exact prefix liable at each cut. -/
+/-- Each retained assignment separates adjacent mature starts when it includes the
+earlier start alone. Coalesce the newest remaining run of at least two starts. -/
 def compactLots (s : State) (v : Validator) (lots : Lots) : Except Err Lots := do
   let p ← admissionPolicy s
   let through := s.height - p.horizon - p.delay - 1
   let mature := lots.takeWhile (·.1 <= through)
-  let (newest,_) :: (penultimate,_) :: _ := mature.reverse | return lots
+  let (newest,_) :: _ :: _ := mature.reverse | return lots
   let some (oldest,_) := lots.head? | return lots
   let tenure : Tenure := ⟨v.key,v.activation⟩
-  let start := s.obligations.foldl (init := oldest) fun first c =>
+  let starts := mature.map Prod.fst
+  let gaps := starts.zip (starts.drop 1)
+  let protect := fun (gs : List (Nat × Nat)) (cut : Nat) =>
+    gs.filter fun (a,b) => cut < a || b <= cut
+  let gaps := s.obligations.foldl (init := gaps) fun gs c =>
     if oldest <= c.createdAt && c.createdAt < newest &&
        c.retains s.height p.horizon p.delay s.evidence s.accountHash tenure
-    then max first (c.createdAt+1) else first
-  let first ← s.sccp.generations.foldlM (init := start) fun first (id,g) => do
-    if first > penultimate || !g.members.contains (some tenure) then return first
+    then protect gs c.createdAt else gs
+  let gaps ← s.sccp.generations.foldlM (init := gaps) fun gs (id,g) => do
+    if gs.isEmpty || !g.members.contains (some tenure) then return gs
     check (id == g.number && g.valid s.sccp.keyValid s.sccp.committeeHash) .malformed
-    if g.height < start || g.height >= newest then return first
-    if g.liable s.sccp.currentGeneration s.sccp.clock then return max first (g.height+1)
-    if ← s.sccp.pending g tenure then return max first (g.height+1)
-    return first
-  if first > penultimate then return lots
-  let merge := mature.dropWhile (·.1 < first)
+    if g.height < oldest || g.height >= newest then return gs
+    if g.liable s.sccp.currentGeneration s.sccp.clock then return protect gs g.height
+    if ← s.sccp.pending g tenure then return protect gs g.height
+    return gs
+  let (left,last) :: previous := gaps.reverse | return lots
+  let first := previous.foldl (init := left) fun start (a,b) => if b == start then a else start
+  let merge := mature.filter fun (h,_) => first <= h && h <= last
   let amount ← merge.foldlM (init := 0) fun z (_,q) => addQuantity z q
-  return mature.takeWhile (·.1 < first) ++ (newest,amount) :: lots.drop mature.length
+  return lots.takeWhile (·.1 < first) ++ (last,amount) :: lots.dropWhile (·.1 <= last)
 
 def depositLots (s : State) (v : Validator) (sh : Share) (amount : Nat) : Except Err Lots := do
   let first ← if s.genesis && s.emptyBlockHashes then pure s.height else bounded (s.height+1)
@@ -177,10 +183,15 @@ theorem bond_conservation (a x) {w w' : World State} (h : (bond a x).run w = .ok
 isi "iroha.instruction.v1::staking::BondPublicLaneStake" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for BondPublicLaneStake",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn stake_context(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn ensure_accepts_bonds(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_floor(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admit(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn registered_terms(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_capacity(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn deposit(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::fn compact_mature_lots(",
-    "crates/iroha_core/src/sumeragi/lanes/custody.rs::pub(crate) fn last_retained_stake_cut(",
+    "crates/iroha_core/src/sumeragi/lanes/custody.rs::pub(crate) fn retained_stake_cuts(",
     "crates/iroha_core/src/sumeragi/lanes/custody.rs::fn retains_stake(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs::pub(crate) fn scan_stake_cuts<'a>(",
     "crates/iroha_data_model/src/nexus/staking/lots.rs::pub fn add_bonded_lot(",
@@ -189,6 +200,7 @@ isi "iroha.instruction.v1::staking::BondPublicLaneStake" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn persist_share(",
     "crates/iroha_core/src/smartcontracts/isi/staking_effects.rs::pub(super) fn verify_transfer_plan(",
+    "crates/iroha_data_model/src/nexus/staking.rs::pub fn has_canonical_shape(&self)",
     "crates/iroha_core/src/smartcontracts/isi/staking_effects.rs::pub(super) fn validate_plan_context(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_staking_bond_transfer(",
     "crates/iroha_core/src/smartcontracts/isi/staking_custody.rs::pub fn prepare_stake_custody_credit(",

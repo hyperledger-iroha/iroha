@@ -11,8 +11,76 @@ use iroha_data_model::{
 };
 use iroha_version::codec::DecodeVersioned as _;
 
-/// Global epoch boundaries the workload crosses before its first successor payment.
-const GLOBAL_EPOCH_BOUNDARIES: u64 = (ROTATION_HISTORY_BOUND - 1) / EPOCH;
+use iroha_model_base::topology::DataSpaceId;
+
+/// Compare the certified header and result independently of the valid quorum subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BoundaryId {
+    header: Hash,
+    result: Hash,
+}
+
+impl BoundaryId {
+    pub(super) fn new(header: &[u8], result: &[u8]) -> Self {
+        Self {
+            header: Hash::new(header),
+            result: Hash::new(result),
+        }
+    }
+}
+
+pub(super) type BankHandoffs = [[amx::CarrierReceipt; 3]; 2];
+
+// A stale previous-epoch proof can succeed as a no-op. It cannot stand in for an
+// unobserved successor, even when its fee and execution evidence authenticate.
+fn consume_boundary(
+    expected: &mut &[BoundaryId],
+    destination: DataSpaceId,
+    handoff: &RelayGlobalAmxHandoffV1,
+) -> Result<()> {
+    let source = &handoff.proof.block;
+    let actual = BoundaryId::new(&source.consensus_header, &source.result_preimage);
+    ensure!(
+        handoff.dataspace == destination && expected.first() == Some(&actual),
+        "bank handoff must carry the next exact Global header and result to its own data space"
+    );
+    *expected = &expected[1..];
+    Ok(())
+}
+
+#[test]
+fn bank_handoffs_require_the_original_boundaries_in_order_once() {
+    use iroha_data_model::sumeragi_amx::{AmxCertifiedBlockV1, AmxHandoffProofV1};
+    let [bank, other] = *amx::DATASPACES;
+    let make = |dataspace, header, result| RelayGlobalAmxHandoffV1 {
+        dataspace,
+        proof: AmxHandoffProofV1 {
+            block: AmxCertifiedBlockV1 {
+                consensus_header: vec![header],
+                result_preimage: vec![result],
+                commit_qc: vec![],
+            },
+        },
+    };
+    let sources = [0_u8, 1, 2].map(|epoch| BoundaryId::new(&[epoch], &[epoch + 10]));
+    let mut pending = sources.as_slice();
+    consume_boundary(&mut pending, bank, &make(bank, 0, 10)).unwrap();
+    for invalid in [
+        make(bank, 0, 10),
+        make(bank, 2, 12),
+        make(other, 1, 11),
+        make(bank, 1, 10),
+        make(bank, 0, 11),
+    ] {
+        assert!(consume_boundary(&mut pending, bank, &invalid).is_err());
+        assert_eq!(pending, &sources[1..]);
+    }
+    consume_boundary(&mut pending, bank, &make(bank, 1, 11)).unwrap();
+    assert_eq!(pending, &sources[2..]);
+    consume_boundary(&mut pending, bank, &make(bank, 2, 12)).unwrap();
+    assert!(pending.is_empty());
+    assert!(consume_boundary(&mut pending, bank, &make(bank, 2, 12)).is_err());
+}
 
 /// Wait until every bank root has applied one Global epoch handoff per boundary.
 ///
@@ -22,20 +90,30 @@ const GLOBAL_EPOCH_BOUNDARIES: u64 = (ROTATION_HISTORY_BOUND - 1) / EPOCH;
 /// a loaded host; stable heights alone cannot show them. Each handoff is counted only from
 /// an authenticated block whose execution output proves it succeeded. The bound covers one
 /// complete relay rescan.
-pub(super) fn wait_bank_handoffs(exchange: &amx::Exchange) -> Result<()> {
-    let expected = usize::try_from(GLOBAL_EPOCH_BOUNDARIES)?;
+pub(super) fn wait_bank_handoffs(
+    exchange: &amx::Exchange,
+    boundaries: &[BoundaryId; 3],
+) -> Result<BankHandoffs> {
     exchange.runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + 2 * WAIT;
+        let mut banks: Vec<[amx::CarrierReceipt; 3]> = Vec::with_capacity(2);
         for root in &exchange.roots[1..] {
             let client = root.client(&amx::genesis_key(root.index));
             let mut verifier = root.verifier()?;
-            let mut applied = 0_usize;
+            let mut expected = boundaries.as_slice();
+            let mut applied = Vec::with_capacity(expected.len());
+            let authority = if root.index == 2 {
+                amx::account(&amx::genesis_key(2))
+            } else {
+                amx::account(&amx::relay(1))
+            };
             loop {
                 let tip = crate::status_poll::read_until(deadline, || async {
                     client.client().status().get().await.map_err(Into::into)
                 })
                 .await?
                 .blocks;
+                ensure!(tip <= fee_audit::MAX_BANK_HISTORY_HEIGHT, "bank handoff history exceeded workload bound");
                 for at in verifier.authenticated_height().unwrap_or(0) + 1..=tip {
                     let proof = amx::finality_proof(client.client(), at, root.scope).await?;
                     let block = verifier.verify(&proof)?;
@@ -46,39 +124,39 @@ pub(super) fn wait_bank_handoffs(exchange: &amx::Exchange) -> Result<()> {
                         let Executable::Instructions(instructions) = signed.instructions() else {
                             continue;
                         };
-                        if !instructions.iter().any(|instruction| {
-                            instruction
-                                .as_any()
-                                .downcast_ref::<RelayGlobalAmxHandoffV1>()
-                                .is_some()
-                        }) {
+                        let Some(handoff) = instructions.iter().find_map(|instruction| {
+                            instruction.as_any().downcast_ref::<RelayGlobalAmxHandoffV1>()
+                        }) else {
                             continue;
-                        }
+                        };
                         let evidence = amx::proofs::evidence(block.block(), index.try_into()?)?;
                         block
                             .verify_transaction_execution(&root.network.network_id(), &evidence)?;
                         if evidence.output.result().is_ok() {
-                            applied += 1;
+                            ensure!(instructions.len() == 1 && signed.authority() == &authority,
+                                "bank handoff needs its original funded authority and one instruction");
+                            consume_boundary(&mut expected, root.scope.dataspace_id(), handoff)?;
+                            applied.push(amx::CarrierReceipt {
+                                height: at,
+                                hash: signed.hash(),
+                                wire: Hash::new(signed.encode_wire_v1()?),
+                            });
                         }
                     }
                 }
-                if applied >= expected {
+                if expected.is_empty() {
                     break;
                 }
                 ensure!(
                     tokio::time::Instant::now() < deadline,
-                    "bank root {} applied {applied} of {expected} Global epoch handoffs",
-                    root.index
+                    "bank root {} applied {} of {} Global epoch handoffs",
+                    root.index, applied.len(), boundaries.len()
                 );
                 tokio::time::sleep(POLL).await;
             }
-            ensure!(
-                applied == expected,
-                "bank root {} applied {applied} Global epoch handoffs, expected exactly {expected}",
-                root.index
-            );
+            banks.push(applied.try_into().map_err(|_| eyre!("missing bank handoff"))?);
         }
-        Ok(())
+        banks.try_into().map_err(|_| eyre!("missing bank history"))
     })
 }
 

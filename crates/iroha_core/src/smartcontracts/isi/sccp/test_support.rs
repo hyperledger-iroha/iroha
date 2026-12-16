@@ -479,20 +479,59 @@ pub fn populate_every_sccp_map(
     let inbound = SccpTransferPayloadV1::inbound(network, nonce, 1, amount, peer, account).unwrap();
     let id = outbound.message_id(taira.as_bytes()).unwrap();
     let leaf = hashes::transfer_leaf(&id, &revision.destination_word);
+    // Positioned controls precede transaction leaves at this height.
+    let control_nonce = revision.next_control_nonce;
+    revision.next_control_nonce += 1;
+    // A repeated Parliament lift still consumes a nonce and permits the following send.
+    revision.destination_paused = false;
+    let fields = iroha_sccp::v1::control::ControlLeafV1 {
+        route_revision: 1,
+        control_nonce,
+        track: iroha_sccp::v1::control::TRACK_PARLIAMENT,
+        parliament_paused: u8::from(revision.destination_paused),
+        fast_pause_until_ms: 0,
+        certificate_id: word(seed),
+        effect_hash: [5; 32],
+    };
+    let control = iroha_sccp::v1::control::control_leaf(
+        taira.as_bytes(),
+        network,
+        &revision.destination_word,
+        &fields,
+    )
+    .unwrap();
+    block.sccp_control_messages.insert(
+        (network, 1, control_nonce),
+        SccpControlRecordV1 {
+            track: fields.track,
+            parliament_paused: revision.destination_paused,
+            fast_pause_until_ms: fields.fast_pause_until_ms,
+            height,
+            commitment_index: 0,
+            leaf: control,
+            certificate_id: fields.certificate_id,
+            effect_hash: fields.effect_hash,
+        },
+    );
+    block.sccp_block_leaves.insert(
+        (height, 0),
+        SccpLeafRefV1::control(network, 1, control_nonce),
+    );
     block
         .sccp_block_leaves
-        .insert((height, 0), SccpLeafRefV1::transfer(id));
+        .insert((height, 1), SccpLeafRefV1::transfer(id));
+    let root = hashes::node(&control, &leaf);
     let history = block.sccp_history.get_mut();
     let history_index = history.size;
-    let history_leaf = hashes::history_leaf(height, &leaf, 1);
+    let history_leaf = hashes::history_leaf(height, &root, 2);
     history.peaks =
         HistoryAccumulatorV1::appended_peaks(history_index, &history.peaks, &history_leaf).unwrap();
     history.size += 1;
     block.sccp_block_commitments.insert(
         height,
         SccpBlockCommitmentV1 {
-            root: leaf,
-            message_count: 1,
+            root,
+            message_count: 2,
             history_index,
         },
     );
@@ -506,7 +545,7 @@ pub fn populate_every_sccp_map(
             revision: 1,
             nonce,
             height,
-            commitment_index: 0,
+            commitment_index: 1,
             deadline_ms,
             sender,
             amount,
@@ -538,19 +577,6 @@ pub fn populate_every_sccp_map(
     *block.sccp_pause_panel.get_mut() = Some(
         super::pause_record::RetainedSccpPausePanel::admit(&sample_pause_panel(seed), budget)
             .expect("funded panel"),
-    );
-    block.sccp_control_messages.insert(
-        (network, 1, u64::from(seed)),
-        SccpControlRecordV1 {
-            track: 1,
-            parliament_paused: seed.is_multiple_of(2),
-            fast_pause_until_ms: 0,
-            height,
-            commitment_index: 1,
-            leaf: word(seed),
-            certificate_id: word(seed),
-            effect_hash: [5; 32],
-        },
     );
     block
         .sccp_destination_words

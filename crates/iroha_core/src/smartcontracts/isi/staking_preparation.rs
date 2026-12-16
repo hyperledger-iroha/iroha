@@ -43,6 +43,9 @@ fn check_deposit(
     amount: &Quantity,
 ) -> Result<(), Attempt<Error>> {
     ensure_positive_amount(amount, "stake amount")?;
+    if amount.scale() > iroha_primitives::numeric::XOR_QUANTITY_SCALE {
+        return Err(invalid("stake amount exceeds XOR precision").into());
+    }
     let source_balance = balance(world, &context.staker_asset);
     let destination_after = if context.staker_asset == context.escrow_asset {
         source_balance
@@ -71,7 +74,7 @@ fn check_deposit(
 /// # Errors
 /// Defers when the original local read cannot complete. Rejects absent committed
 /// state, malformed bounds, noncanonical custody, unavailable records, insufficient
-/// unreserved deposit funds and stale inputs.
+/// unreserved deposit funds, closed or over-capacity nominations and stale inputs.
 pub fn prepare_public_lane_plan(
     state: &impl StateReadOnly,
     request: PublicLanePreparationRequestV1,
@@ -156,6 +159,7 @@ pub fn prepare_public_lane_plan(
         }
         PublicLanePreparationOperationV1::Bond(intent) => {
             let record = validator_record(world, lane, &intent.validator)?;
+            delegation::ensure_accepts_bonds(record)?;
             let context = stake_context(
                 world,
                 world
@@ -165,6 +169,21 @@ pub fn prepare_public_lane_plan(
                 &intent.staker,
             )?;
             check_deposit(world, lane, &intent.validator, &context, &intent.amount)?;
+            if intent.staker != intent.validator {
+                // The floor applies to the resulting active position. Pending
+                // unbonds count against the cap, but cannot meet the floor.
+                let key = stake_key(lane, &intent.validator, &intent.staker);
+                let bonded = match world.public_lane_stake_shares().get(&key) {
+                    Some(share) => {
+                        ensure_public_lane_stake_share_matches_key(&key, share)?;
+                        quantity_add(&share.bonded, &intent.amount)?
+                    }
+                    None => intent.amount.clone(),
+                };
+                delegation::check_minimum(&bonded, &parameters.min_nomination_bond)?;
+                let terms = delegation::registered_terms(record)?;
+                delegation::check_capacity(world, record, &intent.amount, terms)?;
+            }
             monetary(
                 context.staker_asset,
                 context.escrow_asset,

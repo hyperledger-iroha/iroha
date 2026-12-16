@@ -462,25 +462,24 @@ fn retains_stake(
         })
 }
 
-/// Last original lane creation that can still distinguish two candidate stake lots.
+/// Original lane creations that can still distinguish two candidate stake lots.
 /// A cut at the newest start already holds every proposed lot equally.
-pub(crate) fn last_retained_stake_cut(
+pub(crate) fn retained_stake_cuts(
     world: &impl WorldReadOnly,
     record: &PublicLaneValidatorRecord,
     height: u64,
     parameters: &iroha_data_model::parameter::system::SumeragiNposParameters,
     cuts: std::ops::Range<u64>,
-) -> Option<u64> {
+) -> impl Iterator<Item = u64> {
     world
         .sumeragi_lanes()
         .custody
         .iter()
-        .filter(|obligation| {
+        .filter(move |obligation| {
             cuts.contains(&obligation.created_at)
                 && retains_stake(world, record, obligation, height, Some(parameters))
         })
         .map(|obligation| obligation.created_at)
-        .max()
 }
 
 /// A later incarnation cannot renew a nominator's frozen liability. Earlier

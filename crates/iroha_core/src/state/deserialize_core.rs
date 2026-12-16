@@ -185,12 +185,20 @@ fn validate_staking_versions(
         height: u64,
         field: &str,
     ) -> Result<(), StateRestoreError> {
-        validate_public_lane_stake_reserves_for_restore(cut).map_err(|error| {
-            error.map_rejection(|message| json::Error::InvalidField {
-                field: format!("public_lane_stake_reserves.{field}"),
-                message,
-            })
-        })?;
+        let latest_right =
+            validate_public_lane_stake_reserves_for_restore(cut).map_err(|error| {
+                error.map_rejection(|message| json::Error::InvalidField {
+                    field: format!("public_lane_stake_reserves.{field}"),
+                    message,
+                })
+            })?;
+        if latest_right > height {
+            return Err(json::Error::InvalidField {
+                field: format!("validation_fee_rewards.rights.{field}"),
+                message: format!("reward right at {latest_right} exceeds restored height {height}"),
+            }
+            .into());
+        }
         crate::validation_fee_rewards::validate_service_height_at_cut(cut, height).map_err(
             |error| {
                 error.map_rejection(|error| json::Error::InvalidField {
@@ -210,6 +218,85 @@ fn validate_staking_versions(
     validate(&world.view(), committed_height, "blocks")?;
     let previous = world.try_block_and_revert(execution_budget)?;
     validate(&previous, committed_height.saturating_sub(1), "revert")
+}
+
+#[test]
+fn unclaimed_reward_owner_is_bound_to_both_snapshot_heights() {
+    use iroha_data_model::validation_fee_rewards::{
+        ValidationFeeRewardBeneficiaryAlias, ValidationFeeRewardBeneficiaryRevision,
+        validation_fee_beneficiary_alias_key, validation_fee_beneficiary_revision_key,
+        validation_fee_reward_state_key,
+    };
+
+    let chain = crate::validation_fee::policy_history::tests::archived_revision_fixture();
+    let world = &chain.state().world;
+    let height = chain.height();
+    let binding = crate::validation_fee::retained_payout_custody_binding(&world.view())
+        .unwrap()
+        .unwrap();
+    let owner = iroha_test_samples::ALICE_ID.clone();
+    let alias = ValidationFeeRewardBeneficiaryAlias {
+        account_id: owner.clone(),
+        beneficiary_id: owner.clone(),
+    };
+    let mut revision = ValidationFeeRewardBeneficiaryRevision {
+        beneficiary_id: owner.clone(),
+        revision: 0,
+        account_id: owner.clone(),
+        previous_account_id: None,
+        authorized_at_height: height,
+    };
+    let current = validation_fee_reward_state_key(
+        &binding,
+        &format!(
+            "BeneficiaryCurrent/{}",
+            hex::encode(iroha_crypto::Hash::new(owner.to_string().as_bytes()).as_ref())
+        ),
+    )
+    .unwrap();
+    let historical = validation_fee_beneficiary_revision_key(&binding, &owner, 0).unwrap();
+    let check = || {
+        validate_staking_versions(
+            world,
+            height,
+            world.sccp_committee_generations.allocation_budget(),
+        )
+    };
+    let mut block = world.block();
+    block.smart_contract_state.insert(
+        validation_fee_beneficiary_alias_key(&binding, &owner).unwrap(),
+        norito::to_bytes(&alias).unwrap(),
+    );
+    block
+        .smart_contract_state
+        .insert(current, norito::to_bytes(&0_u64).unwrap());
+    block
+        .smart_contract_state
+        .insert(historical.clone(), norito::to_bytes(&revision).unwrap());
+    block.commit();
+    check().unwrap();
+
+    // A current owner is never in the retirement journal. Restoring the same
+    // authorization on the earlier undo cut must still fail, even without a claim.
+    for (at, expected) in [
+        (height, "validation_fee_rewards.rights.revert"),
+        (height + 1, "validation_fee_rewards.rights.blocks"),
+        (0, "public_lane_stake_reserves.blocks"),
+    ] {
+        revision.authorized_at_height = at;
+        let mut block = world.block();
+        block
+            .smart_contract_state
+            .insert(historical.clone(), norito::to_bytes(&revision).unwrap());
+        block.commit();
+        let error = check().unwrap_err();
+        assert!(
+            matches!(&error, StateRestoreError::Serialization(json::Error::InvalidField {
+                field, ..
+            }) if field == expected),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -1812,18 +1899,15 @@ impl KuraSeed {
             soradns_history_len: take_required(&mut map, "soradns_history_len")?,
         }
         .restore(&mut world)?;
-        take_required_scoped::<sccp_snapshot_state::SnapshotSccpState>(
+        let network_id = restore_sccp_at_height(
             &mut map,
-            sccp_snapshot_state::SCCP_SNAPSHOT_MEMBER,
-        )?
-        .restore(&mut world, &self.execution_budget)?;
+            &mut world,
+            &self.execution_budget,
+            committed_height,
+        )?;
         let canonical_runtime: Cell<SnapshotNexusRuntime> =
             take_required(&mut map, "nexus_runtime")?;
         let snapshot_nexus_runtime = canonical_runtime.view().get().clone();
-        let network_id: NetworkId = take_required(&mut map, "network_id")?;
-        // The SCCP envelope cannot authenticate message IDs without the enclosing
-        // network identity. Check both cuts while World is still private.
-        sccp_snapshot_state::transfers::validate(&mut world, &network_id)?;
         // Committee progress of this World and of its predecessor is checked against the
         // same certified walk as the native tip. Revert the original World rather than
         // reconstructing H-1 from the current lane policy. A no-op Cell legitimately has no
@@ -2464,6 +2548,53 @@ fn restore_snapshot_nexus_owner_policy(
     nexus.autoscale.enabled = policy.autoscale_enabled;
     Ok(())
 }
+/// Bind messages, block commitments and peaks to the enclosing network
+/// and chain tip while both World images are private.
+fn restore_sccp_at_height(
+    map: &mut SnapshotJsonMap<'_>,
+    world: &mut World,
+    budget: &iroha_allocation::AllocationBudget,
+    height: u64,
+) -> Result<NetworkId, StateRestoreError> {
+    let network_id: NetworkId = take_required(map, "network_id")?;
+    take_required_scoped::<sccp_snapshot_state::SnapshotSccpState>(
+        map,
+        sccp_snapshot_state::SCCP_SNAPSHOT_MEMBER,
+    )?
+    .restore(world, budget, &network_id)?;
+    sccp_snapshot_state::transfers::validate(world, &network_id, height)?;
+    sccp_snapshot_state::history::validate(world, height)?;
+    Ok(network_id)
+}
+
+/// Decode the governed tables and their separate SCCP envelope together at
+/// the fixture's execution height. This grants no State or native tip.
+#[cfg(test)]
+pub(crate) fn decode_sccp_projection_for_testing(
+    input: &str,
+    height: u64,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<World, StateRestoreError> {
+    let mut map = SnapshotJsonMap::parse_admitted(input, "state", STATE_SNAPSHOT_FIELDS, budget)?;
+    map.require_source_order(STATE_SNAPSHOT_FIELDS, "state")?;
+    let mut fields = map
+        .remove("world")
+        .ok_or_else(|| json::Error::missing_field("world"))?
+        .into_object("world", canonical_world_field_order(), budget)?;
+    fields.omit_uninstalled_world_members()?;
+    fields.require_source_order(canonical_world_field_order(), "world")?;
+    let ivm = IVM::try_new(0).map_err(StateRestoreError::VmInitialization)?;
+    let seed = IvmSeed {
+        ivm: &ivm,
+        _marker: PhantomData,
+    };
+    let chain_id: ChainId = take_required(&mut map, "chain_id")?;
+    let mut world = parse_world_for_chain(budget, fields, &seed, Some(&chain_id))?;
+    restore_sccp_at_height(&mut map, &mut world, budget, height)?;
+    validate_sccp_policy_versions(&world, budget)?;
+    Ok(world)
+}
+
 /// Decode typed World and external lane projection fields against an independently
 /// supplied reference prefix. This test-only component validator grants no State,
 /// authenticated native tip, committed root or snapshot restoration authority.

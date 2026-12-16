@@ -21997,6 +21997,126 @@
         ]
       },
       {
+        "reason": "Kura compares a generic record WIDTH. The import scan also finds the two development-only FASTPQ key gadget widths. These expressions locate the byte lanes, limbs and bit selectors within fixed 42-column order and 37-column bit traces.",
+        "files": [
+          {
+            "path": "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs",
+            "symbols": [
+              "LANE_WIDTH",
+              "SHARED_WIDTH",
+              "ORDER_PREFIX",
+              "ORDER_GAP",
+              "ORDER_PRIVATE",
+              "ORDER_LEFT_LIMB",
+              "ORDER_RIGHT_LIMB",
+              "WIDTH",
+              "ENCODED_BITS_PER_BYTE",
+              "BIT_LIMB",
+              "BIT_SELECT",
+              "BIT_VALUE"
+            ],
+            "exprs": {
+              "LANE_WIDTH": "11",
+              "SHARED_WIDTH": "6",
+              "ORDER_PREFIX": "2 * LANE_WIDTH",
+              "ORDER_GAP": "ORDER_PREFIX + 2",
+              "ORDER_PRIVATE": "ORDER_GAP + 8",
+              "ORDER_LEFT_LIMB": "ORDER_PRIVATE + SHARED_WIDTH",
+              "ORDER_RIGHT_LIMB": "ORDER_LEFT_LIMB + 2",
+              "WIDTH": "ORDER_RIGHT_LIMB + 2 | BIT_VALUE + ENCODED_BITS_PER_BYTE",
+              "ENCODED_BITS_PER_BYTE": "9",
+              "BIT_LIMB": "LANE_WIDTH + SHARED_WIDTH",
+              "BIT_SELECT": "BIT_LIMB + 2",
+              "BIT_VALUE": "BIT_SELECT + ENCODED_BITS_PER_BYTE"
+            },
+            "term_of": {
+              "LANE_WIDTH": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: BIT_LIMB",
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: ORDER_PREFIX"
+              ],
+              "SHARED_WIDTH": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: BIT_LIMB",
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: ORDER_LEFT_LIMB"
+              ],
+              "ORDER_PREFIX": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: ORDER_GAP"
+              ],
+              "ORDER_GAP": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: ORDER_PRIVATE"
+              ],
+              "ORDER_PRIVATE": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: ORDER_LEFT_LIMB"
+              ],
+              "ORDER_LEFT_LIMB": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: ORDER_RIGHT_LIMB"
+              ],
+              "ORDER_RIGHT_LIMB": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: WIDTH"
+              ],
+              "ENCODED_BITS_PER_BYTE": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: BIT_VALUE",
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: WIDTH"
+              ],
+              "BIT_LIMB": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: BIT_SELECT"
+              ],
+              "BIT_SELECT": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: BIT_VALUE"
+              ],
+              "BIT_VALUE": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs: WIDTH"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Fixed permutation state widths in field elements. The FASTPQ Poseidon2 and Rescue prototypes use twelve elements and the native Pasta Poseidon permutation uses three. The shared name WIDTH is unrelated to Kura record framing.",
+        "files": [
+          {
+            "path": "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "12"
+            }
+          },
+          {
+            "path": "crates/fastpq_prover/src/state_commitment_prototypes/rescue.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "12"
+            }
+          },
+          {
+            "path": "crates/iroha_pasta/src/poseidon/mod.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "3"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The Algebraic15 range gate uses nine advice columns for one input and eight digits. WIDTH describes a fixed circuit row, independent of Kura record size and proof admission.",
+        "files": [
+          {
+            "path": "crates/iroha_plonk_gadgets/src/range/algebraic15.rs",
+            "symbols": [
+              "WIDTH"
+            ],
+            "exprs": {
+              "WIDTH": "9"
+            }
+          }
+        ]
+      },
+      {
         "path": "crates/fastpq_prover/src/keccak_batch.rs",
         "reason": "The import scan also finds this homonym of Torii's RAM-LFE request limit. It sizes a single internal SHA3 continuation job and its device staging allocation. It sets no transaction, proof or request size.",
         "symbols": [

@@ -7,19 +7,46 @@ fn invalid(message: &'static str) -> Error {
     Error::InvariantViolation(message.into())
 }
 
-/// Capture the validator's signed capacity, including any principal still at risk.
+pub(super) fn ensure_accepts_bonds(validator: &PublicLaneValidatorRecord) -> Result<(), Error> {
+    if matches!(
+        validator.status,
+        PublicLaneValidatorStatus::PendingActivation(_) | PublicLaneValidatorStatus::Active
+    ) {
+        Ok(())
+    } else {
+        Err(invalid("validator status does not accept new stake"))
+    }
+}
+
+pub(super) fn registered_terms(
+    validator: &PublicLaneValidatorRecord,
+) -> Result<DelegationTerms, Error> {
+    DelegationTerms::read(&validator.metadata)
+        .map_err(invalid)?
+        .ok_or_else(|| invalid("validator has not opted into delegation"))
+}
+
+/// Execution requires the nominator's own signature over the registered terms.
 pub(super) fn admit(
     world: &impl WorldReadOnly,
     validator: &PublicLaneValidatorRecord,
     amount: &Quantity,
     consent: &Metadata,
 ) -> Result<(), Attempt<Error>> {
-    let terms = DelegationTerms::read(&validator.metadata)
-        .map_err(invalid)?
-        .ok_or_else(|| invalid("validator has not opted into delegation"))?;
+    let terms = registered_terms(validator)?;
     if DelegationTerms::read(consent).map_err(invalid)? != Some(terms) {
         return Err(invalid("nomination must sign the validator's exact delegation terms").into());
     }
+    check_capacity(world, validator, amount, terms)
+}
+
+/// Pending nominations consume capacity until the funds leave custody.
+pub(super) fn check_capacity(
+    world: &impl WorldReadOnly,
+    validator: &PublicLaneValidatorRecord,
+    amount: &Quantity,
+    terms: DelegationTerms,
+) -> Result<(), Attempt<Error>> {
     let key = (validator.lane_id, validator.validator.clone());
     let (_, custody) = world
         .public_lane_stake_custody()
@@ -74,13 +101,17 @@ pub(super) fn check_floor(
     state: &mut StateTransaction<'_, '_>,
     bonded: &Quantity,
 ) -> Result<(), Error> {
-    if !bonded.is_zero() {
-        let policy = admission_policy(state)?;
-        if bonded < &policy.min_nomination_bond {
-            return Err(invalid(
-                "remaining delegation is below the minimum nomination bond",
-            ));
-        }
+    if bonded.is_zero() {
+        return Ok(());
+    }
+    check_minimum(bonded, &admission_policy(state)?.min_nomination_bond)
+}
+
+pub(super) fn check_minimum(bonded: &Quantity, minimum: &Quantity) -> Result<(), Error> {
+    if bonded < minimum {
+        return Err(invalid(
+            "remaining delegation is below the minimum nomination bond",
+        ));
     }
     Ok(())
 }
@@ -138,9 +169,9 @@ pub(super) fn deposit(
     share.add_bonded_lot(first, amount).map_err(invalid)
 }
 
-/// Only an assignment in `[oldest, newest)` can distinguish the mature lots.
-/// Leave every such assignment's eligible prefix untouched and merge only
-/// the suffix above the final cut. Never merge a still-native-liable deposit.
+/// A cut in `[a, b)` separates adjacent mature starts a and b. Merge the
+/// newest run of two or more starts with no such separation. This preserves
+/// the principal at every outstanding cut, even if the newest start is pinned.
 fn compact_mature_lots(
     state: &mut StateTransaction<'_, '_>,
     validator: &PublicLaneValidatorRecord,
@@ -150,40 +181,58 @@ fn compact_mature_lots(
 ) -> Result<(), Error> {
     use crate::smartcontracts::isi::sccp::{eligibility::TransactionParent, liability};
 
-    let mut mature = share.lots.range(..=through).rev();
-    let (Some((&newest, _)), Some((&penultimate, _))) = (mature.next(), mature.next()) else {
+    let mut starts = [0_u64; PublicLaneStakeShare::MAX_LOTS];
+    let mut count = 0;
+    for (&start, _) in share.lots.range(..=through) {
+        *starts
+            .get_mut(count)
+            .ok_or_else(|| invalid("stake exceeds maximum historical lot capacity"))? = start;
+        count += 1;
+    }
+    let starts = &starts[..count];
+    let &[oldest, .., newest] = starts else {
         return Ok(());
     };
-    let (&oldest, _) = share
-        .lots
-        .first_key_value()
-        .ok_or_else(|| invalid("missing stake lots"))?;
-    let mut first = crate::sumeragi::lanes::custody::last_retained_stake_cut(
+    // Each assignment protects the gap immediately before the first later
+    // start. Several assignments may protect the same gap in either order.
+    let mut protected = [false; PublicLaneStakeShare::MAX_LOTS];
+    let mut available = count - 1;
+    let mut protect = |cut| {
+        let right = starts.partition_point(|&start| start <= cut);
+        if !protected[right] {
+            protected[right] = true;
+            available -= 1;
+        }
+        available == 0
+    };
+    if crate::sumeragi::lanes::custody::retained_stake_cuts(
         &state.world,
         validator,
         state.block_height(),
         parameters,
         oldest..newest,
     )
-    .map_or(oldest, |cut| cut + 1);
-    if first > penultimate {
+    .any(&mut protect)
+    {
         return Ok(());
     }
-    // All cuts are strictly below newest, so advancing one height is exact.
     let scan = liability::scan_stake_cuts(
         TransactionParent(&state.world),
         &*state.world,
         validator,
-        first..=newest - 1,
+        oldest..=newest - 1,
         state.world.sccp_forgery_offences.allocation_budget(),
-        |cut| {
-            first = first.max(cut + 1);
-            first > penultimate
-        },
+        protect,
     );
     if matches!(scan, Ok(Some(_))) {
         return Ok(());
     }
     retain_sccp_release_result(state, scan)?;
-    share.coalesce_bonded_lots(first..=newest).map_err(invalid)
+    let Some(last) = (1..count).rfind(|&i| !protected[i]) else {
+        return Ok(());
+    };
+    let first = (1..last).rfind(|&i| protected[i]).unwrap_or(0);
+    share
+        .coalesce_bonded_lots(starts[first]..=starts[last])
+        .map_err(invalid)
 }

@@ -2204,14 +2204,7 @@ impl Execute for BondPublicLaneStake {
             .cloned()
             .ok_or_else(|| Error::InvariantViolation("validator not registered".into()))?;
         ensure_public_lane_validator_record_matches_key(&validator_key, &validator_record)?;
-        if !matches!(
-            validator_record.status,
-            PublicLaneValidatorStatus::PendingActivation(_) | PublicLaneValidatorStatus::Active
-        ) {
-            return Err(Error::InvariantViolation(
-                "validator status does not accept new stake".into(),
-            ));
-        }
+        delegation::ensure_accepts_bonds(&validator_record)?;
         let amount = self.amount.clone();
         let available = state_transaction
             .world

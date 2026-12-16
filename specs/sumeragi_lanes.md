@@ -674,7 +674,11 @@ ancestor across all frame reads and local refusals. Each frame opens through tho
 descriptors; a late namespace refusal keeps the exact completed funded body and CommitQC for
 same-owner retry, and completed evidence rejoins the directory before attribution. Independent
 inspection and evidence readers hold a shared lock on the first immutable frame throughout
-the read. Store readers retain the original writer lock, including delayed body reads.
+the read. A single-frame inspection checks the original file identity through the
+last byte. A retry decoding or authenticating frame one keeps its funded bytes,
+locked descriptor, original directory and schedule even if that file is renamed.
+Higher frames still recheck the independent frame-one anchor. Store readers retain
+the original writer lock, including delayed body reads.
 
 An authenticated Global validator can miss an entire public incarnation while offline.
 After retirement, a peer still applying a Global carrier may need its first lane
@@ -688,7 +692,10 @@ Neither a physical file nor a data space catalog entry establishes authority.
 Each lookup retains a single funded archive scan across local refusals. It
 processes one Global carrier per turn and rejoins the verified tip of its
 original prefix to the committed journal. Later appends can proceed during
-that scan. Only an authenticated retirement and positive merged frontier
+that scan. If Kura reports a missing carrier while its recent cache grows,
+the reader retries the same index with the original scan. A stable absence
+fails. The cache length cannot authorize a response or extend the captured
+prefix. Only an authenticated retirement and positive merged frontier
 qualify. The worker refreshes the reader set on publication and checks it
 again after preparing each row, immediately before sending or retrying.
 It releases an idle reader’s cached schedule after five seconds. The
@@ -775,6 +782,18 @@ The node retains one admission FIFO. Each lane worker scans it independently and
 its partition from committed routing at selection time. A worker checks its exact incarnation
 before selecting work. A replacement at the same lane ID cannot borrow the original worker's
 lease. Admission, gossip limits, charges and expiry remain per node.
+
+Gossip keeps one FIFO position per scheduled admission. Duplicate notifications
+keep the first position, so work deferred by a frame limit stays ahead of resends
+from the same batch. Removing an admission releases its position
+under the same index lock. A delayed admission notification cannot schedule a
+later admission of the same hash. Each poll samples at most one maximum
+gossip message of admission identities before resolving any routes. A
+concurrent retry cannot fill a different admission's retired position.
+Temporarily unroutable admissions move to the tail, so the next poll can
+reach the remaining work without retaining the lifecycle view across polls.
+Each send still checks the resident identity, committed route and destination
+authority.
 
 Each pass covers only admissions present when it starts. An entirely ineligible window with
 more entries schedules the same worker's bounded retry, without advancing another builder's
@@ -934,7 +953,17 @@ Done (`crates/iroha_core/src/sumeragi/lanes/`, `crates/iroha_data_model/src/sume
 Current-source qualification remains open for paid disjoint recovery, O9 isolation under
 saturation, elastic drain and recreation across restarts, replay after physical release,
 and the five matched pairs in `scripts/sumeragi_scaling_gate.py`. The ignored real-peer soak
-exercises lifecycle transitions separately from its timed workload.
+exercises lifecycle transitions separately from its timed workload. At each
+agreement check the authorized fixture reader streams each peer's Global
+blocks from the pinned genesis through the common applied tip. It checks
+the height and parent of every header, compares block hashes and live lane
+records, and requires the tip to remain applied and committed during the read.
+The regular four-validator lifecycle test uses the same drain and recreation
+checks with a short signed closing interval. It restarts one validator during
+closing, another after retirement and a third after the replacement merges.
+All four must still return the original transaction at its original applied
+height without any further submissions. This test does not qualify the timed
+workload or its latency and liveness bounds.
 
 The disjoint fixture checks the execution context at each original paid input's
 canonical index, the merged suffix, the fee receipt and both payer balances.

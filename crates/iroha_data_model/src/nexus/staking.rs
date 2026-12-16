@@ -1,10 +1,13 @@
 //! Public lane staking records and reward metadata.
-use crate::{account::AccountId, asset::AssetId};
+use crate::{
+    account::AccountId,
+    asset::{AssetBalanceScope, AssetId},
+};
 use iroha_crypto::Hash;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::topology::LaneId;
-use iroha_primitives::numeric::Quantity;
+use iroha_primitives::numeric::{Quantity, XOR_QUANTITY_SCALE};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 use std::collections::BTreeMap;
@@ -186,11 +189,11 @@ pub struct PublicLaneMonetaryPlanV1 {
     pub network_scope: PublicLaneMonetaryScopeV1,
     /// Last block height at which this plan may execute, inclusive.
     pub valid_until_height: u64,
-    /// Exact source asset, including its dataspace scope.
+    /// Exact global XOR balance debited by this operation.
     pub source_asset: AssetId,
-    /// Exact destination asset, including its dataspace scope.
+    /// Exact global XOR balance credited by this operation.
     pub destination_asset: AssetId,
-    /// Exact quantity moved and added to or removed from protocol custody.
+    /// Exact XOR moved into or out of custody, in whole multiples of 10⁻⁹ XOR.
     pub amount: Quantity,
     /// Exact operation and retained state being authorized.
     pub precondition: PublicLaneMonetaryPreconditionV1,
@@ -220,13 +223,16 @@ impl PublicLaneMonetaryPlanV1 {
         }
     }
 
-    /// Check state-independent invariants before collecting signed monetary effects.
+    /// Require global balances of one definition before signing. Core checks
+    /// the definition against the network's committed XOR identity.
     #[must_use]
     pub fn has_canonical_shape(&self) -> bool {
         self.valid_until_height > 0
             && !self.amount.is_zero()
+            && self.amount.scale() <= XOR_QUANTITY_SCALE
             && self.source_asset.definition() == self.destination_asset.definition()
-            && self.source_asset.scope() == self.destination_asset.scope()
+            && self.source_asset.scope() == &AssetBalanceScope::Global
+            && self.destination_asset.scope() == &AssetBalanceScope::Global
             && match &self.precondition {
                 PublicLaneMonetaryPreconditionV1::Registration(value) => {
                     value.activation_height > 0
@@ -280,6 +286,7 @@ impl PublicLaneFeeRewardClaimV1 {
     pub fn has_canonical_shape(&self, recipient: &AccountId) -> bool {
         self.lifecycle_seal != [0; 32]
             && !self.amount.is_zero()
+            && self.amount.scale() <= XOR_QUANTITY_SCALE
             && self.source_asset
                 == AssetId::new(
                     self.source_asset.definition().clone(),

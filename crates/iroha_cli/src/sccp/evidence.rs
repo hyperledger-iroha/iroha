@@ -48,7 +48,7 @@ pub struct SubmitArgs {
     /// Independently selected genesis and complete certified World cut.
     #[command(flatten)]
     origin: origin::OriginArgs,
-    /// Norito JSON output of evidence build or monitor.
+    /// One evidence build result or one object from a monitor report's candidates array (Norito JSON, at most 32 KiB).
     #[arg(long)]
     candidate: PathBuf,
     /// Durable operation selection; defaults to the deterministic evidence id.

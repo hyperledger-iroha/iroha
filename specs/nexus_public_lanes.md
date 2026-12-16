@@ -53,11 +53,11 @@ escrow and scope until discharged. Node configuration cannot supply monetary ter
 | `total_stake: Quantity` | Self stake + approved delegations. |
 | `self_stake: Quantity` | Stake provided by the validator. |
 | `metadata: Metadata` | Signed nomination terms and descriptive information. Omit both reserved keys for self-only staking. |
-| `status: PublicLaneValidatorStatus` | Lifecycle (pending/active/exiting/exited/slashed). The `PendingActivation` payload encodes the exact activation height. |
+| `status: PublicLaneValidatorStatus` | Lifecycle (pending, active, awaiting readiness, exiting, exited or slashed). The `PendingActivation` payload encodes the exact activation height. |
 | `activation_height: u64` | Inclusive first height at which the validator may be elected; it is fixed when activation is scheduled. |
 | `deactivation_height: Option<u64>` | Exclusive first height no longer covered by the validator binding; `None` denotes an open tenure. |
 
-Stake and signed monetary amounts use `Quantity`, the canonical nominal non-negative decimal type. Funded reward accounting uses checked integer XOR minor units and retains complete `Quantity` stake weights. Signed `Numeric` values are reserved for genuine rates, ratios, and deltas and enter staking calculations only through explicit arithmetic boundaries.
+Stake and signed monetary amounts use `Quantity`, the canonical nominal non-negative decimal type. Deposits and signed staking and reward payments require positive whole multiples of 10⁻⁹ XOR. Both monetary legs use global balances of the same asset definition. Core checks that definition against committed network XOR. Funded reward accounting uses checked integer XOR minor units and retains complete `Quantity` stake weights. Signed `Numeric` values are reserved for genuine rates, ratios, and deltas and enter staking calculations only through explicit arithmetic boundaries.
 
 `PublicLaneValidatorStatus` enumerates lifecycle phases:
 
@@ -98,8 +98,11 @@ Delegators (and validators topping up their own bond) are modelled via
   Registration starts at activation. A top-up starts at the later of the next
   root height and activation, with initial genesis deposits effective at genesis.
   The oldest lots move into each withdrawal. Each position and each withdrawal
-  retains at most 64 starts. Coalescing requires expired liability and no
-  outstanding lane or SCCP fence that could distinguish the starts.
+  retains at most 64 starts. At capacity, a deposit can merge the newest
+  contiguous group of two or more mature starts that no retained lane or SCCP
+  assignment distinguishes. The group moves to its last start. An assignment
+  that separates the two most recent starts still permits an earlier safe merge.
+  If every mature gap is protected, a deposit requiring a new start fails.
 - `pending_unbonds: BTreeMap<Hash, PublicLaneUnbonding>` — pending withdrawals keyed by a
   client-supplied `request_id`.
 - `metadata` includes the nominator’s acceptance of the registered terms.
@@ -347,17 +350,16 @@ requires the outstanding epoch-transition protocol.
 
 ### 2.2 `RebindPublicLaneValidatorPeer`
 
-Repairs the authoritative `validator -> peer_id` binding before a stake-elected
-validator first becomes eligible to vote.
+Repairs a pending `validator -> peer_id` binding or renews a global validator's
+readiness after a missed proof.
 
 Validation rules:
 
 - Authority MUST be the `validator` account itself.
 - An identity-changing rebind at non-genesis execution height `h` is allowed
   only while the validator is `PendingActivation` and before the pre-state
-  freeze: `h + 1 < activation_height`. `Active`, `Exiting`, `Exited`, and
-  `Slashed` records reject it so evidence always resolves against one immutable
-  voting tenure.
+  freeze: `h + 1 < activation_height`. After this point the peer identity stays
+  fixed so evidence resolves against one voting tenure.
 - Every rebind MUST carry a replacement-peer signature bound to the exact
   network, validator, lane, activation height, previous peer, and replacement
   peer. This includes a same-peer idempotent request; account or peer-management
@@ -365,16 +367,16 @@ Validation rules:
   replacement `peer_id` MUST also satisfy the registration checks (registered
   peer, an unbounded lane-appropriate consensus key live at the scheduled
   activation height, and no duplicate retained lane binding).
-- `peer_signature` is an explicit optional field in the canonical instruction
-  layout. When present it signs `PublicLanePeerBindingAuthorization`: protocol
-  domain `iroha.staking.public_lane_peer_binding.v1`, genesis-derived network,
-  lane, validator, replacement peer, stored activation height, and stored
-  previous peer. This prevents consent replay across pending tenures or bindings.
-  An absent signature is permitted only for the validator account's own
-  signatory, an exact peer-management authority, or genesis bootstrap.
+- The required `peer_signature` signs `PublicLanePeerBindingAuthorization`.
+  Ordinary binding uses the domain `iroha.staking.public_lane_peer_binding.v1`.
+  Renewing `AwaitingReadiness(epoch)` requires the same peer and the domain
+  `iroha.staking.renew_readiness.v1:<cutoff_hash>`. Core derives the hash from
+  the certified cancellation block. Earlier consent cannot renew a later attempt.
 - Lane-0 replacements require current membership for the current tenure;
   new global peers enter through a certified epoch transition.
-- Rebinding to the already-bound `peer_id` succeeds idempotently.
+- A valid same-peer renewal changes `AwaitingReadiness` to `Active` for future
+  elections. It preserves the cancelled outcome, tenure and custody. Other
+  valid same-peer requests leave the record unchanged.
 
 ### 2.3 `BondPublicLaneStake`
 
@@ -394,6 +396,11 @@ bond or withdrawal must meet `min_nomination_bond`. A full exit remains possible
 after a penalty or a floor increase.
 New stake is accepted only for `PendingActivation` and `Active` validators;
 terminal or exiting records cannot reacquire custody.
+Preparation checks the observed status and, for third-party bonds, the
+registered terms, resulting active balance and capacity including pending
+withdrawals. A top-up can be smaller than the floor when the resulting active
+balance meets it. Preparation reserves no capacity. Execution independently
+checks admission and requires the staker to sign the exact terms.
 
 ### 2.4 `SchedulePublicLaneUnbond`
 
@@ -526,9 +533,11 @@ account migration and entity deletion preserve these obligations.
     roster, quorum, and protected namespaces. Add `--only-missing
     --fail-on-sealed` in rollout gates to reject a required lane-governance
     manifest that remains sealed.
-  - The staking CLI requires `--peer-id` on validator registration and exposes
-    `staking rebind --lane-id <id> --validator <i105-account-id> --peer-id <peer-id>`
-    to repair stake-elected validator peer bindings in place.
+  - The staking CLI requires `--peer-id` on validator registration.
+    `staking rebind` requires `--lane-id`, `--validator`, `--network-id`,
+    `--activation-height`, `--previous-peer-id`, `--peer-id` and
+    `--peer-private-key-file`. For readiness renewal on lane 0 supply the same
+    peer in both fields and add `--readiness-cutoff-hash`.
   - `iroha_cli app nexus public-lane validators --lane <id> [--summary]`
     surfaces lifecycle/tenure markers (pending target height,
     `activation_height`, exclusive `deactivation_height`, exit release, slash

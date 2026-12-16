@@ -420,7 +420,7 @@ impl Pin<'_> {
                 &guard.alias_name,
                 base_id.as_bytes(),
             )?;
-            persistence::persist_da_pin_intent(
+            persistence::store_da_pin_intent(
                 spool_dir,
                 self.verified,
                 self.verified.commitment_digest(),

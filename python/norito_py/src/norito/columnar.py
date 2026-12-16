@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar, Union
+from struct import Struct
+from typing import TypeVar
 
 from . import aos
 from .heuristics import (
@@ -20,6 +22,7 @@ from .varint import append_varint, decode_varint
 
 DESC_U64_STR_BOOL = 0x13
 DESC_U64_DELTA_STR_BOOL = 0x53
+DESC_U64_DICT_STR_BOOL = 0x93
 # Optional column descriptors.
 DESC_U64_OPTSTR_BOOL = 0x1B
 DESC_U64_DELTA_OPTSTR_BOOL = 0x5B
@@ -37,6 +40,22 @@ DESC_U64_ENUM_BOOL_DICT = 0xE1
 DESC_U64_DELTA_ENUM_BOOL_DICT = 0xE3
 DESC_U64_ENUM_BOOL_DICT_CODEDELTA = 0xE5
 DESC_U64_DELTA_ENUM_BOOL_DICT_CODEDELTA = 0xE7
+
+# Enum descriptors use a separate ID delta bit.
+_ID_DELTA = 0x40
+_NAME_DICTIONARY = 0x80
+_ENUM_ID_DELTA = 0x02
+_ENUM_CODE_DELTA = 0x04
+_ENUM_DESCRIPTORS = (
+    DESC_U64_ENUM_BOOL,
+    DESC_U64_DELTA_ENUM_BOOL,
+    DESC_U64_ENUM_BOOL_CODEDELTA,
+    DESC_U64_DELTA_ENUM_BOOL_CODEDELTA,
+    DESC_U64_ENUM_BOOL_DICT,
+    DESC_U64_DELTA_ENUM_BOOL_DICT,
+    DESC_U64_ENUM_BOOL_DICT_CODEDELTA,
+    DESC_U64_DELTA_ENUM_BOOL_DICT_CODEDELTA,
+)
 
 TAG_ENUM_NAME = 0
 TAG_ENUM_CODE = 1
@@ -56,164 +75,149 @@ class EnumCode:
     value: int
 
 
-EnumValue = Union[EnumName, EnumCode, str, int, Tuple[str, Union[str, int]]]
-DESC_U64_DICT_STR_BOOL = 0x93
+EnumValue = EnumName | EnumCode | str | int | tuple[str, str | int]
 
 ADAPTIVE_TAG_AOS = 0x00
 ADAPTIVE_TAG_NCB = 0x01
 
 
-def encode_ncb_u64_str_bool(rows: Sequence[Tuple[int, str, bool]]) -> bytes:
+def encode_ncb_u64_str_bool(rows: Sequence[tuple[int, str, bool]]) -> bytes:
     dictionary = None
     if COMBO_ENABLE_NAME_DICT:
-        dictionary = _name_dictionary(name for _, name, _ in rows)
+        dictionary = _name_dictionary((name for _, name, _ in rows), len(rows))
     # The string dictionary descriptor always uses fixed-width IDs.
     if dictionary is not None:
         buf = _start_block(rows, DESC_U64_DICT_STR_BOOL, False)
     else:
-        delta = _field_id_delta(rows)
-        buf = _start_block(rows, DESC_U64_DELTA_STR_BOOL if delta else DESC_U64_STR_BOOL, delta)
+        buf = _start_block(rows, DESC_U64_STR_BOOL, _field_id_delta(rows))
     _write_names(buf, len(rows), (name for _, name, _ in rows), dictionary)
     return _finish_block(buf, rows)
 
 
-def encode_rows_u64_str_bool_adaptive(rows: Sequence[Tuple[int, str, bool]]) -> bytes:
+def encode_rows_u64_str_bool_adaptive(rows: Sequence[tuple[int, str, bool]]) -> bytes:
     return _encode_adaptive(rows, aos.encode_rows_u64_str_bool, encode_ncb_u64_str_bool)
 
 
-def decode_rows_u64_str_bool_adaptive(payload: bytes) -> List[Tuple[int, str, bool]]:
+def decode_rows_u64_str_bool_adaptive(payload: bytes) -> list[tuple[int, str, bool]]:
     return _decode_adaptive(payload, aos.decode_rows_u64_str_bool, decode_ncb_u64_str_bool)
 
 
-def encode_ncb_u64_optstr_bool(
-    rows: Sequence[Tuple[int, Optional[str], bool]],
-) -> bytes:
-    buf, count = _start_optional_block(rows, DESC_U64_OPTSTR_BOOL, DESC_U64_DELTA_OPTSTR_BOOL)
+def decode_ncb_u64_str_bool(data: bytes) -> list[tuple[int, str, bool]]:
+    block = _BlockReader(data, DESC_U64_STR_BOOL, DESC_U64_DELTA_STR_BOOL, DESC_U64_DICT_STR_BOOL)
+    return block.rows(block.names(block.count))
+
+
+def encode_ncb_u64_optstr_bool(rows: Sequence[tuple[int, str | None, bool]]) -> bytes:
+    buf, count = _start_optional_block(rows, DESC_U64_OPTSTR_BOOL)
     fields = (value.encode("utf-8") for _, value, _ in rows if value is not None)
     _write_offset_fields(buf, count, fields)
     return _finish_block(buf, rows)
 
 
-def encode_rows_u64_optstr_bool_adaptive(
-    rows: Sequence[Tuple[int, Optional[str], bool]],
-) -> bytes:
+def encode_rows_u64_optstr_bool_adaptive(rows: Sequence[tuple[int, str | None, bool]]) -> bytes:
     return _encode_adaptive(rows, aos.encode_rows_u64_optstr_bool, encode_ncb_u64_optstr_bool)
 
 
-def decode_rows_u64_optstr_bool_adaptive(
-    payload: bytes,
-) -> List[Tuple[int, Optional[str], bool]]:
+def decode_rows_u64_optstr_bool_adaptive(payload: bytes) -> list[tuple[int, str | None, bool]]:
     return _decode_adaptive(payload, aos.decode_rows_u64_optstr_bool, decode_ncb_u64_optstr_bool)
 
 
-def decode_ncb_u64_optstr_bool(
-    data: bytes,
-) -> List[Tuple[int, Optional[str], bool]]:
-    if len(data) < 5:
-        raise ValueError("NCB optstr payload too short")
-    n = int.from_bytes(data[:4], "little")
-    desc = data[4]
-    if desc not in (DESC_U64_OPTSTR_BOOL, DESC_U64_DELTA_OPTSTR_BOOL):
-        raise ValueError(f"Unsupported optstr descriptor 0x{desc:02x}")
-    ids, offset = _decode_ids(data, n, desc == DESC_U64_DELTA_OPTSTR_BOOL)
-    values, offset = _decode_opt_str_column(data, offset, n)
-    flags = _decode_flags(data, offset, n)
-    return list(zip(ids, values, flags, strict=True))
+def decode_ncb_u64_optstr_bool(data: bytes) -> list[tuple[int, str | None, bool]]:
+    block = _BlockReader(data, DESC_U64_OPTSTR_BOOL, DESC_U64_DELTA_OPTSTR_BOOL)
+    return block.optional_rows(lambda n: block.fields(n, _utf8))
 
 
-def encode_ncb_u64_optu32_bool(
-    rows: Sequence[Tuple[int, Optional[int], bool]],
-) -> bytes:
-    buf, _ = _start_optional_block(rows, DESC_U64_OPTU32_BOOL, DESC_U64_DELTA_OPTU32_BOOL)
+def encode_ncb_u64_optu32_bool(rows: Sequence[tuple[int, int | None, bool]]) -> bytes:
+    buf, _ = _start_optional_block(rows, DESC_U64_OPTU32_BOOL)
     for _, value, _ in rows:
         if value is not None:
             _write_u32(buf, value)
     return _finish_block(buf, rows)
 
 
-def encode_rows_u64_optu32_bool_adaptive(
-    rows: Sequence[Tuple[int, Optional[int], bool]],
-) -> bytes:
+def encode_rows_u64_optu32_bool_adaptive(rows: Sequence[tuple[int, int | None, bool]]) -> bytes:
     return _encode_adaptive(rows, aos.encode_rows_u64_optu32_bool, encode_ncb_u64_optu32_bool)
 
 
-def decode_rows_u64_optu32_bool_adaptive(
-    payload: bytes,
-) -> List[Tuple[int, Optional[int], bool]]:
+def decode_rows_u64_optu32_bool_adaptive(payload: bytes) -> list[tuple[int, int | None, bool]]:
     return _decode_adaptive(payload, aos.decode_rows_u64_optu32_bool, decode_ncb_u64_optu32_bool)
 
 
-def decode_ncb_u64_optu32_bool(
-    data: bytes,
-) -> List[Tuple[int, Optional[int], bool]]:
-    if len(data) < 5:
-        raise ValueError("NCB optu32 payload too short")
-    n = int.from_bytes(data[:4], "little")
-    desc = data[4]
-    if desc not in (DESC_U64_OPTU32_BOOL, DESC_U64_DELTA_OPTU32_BOOL):
-        raise ValueError(f"Unsupported optu32 descriptor 0x{desc:02x}")
-    ids, offset = _decode_ids(data, n, desc == DESC_U64_DELTA_OPTU32_BOOL)
-    values, offset = _decode_opt_u32_column(data, offset, n)
-    flags = _decode_flags(data, offset, n)
-    return list(zip(ids, values, flags, strict=True))
+def decode_ncb_u64_optu32_bool(data: bytes) -> list[tuple[int, int | None, bool]]:
+    block = _BlockReader(data, DESC_U64_OPTU32_BOOL, DESC_U64_DELTA_OPTU32_BOOL)
+    return block.optional_rows(lambda n: block.integers(n, _U32, "values"))
 
 
-def encode_ncb_u64_bytes_bool(rows: Sequence[Tuple[int, bytes, bool]]) -> bytes:
-    delta = _field_id_delta(rows)
-    buf = _start_block(rows, DESC_U64_DELTA_BYTES_BOOL if delta else DESC_U64_BYTES_BOOL, delta)
+def encode_ncb_u64_bytes_bool(rows: Sequence[tuple[int, bytes, bool]]) -> bytes:
+    buf = _start_block(rows, DESC_U64_BYTES_BOOL, _field_id_delta(rows))
     _pad_to(buf, 4)
     _write_offset_fields(buf, len(rows), (value for _, value, _ in rows))
     return _finish_block(buf, rows)
 
 
-def encode_rows_u64_bytes_bool_adaptive(
-    rows: Sequence[Tuple[int, bytes, bool]],
-) -> bytes:
+def encode_rows_u64_bytes_bool_adaptive(rows: Sequence[tuple[int, bytes, bool]]) -> bytes:
     return _encode_adaptive(rows, aos.encode_rows_u64_bytes_bool, encode_ncb_u64_bytes_bool)
 
 
-def decode_rows_u64_bytes_bool_adaptive(
-    payload: bytes,
-) -> List[Tuple[int, bytes, bool]]:
+def decode_rows_u64_bytes_bool_adaptive(payload: bytes) -> list[tuple[int, bytes, bool]]:
     return _decode_adaptive(payload, aos.decode_rows_u64_bytes_bool, decode_ncb_u64_bytes_bool)
 
 
-def decode_ncb_u64_bytes_bool(data: bytes) -> List[Tuple[int, bytes, bool]]:
-    if len(data) < 5:
-        raise ValueError("NCB bytes payload too short")
-    n = int.from_bytes(data[:4], "little")
-    desc = data[4]
-    if desc not in (DESC_U64_BYTES_BOOL, DESC_U64_DELTA_BYTES_BOOL):
-        raise ValueError(f"Unsupported bytes descriptor 0x{desc:02x}")
-    ids, offset = _decode_ids(data, n, desc == DESC_U64_DELTA_BYTES_BOOL)
-    offset = _align_column(data, offset, 4)
-    fields, offset = _decode_offset_fields(data, offset, n, bytes)
-    flags = _decode_flags(data, offset, n)
-    return list(zip(ids, fields, flags, strict=True))
+def decode_ncb_u64_bytes_bool(data: bytes) -> list[tuple[int, bytes, bool]]:
+    block = _BlockReader(data, DESC_U64_BYTES_BOOL, DESC_U64_DELTA_BYTES_BOOL)
+    block.align(4)
+    return block.rows(block.fields(block.count, bytes))
 
 
 def encode_ncb_u64_enum_bool(
-    rows: Sequence[Tuple[int, EnumValue, bool]],
+    rows: Sequence[tuple[int, EnumValue, bool]],
     *,
-    use_delta_ids: Optional[bool] = None,
-    use_name_dict: Optional[bool] = None,
-    use_code_delta: Optional[bool] = None,
+    use_delta_ids: bool | None = None,
+    use_name_dict: bool | None = None,
+    use_code_delta: bool | None = None,
 ) -> bytes:
-    normalised = [_normalise_enum_row(row) for row in rows]
-    return _encode_ncb_u64_enum_bool(normalised, use_delta_ids, use_name_dict, use_code_delta)
+    rows = _enum_rows(rows)
+    names: list[str] = []
+    codes: list[int] = []
+    tags = bytearray()
+    for _, value, _ in rows:
+        tag, payload = _enum_value_to_marker(value)
+        if tag == "name":
+            tags.append(TAG_ENUM_NAME)
+            names.append(str(payload))
+        else:
+            tags.append(TAG_ENUM_CODE)
+            codes.append(int(payload))
+
+    dictionary = _name_dictionary(names, len(names), use_name_dict)
+    code_delta = _use_delta(codes, len(codes), 4, use_code_delta)
+    descriptor = DESC_U64_ENUM_BOOL_DICT if dictionary is not None else DESC_U64_ENUM_BOOL
+    if code_delta:
+        descriptor |= _ENUM_CODE_DELTA
+    buf = _start_block(
+        rows, descriptor, _id_delta(rows, use_delta_ids), id_delta_bit=_ENUM_ID_DELTA
+    )
+    buf.extend(tags)
+    _write_names(buf, len(names), names, dictionary)
+    _pad_to(buf, 4)
+    _write_integers(buf, codes, 4, code_delta)
+    return _finish_block(buf, rows)
 
 
-def encode_rows_u64_enum_bool_adaptive(
-    rows: Sequence[Tuple[int, EnumValue, bool]],
-) -> bytes:
-    normalised = [_normalise_enum_row(row) for row in rows]
-    return _encode_adaptive(normalised, aos.encode_rows_u64_enum_bool, _encode_ncb_u64_enum_bool)
+def encode_rows_u64_enum_bool_adaptive(rows: Sequence[tuple[int, EnumValue, bool]]) -> bytes:
+    def encode_aos(block: Sequence[tuple[int, EnumValue, bool]]) -> bytes:
+        # Materialize full marker rows only for the small-block comparison.
+        return aos.encode_rows_u64_enum_bool(
+            [(row_id, _enum_value_to_marker(value), flag) for row_id, value, flag in block]
+        )
+
+    return _encode_adaptive(_enum_rows(rows), encode_aos, encode_ncb_u64_enum_bool)
 
 
 def decode_rows_u64_enum_bool_adaptive(
     payload: bytes,
-) -> List[Tuple[int, Union[EnumName, EnumCode], bool]]:
-    def decode_aos(body: bytes) -> List[Tuple[int, Union[EnumName, EnumCode], bool]]:
+) -> list[tuple[int, EnumName | EnumCode, bool]]:
+    def decode_aos(body: bytes) -> list[tuple[int, EnumName | EnumCode, bool]]:
         return [
             (row_id, _marker_to_enum_value(marker), flag)
             for row_id, marker, flag in aos.decode_rows_u64_enum_bool(body)
@@ -222,41 +226,27 @@ def decode_rows_u64_enum_bool_adaptive(
     return _decode_adaptive(payload, decode_aos, decode_ncb_u64_enum_bool)
 
 
-def decode_ncb_u64_enum_bool(
-    data: bytes,
-) -> List[Tuple[int, Union[EnumName, EnumCode], bool]]:
-    if len(data) < 5:
-        raise ValueError("NCB enum payload too short")
-    n = int.from_bytes(data[:4], "little")
-    desc = data[4]
-    use_delta_ids, use_name_dict, use_code_delta = _parse_enum_descriptor(desc)
-    ids, offset = _decode_ids(data, n, use_delta_ids)
-    tags = data[offset : offset + n]
-    if len(tags) != n:
-        raise ValueError("NCB enum payload truncated (tags)")
-    offset += n
-    name_count = sum(1 for tag in tags if tag == TAG_ENUM_NAME)
-    code_count = n - name_count
-    names, offset = _decode_names(data, offset, name_count, use_name_dict)
+def decode_ncb_u64_enum_bool(data: bytes) -> list[tuple[int, EnumName | EnumCode, bool]]:
+    block = _BlockReader(data, *_ENUM_DESCRIPTORS, id_delta_bit=_ENUM_ID_DELTA)
+    tags = block.take(block.count, "tags")
+    name_count = sum(tag == TAG_ENUM_NAME for tag in tags)
+    names = iter(block.names(name_count))
     # The code column is aligned even when every row contains a name.
-    offset = _align_column(data, offset, 4)
-    codes, offset = _decode_integers(data, offset, code_count, 4, use_code_delta, "codes")
-    flags = _decode_flags(data, offset, n)
-    rows: List[Tuple[int, Union[EnumName, EnumCode], bool]] = []
-    name_idx = 0
-    code_idx = 0
-    for idx in range(n):
-        tag = tags[idx]
-        if tag == TAG_ENUM_NAME:
-            value = EnumName(names[name_idx])
-            name_idx += 1
-        elif tag == TAG_ENUM_CODE:
-            value = EnumCode(codes[code_idx])
-            code_idx += 1
-        else:
-            raise ValueError(f"invalid enum tag {tag}")
-        rows.append((ids[idx], value, flags[idx]))
-    return rows
+    block.align(4)
+    codes = block.integers(
+        block.count - name_count, _U32, "codes", delta=bool(block.desc & _ENUM_CODE_DELTA)
+    )
+
+    def values() -> Iterator[EnumName | EnumCode]:
+        for tag in tags:
+            if tag == TAG_ENUM_NAME:
+                yield EnumName(next(names))
+            elif tag == TAG_ENUM_CODE:
+                yield EnumCode(next(codes))
+            else:
+                raise ValueError(f"invalid enum tag {tag}")
+
+    return block.rows(values())
 
 
 _Row = TypeVar("_Row")
@@ -278,9 +268,9 @@ def _encode_adaptive(
 
 def _decode_adaptive(
     payload: bytes,
-    decode_aos: Callable[[bytes], List[_Row]],
-    decode_ncb: Callable[[bytes], List[_Row]],
-) -> List[_Row]:
+    decode_aos: Callable[[bytes], list[_Row]],
+    decode_ncb: Callable[[bytes], list[_Row]],
+) -> list[_Row]:
     if not payload:
         raise ValueError("adaptive payload is empty")
     tag = payload[0]
@@ -291,86 +281,128 @@ def _decode_adaptive(
     raise ValueError(f"unknown adaptive tag {tag}")
 
 
-def decode_ncb_u64_str_bool(data: bytes) -> List[Tuple[int, str, bool]]:
-    if len(data) < 5:
-        raise ValueError("NCB payload too short")
-    n = int.from_bytes(data[:4], "little")
-    desc = data[4]
-    if desc not in (DESC_U64_STR_BOOL, DESC_U64_DELTA_STR_BOOL, DESC_U64_DICT_STR_BOOL):
-        raise ValueError(f"Unsupported str/bool descriptor 0x{desc:02x}")
-    ids, offset = _decode_ids(data, n, desc == DESC_U64_DELTA_STR_BOOL)
-    names, offset = _decode_names(data, offset, n, desc == DESC_U64_DICT_STR_BOOL)
-    flags = _decode_flags(data, offset, n)
-    return list(zip(ids, names, flags, strict=True))
+_HEADER = Struct("<IB")
+_U32 = Struct("<I")
+_U64 = Struct("<Q")
+_Value = TypeVar("_Value")
 
 
-def _align_column(data: bytes, offset: int, align: int, *, base: int = 0) -> int:
-    """Consume only zero padding up to the next column boundary."""
-    aligned = base + _align(offset - base, align)
-    if aligned > len(data) or any(data[offset:aligned]):
-        raise ValueError("Invalid NCB column padding")
-    return aligned
+def _utf8(field: memoryview) -> str:
+    return str(field, "utf-8")
 
 
-_Field = TypeVar("_Field", str, bytes)
+class _BlockReader:
+    """Read the NCB columns once in wire order, then assemble owned rows."""
+
+    def __init__(self, data: bytes, *descriptors: int, id_delta_bit: int = _ID_DELTA) -> None:
+        if len(data) < _HEADER.size:
+            raise ValueError("NCB payload too short")
+        self.count, self.desc = _HEADER.unpack_from(data)
+        if self.desc not in descriptors:
+            raise ValueError(f"Unsupported NCB descriptor 0x{self.desc:02x}")
+        self.data = data
+        self.offset = _HEADER.size
+        self.align(8)
+        self.ids = self.integers(self.count, _U64, "IDs", delta=bool(self.desc & id_delta_bit))
+
+    def take(self, size: int, field: str) -> memoryview:
+        start = self.offset
+        self.offset += size
+        if self.offset > len(self.data):
+            raise ValueError(f"NCB payload truncated ({field})")
+        return memoryview(self.data)[start : self.offset]
+
+    def align(self, width: int, *, base: int = 0) -> None:
+        size = (base - self.offset) % width
+        if size and any(self.take(size, "column padding")):
+            raise ValueError("Invalid NCB column padding")
+
+    def integers(
+        self, count: int, fmt: Struct, field: str, *, delta: bool = False
+    ) -> Iterator[int]:
+        if not delta or not count:
+            column = self.take(count * fmt.size, field)
+            return (value for (value,) in fmt.iter_unpack(column))
+
+        # The base and at least one byte per delta must fit before expanding the column.
+        if fmt.size + count - 1 > len(self.data) - self.offset:
+            raise ValueError(f"NCB payload truncated ({field})")
+        values = [fmt.unpack(self.take(fmt.size, field))[0]]
+        limit = 1 << (8 * fmt.size)
+        for _ in range(1, count):
+            encoded, self.offset = decode_varint(self.data, self.offset)
+            value = values[-1] + _zigzag_decode(encoded)
+            if not 0 <= value < limit:
+                raise ValueError(f"NCB {field} delta out of range")
+            values.append(value)
+        return iter(values)
+
+    def fields(self, count: int, decode: Callable[[memoryview], _Value]) -> list[_Value]:
+        table = self.take((count + 1) * 4, "offsets")
+        if _U32.unpack_from(table)[0]:
+            raise ValueError("NCB offsets must start at zero")
+        blob = memoryview(self.data)[self.offset :]
+        fields = []
+        start = 0
+        for (end,) in _U32.iter_unpack(table[4:]):
+            if not start <= end <= len(blob):
+                raise ValueError("Invalid NCB field offset")
+            # Validate each field before proceeding. Offsets cannot split UTF-8 characters.
+            fields.append(decode(blob[start:end]))
+            start = end
+        self.offset += start
+        return fields
+
+    def names(self, count: int) -> list[str]:
+        self.align(4)
+        if not self.desc & _NAME_DICTIONARY:
+            return self.fields(count, _utf8)
+
+        size = _U32.unpack(self.take(4, "dictionary length"))[0]
+        names = self.fields(size, _utf8)
+        self.align(4)
+        codes = self.integers(count, _U32, "dictionary codes")
+
+        result = []
+        for code in codes:
+            if code >= size:
+                raise ValueError("Invalid NCB name dictionary code")
+            result.append(names[code])
+        return result
+
+    def bitmap(self, field: str) -> memoryview:
+        bits = self.take((self.count + 7) // 8, f"{field} bits")
+        used = self.count % 8
+        if used and bits[-1] >> used:
+            raise ValueError(f"Invalid NCB {field} padding")
+        return bits
+
+    def optional_rows(
+        self, read: Callable[[int], Iterable[_Value]]
+    ) -> list[tuple[int, _Value | None, bool]]:
+        # Values align relative to the start of the presence bitmap, not the block.
+        start = self.offset
+        bits = self.bitmap("presence")
+        self.align(4, base=start)
+        values = iter(read(sum(byte.bit_count() for byte in bits)))
+        return self.rows(next(values) if bit else None for bit in _iter_bits(bits, self.count))
+
+    def rows(self, values: Iterable[_Value]) -> list[tuple[int, _Value, bool]]:
+        flags = self.bitmap("flag")
+        if self.offset != len(self.data):
+            raise ValueError("Trailing bytes after NCB flags")
+        return list(zip(self.ids, values, _iter_bits(flags, self.count), strict=True))
 
 
-def _decode_offset_fields(
-    data: bytes, offset: int, count: int, decode: Callable[[bytes], _Field]
-) -> Tuple[List[_Field], int]:
-    """Read each field between adjacent offsets without copying the whole blob."""
-    blob_start = offset + 4 * (count + 1)
-    if blob_start > len(data):
-        raise ValueError("NCB payload truncated (offsets)")
-    if int.from_bytes(data[offset : offset + 4], "little") != 0:
-        raise ValueError("NCB offsets must start at zero")
-
-    fields = []
-    start = blob_start
-    for pos in range(offset + 4, blob_start, 4):
-        end = blob_start + int.from_bytes(data[pos : pos + 4], "little")
-        if end < start or end > len(data):
-            raise ValueError("Invalid NCB field offset")
-        # Decoding names individually rejects splits inside a UTF-8 character.
-        fields.append(decode(data[start:end]))
-        start = end
-    return fields, start
+def _iter_bits(bits: memoryview, count: int) -> Iterator[bool]:
+    for i in range(count):
+        yield bool(bits[i // 8] & (1 << (i % 8)))
 
 
-def _utf8(field: bytes) -> str:
-    return field.decode("utf-8")
+_Rows = Sequence[tuple[int, object, bool]]
 
 
-def _decode_names(
-    data: bytes, offset: int, count: int, use_dict: bool
-) -> Tuple[List[str], int]:
-    offset = _align_column(data, offset, 4)
-    if not use_dict:
-        return _decode_offset_fields(data, offset, count, _utf8)
-
-    if offset + 4 > len(data):
-        raise ValueError("NCB payload truncated (dictionary length)")
-    size = int.from_bytes(data[offset : offset + 4], "little")
-    dictionary, offset = _decode_offset_fields(data, offset + 4, size, _utf8)
-    offset = _align_column(data, offset, 4)
-    end = offset + 4 * count
-    if end > len(data):
-        raise ValueError("NCB payload truncated (dictionary codes)")
-    names = []
-    for pos in range(offset, end, 4):
-        code = int.from_bytes(data[pos : pos + 4], "little")
-        if code >= size:
-            raise ValueError("Invalid NCB name dictionary code")
-        names.append(dictionary[code])
-    return names, end
-
-
-_Rows = Sequence[Tuple[int, object, bool]]
-
-
-def _use_delta(
-    values: Iterable[int], count: int, width: int, force: Optional[bool] = None
-) -> bool:
+def _use_delta(values: Iterable[int], count: int, width: int, force: bool | None = None) -> bool:
     """The first value stays fixed. Each subsequent gap must fit a signed 64-bit delta."""
     if force is False or (force is None and count < 2):
         return False
@@ -386,7 +418,7 @@ def _use_delta(
     return True
 
 
-def _id_delta(rows: _Rows, force: Optional[bool] = None) -> bool:
+def _id_delta(rows: _Rows, force: bool | None = None) -> bool:
     return _use_delta((int(row_id) for row_id, _, _ in rows), len(rows), 8, force)
 
 
@@ -412,10 +444,12 @@ def _write_integers(buf: bytearray, values: Iterable[int], width: int, delta: bo
         previous = value
 
 
-def _start_block(rows: _Rows, descriptor: int, delta: bool) -> bytearray:
+def _start_block(
+    rows: _Rows, descriptor: int, delta: bool, *, id_delta_bit: int = _ID_DELTA
+) -> bytearray:
     buf = bytearray()
     _write_u32(buf, len(rows))
-    buf.append(descriptor)
+    buf.append(descriptor | (id_delta_bit if delta else 0))
     _pad_to(buf, 8)
     _write_integers(buf, (int(row_id) for row_id, _, _ in rows), 8, delta)
     return buf
@@ -433,9 +467,8 @@ def _write_bitmap(buf: bytearray, bits: Iterable[bool]) -> int:
     return count
 
 
-def _start_optional_block(rows: _Rows, fixed_desc: int, delta_desc: int) -> Tuple[bytearray, int]:
-    delta = _id_delta(rows)
-    buf = _start_block(rows, delta_desc if delta else fixed_desc, delta)
+def _start_optional_block(rows: _Rows, descriptor: int) -> tuple[bytearray, int]:
+    buf = _start_block(rows, descriptor, _id_delta(rows))
     start = len(buf)
     present = _write_bitmap(buf, (value is not None for _, value, _ in rows))
     # The optional column starts at its presence bits, even after unaligned deltas.
@@ -456,32 +489,38 @@ def _write_offset_fields(buf: bytearray, count: int, fields: Iterable[bytes]) ->
     for field in fields:
         buf.extend(field)
         pos += 4
-        buf[pos : pos + 4] = (len(buf) - start).to_bytes(4, "little")
+        offset = len(buf) - start
+        if offset >= 1 << 32:
+            raise OverflowError("NCB field offset exceeds u32")
+        _U32.pack_into(buf, pos, offset)
 
 
 def _name_dictionary(
-    names: Iterable[str], force: Optional[bool] = None
-) -> Optional[Dict[str, int]]:
+    names: Iterable[str], count: int, force: bool | None = None
+) -> dict[str, int] | None:
     if force is False:
         return None
-    dictionary: Dict[str, int] = {}
-    count = total_len = 0
+    dictionary: dict[str, int] | None = {}
+    total_len = 0
+    limit = count if force else count * COMBO_DICT_RATIO_MAX
     for name in names:
-        # Insertion order is the wire order. The heuristic counts Unicode characters.
-        dictionary.setdefault(name, len(dictionary))
-        count += 1
+        if dictionary is None:
+            # Keep the same hashability and length checks for the remaining names.
+            hash(name)
+        else:
+            dictionary.setdefault(name, len(dictionary))
+            # Distinct names can only increase. Drop the table once no suffix can meet the ratio.
+            if len(dictionary) > limit:
+                dictionary = None
         total_len += len(name)
-    if force or (
-        count
-        and len(dictionary) / count <= COMBO_DICT_RATIO_MAX
-        and total_len / count >= COMBO_DICT_AVG_LEN_MIN
-    ):
+    # The heuristic counts characters, while wire offsets count UTF-8 bytes.
+    if force or (count and total_len / count >= COMBO_DICT_AVG_LEN_MIN):
         return dictionary
     return None
 
 
 def _write_names(
-    buf: bytearray, count: int, names: Iterable[str], dictionary: Optional[Dict[str, int]]
+    buf: bytearray, count: int, names: Iterable[str], dictionary: dict[str, int] | None
 ) -> None:
     _pad_to(buf, 4)
     if dictionary is None:
@@ -494,91 +533,9 @@ def _write_names(
         _write_u32(buf, dictionary[name])
 
 
-def _decode_presence(data: bytes, offset: int, n: int) -> Tuple[bytes, int, int]:
-    bits = _read_bitmap(data, offset, n, "presence")
-    # Optional columns align values relative to their own presence bitset.
-    start = _align_column(data, offset + len(bits), 4, base=offset)
-    return bits, sum(byte.bit_count() for byte in bits), start
-
-
-def _decode_opt_str_column(
-    data: bytes, offset: int, n: int
-) -> Tuple[List[Optional[str]], int]:
-    bits, present, offset = _decode_presence(data, offset, n)
-    names, offset = _decode_offset_fields(data, offset, present, _utf8)
-    values = iter(names)
-    return [next(values) if bit else None for bit in _iter_bits(bits, n)], offset
-
-
-def _decode_opt_u32_column(data: bytes, offset: int, n: int) -> Tuple[List[Optional[int]], int]:
-    bits, present, offset = _decode_presence(data, offset, n)
-    end = offset + 4 * present
-    if end > len(data):
-        raise ValueError("NCB optu32 payload truncated (values)")
-    values = (int.from_bytes(data[i : i + 4], "little") for i in range(offset, end, 4))
-    return [next(values) if bit else None for bit in _iter_bits(bits, n)], end
-
-
-def _decode_ids(data: bytes, n: int, use_delta: bool) -> Tuple[List[int], int]:
-    # The ID column always follows the four-byte count and one-byte descriptor.
-    offset = _align_column(data, 5, 8)
-    return _decode_integers(data, offset, n, 8, use_delta, "IDs")
-
-
-def _decode_integers(
-    data: bytes, offset: int, count: int, width: int, delta: bool, field: str
-) -> Tuple[List[int], int]:
-    # A delta column needs a full base and at least one byte per subsequent value.
-    minimum = width + (count - 1) if delta and count else width * count
-    if minimum > len(data) - offset:
-        raise ValueError(f"NCB payload truncated ({field})")
-    if not delta or not count:
-        end = offset + minimum
-        values = [int.from_bytes(data[i : i + width], "little") for i in range(offset, end, width)]
-        return values, end
-
-    values = [int.from_bytes(data[offset : offset + width], "little")]
-    offset += width
-    limit = 1 << (8 * width)
-    while len(values) < count:
-        encoded, offset = decode_varint(data, offset)
-        value = values[-1] + _zigzag_decode(encoded)
-        if not 0 <= value < limit:
-            raise ValueError(f"NCB {field} delta out of range")
-        values.append(value)
-    return values, offset
-
-
-def _read_bitmap(data: bytes, offset: int, n: int, field: str) -> bytes:
-    size = (n + 7) // 8
-    bits = data[offset : offset + size]
-    if len(bits) != size:
-        raise ValueError(f"NCB payload truncated ({field} bits)")
-    used = n % 8
-    if used and bits[-1] >> used:
-        raise ValueError(f"Invalid NCB {field} padding")
-    return bits
-
-
-def _decode_flags(data: bytes, offset: int, n: int) -> List[bool]:
-    bits = _read_bitmap(data, offset, n, "flag")
-    if offset + len(bits) != len(data):
-        raise ValueError("Trailing bytes after NCB flags")
-    return list(_iter_bits(bits, n))
-
-
-def _iter_bits(bits: bytes, total: int) -> Iterable[bool]:
-    for idx in range(total):
-        byte = bits[idx // 8]
-        yield ((byte >> (idx % 8)) & 1) == 1
-
-
-def _normalise_enum_row(
-    row: Tuple[int, EnumValue, bool]
-) -> Tuple[int, aos.EnumMarker, bool]:
-    row_id, value, flag = row
-    marker = _enum_value_to_marker(value)
-    return int(row_id), marker, bool(flag)
+def _enum_rows(rows: Iterable[_Row]) -> Sequence[_Row]:
+    """Keep sequences in place and only buffer single-pass inputs."""
+    return rows if isinstance(rows, Sequence) else tuple(rows)
 
 
 def _enum_value_to_marker(value: EnumValue) -> aos.EnumMarker:
@@ -599,62 +556,13 @@ def _enum_value_to_marker(value: EnumValue) -> aos.EnumMarker:
     raise TypeError(f"Unsupported enum value representation: {value!r}")
 
 
-def _marker_to_enum_value(marker: aos.EnumMarker) -> Union[EnumName, EnumCode]:
+def _marker_to_enum_value(marker: aos.EnumMarker) -> EnumName | EnumCode:
     tag, value = marker
     if tag == "name":
         return EnumName(str(value))
     if tag == "code":
         return EnumCode(int(value))
     raise ValueError(f"Invalid enum marker tag {tag!r}")
-
-
-def _encode_ncb_u64_enum_bool(
-    rows: Sequence[Tuple[int, aos.EnumMarker, bool]],
-    use_delta_ids: Optional[bool] = None,
-    use_name_dict: Optional[bool] = None,
-    use_code_delta: Optional[bool] = None,
-) -> bytes:
-    names: List[str] = []
-    codes: List[int] = []
-    for _, (tag, value), _ in rows:
-        if tag == "name":
-            names.append(str(value))
-        elif tag == "code":
-            codes.append(int(value))
-        else:
-            raise ValueError(f"Invalid enum marker tag {tag}")
-
-    dictionary = _name_dictionary(names, use_name_dict)
-    id_delta = _id_delta(rows, use_delta_ids)
-    code_delta = _use_delta(codes, len(codes), 4, use_code_delta)
-    desc = (
-        (DESC_U64_ENUM_BOOL_DICT if dictionary is not None else DESC_U64_ENUM_BOOL)
-        | (0x02 if id_delta else 0)
-        | (0x04 if code_delta else 0)
-    )
-    buf = _start_block(rows, desc, id_delta)
-    buf.extend(TAG_ENUM_NAME if tag == "name" else TAG_ENUM_CODE for _, (tag, _), _ in rows)
-    _write_names(buf, len(names), names, dictionary)
-    _pad_to(buf, 4)
-    _write_integers(buf, codes, 4, code_delta)
-    return _finish_block(buf, rows)
-
-
-def _parse_enum_descriptor(desc: int) -> Tuple[bool, bool, bool]:
-    mapping = {
-        DESC_U64_ENUM_BOOL: (False, False, False),
-        DESC_U64_DELTA_ENUM_BOOL: (True, False, False),
-        DESC_U64_ENUM_BOOL_CODEDELTA: (False, False, True),
-        DESC_U64_DELTA_ENUM_BOOL_CODEDELTA: (True, False, True),
-        DESC_U64_ENUM_BOOL_DICT: (False, True, False),
-        DESC_U64_DELTA_ENUM_BOOL_DICT: (True, True, False),
-        DESC_U64_ENUM_BOOL_DICT_CODEDELTA: (False, True, True),
-        DESC_U64_DELTA_ENUM_BOOL_DICT_CODEDELTA: (True, True, True),
-    }
-    try:
-        return mapping[desc]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported enum descriptor 0x{desc:02x}") from exc
 
 
 def _zigzag_encode(value: int) -> int:
@@ -679,34 +587,27 @@ def _pad_to(buf: bytearray, align: int, *, base: int = 0) -> None:
         buf.extend(b"\x00" * (align - mis))
 
 
-def _align(offset: int, align: int) -> int:
-    mis = offset % align
-    if mis:
-        return offset + (align - mis)
-    return offset
-
-
 __all__ = [
-    "EnumName",
     "EnumCode",
-    "encode_ncb_u64_str_bool",
-    "encode_rows_u64_str_bool_adaptive",
-    "decode_rows_u64_str_bool_adaptive",
-    "decode_ncb_u64_str_bool",
-    "encode_ncb_u64_optstr_bool",
-    "encode_rows_u64_optstr_bool_adaptive",
-    "decode_rows_u64_optstr_bool_adaptive",
-    "decode_ncb_u64_optstr_bool",
-    "encode_ncb_u64_optu32_bool",
-    "encode_rows_u64_optu32_bool_adaptive",
-    "decode_rows_u64_optu32_bool_adaptive",
-    "decode_ncb_u64_optu32_bool",
-    "encode_ncb_u64_bytes_bool",
-    "encode_rows_u64_bytes_bool_adaptive",
-    "decode_rows_u64_bytes_bool_adaptive",
+    "EnumName",
     "decode_ncb_u64_bytes_bool",
-    "encode_ncb_u64_enum_bool",
-    "encode_rows_u64_enum_bool_adaptive",
-    "decode_rows_u64_enum_bool_adaptive",
     "decode_ncb_u64_enum_bool",
+    "decode_ncb_u64_optstr_bool",
+    "decode_ncb_u64_optu32_bool",
+    "decode_ncb_u64_str_bool",
+    "decode_rows_u64_bytes_bool_adaptive",
+    "decode_rows_u64_enum_bool_adaptive",
+    "decode_rows_u64_optstr_bool_adaptive",
+    "decode_rows_u64_optu32_bool_adaptive",
+    "decode_rows_u64_str_bool_adaptive",
+    "encode_ncb_u64_bytes_bool",
+    "encode_ncb_u64_enum_bool",
+    "encode_ncb_u64_optstr_bool",
+    "encode_ncb_u64_optu32_bool",
+    "encode_ncb_u64_str_bool",
+    "encode_rows_u64_bytes_bool_adaptive",
+    "encode_rows_u64_enum_bool_adaptive",
+    "encode_rows_u64_optstr_bool_adaptive",
+    "encode_rows_u64_optu32_bool_adaptive",
+    "encode_rows_u64_str_bool_adaptive",
 ]

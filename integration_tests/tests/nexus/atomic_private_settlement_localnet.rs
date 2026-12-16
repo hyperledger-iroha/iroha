@@ -5800,6 +5800,34 @@ fn release_sources_do_not_construct_fee_free_non_genesis_transactions() {
             "padding-class cases",
             include_str!("atomic_private_settlement_padding_class_cases.rs"),
         ),
+        (
+            "same-block registrations",
+            include_str!("atomic_private_settlement_pool_head.rs"),
+        ),
+        (
+            "account funding",
+            include_str!("atomic_private_settlement_account_payment.rs"),
+        ),
+        (
+            "wallet funding",
+            include_str!("atomic_private_settlement_wallet_input.rs"),
+        ),
+        (
+            "prepared operation",
+            include_str!("atomic_private_settlement_prepared_operation.rs"),
+        ),
+        (
+            "one-call operation",
+            include_str!("atomic_private_settlement_onecall.rs"),
+        ),
+        (
+            "matched workload",
+            include_str!("atomic_private_settlement_matched_workload.rs"),
+        ),
+        (
+            "priced settlement",
+            include_str!("atomic_private_settlement_priced.rs"),
+        ),
     ] {
         assert!(
             !source.contains(&forbidden_constructor),

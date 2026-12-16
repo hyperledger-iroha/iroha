@@ -55,6 +55,16 @@ pub struct DoubleSign {
     second: Vote,
 }
 
+impl DoubleSign {
+    fn evidence(&self) -> Result<Evidence> {
+        Evidence::from_native(&NativeEvidence::VoteEquivocation(
+            self.first.clone(),
+            self.second.clone(),
+        ))
+        .map_err(|error| eyre!("canonical double-sign encoding failed: {error}"))
+    }
+}
+
 /// Committed evidence of one double-sign after its mandatory penalty was applied.
 pub struct AppliedPenalty {
     /// Height of the block that admitted the proof.
@@ -128,9 +138,7 @@ impl AppliedPenalty {
                 "original double-sign failed historical signature verification"
             );
         }
-        let proof =
-            Evidence::from_native(&NativeEvidence::VoteEquivocation(sign.first, sign.second))
-                .map_err(|error| eyre!("canonical double-sign encoding failed: {error}"))?;
+        let proof = sign.evidence()?;
         ensure!(
             sign.first.value() != sign.second.value()
                 && matches!(&self.record.evidence, RecordedEvidenceV1::Native(original) if original == &proof),
@@ -777,9 +785,17 @@ mod tests {
             first: vote(3)?,
             second: vote(4)?,
         };
-        let proof =
-            Evidence::from_native(&NativeEvidence::VoteEquivocation(sign.first, sign.second))
-                .map_err(|error| eyre!("{error}"))?;
+        let proof = sign.evidence()?;
+        let NativeEvidence::VoteEquivocation(left, right) = proof
+            .decode_native()
+            .map_err(|error| eyre!("decode the original proof: {error}"))?
+        else {
+            return Err(eyre!("double-sign proof changed offence kind"));
+        };
+        assert!(
+            (left == sign.first && right == sign.second)
+                || (left == sign.second && right == sign.first)
+        );
         let key = Hash::new_from_chunks(&[
             b"iroha:native-consensus-evidence:v1\0",
             proof.native_frame(),

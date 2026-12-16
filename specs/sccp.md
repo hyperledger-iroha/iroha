@@ -1157,8 +1157,10 @@ result binds (§3.6).
 All SCCP instructions are routed to the universal data space and execute
 serially in one execution context, so nonce assignment and `commitment_index`
 allocation are deterministic. The governance block-start pass (§4.7), including
-Parliament and fast-pause enactments, runs before the block's transactions, so
-the control leaves of a block precede its transfer leaves.
+Parliament and fast-pause enactments, runs before the block's transactions.
+Its control leaves precede all transfers. On a test network the genesis
+operator can also enact a track-1 control inside a transaction (§4.14.8).
+That leaf occupies its execution position, which may follow a transfer.
 
 ```
 sccp_block_leaves: (u64 height, u32 commitment_index) → SccpLeafRefV1 =
@@ -1884,12 +1886,43 @@ and no pending settlements.
 The State reader derives each route escrow from the enclosing network id
 and recomputes each permanent transfer id from its original payload and lane.
 Both images must map the dense outbound nonces and transfer leaf positions
-one-to-one to their records. Each record binds the original sender, amount,
+one-to-one to their records. Each deployment's nonces follow commitment
+order. Each record binds the original sender, amount,
 deadline and destination commitment. A deferred refund may change its hold
 reason. Its void kind and proof height stay fixed until discharge, and a
 completed refund or stranded transfer cannot reopen. Every bounce creates
 one fresh escrow transfer to the burn sender for the actual payout. Neither
 another burn nor a later block can reuse that transfer.
+
+A newly recorded deployment registration, transfer, burn proof, void
+proof or settlement must carry the tip height. An event already present
+in the predecessor must predate the tip, including the registration of
+a staged deployment removed in this block. At height zero there can be
+no such events or block commitments. These checks use the Taira execution
+height, independent of the external event's source height. A retry that
+changes a hold reason keeps the original proof height. A burn proof cannot
+predate its deployment's registration.
+
+Restore walks the retained block commitments in height order. For each
+block it resolves the indexed controls and transfers in execution order,
+rebuilds the promote-odd root and checks the history leaf at its original
+index. Transfers and controls cannot predate a retained registration.
+Only a network with the genesis operator can have a track-1 control
+after a transfer. A track-2 control always precedes transfers.
+The replayed peaks must equal the predecessor's peaks before the optional
+last append and the current peaks at the end. A committed tip contributes
+one history leaf if it has messages and zero otherwise. Earlier commitments,
+leaf positions and history rows are immutable. The accumulator needs at
+most 32 live peaks, regardless of the number of retained blocks.
+
+Control nonces start at one and increase in commitment order for each
+deployment. Restore checks the network, destination, full pause state
+and cause in each control hash. A fast pause requires a previously
+activated deployment and preserves the Parliament flag. Both images
+of a retained revision must agree with its next nonce
+and last Parliament flag. Removing a staged revision keeps its earlier
+Parliament controls verifiable under the permanently reserved destination
+word.
 
 New enrollments must fall within the protocol grace bounds measured from
 the block's liability clock. An enrolled proof keeps its original unlock
@@ -1908,11 +1941,22 @@ most favorable ordering must fit the reduced allowance. Prior usage plus
 all payouts before unlock must fit one tenth of the cap whenever any such
 payout occurs. A proof first enrolled in this block is still within grace.
 
+A revision already quarantined in the predecessor and still unpriced
+cannot lose backing or discharge a claim. Even a matching contribution
+cannot conceal an individual discharge. Only an open reconciliation
+can accept more backing, up to the combined face of its pending refunds
+and burns. Backing already above that bound can remain unchanged.
+
 At first pricing, restore derives both rates from the predecessor's
 liability and complete pending populations. The verifier revision bound
 at the start of a window and at first pricing must match the parent
-client, since governance can replace it later in that block. Restarting
-grace uses the current liability clock. No new burns or voids can enter a
+client, since governance can replace it later in that block. The first
+pin requires an already open record, the parent's exact finalized head
+and the grace duration then in force. Rebinding and closing require an
+unfrozen parent that covers the pinned point. Any retained checkpoint
+at the cut must agree on height, hash and time. A later change of policy
+preserves the original duration. Restarting grace uses the current
+liability clock. No new burns or voids can enter a
 priced pool, including in its closing block. Restore subtracts the gross
 burn payouts and each individually rounded refund from the previous
 liability. Rounding the combined refund face could overstate the debit.
@@ -5927,7 +5971,10 @@ the control step of step 5.
   independently selected original native cut and configured RPC transports.
   To resume, select one deployment with `--network` and `--revision` and pass
   the matching report string unchanged. The cursor flags are mutually exclusive.
-  - EVM reads at most 2,048 blocks and 16 certificates per pass. Supply
+  - EVM reads at most 2,048 blocks and 16 new certificate positions per
+    pass. A malformed certificate consumes its position and holds the
+    cursor. The monitor still inspects other decodable certificates in
+    the page. It rechecks the supplied resume certificate separately. Supply
     `next_evm` as `--evm-cursor BLOCK:LOG_INDEX` (both decimal). The cursor
     is exclusive. Its certificate must still be present unless the index
     is `18446744073709551615`, which marks the end of the entire queried
@@ -5952,9 +5999,11 @@ the control step of step 5.
   the same successful transaction. Check the EVM receipt and block, or the
   TON transaction clock, and match the pair to the original Global X and
   successor deadline. Check generation, root and time continuity between
-  successive pairs. The cursor advances only when the page comparison
-  completes, every certificate can be inspected and every rotation pair
-  passes. Finding evidence alone does not block progress. On failure the
+  successive pairs. The report sets `page_inspection_complete` to true
+  only when the page comparison completes, every certificate can be
+  inspected and every rotation pair passes. A completed idle poll can
+  return the same cursor. This flag describes the bounded page only.
+  Finding evidence alone does not block progress. On failure the
   report retains the supplied cursor (or no cursor on a first pass) and
   leaves `ton_history_end_reached` false.
   `observed_rotation_pairs_matching_native_history` counts matches in the
@@ -5967,10 +6016,18 @@ the control step of step 5.
   original committee root, a valid signature and an E1–E4 mismatch.
   E1 and E2 need only the authenticated tenure and tip. E3 and E4 reopen
   the exact retained Global decision under the same authenticated cut.
+  For `evidence submit --candidate`, save one object from the chosen
+  report's `candidates` array unchanged as a Norito JSON file of at most
+  32 KiB. The command also accepts one `evidence build` result.
   `evidence submit` recovers its original journal envelope first and
   rechecks new submissions. Core checks liability and the mismatch again
   at admission and execution (§4.9). Validator nodes also watch destination
-  certificates through the keeper (§4.13.4).
+  certificates through the keeper (§4.13.4). On EVM, the keeper and
+  CLI use the same event decoder. A malformed certificate keeps the
+  keeper's affected range pending while other decodable rows remain
+  eligible for inspection. The keeper stops on cancellation, expiry of
+  its poll budget, a native inspection error or a queued submission.
+  Only a completed range advances its cursor.
 - **Light-client keeper.** This runs in validator nodes by default (§4.13.4).
   Anyone may also run `iroha sccp light-client advance --network <p>`.
 - **Fast pause.** Panel members run `iroha sccp fast-pause

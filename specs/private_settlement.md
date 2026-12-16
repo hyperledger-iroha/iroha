@@ -2631,6 +2631,10 @@ keeps admission nonblocking. A read with an inherited reservation keeps
 the existing memory charge and limits.
 
 The account-signed private context POST reads exactly one current cut.
+If capture encounters a busy State reader or World writer, Torii releases
+its worker permits and reports query capacity pressure. It never replays
+the signed request. A changed cut, poisoned storage, or invalid snapshot
+does not qualify as contention.
 Only a typed admission refusal or a matching `query_capacity_exceeded`
 HTTP 429 can trigger a repeat. Both share the two-repeat signed-request
 budget. A capacity refusal needs the same single header and envelope
@@ -3194,7 +3198,13 @@ separately.
 The N=3 smoke and cold one-call tests stop and restart every validator, one at a
 time, after finality; the cold one-call test runs each SDK continuation in a
 fresh child process that exits normally at a journal boundary, which is not a
-process crash. The happy-day test injects no fault.
+process crash. In the [cold fixture](../integration_tests/tests/nexus/atomic_private_settlement_onecall/wallet.rs),
+policy reads leave custody unchanged. After all classes pass, sizing first
+checks the encrypted wallet for an existing authorization. Only an absent
+authorization permits the explicit input supplier to reconstruct the funded
+note. The fresh authorization stays in memory until reservation checks its
+round and bundle and stages it through the file wallet. Recovery cannot call
+the supplier. The happy-day test injects no fault.
 
 Crash, abort and expiry behaviour is otherwise tested only below the real
 network:
@@ -3964,24 +3974,26 @@ export attempt identifiers, diagnostic text, canaries or retained request data.
 The diagnostic `account-scope` command alone does not qualify measurements or a
 release. Synthetic accounting tests are not empirical benchmark evidence.
 
-The current per-job adapter still starts a fresh network for every benchmark
-invocation. It does not implement persistent warmed sessions. The pure
-`build_benchmark_session_plan` helper assigns contiguous warmup/measurement
-attempts to each profile/N/seed, with adjacent counterbalanced profile pairs and
-a common economic-workload commitment. The grouped and paired bootstrap helpers
-in the reporter resample complete session groups, preserve empty groups and
-undefined replicates, and condition quantiles on successful measured attempts.
-The release runner calls the session planner, and the retained-scope publication
-tool uses the grouped and paired statistics helpers.
+The per-job adapter refuses benchmark requests. The release runner uses
+`build_benchmark_session_plan` to assign contiguous warmup and measurement
+attempts to each profile, N and seed. Adjacent counterbalanced profile pairs
+share an economic workload commitment. The [native session owner](../integration_tests/tests/nexus/atomic_private_settlement_session.rs)
+starts one network and coordinator for the session. Each successful attempt
+must receive durable acceptance of its exact records before the next dispatch.
+Failure stops the session. Process shutdown and exit evidence belong to the
+session closure. The reporter resamples complete session groups, preserves
+empty groups and undefined replicates, and conditions quantiles on successful
+measured attempts.
 
-TODO: replace benchmark process ownership coherently with separate durable
-session-process and per-attempt evidence. A live warmed network cannot be called
-quiescent after each attempt. Qualify exact consented N-leg transparent economic
-flows, common initialization/finality/convergence windows, proof-worker resources,
-complete sampling and workload-attributed network bytes before accepting real
-measurements. The current N-1 bilateral transparent star transfers and private N
-independent legs are not an equivalent payment graph; a single-bundle latency
-reciprocal is not sustained throughput.
+The [matched workload](../integration_tests/tests/nexus/atomic_private_settlement_matched_workload.rs)
+specifies N primary payments and one sponsor reimbursement. The transparent
+control requires payer consent to the complete `SettleAtomic` intent. Both
+profiles still require restricted-home registration on the global root,
+the control requires multi-route admission, and larger topologies exceed
+the signed bootstrap budget. Qualification requires actual matched executions
+with common initialization, finality and convergence windows, proof-worker
+resource records, complete sampling and workload-attributed network bytes.
+Measure sustained throughput separately from single-bundle latency.
 
 ### Release artifact
 

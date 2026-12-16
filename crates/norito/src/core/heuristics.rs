@@ -29,8 +29,8 @@ pub struct Heuristics {
     pub large_threshold: usize,
     /// Small-N threshold for AoS vs NCB adaptive selection in `columnar` helpers.
     ///
-    /// For row counts `<= aos_ncb_small_n`, adaptive encoders will do a two-pass
-    /// size probe (encode both AoS and NCB and pick the smaller). For row counts
+    /// For row counts `<= aos_ncb_small_n`, adaptive encoders compare body sizes
+    /// and write the smaller layout, choosing AoS on ties. For row counts
     /// `> aos_ncb_small_n`, most shapes choose NCB directly. Four-column byte
     /// rows compare the exact body lengths and retain NCB on ties. Defaults to 64.
     pub aos_ncb_small_n: usize,

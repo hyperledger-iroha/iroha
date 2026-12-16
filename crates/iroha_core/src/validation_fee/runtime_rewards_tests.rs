@@ -13,7 +13,7 @@ use super::*;
 use crate::sumeragi::test_chain::CertifiedTestChain;
 use iroha_data_model::{
     isi::staking::ClaimPublicLaneRewards,
-    nexus::{PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
+    nexus::{DelegationTerms, PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
     oracle::{
         FeedConfigVersion, Observation, ObservationBody, ObservationOutcome, ObservationValue,
     },
@@ -34,6 +34,7 @@ const EARNING_TIME: u64 = CONVERSION_TIME - 2 * 86_400_000;
 const STAKE_PER_VALIDATOR: u32 = 5_000;
 const SELF_BOND: u32 = 1_000;
 const NOMINATIONS: [(u8, u32); 2] = [(3, 1_500), (4, 2_500)];
+const COMMISSION_BPS: u16 = 1_250;
 
 struct ScheduledRewardFixture {
     chain: CertifiedTestChain,
@@ -86,7 +87,11 @@ fn assert_reward_stake(world: &impl WorldReadOnly, two_validators: bool) {
 /// Execute the signed genesis registrations and both owner-signed nominations
 /// before the payout lifecycle starts capturing service.
 #[inline(never)]
-fn funded_reward_chain(deployer: &AccountId, two_validators: bool) -> CertifiedTestChain {
+fn funded_reward_chain(
+    deployer: &AccountId,
+    two_validators: bool,
+    commission_bps: u16,
+) -> CertifiedTestChain {
     use crate::{
         smartcontracts::isi::staking::preparation::prepare_public_lane_plan,
         sumeragi::test_chain::fixture_validators,
@@ -98,7 +103,7 @@ fn funded_reward_chain(deployer: &AccountId, two_validators: bool) -> CertifiedT
             staking::{BondPublicLaneStake, RegisterPublicLaneValidator},
         },
         nexus::{
-            DelegationTerms, PublicLaneMonetaryPlanV1, PublicLanePreparationOperationV1,
+            PublicLaneMonetaryPlanV1, PublicLanePreparationOperationV1,
             PublicLanePreparationRequestV1, PublicLanePrepareBondV1, PublicLanePreparedPlanV1,
         },
         parameter::Parameter,
@@ -114,12 +119,19 @@ fn funded_reward_chain(deployer: &AccountId, two_validators: bool) -> CertifiedT
         matches!(parameter, Parameter::Custom(custom) if custom.id() == &PublicLaneStakingPolicy::parameter_id())
     }).expect("fixture authors the original monetary policy");
     *original = Parameter::Custom(staking.into_custom_parameter().unwrap());
-    let mut terms = Metadata::default();
-    terms.insert(
-        DelegationTerms::LIMIT.parse().unwrap(),
-        u64::from(STAKE_PER_VALIDATOR - SELF_BOND) * 1_000_000_000,
-    );
-    terms.insert(DelegationTerms::COMMISSION.parse().unwrap(), 0_u32);
+    let terms = |operator: u8| {
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            DelegationTerms::LIMIT.parse().unwrap(),
+            u64::from(STAKE_PER_VALIDATOR - SELF_BOND) * 1_000_000_000,
+        );
+        let rate = if operator == 2 { commission_bps } else { 0 };
+        metadata.insert(
+            DelegationTerms::COMMISSION.parse().unwrap(),
+            u32::from(rate),
+        );
+        metadata
+    };
 
     let seats = fixture_validators();
     for (index, seed) in [2, 5]
@@ -144,7 +156,7 @@ fn funded_reward_chain(deployer: &AccountId, two_validators: bool) -> CertifiedT
                 seats[index].0.clone(),
                 validator,
                 amount.clone(),
-                terms.clone(),
+                terms(seed),
                 PublicLaneMonetaryPlanV1::genesis_registration(source, escrow.clone(), amount),
             )
             .into(),
@@ -188,7 +200,7 @@ fn funded_reward_chain(deployer: &AccountId, two_validators: bool) -> CertifiedT
             validator,
             staker,
             amount,
-            metadata: terms.clone(),
+            metadata: terms(2),
             monetary_plan,
         };
         let at = start + chain.height() * 1_000;
@@ -201,7 +213,7 @@ fn funded_reward_chain(deployer: &AccountId, two_validators: bool) -> CertifiedT
 
 #[test]
 fn signed_reward_stake_uses_eligible_principal_and_original_nomination_lots() {
-    let chain = funded_reward_chain(&account(55), true);
+    let chain = funded_reward_chain(&account(55), true, COMMISSION_BPS);
     let view = chain.state().view();
     let world = view.world();
     assert_eq!(
@@ -223,6 +235,10 @@ fn signed_reward_stake_uses_eligible_principal_and_original_nomination_lots() {
             BTreeMap::from([(first, Quantity::from(amount))])
         );
         assert!(share.pending_unbonds.is_empty());
+        if operator != seed {
+            let terms = DelegationTerms::read(&share.metadata).unwrap().unwrap();
+            assert_eq!(terms.commission_bps, COMMISSION_BPS);
+        }
         assert!(
             world
                 .assets()
@@ -279,7 +295,12 @@ fn prepare_scheduled_reward_fixture(
     two_validators: bool,
 ) -> ScheduledRewardFixture {
     let deployer = account(55);
-    let mut chain = funded_reward_chain(&deployer, two_validators);
+    let commission_bps = if production_pool && two_validators {
+        COMMISSION_BPS
+    } else {
+        0
+    };
+    let mut chain = funded_reward_chain(&deployer, two_validators, commission_bps);
     while chain.height() < 19 {
         chain.commit_at(EARNING_TIME - 30_000 + chain.height() * 1_000, Vec::new());
     }
@@ -302,6 +323,7 @@ fn prepare_scheduled_reward_fixture(
     let validator = account(2);
     let mut positions = vec![(
         validator.clone(),
+        commission_bps,
         BTreeMap::from([
             (validator.clone(), Quantity::from(SELF_BOND)),
             (account(3), Quantity::from(1_500_u32)),
@@ -311,6 +333,7 @@ fn prepare_scheduled_reward_fixture(
     if two_validators {
         positions.push((
             account(5),
+            0,
             BTreeMap::from([(account(5), Quantity::from(STAKE_PER_VALIDATOR))]),
         ));
     }
@@ -372,22 +395,35 @@ fn prepare_scheduled_reward_fixture(
     // Capture actual issuance after every validator's stake has been funded.
     let issued_supply = pool.reconciled_supply(&setup_block.world);
     setup_block.commit_world_overlay_for_testing().unwrap();
+    // Enactment at 19 makes 20 the first eligible parent. Its commission
+    // and positions must first appear in the certified successor at 21.
+    let service_key =
+        validation_fee_reward_state_key(&binding, &format!("Service/{period:020}")).unwrap();
     chain.commit_at(EARNING_TIME + 2, Vec::new());
+    assert_eq!(chain.height(), 20);
+    assert!(
+        state
+            .view()
+            .world
+            .smart_contract_state
+            .get(&service_key)
+            .is_none()
+    );
     chain.commit_at(EARNING_TIME + 1_002, Vec::new());
+    assert_eq!(chain.height(), 21);
     {
         let view = state.view();
-        let key =
-            validation_fee_reward_state_key(&binding, &format!("Service/{period:020}")).unwrap();
         let captured: ValidationFeeServiceSnapshot =
-            norito::decode_from_bytes(view.world.smart_contract_state.get(&key).unwrap()).unwrap();
+            norito::decode_from_bytes(view.world.smart_contract_state.get(&service_key).unwrap())
+                .unwrap();
         assert_eq!(
             captured.service_blocks,
             positions
                 .iter()
-                .map(|(validator, _)| (validator.clone(), 1))
+                .map(|(validator, ..)| (validator.clone(), 1))
                 .collect()
         );
-        for (validator, stakes) in &positions {
+        for (validator, rate, stakes) in &positions {
             let page_key =
                 validation_fee_exposure_page_key(&binding, period, validator, 0).unwrap();
             let page: ValidationFeeExposurePage =
@@ -396,7 +432,7 @@ fn prepare_scheduled_reward_fixture(
             assert_eq!(
                 page.exposure,
                 vec![ValidationFeeRewardExposure {
-                    commission_bps: 0,
+                    commission_bps: *rate,
                     service_blocks: 1,
                     stakes: stakes.clone(),
                 }]
@@ -1190,10 +1226,12 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
     let expected_claims = match (production_pool, two_validators) {
         (true, false) => vec![(2, "1.992006998"), (3, "2.988010496"), (4, "4.980017494")],
         (false, false) => vec![(2, "4"), (3, "6"), (4, "10")],
+        // Validator 2 earns floor(4,980,017,494 / 8) = 622,502,186 minor units.
+        // Its 20% self position wins the last unit after the 20/30/50 split.
         (true, true) => vec![
-            (2, "0.996003499"),
-            (3, "1.494005248"),
-            (4, "2.490008747"),
+            (2, "1.494005248"),
+            (3, "1.307254592"),
+            (4, "2.178757654"),
             (5, "4.980017494"),
         ],
         (false, true) => vec![(2, "2"), (3, "3"), (4, "5"), (5, "10")],

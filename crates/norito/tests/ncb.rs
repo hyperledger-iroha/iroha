@@ -62,15 +62,13 @@ fn ncb_column_iterators_offsets() {
     ];
     let bytes = encode_ncb_u64_str_bool_no_dict(&rows);
     let view = view_ncb_u64_str_bool(&bytes).unwrap();
-    // ids
-    let ids: Vec<u64> = view.iter_ids().collect();
-    assert_eq!(ids, rows.iter().map(|r| r.0).collect::<Vec<_>>());
-    // names
-    let names: Vec<&str> = view.iter_names().collect();
-    assert_eq!(names, rows.iter().map(|r| r.1).collect::<Vec<_>>());
-    // flags
-    let flags: Vec<bool> = view.iter_flags().collect();
-    assert_eq!(flags, rows.iter().map(|r| r.2).collect::<Vec<_>>());
+    assert_scan(|| view.iter_ids(), rows.iter().map(|r| r.0));
+    assert_scan(|| view.iter_names(), rows.iter().map(|r| r.1));
+    assert_scan(|| view.iter_flags(), rows.iter().map(|r| r.2));
+    assert_eq!(view.rows().len(), rows.len());
+    let mut names = view.iter_names();
+    assert_eq!(names.next_back(), Some("dave"));
+    assert_eq!(names.len(), rows.len() - 1);
 }
 #[test]
 fn ncb_column_iterators_dict() {
@@ -83,9 +81,62 @@ fn ncb_column_iterators_dict() {
     ];
     let bytes = encode_ncb_u64_str_bool_force_dict(&rows);
     let view = view_ncb_u64_str_bool(&bytes).unwrap();
-    let names: Vec<&str> = view.iter_names().collect();
-    assert_eq!(names, rows.iter().map(|r| r.1).collect::<Vec<_>>());
+    assert_scan(|| view.iter_names(), rows.iter().map(|r| r.1));
 }
+
+/// Exercise forward, reverse and interleaved consumption against the source rows.
+pub(super) fn assert_scan<T, I>(
+    scan: impl Fn() -> I,
+    mut expected: impl DoubleEndedIterator<Item = T> + Clone,
+) where
+    T: std::fmt::Debug + Eq,
+    I: DoubleEndedIterator<Item = T>,
+{
+    assert!(scan().eq(expected.clone()));
+    assert!(scan().rev().eq(expected.clone().rev()));
+    let mut actual = scan();
+    while let Some(last) = expected.next_back() {
+        assert_eq!(actual.next_back(), Some(last));
+        assert_eq!(actual.next(), expected.next());
+    }
+    assert_eq!(actual.next(), None);
+    assert_eq!(actual.next_back(), None);
+}
+
+#[test]
+fn ncb_name_lookups_bound_rows_and_deferred_dictionary_entries() {
+    use norito::{Error, columnar as ncb};
+
+    let plain = [(1, "雪", true), (2, "", false)];
+    let numeric = [(1, "雪", 11, true), (2, "", 12, false)];
+    for dictionary in [false, true] {
+        let body = if dictionary {
+            encode_ncb_u64_str_bool_force_dict(&plain)
+        } else {
+            encode_ncb_u64_str_bool_no_dict(&plain)
+        };
+        let strings = view_ncb_u64_str_bool(&body).unwrap();
+        let policy = ncb::ComboPolicy::default()
+            .with_dictionary(dictionary)
+            .with_u32_delta(false);
+        let mut body = ncb::encode_ncb_u64_str_u32_bool_with_policy(&numeric, policy);
+        let combo = ncb::view_ncb_u64_str_u32_bool(&body).unwrap();
+        for index in [plain.len(), usize::MAX] {
+            assert!(matches!(strings.name(index), Err(Error::LengthMismatch)));
+            assert!(matches!(combo.name(index), Err(Error::LengthMismatch)));
+        }
+        if dictionary {
+            // The last dictionary code precedes two fixed u32s and a flag byte.
+            let at = body.len() - 1 - 4 * numeric.len() - 4;
+            body[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            let combo = ncb::view_ncb_u64_str_u32_bool(&body).expect("codes are checked on access");
+            assert_eq!(combo.name(0).unwrap(), "雪");
+            assert!(matches!(combo.name(1), Err(Error::LengthMismatch)));
+            assert_eq!(combo.val(1), 12);
+        }
+    }
+}
+
 #[test]
 fn ncb_column_iterators_flag_true() {
     let labels: Vec<_> = (0..257).map(|i| format!("row-{i}")).collect();
@@ -113,7 +164,6 @@ fn ncb_column_iterators_flag_true() {
     ] {
         let rows = &rows[range];
         let positions = || (0..rows.len()).filter(|&i| rows[i].2);
-        let names = || positions().map(|i| rows[i].1);
         for bytes in [
             encode_ncb_u64_str_bool_no_dict(rows),
             encode_ncb_u64_str_bool_force_dict(rows),
@@ -124,26 +174,31 @@ fn ncb_column_iterators_flag_true() {
                 let body = &mut storage[offset..offset + bytes.len()];
                 body.copy_from_slice(&bytes);
                 let view = view_ncb_u64_str_bool(body).unwrap();
-                assert!(view.iter_flags().eq(rows.iter().map(|r| r.2)));
-                assert!(view.iter_ids_flag_true().eq(positions().map(|i| rows[i].0)));
-                assert!(view.iter_true_positions().eq(positions()));
-                assert!(view.iter_true_positions_popcount().eq(positions()));
-                assert_eq!(
-                    view.iter_true_positions_popcount64().collect::<Vec<_>>(),
-                    positions().collect::<Vec<_>>(),
-                    "rows={} offset={offset}",
-                    rows.len()
+                let names = || positions().map(|i| rows[i].1);
+                assert_eq!(view.len(), rows.len());
+                assert_eq!(view.is_empty(), rows.is_empty());
+                assert_scan(
+                    || {
+                        view.rows()
+                            .map(|row| (row.id(), row.name().unwrap(), row.flag()))
+                    },
+                    rows.iter().copied(),
                 );
-                assert!(
-                    view.iter_true_positions_popcount64_aligned()
-                        .eq(positions())
+                assert_scan(|| view.iter_flags(), rows.iter().map(|r| r.2));
+                assert_scan(|| view.iter_ids_flag_true(), positions().map(|i| rows[i].0));
+                assert_scan(|| view.iter_true_positions(), positions());
+                assert_scan(|| view.iter_true_positions_popcount(), positions());
+                assert_scan(|| view.iter_true_positions_popcount64(), positions());
+                assert_scan(
+                    || view.iter_true_positions_popcount64_aligned(),
+                    positions(),
                 );
-                assert!(view.iter_true_positions_fast().eq(positions()));
-                assert!(view.iter_names_flag_true().eq(names()));
-                assert!(view.iter_names_flag_true_popcount().eq(names()));
-                assert!(view.iter_names_flag_true_popcount64().eq(names()));
-                assert!(view.iter_names_flag_true_popcount64_aligned().eq(names()));
-                assert!(view.iter_names_flag_true_fast().eq(names()));
+                assert_scan(|| view.iter_true_positions_fast(), positions());
+                assert_scan(|| view.iter_names_flag_true(), names());
+                assert_scan(|| view.iter_names_flag_true_popcount(), names());
+                assert_scan(|| view.iter_names_flag_true_popcount64(), names());
+                assert_scan(|| view.iter_names_flag_true_popcount64_aligned(), names());
+                assert_scan(|| view.iter_names_flag_true_fast(), names());
             }
         }
     }
@@ -161,9 +216,9 @@ fn ncb_flag_index_masks_padding_and_intersects_different_lengths() {
         let index = FlagsIndex::build(&bits[..n.div_ceil(8)], n);
         let positions = || (0..n).filter(|i| !(64..128).contains(i));
         let common = || positions().filter(|&i| i < 177 && i % 2 == 0);
-        assert!(index.iter_positions().eq(positions()));
-        assert!(index.iter_positions_and(&even).eq(common()));
-        assert!(even.iter_positions_and(&index).eq(common()));
+        assert_scan(|| index.iter_positions(), positions());
+        assert_scan(|| index.iter_positions_and(&even), common());
+        assert_scan(|| even.iter_positions_and(&index), common());
     }
 }
 

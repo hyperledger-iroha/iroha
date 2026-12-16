@@ -6756,6 +6756,17 @@ impl ByteSink {
         }
     }
 
+    /// Allocate a sized payload with an optional leading layout tag.
+    /// Alignment inside the payload always starts after the tag.
+    pub(crate) fn with_layout_tag(payload_len: usize, tag: Option<u8>) -> Self {
+        let mut sink = Self::with_capacity(payload_len + usize::from(tag.is_some()));
+        if let Some(tag) = tag {
+            sink.write_u8(tag);
+            sink.headroom = 1;
+        }
+        sink
+    }
+
     fn with_headroom(payload_capacity: usize, headroom: usize) -> Self {
         Self::with_headroom_from(Vec::new(), payload_capacity, headroom)
     }
@@ -6795,7 +6806,7 @@ impl ByteSink {
     pub(crate) fn align_to(&mut self, align: usize) {
         debug_assert!(align.is_power_of_two());
         let len = self.buf.len();
-        let mis = len & (align - 1);
+        let mis = (len - self.headroom) & (align - 1);
         if mis != 0 {
             let pad = align - mis;
             self.buf.resize(len + pad, 0);
@@ -7542,6 +7553,23 @@ mod bytesink_tests {
         assert_eq!(b[0], 0xAA);
         assert!(b[1..8].iter().all(|&x| x == 0));
         assert_eq!(b[8], 0xBB);
+    }
+
+    #[test]
+    fn bytesink_layout_tag_keeps_payload_alignment() {
+        for tag in [None, Some(1)] {
+            let mut sink = ByteSink::with_layout_tag(9, tag);
+            sink.write_u8(0xaa);
+            sink.align_to(4);
+            sink.write_u32_le(42);
+            sink.align_to(8);
+            sink.write_u8(0xbb);
+            assert_eq!(sink.payload(), &[0xaa, 0, 0, 0, 42, 0, 0, 0, 0xbb]);
+            let bytes = sink.into_inner();
+            assert_eq!(bytes.len(), 9 + usize::from(tag.is_some()));
+            assert_eq!(bytes.capacity(), bytes.len());
+            assert_eq!(bytes[0], tag.unwrap_or(0xaa));
+        }
     }
 }
 /// Configuration for compression.

@@ -13,14 +13,10 @@ use iroha_data_model::{
 };
 use iroha_sccp::{
     ton_watch,
-    v1::{
-        committee::signature_from_evm192,
-        destination_abi::*,
-        evm_abi::{CertificateLogV1, decode_committee_state_return},
-    },
+    v1::{destination_abi::*, evm_abi::decode_committee_state_return},
 };
 use iroha_sccp_rpc::{
-    evm::{BlockId, BlockTag, EvmCallRequest},
+    evm::{BlockId, BlockTag, EvmCallRequest, EvmLog, decode_certificate},
     ton::AccountId as TonAccount,
 };
 
@@ -421,29 +417,10 @@ impl Lane {
                     TOPIC_LATCHED,
                 ],
             )?;
-            for log in logs {
-                check(control)?;
-                if log.removed {
-                    continue;
-                }
-                if log.topics[0] == TOPIC_CERTIFICATE {
-                    let cert = CertificateLogV1::decode(&log.topics, &log.data)?;
-                    let evidence = SubmitSccpForgeryEvidenceV1 {
-                        qc: cert.qc,
-                        header: cert.header,
-                        aggregate_signature: signature_from_evm192(&cert.signature)?,
-                        anchor: None,
-                    };
-                    if !inspect(host, evidence, &self.work, control)? {
-                        return Ok(());
-                    }
-                } else {
-                    iroha_logger::debug!(
-                        network = self.network.profile_key(),
-                        revision = row.revision,
-                        "SCCP destination progress event observed"
-                    );
-                }
+            if !inspect_evm_page(&logs, self.network, row.revision, control, |evidence| {
+                inspect(host, evidence, &self.work, control)
+            })? {
+                return Ok(());
             }
             if position == 0 {
                 // Revisit a bounded recent overlap: event positions are untrusted and an
@@ -537,6 +514,47 @@ impl Lane {
     }
 }
 
+/// An undecodable RPC row must hold this range for retry, even if later
+/// signatures are useful. Cancellation, native verification errors and a
+/// queued submission still stop work immediately under the original budget.
+fn inspect_evm_page(
+    logs: &[EvmLog],
+    network: SccpNetworkV1,
+    revision: u32,
+    control: SccpNativeReadControl<'_>,
+    mut visit: impl FnMut(SubmitSccpForgeryEvidenceV1) -> eyre::Result<bool>,
+) -> eyre::Result<bool> {
+    let mut malformed = None;
+    for log in logs {
+        check(control)?;
+        if log.removed {
+            continue;
+        }
+        if log.topics.first() != Some(&TOPIC_CERTIFICATE) {
+            iroha_logger::debug!(
+                network = network.profile_key(),
+                revision,
+                "SCCP destination progress event observed"
+            );
+            continue;
+        }
+        match decode_certificate(log) {
+            Ok(evidence) => {
+                if !visit(evidence)? {
+                    return Ok(false);
+                }
+            }
+            Err(error) => {
+                malformed.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = malformed {
+        return Err(error.into());
+    }
+    Ok(true)
+}
+
 fn check(control: SccpNativeReadControl<'_>) -> eyre::Result<()> {
     eyre::ensure!(!control.stop.load(Ordering::Acquire), "watch stopped");
     eyre::ensure!(
@@ -597,6 +615,84 @@ fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evm_watch_retries_bad_ranges_without_skipping_later_evidence() {
+        use iroha_sccp::v1::{
+            evm_abi::{AbiToken, encode_tokens},
+            finality::SccpFinalityHeaderV1,
+            hashes::word_u64,
+        };
+        let fixture: norito::json::Value = norito::json::from_str(include_str!(
+            "../../../../fixtures/sccp/evm_calldata_v1.json"
+        ))
+        .unwrap();
+        let row = &fixture["scenario"]["certificate_150_rotation"];
+        let bytes = |field: &str| {
+            hex::decode(row[field].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
+        };
+        let header = SccpFinalityHeaderV1::parse(&bytes("header")).unwrap();
+        let valid = EvmLog {
+            address: [2; 20],
+            topics: vec![
+                TOPIC_CERTIFICATE,
+                word_u64(header.height()),
+                word_u64(header.generation()),
+            ],
+            data: encode_tokens(
+                &["qc", "header", "signature_evm"].map(|name| AbiToken::Bytes(bytes(name))),
+            ),
+            log_index: Some(1),
+            transaction_index: Some(0),
+            transaction_hash: Some([3; 32]),
+            block_hash: Some([4; 32]),
+            block_number: Some(15),
+            removed: false,
+        };
+        let mut bad = valid.clone();
+        bad.log_index = Some(0);
+        bad.data.clear();
+        let logs = [
+            bad,
+            valid.clone(),
+            EvmLog {
+                log_index: Some(2),
+                ..valid
+            },
+        ];
+        let stop = AtomicBool::new(false);
+        let control = SccpNativeReadControl {
+            stop: &stop,
+            deadline: Instant::now() + std::time::Duration::from_secs(120),
+        };
+        let network = SccpNetworkV1::EthereumMainnet;
+        let mut visited = 0;
+        let result = inspect_evm_page(&logs, network, 1, control, |evidence| {
+            assert_eq!(evidence.header.as_slice(), bytes("header"));
+            assert!(evidence.anchor.is_none());
+            visited += 1;
+            Ok(true)
+        });
+        assert!(result.is_err());
+        assert_eq!(visited, 2);
+        assert!(inspect_evm_page(&logs[1..], network, 1, control, |_| Ok(true)).unwrap());
+        let mut queued = 0;
+        assert!(
+            !inspect_evm_page(&logs, network, 1, control, |_| {
+                queued += 1;
+                Ok(false)
+            })
+            .unwrap()
+        );
+        assert_eq!(queued, 1);
+        let refusal = inspect_evm_page(&logs, network, 1, control, |_| {
+            eyre::bail!("native refusal")
+        })
+        .unwrap_err();
+        assert_eq!(refusal.to_string(), "native refusal");
+        stop.store(true, Ordering::Release);
+        assert!(inspect_evm_page(&logs, network, 1, control, |_| panic!("cancelled")).is_err());
+    }
 
     #[test]
     fn watcher_alerts_before_the_default_send_horizon_is_lost() {

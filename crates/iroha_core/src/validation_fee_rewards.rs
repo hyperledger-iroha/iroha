@@ -1113,7 +1113,8 @@ pub(crate) fn reserved_fee_custody(
 
 /// A committed block folds its authenticated parent, including an empty service
 /// roster. Select the parent's payout revision, since a new enactment becomes
-/// effective one block later and cannot price service retroactively.
+/// effective one block later and cannot price service retroactively. Check
+/// receipt retirement against the restored block itself, including undo.
 pub(crate) fn validate_service_height_at_cut(
     world: &impl WorldReadOnly,
     height: u64,
@@ -1144,21 +1145,21 @@ pub(crate) fn validate_service_height_at_cut(
         ))
         .into());
     }
-    Ok(())
+    history::validate_cut(world, &binding, height)
 }
 
-/// Reconcile historical reward and retail frontier sources only during restoration.
+/// Reconcile reward and retail history and report the latest retained right's height.
 pub(crate) fn validate_fee_reward_history(
     world: &impl WorldReadOnly,
-) -> Result<(), ExecutionAttemptError<Error>> {
+) -> Result<u64, ExecutionAttemptError<Error>> {
     crate::retail_fee::validate_reward_history_frontier(world)
         .map_err(|error| error.map_rejection(fail))?;
     if let Some(binding) = crate::validation_fee::retained_payout_custody_binding(world)
         .map_err(|error| error.map_rejection(fail))?
     {
-        reconciliation::validate(world, &binding)?;
+        return reconciliation::validate(world, &binding);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// Check the two current custody balances against their additive indexed reserves.
@@ -1748,6 +1749,35 @@ mod tests {
         smart_contract::ContractAddress,
     };
     use iroha_model_base::{domain::DomainId, name::Name, topology::DataSpaceId};
+
+    #[test]
+    fn reward_restore_binds_journal_and_checkpoint_to_their_block() {
+        crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, policy| {
+            let (_, binding) = network_xor_claim_fixture(stx, policy);
+            let height = stx.block_height();
+            history::validate_cut(&stx.world, &binding, 0).unwrap();
+            seed_claim_credit(stx, &binding, &account(2), 200, 200);
+            signed_claim_all(stx, &binding, &account(2));
+            history::validate_cut(&stx.world, &binding, height).unwrap();
+            for other in [height - 1, height + 1] {
+                let err = history::validate_cut(&stx.world, &binding, other).unwrap_err();
+                assert!(err.to_string().contains("another block"), "{err}");
+            }
+            let key = state_key(&binding, "HistoryCheckpoint").unwrap();
+            for compacted in [height - 1, height, height + 1] {
+                let checkpoint = history::Checkpoint {
+                    height: compacted,
+                    archive_chain: (compacted > 0).then(|| Hash::new(b"previous reward archive")),
+                    ..Default::default()
+                };
+                write(stx, key.clone(), &checkpoint).unwrap();
+                assert_eq!(
+                    history::validate_cut(&stx.world, &binding, height).is_ok(),
+                    compacted < height,
+                );
+            }
+        });
+    }
 
     #[test]
     fn service_clock_uses_parent_activation_and_rejects_skipped_or_stale_service() {

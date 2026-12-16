@@ -515,9 +515,9 @@ const TAIRA_INROU_WORKSPACE_SCHEMA_VERSION_V1: u16 = 1;
 const TAIRA_INROU_WORKSPACE_CONTAINER_FILE_V1: &str = "container_manifest.json";
 const TAIRA_INROU_WORKSPACE_SERVICE_FILE_V1: &str = "service_manifest.json";
 const TAIRA_INROU_WORKSPACE_BUNDLE_FILE_V1: &str = "bundle.tgz";
-const TAIRA_INROU_WORKSPACE_KERNEL_FILE_V1: &str = "inrou/aarch64/vmlinux";
-const TAIRA_INROU_WORKSPACE_ROOTFS_FILE_V1: &str = "inrou/aarch64/rootfs.ext4";
-const TAIRA_INROU_WORKSPACE_INITRD_FILE_V1: &str = "inrou/aarch64/initrd.img";
+const TAIRA_INROU_WORKSPACE_KERNEL_FILE_V1: &str = "inrou/x86_64/vmlinux";
+const TAIRA_INROU_WORKSPACE_ROOTFS_FILE_V1: &str = "inrou/x86_64/rootfs.ext4";
+const TAIRA_INROU_WORKSPACE_INITRD_FILE_V1: &str = "inrou/x86_64/initrd.img";
 const TAIRA_INROU_STAGE_RECEIPT_FILE_V1: &str = "receipt.json";
 const TAIRA_INROU_STAGE_CONTAINER_FILE_V1: &str = "container.json";
 const TAIRA_INROU_STAGE_SERVICE_FILE_V1: &str = "service.json";
@@ -526,7 +526,7 @@ const TAIRA_INROU_STAGE_GUEST_PAYLOAD_DIR_V1: &str = "payloads/guest";
 const TAIRA_INROU_STAGE_DISCOVERY_PAYLOAD_DIR_V1: &str = "payloads/discovery";
 const TAIRA_INROU_STAGE_DISCOVERY_DOCUMENT_FILE_V1: &str = "payloads/discovery/index.json";
 const TAIRA_INROU_STAGE_BUNDLE_MANIFEST_FILE_V1: &str = "manifests/bundle.to";
-const TAIRA_INROU_STAGE_GUEST_MANIFEST_FILE_V1: &str = "manifests/aarch64.to";
+const TAIRA_INROU_STAGE_GUEST_MANIFEST_FILE_V1: &str = "manifests/x86_64.to";
 const TAIRA_INROU_STAGE_DISCOVERY_MANIFEST_FILE_V1: &str = "manifests/discovery.to";
 const TAIRA_INROU_STAGE_SOURCE_MANIFEST_MAX_BYTES_V1: u64 = 1024 * 1024;
 const TAIRA_INROU_STAGE_MAX_GUEST_BYTES_V1: u64 = defaults::taira::INROU_GUEST_IMAGE_MAX_BYTES;
@@ -545,9 +545,9 @@ const TAIRA_INROU_CANARY_CONTAINER_TEMPLATE_V1: &str =
     include_str!("../../../fixtures/soracloud/sora_container_manifest_v1.json");
 const TAIRA_INROU_CANARY_SERVICE_TEMPLATE_V1: &str =
     include_str!("../../../fixtures/soracloud/sora_service_manifest_v1.json");
-const TAIRA_INROU_CANARY_KERNEL_PATH_V1: &str = "/inrou/aarch64/vmlinux";
-const TAIRA_INROU_CANARY_ROOTFS_PATH_V1: &str = "/inrou/aarch64/rootfs.ext4";
-const TAIRA_INROU_CANARY_INITRD_PATH_V1: &str = "/inrou/aarch64/initrd.img";
+const TAIRA_INROU_CANARY_KERNEL_PATH_V1: &str = "/inrou/x86_64/vmlinux";
+const TAIRA_INROU_CANARY_ROOTFS_PATH_V1: &str = "/inrou/x86_64/rootfs.ext4";
+const TAIRA_INROU_CANARY_INITRD_PATH_V1: &str = "/inrou/x86_64/initrd.img";
 const TAIRA_INROU_CANARY_CPU_MILLIS_V1: u32 = defaults::taira::INROU_CANARY_CPU_MILLIS;
 const TAIRA_INROU_CANARY_MEMORY_BYTES_V1: u64 = defaults::taira::INROU_CANARY_MEMORY_BYTES;
 const TAIRA_INROU_CANARY_EPHEMERAL_STORAGE_BYTES_V1: u64 =
@@ -7142,15 +7142,15 @@ fn canonical_taira_inrou_canary_deploy_bundle() -> Result<(UnpublishedDeployment
         .ok_or_else(|| eyre!("canonical HTTP service template did not select Inrou"))?;
     inrou
         .guest_images
-        .retain(|guest_isa, _| guest_isa == "aarch64");
-    let aarch64 = inrou
+        .retain(|guest_isa, _| guest_isa == "x86_64");
+    let guest_image = inrou
         .guest_images
-        .get_mut("aarch64")
-        .ok_or_else(|| eyre!("canonical Inrou template is missing its AArch64 guest image"))?;
-    TAIRA_INROU_CANARY_KERNEL_PATH_V1.clone_into(&mut aarch64.kernel_image_path);
-    TAIRA_INROU_CANARY_ROOTFS_PATH_V1.clone_into(&mut aarch64.rootfs_image_path);
-    aarch64.initrd_image_path = Some(TAIRA_INROU_CANARY_INITRD_PATH_V1.to_owned());
-    aarch64.published_artifact = ();
+        .get_mut("x86_64")
+        .ok_or_else(|| eyre!("canonical Inrou template is missing its x86_64 guest image"))?;
+    TAIRA_INROU_CANARY_KERNEL_PATH_V1.clone_into(&mut guest_image.kernel_image_path);
+    TAIRA_INROU_CANARY_ROOTFS_PATH_V1.clone_into(&mut guest_image.rootfs_image_path);
+    guest_image.initrd_image_path = Some(TAIRA_INROU_CANARY_INITRD_PATH_V1.to_owned());
+    guest_image.published_artifact = ();
     service.service_name = service_name;
     // The unpublished workspace does not claim a deployable revision. Staging
     // replaces this sentinel with the digest of the admitted artifact graph.
@@ -7264,21 +7264,19 @@ fn validate_taira_inrou_canary_container(container: &SoraContainerManifestV1) ->
         .as_ref()
         .ok_or_else(|| eyre!("Taira Inrou canary container is missing its Inrou manifest"))?;
     if inrou.guest_images.len() != 1
-        || !inrou
-            .guest_images
-            .contains_key(&SoraInrouGuestIsaV1::Aarch64)
+        || !inrou.guest_images.contains_key(&SoraInrouGuestIsaV1::X8664)
     {
         return Err(eyre!(
-            "Taira Inrou canary requires exactly one AArch64 guest-image profile"
+            "Taira Inrou canary requires exactly one x86_64 guest-image profile"
         ));
     }
-    let aarch64 = &inrou.guest_images[&SoraInrouGuestIsaV1::Aarch64];
-    if aarch64.kernel_image_path != TAIRA_INROU_CANARY_KERNEL_PATH_V1
-        || aarch64.rootfs_image_path != TAIRA_INROU_CANARY_ROOTFS_PATH_V1
-        || aarch64.initrd_image_path.as_deref() != Some(TAIRA_INROU_CANARY_INITRD_PATH_V1)
+    let guest_image = &inrou.guest_images[&SoraInrouGuestIsaV1::X8664];
+    if guest_image.kernel_image_path != TAIRA_INROU_CANARY_KERNEL_PATH_V1
+        || guest_image.rootfs_image_path != TAIRA_INROU_CANARY_ROOTFS_PATH_V1
+        || guest_image.initrd_image_path.as_deref() != Some(TAIRA_INROU_CANARY_INITRD_PATH_V1)
     {
         return Err(eyre!(
-            "Taira Inrou canary requires the exact AArch64 kernel, rootfs, and initrd paths"
+            "Taira Inrou canary requires the exact x86_64 kernel, rootfs, and initrd paths"
         ));
     }
     Ok(())
@@ -8041,9 +8039,9 @@ fn validate_taira_inrou_workspace_members(directory: &Path, expected: &[&str]) -
 fn validate_generated_taira_inrou_workspace(output_dir: &Path) -> Result<()> {
     validate_taira_inrou_workspace_entry(output_dir, true, "Taira Inrou workspace")?;
     let inrou_dir = output_dir.join("inrou");
-    let aarch64_dir = inrou_dir.join("aarch64");
+    let guest_dir = inrou_dir.join("x86_64");
     validate_taira_inrou_workspace_entry(&inrou_dir, true, "Taira Inrou workspace directory")?;
-    validate_taira_inrou_workspace_entry(&aarch64_dir, true, "Taira Inrou workspace directory")?;
+    validate_taira_inrou_workspace_entry(&guest_dir, true, "Taira Inrou workspace directory")?;
     validate_taira_inrou_workspace_members(
         output_dir,
         &[
@@ -8053,11 +8051,8 @@ fn validate_generated_taira_inrou_workspace(output_dir: &Path) -> Result<()> {
             "inrou",
         ],
     )?;
-    validate_taira_inrou_workspace_members(&inrou_dir, &["aarch64"])?;
-    validate_taira_inrou_workspace_members(
-        &aarch64_dir,
-        &["vmlinux", "rootfs.ext4", "initrd.img"],
-    )?;
+    validate_taira_inrou_workspace_members(&inrou_dir, &["x86_64"])?;
+    validate_taira_inrou_workspace_members(&guest_dir, &["vmlinux", "rootfs.ext4", "initrd.img"])?;
 
     let container_path = output_dir.join(TAIRA_INROU_WORKSPACE_CONTAINER_FILE_V1);
     let service_path = output_dir.join(TAIRA_INROU_WORKSPACE_SERVICE_FILE_V1);
@@ -8108,8 +8103,8 @@ fn validate_generated_taira_inrou_workspace(output_dir: &Path) -> Result<()> {
         .container
         .inrou
         .as_ref()
-        .and_then(|inrou| inrou.guest_images.get("aarch64"))
-        .ok_or_else(|| eyre!("generated Taira Inrou workspace lost its AArch64 guest image"))?;
+        .and_then(|inrou| inrou.guest_images.get("x86_64"))
+        .ok_or_else(|| eyre!("generated Taira Inrou workspace lost its x86_64 guest image"))?;
     let rootfs_member = inrou_member_path(&image.rootfs_image_path)?;
     let members = vec![
         inrou_member_path(&image.kernel_image_path)?,
@@ -8151,11 +8146,11 @@ pub fn create_taira_inrou_canary_workspace(
     output_dir: &Path,
 ) -> Result<TairaInrouWorkspaceReceiptV1> {
     let kernel_metadata =
-        taira_inrou_workspace_source_metadata(kernel_path, "Taira AArch64 kernel source")?;
+        taira_inrou_workspace_source_metadata(kernel_path, "Taira x86_64 kernel source")?;
     let rootfs_metadata =
-        taira_inrou_workspace_source_metadata(rootfs_path, "Taira AArch64 rootfs source")?;
+        taira_inrou_workspace_source_metadata(rootfs_path, "Taira x86_64 rootfs source")?;
     let initrd_metadata =
-        taira_inrou_workspace_source_metadata(initrd_path, "Taira AArch64 initrd source")?;
+        taira_inrou_workspace_source_metadata(initrd_path, "Taira x86_64 initrd source")?;
     #[cfg(unix)]
     {
         let identities = [
@@ -8168,7 +8163,7 @@ pub fn create_taira_inrou_canary_workspace(
             || identities[1] == identities[2]
         {
             return Err(eyre!(
-                "Taira AArch64 kernel, rootfs, and initrd sources must be three distinct files"
+                "Taira x86_64 kernel, rootfs, and initrd sources must be three distinct files"
             ));
         }
     }
@@ -8193,17 +8188,17 @@ pub fn create_taira_inrou_canary_workspace(
     create_taira_owner_only_directory(output_dir, "Taira Inrou workspace directory")?;
     let result = (|| -> Result<TairaInrouWorkspaceReceiptV1> {
         let inrou_dir = output_dir.join("inrou");
-        let aarch64_dir = inrou_dir.join("aarch64");
+        let guest_dir = inrou_dir.join("x86_64");
         #[cfg(windows)]
         let _inrou_directory =
             create_taira_owner_only_subdirectory(&inrou_dir, "Taira Inrou workspace directory")?;
         #[cfg(not(windows))]
         create_taira_owner_only_subdirectory(&inrou_dir, "Taira Inrou workspace directory")?;
         #[cfg(windows)]
-        let _aarch64_directory =
-            create_taira_owner_only_subdirectory(&aarch64_dir, "Taira Inrou workspace directory")?;
+        let _guest_directory =
+            create_taira_owner_only_subdirectory(&guest_dir, "Taira Inrou workspace directory")?;
         #[cfg(not(windows))]
-        create_taira_owner_only_subdirectory(&aarch64_dir, "Taira Inrou workspace directory")?;
+        create_taira_owner_only_subdirectory(&guest_dir, "Taira Inrou workspace directory")?;
 
         let container_path = output_dir.join(TAIRA_INROU_WORKSPACE_CONTAINER_FILE_V1);
         let service_path = output_dir.join(TAIRA_INROU_WORKSPACE_SERVICE_FILE_V1);
@@ -8640,8 +8635,8 @@ pub fn stage_taira_inrou_canary_deployment(
             .container
             .inrou
             .as_ref()
-            .and_then(|inrou| inrou.guest_images.get("aarch64"))
-            .ok_or_else(|| eyre!("Taira AArch64 guest image disappeared during staging"))?;
+            .and_then(|inrou| inrou.guest_images.get("x86_64"))
+            .ok_or_else(|| eyre!("Taira x86_64 guest image disappeared during staging"))?;
         let rootfs_member_path = inrou_member_path(&image.rootfs_image_path)?;
         let rootfs_logical_path = rootfs_member_path
             .split('/')
@@ -8654,7 +8649,7 @@ pub fn stage_taira_inrou_canary_deployment(
                 image
                     .initrd_image_path
                     .as_deref()
-                    .expect("validated Taira AArch64 image has an initrd"),
+                    .expect("validated Taira x86_64 image has an initrd"),
             )?,
         ];
         let logical_member_paths = taira_stage_logical_member_paths(&member_paths)?;
@@ -8734,7 +8729,7 @@ pub fn stage_taira_inrou_canary_deployment(
         )?;
         let guest_content_cid = encode_content_cid(&guest_manifest.manifest.root_cid);
         let mut bundle = bundle.into_admitted(BTreeMap::from([(
-            SoraInrouGuestIsaV1::Aarch64,
+            SoraInrouGuestIsaV1::X8664,
             SoraPublishedInrouGuestImageArtifactV1 {
                 manifest_digest_hex: guest_manifest.digest_hex.clone(),
                 content_cid: guest_content_cid.clone(),
@@ -8793,7 +8788,7 @@ pub fn stage_taira_inrou_canary_deployment(
             bundle_hash: bundle_hash.to_string(),
             bundle_content_cid: encode_content_cid(&bundle_manifest.manifest.root_cid),
             bundle_manifest_digest_hex: bundle_manifest.digest_hex,
-            guest_isa: SoraInrouGuestIsaV1::Aarch64.as_str().to_owned(),
+            guest_isa: SoraInrouGuestIsaV1::X8664.as_str().to_owned(),
             guest_payload_dir: TAIRA_INROU_STAGE_GUEST_PAYLOAD_DIR_V1.to_owned(),
             guest_manifest_file: TAIRA_INROU_STAGE_GUEST_MANIFEST_FILE_V1.to_owned(),
             guest_content_cid,
@@ -9950,10 +9945,10 @@ fn validate_taira_stage_layout(
             receipt.service_version
         ));
     }
-    if receipt.guest_isa != SoraInrouGuestIsaV1::Aarch64.as_str() {
+    if receipt.guest_isa != SoraInrouGuestIsaV1::X8664.as_str() {
         return Err(eyre!(
             "Taira Inrou stage guest ISA must be `{}`",
-            SoraInrouGuestIsaV1::Aarch64.as_str()
+            SoraInrouGuestIsaV1::X8664.as_str()
         ));
     }
     Ok(())
@@ -10298,8 +10293,8 @@ fn load_verified_taira_inrou_stage_contents(
         .container
         .inrou
         .as_ref()
-        .and_then(|inrou| inrou.guest_images.get(&SoraInrouGuestIsaV1::Aarch64))
-        .expect("validated Taira bundle has one AArch64 image");
+        .and_then(|inrou| inrou.guest_images.get(&SoraInrouGuestIsaV1::X8664))
+        .expect("validated Taira bundle has one x86_64 image");
     let member_paths = vec![
         inrou_member_path(&image.kernel_image_path)?,
         inrou_member_path(&image.rootfs_image_path)?,
@@ -10307,7 +10302,7 @@ fn load_verified_taira_inrou_stage_contents(
             image
                 .initrd_image_path
                 .as_deref()
-                .expect("validated Taira AArch64 image has an initrd"),
+                .expect("validated Taira x86_64 image has an initrd"),
         )?,
     ];
     validate_exact_taira_stage_tree(stage_dir, &member_paths)?;
@@ -10377,14 +10372,14 @@ fn load_verified_taira_inrou_stage_contents(
         .container
         .inrou
         .as_ref()
-        .and_then(|inrou| inrou.guest_images.get(&SoraInrouGuestIsaV1::Aarch64))
+        .and_then(|inrou| inrou.guest_images.get(&SoraInrouGuestIsaV1::X8664))
         .map(|image| &image.published_artifact)
-        .ok_or_else(|| eyre!("Taira Inrou staged container lacks its published AArch64 ref"))?;
+        .ok_or_else(|| eyre!("Taira Inrou staged container lacks its published x86_64 ref"))?;
     if published.manifest_digest_hex != receipt.guest_manifest_digest_hex
         || published.content_cid != receipt.guest_content_cid
     {
         return Err(eyre!(
-            "Taira Inrou staged AArch64 ref does not match the exact staged manifest"
+            "Taira Inrou staged x86_64 ref does not match the exact staged manifest"
         ));
     }
     let discovery_payload_dir = stage_dir.join(TAIRA_INROU_STAGE_DISCOVERY_PAYLOAD_DIR_V1);
@@ -11119,8 +11114,8 @@ pub fn verify_taira_inrou_prepared_transaction_identity_v1(
                 .container
                 .inrou
                 .as_ref()
-                .and_then(|inrou| inrou.guest_images.get(&SoraInrouGuestIsaV1::Aarch64))
-                .ok_or_else(|| eyre!("prepared Inrou deployment omits its AArch64 guest"))?;
+                .and_then(|inrou| inrou.guest_images.get(&SoraInrouGuestIsaV1::X8664))
+                .ok_or_else(|| eyre!("prepared Inrou deployment omits its x86_64 guest"))?;
             if bundle.service.service_name.as_ref() != stage.service_name
                 || bundle.service.service_version != stage.service_version
                 || route.host != stage.route_host

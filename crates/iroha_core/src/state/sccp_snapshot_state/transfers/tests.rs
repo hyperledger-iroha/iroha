@@ -65,7 +65,7 @@ fn burn(nonce: u64, status: Inbound) -> ([u8; 32], SccpInboundRecordV1) {
                 block_hash: [1; 32],
                 index_in_block: 0,
             },
-            proven_at_height: 1,
+            proven_at_height: 2,
             fee_due: 0,
             status,
         },
@@ -85,10 +85,141 @@ fn put_transfer(block: &mut WorldBlock<'_>, bounce: bool, status: Outbound) -> [
     id
 }
 
-fn check(world: &mut WorldData) -> Result<(), SccpRestoreError> {
+fn check(world: &mut WorldData, height: u64) -> Result<(), SccpRestoreError> {
     check_burn_changes(&mut world.sccp_inbound_messages)?;
     validate_revision_obligations(&mut world.sccp_routes, &mut world.sccp_pending_counts, None)?;
-    validate(world, &DEFAULT_TEST_NETWORK_ID)
+    validate(world, &DEFAULT_TEST_NETWORK_ID, height)
+}
+
+#[test]
+fn a_dense_nonce_index_must_follow_commitment_order() {
+    for reversed in [false, true] {
+        let mut world = World::default();
+        let mut r = route();
+        r.revisions.get_mut(&1).unwrap().next_outbound_nonce = 2;
+        let word = r.revisions[&1].destination_word;
+        world.sccp_routes.insert(NET, r);
+        for index in [0_u32, 1] {
+            let (_, mut row) = transfer(false, Outbound::Recorded);
+            row.nonce = u64::from(index);
+            row.commitment_index = if reversed { 1 - index } else { index };
+            let mut p = SccpTransferPayloadV1::decode(&row.payload).unwrap();
+            p.nonce = row.nonce;
+            let id = p.message_id(DEFAULT_TEST_NETWORK_ID.as_bytes()).unwrap();
+            row.payload = p.encode().unwrap();
+            row.leaf = hashes::transfer_leaf(&id, &word);
+            world.sccp_block_leaves.insert(
+                (row.height, row.commitment_index),
+                SccpLeafRefV1::transfer(id),
+            );
+            world.sccp_outbound_by_nonce.insert((NET, 1, row.nonce), id);
+            world.sccp_outbound_messages.insert(id, row);
+        }
+        let world: &mut WorldData = &mut world;
+        let result = check_outbox(
+            ChainTip {
+                network_id: &DEFAULT_TEST_NETWORK_ID,
+                height: 3,
+            },
+            &world.sccp_routes.history(),
+            &world.sccp_outbound_messages.history(),
+            &world.sccp_outbound_by_nonce.history(),
+            &world.sccp_block_leaves.history(),
+            |_, _| false,
+        );
+        assert_eq!(result.is_ok(), !reversed);
+    }
+}
+
+#[test]
+fn only_a_test_operator_can_record_a_control_after_a_transfer() {
+    use iroha_data_model::parameter::{Parameter, sccp_operator};
+    use iroha_sccp::v1::control::{ControlLeafV1, TRACK_PARLIAMENT, control_leaf};
+    for (reversed, operator, fast, valid) in [
+        (false, false, false, true),
+        (true, false, false, false),
+        (true, true, false, true),
+        (true, true, true, false),
+    ] {
+        let mut world = World::default();
+        if operator {
+            world
+                .set_parameter_for_testing(Parameter::Custom(
+                    sccp_operator::custom_parameter(&authority(3)).unwrap(),
+                ))
+                .unwrap();
+        }
+        let (id, mut message) = transfer(false, Outbound::Recorded);
+        let height = message.height;
+        let control_index = u32::from(reversed);
+        message.commitment_index = 1 - control_index;
+        let fields = ControlLeafV1 {
+            route_revision: 1,
+            control_nonce: 1,
+            track: if fast {
+                iroha_sccp::v1::control::TRACK_FAST_PAUSE
+            } else {
+                TRACK_PARLIAMENT
+            },
+            parliament_paused: 0,
+            fast_pause_until_ms: if fast { 123 } else { 0 },
+            certificate_id: [4; 32],
+            effect_hash: [5; 32],
+        };
+        let control = control_leaf(
+            DEFAULT_TEST_NETWORK_ID.as_bytes(),
+            NET,
+            &route().revisions[&1].destination_word,
+            &fields,
+        )
+        .unwrap();
+        let root = if reversed {
+            hashes::node(&message.leaf, &control)
+        } else {
+            hashes::node(&control, &message.leaf)
+        };
+        world.sccp_control_messages.insert(
+            (NET, 1, 1),
+            SccpControlRecordV1 {
+                height,
+                commitment_index: control_index,
+                leaf: control,
+                track: fields.track,
+                parliament_paused: false,
+                fast_pause_until_ms: fields.fast_pause_until_ms,
+                certificate_id: fields.certificate_id,
+                effect_hash: fields.effect_hash,
+            },
+        );
+        world
+            .sccp_block_leaves
+            .insert((height, control_index), SccpLeafRefV1::control(NET, 1, 1));
+        world.sccp_block_leaves.insert(
+            (height, message.commitment_index),
+            SccpLeafRefV1::transfer(id),
+        );
+        world.sccp_outbound_messages.insert(id, message);
+        world.sccp_block_commitments.insert(
+            height,
+            SccpBlockCommitmentV1 {
+                root,
+                message_count: 2,
+                history_index: 0,
+            },
+        );
+        let leaf = hashes::history_leaf(height, &root, 2);
+        world.sccp_history_leaves.insert(0, (height, leaf));
+        world
+            .sccp_history
+            .replace_current_preserving_predecessor(SccpHistoryStateV1 {
+                size: 1,
+                peaks: vec![leaf],
+            });
+        assert_eq!(
+            super::super::history::validate(&mut world, height + 1).is_ok(),
+            valid
+        );
+    }
 }
 
 #[test]
@@ -104,6 +235,7 @@ fn both_images_require_a_bijection_with_nonces_and_transfer_leaves() {
         "digest",
         "sender",
         "face",
+        "before registration",
         "escrow",
         "payload",
     ] {
@@ -117,6 +249,9 @@ fn both_images_require_a_bijection_with_nonces_and_transfer_leaves() {
                     let mut r = route();
                     r.revisions.get_mut(&1).unwrap().next_outbound_nonce = 1;
                     match damage {
+                        "before registration" => {
+                            r.revisions.get_mut(&1).unwrap().registered_at_height = row.height + 1;
+                        }
                         "missing" => {
                             block.sccp_outbound_by_nonce.remove((NET, 1, 0));
                         }
@@ -153,7 +288,7 @@ fn both_images_require_a_bijection_with_nonces_and_transfer_leaves() {
                 block.commit();
             }
             assert_eq!(
-                check(&mut world).is_ok(),
+                check(&mut world, 3).is_ok(),
                 damage == "none",
                 "{damage}, undo={undo}"
             );
@@ -198,19 +333,24 @@ fn only_open_claims_can_be_voided_and_terminals_cannot_reopen() {
         ..proof
     });
     let early = Outbound::Stranded(SccpStatusHeightV1 { height: 2 });
-    for (prior, now, closed, valid) in [
-        (Outbound::Recorded, DONE, false, true),
-        (Outbound::Recorded, HELD, false, true),
-        (HELD, retry, true, true),
-        (HELD, changed, false, false),
-        (HELD, early, false, false),
-        (HELD, empty, false, false),
-        (HELD, Outbound::Recorded, false, false),
-        (DONE, HELD, false, false),
-        (DONE, DONE, true, true),
-        (HELD, DONE, true, true),
-        (Outbound::Recorded, HELD, true, false),
-        (Outbound::Recorded, DONE, true, false),
+    for (prior, now, height, closed, valid) in [
+        (Outbound::Recorded, DONE, 4, false, true),
+        (Outbound::Recorded, DONE, 3, false, false),
+        (Outbound::Recorded, DONE, 5, false, false),
+        (Outbound::Recorded, HELD, 3, false, true),
+        (Outbound::Recorded, HELD, 4, false, false),
+        (HELD, retry, 4, true, true),
+        (HELD, retry, 3, true, false),
+        (HELD, changed, 4, false, false),
+        (HELD, early, 4, false, false),
+        (HELD, empty, 4, false, false),
+        (HELD, Outbound::Recorded, 4, false, false),
+        (DONE, HELD, 5, false, false),
+        (DONE, DONE, 5, true, true),
+        (DONE, DONE, 4, true, false),
+        (HELD, DONE, 4, true, true),
+        (Outbound::Recorded, HELD, 3, true, false),
+        (Outbound::Recorded, DONE, 4, true, false),
     ] {
         let mut world = World::default();
         let mut block = world.block();
@@ -223,9 +363,9 @@ fn only_open_claims_can_be_voided_and_terminals_cannot_reopen() {
         }
         block.commit();
         assert_eq!(
-            check(&mut world).is_ok(),
+            check(&mut world, height).is_ok(),
             valid,
-            "{prior:?} → {now:?}, priced={closed}"
+            "{prior:?} → {now:?}, tip={height}, priced={closed}"
         );
     }
     let mut world = World::default();
@@ -235,7 +375,7 @@ fn only_open_claims_can_be_voided_and_terminals_cannot_reopen() {
     let mut block = world.block();
     block.sccp_outbound_messages.remove(id);
     block.commit();
-    assert!(check(&mut world).is_err());
+    assert!(check(&mut world, 5).is_err());
 }
 
 #[test]
@@ -283,7 +423,10 @@ fn each_bounce_consumes_one_new_escrow_transfer() {
             // one slot so the wrong sender must fail the identity check itself.
             let data: &mut WorldData = &mut world;
             let result = check_burns(
-                &DEFAULT_TEST_NETWORK_ID,
+                ChainTip {
+                    network_id: &DEFAULT_TEST_NETWORK_ID,
+                    height: 2,
+                },
                 &data.sccp_routes.history(),
                 &data.sccp_outbound_messages.history(),
                 &data.sccp_inbound_messages.history(),
@@ -293,10 +436,87 @@ fn each_bounce_consumes_one_new_escrow_transfer() {
             );
             assert_eq!(result.is_ok(), case == "valid", "{case}");
         }
-        assert_eq!(check(&mut world).is_ok(), case == "valid", "{case}");
+        assert_eq!(check(&mut world, 2).is_ok(), case == "valid", "{case}");
         if case == "valid" {
+            assert!(check(&mut world, 3).is_err(), "backdated bounce");
             world.block().commit();
-            check(&mut world).expect("both records predate this block");
+            check(&mut world, 3).expect("both records predate this block");
+        }
+    }
+}
+
+#[test]
+fn empty_deployments_still_bind_the_registration_block() {
+    for (registered, retained, removed, height, valid) in [
+        (0, false, false, 0, false),
+        (2, false, false, 0, false),
+        (2, false, false, 2, true),
+        (2, false, false, 3, false),
+        (3, false, false, 2, false),
+        (2, true, false, 3, true),
+        (2, true, false, 2, false),
+        (2, true, true, 3, true),
+        (2, true, true, 2, false),
+    ] {
+        let mut world = World::default();
+        let mut r = sample_route(NET);
+        r.escrow = sccp_xor_route_escrow_account_id_v1(&DEFAULT_TEST_NETWORK_ID, NET).unwrap();
+        r.revisions.get_mut(&1).unwrap().registered_at_height = registered;
+        let mut block = world.block();
+        block.sccp_routes.insert(NET, r.clone());
+        block.commit();
+        if retained {
+            let mut block = world.block();
+            if removed {
+                r.revisions.clear();
+                block.sccp_routes.insert(NET, r);
+            }
+            block.commit();
+        }
+        assert_eq!(
+            check(&mut world, height).is_ok(),
+            valid,
+            "{registered} {retained} {removed} {height}"
+        );
+    }
+}
+
+#[test]
+fn a_burn_proof_belongs_to_its_first_block_even_when_settled_inline() {
+    for (registered, proven, paid, valid) in [
+        (2, 3, None, true),
+        (2, 3, Some(3), true),
+        (2, 3, Some(4), false),
+        (2, 2, None, false),
+        (2, 4, None, false),
+        (4, 3, None, false),
+    ] {
+        let mut world = World::default();
+        let mut block = world.block();
+        let mut r = route();
+        r.revisions.get_mut(&1).unwrap().registered_at_height = registered;
+        block.sccp_routes.insert(NET, r);
+        block.commit();
+        let mut block = world.block();
+        let status = paid.map_or(Inbound::pending(Reason::Held), |height| {
+            Inbound::Released(SccpInboundSettledV1 { height, payout: 3 })
+        });
+        let (id, mut row) = burn(1, status);
+        row.proven_at_height = proven;
+        block.sccp_inbound_messages.insert(id, row);
+        block.commit();
+        assert_eq!(
+            check(&mut world, 3).is_ok(),
+            valid,
+            "{registered} {proven} {paid:?}"
+        );
+        if valid {
+            world.block().commit();
+            check(&mut world, 4).expect("the proof survives an idle block");
+            assert!(
+                check(&mut world, 3).is_err(),
+                "parent cannot contain a tip proof"
+            );
         }
     }
 }
@@ -324,7 +544,7 @@ fn grace_is_bounded_on_enrollment_and_a_completed_burn_cannot_return() {
         }
         block.commit();
         assert_eq!(
-            check(&mut world).is_ok(),
+            check(&mut world, 2).is_ok(),
             valid,
             "delay={delay}, priced={closed}"
         );
@@ -334,21 +554,23 @@ fn grace_is_bounded_on_enrollment_and_a_completed_burn_cannot_return() {
         let mut block = world.block();
         *block.sccp_liability_clock.get_mut() = 10 + delay;
         block.commit();
-        check(&mut world).expect("aged unlock");
+        check(&mut world, 3).expect("aged unlock");
         let mut block = world.block();
         let mut settled = row.clone();
         settled.status = Inbound::Released(SccpInboundSettledV1 {
-            height: 3,
+            height: 4,
             payout: 3,
         });
         block.sccp_inbound_messages.insert(id, settled);
         block.sccp_release_at.remove(hex::encode(id));
         block.commit();
-        check(&mut world).unwrap();
+        check(&mut world, 4).unwrap();
+        assert!(check(&mut world, 3).is_err(), "future payout");
+        assert!(check(&mut world, 5).is_err(), "backdated payout");
         let mut block = world.block();
         block.sccp_inbound_messages.insert(id, row);
         block.commit();
-        assert!(check(&mut world).is_err());
+        assert!(check(&mut world, 5).is_err());
     }
 }
 
@@ -391,7 +613,7 @@ fn historical_payouts_must_be_face_or_the_original_per_claim_entitlement() {
         block.commit();
         world.block().commit();
         assert_eq!(
-            check(&mut world).is_ok(),
+            check(&mut world, 4).is_ok(),
             valid,
             "payout={payout} priced={priced}"
         );

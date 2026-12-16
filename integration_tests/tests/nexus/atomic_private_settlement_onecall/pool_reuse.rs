@@ -444,6 +444,13 @@ fn wallet_error_category(error: &eyre::Report) -> &'static str {
     if error.is::<iroha::client::PrivateSettlementAdmissionError>() {
         return "admission";
     }
+    if let Some(response) = error.downcast_ref::<iroha::client::NativeReadHttpError>() {
+        return match response.status() {
+            429 => "http_429",
+            503 => "http_503",
+            _ => "http_other",
+        };
+    }
     let mut category = "other";
     for cause in error.chain() {
         if let Some(http) = cause.downcast_ref::<reqwest::Error>() {
@@ -483,6 +490,15 @@ fn wallet_child_classifies_only_typed_errors() {
     }
     let refusal = iroha::client::PrivateSettlementAdmissionError::SponsorQuotaExceeded;
     assert_eq!(wallet_error_category(&eyre!(refusal)), "admission");
+    for (status, category) in [(429, "http_429"), (503, "http_503"), (403, "http_other")] {
+        let reply =
+            iroha::client::NativeReadHttpError::new(reqwest::StatusCode::from_u16(status).unwrap());
+        assert_eq!(
+            wallet_error_category(&eyre!(reply).wrap_err("private")),
+            category
+        );
+    }
+    assert_eq!(wallet_error_category(&eyre!("HTTP 503")), "other");
     assert_eq!(wallet_error_category(&eyre!("connection reset")), "other");
 }
 
@@ -594,12 +610,45 @@ impl Store {
     }
 }
 
+// Convergence compares commitments and counts. It does not imply that the
+// replicas published those values at the selected height.
+fn require_reuse_cut(validators: &[FaultStateObservationV1], height: u64) -> Result<()> {
+    ensure!(
+        validators.len() == TopologyShape::new(PARTICIPANT_COUNT).process_count()
+            && validators
+                .iter()
+                .enumerate()
+                .all(|(index, peer)| { peer.peer_index == index && peer.height == height }),
+        "wallet reuse requires all validators at the selected cut"
+    );
+    Ok(())
+}
+
+#[test]
+fn pool_reuse_requires_every_validator_at_the_selected_height() {
+    let mut peers = (0..16)
+        .map(|i| fault_observation_fixture(i, '1', 0))
+        .collect::<Vec<_>>();
+    for peer in &mut peers {
+        peer.height = 7;
+    }
+    require_reuse_cut(&peers, 7).unwrap();
+    assert!(require_reuse_cut(&peers, 8).is_err());
+    assert!(require_reuse_cut(&peers[..15], 7).is_err());
+    peers[15].height = 6;
+    assert!(require_reuse_cut(&peers, 7).is_err());
+    peers[15].height = 7;
+    peers[15].peer_index = 14;
+    assert!(require_reuse_cut(&peers, 7).is_err());
+}
+
 struct Journey<'a> {
     network: &'a Network,
     runtime: &'a tokio::runtime::Runtime,
     sponsor: &'a Client,
     governed: Vec<GovernedLeg>,
     committees: Vec<CommitteeEndpoints>,
+    funded_height: u64,
     expiry: u64,
     funding: Vec<[PrivacyCommitmentV1; 2]>,
     history: Vec<PrivateSettlementReceiptV1>,
@@ -671,6 +720,14 @@ impl Journey<'_> {
             .client()
             .get_privacy_capabilities()?
             .committed_height;
+        ensure!(
+            height
+                == self
+                    .history
+                    .last()
+                    .map_or(self.funded_height, |receipt| receipt.finalized_height),
+            "wallet context differs from the last completed cut"
+        );
         let manifest = proof_manifest(
             self.network.network_id(),
             height,
@@ -747,7 +804,7 @@ impl Journey<'_> {
             .map(|(i, leg)| payment.terms(i, leg.governance.body.asset_definition_id.clone()))
             .collect();
         let before = wait_for_converged_fault_state_snapshot(self.network, "reuse-before")?;
-        ensure!(before.validators.len() == 16);
+        require_reuse_cut(&before.validators, manifest.authority_context_height)?;
         let started = Instant::now();
         let deadline = step_deadline(started, self.deadline.saturating_duration_since(started))?;
         // Each proof owner runs on a new runtime. Don't inherit idle committee
@@ -875,13 +932,24 @@ pub(in super::super) fn run() -> Result<()> {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        activate_governed_private_pools(&sponsor, network.network_id(), &governed, &data, expiry)?;
+        let funded_height = activate_governed_private_pools(
+            &sponsor,
+            network.network_id(),
+            &governed,
+            &data,
+            expiry,
+        )?;
+        // The sponsor observed its own activation. Wait for the other
+        // validators before starting the first wallet's exact-cut read.
+        let funded = wait_for_converged_fault_state_snapshot(&network, "reuse-funded")?;
+        require_reuse_cut(&funded.validators, funded_height)?;
         let mut journey = Journey {
             network: &network,
             runtime: &runtime,
             sponsor: &sponsor,
             governed,
             committees,
+            funded_height,
             expiry,
             funding,
             history: Vec::new(),

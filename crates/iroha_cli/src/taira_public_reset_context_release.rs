@@ -49,7 +49,7 @@ fn derive_artifacts(
     revision: &RevisionV1,
     target: &str,
 ) -> Result<(Vec<ArtifactV1>, Vec<PinnedInput>)> {
-    if !matches!(target, BUILD_TARGET | host_pair::NATIVE_EDGE_TARGET) {
+    if target != BUILD_TARGET {
         return Err(eyre!(
             "release artifact target is outside the admitted host pair"
         ));
@@ -477,7 +477,7 @@ mod tests {
     fn reset_context_native_artifact_uses_only_its_explicit_host_target() {
         let dir = directory();
         let path = dir.path().join("iroha");
-        fs::write(&path, b"native-darwin-public-artifact").unwrap();
+        fs::write(&path, b"native-edge-public-artifact").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let intent = ResetArtifactIntentV1 {
             role: "iroha_cli".into(),
@@ -493,11 +493,11 @@ mod tests {
         .unwrap();
         assert_eq!(artifacts[0].target, host_pair::NATIVE_EDGE_TARGET);
         assert_eq!(artifacts[0].source_commit, revision.commit);
-        assert!(derive_artifacts(&[intent], &revision, "x86_64-unknown-linux-gnu").is_err());
+        assert!(derive_artifacts(&[intent], &revision, "aarch64-unknown-linux-gnu").is_err());
     }
 
     #[test]
-    fn reset_context_shared_source_allows_distinct_darwin_bytes_and_rejects_linux_edge() {
+    fn reset_context_shared_source_allows_independent_edge_bytes_and_rejects_arm() {
         let _chain_guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let mut inventory = sample_inventory_fixture();
         let edge = inventory
@@ -516,7 +516,7 @@ mod tests {
             .iter_mut()
             .find(|artifact| artifact.role == "iroha_cli")
             .unwrap();
-        edge.target = BUILD_TARGET.into();
+        edge.target = "aarch64-unknown-linux-gnu".into();
         assert!(validate_shared_parts(&inventory.validators, &inventory.edge).is_err());
     }
 

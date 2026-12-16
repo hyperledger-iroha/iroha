@@ -19,7 +19,7 @@ use harness::*;
 #[ignore = "12 validators across 3 roots; set IROHA_TEST_NETWORK_PARALLELISM=3 and use isolated permits with --test-threads=1"]
 fn autonomous_two_bank_paid_pvp_survives_all_root_restart_without_successor_traffic() -> Result<()>
 {
-    let exchange = Exchange::start()?;
+    let exchange = Exchange::start(InitialRelays::All)?;
     let (transaction, approvals) = exchange.begin(300, 0xA1, false)?;
     let first = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Commit, [true; 2])?;
     let heights = exchange.quiescent_fee_heights()?;
@@ -54,7 +54,7 @@ fn autonomous_two_bank_paid_pvp_survives_all_root_restart_without_successor_traf
 #[ignore = "12 validators across 3 roots; set IROHA_TEST_NETWORK_PARALLELISM=3 and use isolated permits with --test-threads=1"]
 fn autonomous_final_silent_bank_aborts_after_relay_restart_and_releases_original_escrow()
 -> Result<()> {
-    let exchange = Exchange::start()?;
+    let exchange = Exchange::start(InitialRelays::All)?;
     run_silent_bank_lifecycle(&exchange)
 }
 

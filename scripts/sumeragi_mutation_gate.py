@@ -674,6 +674,10 @@ MUTATIONS = [
       ["sim::amx::tests::det_amx_time_expiry_orders_last_yes_and_expire_identically"],
       causes=(ExpectedFailure("signed time expiry must dominate the last Yes at the exact boundary regardless of payload order",
           "crates/iroha_sumeragi/src/sim/amx/tests.rs"),)),
+    m("MX16", "AMX replay: treat any previous-epoch certificate as a stale handoff",
+      ["sim::amx::tests::det_amx_stale_handoff_requires_the_exact_authenticated_boundary"],
+      causes=(ExpectedFailure("a previous-epoch certificate alone cannot prove a stale handoff",
+          "crates/iroha_sumeragi/src/sim/amx/tests.rs"),)),
     m("MX15", "AMX carrier classification: omit Begin and Vote from stale-time admission",
       ["sim::amx::tests::det_amx_time_sensitive_carriers_refuse_stale_time_but_certified_replay_is_exempt"],
       causes=(ExpectedFailure("Begin and Vote carriers must enforce certified-time freshness alongside Expire",
@@ -2607,6 +2611,16 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("a refused control backlog must preserve disjoint FIFO service and exact routing",
           "crates/iroha_core/src/sumeragi/net.rs"),)),
 
+    m("HC896", "Queue gossip: retain a retired admission in the send FIFO",
+      ["queue::pending_order::tests::gossip_fifo_retains_one_position_per_live_admission"],
+      causes=(ExpectedFailure("retirement must release the original gossip position before the next poll",
+          "crates/iroha_core/src/queue/pending_order.rs"),)),
+
+    m("HC997", "Queue gossip: use the next resend in place of a retired position",
+      ["queue::pending_order::tests::gossip_retry_cannot_replace_another_position_in_the_same_poll"],
+      causes=(ExpectedFailure("a resend cannot occupy another admission's retired position",
+          "crates/iroha_core/src/queue/pending_order.rs"),)),
+
     m("HC843", "Restricted gossip: accept a valid prefix of a frame spanning multiple routes",
       ["gossiper::tests::gossip_accepts_restricted_route_match"],
       causes=(ExpectedFailure("restricted batches must reject a foreign or incomplete route before admitting any prefix",
@@ -3043,6 +3057,11 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("a settlement hold cannot extend the original merge window",
           "crates/iroha_core/src/sumeragi/lanes/merge_storage_tests.rs"),)),
 
+    m("HC895", "Discard the original history scan when a Global append races a carrier read",
+      ["sumeragi::runtime_availability::history::capture_tests::concurrent_append_retries_the_original_carrier_but_stable_absence_fails"],
+      causes=(ExpectedFailure("a concurrent append must preserve the original history scan",
+          "crates/iroha_core/src/sumeragi/runtime_availability/history.rs"),)),
+
     m("HC259", "Proposer clock: select future signed inputs on Global and routing lanes",
       ["sumeragi::payload::resource_contract_tests::proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time",
        "sumeragi::payload::resource_contract_tests::lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advance"],
@@ -3256,6 +3275,10 @@ MODEL_MUTATIONS = [
           "crates/iroha_data_model/src/sumeragi_amx/tests.rs"),
           ExpectedFailure("the certified Decision must reclaim the expired held row",
           "crates/iroha_data_model/src/sumeragi_amx/tests.rs"))),
+    m("DM62", "AMX handoff: accept a previous-epoch block without its exact boundary",
+      ["sumeragi_amx::tests::sumeragi_amx_tracker_hands_off_epoch_by_epoch"],
+      causes=(ExpectedFailure("a certified non-boundary must not become a stale handoff",
+          "crates/iroha_data_model/src/sumeragi_amx/tests.rs"),)),
     m("DM35", "AMX decisions: discard authenticated authority while Yes escrow remains unresolved",
       ["sumeragi_amx::tests::sumeragi_amx_delayed_decisions_survive_three_rotations_and_restart"]),
 

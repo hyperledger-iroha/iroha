@@ -28,6 +28,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -41,16 +42,16 @@ use eyre::{Result, WrapErr, bail, ensure, eyre};
 use integration_tests::sandbox::{self, SerializedNetwork};
 use iroha::data_model::{
     account::{Account, AccountId},
+    block::BlockHeader,
     isi::{Log, Register, SetParameter},
     parameter::{Parameter, system::SumeragiParameters},
-    query::{block::prelude::FindBlockHeaders, builder::QueryBuilderExt as _},
     sumeragi_lanes::{
         SumeragiFixedLane, SumeragiLaneAutoscale, SumeragiLaneMember, SumeragiLanePolicy,
         SumeragiLaneRecord, SumeragiLaneRoute,
     },
-    transaction::FeePaymentIntent,
+    transaction::{FeePaymentIntent, SignedTransaction},
 };
-use iroha_crypto::{Algorithm, KeyPair};
+use iroha_crypto::{Algorithm, HashOf, KeyPair};
 use iroha_data_model::level::Level;
 use iroha_genesis::GenesisTopologyEntry;
 use iroha_model_base::topology::{DataSpaceId, LaneId};
@@ -389,24 +390,97 @@ struct BootRecord {
     log: Option<PathBuf>,
 }
 
+/// A signed short closing interval for replay checks without a preceding timed load.
+fn lifecycle_builder() -> NetworkBuilder {
+    super::zero_fee_lane_network_builder().with_genesis_post_topology_isi_from(|topology| {
+        let mut policy = lane_policy(topology);
+        // Keep the signed closing interval short. A full window of fixed work
+        // closes the lane even on hosts where a three-voter commit takes seconds.
+        policy.anchor_freshness = 4;
+        let scale = policy.autoscale.as_mut().expect("elastic policy");
+        scale.scale_in_permille = 1;
+        scale.scale_out_permille = 2;
+        vec![SetParameter::new(Parameter::Custom(policy.into_custom_parameter())).into()]
+    })
+}
+
+/// Establish an applied transaction carried by the current elastic incarnation.
+fn open_elastic_lane(
+    source: &NetworkPeer,
+    round: u8,
+) -> Result<(SumeragiLaneRecord, HashOf<SignedTransaction>)> {
+    let (id, key) = elastic_lane_account();
+    let elastic = source.client_for(&id, key.private_key().clone());
+    for index in 0..16 {
+        let hash = elastic.submit(
+            Log::new(Level::INFO, format!("elastic {round} {index}")),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )?;
+        let applied = elastic.wait_for_transaction_applied_local(hash, Default::default())?;
+        if let Some(record) = lane_records(source)?.remove(&ELASTIC_LANE)
+            && record.merged.height > 0
+            && record.closing.is_none()
+            && record.merged_at > record.active_from
+            && Some(record.merged_at) == applied.block_height
+        {
+            return Ok((record, hash));
+        }
+    }
+    bail!("no newly merged elastic work in round {round}")
+}
+
+/// Exercise all three restart boundaries even if an extended workload fails earlier.
+#[test]
+fn elastic_lane_restarts_during_closing_after_retirement_and_after_recreation() -> Result<()> {
+    init_instruction_registry();
+    let Some((network, rt)) = sandbox::start_network_blocking_or_skip(
+        lifecycle_builder(),
+        stringify!(elastic_lane_restarts_during_closing_after_retirement_and_after_recreation),
+    )?
+    else {
+        return Ok(());
+    };
+    let result = (|| -> Result<()> {
+        wait_until(network.sync_timeout(), "missing genesis", || {
+            Ok(min_committed_height(&network)? == 1)
+        })?;
+        let source = &network.peers()[0];
+        let (id, key) = elastic_lane_account();
+        for account in [fixed_lane_account().0, id.clone()] {
+            source.client().submit(
+                Register::account(Account::new(account)),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )?;
+        }
+        let (original, hash) = open_elastic_lane(source, 0)?;
+        agree(&network)?;
+        drain_and_recreate(&network, &rt)?;
+        // No new submission may cause a lagging validator to catch up here.
+        for peer in network.peers() {
+            let reader = peer.client_for(&id, key.private_key().clone());
+            let recovered = reader.wait_for_transaction_applied_local(hash, Default::default())?;
+            ensure!(recovered.block_height == Some(original.merged_at));
+            let records = lane_records(peer)?;
+            ensure!(
+                records.get(&ELASTIC_LANE).is_some_and(|record| {
+                    record.incarnation != original.incarnation && record.merged.height > 0
+                }),
+                "missing merged replacement after replay"
+            );
+        }
+        Ok(())
+    })();
+    rt.block_on(network.shutdown());
+    result
+}
+
 /// A validator with no first QC for the retired incarnation must catch up while the
 /// original committee is already running a different instance under the same lane ID.
 #[test]
 fn late_peer_replays_retired_elastic_lane_after_same_number_recreation() -> Result<()> {
     init_instruction_registry();
-    let builder =
-        super::zero_fee_lane_network_builder().with_genesis_post_topology_isi_from(|topology| {
-            let mut policy = lane_policy(topology);
-            // Keep the signed closing interval short. A full window of fixed work
-            // closes the lane even on hosts where a three-voter commit takes seconds.
-            policy.anchor_freshness = 4;
-            let scale = policy.autoscale.as_mut().expect("elastic policy");
-            scale.scale_in_permille = 1;
-            scale.scale_out_permille = 2;
-            vec![SetParameter::new(Parameter::Custom(policy.into_custom_parameter())).into()]
-        });
     let Some((network, rt)) = sandbox::start_network_blocking_or_skip(
-        builder,
+        lifecycle_builder(),
         stringify!(late_peer_replays_retired_elastic_lane_after_same_number_recreation),
     )?
     else {
@@ -429,27 +503,7 @@ fn late_peer_replays_retired_elastic_lane_after_same_number_recreation() -> Resu
             )?;
         }
         let fixed = source.client_for(&fixed_id, fixed_key.private_key().clone());
-        let elastic = source.client_for(&elastic_id, elastic_key.private_key().clone());
-        let open = |round: u8| -> Result<_> {
-            for index in 0..16 {
-                let hash = elastic.submit(
-                    Log::new(Level::INFO, format!("elastic {round} {index}")),
-                    FeePaymentIntent::authority(Vec::new(), None),
-                )?;
-                let applied =
-                    elastic.wait_for_transaction_applied_local(hash, Default::default())?;
-                if let Some(record) = lane_records(source)?.remove(&ELASTIC_LANE)
-                    && record.merged.height > 0
-                    && record.closing.is_none()
-                    && record.merged_at > record.active_from
-                    && Some(record.merged_at) == applied.block_height
-                {
-                    return Ok((record, hash));
-                }
-            }
-            bail!("no newly merged elastic work in round {round}")
-        };
-        let (original, hash) = open(0)?;
+        let (original, hash) = open_elastic_lane(source, 0)?;
         let mut retirement = None;
         for index in 0..16 {
             let fixed_hash = fixed.submit(
@@ -467,7 +521,7 @@ fn late_peer_replays_retired_elastic_lane_after_same_number_recreation() -> Resu
             retirement = record.retirement_height();
         }
         ensure!(!lane_records(source)?.contains_key(&ELASTIC_LANE));
-        let (replacement, _) = open(1)?;
+        let (replacement, _) = open_elastic_lane(source, 1)?;
         ensure!(replacement.incarnation != original.incarnation);
         ensure!(replacement.created_at > retirement.ok_or_else(|| eyre!("no closing interval"))?);
 
@@ -760,7 +814,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
         .ok_or_else(|| eyre!("idle elastic lane did not close"))?;
     ensure!(height < retirement, "missed the closing interval");
     agree(network)?;
-    restart(&peers[1])?;
+    restart(&peers[1]).wrap_err("restart while the original elastic lane is closing")?;
     while height < retirement {
         let applied = submit(true, height)?;
         ensure!(applied == height + 1, "skipped a height during retirement");
@@ -788,7 +842,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
         }
     }
     agree(network)?;
-    restart(&peers[2])?;
+    restart(&peers[2]).wrap_err("restart after original elastic lane retirement")?;
     // Load returns on the second shard. The original ID must acquire a new genesis,
     // become active and actually merge a certified block on all four validators.
     let mut replacement = None;
@@ -821,7 +875,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
             "replacement inherited a frontier before activation"
         );
         agree(network)?;
-        restart(&peers[3])?;
+        restart(&peers[3]).wrap_err("restart after the replacement elastic lane merged")?;
         return Ok(object(vec![
             (
                 "closing",
@@ -846,7 +900,10 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
 /// Agreement after stopping submissions includes every configured peer and its applied tip.
 fn agree(network: &Network) -> Result<()> {
     /// One peer's committed header chain and its lane records.
-    type PeerView = (Vec<(u64, String)>, BTreeMap<LaneId, SumeragiLaneRecord>);
+    type PeerView = (
+        Vec<HashOf<BlockHeader>>,
+        BTreeMap<LaneId, SumeragiLaneRecord>,
+    );
     let mut target = 0;
     wait_until(
         Duration::from_secs(120),
@@ -867,28 +924,44 @@ fn agree(network: &Network) -> Result<()> {
             Ok(target > 0 && heights.len() == 4 && heights.iter().all(|height| *height == target))
         },
     )?;
+    let genesis = network.network_id().into_genesis_hash();
     let mut reference: Option<PeerView> = None;
     for peer in network.peers() {
-        let mut headers: Vec<(u64, String)> = peer
-            .client()
-            .client()
-            .query(FindBlockHeaders)
-            .execute_all()?
-            .into_iter()
-            .map(|header| (header.height().get(), header.hash().to_string()))
-            .filter(|(height, _)| *height <= target)
-            .collect();
-        headers.sort();
+        // Torii rechecks the genesis reader's ledger permission on every block.
+        // Bound the entire replay by one deadline and the observed applied tip.
+        let reader =
+            iroha::blocking::AccountClient::from_client(peer.client().account_client().clone())?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut stream = reader.blocks().subscribe(NonZeroU64::MIN)?;
+        let mut headers = Vec::new();
+        for height in 1..=target {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| eyre!("peer {} replay expired at {height}", peer.id()))?;
+            let block = stream
+                .recv(Some(remaining))?
+                .ok_or_else(|| eyre!("peer {} replay ended before {height}", peer.id()))?;
+            let header = block.header();
+            let hash = header.hash();
+            ensure!(
+                header.height().get() == height
+                    && header.prev_block_hash() == headers.last().copied()
+                    && (height != 1 || hash == genesis),
+                "peer {} returned a broken global chain at {height}",
+                peer.id()
+            );
+            headers.push(hash);
+        }
+        stream.close()?;
+        let lanes = lane_records(peer)?;
+        let status = peer.client().client().get_sumeragi_status()?;
         ensure!(
-            u64::try_from(headers.len())? == target
-                && headers
-                    .iter()
-                    .enumerate()
-                    .all(|(index, (height, _))| usize::try_from(*height) == Ok(index + 1)),
-            "peer {} returned an incomplete global history at {target}",
+            status.halted.is_none()
+                && status.applied_height == target
+                && status.committed_height == target,
+            "peer {} did not remain at the agreed tip {target}",
             peer.id()
         );
-        let lanes = lane_records(peer)?;
         match &reference {
             None => reference = Some((headers, lanes)),
             Some((expected_headers, expected_lanes)) => {

@@ -606,9 +606,16 @@ fn wait_for_auditor_read<T>(
 
 // Called only after signature verification at each member's own height. A
 // concurrent benchmark permits progress by other carriers during the fan-out.
-// Reuse has a single payment in flight and requires exact agreement.
-fn promotion_height_for_comparison(same_height: bool, quorum: u64, member: u64) -> u64 {
-    if same_height { member } else { quorum }
+// In serial reuse even a unanimous view at a different cut is insufficient.
+fn promotion_height_for_comparison(selected: Option<u64>, quorum: u64, member: u64) -> Result<u64> {
+    if let Some(height) = selected {
+        ensure!(
+            quorum == height && member == height,
+            "committee promotion differs from the selected cut"
+        );
+        return Ok(member);
+    }
+    Ok(quorum)
 }
 
 // The pinned authority already validates roster uniqueness. Check endpoint
@@ -645,14 +652,16 @@ fn one_call_auditor_requires_every_promoted_member_before_approval() {
     let mut reordered = ready;
     reordered.swap(0, 3);
     assert!(require_promoted_members(&roster, &7, &reordered).is_err());
-    // Three members match the quorum. The fourth supplied the same material
-    // at another authenticated height. Only a concurrent run permits that.
-    for same_height in [true, false] {
-        let mut members = ready;
-        members[3].1 = promotion_height_for_comparison(same_height, 7, 8);
+}
+
+#[test]
+fn one_call_auditor_checks_quorum_and_member_against_the_selected_cut() {
+    assert_eq!(promotion_height_for_comparison(Some(7), 7, 7).unwrap(), 7);
+    for (quorum, member) in [(7, 8), (8, 7), (6, 6), (8, 8)] {
+        assert!(promotion_height_for_comparison(Some(7), quorum, member).is_err());
         assert_eq!(
-            require_promoted_members(&roster, &7, &members).is_err(),
-            same_height
+            promotion_height_for_comparison(None, quorum, member).unwrap(),
+            quorum
         );
     }
 }
@@ -696,7 +705,8 @@ fn observe_leg(
         },
         Instant::now,
         thread::sleep,
-    )?;
+    )
+    .wrap_err_with(|| format!("auditor quorum read failed for leg {index}"))?;
     ensure!(
         fetched.lifecycle == PrivateSettlementLifecycleDtoV1::Collecting
             && fetched.manifest.proof_intent() == original.proof_intent()
@@ -725,13 +735,14 @@ fn observe_leg(
             },
             Instant::now,
             thread::sleep,
-        )?;
+        )
+        .wrap_err_with(|| format!("auditor member read failed for leg {index}, roster {member}"))?;
         let mut observed = view.view_digest_material();
         observed.authoritative_height = promotion_height_for_comparison(
-            same_promotion_height,
+            same_promotion_height.then_some(original.authority_context_height),
             expected.authoritative_height,
             observed.authoritative_height,
-        );
+        )?;
         Ok((view.responder_attestation.body.responder, observed))
     })?;
     require_promoted_members(&committee.authority.validators, &expected, &members)?;

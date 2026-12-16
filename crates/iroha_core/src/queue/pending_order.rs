@@ -6,7 +6,7 @@
 //! per removed input and never rescans unrelated queued work. Memory is bounded by the number of
 //! resident inputs; no stale entry survives a removal.
 
-use core::time::Duration;
+use core::{num::NonZeroU64, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use iroha_crypto::Hash;
@@ -26,12 +26,21 @@ pub(super) struct PendingOrderEntry {
     pub(super) frame: Hash,
     /// The budget the input counts against: the ordinary queue's or the ballot partition's.
     pub(super) partition: ResidentPartition,
+    /// Links in the gossip FIFO. They are present only while this admission is scheduled.
+    pub(super) gossip: GossipLinks,
+}
+
+/// Two admission identities, stored inline so retries never allocate or copy a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct GossipLinks {
+    previous: Option<NonZeroU64>,
+    next: Option<NonZeroU64>,
 }
 
 /// FIFO keyed by admission incarnation, with a deadline-ordered expiry set and frame digests.
 ///
-/// The owning queue mutates it only under its admission/removal fence; the surrounding mutex
-/// serves lock-free readers such as pressure snapshots and gossip ingress.
+/// The owning queue changes membership under its admission/removal fence. Readers, advisory
+/// cursors and gossip scheduling use the index mutex without changing membership.
 #[derive(Debug, Default)]
 pub(super) struct PendingOrderIndex {
     /// Incarnations increase with admission order, so key order is FIFO order.
@@ -40,6 +49,10 @@ pub(super) struct PendingOrderIndex {
     expiry: BTreeSet<(Duration, u64)>,
     /// Canonical frame digest of every entry, mapped to its incarnation.
     frames: BTreeMap<Hash, u64>,
+    /// First-scheduled order, including the gossiper's deferrals before its resends.
+    gossip_front: Option<NonZeroU64>,
+    gossip_back: Option<NonZeroU64>,
+    gossip_len: usize,
     /// Advisory local sampling position: the first incarnation of the next bounded window.
     /// It is never part of proposal validity. Any removal restarts sampling at the FIFO front.
     scan_from: Option<u64>,
@@ -64,7 +77,11 @@ impl PendingOrderIndex {
 
     /// Remove the entry of one admission and restart advisory sampling at the FIFO front.
     pub(super) fn remove(&mut self, incarnation: u64) -> Option<PendingOrderEntry> {
-        let entry = self.fifo.remove(&incarnation)?;
+        let mut entry = self.fifo.remove(&incarnation)?;
+        let links = std::mem::take(&mut entry.gossip);
+        if !cfg!(all(test, sumeragi_core_mutation = "HC896")) {
+            self.unlink_gossip(incarnation, links);
+        }
         if let Some(deadline) = entry.expires_at {
             self.expiry.remove(&(deadline, incarnation));
         }
@@ -73,6 +90,92 @@ impl PendingOrderIndex {
         }
         self.scan_from = None;
         Some(entry)
+    }
+
+    /// A retry keeps the first position. A late notification cannot revive an old admission.
+    pub(super) fn schedule_gossip(&mut self, incarnation: u64) {
+        let Some(id) = NonZeroU64::new(incarnation) else {
+            return;
+        };
+        let Some(entry) = self.fifo.get_mut(&incarnation) else {
+            return;
+        };
+        if self.gossip_front == Some(id) || entry.gossip.previous.is_some() {
+            return;
+        }
+        entry.gossip.previous = self.gossip_back;
+        if let Some(tail) = self.gossip_back {
+            self.fifo
+                .get_mut(&tail.get())
+                .expect("resident gossip tail")
+                .gossip
+                .next = Some(id);
+        } else {
+            self.gossip_front = Some(id);
+        }
+        self.gossip_back = Some(id);
+        self.gossip_len += 1;
+    }
+
+    /// Splice out one position on send, removal or expiry under the original index lock.
+    fn unlink_gossip(&mut self, incarnation: u64, links: GossipLinks) {
+        if let Some(previous) = links.previous {
+            self.fifo
+                .get_mut(&previous.get())
+                .expect("resident gossip predecessor")
+                .gossip
+                .next = links.next;
+        } else if self.gossip_front.map(NonZeroU64::get) == Some(incarnation) {
+            self.gossip_front = links.next;
+        } else {
+            return; // Already popped, or retired before notification.
+        }
+        if let Some(next) = links.next {
+            self.fifo
+                .get_mut(&next.get())
+                .expect("resident gossip successor")
+                .gossip
+                .previous = links.previous;
+        } else {
+            self.gossip_back = links.previous;
+        }
+        self.gossip_len -= 1;
+    }
+
+    /// Number of distinct admissions still due for gossip.
+    pub(super) fn gossip_len(&self) -> usize {
+        self.gossip_len
+    }
+
+    /// Freeze one bounded prefix. Leave unclaimed positions in place if the batch fills early.
+    pub(super) fn gossip_window<'a>(&self, slots: &'a mut [u64]) -> &'a [u64] {
+        let mut next = self.gossip_front;
+        let mut used = 0;
+        for slot in slots.iter_mut() {
+            let Some(id) = next else {
+                break;
+            };
+            *slot = id.get();
+            used += 1;
+            next = self.fifo[&id.get()].gossip.next;
+        }
+        &slots[..used]
+    }
+
+    /// Claim only the sampled head. A retirement or competing poll may have advanced it.
+    pub(super) fn pop_gossip(&mut self, expected: u64) -> Option<EntrypointHash> {
+        let incarnation = self.gossip_front?.get();
+        if incarnation != expected && !cfg!(all(test, sumeragi_core_mutation = "HC997")) {
+            return None;
+        }
+        let entry = self
+            .fifo
+            .get_mut(&incarnation)
+            .expect("resident gossip head");
+        let hash = entry.hash;
+        let links = std::mem::take(&mut entry.gossip);
+        self.unlink_gossip(incarnation, links);
+        Some(hash)
     }
 
     /// Number of resident inputs.
@@ -221,6 +324,7 @@ mod tests {
             expires_at: expires_at_ms.map(Duration::from_millis),
             frame: Hash::new([seed]),
             partition: ResidentPartition::Ordinary,
+            gossip: GossipLinks::default(),
         }
     }
 
@@ -243,6 +347,126 @@ mod tests {
 
     fn hashes(window: &[(u64, EntrypointHash)]) -> Vec<u64> {
         window.iter().map(|(incarnation, _)| *incarnation).collect()
+    }
+
+    #[test]
+    fn gossip_fifo_retains_one_position_per_live_admission() {
+        let mut index = PendingOrderIndex::default();
+        for seed in 1_u8..=4 {
+            let id = u64::from(seed);
+            assert!(index.insert(id, entry(seed, None)));
+            index.schedule_gossip(id);
+        }
+        for id in [1, 3, 4] {
+            index.schedule_gossip(id);
+        }
+        assert_eq!(index.gossip_len(), 4);
+        assert_eq!(index.remove(2), Some(entry(2, None)));
+        assert_eq!(
+            index.gossip_len(),
+            3,
+            "retirement must release the original gossip position before the next poll"
+        );
+        assert_eq!(index.remove(4), Some(entry(4, None)));
+        assert_eq!(index.pop_gossip(1), Some(entry(1, None).hash));
+        assert_eq!(index.pop_gossip(3), Some(entry(3, None).hash));
+        assert_eq!(index.pop_gossip(4), None);
+        // The frame cap deferred 3 before the gossiper offered 1 for resend.
+        for id in [3, 1, 3] {
+            index.schedule_gossip(id);
+        }
+        assert_eq!(index.pop_gossip(3), Some(entry(3, None).hash));
+        assert_eq!(index.remove(1), Some(entry(1, None)));
+        assert_eq!(index.remove(3), Some(entry(3, None)));
+        assert!(index.insert(5, entry(1, None)));
+        index.schedule_gossip(1);
+        assert_eq!(
+            index.gossip_len(),
+            0,
+            "late publication cannot bind readmission"
+        );
+        index.schedule_gossip(5);
+        assert_eq!(index.pop_gossip(5), Some(entry(1, None).hash));
+        assert_eq!(index.gossip_len(), 0);
+    }
+
+    #[test]
+    fn gossip_retry_cannot_replace_another_position_in_the_same_poll() {
+        let mut index = PendingOrderIndex::default();
+        for seed in 1_u8..=2 {
+            let id = u64::from(seed);
+            assert!(index.insert(id, entry(seed, None)));
+            index.schedule_gossip(id);
+        }
+        assert!(index.gossip_window(&mut []).is_empty());
+        assert_eq!(index.gossip_window(&mut [0]), &[1]);
+        let mut slots = [0; 3];
+        let poll = index.gossip_window(&mut slots);
+        assert_eq!(poll, &[1, 2]);
+        assert_eq!(index.pop_gossip(poll[0]), Some(entry(1, None).hash));
+        index.schedule_gossip(1);
+        assert!(index.remove(2).is_some());
+        assert_eq!(
+            index.pop_gossip(poll[1]),
+            None,
+            "a resend cannot occupy another admission's retired position"
+        );
+        assert_eq!(index.gossip_window(&mut slots), &[1]);
+        assert_eq!(index.pop_gossip(1), Some(entry(1, None).hash));
+    }
+
+    #[test]
+    fn a_saturated_gossip_prefix_yields_to_the_next_window() {
+        let mut index = PendingOrderIndex::default();
+        for seed in 1_u8..=5 {
+            let id = u64::from(seed);
+            assert!(index.insert(id, entry(seed, None)));
+            index.schedule_gossip(id);
+        }
+        let mut slots = [0; 2];
+        for prefix in [[1, 2], [3, 4]] {
+            let window = index.gossip_window(&mut slots);
+            assert_eq!(window, prefix);
+            for &id in window {
+                assert!(index.pop_gossip(id).is_some());
+                index.schedule_gossip(id);
+            }
+        }
+        assert_eq!(index.gossip_window(&mut slots), &[5, 1]);
+        assert_eq!(index.pop_gossip(5), Some(entry(5, None).hash));
+        assert_eq!(index.gossip_len(), 4);
+    }
+
+    #[test]
+    fn gossip_removal_permutations_preserve_the_remaining_send_order() {
+        // Every subset of a short FIFO, including adjacent removals, the two
+        // endpoints and the last resident, followed by a retry of every survivor.
+        for removed in 0_u32..64 {
+            let mut index = PendingOrderIndex::default();
+            let order = [5_u8, 2, 4, 1, 6, 3];
+            for seed in 1_u8..=6 {
+                assert!(index.insert(u64::from(seed), entry(seed, None)));
+            }
+            for seed in order {
+                index.schedule_gossip(u64::from(seed));
+            }
+            let retired = |seed: u8| removed & (1 << (seed - 1)) != 0;
+            for seed in 1_u8..=6 {
+                if retired(seed) {
+                    assert_eq!(index.remove(u64::from(seed)), Some(entry(seed, None)));
+                }
+                index.schedule_gossip(u64::from(seed));
+            }
+            assert_eq!(index.gossip_len(), index.len());
+            for seed in order.into_iter().filter(|seed| !retired(*seed)) {
+                assert_eq!(
+                    index.pop_gossip(u64::from(seed)),
+                    Some(entry(seed, None).hash)
+                );
+            }
+            assert_eq!(index.pop_gossip(1), None);
+            assert_eq!(index.gossip_len(), 0);
+        }
     }
 
     #[test]

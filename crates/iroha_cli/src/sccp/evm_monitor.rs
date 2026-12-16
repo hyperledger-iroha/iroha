@@ -2,14 +2,12 @@
 
 use super::*;
 use crate::sccp::monitor::{Discovery, EvmCursor, Observation as MonitorObservation};
-use iroha::data_model::isi::sccp::SubmitSccpForgeryEvidenceV1;
 use iroha_sccp::light_client::proof::SccpRotationObservationV1;
 use iroha_sccp::v1::{
-    committee::signature_from_evm192,
     destination_abi::{TOPIC_CERTIFICATE, TOPIC_CHECKPOINTED, TOPIC_COMMITTEE_ROTATED},
-    evm_abi::{CertificateLogV1, decode_rotation_logs},
+    evm_abi::decode_rotation_logs,
 };
-use iroha_sccp_rpc::evm::{EvmLog, EvmReceipt};
+use iroha_sccp_rpc::evm::{EvmLog, EvmReceipt, decode_certificate};
 
 const DISCOVERY_TOPICS: [[u8; 32]; 3] = [
     TOPIC_CERTIFICATE,
@@ -135,34 +133,52 @@ fn discovery_page(
     // earlier or later installation in the page has no usable receipt.
     let mut page = 0..logs.len();
     let mut next = None;
+    let mut slots = 0;
+    let mut decode_error = None;
     for (index, log) in logs.iter().enumerate() {
         let cursor = EvmCursor {
             block: log.block_number.ok_or_else(|| eyre!("missing log block"))?,
             log_index: log.log_index.ok_or_else(|| eyre!("missing log index"))?,
         };
+        let resume = after == Some(cursor);
         if after.is_some_and(|after| cursor <= after) {
-            if after == Some(cursor) {
-                CertificateLogV1::decode(&log.topics, &log.data)?;
-            }
             page.start = index + 1;
-            continue;
+            if !resume {
+                continue;
+            }
         }
-        if result.certificates.len() == 16 {
+        if slots == 16 {
             // Resume from the certificate itself. Its paired logs, if present,
             // are consumed together at the start of the next page.
             page.end = index;
             break;
         }
         if log.topics.first() == Some(&TOPIC_CERTIFICATE) {
-            let cert = CertificateLogV1::decode(&log.topics, &log.data)?;
-            result.certificates.push(SubmitSccpForgeryEvidenceV1 {
-                qc: cert.qc,
-                header: cert.header,
-                aggregate_signature: signature_from_evm192(&cert.signature)?,
-                anchor: None,
-            });
-            next = Some(cursor);
+            // Recheck the exclusive resume position separately. Every new
+            // position consumes a slot, including an undecodable certificate.
+            if !resume {
+                slots += 1;
+                next = Some(cursor);
+            }
+            match decode_certificate(log) {
+                Ok(cert) if !resume => result.certificates.push(cert),
+                Ok(_) => {}
+                Err(error) => {
+                    decode_error.get_or_insert_with(|| {
+                        eyre!(
+                            "invalid destination certificate at {}:{}: {error}",
+                            cursor.block,
+                            cursor.log_index
+                        )
+                    });
+                }
+            }
         }
+    }
+    // Retain every decodable certificate for independent evidence inspection.
+    // A malformed row prevents publication of any new position.
+    if let Some(error) = decode_error {
+        return Err(error);
     }
     // The exclusive cursor covers the complete queried range, even an empty range.
     if page.end == logs.len() {
@@ -292,16 +308,12 @@ impl EvmDestination {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_sccp::v1::{evm_abi::CertificateLogV1, finality::SccpFinalityHeaderV1};
 
-    #[test]
-    fn fresh_and_cached_installations_require_adjacent_successful_receipt_logs() {
-        use iroha_sccp::{
-            test_support::ethereum::rotation_logs,
-            v1::{
-                evm_abi::{AbiToken, encode_tokens},
-                finality::{SccpFinalityHeaderV1, checkpoint_id},
-                hashes::word_u64,
-            },
+    fn rotation_certificate() -> (EvmLog, SccpFinalityHeaderV1) {
+        use iroha_sccp::v1::{
+            evm_abi::{AbiToken, encode_tokens},
+            hashes::word_u64,
         };
         let fixture: norito::json::Value = norito::json::from_str(include_str!(
             "../../../../fixtures/sccp/evm_calldata_v1.json"
@@ -312,12 +324,6 @@ mod tests {
             hex::decode(row[field].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
         };
         let x = SccpFinalityHeaderV1::parse(&bytes("header")).unwrap();
-        let pin = SccpCommitteePinV1 {
-            generation: x.generation() + 1,
-            committee_root: x.next_committee_root(),
-            start_height: x.height() + 1,
-            until_ms: x.timestamp_ms() + x.validity_ms(),
-        };
         let cert = EvmLog {
             address: [2; 20],
             topics: vec![
@@ -334,6 +340,61 @@ mod tests {
             block_hash: Some([4; 32]),
             block_number: Some(15),
             removed: false,
+        };
+        (cert, x)
+    }
+
+    #[test]
+    fn malformed_certificate_holds_the_cursor_without_hiding_its_neighbours() {
+        let (cert, _) = rotation_certificate();
+        let mut logs: Vec<_> = (0..17)
+            .map(|index| EvmLog {
+                log_index: Some(index),
+                ..cert.clone()
+            })
+            .collect();
+        let inspect = |logs: &[EvmLog], after, expected: usize| {
+            let mut page = Discovery::default();
+            let error = discovery_page(logs, after, 15, &mut page, |_, _| {
+                panic!("certificate-only page")
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("15:1"));
+            assert_eq!(page.certificates.len(), expected);
+            assert!(page.next_evm.is_none());
+        };
+        // A malformed ABI row, then a well-formed ABI row with invalid G2 limbs.
+        logs[1].data.clear();
+        inspect(&logs[..3], None, 2);
+        logs[1].data.clone_from(&cert.data);
+        logs[1].data.last_chunk_mut::<192>().unwrap().fill(0xff);
+        assert!(CertificateLogV1::decode(&logs[1].topics, &logs[1].data).is_ok());
+        assert!(decode_certificate(&logs[1]).is_err());
+        inspect(&logs[..3], None, 2);
+        // Slot 17 stays outside this pass even when an earlier slot failed.
+        inspect(&logs, None, 15);
+        // A changed resume row still permits inspecting the later signatures.
+        inspect(
+            &logs,
+            Some(EvmCursor {
+                block: 15,
+                log_index: 1,
+            }),
+            15,
+        );
+        logs[5].data.clear();
+        inspect(&logs, None, 14);
+    }
+
+    #[test]
+    fn fresh_and_cached_installations_require_adjacent_successful_receipt_logs() {
+        use iroha_sccp::{test_support::ethereum::rotation_logs, v1::finality::checkpoint_id};
+        let (cert, x) = rotation_certificate();
+        let pin = SccpCommitteePinV1 {
+            generation: x.generation() + 1,
+            committee_root: x.next_committee_root(),
+            start_height: x.height() + 1,
+            until_ms: x.timestamp_ms() + x.validity_ms(),
         };
         let mut logs = vec![cert.clone()];
         for event in rotation_logs(cert.address, &pin, checkpoint_id(x.as_bytes())) {
