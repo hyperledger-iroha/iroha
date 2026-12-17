@@ -330,6 +330,40 @@ fn row(index: u32, trace_bytes: usize) -> NetworkExecutionOutputV1 {
     }
 }
 
+#[test]
+fn retained_row_census_matches_ordered_measurement_across_worker_and_codec_scopes() {
+    use super::seal::{MEASURED_ROWS, retained_row_bytes};
+
+    let rows: Vec<_> = (0..513)
+        .map(|i| match i % 4 {
+            0 => ExecutionOutputV1::network_output_limit_rejection(i),
+            n => ExecutionOutputV1::Network(row(i, [0, 0, 127, 128][n as usize])),
+        })
+        .collect();
+    for threads in [1, 3] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let check = |n: usize, dispatched: bool| {
+            let expected = retained_row_bytes(&rows[..n], None).unwrap();
+            let before = MEASURED_ROWS.get();
+            assert_eq!(retained_row_bytes(&rows[..n], Some(&pool)), Ok(expected));
+            assert_eq!(MEASURED_ROWS.get() - before, if dispatched { 0 } else { n });
+        };
+        for n in [0, 1, 255, 256, 257, rows.len()] {
+            check(n, threads > 1 && n >= 256);
+        }
+        {
+            let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            check(rows.len(), false);
+        }
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 22), || {
+            check(rows.len(), false);
+        });
+    }
+}
+
 fn write_state(transaction: &mut StateTransaction<'_, '_>, count: u64) {
     SetParameter::new(Parameter::Block(BlockParameter::MaxTransactions(
         NonZeroU64::new(count).unwrap(),

@@ -243,6 +243,88 @@ fn interrupted_unlinked_stage_rewrites_only_from_original_bytes() {
 }
 
 #[test]
+#[cfg(unix)]
+fn promotion_preserves_a_target_created_during_staging() {
+    // Create the competing name only after the initial absence check.
+    struct ConcurrentRecord<'a> {
+        target: &'a Path,
+        competing: &'a [u8],
+    }
+    const ORIGINAL: &[u8] = b"original prepared intent";
+    impl packed::StoredContent for ConcurrentRecord<'_> {
+        fn len(&self) -> usize {
+            ORIGINAL.len()
+        }
+        fn write_to(&self, file: &mut impl Write) -> io::Result<()> {
+            file.write_all(ORIGINAL)?;
+            fs::write(self.target, self.competing)
+        }
+        fn verify(&self, _: &mut impl Read) -> io::Result<()> {
+            panic!("publication must never replace the competing name")
+        }
+    }
+
+    for competing in [ORIGINAL, b"different intent".as_slice()] {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = archive(dir.path(), AllocationBudget::new(4096), 4096);
+        let target = RecordName::intent(2, hash(), false);
+        let stage = RecordName::intent(2, hash(), true);
+        let base = dir.path().join("native-contexts");
+        let path = base.join(target.as_str());
+        let result = publish_stored(
+            &writer.directory,
+            &target,
+            &stage,
+            &ConcurrentRecord {
+                target: &path,
+                competing,
+            },
+            ORIGINAL,
+        );
+        assert_eq!(fs::read(path).unwrap(), competing);
+        let staged = base.join(stage.as_str());
+        if competing == ORIGINAL {
+            result.unwrap();
+            assert!(!staged.exists());
+        } else {
+            assert!(result.is_err());
+            assert_eq!(fs::read(staged).unwrap(), ORIGINAL);
+        }
+    }
+}
+
+#[test]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn exclusive_promotion_retires_stage_before_canonical_readback() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    struct Stored<'a>(&'a Path);
+    impl packed::StoredContent for Stored<'_> {
+        fn len(&self) -> usize {
+            1
+        }
+        fn write_to(&self, file: &mut impl Write) -> io::Result<()> {
+            file.write_all(b"x")
+        }
+        fn verify(&self, file: &mut impl Read) -> io::Result<()> {
+            assert!(!self.0.exists());
+            verify_stream(file, b"x")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let writer = archive(dir.path(), AllocationBudget::new(4096), 4096);
+    let target = RecordName::new(2, hash(), false);
+    let stage = RecordName::new(2, hash(), true);
+    let staged = stage_path(dir.path());
+    fs::write(&staged, b"interrupted").unwrap();
+    let before = fs::metadata(&staged).unwrap();
+    publish_stored(&writer.directory, &target, &stage, &Stored(&staged), b"x").unwrap();
+    let after = fs::metadata(canonical_path(dir.path())).unwrap();
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_eq!(after.nlink(), 1);
+}
+
+#[test]
 fn canonical_retry_preserves_an_inconsistent_private_stage() {
     let dir = tempfile::tempdir().unwrap();
     let lanes = SumeragiLaneState::default();

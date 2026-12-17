@@ -16,7 +16,9 @@ mod commitment_journal;
 pub use commitment_journal::{AdmittedQuantityArchive, CapturedExecWitness, CapturedQuantityEntry};
 mod source_census;
 use super::*;
-use commitment_journal::{CoverageGap, PreparedQuantityJournal, QuantityCommitmentJournal};
+use commitment_journal::{
+    CoverageGap, MeasuredQuantityFrame, PreparedQuantityJournal, QuantityCommitmentJournal,
+};
 use iroha_allocation::ChargedBuffer;
 use iroha_data_model::fastpq::{
     FastpqExecutionAssetV1, FastpqExecutionEffectContextV1, FastpqExecutionEffectKindV1,
@@ -705,6 +707,7 @@ impl WorldTransaction<'_, '_> {
 #[cfg(test)]
 thread_local! {
     static SINGLETON_TRANSFER_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REUSED_EFFECT_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl StateTransaction<'_, '_> {
@@ -1005,15 +1008,30 @@ impl StateTransaction<'_, '_> {
         authority: &AccountId,
         entry_hash: Hash,
         authorization_context: Hash,
-        kinds: Inputs,
+        mut kinds: Inputs,
     ) -> Result<PreparedQuantityCapture, QuantityCaptureIssue>
     where
         Inputs:
             Clone + ExactSizeIterator<Item = Result<QuantityKindInput<'a>, QuantityCaptureIssue>>,
     {
+        use rayon::iter::Either;
+
         if self.world.assets.has_raw_write() || self.world.asset_definitions.has_raw_write() {
             return Err(QuantityCaptureIssue::UnownedMutation);
         }
+        // A generic iterator's Clone need not reproduce the same values.
+        // Freeze the singleton once, after the raw-write guard, so validation,
+        // commitment, write permits and the funded tape copy all use exactly
+        // the same borrowed quantities, scopes and operation tag.
+        let kinds = if kinds.len() == 1 {
+            let kind = kinds.next().ok_or(QuantityCaptureIssue::InvalidFacts)??;
+            if kinds.next().is_some() {
+                return Err(QuantityCaptureIssue::InvalidFacts);
+            }
+            Either::Left(std::iter::once(Ok(kind)))
+        } else {
+            Either::Right(kinds)
+        };
         for kind in kinds.clone() {
             if !self.quantity_kind_matches_live_lifecycle(kind?) {
                 return Err(QuantityCaptureIssue::InvalidFacts);
@@ -1035,16 +1053,16 @@ impl StateTransaction<'_, '_> {
             },
         };
         let authority_digest = crate::fastpq::authority_digest(authority);
-        let journal = match PreparedQuantityJournal::prepare(
+        let (journal, frame) = match PreparedQuantityJournal::prepare(
             self,
             context,
             authority_digest,
             authorization_context,
             kinds.clone(),
         ) {
-            Ok(journal) => Ok(journal),
+            Ok((journal, frame)) => (Ok(journal), frame),
             Err(commitment_journal::PrepareError::Unsupported(issue)) => return Err(issue),
-            Err(commitment_journal::PrepareError::Deferred(refusal)) => Err(refusal),
+            Err(commitment_journal::PrepareError::Deferred(refusal)) => (Err(refusal), None),
         };
         // Do not allocate an optional proof tape after the mandatory owner refused.
         let archive = if journal.is_ok() {
@@ -1052,6 +1070,7 @@ impl StateTransaction<'_, '_> {
                 context,
                 authority_digest,
                 authorization_context,
+                if kinds.is_left() { frame } else { None },
                 kinds,
             )
         } else {
@@ -1067,6 +1086,7 @@ impl StateTransaction<'_, '_> {
         context: FastpqExecutionEffectContextV1,
         authority_digest: Hash,
         authorization_context: Hash,
+        frame: Option<MeasuredQuantityFrame>,
         kinds: Inputs,
     ) -> Result<PreparedQuantityArchive, QuantityCaptureIssue>
     where
@@ -1128,9 +1148,23 @@ impl StateTransaction<'_, '_> {
             context,
             previous.map(|entry| entry.measurement.full.statement_bytes),
         );
-        for effect in &tape.effects[ordinal..] {
-            let frame_len = norito::canonical_frame_len(effect)
-                .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
+        let added = &tape.effects[ordinal..];
+        for effect in added {
+            // Only a complete compact root measurement of this singleton can
+            // replace the standalone count. The independent census still
+            // re-encodes and commits every effect from the owned tape.
+            let frame_len = if let Some(measured) = &frame
+                && length.is_some()
+                && added.len() == 1
+                && effect.ordinal == measured.ordinal
+            {
+                #[cfg(test)]
+                REUSED_EFFECT_FRAMES.set(REUSED_EFFECT_FRAMES.get() + 1);
+                measured.bytes
+            } else {
+                norito::canonical_frame_len(effect)
+                    .map_err(|_| QuantityCaptureIssue::InvalidFacts)?
+            };
             length = length.and_then(|size| size.append(frame_len));
             frames = frames
                 .checked_add(u64::try_from(frame_len).map_err(|_| QuantityCaptureIssue::Capacity)?)
@@ -1385,15 +1419,9 @@ impl StateTransaction<'_, '_> {
         apply: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let prepared = {
-            // The journal, write plan and optional tape replay clones of this
-            // iterator over one immutable pre-state. Resolve a singleton only
-            // on its first visit, after the raw-write guard. The view borrows
-            // the original leg and expires before the business callback.
-            let singleton = std::cell::Cell::new(None);
+            // Singleton resolution and freezing happen after the raw-write
+            // guard. The borrowed view expires before the business callback.
             let kinds = legs.iter().map(|(source, destination, delta)| {
-                if let Some(kind) = singleton.get() {
-                    return Ok(kind);
-                }
                 if source.definition() != destination.definition()
                     || source.definition() != &delta.asset_definition
                     || source.account() != &delta.from_account
@@ -1410,10 +1438,9 @@ impl StateTransaction<'_, '_> {
                     destination_before: &delta.to_balance_before,
                     destination_after: &delta.to_balance_after,
                 });
+                #[cfg(test)]
                 if legs.len() == 1 {
-                    #[cfg(test)]
                     SINGLETON_TRANSFER_RESOLUTIONS.set(SINGLETON_TRANSFER_RESOLUTIONS.get() + 1);
-                    singleton.set(Some(kind));
                 }
                 Ok(kind)
             });

@@ -94,7 +94,8 @@ public struct PetalRenderOptions: Equatable, Sendable {
     /// Output width in pixels; the card is
     /// ``PetalRenderer/cardHeightPixels(_:)`` pixels tall.
     public var size: Int
-    /// Samples per pixel side for anti-aliasing (1–4).
+    /// Samples per pixel side for anti-aliasing (1–4). At widths of 256–438 px
+    /// the kana bands always use eight samples per side.
     public var supersample: Int
     /// Colours.
     public var palette: PetalPalette
@@ -164,10 +165,13 @@ public enum PetalRenderer {
         let size = options.size
         let s = options.supersample
         let unit = PetalLayout.canvas / Double(size)
+        let bands = top == 0 ? nil : CompactBands.forWidth(size)
         let n = UInt32(s * s)
         var data = [UInt8](repeating: 0, count: size * height * 3)
         data.withUnsafeMutableBufferPointer { data in
-            for py in 0..<height {
+            // Keep the original shader on every row intersecting the square,
+            // including partially covered pixels on the top and bottom edges.
+            for py in (bands?.firstRow ?? 0)..<(bands?.endRow ?? height) {
                 for px in 0..<size {
                     var r: UInt32 = 0
                     var g: UInt32 = 0
@@ -188,8 +192,122 @@ public enum PetalRenderer {
                     data[at + 2] = UInt8(truncatingIfNeeded: (b + n / 2) / n)
                 }
             }
+            bands?.draw(shader, into: data)
         }
         return PetalRGBImage(width: size, height: height, pixels: data)
+    }
+
+    /// At one to two pixels per stroke, integrate the 16 glyphs and the
+    /// rounded tile on an eighth-pixel grid. Only the current width is cached.
+    private struct CompactBands {
+        private final class Cache: @unchecked Sendable {
+            let lock = NSLock()
+            var current: CompactBands?
+        }
+        private static let cache = Cache()
+        private static let sub = 8
+        private static let weights = (0...(sub * sub)).map {
+            Int((4096.0 * pow(Double($0) / Double(sub * sub), 5.0 / 8.0)).rounded())
+        }
+
+        let firstRow: Int
+        let endRow: Int
+        private let width: Int
+        private let scale: Double
+        private let pitch: Int
+        private let coverage: [[UInt8]]
+
+        static func forWidth(_ width: Int) -> CompactBands? {
+            // A pixel between tiles permits independent integration. Wider
+            // strokes already have at least two pixels of support.
+            let scale = Double(width) / PetalLayout.canvas
+            guard scale * (PetalLayout.kanaPitch - PetalLayout.kanaTile) >= 1,
+                  scale * PetalDrawList.kanaStrokeWidth < 2 else { return nil }
+            cache.lock.lock()
+            defer { cache.lock.unlock() }
+            if cache.current?.width != width { cache.current = CompactBands(width: width) }
+            return cache.current
+        }
+
+        private init(width: Int) {
+            self.width = width
+            let top = PetalLayout.squareTop * Double(width) / PetalLayout.canvas
+            firstRow = Int(top.rounded(.down))
+            endRow = Int(top.rounded(.up)) + width
+            let scale = Double(width * Self.sub) / PetalLayout.canvas
+            self.scale = scale
+            let pitch = Int((PetalLayout.kanaTile * scale).rounded(.up)) + Self.sub
+            self.pitch = pitch
+
+            // A summed-area table gives the count in the 8×8 window ending
+            // at each subpixel boundary. Samples beyond the tile contribute zero.
+            var sum = [Int](repeating: 0, count: pitch * pitch)
+            coverage = (0...PetalGlyphs.glyphCount).map { glyph in
+                var mask = [UInt8](repeating: 0, count: sum.count)
+                for v in 1..<pitch {
+                    var row = 0
+                    let y = (Double(v) - 0.5) / scale
+                    let above = max(0, v - Self.sub) * pitch
+                    for u in 1..<pitch {
+                        let x = (Double(u) - 0.5) / scale
+                        let covered = glyph == PetalGlyphs.glyphCount
+                            ? PetalLayout.kanaInside(u: x, v: y)
+                            : PetalLayout.inked(glyph, x, y)
+                        if covered { row += 1 }
+                        let j = v * pitch + u
+                        sum[j] = sum[j - pitch] + row
+                        let left = max(0, u - Self.sub)
+                        mask[j] = UInt8(sum[j] - sum[v * pitch + left] - sum[above + u] + sum[above + left])
+                    }
+                }
+                return mask
+            }
+        }
+
+        func draw(_ shader: Shader, into data: UnsafeMutableBufferPointer<UInt8>) {
+            let palette = shader.palette
+            let background = palette.background
+            if background.red != 0 || background.green != 0 || background.blue != 0 {
+                for range in [0..<(firstRow * width * 3), (endRow * width * 3)..<data.count] {
+                    for at in stride(from: range.lowerBound, to: range.upperBound, by: 3) {
+                        data[at] = background.red
+                        data[at + 1] = background.green
+                        data[at + 2] = background.blue
+                    }
+                }
+            }
+            let sub = Self.sub
+            let weights = Self.weights
+            let shape = coverage[PetalGlyphs.glyphCount]
+            for (i, tile) in PetalLayout.kanaTiles.enumerated() {
+                let x = Int((tile.x * scale).rounded())
+                let y = Int(((tile.y + PetalLayout.squareTop) * scale).rounded())
+                let glyph = coverage[Int(shader.kanaGlyphs[i])]
+                let light = shader.kanaLight[i]
+                let bright = light ? palette.light : shader.darkGlyphs[i]
+                let dim = light ? palette.ink : background
+                var start = (y / sub * width + x / sub) * 3
+                for v in stride(from: sub - y % sub, to: pitch, by: sub) {
+                    var at = start
+                    for u in stride(from: sub - x % sub, to: pitch, by: sub) {
+                        let j = v * pitch + u
+                        let ink = Int(glyph[j])
+                        let total = light ? Int(shape[j]) : ink
+                        let lit = weights[light ? total - ink : ink]
+                        let weight = weights[total]
+                        func channel(_ a: UInt8, _ b: UInt8, _ c: UInt8) -> UInt8 {
+                            let value = Int(a) * lit + Int(b) * (weight - lit) + Int(c) * (4096 - weight)
+                            return UInt8((value + 2048) >> 12)
+                        }
+                        data[at] = channel(bright.red, dim.red, background.red)
+                        data[at + 1] = channel(bright.green, dim.green, background.green)
+                        data[at + 2] = channel(bright.blue, dim.blue, background.blue)
+                        at += 3
+                    }
+                    start += width * 3
+                }
+            }
+        }
     }
 
     /// Per-sample colour function, shading in the reference's order: finders,

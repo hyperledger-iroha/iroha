@@ -13,7 +13,8 @@ from petal_test_support import payload
 
 from iroha_petal._numeric import round_half_away
 from iroha_petal.crc import crc32c
-from iroha_petal.kana import KANA_LANES, encode_kana_lane, kana_data
+from iroha_petal.decode import decode_frame
+from iroha_petal.kana import KANA_LANES, encode_kana_lane, kana_data, read_kana
 from iroha_petal.lanes import D_DATA, FIELD_DATA, FIELD_LANES, FrameCells, Lane, encode_lane
 from iroha_petal.layout import (
     BACKDROP_RADIUS,
@@ -323,12 +324,43 @@ class RenderTest(unittest.TestCase):
         encoder = StreamEncoder(payload(700, 2), 2)
         for frame, size, s, crc in (
             (0, 512, 2, 0xA5FCB896),
-            (1, 300, 3, 0xC9C5E549),
+            (1, 256, 1, 0x91476180),
+            (1, 300, 3, 0xA222ACF2),
+            (1, 320, 2, 0x9842C877),
+            (0, 438, 2, 0xBB2F3584),
+            (0, 439, 2, 0x38D7E7DA),
             (6, 777, 4, 0xB717F523),
         ):
             rgb = render_frame(encoder.cells(frame), RenderOptions(size=size, supersample=s))
             self.assertEqual((rgb.width, rgb.height), (size, card_height_px(size)))
             self.assertEqual(crc32c(rgb.data), crc, f"frame {frame} at {size} px, {s}x")
+
+    def test_compact_cards_carry_both_kana_bands_across_successive_frames(self) -> None:
+        encoder = StreamEncoder(payload(700, 2), 2)
+        for counter in (0, 1):
+            image = render_frame(encoder.cells(counter), RenderOptions(320, 2)).to_luma()
+            frame = decode_frame(image)
+            header = frame.atom_packets()[0].header
+            self.assertEqual(header, LaneHeader(encoder.meta.tag, counter))
+            results = read_kana(image, frame, header)
+            expected = encoder.lane_data(counter).kana
+            for lane, result, data in zip(KANA_LANES, results, expected, strict=True):
+                self.assertIsNotNone(result, lane)
+                self.assertEqual(result.header, header, lane)
+                self.assertEqual(result.result.data, data, lane)
+
+    def test_compact_coverage_respects_the_current_palette(self) -> None:
+        # Rust RGB checksum for a custom background with every dot and petal lit.
+        frame = FrameCells(
+            (True,) * TOTAL_SLOTS,
+            (True,) * FIELD_CELLS,
+            tuple(i % 4 for i in range(FIELD_CELLS)),
+            tuple((i % 16, bool(i % 2)) for i in range(len(kana_tiles()))),
+        )
+        palette = Palette(background=(43, 37, 2), pink=(223, 115, 28), ice=(128, 223, 247))
+        render_frame(frame, RenderOptions(273, 2))
+        image = render_frame(frame, RenderOptions(273, 2, palette))
+        self.assertEqual(crc32c(image.data), 0xAF55C148)
 
     def test_the_square_of_a_card_is_the_bare_square_where_the_samples_agree(self) -> None:
         # at 512 px a canvas unit is half a pixel, so the card's samples below the band are

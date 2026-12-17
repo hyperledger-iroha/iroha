@@ -54,6 +54,7 @@ from .lanes import ATOM_LEN, FIELD_LANES, FIELD_WORD, encode_lane
 from .layout import (
     BAND_COUNT,
     BAND_OFFSETS,
+    BAND_SLOTS,
     FIELD_CELLS,
     SECTORS,
     cell_angle,
@@ -305,7 +306,7 @@ def encode_turn_lane(sector: int, data: bytes) -> bytes:
     if len(data) != TURN_DATA:
         raise ValueError("turn data length mismatch")
     word = _CODE.encode(bytes(data))
-    return bytes(a ^ b for a, b in zip(word, whitening))
+    return bytes(a ^ b for a, b in zip(word, whitening, strict=True))
 
 
 def decode_turn_lane_counted(
@@ -320,7 +321,7 @@ def decode_turn_lane_counted(
     whitening = _WHITENING[_check_sector(sector)]
     if len(transmitted) != TURN_WORD:
         raise RsError(RsErrorKind.INVALID_SHAPE)
-    word = bytearray(a ^ b for a, b in zip(transmitted, whitening))
+    word = bytearray(a ^ b for a, b in zip(transmitted, whitening, strict=True))
     corrected = _CODE.decode(word, erasures)
     return bytes(word[:TURN_DATA]), corrected
 
@@ -683,8 +684,8 @@ def _centroid(window: Sequence[float]) -> Tuple[float, float]:
         sa = 0.0
         sb = 0.0
         index = 0
-        for b, gb in zip(_STEPS, across):
-            for a, ga in zip(_STEPS, along):
+        for b, gb in zip(_STEPS, across, strict=True):
+            for a, ga in zip(_STEPS, along, strict=True):
                 level = window[index]
                 index += 1
                 weight = (0.0 if level < 0.0 else (1.0 if level > 1.0 else level)) * ga * gb
@@ -711,7 +712,7 @@ def _fit_cubic(points: Sequence[Tuple[float, float]], values: Sequence[float]) -
     point by point) with 1e-6 added to the diagonal, solved by Gauss-Jordan elimination
     with partial pivoting (a pivot below 1e-12 skips its column)."""
     a = [[0.0] * 11 for _ in range(10)]
-    for (x, y), value in zip(points, values):
+    for (x, y), value in zip(points, values, strict=True):
         f = _monomials(x, y)
         for r in range(10):
             row = a[r]
@@ -800,13 +801,20 @@ def _add_neighbour(
 def _decide(window: Sequence[float], kernels: Sequence[Sequence[float]]) -> Tuple[int, float]:
     """The best turn position for a window and how far its score leads the runner-up's
     (ties: the lower position)."""
+    return _pick_turn(_turn_scores(window, kernels))
+
+
+def _turn_scores(window: Sequence[float], kernels: Sequence[Sequence[float]]) -> Tuple[float, ...]:
     k0, k1, k2, k3 = kernels
-    scores = (
+    return (
         reduce(add, map(mul, window, k0), -0.0),
         reduce(add, map(mul, window, k1), -0.0),
         reduce(add, map(mul, window, k2), -0.0),
         reduce(add, map(mul, window, k3), -0.0),
     )
+
+
+def _pick_turn(scores: Sequence[float]) -> Tuple[int, float]:
     best = 0
     for k in range(1, TURN_POSITIONS):
         if scores[k] > scores[best]:
@@ -827,6 +835,8 @@ class _Reading:
     ranges: Tuple[Optional[Tuple[int, int]], ...]
     carriers: Tuple[int, ...]
     decided: Tuple[Tuple[int, float], ...]
+    initial: Tuple[Tuple[float, ...], ...]
+    scores: Tuple[Tuple[float, ...], ...]
     fitted: int
 
 
@@ -966,7 +976,9 @@ def _decide_turns(
     blur = min(fitted + 1, len(TURN_BLURS) - 1)
     table = tables.templates[blur]
     kernels = tables.kernels[blur]
-    decided = [_decide(window_of(index), kernels) for index in range(count)]
+    initial = tuple(_turn_scores(window_of(index), kernels) for index in range(count))
+    decided = [_pick_turn(row) for row in initial]
+    scores = []
     for index, cell in enumerate(carrier_cells):
         scratch = list(window_of(index))
         for other, along, across, angle in neighbours[cell]:
@@ -975,25 +987,37 @@ def _decide_turns(
             j = carrier_of[other]
             turn = 0.0 if j < 0 else _TURN_ANGLES[decided[j][0]]
             _add_neighbour(scratch, table, along, across, angle, turn, -1.0)
-        decided[index] = _decide(scratch, kernels)
+        row = _turn_scores(scratch, kernels)
+        decided[index] = _pick_turn(row)
+        scores.append(row)
     return _Reading(
         headers=tuple(headers),
         ranges=tuple(ranges),
         carriers=tuple(carrier_cells),
         decided=tuple(decided),
+        initial=initial,
+        scores=tuple(scores),
         fitted=fitted,
     )
 
 
 def _decode_turn_word(
-    sector: int, header: LaneHeader, word: bytes, confidence: Sequence[float]
+    sector: int,
+    header: LaneHeader,
+    word: bytes,
+    confidence: Sequence[float],
+    *,
+    punctured_counts: Optional[Sequence[int]] = None,
 ) -> Optional[LaneResult]:
-    """Validate the core first. Retry with available parity on failure."""
+    """Try the core then the extension. The centered retry only uses the punctured code."""
     n = len(word)
-    for length in (TURN_WORD, n) if n > TURN_WORD else (TURN_WORD,):
+    for extended in (True,) if punctured_counts is not None else (False, True):
+        if extended and n == TURN_WORD and punctured_counts is None:
+            break
+        length = n if extended else TURN_WORD
         order = sorted(range(length), key=lambda i: total_key(confidence[i]))
         parity = length - TURN_DATA
-        if length > TURN_WORD:
+        if extended:
             # Only observed bytes take part in reliability ranking. All
             # unsent coordinates are mandatory erasures on every retry.
             mask = _FULL_WHITENING[sector]
@@ -1002,23 +1026,74 @@ def _decode_turn_word(
                 value = word[i] ^ mask[i]
                 full[i] = gf_mul(value, _INVERSE[i]) if i < TURN_WORD else value
             missing = list(range(n, _FULL_WORD))
-        for count in (0, parity // 8, parity // 4, parity // 3, parity // 2):
+        counts = punctured_counts or (0, parity // 8, parity // 4, parity // 3, parity // 2)
+        for count in counts:
             positions = order[:count]
-            trial = bytearray(word[:length]) if length == TURN_WORD else full.copy()
+            trial = full.copy() if extended else bytearray(word[:length])
             for i in positions:
                 trial[i] = 0
             try:
-                if length == TURN_WORD:
-                    data, corrected = decode_turn_lane_counted(sector, trial, positions)
-                else:
+                if extended:
                     fixed = _EXTENDED.decode(trial, missing + positions)
                     corrected = max(0, fixed - len(missing))
                     data = bytes(gf_mul(trial[i], _SCALE[i]) for i in range(TURN_DATA))
+                else:
+                    data, corrected = decode_turn_lane_counted(sector, trial, positions)
             except RsError:
                 continue
             if turn_packet(header, sector, data) is not None:
                 return LaneResult(data=data, corrected=corrected, erasures=count)
     return None
+
+
+def _recover_centered(
+    sector: int,
+    header: LaneHeader,
+    cells: Sequence[int],
+    scores: Sequence[Sequence[float]],
+    *,
+    initial: Optional[Sequence[Sequence[float]]] = None,
+) -> Optional[LaneResult]:
+    """Remove directional bias in four arcs of a sector without sampling again."""
+    if initial is not None:
+        # The difference of the correlations measures the modelled spill.
+        # Extrapolate another 7/8 without resampling or updating neighbours.
+        scores = [
+            [1.875 * value - 0.875 * initial[i][k] for k, value in enumerate(row)]
+            for i, row in enumerate(scores)
+        ]
+    sums = [[0.0] * TURN_POSITIONS for _ in range(4)]
+    counts = [0] * 4
+    bins = []
+    for i, cell in enumerate(cells):
+        band, slot = cell_band_slot(cell)
+        arc = ((2 * slot + (band & 1)) * 8 // BAND_SLOTS[band]) % 4
+        bins.append(arc)
+        counts[arc] += 1
+        for k, value in enumerate(scores[i]):
+            sums[arc][k] += value
+    for arc, row in enumerate(sums):
+        for k in range(TURN_POSITIONS):
+            row[k] /= max(counts[arc], 1)
+    word = bytearray(len(cells) // 4)
+    confidence = [F64_MAX] * len(word)
+    total = squared = 0.0
+    for i, row in enumerate(scores):
+        mean = sums[bins[i]]
+        position, margin = _pick_turn([value - mean[k] for k, value in enumerate(row)])
+        total += margin
+        squared += margin * margin
+        word[i >> 2] |= _TURN_LABELS[position] << (6 - 2 * (i & 3))
+        confidence[i >> 2] = f64_min(confidence[i >> 2], margin)
+    parity = len(word) - TURN_DATA
+    if initial is not None:
+        # A few strong outliers must not trigger an extra RS attempt.
+        if not (total > 0.0 and 4.0 * total * total >= 3.0 * len(cells) * squared):
+            return None
+        trials = (parity // 4,)
+    else:
+        trials = (0, parity // 4, parity // 2)
+    return _decode_turn_word(sector, header, bytes(word), confidence, punctured_counts=trials)
 
 
 def read_turns(
@@ -1032,7 +1107,11 @@ def read_turns(
     are decoded, and none when the image is too blurred to show turns. A lane passes when
     its core or extended Reed-Solomon word decodes with confidence-ranked
     erasures (a byte's confidence is the smallest lead of its four carriers' turns)
-    into data whose :func:`turn_check` matches its sector's field lane header. Returns the lane
+    into data whose :func:`turn_check` matches its sector's field lane header. If both
+    reads fail, the reader removes the mean score for each position in each of four
+    arcs before retrying the punctured code. If that fails, a consistent signal
+    after stronger neighbour subtraction allows one more attempt. All reads
+    require the same header check. Returns the lane
     data (atoms and check) per sector, sector 0 first; :func:`turn_packet` turns it into
     atoms.
 
@@ -1059,6 +1138,15 @@ def read_turns(
             word[j >> 2] |= _TURN_LABELS[position] << (6 - 2 * (j & 3))
             confidence[j >> 2] = f64_min(confidence[j >> 2], margin)
         results[sector] = _decode_turn_word(sector, header, bytes(word), confidence)
+        if results[sector] is None:
+            start, stop = span
+            cells = reading.carriers[start:stop]
+            scores = reading.scores[start:stop]
+            results[sector] = _recover_centered(sector, header, cells, scores)
+            if results[sector] is None:
+                results[sector] = _recover_centered(
+                    sector, header, cells, scores, initial=reading.initial[start:stop]
+                )
     return tuple(results)
 
 
@@ -1086,6 +1174,6 @@ def observed_turns(image: Luma, frame: DecodedFrame) -> Optional[ObservedTurns]:
         blur=TURN_BLURS[reading.fitted],
         carriers=tuple(
             (cell, position, lead)
-            for cell, (position, lead) in zip(reading.carriers, reading.decided)
+            for cell, (position, lead) in zip(reading.carriers, reading.decided, strict=True)
         ),
     )

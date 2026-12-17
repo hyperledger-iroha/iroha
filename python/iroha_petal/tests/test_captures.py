@@ -132,7 +132,7 @@ def read_kana_lanes(test: unittest.TestCase, name: str, image, frame, entry: dic
     elapsed = time.perf_counter() - started
     names = ""
     packets = []
-    for k, (lane, result) in enumerate(zip(KANA_LANES, results)):
+    for k, (lane, result) in enumerate(zip(KANA_LANES, results, strict=True)):
         if result is None:
             continue
         if expected:
@@ -185,7 +185,7 @@ def merged_letters(test: unittest.TestCase, name: str, results, entry: dict) -> 
     """Checks merged field lanes against the recorded data and returns their sector
     digits."""
     recorded = truth(entry)
-    for lane, result in zip(DECODE_ORDER[1:], results):
+    for lane, result in zip(DECODE_ORDER[1:], results, strict=True):
         if result is not None:
             test.assertEqual(result.data, recorded[lane], f"{name}: merged lane {lane.letter}")
     return letters(results)
@@ -275,20 +275,26 @@ class CaptureTest(unittest.TestCase):
         ):
             self.assertEqual(turned[name], "0123", name)
         self.assertEqual(turned["upright-legacy-720p"], "0123")
-        self.assertEqual(turned["overexposed-540p"], "023")
+        self.assertEqual(turned["overexposed-540p"], "0123")
         self.assertEqual(turned["veiled-720p"], "2")
+        self.assertEqual(turned["upright-soft-720p"], "012")
         for name in (
             "legacy-540p-tilted",
             "soft-480p-blur1.9",
             "small-480p",
             "barrel-480p",
-            "upright-soft-720p",
             "upright-480p",
         ):
             self.assertEqual(turned[name], "", name)
         for pair in self.doc["tracks"]:
             self.assertEqual(pair["reference_turned"], "0123", pair["name"])
         by_name = {c["name"]: c for c in self.doc["captures"]}
+        image = luma_of(by_name["upright-soft-720p"])
+        results = read_turns(image, decode_frame(image))
+        self.assertEqual(
+            [(r.corrected, r.erasures) if r else None for r in results],
+            [(12, 7), (17, 9), (21, 9), None],
+        )
         # the shadow band reads its turn lanes with 1 to 8 corrections, exactly as the
         # reference reads them
         image = luma_of(by_name["shadow-band-540p"])
@@ -296,12 +302,12 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(
             [(r.corrected, r.erasures) for r in results], [(7, 0), (5, 0), (1, 0), (8, 0)]
         )
-        # The overexposed capture uses extra parity in sectors zero and three.
+        # Sector one needs the centered scores in addition to the extra parity.
         image = luma_of(by_name["overexposed-540p"])
         results = read_turns(image, decode_frame(image))
         self.assertEqual(
             [(r.corrected, r.erasures) for r in results if r is not None],
-            [(23, 9), (10, 0), (14, 0)],
+            [(23, 9), (23, 9), (10, 0), (14, 0)],
         )
 
     def test_the_golden_kana_lanes_cover_the_cameras_the_spec_names(self) -> None:

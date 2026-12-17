@@ -52,6 +52,7 @@ struct Prepared {
 pub struct StreamRenderer {
     options: RenderOptions,
     prepared: Option<Prepared>,
+    raster: Option<KanaRaster>,
 }
 
 impl StreamRenderer {
@@ -63,11 +64,13 @@ impl StreamRenderer {
     #[must_use]
     pub fn new(options: &RenderOptions) -> Self {
         assert!(options.size > 0 && (1..=4).contains(&options.supersample));
+        let raster = KanaRaster::new(options.size, options.palette);
         let prepared = (options.size <= 1024 && options.size.is_multiple_of(64))
-            .then(|| Prepared::new(options));
+            .then(|| Prepared::new(options, raster.is_some()));
         Self {
             options: *options,
             prepared,
+            raster,
         }
     }
 
@@ -75,7 +78,13 @@ impl StreamRenderer {
     #[must_use]
     pub fn render(&self, cells: &FrameCells) -> Rgb {
         let Some(plan) = &self.prepared else {
-            return render(cells, &self.options);
+            return render_rows(
+                cells,
+                &self.options,
+                card_height_px(self.options.size),
+                f64::from(SQUARE_TOP),
+                self.raster.as_ref(),
+            );
         };
         let mut image = plan.base.clone();
         let mut put = |offset: usize, colour: Colour| {
@@ -133,12 +142,15 @@ impl StreamRenderer {
             );
             put(at, average(sum, s));
         }
+        if let Some(raster) = &self.raster {
+            raster.paint(cells, size, &mut image.data);
+        }
         image
     }
 }
 
 impl Prepared {
-    fn new(options: &RenderOptions) -> Self {
+    fn new(options: &RenderOptions, compact: bool) -> Self {
         let size = options.size;
         let height = card_height_px(size);
         let s = options.supersample;
@@ -184,6 +196,10 @@ impl Prepared {
         let mut masks = HashMap::new();
         let unit = f64::from(CANVAS) / size as f64;
         for (index, dest) in plan.base.data.chunks_exact_mut(3).enumerate() {
+            if compact && band_row(index / size, size) {
+                dest.copy_from_slice(&p.background);
+                continue;
+            }
             let at = index * 3;
             let mut owner = Owner::Fixed;
             let mut tile = TilePixel {

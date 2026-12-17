@@ -1828,6 +1828,23 @@ impl Queue {
         self.remove_committed_hashes(hashes, None)
     }
 
+    /// Retire committed inputs and refresh the affected lane and data space
+    /// gauges even if the node receives no further transactions.
+    pub(crate) fn remove_committed_hashes_with_state(
+        &self,
+        hashes: impl IntoIterator<Item = EntrypointHash>,
+        state: &State,
+    ) -> usize {
+        #[cfg(feature = "telemetry")]
+        let telemetry = Some(&state.telemetry);
+        #[cfg(not(feature = "telemetry"))]
+        let telemetry = {
+            let _ = state;
+            None
+        };
+        self.remove_committed_hashes(hashes, telemetry)
+    }
+
     /// Retire exact transaction identities after the authenticated G block is applied.
     ///
     /// Each identity is removed by key from every queue index; unrelated queued inputs are
@@ -3734,6 +3751,17 @@ impl Queue {
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
     ) -> Option<Vec<QueuedTransaction>> {
+        self.pending_input_window(state_view, max_scan, 0)
+    }
+
+    /// Scan at most `max_scan` residents, topping up a short FIFO suffix for the
+    /// requested number of slots before running the ordinary eligibility checks.
+    pub(crate) fn pending_input_window(
+        self: &Arc<Self>,
+        state_view: &StateView<'_>,
+        max_scan: NonZeroUsize,
+        fill_slots: usize,
+    ) -> Option<Vec<QueuedTransaction>> {
         let _ = self.cull_expired_entries_if_due();
         if self.admission_faulted() {
             return None;
@@ -3742,7 +3770,10 @@ impl Queue {
         if self.admission_faulted() {
             return None;
         }
-        let (window, more) = self.pending_order.lock().next_window(max_scan.get());
+        let (window, more) = self
+            .pending_order
+            .lock()
+            .next_window(max_scan.get(), fill_slots);
         let mut sccp_budget = SccpExemptBlockBudgetV1::new(state_view.world());
         let mut sccp_committed_time_ms = None;
         let mut ballots = anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(

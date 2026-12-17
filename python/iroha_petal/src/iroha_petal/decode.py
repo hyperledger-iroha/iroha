@@ -35,7 +35,7 @@ from __future__ import annotations
 import enum
 import math
 from dataclasses import dataclass, replace
-from functools import reduce
+from functools import lru_cache, reduce
 from operator import add
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -115,9 +115,9 @@ class LaneResult:
 
     #: Lane data bytes (header and atoms, or the beacon).
     data: bytes
-    #: Byte positions the Reed-Solomon decoder rewrote: the erased bytes plus
-    #: any errors it found among the others (a measure of how close the lane
-    #: was to failing).
+    #: Byte positions rewritten by error and erasure correction. For a
+    #: binary glyph solve this counts the distinct bytes changed from
+    #: the optical predictions, with zero byte erasures.
     corrected: int
     #: Bytes that were passed to the decoder as erasures.
     erasures: int
@@ -736,7 +736,9 @@ def _neighbourhoods() -> Tuple[Tuple[int, ...], ...]:
     return _NEIGHBOURS
 
 
-def _local_levels(levels: Sequence[float]) -> List[float]:
+def _local_levels(
+    levels: Sequence[float], cells: Sequence[int] = range(FIELD_CELLS)
+) -> List[float]:
     """Cell levels rescaled by their neighbourhood: the mean of the lowest and of the
     highest :data:`_NEIGHBOURHOOD_ENDS` levels around a cell become 0 and 1 (a span below
     0.05 counts as 0.05).
@@ -749,7 +751,9 @@ def _local_levels(levels: Sequence[float]) -> List[float]:
     ordered = sorted if all(v == v for v in levels) else _sorted_total
     out = []
     append = out.append
-    for cell, around in enumerate(_neighbourhoods()):
+    table = _neighbourhoods()
+    for cell in cells:
+        around = table[cell]
         values = ordered([levels[o] for o in around])
         count = len(values)
         ends = min(_NEIGHBOURHOOD_ENDS, count // 2)
@@ -764,6 +768,55 @@ def _local_levels(levels: Sequence[float]) -> List[float]:
     return out
 
 
+@lru_cache(maxsize=1)
+def _spill_kernels() -> Tuple[Tuple[List[Tuple[int, float]], float], ...]:
+    """Cache the neighbours within 16 units, excluding the cell itself."""
+    kernels = []
+    for cell, around in enumerate(_neighbourhoods()):
+        x, y = _CELL_CENTERS[cell]
+        terms = []
+        weight = 0.0
+        for other in around:
+            if other == cell:
+                continue
+            ox, oy = _CELL_CENTERS[other]
+            dx, dy = x - ox, y - oy
+            w = 16.0 - math.sqrt(dx * dx + dy * dy)
+            if w > 0.0:
+                terms.append((other, w))
+                weight += w
+        kernels.append((terms, max(weight, 1e-8)))
+    return tuple(kernels)
+
+
+def _separation_quality(values: Sequence[float]) -> float:
+    """Measure cluster tightness independently of the scale of the levels."""
+    threshold = _two_means(values)
+    magnitude = squared = 0.0
+    for level in values:
+        delta = level - threshold
+        magnitude += abs(delta)
+        squared += delta * delta
+    return magnitude * magnitude / f64_max(squared, 1e-12)
+
+
+def _retry_sector(levels: Sequence[float], sector: int) -> Optional[LaneResult]:
+    """Pick one correction for glare or blur before a single secondary RS search."""
+    cells = _SECTOR_BITS[sector]
+    local = _local_levels(levels, cells)
+    kernels = _spill_kernels()
+    sharp = []
+    for cell in cells:
+        terms, weight = kernels[cell]
+        spill = 0.0
+        for other, w in terms:
+            spill += w * levels[other]
+        sharp.append(levels[cell] - 0.6 * (spill / weight))
+    values = sharp if _separation_quality(sharp) > _separation_quality(local) else local
+    word, confidence, _ = _threshold_word(values, sector, 0.0)
+    return _decode_with_erasures(FIELD_LANES[sector], word, confidence)
+
+
 def _sorted_total(values: Sequence[float]) -> List[float]:
     """``values`` ascending in Rust's ``f64::total_cmp`` order."""
     return sorted(values, key=total_key)
@@ -775,9 +828,14 @@ def _read_word(
     """The transmitted word of one sector read from cell levels, each byte's confidence
     (the smallest margin of its bits), and ``margins`` with every bit's margin from its
     threshold added in bit order."""
-    cells = _SECTOR_BITS[sector]
+    return _threshold_word([levels[c] for c in _SECTOR_BITS[sector]], sector, margins)
+
+
+def _threshold_word(
+    values: Sequence[float], sector: int, margins: float
+) -> Tuple[bytearray, List[float], float]:
+    """Apply colour-specific thresholds to a sector in bit order."""
     light = _SECTOR_LIGHT[sector]
-    values = [levels[c] for c in cells]
     every = _two_means(values)
     # the light (`天`) and pink petals are thresholded apart: their lit levels differ
     members = [v for v, is_light in zip(values, light) if is_light]
@@ -819,15 +877,11 @@ def _read_fields(
     levels: Sequence[float], skip: Sequence[bool]
 ) -> Tuple[List[Optional[LaneResult]], float]:
     """The field lanes read from normalised cell levels, skipping the sectors in ``skip``,
-    and the separation of that first read. Sectors the levels leave unread are read again
-    from their :func:`_local_levels`."""
+    and the separation of that first read. Only failed sectors get a local correction."""
     results, separation = _read_sectors(levels, skip)
-    unread = [not skip[s] and results[s] is None for s in range(SECTORS)]
-    if any(unread):
-        retry, _ = _read_sectors(_local_levels(levels), [not u for u in unread])
-        for sector in range(SECTORS):
-            if results[sector] is None:
-                results[sector] = retry[sector]
+    for sector in range(SECTORS):
+        if not skip[sector] and results[sector] is None:
+            results[sector] = _retry_sector(levels, sector)
     return results, separation
 
 
@@ -860,11 +914,9 @@ class _FieldRead:
     def finish(self) -> "_FieldRead":
         """Reads the sectors this pose left unread again from their local levels."""
         if self.decoded < SECTORS:
-            unread = [f is None for f in self.fields]
-            retry, _ = _read_sectors(_local_levels(self.levels), [not u for u in unread])
             for sector in range(SECTORS):
                 if self.fields[sector] is None:
-                    self.fields[sector] = retry[sector]
+                    self.fields[sector] = _retry_sector(self.levels, sector)
             self.decoded = sum(1 for f in self.fields if f is not None)
         return self
 

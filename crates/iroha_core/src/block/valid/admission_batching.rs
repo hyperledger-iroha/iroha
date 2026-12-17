@@ -1089,6 +1089,59 @@ fn grouped_equations_keep_original_slots_and_skip_existing_evidence() {
 }
 
 #[test]
+fn pooled_input_preparation_derives_only_evidence_misses_once() {
+    let _cache = crate::tx::isolate_ed25519_evidence();
+    let (state, authority, signer, txs) = evidence_fixture();
+    let hits = 3;
+    record_local_evidence(&state, &txs[..hits]);
+    let block = presigned_block_with_creation_after_txs(&signer, txs);
+    let checked = ValidBlock::inputs_checked_for_test(&block);
+    let parameters = state.transaction_admission_parameters();
+    let policy = parameters.require_crypto_policy().unwrap();
+    let pool = state.pipeline_parallelism().pool().unwrap();
+    let prepare = || {
+        ValidBlock::prepare_external_transactions(
+            &block,
+            Some(crate::tx::Ed25519EvidenceContext::new(&state, policy)),
+            Some(&pool),
+            Vec::new(),
+            &checked,
+        )
+    };
+    let watch = crate::tx::admission_work::Watch::new(&authority);
+    // Neither metered path may move the caller's work onto workers or reuse local evidence.
+    let decoded =
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), prepare);
+    let encoded = norito::core::with_bounded_encode_work(
+        norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: usize::MAX,
+        },
+        || Ok(prepare()),
+    )
+    .unwrap();
+    for row in decoded.iter().chain(&encoded) {
+        assert!(row.equation.is_none());
+        assert!(row.signed.as_ref().unwrap().derived_identities().is_none());
+    }
+    assert_eq!(watch.work().identity_hashes, 0);
+    assert_eq!(watch.work().evidence_lookups, 0);
+
+    let prepared = prepare();
+    assert_eq!(prepared.len(), checked.len());
+    assert_eq!(watch.work().identity_hashes, checked.len() - hits);
+    for (index, row) in prepared.iter().enumerate() {
+        assert_eq!(row.equation.is_some(), index < hits);
+        let signed = row.signed.as_ref().unwrap();
+        let identities = signed.derived_identities().expect("prepared for replay");
+        assert_eq!(signed.block_input_identities(&checked), Some(&identities));
+    }
+    assert_eq!(watch.work().identity_hashes, checked.len() - hits);
+}
+
+#[test]
 fn warm_mixed_and_parallel_cold_preserve_signature_and_first_refusal() {
     let _cache = crate::tx::isolate_ed25519_evidence();
     let wrong = checked_random_keypair();

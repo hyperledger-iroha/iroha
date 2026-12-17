@@ -701,10 +701,27 @@ pub fn encode(block: &SignedBlock) -> Result<Vec<u8>, PayloadError> {
         .resultless_proposal_wire_len()
         .map_err(|error| PayloadError::Encode(error.to_string()))?;
     let mut wire = Vec::with_capacity(len);
-    block
-        .write_resultless_proposal_wire(&mut wire)
+    write_reserved_proposal(block, len, &mut wire)
         .map_err(|error| PayloadError::Encode(error.to_string()))?;
     Ok(wire)
+}
+
+/// Fill a caller's exact reservation without allocating a second wire image.
+/// The length is only a storage hint. A miss goes through the ordinary writer
+/// so a stale hint cannot change the canonical bytes or the original errors.
+pub(super) fn write_reserved_proposal(
+    block: &SignedBlock,
+    len: usize,
+    wire: &mut Vec<u8>,
+) -> Result<(), norito::Error> {
+    if wire.is_empty() && len <= wire.capacity() {
+        wire.resize(len, 0);
+        if block.try_write_resultless_proposal_wire_into(wire) {
+            return Ok(());
+        }
+        wire.clear();
+    }
+    block.write_resultless_proposal_wire(wire)
 }
 
 /// Decode a non-empty payload: the canonical wire of an unsigned, resultless proposal without
@@ -844,6 +861,18 @@ pub fn select(
     wall_time: Duration,
 ) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
     select_with_input_limit(view, queue, max_bytes, usize::MAX, merges, wall_time)
+        .map(|selection| selection.transactions)
+}
+
+/// Local packing observations at selection, before the progress recheck and wire fit.
+/// The queue can change during the scan. Only the selected inputs enter the proposal.
+pub(super) struct FreshSelection {
+    pub(super) transactions: Vec<AcceptedTransaction<'static>>,
+    pub(super) slots: usize,
+    pub(super) candidates: usize,
+    pub(super) inspected: usize,
+    pub(super) byte_skips: usize,
+    pub(super) bytes: usize,
 }
 
 /// Pack fresh optional inputs within the measured execution hint after reserving mandatory merges.
@@ -854,7 +883,7 @@ pub(super) fn select_with_input_limit(
     input_limit: usize,
     merges: &MergeProposal,
     wall_time: Duration,
-) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
+) -> Result<FreshSelection, PayloadError> {
     use crate::smartcontracts::isi::sccp::admission::{
         SccpExemptBlockBudgetV1, SccpExemptClassV1, exempt_class_of_entrypoint,
     };
@@ -871,10 +900,20 @@ pub(super) fn select_with_input_limit(
         .min(fastpq_inputs)
         .min(input_limit)
         .saturating_sub(merges.transactions);
-    let Some(pending) = queue.bounded_pending_inputs(view, queue_scan_limit(max_transactions))
-    else {
-        return Ok(Vec::new());
+    let mut selection = FreshSelection {
+        transactions: Vec::new(),
+        slots: max_transactions,
+        candidates: 0,
+        inspected: 0,
+        byte_skips: 0,
+        bytes: 0,
     };
+    let Some(pending) =
+        queue.pending_input_window(view, queue_scan_limit(max_transactions), max_transactions)
+    else {
+        return Ok(selection);
+    };
+    selection.candidates = pending.len();
     // The global chain sequences lane 0; transactions routed to a lane reach it through that
     // lane's merged blocks (`specs/sumeragi_lanes.md` §5).
     let routing = super::lanes::routing::RoutingSnapshot::of(view)?;
@@ -923,6 +962,7 @@ pub(super) fn select_with_input_limit(
         if selected.len() >= max_transactions {
             break;
         }
+        selection.inspected += 1;
         let Some(lane) = inputs.route(transaction.as_accepted(), height)? else {
             continue;
         };
@@ -937,6 +977,7 @@ pub(super) fn select_with_input_limit(
         }
         let next = bytes.saturating_add(transaction.encoded_len());
         if next > max_bytes {
+            selection.byte_skips += 1;
             continue;
         }
         // CT3 is local proposal pacing, never transaction invalidity. An eligible
@@ -1033,10 +1074,12 @@ pub(super) fn select_with_input_limit(
         return Err(PayloadError::ClockAhead);
     }
     // The block owns its inputs: copy exactly the selected transactions, once.
-    Ok(selected
+    selection.bytes = bytes;
+    selection.transactions = selected
         .iter()
         .map(|transaction| transaction.as_accepted().clone())
-        .collect())
+        .collect();
+    Ok(selection)
 }
 
 #[cfg(test)]

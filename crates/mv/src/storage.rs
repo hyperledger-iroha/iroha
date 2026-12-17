@@ -587,7 +587,13 @@ struct OriginalWriters<'target, K: Key, V: Value, M: StorageMode<K, V>> {
 }
 
 enum StorageWriterState<'a, K: Key, V: Value, M: StorageMode<K, V>> {
-    Attached(OriginalWriters<'a, K, V, M>),
+    Attached {
+        original: OriginalWriters<'a, K, V, M>,
+        // Only for untracked deferred children. This exact pair passed both
+        // checkpoint checks and neither writer has been lent mutably since.
+        // Consuming the pair (including suspension) discards the observation.
+        deferred_checked: bool,
+    },
     Preparing(PreparedStorageWriters<'a, K, V, M>),
     Published {
         _retirement: PublicationRetirement<K, V, M>,
@@ -613,31 +619,39 @@ impl<'target, K: Key, V: Value, M: StorageMode<K, V>> StorageWriters<'target, K,
         blocks: MapWriter<'target, K, V, M>,
     ) -> Self {
         Self {
-            state: Some(StorageWriterState::Attached(OriginalWriters {
-                revert,
-                blocks,
-            })),
+            state: Some(StorageWriterState::Attached {
+                original: OriginalWriters { revert, blocks },
+                deferred_checked: false,
+            }),
             target,
         }
     }
 
     fn as_ref(&self) -> &OriginalWriters<'target, K, V, M> {
         match self.state.as_ref() {
-            Some(StorageWriterState::Attached(original)) => original,
+            Some(StorageWriterState::Attached { original, .. }) => original,
             _ => panic!("original storage pair was released"),
         }
     }
 
     fn as_mut(&mut self) -> &mut OriginalWriters<'target, K, V, M> {
         match self.state.as_mut() {
-            Some(StorageWriterState::Attached(original)) => original,
+            Some(StorageWriterState::Attached {
+                original,
+                deferred_checked,
+            }) => {
+                // All mutable loans of the attached writers pass here. Clear
+                // before any edit, checkpoint or callback can fail or unwind.
+                *deferred_checked = false;
+                original
+            }
             _ => panic!("original storage pair was released"),
         }
     }
 
     fn into_original(mut self) -> OriginalWriters<'target, K, V, M> {
         match self.state.take() {
-            Some(StorageWriterState::Attached(original)) => original,
+            Some(StorageWriterState::Attached { original, .. }) => original,
             other => {
                 self.state = other;
                 panic!("original storage pair was released")
@@ -647,7 +661,7 @@ impl<'target, K: Key, V: Value, M: StorageMode<K, V>> StorageWriters<'target, K,
 
     fn prepare_publication(&mut self, predecessor: &CapturedPublication, dirty: bool) {
         self.as_ref();
-        let Some(StorageWriterState::Attached(original)) = self.state.take() else {
+        let Some(StorageWriterState::Attached { original, .. }) = self.state.take() else {
             unreachable!("original attached pair checked above");
         };
         self.state = Some(StorageWriterState::Preparing(
@@ -682,11 +696,13 @@ impl<'target, K: Key, V: Value, M: StorageMode<K, V>> StorageWriters<'target, K,
             writers.release();
             return;
         }
-        if !matches!(&self.state, Some(StorageWriterState::Attached(_))) {
+        if !matches!(&self.state, Some(StorageWriterState::Attached { .. })) {
             return;
         }
-        let Some(StorageWriterState::Attached(OriginalWriters { revert, blocks })) =
-            self.state.take()
+        let Some(StorageWriterState::Attached {
+            original: OriginalWriters { revert, blocks },
+            ..
+        }) = self.state.take()
         else {
             unreachable!()
         };
@@ -944,9 +960,19 @@ mod block {
         pub fn try_transaction(
             &mut self,
         ) -> Result<Transaction<'_, K, V>, concread::bptree::PlanningError> {
-            self.assert_operable();
+            // Each deferred checkpoint checks its cursor before the generation
+            // limit. Check the block flag here and visit each writer just once.
+            assert!(!self.failed, "block edit unwound; abandon the block");
             let OriginalWriters { revert, blocks } = self.writers.as_mut();
-            let blocks = blocks.deferred_checkpoint()?;
+            let blocks = match blocks.deferred_checkpoint() {
+                Ok(blocks) => blocks,
+                Err(reason) => {
+                    // A poisoned undo cursor still takes precedence over a
+                    // recoverable generation refusal on the current cursor.
+                    revert.len();
+                    return Err(reason);
+                }
+            };
             let revert = revert.deferred_checkpoint()?;
             Ok(Transaction {
                 blocks: Some(blocks),
@@ -1271,25 +1297,38 @@ mod block {
         // hundreds of these fields in turn. Even an out-of-line empty drop can
         // force it to save the whole partial-move cleanup state at every field.
         #[inline(always)]
-        pub fn apply(mut self) {
-            self.assert_operable();
+        pub fn apply(self) {
+            if matches!(self.changes, TransactionChanges::Unopened(_)) {
+                self.finish_unopened(true);
+            } else {
+                self.apply_edited();
+            }
+        }
+
+        // A deferred aggregate slot only checks admission here. It retains
+        // the exclusive parent borrow until it applies or drops the child.
+        #[inline(always)]
+        pub(super) fn finish_unopened(mut self, record_application: bool) {
+            let TransactionChanges::Unopened(parent) = &mut self.changes else {
+                unreachable!("only unedited ordinary checkpoints may be elided");
+            };
+            assert!(
+                !self.failed,
+                "transaction edit unwound; abort the transaction"
+            );
+            let parent = parent.as_deref_mut().expect("original parent");
+            assert!(!*parent, "parent block is unusable");
             let current = self.blocks.as_ref().expect("live transaction current root");
             let undo = self.revert.as_ref().expect("live transaction undo root");
-            current.len();
-            undo.len();
-            let TransactionChanges::Unopened(parent) = &mut self.changes else {
-                return self.apply_edited();
-            };
 
-            // The first attempted edit installs its touch owner before either
-            // checkpoint can open. Check both guards here too, while rollback
-            // remains armed, before advancing the application lineage.
+            // Opening checked both cursors and the child holds their exclusive
+            // borrows. An edit must install the touch owner and open a checkpoint
+            // before it can change a cursor. Verify both guards while rollback
+            // is armed, without revisiting the writers of every untouched field.
             assert!(current.is_unopened() && undo.is_unopened());
-            let Some(applied) = self.parent_applied_transactions.checked_add(1) else {
-                **parent.as_mut().expect("original parent") = true;
-                panic!("applied transaction count exceeds the finite block domain");
-            };
-            *self.parent_applied_transactions = applied;
+            if record_application {
+                advance_unopened(parent, self.parent_applied_transactions);
+            }
 
             // No touch set, parent failure guard, saved roots, or retirement
             // buffers exist here. Only borrows and scalars remain, and both
@@ -1310,6 +1349,15 @@ mod block {
 
         #[inline(never)]
         fn apply_edited(mut self) {
+            self.assert_operable();
+            self.blocks
+                .as_ref()
+                .expect("live transaction current root")
+                .len();
+            self.revert
+                .as_ref()
+                .expect("live transaction undo root")
+                .len();
             let TransactionChanges::Untracked(touches, parent) = &mut self.changes else {
                 unreachable!("ordinary edit owns its original touch set")
             };
@@ -1427,6 +1475,20 @@ mod block {
     }
 }
 pub use block::{Block, Transaction};
+#[path = "storage/deferred_transaction.rs"]
+mod deferred_transaction;
+pub use deferred_transaction::DeferredTransaction;
+
+// Both forms of an untouched ordinary child advance exactly one generation
+// of the enclosing write observation. Exhaustion must poison the same owner.
+#[inline(always)]
+fn advance_unopened(failed: &mut bool, applied: &mut u64) {
+    let Some(next) = applied.checked_add(1) else {
+        *failed = true;
+        panic!("applied transaction count exceeds the finite block domain");
+    };
+    *applied = next;
+}
 #[path = "storage/admitted_transaction.rs"]
 mod admitted_transaction;
 #[cfg(test)]
@@ -2238,6 +2300,29 @@ mod quantity_write_observation_tests {
             view.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
             [(1, 10), (2, 20), (3, 30)]
         );
+    }
+
+    #[test]
+    fn unopened_child_checks_block_and_transaction_failures_before_advancing_lineage() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let storage = Storage::from_iter([(1_u64, 10_u64)]);
+        let mut block = storage.block();
+        let mut child = block.try_transaction().unwrap();
+        child.failed = true;
+        assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+        assert_eq!(block.write_observation(), (false, 0));
+
+        let mut child = block.try_transaction().unwrap();
+        let TransactionChanges::Unopened(Some(parent)) = &mut child.changes else {
+            panic!("untouched transaction must retain its original parent");
+        };
+        **parent = true;
+        assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+        assert_eq!(block.applied_transactions, 0);
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(block.try_transaction()))).is_err());
+        drop(block);
+        assert_eq!(storage.view().get(&1), Some(&10));
     }
 
     #[test]

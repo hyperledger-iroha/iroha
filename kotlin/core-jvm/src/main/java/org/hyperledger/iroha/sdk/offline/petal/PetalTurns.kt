@@ -339,10 +339,12 @@ object PetalTurns {
      * codeword decodes, with 0, 2, 5, 7 or 11 of its least confident bytes erased (a byte's
      * confidence is the smallest lead of its four carriers' turns), into data whose [turnCheck]
      * matches its sector's field lane header. If the core fails, try the extended word with
-     * missing parity marked as erasures. Correction and erasure counts exclude the missing
+     * missing parity marked as erasures. For directional blur, retries remove the mean score of
+     * each position within each of four arcs. A final trial increases neighbour subtraction
+     * only when the resulting leads are consistent. Correction and erasure counts exclude the missing
      * suffix. Returns the lane data (atoms and check) per sector:
-     * four entries, `null` where no turn lane was read. Each call allocates its own scratch
-     * buffers (about 2.3 MB); [PetalScanSession] reuses them.
+     * four entries, `null` where no turn lane was read. Sample windows are recycled
+     * after each sector. [PetalScanSession] also reuses them across calls.
      */
     @JvmStatic
     @JvmOverloads
@@ -401,7 +403,23 @@ object PetalTurns {
         }
         if (length <= TURN_WORD) return null
 
-        rankBytes(order, confidence, TURN_WORD, length)
+        return decodeExtension(sector, header, word, length, confidence, order, checkScratch, TurnTrial.EXTENDED)
+    }
+
+    internal enum class TurnTrial { EXTENDED, CENTERED, SHARPENED }
+
+    /** Only the original extension can reuse the confidence ranking of the core. */
+    internal fun decodeExtension(
+        sector: Int,
+        header: PetalLaneHeader,
+        word: ByteArray,
+        length: Int,
+        confidence: DoubleArray,
+        order: IntArray,
+        checkScratch: ByteArray,
+        trial: TurnTrial,
+    ): PetalLaneResult? {
+        rankBytes(order, confidence, if (trial == TurnTrial.EXTENDED) TURN_WORD else 0, length)
         val mask = WHITENING[sector]!!
         val scaled = ByteArray(MAX_WORD)
         for (i in 0 until length) {
@@ -413,7 +431,12 @@ object PetalTurns {
         val erased = IntArray(missing + nsym / 2)
         for (i in 0 until missing) erased[i] = length + i
         System.arraycopy(order, 0, erased, missing, nsym / 2)
-        for (count in intArrayOf(0, nsym / 8, nsym / 4, nsym / 3, nsym / 2)) {
+        val schedule = when (trial) {
+            TurnTrial.EXTENDED -> intArrayOf(0, nsym / 8, nsym / 4, nsym / 3, nsym / 2)
+            TurnTrial.CENTERED -> intArrayOf(0, nsym / 4, nsym / 2)
+            TurnTrial.SHARPENED -> intArrayOf(nsym / 4)
+        }
+        for (count in schedule) {
             val extended = scaled.copyOf()
             for (i in 0 until count) extended[order[i]] = 0
             val corrected = EXTENDED_CODEC.decodeInPlace(extended, erased, missing + count)
@@ -514,6 +537,14 @@ internal object PetalTurnTables {
     val GRID_B = DoubleArray(POINTS)
     val GRID_W = DoubleArray(POINTS)
 
+    // The first centroid pass starts at the origin on both axes.
+    private const val CENTROID_SIGMA = 2.6
+    const val CENTROID_DENOMINATOR = 2.0 * CENTROID_SIGMA * CENTROID_SIGMA
+    val INITIAL_WEIGHTS = DoubleArray(GRID_SIDE) { i ->
+        val t = (i - GRID_HALF).toDouble()
+        StrictMath.exp(-t * t / CENTROID_DENOMINATOR)
+    }
+
     /** The six templates back to back, [TEMPLATE_CELLS] each (row `j` across, column `i` along). */
     val TEMPLATES = DoubleArray(BLURS.size * TEMPLATE_CELLS)
 
@@ -535,7 +566,10 @@ internal object PetalTurnTables {
     val NEAR_CELL: ShortArray
     val NEAR_ALONG: DoubleArray
     val NEAR_ACROSS: DoubleArray
-    val NEAR_ANGLE: DoubleArray
+    val NEAR_ROTATION: ShortArray
+    val ROTATION_SIN: DoubleArray
+    val ROTATION_COS: DoubleArray
+    val NEAR_SPANS: ByteArray
 
     init {
         for (position in 0 until PetalTurns.TURN_POSITIONS) {
@@ -606,27 +640,29 @@ internal object PetalTurnTables {
                 }
             }
         }
-        // Bands are 11 units apart, so only the two bands on either side can hold neighbours.
+        // Bands are 11 units apart, so only adjacent bands can be within 19 units.
         var cells = ShortArray(PetalLayout.FIELD_CELLS * 8)
         var along = DoubleArray(cells.size)
         var across = DoubleArray(cells.size)
         var angles = DoubleArray(cells.size)
         var count = 0
         val limit = NEIGHBOUR_DISTANCE * NEIGHBOUR_DISTANCE
+        val xs = PetalLayout.CELL_X
+        val ys = PetalLayout.CELL_Y
         for (cell in 0 until PetalLayout.FIELD_CELLS) {
-            val x = PetalLayout.CELL_X[cell]
-            val y = PetalLayout.CELL_Y[cell]
+            val x = xs[cell]
+            val y = ys[cell]
             val angle = PetalLayout.CELL_ANGLE[cell]
             val sin = PetalLayout.CELL_SIN[cell]
             val cos = PetalLayout.CELL_COS[cell]
             val band = PetalLayout.CELL_BAND[cell]
-            val first = PetalLayout.BAND_OFFSETS[maxOf(band - 2, 0)]
-            val last = PetalLayout.BAND_OFFSETS[minOf(band + 3, PetalLayout.BAND_COUNT)]
+            val first = PetalLayout.BAND_OFFSETS[maxOf(band - 1, 0)]
+            val last = PetalLayout.BAND_OFFSETS[minOf(band + 2, PetalLayout.BAND_COUNT)]
             NEAR_START[cell] = count
             for (other in first until last) {
                 if (other == cell) continue
-                val dx = PetalLayout.CELL_X[other] - x
-                val dy = PetalLayout.CELL_Y[other] - y
+                val dx = xs[other] - x
+                val dy = ys[other] - y
                 if (dx * dx + dy * dy > limit) continue
                 if (count == cells.size) {
                     cells = cells.copyOf(2 * count)
@@ -645,7 +681,68 @@ internal object PetalTurnTables {
         NEAR_CELL = cells.copyOf(count)
         NEAR_ALONG = along.copyOf(count)
         NEAR_ACROSS = across.copyOf(count)
-        NEAR_ANGLE = angles.copyOf(count)
+        NEAR_SPANS = neighbourSpans(NEAR_ALONG, NEAR_ACROSS)
+        // Many neighbours have bit-identical relative angles. Index those angles once and
+        // tabulate each possible rotation exactly as the reader would evaluate it. Applying
+        // angle-addition identities here would round the model's samples differently.
+        val unique = angles.copyOf(count)
+        Arrays.sort(unique)
+        var size = 0
+        for (angle in unique) {
+            if (size == 0 || java.lang.Double.compare(unique[size - 1], angle) != 0) unique[size++] = angle
+        }
+        check(size <= Short.MAX_VALUE)
+        NEAR_ROTATION = ShortArray(count) {
+            Arrays.binarySearch(unique, 0, size, angles[it]).toShort()
+        }
+        ROTATION_SIN = DoubleArray(size * PetalTurns.TURN_POSITIONS)
+        ROTATION_COS = DoubleArray(ROTATION_SIN.size)
+        for (i in 0 until size) {
+            for (turn in 0 until PetalTurns.TURN_POSITIONS) {
+                val angle = unique[i] + PetalTurns.turnAngle(turn)
+                val index = i * PetalTurns.TURN_POSITIONS + turn
+                ROTATION_SIN[index] = StrictMath.sin(angle)
+                ROTATION_COS[index] = StrictMath.cos(angle)
+            }
+        }
+    }
+
+    private fun neighbourSpans(along: DoubleArray, across: DoubleArray): ByteArray {
+        // One byte per row packs the first and exclusive last columns of
+        // the circular support. The first byte bounds the nonempty rows.
+        check(GRID_SIDE < 16)
+        val spans = ByteArray(along.size * (GRID_SIDE + 1))
+        val reachSquared = NEIGHBOUR_REACH * NEIGHBOUR_REACH
+        for (near in along.indices) {
+            val at = near * (GRID_SIDE + 1)
+            val x = along[near]
+            val y = across[near]
+            val gap = maxOf(0.0, Math.abs(x) - GRID_HALF)
+            val gapSquared = gap * gap
+            var firstRow = GRID_SIDE
+            var lastRow = 0
+            for (b in 0 until GRID_SIDE) {
+                val ub = b - GRID_HALF - y
+                val ubSquared = ub * ub
+                if (gapSquared + ubSquared > reachSquared) continue
+                // Round both ends of the chord to the nearest column. Each
+                // end may be one sample outside. Keep the original squared
+                // distance test authoritative, even at an integral endpoint.
+                val radius = Math.sqrt(reachSquared - ubSquared)
+                var first = maxOf(0, (x + GRID_HALF + 0.5 - radius).toInt())
+                var last = minOf(GRID_SIDE - 1, (x + GRID_HALF + 0.5 + radius).toInt())
+                val left = first - GRID_HALF - x
+                val right = last - GRID_HALF - x
+                if (left * left + ubSquared > reachSquared) first += 1
+                if (right * right + ubSquared > reachSquared) last -= 1
+                if (first > last) continue
+                if (firstRow == GRID_SIDE) firstRow = b
+                lastRow = b + 1
+                spans[at + 1 + b] = (first or ((last + 1) shl 4)).toByte()
+            }
+            spans[at] = (firstRow or (lastRow shl 4)).toByte()
+        }
+        return spans
     }
 
     /**
@@ -708,7 +805,7 @@ internal object PetalTurnTables {
 
 /**
  * The turn reader with its scratch buffers (`decide_turns` and `read_turns` of the reference):
- * the windows of up to 1,696 carriers (2.3 MB) and a few small arrays, reused between captures.
+ * sample windows are allocated on demand and recycled across sectors and captures.
  * Not thread-safe: one reader per decoding thread (a [PetalWorkspace] holds one).
  */
 internal class PetalTurnReader {
@@ -721,9 +818,6 @@ internal class PetalTurnReader {
 
         /** From this fitted blur on (3.2 units), the camera cannot resolve the turns and the reader stops. */
         const val BLUR_LIMIT = 4
-
-        /** σ in canvas units of the Gaussian that follows a carrier's centroid. */
-        const val CENTROID_SIGMA = 2.6
 
         /** The warp and the blur are fitted on every this-many-th carrier. */
         const val SAMPLE_STEP = 17
@@ -745,15 +839,25 @@ internal class PetalTurnReader {
     private val carrierCells = IntArray(SECTORS * CARRIERS)
     private var carrierCount = 0
     private val carrierOf = IntArray(PetalLayout.FIELD_CELLS)
-    private var windows = DoubleArray(0)
+    // One live slot per sampled carrier. A carrier can be sampled ahead
+    // of its sector if a neighbour or the blur fit needs its position.
+    private val windows = arrayOfNulls<DoubleArray>(SECTORS * CARRIERS)
+    private val spareWindows = java.util.ArrayDeque<DoubleArray>()
 
-    /** Whether the window of a carrier has been sampled (windows are sampled when first needed). */
-    private val sampled = BooleanArray(SECTORS * CARRIERS)
+    /** Number of reusable sample buffers between captures. */
+    internal val cachedWindows: Int get() = spareWindows.size
+
     private var image: PetalLuma? = null
     private var pose: PetalPose? = null
     private val scratch = DoubleArray(POINTS)
-    private val positions = IntArray(SECTORS * CARRIERS)
+    private val candidates = Array(PetalTurns.TURN_BLURS.size) { IntArray(SECTORS * CARRIERS) }
+    private var positions = candidates[0]
     private val leads = DoubleArray(SECTORS * CARRIERS)
+    private val finalScores = DoubleArray(SECTORS * CARRIERS * PetalTurns.TURN_POSITIONS)
+    private val sharpenedScores = DoubleArray(CARRIERS * PetalTurns.TURN_POSITIONS)
+    private val arcs = IntArray(CARRIERS)
+    private val arcCounts = IntArray(4)
+    private val arcMeans = DoubleArray(4 * PetalTurns.TURN_POSITIONS)
     private var fitted = 0
 
     /** The lead of the last [decide]. */
@@ -762,8 +866,11 @@ internal class PetalTurnReader {
 
     // normalise
     private val bins = IntArray(BINS)
-    private val lowMembers = DoubleArray(POINTS)
-    private val highMembers = DoubleArray(POINTS)
+    // Each bin links its samples in reverse grid order. Its count bounds traversal,
+    // so heads and links need no clearing between windows.
+    private val heads = IntArray(BINS)
+    private val next = IntArray(POINTS)
+    private val binMembers = DoubleArray(POINTS)
 
     // pose, centroid and warp
     private val point = DoubleArray(6)
@@ -776,7 +883,8 @@ internal class PetalTurnReader {
     private val offsetsX = DoubleArray(sampledX.size)
     private val offsetsY = DoubleArray(sampledX.size)
     private val monomials = DoubleArray(10)
-    private val normal = Array(10) { DoubleArray(11) }
+    private val normal = Array(10) { DoubleArray(12) }
+    private val energies = DoubleArray(sampledX.size)
     private val fitX = DoubleArray(10)
     private val fitY = DoubleArray(10)
 
@@ -792,27 +900,96 @@ internal class PetalTurnReader {
         Arrays.fill(results, null)
         var need = 0
         for (sector in 0 until SECTORS) if (!skip[sector]) need = need or (1 shl sector)
-        if (!decideTurns(image, frame, need, true)) return
-        for (sector in 0 until SECTORS) {
-            val start = rangeStart[sector]
-            val header = headers[sector]
-            if (start < 0 || header == null || skip[sector]) continue
-            Arrays.fill(word, 0.toByte())
-            Arrays.fill(confidence, Double.MAX_VALUE)
-            for (j in 0 until rangeSize[sector]) {
-                val label = PetalTurns.turnLabel(positions[start + j])
-                word[j / 4] = (word[j / 4].toInt() or (label shl (6 - 2 * (j % 4)))).toByte()
-                confidence[j / 4] = PetalNumerics.min(confidence[j / 4], leads[start + j])
-            }
-            results[sector] = PetalTurns.decodeTurnWord(
-                sector, header, word, rangeSize[sector] / 4, confidence, order, trial, checkScratch,
-            )
+        decideTurns(image, frame, need, results)
+    }
+
+    private fun decodeSector(sector: Int, header: PetalLaneHeader, start: Int): PetalLaneResult? {
+        Arrays.fill(word, 0.toByte())
+        Arrays.fill(confidence, Double.MAX_VALUE)
+        for (j in 0 until rangeSize[sector]) {
+            val label = PetalTurns.turnLabel(positions[start + j])
+            word[j / 4] = (word[j / 4].toInt() or (label shl (6 - 2 * (j % 4)))).toByte()
+            confidence[j / 4] = PetalNumerics.min(confidence[j / 4], leads[start + j])
         }
+        return PetalTurns.decodeTurnWord(
+            sector, header, word, rangeSize[sector] / 4, confidence, order, trial, checkScratch,
+        ) ?: recoverCentered(sector, header, carrierCells, finalScores, start, rangeSize[sector])
+            ?: recoverSharpened(sector, header, start, rangeSize[sector])
+    }
+
+    /**
+     * Only a failed sector needs the scores before neighbour subtraction. Recompute them
+     * from the retained windows at the same blur, with a single sector of scratch. No
+     * pixels are resampled and no corrected positions or raw leads change.
+     */
+    private fun recoverSharpened(sector: Int, header: PetalLaneHeader, start: Int, count: Int): PetalLaneResult? {
+        val blur = minOf(fitted + 1, PetalTurns.TURN_BLURS.size - 1)
+        for (i in 0 until count) {
+            val index = start + i
+            decide(windows[index]!!, 0, blur, sharpenedScores, 4 * i, positionOnly = true)
+            for (k in 0 until 4) {
+                val at = 4 * i + k
+                sharpenedScores[at] = 1.875 * finalScores[4 * index + k] - 0.875 * sharpenedScores[at]
+            }
+        }
+        return recoverCentered(sector, header, carrierCells, sharpenedScores, start, count, sharpened = true)
+    }
+
+    /**
+     * Directional blur can favour a particular turn over a short arc. Remove each
+     * position's mean score within the arc, leaving the raw decisions and fit intact.
+     */
+    internal fun recoverCentered(
+        sector: Int,
+        header: PetalLaneHeader,
+        cells: IntArray,
+        scores: DoubleArray,
+        start: Int,
+        count: Int,
+        sharpened: Boolean = false,
+    ): PetalLaneResult? {
+        val scoreStart = if (sharpened) 0 else start
+        Arrays.fill(arcCounts, 0)
+        Arrays.fill(arcMeans, 0.0)
+        for (i in 0 until count) {
+            val cell = cells[start + i]
+            val band = PetalLayout.CELL_BAND[cell]
+            val slot = PetalLayout.CELL_SLOT[cell]
+            val arc = ((2 * slot + band % 2) * 8 / PetalLayout.bandSlots(band)) % 4
+            arcs[i] = arc
+            arcCounts[arc] += 1
+            for (k in 0 until 4) arcMeans[4 * arc + k] += scores[4 * (scoreStart + i) + k]
+        }
+        for (k in arcMeans.indices) arcMeans[k] /= maxOf(1, arcCounts[k / 4]).toDouble()
+        Arrays.fill(word, 0.toByte())
+        Arrays.fill(confidence, Double.MAX_VALUE)
+        var sum = 0.0
+        var squared = 0.0
+        for (i in 0 until count) {
+            val at = 4 * (scoreStart + i)
+            val mean = 4 * arcs[i]
+            val position = pickTurn(
+                scores[at] - arcMeans[mean], scores[at + 1] - arcMeans[mean + 1],
+                scores[at + 2] - arcMeans[mean + 2], scores[at + 3] - arcMeans[mean + 3],
+            )
+            val label = PetalTurns.turnLabel(position)
+            word[i / 4] = (word[i / 4].toInt() or (label shl (6 - 2 * (i % 4)))).toByte()
+            confidence[i / 4] = PetalNumerics.min(confidence[i / 4], lead)
+            if (sharpened) {
+                sum += lead
+                squared += lead * lead
+            }
+        }
+        // The extra subtraction can also amplify noise. Require consistent leads
+        // before spending the final Reed–Solomon attempt.
+        if (sharpened && !(sum > 0.0 && 4.0 * sum * sum >= 3.0 * count * squared)) return null
+        val mode = if (sharpened) PetalTurns.TurnTrial.SHARPENED else PetalTurns.TurnTrial.CENTERED
+        return PetalTurns.decodeExtension(sector, header, word, count / 4, confidence, order, checkScratch, mode)
     }
 
     /** [PetalTurns.observedTurns]. */
     fun observe(image: PetalLuma, frame: PetalDecodedFrame): PetalObservedTurns? {
-        if (!decideTurns(image, frame, (1 shl SECTORS) - 1, false)) return null
+        if (!decideTurns(image, frame, (1 shl SECTORS) - 1, null)) return null
         val carriers = ArrayList<PetalObservedCarrier>(carrierCount)
         for (index in 0 until carrierCount) carriers += PetalObservedCarrier(carrierCells[index], positions[index], leads[index])
         return PetalObservedTurns(PetalTurnTables.BLURS[fitted], java.util.Collections.unmodifiableList(carriers))
@@ -820,7 +997,8 @@ internal class PetalTurnReader {
 
     /**
      * Decides the turn of every carrier of the sectors [frame] decoded, when a sector whose bit is
-     * set in [need] has carriers; with [limit], not when the fitted blur reaches [BLUR_LIMIT].
+     * set in [need] has carriers. When [results] is supplied, stop at [BLUR_LIMIT]
+     * and decode each requested sector as soon as its turns are known.
      * Returns whether it decided: the turns are then in [positions] and [leads], sector by sector
      * from [rangeStart], and the fitted blur in [fitted].
      *
@@ -838,7 +1016,7 @@ internal class PetalTurnReader {
      *    its lit neighbours at their latest turns. Compute an uncorrected turn only when
      *    a preceding carrier needs it.
      */
-    private fun decideTurns(image: PetalLuma, frame: PetalDecodedFrame, need: Int, limit: Boolean): Boolean {
+    private fun decideTurns(image: PetalLuma, frame: PetalDecodedFrame, need: Int, results: Array<PetalLaneResult?>?): Boolean {
         if (image.width <= 0 || image.height <= 0) return false
         // the lit petals of every sector that decoded
         Arrays.fill(lit, false)
@@ -869,15 +1047,16 @@ internal class PetalTurnReader {
         }
         if (correctionEnd == 0) return false
         val count = carrierCount
-        if (windows.size < count * POINTS) windows = DoubleArray(SECTORS * CARRIERS * POINTS)
-        val windows = windows
         Arrays.fill(carrierOf, -1)
         for (index in 0 until count) carrierOf[carrierCells[index]] = index
         try {
             this.image = image
             this.pose = frame.pose
-            return decideCarriers(image, frame.pose, count, correctionEnd, windows, limit)
+            return decideCarriers(image, frame.pose, count, correctionEnd, need, results)
         } finally {
+            // A failed blur fit or an early stop can leave sampled windows
+            // outside the completed sectors. Never carry them into another image.
+            recycle(0, count)
             // the reader outlives the capture: let go of it
             this.image = null
             this.pose = null
@@ -885,13 +1064,19 @@ internal class PetalTurnReader {
     }
 
     /** Steps 2 to 4 of [decideTurns] for its [count] carriers. */
-    private fun decideCarriers(image: PetalLuma, pose: PetalPose, count: Int, correctionEnd: Int, windows: DoubleArray, limit: Boolean): Boolean {
+    private fun decideCarriers(
+        image: PetalLuma,
+        pose: PetalPose,
+        count: Int,
+        correctionEnd: Int,
+        need: Int,
+        results: Array<PetalLaneResult?>?,
+    ): Boolean {
         // the pose's smooth error, from the centroids of a sample of the carriers
         var sampled = 0
         for (index in 0 until count step SAMPLE_STEP) {
             val cell = carrierCells[index]
             sampleWindow(image, pose, cell, 0.0, 0.0, scratch, 0)
-            normalise(scratch, 0)
             centroid(scratch)
             val sin = PetalLayout.CELL_SIN[cell]
             val cos = PetalLayout.CELL_COS[cell]
@@ -901,11 +1086,9 @@ internal class PetalTurnReader {
             offsetsY[sampled] = centroidA * sin + centroidB * cos
             sampled += 1
         }
-        fitCubic(sampled, offsetsX, fitX)
-        fitCubic(sampled, offsetsY, fitY)
+        fitCubic(sampled)
         // every carrier's window follows the fitted correction; it is sampled when first needed,
         // so a capture too blurred for turns costs the windows of the blur fit only
-        Arrays.fill(this.sampled, 0, count, false)
         // the blur under which a sample of the carriers, each at its best turn with its lit
         // neighbours at theirs, explains the windows best
         val model = scratch
@@ -914,6 +1097,7 @@ internal class PetalTurnReader {
         for (blur in PetalTurnTables.BLURS.indices) {
             val template = blur * PetalTurnTables.TEMPLATE_CELLS
             // a carrier's best turn under this blur, decided on its own window when first needed
+            positions = candidates[blur]
             Arrays.fill(positions, 0, count, -1)
             var score = 0.0
             for (i in 0 until count step SAMPLE_STEP) {
@@ -924,22 +1108,30 @@ internal class PetalTurnReader {
                     val other = PetalTurnTables.NEAR_CELL[near].toInt()
                     if (!lit[other]) continue
                     val j = carrierOf[other]
-                    val angle = if (j < 0) 0.0 else PetalTurns.turnAngle(turnOf(j, blur))
-                    addNeighbour(model, 0, template, near, angle, 1.0)
+                    val position = if (j < 0) 0 else turnOf(j, blur)
+                    addNeighbour(model, 0, template, near, position, 1.0)
                 }
                 var cross = 0.0
                 var mm = 0.0
-                var xx = 0.0
-                val offset = window(i)
+                val samples = window(i)
+                val index = i / SAMPLE_STEP
+                // Only the model varies across blur candidates.
+                if (blur == 0) {
+                    var xx = 0.0
+                    for (g in 0 until POINTS) {
+                        val x = samples[g]
+                        xx += PetalTurnTables.GRID_W[g] * x * x
+                    }
+                    energies[index] = xx
+                }
                 for (g in 0 until POINTS) {
                     val w = PetalTurnTables.GRID_W[g]
-                    val x = windows[offset + g]
+                    val x = samples[g]
                     val m = model[g]
                     cross += w * x * m
                     mm += w * m * m
-                    xx += w * x * x
                 }
-                score += cross / PetalNumerics.max(Math.sqrt(mm * xx), 1e-9)
+                score += cross / PetalNumerics.max(Math.sqrt(mm * energies[index]), 1e-9)
             }
             if (score > bestScore) {
                 bestScore = score
@@ -947,49 +1139,73 @@ internal class PetalTurnReader {
             }
         }
         this.fitted = fitted
-        if (limit && fitted >= BLUR_LIMIT) return false
+        if (results != null && fitted >= BLUR_LIMIT) return false
         // the turns, decided with the next wider blur
         val blur = minOf(fitted + 1, PetalTurnTables.BLURS.size - 1)
         val template = blur * PetalTurnTables.TEMPLATE_CELLS
         // Earlier neighbours already have their corrected positions. Later ones need
         // only their own-window decision, memoised by turnOf until their turn to update.
         // Nothing after the last requested sector can change a completed correction.
-        Arrays.fill(positions, 0, count, -1)
-        for (index in 0 until correctionEnd) {
-            System.arraycopy(windows, window(index), scratch, 0, POINTS)
-            val cell = carrierCells[index]
-            for (near in PetalTurnTables.NEAR_START[cell] until PetalTurnTables.NEAR_START[cell + 1]) {
-                val other = PetalTurnTables.NEAR_CELL[near].toInt()
-                if (!lit[other]) continue
-                val j = carrierOf[other]
-                val angle = if (j < 0) 0.0 else PetalTurns.turnAngle(turnOf(j, blur))
-                addNeighbour(scratch, 0, template, near, angle, -1.0)
+        // The blur fit has already decided some neighbours from their original windows.
+        positions = candidates[blur]
+        for (sector in 0 until SECTORS) {
+            val start = rangeStart[sector]
+            if (start < 0) continue
+            if (start >= correctionEnd) break
+            val end = start + rangeSize[sector]
+            for (index in start until end) {
+                System.arraycopy(window(index), 0, scratch, 0, POINTS)
+                val cell = carrierCells[index]
+                for (near in PetalTurnTables.NEAR_START[cell] until PetalTurnTables.NEAR_START[cell + 1]) {
+                    val other = PetalTurnTables.NEAR_CELL[near].toInt()
+                    if (!lit[other]) continue
+                    val j = carrierOf[other]
+                    val position = if (j < 0) 0 else turnOf(j, blur)
+                    addNeighbour(scratch, 0, template, near, position, -1.0)
+                }
+                positions[index] = decide(scratch, 0, blur, finalScores, 4 * index)
+                leads[index] = lead
             }
-            positions[index] = decide(scratch, 0, blur)
-            leads[index] = lead
+            if (results != null && (need and (1 shl sector)) != 0) {
+                results[sector] = decodeSector(sector, headers[sector]!!, start)
+            }
+            // Later sectors use the corrected positions of these neighbours.
+            // Only this sector's own retries need the original windows.
+            recycle(start, end)
         }
         return true
     }
 
-    /** The offset of carrier [index]'s window in [windows], sampled and normalised when first needed. */
-    private fun window(index: Int): Int {
-        val offset = index * POINTS
-        if (!sampled[index]) {
-            val cell = carrierCells[index]
-            val x = PetalLayout.CELL_X[cell]
-            val y = PetalLayout.CELL_Y[cell]
-            sampleWindow(image!!, pose!!, cell, evalCubic(fitX, x, y), evalCubic(fitY, x, y), windows, offset)
-            normalise(windows, offset)
-            sampled[index] = true
+    private fun recycle(start: Int, end: Int) {
+        for (i in start until end) {
+            val samples = windows[i] ?: continue
+            spareWindows.addFirst(samples)
+            windows[i] = null
         }
-        return offset
+    }
+
+    /** Sample once per capture, keeping the original window for any retry. */
+    private fun window(index: Int): DoubleArray {
+        windows[index]?.let { return it }
+        val samples = spareWindows.pollFirst() ?: DoubleArray(POINTS)
+        val cell = carrierCells[index]
+        monomials(PetalLayout.CELL_X[cell], PetalLayout.CELL_Y[cell])
+        var dx = -0.0
+        var dy = -0.0
+        for (i in 0 until 10) {
+            dx += monomials[i] * fitX[i]
+            dy += monomials[i] * fitY[i]
+        }
+        sampleWindow(image!!, pose!!, cell, dx, dy, samples, 0)
+        windows[index] = samples
+        return samples
     }
 
     /** The latest position, initially the best turn of the carrier's own window under [blur]. */
     private fun turnOf(index: Int, blur: Int): Int {
         val known = positions[index]
         if (known >= 0) return known
-        val position = decide(windows, window(index), blur)
+        val position = decide(window(index), 0, blur, positionOnly = true)
         positions[index] = position
         return position
     }
@@ -999,7 +1215,14 @@ internal class PetalTurnReader {
      * `Σ window · kernel` in grid order; ties: the lower position), with how far its score leads
      * the runner-up's in [lead].
      */
-    internal fun decide(window: DoubleArray, offset: Int, blur: Int): Int {
+    internal fun decide(
+        window: DoubleArray,
+        offset: Int,
+        blur: Int,
+        scores: DoubleArray? = null,
+        scoreOffset: Int = 0,
+        positionOnly: Boolean = false,
+    ): Int {
         val kernels = PetalTurnTables.KERNELS
         val k0 = blur * PetalTurns.TURN_POSITIONS * POINTS
         val k1 = k0 + POINTS
@@ -1017,6 +1240,16 @@ internal class PetalTurnReader {
             s2 += x * kernels[k2 + g]
             s3 += x * kernels[k3 + g]
         }
+        if (scores != null) {
+            scores[scoreOffset] = s0
+            scores[scoreOffset + 1] = s1
+            scores[scoreOffset + 2] = s2
+            scores[scoreOffset + 3] = s3
+        }
+        return pickTurn(s0, s1, s2, s3, positionOnly)
+    }
+
+    private fun pickTurn(s0: Double, s1: Double, s2: Double, s3: Double, positionOnly: Boolean = false): Int {
         var best = 0
         var bestScore = s0
         if (s1 > bestScore) {
@@ -1031,6 +1264,7 @@ internal class PetalTurnReader {
             best = 3
             bestScore = s3
         }
+        if (positionOnly) return best
         var runnerUp = Double.NEGATIVE_INFINITY
         if (best != 0) runnerUp = PetalNumerics.max(runnerUp, s0)
         if (best != 1) runnerUp = PetalNumerics.max(runnerUp, s1)
@@ -1042,45 +1276,39 @@ internal class PetalTurnReader {
 
     /**
      * Adds [sign] × the template of the neighbour at entry [near] of the neighbour table, turned
-     * by [turn] radians, to the window at `window[offset …]`, at the grid points within
+     * to position [turn], to the window at `window[offset …]`, at the grid points within
      * [PetalTurnTables.NEIGHBOUR_REACH] of the neighbour's centre.
      */
-    private fun addNeighbour(window: DoubleArray, offset: Int, template: Int, near: Int, turn: Double, sign: Double) {
-        val angle = PetalTurnTables.NEAR_ANGLE[near] + turn
-        val sin = StrictMath.sin(angle)
-        val cos = StrictMath.cos(angle)
+    private fun addNeighbour(window: DoubleArray, offset: Int, template: Int, near: Int, turn: Int, sign: Double) {
+        val rotation = PetalTurnTables.NEAR_ROTATION[near] * PetalTurns.TURN_POSITIONS + turn
+        val sin = PetalTurnTables.ROTATION_SIN[rotation]
+        val cos = PetalTurnTables.ROTATION_COS[rotation]
         val along = PetalTurnTables.NEAR_ALONG[near]
         val across = PetalTurnTables.NEAR_ACROSS[near]
-        val reach = PetalTurnTables.NEIGHBOUR_REACH
-        val reach2 = reach * reach
-        val half = HALF.toDouble()
-        // only the grid rows and columns within reach of the neighbour's centre
-        val a0 = PetalNumerics.max(Math.ceil(along - reach), -half).toInt()
-        val a1 = PetalNumerics.min(Math.floor(along + reach), half).toInt()
-        val b0 = PetalNumerics.max(Math.ceil(across - reach), -half).toInt()
-        val b1 = PetalNumerics.min(Math.floor(across + reach), half).toInt()
-        for (b in b0..b1) {
-            val ub = b.toDouble() - across
-            val ub2 = ub * ub
+        val spans = PetalTurnTables.NEAR_SPANS
+        val at = near * (SIDE + 1)
+        val rows = spans[at].toInt() and 255
+        for (b in (rows and 15) until (rows ushr 4)) {
+            val ub = b - HALF - across
             val ubSin = ub * sin
             val ubCos = ub * cos
-            val row = offset + (b + HALF) * SIDE + HALF
-            for (a in a0..a1) {
-                val ua = a.toDouble() - along
-                if (ua * ua + ub2 > reach2) continue
+            val row = offset + b * SIDE
+            val cols = spans[at + 1 + b].toInt() and 255
+            for (a in (cols and 15) until (cols ushr 4)) {
+                val ua = a - HALF - along
                 window[row + a] += sign * PetalTurnTables.at(template, ua * cos + ubSin, -ua * sin + ubCos)
             }
         }
     }
 
     /**
-     * Samples [image] on the window grid of the petal at [cell], centred `(shiftX, shiftY)` canvas
+     * Samples and normalises [image] on the window grid of the petal at [cell], centred `(shiftX, shiftY)` canvas
      * units off the cell centre, in the petal's outward frame (grid rows across, columns along),
      * into `out[offset …]`. Within a window the pose is taken as affine: with `o` the image point
      * of the centre and `u`, `v` the image steps of one unit along and across, grid point `(a, b)`
      * is sampled at `(o + b·v) + a·u`.
      */
-    private fun sampleWindow(
+    internal fun sampleWindow(
         image: PetalLuma,
         pose: PetalPose,
         cell: Int,
@@ -1101,41 +1329,61 @@ internal class PetalTurnReader {
         val uy = p[3] - p[1]
         val vx = p[4] - p[0]
         val vy = p[5] - p[1]
-        // `PetalLuma.sample`, inlined: bilinear between pixel centres, clamped to the border
+        // A window is affine. Its extrema occur at corners, evaluated in the
+        // same row-then-column order as the samples, even for a mirrored pose.
+        val bx = HALF * Math.abs(vx)
+        val by = HALF * Math.abs(vy)
+        val ax = HALF * Math.abs(ux)
+        val ay = HALF * Math.abs(uy)
         val pixels = image.pixels
         val width = image.width
-        val maxX = (width - 1).toDouble()
-        val maxY = (image.height - 1).toDouble()
-        val lastX = width - 1
-        val lastY = image.height - 1
+        Arrays.fill(bins, 0)
         var index = offset
+        if (!(p[0] - bx - ax >= 0.5 && p[0] + bx + ax < width - 0.5 &&
+                p[1] - by - ay >= 0.5 && p[1] + by + ay < image.height - 0.5)) {
+            for (bi in -HALF..HALF) {
+                val rowX = p[0] + bi * vx
+                val rowY = p[1] + bi * vy
+                for (ai in -HALF..HALF) {
+                    out[index++] = image.sample(rowX + ai * ux, rowY + ai * uy)
+                }
+            }
+            for (g in offset until offset + POINTS) {
+                val value = out[g]
+                if (!(value >= 0.0 && value < BINS) || (value == 0.0 && value.toRawBits() != 0L)) {
+                    normalise(out, offset, false)
+                    return
+                }
+                val bin = value.toInt()
+                bins[bin] += 1
+                next[g - offset] = heads[bin]
+                heads[bin] = g - offset
+            }
+            normalise(out, offset, true)
+            return
+        }
         for (bi in -HALF..HALF) {
-            val b = bi.toDouble()
-            val rowX = p[0] + b * vx
-            val rowY = p[1] + b * vy
+            val rowX = p[0] + bi * vx
+            val rowY = p[1] + bi * vy
             for (ai in -HALF..HALF) {
-                val a = ai.toDouble()
-                var fx = rowX + a * ux - 0.5
-                if (fx < 0.0) fx = 0.0
-                if (fx > maxX) fx = maxX
-                var fy = rowY + a * uy - 0.5
-                if (fy < 0.0) fy = 0.0
-                if (fy > maxY) fy = maxY
-                // fx and fy are not negative (or NaN, which truncates to 0 as floor does)
+                val fx = rowX + ai * ux - 0.5
+                val fy = rowY + ai * uy - 0.5
                 val x0 = fx.toInt()
                 val y0 = fy.toInt()
-                val x1 = if (x0 < lastX) x0 + 1 else lastX
-                val y1 = if (y0 < lastY) y0 + 1 else lastY
                 val tx = fx - x0.toDouble()
                 val ty = fy - y0.toDouble()
-                val row0 = y0 * width
-                val row1 = y1 * width
-                val top = (pixels[row0 + x0].toInt() and 0xFF).toDouble() * (1.0 - tx) + (pixels[row0 + x1].toInt() and 0xFF).toDouble() * tx
-                val bottom = (pixels[row1 + x0].toInt() and 0xFF).toDouble() * (1.0 - tx) + (pixels[row1 + x1].toInt() and 0xFF).toDouble() * tx
-                out[index] = top * (1.0 - ty) + bottom * ty
-                index += 1
+                val at = y0 * width + x0
+                val top = (pixels[at].toInt() and 255) * (1.0 - tx) + (pixels[at + 1].toInt() and 255) * tx
+                val bottom = (pixels[at + width].toInt() and 255) * (1.0 - tx) + (pixels[at + width + 1].toInt() and 255) * tx
+                val value = top * (1.0 - ty) + bottom * ty
+                val bin = value.toInt()
+                bins[bin] += 1
+                next[index - offset] = heads[bin]
+                heads[bin] = index - offset
+                out[index++] = value
             }
         }
+        normalise(out, offset, true)
     }
 
     /**
@@ -1143,21 +1391,10 @@ internal class PetalTurnReader {
      * 17th smallest) becomes 0 and its 98th (the 166th smallest) 1 (a span below one grey level
      * counts as one), clamped to −0.2 … 1.2.
      */
-    private fun normalise(window: DoubleArray, offset: Int) {
+    private fun normalise(window: DoubleArray, offset: Int, plain: Boolean) {
         // Image samples lie in 0 … 255: count them by their integer part, find the bins that hold
         // the two ranks, and rank only the samples of those bins. With no NaN and no -0.0 the
         // numeric order is `total_cmp`'s.
-        val bins = bins
-        Arrays.fill(bins, 0)
-        var plain = true
-        for (g in offset until offset + POINTS) {
-            val value = window[g]
-            if (!(value >= 0.0 && value < BINS) || (value == 0.0 && java.lang.Double.doubleToRawLongBits(value) != 0L)) {
-                plain = false
-                break
-            }
-            bins[value.toInt()] += 1
-        }
         val bottom: Double
         val top: Double
         if (plain) {
@@ -1175,22 +1412,8 @@ internal class PetalTurnReader {
                 highBin -= 1
             }
             val highIndex = bins[highBin] - 1 - (POINTS - 1 - HIGH_RANK - above)
-            var lows = 0
-            var highs = 0
-            for (g in offset until offset + POINTS) {
-                val value = window[g]
-                val bin = value.toInt()
-                if (bin == lowBin) {
-                    lowMembers[lows] = value
-                    lows += 1
-                }
-                if (bin == highBin) {
-                    highMembers[highs] = value
-                    highs += 1
-                }
-            }
-            bottom = select(lowMembers, lows, lowIndex)
-            top = select(highMembers, highs, highIndex)
+            bottom = fromBin(window, offset, lowBin, lowIndex)
+            top = fromBin(window, offset, highBin, highIndex)
         } else {
             // a broken pose: rank the samples by `total_cmp` the slow way
             val sorted = window.copyOfRange(offset, offset + POINTS)
@@ -1215,8 +1438,16 @@ internal class PetalTurnReader {
         }
     }
 
-    /** The [rank]-th smallest (from 0) of the first [count] [values], which it sorts (insertion sort; few values). */
-    private fun select(values: DoubleArray, count: Int, rank: Int): Double {
+    /** The rank-th smallest of the samples linked from one integer bin. */
+    private fun fromBin(window: DoubleArray, offset: Int, bin: Int, rank: Int): Double {
+        val count = bins[bin]
+        val values = binMembers
+        var at = heads[bin]
+        if (count == 1) return window[offset + at]
+        for (i in 0 until count) {
+            values[i] = window[offset + at]
+            at = next[at]
+        }
         for (i in 1 until count) {
             val value = values[i]
             var j = i - 1
@@ -1238,12 +1469,23 @@ internal class PetalTurnReader {
     private fun centroid(window: DoubleArray) {
         var ea = 0.0
         var eb = 0.0
-        val k = 2.0 * CENTROID_SIGMA * CENTROID_SIGMA
+        val k = PetalTurnTables.CENTROID_DENOMINATOR
+        // This window is scratch. Clip its intensities once for all three passes.
+        for (i in 0 until POINTS) {
+            val level = window[i]
+            if (level < 0.0) window[i] = 0.0
+            if (level > 1.0) window[i] = 1.0
+        }
         for (round in 0 until 3) {
-            for (i in 0 until SIDE) {
-                val t = (i - HALF).toDouble()
-                alongWeights[i] = StrictMath.exp(-(t - ea) * (t - ea) / k)
-                acrossWeights[i] = StrictMath.exp(-(t - eb) * (t - eb) / k)
+            if (round == 0) {
+                PetalTurnTables.INITIAL_WEIGHTS.copyInto(alongWeights)
+                PetalTurnTables.INITIAL_WEIGHTS.copyInto(acrossWeights)
+            } else {
+                for (i in 0 until SIDE) {
+                    val t = (i - HALF).toDouble()
+                    alongWeights[i] = StrictMath.exp(-(t - ea) * (t - ea) / k)
+                    acrossWeights[i] = StrictMath.exp(-(t - eb) * (t - eb) / k)
+                }
             }
             var sum = 0.0
             var sa = 0.0
@@ -1252,9 +1494,7 @@ internal class PetalTurnReader {
                 val b = (j - HALF).toDouble()
                 for (i in 0 until SIDE) {
                     val a = (i - HALF).toDouble()
-                    var level = window[j * SIDE + i]
-                    if (level < 0.0) level = 0.0
-                    if (level > 1.0) level = 1.0
+                    val level = window[j * SIDE + i]
                     val w = level * alongWeights[i] * acrossWeights[j]
                     sum += w
                     sa += w * a
@@ -1287,21 +1527,22 @@ internal class PetalTurnReader {
     }
 
     /**
-     * The least-squares cubic through the first [count] [values] at the sampled carrier centres
-     * into [out]: normal equations (summed point by point) with 10⁻⁶ added to the diagonal, solved
-     * by Gauss–Jordan elimination with partial pivoting (a pivot below 10⁻¹² skips its column).
+     * Fit both offsets at the first [count] carrier centres. They share the
+     * same normal matrix, so a single elimination with two right-hand sides
+     * gives [fitX] and [fitY] with identical summation and pivot order. Add
+     * 10⁻⁶ to the diagonal and skip pivots with magnitude below 10⁻¹².
      */
-    private fun fitCubic(count: Int, values: DoubleArray, out: DoubleArray) {
+    private fun fitCubic(count: Int) {
         val a = normal
         for (row in a) Arrays.fill(row, 0.0)
         val f = monomials
         for (p in 0 until count) {
             monomials(sampledX[p], sampledY[p])
-            val value = values[p]
             for (r in 0 until 10) {
                 val row = a[r]
                 for (c in 0 until 10) row[c] += f[r] * f[c]
-                row[10] += f[r] * value
+                row[10] += f[r] * offsetsX[p]
+                row[11] += f[r] * offsetsY[p]
             }
         }
         for (r in 0 until 10) a[r][r] += 1e-6
@@ -1314,21 +1555,17 @@ internal class PetalTurnReader {
             val pivotRow = a[col]
             val p = pivotRow[col]
             if (Math.abs(p) < 1e-12) continue
-            for (c in col..10) pivotRow[c] /= p
+            for (c in col..11) pivotRow[c] /= p
             for (r in 0 until 10) {
                 if (r == col) continue
                 val row = a[r]
                 val factor = row[col]
-                for (c in col..10) row[c] -= factor * pivotRow[c]
+                for (c in col..11) row[c] -= factor * pivotRow[c]
             }
         }
-        for (r in 0 until 10) out[r] = a[r][10]
-    }
-
-    private fun evalCubic(coefficients: DoubleArray, x: Double, y: Double): Double {
-        monomials(x, y)
-        var sum = -0.0
-        for (index in 0 until 10) sum += monomials[index] * coefficients[index]
-        return sum
+        for (r in 0 until 10) {
+            fitX[r] = a[r][10]
+            fitY[r] = a[r][11]
+        }
     }
 }

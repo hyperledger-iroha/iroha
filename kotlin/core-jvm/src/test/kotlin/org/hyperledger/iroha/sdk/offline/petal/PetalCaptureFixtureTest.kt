@@ -135,6 +135,42 @@ class PetalCaptureFixtureTest {
     }
 
     @Test
+    fun turnWindowsAreReusedAfterBlurEarlyStopAndSpillRecovery() {
+        val reader = PetalTurnReader()
+        val results = arrayOfNulls<PetalLaneResult>(PetalLayout.SECTORS)
+        val captures = doc.array("captures").associate { it.jsonObject.text("name") to it.jsonObject }
+        fun read(name: String, requested: String = "0123") {
+            val entry = captures.getValue(name)
+            val image = lumaOf(entry)
+            val frame = assertNotNull(PetalDecoder.decode(image).frame)
+            val skip = BooleanArray(results.size) { it.digitToChar() !in requested }
+            reader.read(image, frame, skip, results)
+            val expected = entry.text("reference_turned").filter { it in requested }
+            val data = entry.array("turn_data")
+            for ((sector, result) in results.withIndex()) {
+                if (sector.digitToChar() in expected) {
+                    val bytes = PetalTestSupport.hex(data[sector].jsonPrimitive.content)
+                    assertContentEquals(bytes, assertNotNull(result, "$name T$sector").data)
+                } else {
+                    assertNull(result, "$name T$sector")
+                }
+            }
+        }
+
+        // The blur fit samples future sectors even if no turns can be resolved.
+        read("soft-480p-blur1.9")
+        assertTrue(reader.cachedWindows in 1 until PetalTurns.TURN_CARRIERS * PetalLayout.SECTORS)
+        read("upright-legacy-720p", "0")
+        read("upright-soft-720p")
+        val retained = reader.cachedWindows
+        assertTrue(retained < PetalTurns.TURN_CARRIERS * PetalLayout.SECTORS)
+        read("soft-480p-blur1.9")
+        read("upright-legacy-720p", "0")
+        read("upright-soft-720p")
+        assertEquals(retained, reader.cachedWindows)
+    }
+
+    @Test
     fun goldenCapturesDecodeAsRecorded() {
         val assembler = PetalStreamAssembler()
         val report = StringBuilder(
@@ -306,11 +342,11 @@ class PetalCaptureFixtureTest {
                 assertTrue(letter in sessionMerged, "$name: the session did not recover lane $letter (merged $sessionMerged)")
             }
             assertTrue(stats.merges > 0, "$name: no merge")
-            // what the Rust reference merges, bit for bit: the four captures' mean, and the session
-            // merging two, then three, then four held captures
+            // Rust recovers 013 after two captures and 2 after three. No further
+            // attempt is needed when the fourth capture arrives.
             assertEquals(referenceMerges.getValue(name), mergedCounts(results), "$name: corrected/erasures of the merge")
             assertEquals(referenceSessionMerges.getValue(name), sessionMerged, "$name: lanes the session merged")
-            assertEquals(3L, stats.merges, name)
+            assertEquals(2L, stats.merges, name)
             assertEquals(sessionMerged.length.toLong(), stats.mergedLanes, name)
             // merged lanes are not single-capture reads: no turn lane rides on them
             assertEquals(0L, stats.turnLanes, name)
@@ -411,7 +447,7 @@ class PetalCaptureFixtureTest {
                 "3e7ecbbb1f80190e", "be893fd25d74bf8f", "3ff0000000000000",
             ),
             "0000000000000000", 3, false, "D:0/0 0:1/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 4,
-            "P0:2/0 K0:- P1:0/0 K1:-", "0:4/6/294 1:4/6/294",
+            "P0:2/0 K0:7/7 P1:0/0 K1:9/7", "0:4/6/294 1:4/6/294",
         ),
         "selfie-mirrored-540p" to ReferenceReading(
             listOf(
@@ -428,7 +464,7 @@ class PetalCaptureFixtureTest {
                 "3fc7ba07bd7e3988", "3fd5d6f76bf82ae6", "4015385f25bc3b09",
                 "3f01fb2eb3ddf703", "3f06439e40742f88", "3ff0000000000000",
             ),
-            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:23/9 1:- 2:10/0 3:14/0", 3,
+            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:23/9 1:23/9 2:10/0 3:14/0", 3,
             "P0:- K0:- P1:12/8 K1:28/23", "0:2/5/207 1:2/6/250",
         ),
         "veiled-720p" to ReferenceReading(
@@ -500,7 +536,7 @@ class PetalCaptureFixtureTest {
                 "3fe1b2f9769ca6bd", "3fb020d23e134ac4", "40402d0a09c0f411",
                 "3e77e38023d6efd4", "bf116f1c9540c5dd", "3ff0000000000000",
             ),
-            "0000000000000000", 1, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 3,
+            "0000000000000000", 1, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:12/7 1:17/9 2:21/9 3:-", 3,
             "P0:0/0 K0:0/0 P1:2/0 K1:6/0", "0:3/8/298 1:3/6/290",
         ),
         "upright-480p" to ReferenceReading(

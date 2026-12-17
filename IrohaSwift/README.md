@@ -1045,10 +1045,11 @@ absolute timeouts.
   stream codecs; `PetalDecoder.decode(_:)` reads one `PetalLuma` frame (any
   rotation, optionally mirrored) and `PetalScanSession` combines decoding,
   reassembly and idle/absolute timeouts. The field lanes are first read against
-  the light and dark levels of the finders; a lane that stays unreadable is read
-  again with every petal rescaled by its neighbourhood, so over-exposure,
-  veiling light, glare and shadows cancel out, and the pose (`PetalPose`) is
-  searched for lens distortion when the plain pose misses the outer petals.
+  the light and dark levels of the finders. The decoder searches the pose
+  (`PetalPose`) for lens distortion when it misses the outer petals. For unread
+  sectors it compares local contrast normalisation with subtraction of light
+  from nearby petals. Only the more uniformly separated result gets a second
+  Reed–Solomon search per sector, including when captures are averaged.
 - `PetalScanSession` averages up to four captures of each of the last six
   shown frames to recover field lanes lost to noise or display banding.
   Independently decoded lane headers identify each group; unkeyed or torn
@@ -1065,8 +1066,13 @@ absolute timeouts.
   `PetalFrameCells.setTurns(_:)` places the core and computes this parity.
   `turnWord(sector:)` returns the 90-byte core. The reader tries the core
   first. If it fails and extra parity is available, the reader retries with
-  up to 38 parity bytes, treating any missing suffix as erasures. Both
-  reads require the field-bound CRC-32C.
+  up to 38 parity bytes, treating any missing suffix as erasures. If the lane
+  still fails, the reader divides its sector into four arcs and removes each
+  turn position's mean score per arc to compensate for directional blur.
+  A final trial uses stronger neighbour subtraction on that sector's saved
+  samples. If score margins are consistent, it retries Reed–Solomon once
+  with one low-confidence byte erased per four available parity bytes.
+  Every attempt requires the field-bound CRC-32C.
   `PetalTurns.readTurns(_:frame:skip:)` fits pose offsets and camera blur
   from a sample of the carrier petals and their neighbours. If the fitted
   blur is too high the reader stops there. Otherwise it reuses the sampled
@@ -1082,16 +1088,36 @@ absolute timeouts.
   codeword of one repair atom, `K0`/`K1` one RS(149, 116) codeword of seven,
   each closed by a CRC-32C over the stream tag, the frame and the lane) and the
   band reader. `PetalKana.readKana(_:frame:header:skip:)` places every tile of
-  a decoded capture by the square's pose, finds each band's eight pilot tiles,
-  fits an affine correction, the camera's blur and the light and dark levels to
-  them, and gives each data tile the polarity its level shows and the katakana
-  whose template correlates best. The initial check also accepts the frames
-  before and after the square's, which a rolling shutter can show. Polarity
-  gets a final attempt with 13 erasures. If the glyph lane fails, a verified
-  polarity lane selects the light or dark template scores for each tile.
-  All 16 glyph scores contribute to a confidence estimate. The reader can
-  retry up to four times, erasing uncertain bytes and accepting only the
-  verified polarity frame's CRC-32C. `PetalScanSession` reads each band
+  a decoded capture by the square's pose. For 5–7.5 px projected glyphs it
+  tries a 6 × 6 grid with integer weights. The reader can reuse these
+  samples to estimate local brightness, spill from nearby strokes and
+  varying blur. The reader uses Reed–Solomon parity to search for likely
+  glyph changes. When optical scores are close, the reader uses the tile's
+  verified colour to order alternatives. If no match fits the image, the
+  reader can recalibrate the scores and correct for contrast across the
+  band. It then ranks changes using pairs of plausible glyphs that differ by
+  the same bits. The last ranking estimates light spread from nearby tiles.
+  It tries alternatives earlier on weak tiles surrounded by the same colour.
+  It also checks for two nearly tied alternatives when the tiles on both
+  sides are light. For combinations of four changes, the ranking determines
+  which pairs the reader tries together. When three or four changes fit the
+  remaining parity bits, the reader uses image scores to choose among up to
+  32 matches per ranking. It checks all 33 parity bytes and the frame-bound
+  CRC on one selected word. Only a complete, frame-matched pair skips the
+  pilot search. The full read fits an
+  affine correction, blur and light and dark levels to each band's eight
+  pilots, then gives each data tile the polarity its level shows and the
+  katakana whose template correlates best. The first check also accepts the
+  previous and next frames to account for rolling shutter. If the pilot
+  threshold fails even with 13 erasures, the reader fits a new threshold to
+  visible polarity tiles and retries with 0, 7 or 13 erasures. If the glyph
+  lane fails, a verified polarity lane selects the light or dark template
+  scores for each tile. All 16 glyph scores contribute to a confidence estimate.
+  If four erasure trials fail, the reader can retry on the central 8 × 8
+  samples. At the strongest fitted blur it uses a 6 × 6 grid across the tile
+  and templates that downweight light from neighbours. For weak bands it can
+  reuse those samples to subtract light predicted by the four neighbours'
+  verified polarities. All retries require the verified polarity frame's CRC-32C. `PetalScanSession` reads each band
   once per shown frame with its own back-off. After merging,
   the session skips optional reads as soon as the payload verifies. If no band
   reads a lane it can try turns immediately. After a successful band read,
@@ -1118,7 +1144,9 @@ absolute timeouts.
   blossoms from the last pose (at most 500 ms old) instead of searching the
   whole image; `PetalScanStats.tracked` and `.inferred` count both.
 - `PetalRenderer` is the pixel-exact reference software renderer of the card
-  (`PetalRenderer.cardHeightPixels(_:)` tall for a given width);
+  (`PetalRenderer.cardHeightPixels(_:)` tall for a given width).
+  For widths of 256–438 px it samples the katakana bands on an 8 × 8 grid
+  per pixel while keeping the requested supersampling for the square.
   `PetalDrawList` describes a frame for vector backends (finders, the faint
   `天`, lit petals as notched ellipses along their turned axes, lit dots, and
   the katakana tiles with their glyph strokes, `kanaGlyphStrokes(_:)`) and
@@ -1778,8 +1806,12 @@ if #available(iOS 15.0, macOS 12.0, *) {
 
 If you need the immediate submission receipt without waiting for a terminal state,
 call `torii.submitTransaction(data: envelope.norito)` directly. The returned
-`ToriiSubmitTransactionResponse` includes the receipt payload and signature; use
-`receipt.hash` (or `receipt.payload.txHash`) to poll with `torii.getTransactionStatus(hashHex:)`.
+`ToriiSubmitTransactionResponse` includes the receipt payload and signature.
+Swift validates the checksummed hash literals in both JSON and NoritoBridge receipts
+and exposes them as lowercase hex. `receipt.hash` is the entrypoint hash
+(`receipt.payload.entrypointHash`). For signed transactions, pass
+`receipt.payload.signedTransactionHash` to `torii.getTransactionStatus(hashHex:)`
+after unwrapping it.
 `submitTransaction` validates the transaction submit schema from `/v1/node/capabilities`
 (`data_model_version` + `signed_transaction_schema_hash_hex`) and throws
 `ToriiClientError.dataModelMismatch` or

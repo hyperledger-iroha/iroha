@@ -2206,9 +2206,7 @@ fn verify_availability_source(
             iroha_allocation::AllocatorRefusal::from_vec_reserve(original, layout).into(),
         )
     })?;
-    committed
-        .block
-        .write_resultless_proposal_wire(&mut payload)
+    super::payload::write_reserved_proposal(&committed.block, payload_len, &mut payload)
         .map_err(|error| malformed(error.to_string()))?;
     iroha_data_model::sumeragi_finality::verify_payload_availability_with_admission(
         header.instance,

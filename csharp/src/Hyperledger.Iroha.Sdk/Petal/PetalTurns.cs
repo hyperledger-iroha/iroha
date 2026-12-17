@@ -378,7 +378,10 @@ public static class PetalTurns
     /// codeword decodes, with 0, 2, 5, 7 or 11 of its least confident bytes erased (a byte's
     /// confidence is the smallest lead of its four carriers' turns), into data whose
     /// <see cref="TurnCheck"/> matches its sector's field lane header. If the core fails, the
-    /// decoder uses any additional parity and repeats the check. Never throws on image content.
+    /// decoder uses any additional parity and repeats the check. A retry removes the mean
+    /// score for each turn in each of four arcs of the sector. A final attempt subtracts
+    /// more of the neighbours' light when the resulting score leads are consistent.
+    /// Both reuse the same samples and require the same check. Never throws on image content.
     /// </remarks>
     /// <param name="image">The luma plane <paramref name="frame"/> was decoded from.</param>
     /// <param name="frame">The decoded frame.</param>
@@ -417,7 +420,13 @@ public static class PetalTurns
                 }
 
                 var length = count / 4;
-                results[sector] = DecodeTurnWord(sector, reader.Headers[sector], word[..length], confidence[..length]);
+                var header = reader.Headers[sector];
+                var cells = reader.Cells.AsSpan(start, count);
+                var scores = reader.Scores.AsSpan(start * TurnPositions, count * TurnPositions);
+                results[sector] = DecodeTurnWord(sector, header, word[..length], confidence[..length])
+                    ?? RecoverCentered(sector, header, cells, scores)
+                    ?? RecoverSpill(sector, header, cells, scores,
+                        reader.InitialScores.AsSpan(start * TurnPositions, count * TurnPositions));
             }
         }
         finally
@@ -523,10 +532,78 @@ public static class PetalTurns
     /// </summary>
     internal static PetalLaneResult? DecodeTurnWord(int sector, PetalLaneHeader header, ReadOnlySpan<byte> word, ReadOnlySpan<double> confidence)
     {
-        var core = TryWord(sector, header, word[..TurnWordLength], confidence[..TurnWordLength]);
+        var core = TryWord(sector, header, word[..TurnWordLength], confidence[..TurnWordLength], core: true);
         if (core is not null || word.Length == TurnWordLength)
             return core;
 
+        return DecodeExtension(sector, header, word, confidence);
+    }
+
+    /// <summary>Correlation is linear, so the difference of the two scores is the modelled
+    /// neighbour light. Increase its subtraction by another 7/8, reusing the initial scores
+    /// as scratch only when all earlier attempts have failed.</summary>
+    internal static PetalLaneResult? RecoverSpill(int sector, PetalLaneHeader header,
+        ReadOnlySpan<int> cells, ReadOnlySpan<double> scores, Span<double> initial)
+    {
+        for (var i = 0; i < initial.Length; i++)
+            initial[i] = 1.875 * scores[i] - 0.875 * initial[i];
+        return RecoverCentered(sector, header, cells, initial, strongerSpill: true);
+    }
+
+    /// <summary>Remove position bias within each short arc of a sector. Whitening spreads the
+    /// transmitted turns across all four positions. Reuse the stored scores and keep the
+    /// original observations intact for diagnostics.</summary>
+    internal static PetalLaneResult? RecoverCentered(int sector, PetalLaneHeader header,
+        ReadOnlySpan<int> cells, ReadOnlySpan<double> scores, bool strongerSpill = false)
+    {
+        const int arcs = 4;
+        Span<double> means = stackalloc double[arcs * TurnPositions];
+        Span<int> counts = stackalloc int[arcs];
+        Span<byte> bins = stackalloc byte[cells.Length];
+        means.Clear();
+        counts.Clear();
+        for (var i = 0; i < cells.Length; i++)
+        {
+            var (band, slot) = PetalLayout.CellBandSlot(cells[i]);
+            var bin = ((2 * slot + band % 2) * 8 / PetalLayout.BandSlots[band]) % arcs;
+            bins[i] = (byte)bin;
+            counts[bin]++;
+            for (var j = 0; j < TurnPositions; j++)
+                means[bin * TurnPositions + j] += scores[i * TurnPositions + j];
+        }
+
+        for (var i = 0; i < means.Length; i++)
+            means[i] /= Math.Max(1, counts[i / TurnPositions]);
+        Span<byte> word = stackalloc byte[cells.Length / 4];
+        Span<double> confidence = stackalloc double[word.Length];
+        word.Clear();
+        confidence.Fill(double.MaxValue);
+        var sum = 0.0;
+        var squared = 0.0;
+        for (var i = 0; i < cells.Length; i++)
+        {
+            var m = bins[i] * TurnPositions;
+            var k = i * TurnPositions;
+            var (position, lead) = PickTurn(scores[k] - means[m], scores[k + 1] - means[m + 1],
+                scores[k + 2] - means[m + 2], scores[k + 3] - means[m + 3]);
+            sum += lead;
+            squared += lead * lead;
+            word[i / 4] |= (byte)(TurnLabel(position) << (6 - 2 * (i % 4)));
+            confidence[i / 4] = PetalMath.Min(confidence[i / 4], lead);
+        }
+
+        var parity = word.Length - TurnDataLength;
+        if (!strongerSpill)
+            return DecodeExtension(sector, header, word, confidence, [0, parity / 4, parity / 2]);
+        // The square of the mean lead must reach three quarters of the mean squared lead.
+        if (!(sum > 0 && 4 * sum * sum >= 3 * cells.Length * squared))
+            return null;
+        return DecodeExtension(sector, header, word, confidence, [parity / 4]);
+    }
+
+    private static PetalLaneResult? DecodeExtension(int sector, PetalLaneHeader header,
+        ReadOnlySpan<byte> word, ReadOnlySpan<double> confidence, ReadOnlySpan<int> counts = default)
+    {
         var whitening = WhiteningOf(sector);
         Span<byte> observed = stackalloc byte[word.Length];
         for (var i = 0; i < observed.Length; i++)
@@ -535,13 +612,13 @@ public static class PetalTurns
             observed[i] = i < TurnWordLength ? PetalReedSolomon.GfMul(value, Factors.Inverse[i]) : value;
         }
 
-        return TryWord(sector, header, observed, confidence);
+        return TryWord(sector, header, observed, confidence, core: false, counts);
     }
 
-    private static PetalLaneResult? TryWord(int sector, PetalLaneHeader header, ReadOnlySpan<byte> word, ReadOnlySpan<double> confidence)
+    private static PetalLaneResult? TryWord(int sector, PetalLaneHeader header, ReadOnlySpan<byte> word,
+        ReadOnlySpan<double> confidence, bool core, ReadOnlySpan<int> counts = default)
     {
         var nsym = word.Length - TurnDataLength;
-        var core = word.Length == TurnWordLength;
         var missing = core ? 0 : ExtendedWordLength - word.Length;
         Span<int> order = stackalloc int[word.Length + missing];
         // Unsent parity bytes are always erasures. They do not consume the
@@ -549,7 +626,9 @@ public static class PetalTurns
         for (var i = 0; i < missing; i++)
             order[i] = word.Length + i;
         var ranked = order[missing..];
-        ReadOnlySpan<int> schedule = [0, nsym / 8, nsym / 4, nsym / 3, nsym / 2];
+        ReadOnlySpan<int> schedule = counts.IsEmpty
+            ? [0, nsym / 8, nsym / 4, nsym / 3, nsym / 2]
+            : counts;
         Span<byte> trial = stackalloc byte[word.Length + missing];
         var sorted = false;
         foreach (var erasures in schedule)
@@ -921,7 +1000,8 @@ public static class PetalTurns
     /// lower position). A score is the sum of window × kernel in grid order, from −0 like Rust's
     /// <c>Iterator::sum</c>; the four are summed in one pass, each in its own accumulator.
     /// </summary>
-    internal static (byte Position, double Lead) Decide(ReadOnlySpan<double> window, ReadOnlySpan<double> kernels)
+    internal static (byte Position, double Lead) Decide(ReadOnlySpan<double> window, ReadOnlySpan<double> kernels,
+        Span<double> scores = default)
     {
         var k0 = kernels[..GridPoints];
         var k1 = kernels.Slice(GridPoints, GridPoints);
@@ -938,6 +1018,19 @@ public static class PetalTurns
             s3 += x * k3[g];
         }
 
+        if (!scores.IsEmpty)
+        {
+            scores[0] = s0;
+            scores[1] = s1;
+            scores[2] = s2;
+            scores[3] = s3;
+        }
+
+        return PickTurn(s0, s1, s2, s3);
+    }
+
+    private static (byte Position, double Lead) PickTurn(double s0, double s1, double s2, double s3)
+    {
         var (best, bestScore) = (0, s0);
         if (s1 > bestScore)
             (best, bestScore) = (1, s1);
@@ -1182,6 +1275,12 @@ public static class PetalTurns
         /// <summary>How far each decided position's score led the runner-up's.</summary>
         public double[] Leads { get; } = new double[MaxCarriers];
 
+        /// <summary>Final neighbour-subtracted scores for a possible bias correction.</summary>
+        public double[] Scores { get; } = new double[MaxCarriers * TurnPositions];
+
+        /// <summary>Scores from the same kernels before removing neighbouring petals.</summary>
+        public double[] InitialScores { get; } = new double[MaxCarriers * TurnPositions];
+
         /// <summary>Carriers of every decoded sector.</summary>
         public int Count { get; private set; }
 
@@ -1356,7 +1455,8 @@ public static class PetalTurns
             var template = ReaderTables.Templates.AsSpan(blur * TemplateCells, TemplateCells);
             var kernels = ReaderTables.Kernels.AsSpan(blur * TurnPositions * GridPoints, TurnPositions * GridPoints);
             for (var index = 0; index < Count; index++)
-                (Positions[index], Leads[index]) = PetalTurns.Decide(Window(index), kernels);
+                (Positions[index], Leads[index]) = PetalTurns.Decide(Window(index), kernels,
+                    InitialScores.AsSpan(index * TurnPositions, TurnPositions));
             for (var index = 0; index < Count; index++)
             {
                 Window(index).CopyTo(scratch);
@@ -1371,7 +1471,8 @@ public static class PetalTurns
                     AddNeighbour(scratch, template, ReaderTables.NearAlong[near], ReaderTables.NearAcross[near], ReaderTables.NearAngles[near], turn, -1.0);
                 }
 
-                (Positions[index], Leads[index]) = PetalTurns.Decide(scratch, kernels);
+                (Positions[index], Leads[index]) = PetalTurns.Decide(scratch, kernels,
+                    Scores.AsSpan(index * TurnPositions, TurnPositions));
             }
         }
     }

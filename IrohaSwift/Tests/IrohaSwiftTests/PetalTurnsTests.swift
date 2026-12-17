@@ -120,6 +120,46 @@ final class PetalTurnsTests: XCTestCase {
         }
     }
 
+    func testCenteredTurnsCancelBiasWithoutRelaxingTheHeaderCheck() throws {
+        let header = PetalLaneHeader(tag: 7, frame: 77)
+        let data = try PetalTurns.turnData(header, sector: 2, atoms: atoms(11))
+        let core = try PetalTurns.encodeTurnLane(sector: 2, data: data)
+        let word = PetalTurns.extendedWord(sector: 2, core: core)
+        let cells = PetalTurns.carrierOrder(2)
+        var scores = [Double](repeating: 0, count: word.count * 16)
+        for i in 0..<(word.count * 4) {
+            let (band, slot) = PetalLayout.cellBandSlot(cells[i])
+            let arc = ((2 * slot + band % 2) * 8 / PetalLayout.bandSlots[band]) % 4
+            scores[4 * i + arc] = 1.5
+            scores[4 * i + Int(PetalTurns.carrierPosition(word, index: i))] += 1
+        }
+        for n in [90, 97, 106] {
+            let got = try XCTUnwrap(PetalTurns.recoverCentered(
+                sector: 2, header: header, cells: cells, scores: scores, count: 4 * n
+            ))
+            XCTAssertEqual(got.data, data)
+            XCTAssertEqual(got.corrected, 0)
+            XCTAssertEqual(got.erasures, 0)
+            XCTAssertNil(PetalTurns.recoverCentered(
+                sector: 2, header: PetalLaneHeader(tag: 7, frame: 78), cells: cells, scores: scores, count: 4 * n
+            ))
+            let sharpened = try XCTUnwrap(PetalTurns.recoverCentered(
+                sector: 2, header: header, cells: cells, scores: scores, count: 4 * n, sharpened: true
+            ))
+            XCTAssertEqual(sharpened.data, data)
+            XCTAssertEqual(sharpened.erasures, (n - PetalTurns.dataLength) / 4)
+            // A single outlier can dominate the squared leads even with every label correct.
+            var uneven = scores
+            uneven[Int(PetalTurns.carrierPosition(word, index: 0))] += 24
+            XCTAssertNotNil(PetalTurns.recoverCentered(
+                sector: 2, header: header, cells: cells, scores: uneven, count: 4 * n
+            ))
+            XCTAssertNil(PetalTurns.recoverCentered(
+                sector: 2, header: header, cells: cells, scores: uneven, count: 4 * n, sharpened: true
+            ))
+        }
+    }
+
     func testExtraParityCorrectsErrorsBeyondTheCoreAndRequiresTheHeader() throws {
         let header = PetalLaneHeader(tag: 7, frame: 300)
         let data = try PetalTurns.turnData(header, sector: 1, atoms: atoms(3))

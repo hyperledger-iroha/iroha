@@ -64,9 +64,9 @@ impl Default for DecodeOptions {
 pub struct LaneResult {
     /// Lane data bytes (header and atoms, or the beacon).
     pub data: Vec<u8>,
-    /// Byte positions the Reed–Solomon decoder rewrote: the erased bytes plus
-    /// any errors it found among the others (a measure of how close the lane
-    /// was to failing).
+    /// Byte positions rewritten by error and erasure correction. For a
+    /// binary glyph solve this counts the distinct bytes changed from
+    /// the optical predictions, with zero byte erasures.
     pub corrected: usize,
     /// Bytes that were passed to the decoder as erasures.
     pub erasures: usize,
@@ -467,7 +467,7 @@ fn decode_with_erasures(lane: Lane, word: &[u8], confidence: &[f64]) -> Option<L
 /// The two-means threshold of a set of values: start at their mean, then move to the midpoint
 /// of the means of the values above and at or below the threshold, at most eight times,
 /// stopping when it moves less than 10⁻⁴ or one side is empty. Sums run in the order given.
-fn two_means(values: &[f64]) -> f64 {
+pub(crate) fn two_means(values: &[f64]) -> f64 {
     let mut threshold = values.iter().sum::<f64>() / values.len() as f64;
     for _ in 0..8 {
         let (mut low, mut lows, mut high, mut highs) = (0.0, 0usize, 0.0, 0usize);
@@ -514,65 +514,113 @@ const NEIGHBOURHOOD: f64 = 32.0;
 /// Cells averaged at each end of a sorted neighbourhood for its local dark and lit levels.
 const NEIGHBOURHOOD_ENDS: usize = 5;
 
-/// The neighbourhood of every field cell: the cells (itself included) whose centres lie
-/// within [`NEIGHBOURHOOD`] units, in index order. Bands are 11 units apart, so only the
+/// The larger neighbourhood includes the centre for estimating local contrast.
+/// Only the immediate neighbours contribute to the estimate of light spill.
+struct Neighbourhood {
+    around: Vec<u16>,
+    near: Vec<(u16, f64)>,
+    weight: f64,
+}
+
+/// Cache both kernels in cell order. Bands are 11 units apart, so only the
 /// three bands on either side can hold neighbours.
-fn neighbourhoods() -> &'static Vec<Vec<u16>> {
-    static TABLE: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
+fn neighbourhoods() -> &'static [Neighbourhood] {
+    static TABLE: OnceLock<Vec<Neighbourhood>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let centres: Vec<(f64, f64)> = (0..FIELD_CELLS).map(cell_center).collect();
+        let centres: Vec<_> = (0..FIELD_CELLS).map(cell_center).collect();
         (0..FIELD_CELLS)
             .map(|cell| {
                 let (x, y) = centres[cell];
                 let (band, _) = cell_band_slot(cell);
                 let first = BAND_OFFSETS[band.saturating_sub(3)];
                 let last = BAND_OFFSETS[(band + 4).min(BAND_COUNT)];
-                (first..last)
-                    .filter(|&o| {
-                        let (ox, oy) = centres[o];
-                        (ox - x).powi(2) + (oy - y).powi(2) <= NEIGHBOURHOOD * NEIGHBOURHOOD
-                    })
-                    .map(|o| o as u16)
-                    .collect()
+                let mut around = Vec::with_capacity(28);
+                let mut near = Vec::with_capacity(8);
+                let mut weight = 0.0;
+                for (other, &(ox, oy)) in centres.iter().enumerate().take(last).skip(first) {
+                    let d2 = (ox - x).powi(2) + (oy - y).powi(2);
+                    if d2 <= NEIGHBOURHOOD * NEIGHBOURHOOD {
+                        around.push(other as u16);
+                    }
+                    if other != cell && d2 < 16.0 * 16.0 {
+                        let w = 16.0 - d2.sqrt();
+                        near.push((other as u16, w));
+                        weight += w;
+                    }
+                }
+                Neighbourhood {
+                    around,
+                    near,
+                    weight: weight.max(1e-8),
+                }
             })
             .collect()
     })
 }
 
-/// Cell levels rescaled by their neighbourhood: the mean of the lowest and of the highest
-/// [`NEIGHBOURHOOD_ENDS`] levels around a cell become 0 and 1 (a span below 0.05 counts as
-/// 0.05). About half the petals around any cell are lit, so shadows, glare, banding and
-/// veiling light, which the finder levels cannot describe, cancel.
-fn local_levels(levels: &[f64]) -> Vec<f64> {
-    neighbourhoods()
-        .iter()
-        .enumerate()
-        .map(|(cell, around)| {
-            let mut values: Vec<f64> = around.iter().map(|&o| levels[usize::from(o)]).collect();
-            values.sort_by(f64::total_cmp);
+/// Compare the uniformity of the two clusters independently of contrast.
+/// For two distinct constant levels this reaches the number of cells.
+fn separation_quality(values: &[f64]) -> f64 {
+    let threshold = two_means(values);
+    let (mut sum, mut squared) = (0.0, 0.0);
+    for &value in values {
+        let delta = value - threshold;
+        sum += delta.abs();
+        squared += delta * delta;
+    }
+    sum * sum / squared.max(1e-12)
+}
+
+/// Only revisit unread sectors. Glare favours local contrast normalisation,
+/// whereas blur favours subtracting estimated spill from adjacent petals.
+/// Choose in signal space so there is still just one secondary RS search.
+fn retry_fields(
+    levels: &[f64],
+    skip: [bool; SECTORS],
+    results: &mut [Option<LaneResult>; SECTORS],
+) {
+    let mut values = Vec::new();
+    let mut local = Vec::new();
+    let mut sharp = Vec::new();
+    for (sector, result) in results.iter_mut().enumerate() {
+        if skip[sector] || result.is_some() {
+            continue;
+        }
+        let cells = &sector_cells(sector)[..FIELD_WORD * 8];
+        let table = neighbourhoods();
+        local.clear();
+        sharp.clear();
+        for &cell in cells {
+            let neighbours = &table[cell];
+            values.clear();
+            values.extend(neighbours.around.iter().map(|&o| levels[usize::from(o)]));
+            values.sort_unstable_by(f64::total_cmp);
             let ends = NEIGHBOURHOOD_ENDS.min(values.len() / 2).max(1);
             let low = values[..ends].iter().sum::<f64>() / ends as f64;
             let high = values[values.len() - ends..].iter().sum::<f64>() / ends as f64;
-            (levels[cell] - low) / (high - low).max(0.05)
-        })
-        .collect()
+            local.push((levels[cell] - low) / (high - low).max(0.05));
+
+            let spill: f64 = neighbours
+                .near
+                .iter()
+                .map(|&(o, w)| w * levels[usize::from(o)])
+                .sum();
+            sharp.push(levels[cell] - 0.6 * (spill / neighbours.weight));
+        }
+        let chosen = if separation_quality(&sharp) > separation_quality(&local) {
+            &sharp
+        } else {
+            &local
+        };
+        let (bytes, confidence) = threshold_word(cells, chosen, &mut 0.0);
+        *result = decode_with_erasures(Lane::Field(sector as u8), &bytes, &confidence);
+    }
 }
 
-/// The field lanes read from normalised cell levels, skipping the sectors in `skip`, and how
-/// far the cells sit from their thresholds on average (a pose that lands on the petals
-/// separates lit from dark cells best). Sectors the levels leave unread are read again from
-/// their [`local_levels`].
+/// Read sectors, preserving the original separation used for pose ranking.
 fn read_fields(levels: &[f64], skip: [bool; SECTORS]) -> ([Option<LaneResult>; SECTORS], f64) {
     let (mut results, separation) = read_sectors(levels, skip);
-    let unread: [bool; SECTORS] = core::array::from_fn(|s| !skip[s] && results[s].is_none());
-    if unread.iter().any(|u| *u) {
-        let retry = read_sectors(&local_levels(levels), unread.map(|u| !u)).0;
-        for (result, again) in results.iter_mut().zip(retry) {
-            if result.is_none() {
-                *result = again;
-            }
-        }
-    }
+    retry_fields(levels, skip, &mut results);
     (results, separation)
 }
 
@@ -597,12 +645,17 @@ fn read_sectors(levels: &[f64], skip: [bool; SECTORS]) -> ([Option<LaneResult>; 
 fn read_word(levels: &[f64], sector: usize, margins: &mut f64) -> (Vec<u8>, Vec<f64>) {
     let cells = &sector_cells(sector)[..FIELD_WORD * 8];
     let values: Vec<f64> = cells.iter().map(|&c| levels[c]).collect();
-    let all = two_means(&values);
+    threshold_word(cells, &values, margins)
+}
+
+/// Read a sector in bit order, separating the two colours as on the first pass.
+fn threshold_word(cells: &[usize], values: &[f64], margins: &mut f64) -> (Vec<u8>, Vec<f64>) {
+    let all = two_means(values);
     // the light (`天`) and pink petals are thresholded apart: their lit levels differ
     let class = |light: bool| -> f64 {
         let members: Vec<f64> = cells
             .iter()
-            .zip(&values)
+            .zip(values)
             .filter(|(c, _)| cell_light(**c) == light)
             .map(|(_, v)| *v)
             .collect();
@@ -615,7 +668,7 @@ fn read_word(levels: &[f64], sector: usize, margins: &mut f64) -> (Vec<u8>, Vec<
     let (light_threshold, pink_threshold) = (class(true), class(false));
     let mut bytes = vec![0u8; FIELD_WORD];
     let mut confidence = vec![f64::MAX; FIELD_WORD];
-    for (bit, (&cell, &value)) in cells.iter().zip(&values).enumerate() {
+    for (bit, (&cell, &value)) in cells.iter().zip(values).enumerate() {
         let threshold = if cell_light(cell) {
             light_threshold
         } else {
@@ -670,16 +723,10 @@ fn read_field_at(
 }
 
 impl FieldRead {
-    /// Reads the sectors this pose left unread again from their [`local_levels`].
+    /// Apply local correction only after the pose search has finished.
     fn finish(mut self) -> Self {
         if self.decoded < SECTORS {
-            let unread: [bool; SECTORS] = core::array::from_fn(|s| self.fields[s].is_none());
-            let retry = read_sectors(&local_levels(&self.levels), unread.map(|u| !u)).0;
-            for (result, again) in self.fields.iter_mut().zip(retry) {
-                if result.is_none() {
-                    *result = again;
-                }
-            }
+            retry_fields(&self.levels, [false; SECTORS], &mut self.fields);
             self.decoded = self.fields.iter().filter(|f| f.is_some()).count();
         }
         self
@@ -690,7 +737,7 @@ impl FieldRead {
 /// and searches the distortion while some field lane stays unread: `start` plus each of
 /// [`DISTORTION_STEPS`] in turn, then the best ±[`DISTORTION_REFINE`]. The pose that decodes the
 /// most lanes wins (ties: the clearer separation); the search stops once every lane decodes.
-/// Lanes the winning pose still leaves unread are read again from its [`local_levels`].
+/// Lanes the winning pose still leaves unread get one local correction pass.
 fn read_field_searching(
     image: &Luma,
     dst: &[(f64, f64)],
@@ -1324,6 +1371,41 @@ mod tests {
         assert!(t > 0.3 && t < 0.6, "{t}");
         let flat = vec![0.4; 10];
         assert!((two_means(&flat) - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn spill_correction_recovers_blurred_sectors_and_respects_skips() {
+        assert_eq!(separation_quality(&[2.0, 4.0, 4.0, 2.0]), 4.0);
+        assert_eq!(separation_quality(&[2.0; 4]), 0.0);
+        let data = setup(5).0.lane_data(5);
+        let mut bits = vec![0.0; FIELD_CELLS];
+        for (sector, lane) in Lane::FIELDS.into_iter().enumerate() {
+            let word = encode_lane(lane, &data.fields[sector]);
+            for (i, &cell) in sector_cells(sector)[..8 * FIELD_WORD].iter().enumerate() {
+                bits[cell] = f64::from((word[i / 8] >> (7 - i % 8)) & 1);
+            }
+        }
+        let blurred: Vec<_> = neighbourhoods()
+            .iter()
+            .enumerate()
+            .map(|(cell, kernel)| {
+                let mut spill = 0.0;
+                for &(other, w) in &kernel.near {
+                    assert!(cell != usize::from(other) && w > 0.0);
+                    spill += w * bits[usize::from(other)];
+                }
+                bits[cell] + 1.3 * spill / kernel.weight
+            })
+            .collect();
+        let (first, separation) = read_sectors(&blurred, [false; SECTORS]);
+        assert!(first.iter().all(Option::is_none));
+        let (recovered, initial) = read_fields(&blurred, [false; SECTORS]);
+        assert_eq!(initial, separation);
+        for (result, expected) in recovered.into_iter().zip(data.fields) {
+            assert_eq!(result.unwrap().data, expected);
+        }
+        let skip = [false, true, false, false];
+        assert_eq!(read_fields(&blurred, skip).0.map(|r| r.is_none()), skip);
     }
 
     #[test]

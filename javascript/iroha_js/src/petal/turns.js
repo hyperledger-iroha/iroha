@@ -37,12 +37,14 @@ import { ATOM_LEN, FIELD_BITS, decodeLaneCountedStatus, encodeLane, fieldLane } 
 import {
   BAND_COUNT,
   BAND_OFFSETS,
+  BAND_SLOTS,
   CELL_ANGLE,
   CELL_BAND,
   CELL_CENTER_X,
   CELL_CENTER_Y,
   CELL_COS,
   CELL_SIN,
+  CELL_SLOT,
   FIELD_CELLS,
   SECTORS,
   SECTOR_CELL_LIST,
@@ -677,6 +679,9 @@ function readerBuffers() {
       cells: new Uint16Array(MAX_CARRIERS),
       windows: new Float64Array(MAX_CARRIERS * GRID_POINTS),
       positions: new Uint8Array(MAX_CARRIERS),
+      initial: new Float64Array(MAX_CARRIERS * TURN_POSITIONS),
+      adjusted: new Float64Array(FULL_WORD * 4 * TURN_POSITIONS),
+      scores: new Float64Array(MAX_CARRIERS * TURN_POSITIONS),
       leads: new Float64Array(MAX_CARRIERS),
       cache: new Int8Array(MAX_CARRIERS),
       scratch: new Float64Array(GRID_POINTS),
@@ -983,16 +988,25 @@ function decide(window, offset, kernels, positions, leads, index) {
   SCORES[1] = s1;
   SCORES[2] = s2;
   SCORES[3] = s3;
+  const best = bestTurn();
+  positions[index] = best;
+  leads[index] = turnLead(best);
+}
+
+function bestTurn() {
   let best = 0;
   for (let k = 1; k < TURN_POSITIONS; k += 1) {
     if (SCORES[k] > SCORES[best]) best = k;
   }
+  return best;
+}
+
+function turnLead(best) {
   let runnerUp = -Infinity;
   for (let k = 0; k < TURN_POSITIONS; k += 1) {
     if (k !== best) runnerUp = fmax(runnerUp, SCORES[k]);
   }
-  positions[index] = best;
-  leads[index] = SCORES[best] - runnerUp;
+  return SCORES[best] - runnerUp;
 }
 
 /** The four weighted kernels of blur `blur` (an index into `TURN_BLURS`). Exported for tests only. */
@@ -1158,6 +1172,7 @@ function decideTurns(image, frame, need, limit) {
   const blurKernels = kernels[blur];
   for (let index = 0; index < count; index += 1) {
     decide(windows, index * GRID_POINTS, blurKernels, positions, leads, index);
+    if (limit) work.initial.set(SCORES, index * TURN_POSITIONS);
   }
   for (let index = 0; index < count; index += 1) {
     const offset = index * GRID_POINTS;
@@ -1171,6 +1186,7 @@ function decideTurns(image, frame, need, limit) {
       addNeighbour(scratch, 0, table, near, entry, turn, -1);
     }
     decide(scratch, 0, blurKernels, positions, leads, index);
+    if (limit) work.scores.set(SCORES, index * TURN_POSITIONS);
   }
   return { headers, ranges, count, fitted };
 }
@@ -1179,16 +1195,19 @@ const NO_SKIP = Object.freeze([false, false, false, false]);
 const EVERY_SECTOR = Object.freeze([true, true, true, true]);
 
 /** Leave clean reads free of sorting. A punctured code only ranks observed bytes. */
-function tryTurnWord(word, confidence, parity, attempt) {
-  let result = attempt(word, []);
-  if (result !== null) return result;
-  const order = Array.from(word.keys());
-  order.sort((a, b) => totalCmp(confidence[a], confidence[b]));
-  const trial = Uint8Array.from(word);
-  for (const count of [parity >> 3, parity >> 2, Math.floor(parity / 3), parity >> 1]) {
-    const positions = order.slice(0, count);
+function tryTurnWord(word, confidence, parity, attempt, schedule) {
+  const counts = schedule ?? [0, parity >> 3, parity >> 2, Math.floor(parity / 3), parity >> 1];
+  let order;
+  let trial = word;
+  for (const count of counts) {
+    if (count && !order) {
+      order = Array.from(word.keys());
+      order.sort((a, b) => totalCmp(confidence[a], confidence[b]));
+      trial = Uint8Array.from(word);
+    }
+    const positions = count ? order.slice(0, count) : [];
     for (const position of positions) trial[position] = 0;
-    result = attempt(trial, positions);
+    const result = attempt(trial, positions);
     if (result !== null) return result;
   }
   return null;
@@ -1203,6 +1222,11 @@ export function decodeTurnWord(sector, header, word, confidence) {
     return Object.freeze({ data: result.data, corrected: result.corrected, erasures: positions.length });
   });
   if (core !== null || word.length === TURN_WORD) return core;
+  return decodeExtension(sector, header, word, confidence);
+}
+
+function decodeExtension(sector, header, word, confidence, schedule) {
+  const spec = TURN_SPECS[sector];
   const observed = new Uint8Array(word.length);
   for (let i = 0; i < word.length; i += 1) {
     const value = word[i] ^ spec.whitening[i];
@@ -1220,7 +1244,58 @@ export function decodeTurnWord(sector, header, word, confidence) {
     for (let i = 0; i < TURN_DATA; i += 1) data[i] = gfMul(data[i], SCALE[i]);
     if (!checks(header, sector, data)) return null;
     return Object.freeze({ data, corrected: Math.max(0, corrected - missing), erasures: positions.length });
-  });
+  }, schedule);
+}
+
+/**
+ * Remove a local preference for one angle only when neither raw read passed.
+ * Whitening spreads turns across all four positions. A directional blur tends
+ * to bias them together within a small arc. Keep every raw decision intact.
+ */
+export function recoverCentered(sector, header, cells, scores, initial = null) {
+  const counts = new Uint16Array(4);
+  const bins = new Uint8Array(cells.length);
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i];
+    const band = CELL_BAND[cell];
+    // Four equal arcs per sector, including the odd band's half-slot shift.
+    const bin = Math.floor(((2 * CELL_SLOT[cell] + (band & 1)) * 8) / BAND_SLOTS[band]) % 4;
+    bins[i] = bin;
+    counts[bin] += 1;
+  }
+  const result = decodeCentered(sector, header, bins, counts, scores, false);
+  if (result !== null || initial === null) return result;
+  // Extrapolate the score change due to lit neighbours without sampling again.
+  // Recompute means in carrier order so every reader rounds the same way.
+  const { adjusted } = readerBuffers();
+  for (let i = 0; i < scores.length; i += 1) adjusted[i] = 1.875 * scores[i] - 0.875 * initial[i];
+  return decodeCentered(sector, header, bins, counts, adjusted, true);
+}
+
+function decodeCentered(sector, header, bins, counts, scores, adjusted) {
+  const means = new Float64Array(4 * TURN_POSITIONS);
+  for (let i = 0; i < bins.length; i += 1) {
+    for (let k = 0; k < TURN_POSITIONS; k += 1) means[4 * bins[i] + k] += scores[4 * i + k];
+  }
+  for (let i = 0; i < means.length; i += 1) means[i] /= Math.max(1, counts[i >> 2]);
+  const word = new Uint8Array(bins.length >> 2);
+  const confidence = new Float64Array(word.length).fill(Number.MAX_VALUE);
+  let sum = 0;
+  let squared = 0;
+  for (let i = 0; i < bins.length; i += 1) {
+    for (let k = 0; k < TURN_POSITIONS; k += 1) SCORES[k] = scores[4 * i + k] - means[4 * bins[i] + k];
+    const best = bestTurn();
+    const lead = turnLead(best);
+    word[i >> 2] |= TURN_LABELS[best] << (6 - 2 * (i & 3));
+    confidence[i >> 2] = fmin(confidence[i >> 2], lead);
+    sum += lead;
+    squared += lead * lead;
+  }
+  // A few large leads amid mostly ambiguous turns cannot justify an extra trial.
+  if (adjusted && !(sum > 0 && 4 * sum * sum >= 3 * bins.length * squared)) return null;
+  const parity = word.length - TURN_DATA;
+  const schedule = adjusted ? [parity >> 2] : [0, parity >> 2, parity >> 1];
+  return decodeExtension(sector, header, word, confidence, schedule);
 }
 
 function isByteArray(value) {
@@ -1263,7 +1338,9 @@ function readable(image, frame) {
  * none when the image is too blurred to show turns. A lane passes when its Reed-Solomon codeword
  * decodes, first on the core and then with available parity, using confidence-ranked erasures
  * (the smallest lead of the byte's four turns), into data whose {@link turnCheck} matches its
- * sector's field lane header. Returns the lane data (atoms and check) per sector.
+ * sector's field lane header. Failed reads get one angular bias correction with at most three
+ * further checked decodes. If those fail, consistent turn margins allow one final attempt
+ * with stronger neighbour subtraction. Returns the lane data (atoms and check) per sector.
  *
  * @param {{width: number, height: number, data: Uint8Array | Uint8ClampedArray}} image the luma
  *   plane `frame` was decoded from
@@ -1306,6 +1383,14 @@ export function readTurns(image, frame, skip = NO_SKIP) {
       confidence[j >> 2] = fmin(confidence[j >> 2], leads[first + j]);
     }
     results[sector] = decodeTurnWord(sector, header, word, confidence);
+    if (results[sector] === null) {
+      const { cells, scores, initial } = readerBuffers();
+      results[sector] = recoverCentered(
+        sector, header, cells.subarray(first, first + size),
+        scores.subarray(first * TURN_POSITIONS, (first + size) * TURN_POSITIONS),
+        initial.subarray(first * TURN_POSITIONS, (first + size) * TURN_POSITIONS),
+      );
+    }
   }
   return results;
 }

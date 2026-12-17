@@ -158,6 +158,74 @@ fn entry_seal(
     Ok((seal, usage, present))
 }
 
+/// Replay the original immutable tapes directly into their prepaid, ordered slots.
+/// Only nonnegative checked sums cross worker boundaries. A refused parallel pass
+/// is discarded and the serial pass reports the first failure in source order.
+pub(super) fn seal_entries(
+    archive: &QuantityCandidateArchive,
+    source: FastpqSourceStatementContextV1,
+    inputs: &[FastpqSourceExecutionEntryV1],
+    entries: &mut ChargedBuffer<QuantitySourceEntrySeal>,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<(QuantityCandidateUsage, usize), QuantityCaptureIssue> {
+    use rayon::prelude::*;
+
+    // A small block cannot amortize dispatch. A nested or metered caller must
+    // visit every value on the original thread, in its original codec scope.
+    if inputs.len() >= 256
+        && norito::core::unmetered_encode_root()
+        && let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1)
+    {
+        let (first, usage, found) = entry_seal(archive, source, inputs[0])?;
+        // Initialize the fixed backing without a second result vector. Every
+        // position except the first is overwritten before a successful return.
+        for _ in inputs {
+            entries.push_reserved(first);
+        }
+        let tail = &mut entries.as_mut_slice()[1..];
+        let totals = pool.install(|| {
+            tail.par_chunks_mut(64)
+                .zip_eq(inputs[1..].par_chunks(64))
+                .map(|(slots, chunk)| {
+                    if !norito::core::unmetered_encode_root() {
+                        return None;
+                    }
+                    let mut subtotal = QuantityCandidateUsage::default();
+                    let mut present = 0usize;
+                    for (slot, &input) in slots.iter_mut().zip(chunk) {
+                        let (seal, contribution, found) =
+                            entry_seal(archive, source, input).ok()?;
+                        *slot = seal;
+                        subtotal = subtotal.checked_add(contribution)?;
+                        present += usize::from(found);
+                    }
+                    Some((subtotal, present))
+                })
+                .try_reduce(
+                    || (QuantityCandidateUsage::default(), 0usize),
+                    |(a, n), (b, m)| Some((a.checked_add(b)?, n.checked_add(m)?)),
+                )
+        });
+        if let Some((rest, count)) = totals
+            && let Some(total) = usage.checked_add(rest)
+        {
+            return Ok((total, count + usize::from(found)));
+        }
+        entries.truncate(0);
+    }
+    let mut usage = QuantityCandidateUsage::default();
+    let mut present = 0usize;
+    for &entry in inputs {
+        let (seal, contribution, found) = entry_seal(archive, source, entry)?;
+        present += usize::from(found);
+        usage = usage
+            .checked_add(contribution)
+            .ok_or(QuantityCaptureIssue::Capacity)?;
+        entries.push_reserved(seal);
+    }
+    Ok((usage, present))
+}
+
 impl QuantitySourceCensus {
     pub(super) fn prepare(
         block: &StateBlock<'_>,
@@ -208,17 +276,14 @@ impl QuantitySourceCensus {
                 .map_err(QuantityCaptureIssue::from_prepaid)?;
         let pending_archive = ChargedShared::reserve_from(&mut reservation)
             .map_err(|_| QuantityCaptureIssue::Capacity)?;
-        let mut usage = QuantityCandidateUsage::default();
-        let mut present = 0usize;
-        for entry in inventory.entries() {
-            let (seal, contribution, found) = entry_seal(archive, inventory.source(), *entry)?;
-            // At most one original journal row per visited inventory position.
-            present += usize::from(found);
-            usage = usage
-                .checked_add(contribution)
-                .ok_or(QuantityCaptureIssue::Capacity)?;
-            entries.push_reserved(seal);
-        }
+        let pool = block.state_ref.pipeline_parallelism().pool();
+        let (usage, present) = seal_entries(
+            archive,
+            inventory.source(),
+            inventory.entries(),
+            &mut entries,
+            pool.as_deref(),
+        )?;
         if usage != archive.usage
             || present != archive.commitments.entry_count()
             || usize::try_from(usage.entries).ok() != Some(archive.entries.len())

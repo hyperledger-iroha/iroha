@@ -437,7 +437,9 @@ fn actual_signed_interleaving_keeps_scoped_lifecycle_and_complete_order_without_
         )
         .unwrap();
     block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let before = REUSED_EFFECT_FRAMES.get();
     block.execute_ordinary_output_plan(&source, None).unwrap();
+    assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 4);
     assert_eq!(
         block.world.assets.get(&alice).unwrap().as_ref(),
         &Quantity::from(11_u32)
@@ -525,8 +527,10 @@ fn singleton_and_atomic_transfers_keep_distinct_before_and_after_balances() {
         .unwrap();
     block.reserve_ordinary_execution_outputs(&source).unwrap();
     let before = SINGLETON_TRANSFER_RESOLUTIONS.get();
+    let frames_before = REUSED_EFFECT_FRAMES.get();
     block.execute_ordinary_output_plan(&source, None).unwrap();
     assert_eq!(SINGLETON_TRANSFER_RESOLUTIONS.get() - before, 2);
+    assert_eq!(REUSED_EFFECT_FRAMES.get() - frames_before, 2);
     let archive = &block.fastpq_quantity_candidate;
     assert_eq!(archive.issue, None);
     assert_exact_applied_measurement(archive);
@@ -1735,6 +1739,61 @@ fn original_signed_owner_typed_writes_and_state_application_match_mv_lineage() {
 }
 
 #[test]
+fn singleton_frame_uses_the_validated_view_and_only_its_exact_ordinal_at_an_unmetered_root() {
+    with_signed_quantity_block(|block, alice, _, call| {
+        let mut transaction = block.transaction();
+        let original = prepare_owned_test_mint(&mut transaction, alice, call);
+        let archive = original.archive.unwrap();
+        let expected = archive.accounting.measurement;
+        let effect = &archive.tape.effects[1];
+        let before = REUSED_EFFECT_FRAMES.get();
+        // Cloning this iterator would let later consumers see a different result.
+        let resolutions = std::cell::Cell::new(0);
+        let kinds = std::iter::once(()).map(|()| {
+            assert_eq!(resolutions.replace(1), 0);
+            Ok(QuantityKindInput::from(&effect.kind))
+        });
+        let prepared = transaction
+            .prepare_quantity_candidate_inputs(&ALICE_ID, call, effect.authorization_context, kinds)
+            .unwrap();
+        assert_eq!(resolutions.get(), 1);
+        let actual = prepared.archive.unwrap();
+        assert_eq!(actual.tape.wire(), archive.tape.wire());
+        assert_eq!(actual.accounting.measurement, expected);
+        assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 1);
+
+        // An unusable measurement must be ignored even if its length is wrong.
+        let replay = |ordinal| {
+            let actual = transaction
+                .prepare_quantity_archive_inputs(
+                    archive.tape.context,
+                    effect.authority_digest,
+                    effect.authorization_context,
+                    Some(MeasuredQuantityFrame { ordinal, bytes: 1 }),
+                    std::iter::once(Ok(QuantityKindInput::from(&effect.kind))),
+                )
+                .unwrap();
+            assert_eq!(actual.accounting.measurement, expected);
+        };
+        replay(effect.ordinal - 1);
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            replay(effect.ordinal);
+        });
+        {
+            let _depth = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            replay(effect.ordinal);
+        }
+        assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 1);
+        drop(transaction);
+        assert_eq!(
+            block.fastpq_quantity_candidate.entries[&call].effects.len(),
+            1
+        );
+        assert_exact_applied_measurement(&block.fastpq_quantity_candidate);
+    });
+}
+
+#[test]
 fn restored_raw_balance_and_supply_leases_inside_original_owned_callback_refuse_capture() {
     for supply in [false, true] {
         with_signed_quantity_block(|block, alice, _, call| {
@@ -2776,6 +2835,72 @@ fn with_quantity_source_census_before_seal<T>(
         .unwrap();
     block.observe_quantity_block_journals();
     action(&mut block, &source, &alice, &bob, offered);
+}
+
+#[test]
+fn parallel_quantity_seals_match_serial_order_credit_and_first_refusal() {
+    use super::source_census::{QuantitySourceEntrySeal, TAPE_MEASUREMENTS, seal_entries};
+    with_signed_quantity_block(|block, _, _, call| {
+        let archive = &block.fastpq_quantity_candidate;
+        let context = archive.entries[&call].context;
+        // Mix an actual transfer tape with distinct implicit zero-effect entries.
+        // Cross both the dispatch boundary and several nonaligned worker chunks.
+        let mut inputs: Vec<_> = (0_u32..515)
+            .map(|i| FastpqSourceExecutionEntryV1 {
+                entry_hash: Hash::new(i.to_le_bytes()),
+                ..context.entry
+            })
+            .collect();
+        inputs[129] = context.entry;
+        let budget = iroha_allocation::AllocationBudget::new(
+            inputs.len() * size_of::<QuantitySourceEntrySeal>(),
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let run = |inputs: &[FastpqSourceExecutionEntryV1], pool| {
+            let mut out = ChargedBuffer::new(inputs.len(), &budget).unwrap();
+            let totals = seal_entries(archive, context.source, inputs, &mut out, pool);
+            (totals, out.as_slice().to_vec())
+        };
+        for n in [0, 1, 255, 256, 257, inputs.len()] {
+            let serial = run(&inputs[..n], None);
+            assert!(serial.0.is_ok());
+            assert_eq!(serial.1.len(), n);
+            // A fresh pool cannot run on this caller. Only the first seal
+            // should be measured here when the parallel replay succeeds.
+            let before = TAPE_MEASUREMENTS.get();
+            assert_eq!(run(&inputs[..n], Some(&pool)), serial);
+            assert_eq!(
+                TAPE_MEASUREMENTS.get() - before,
+                if n >= 256 { 1 } else { n }
+            );
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+        inputs.swap(0, 129);
+        assert_eq!(run(&inputs, Some(&pool)), run(&inputs, None));
+        inputs.swap(0, 129);
+        let before = TAPE_MEASUREMENTS.get();
+        {
+            let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            assert!(run(&inputs, Some(&pool)).0.is_ok());
+        }
+        assert_eq!(TAPE_MEASUREMENTS.get() - before, inputs.len());
+        let before = TAPE_MEASUREMENTS.get();
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            assert!(run(&inputs, Some(&pool)).0.is_ok());
+        });
+        assert_eq!(TAPE_MEASUREMENTS.get() - before, inputs.len());
+        inputs[93] = context.entry;
+        inputs[93].dataspace_id = DataSpaceId::new(93);
+        inputs[405] = inputs[93];
+        let serial = run(&inputs, None);
+        assert_eq!(serial.0, Err(QuantityCaptureIssue::InvalidFacts));
+        assert_eq!(serial.1.len(), 93);
+        assert_eq!(run(&inputs, Some(&pool)), serial);
+        assert_eq!(budget.reserved_bytes(), 0);
+    });
 }
 
 #[test]

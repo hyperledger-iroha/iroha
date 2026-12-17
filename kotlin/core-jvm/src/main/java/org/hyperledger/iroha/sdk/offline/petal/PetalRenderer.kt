@@ -52,7 +52,7 @@ class PetalPalette @JvmOverloads constructor(
 private const val STAMEN_DISTANCE = 26.0
 private const val STAMEN_RADIUS = 6.0
 
-private fun rowFromSquare(tile: Int): Int {
+internal fun rowFromSquare(tile: Int): Int {
     val row = PetalLayout.TILE_ROW[tile]
     return if (PetalLayout.TILE_BAND[tile] == 0) PetalLayout.KANA_ROWS - 1 - row else row
 }
@@ -61,7 +61,7 @@ private fun rowFromSquare(tile: Int): Int {
 class PetalRenderOptions @JvmOverloads constructor(
     /** Output width in pixels; the card is [PetalRenderer.cardHeightPx] pixels tall. */
     val size: Int = 1024,
-    /** Samples per pixel side for anti-aliasing (`1..4`). */
+    /** Samples per pixel side (`1..4`). Narrow katakana use their own coverage grid. */
     val supersample: Int = 3,
     /** Colours. */
     val palette: PetalPalette = PetalPalette.DEFAULT,
@@ -94,6 +94,22 @@ class PetalRenderOptions @JvmOverloads constructor(
  * from a [PetalDrawList] as long as geometry, turns, glyphs and polarity match.
  */
 object PetalRenderer {
+    // Bound the cache to one width and palette. Only the immutable masks
+    // and colours are shared between render calls.
+    private class BandPlan(val width: Int, val palette: PetalPalette) {
+        val raster = PetalKanaRaster(width.toDouble(), 0.0, 0.0, palette)
+    }
+
+    @Volatile
+    private var plan: BandPlan? = null
+
+    private fun raster(size: Int, palette: PetalPalette): PetalKanaRaster? {
+        if (!PetalKanaRaster.supports(size.toDouble())) return null
+        val current = plan
+        if (current != null && current.width == size && current.palette == palette) return current.raster
+        return BandPlan(size, palette).also { plan = it }.raster
+    }
+
     /** Height in pixels of a card rendered [size] pixels wide: `size · 1668 / 1024`, rounded. */
     @JvmStatic
     fun cardHeightPx(size: Int): Int {
@@ -140,7 +156,21 @@ object PetalRenderer {
         val data = ByteArray(size * height * 3)
         val n = s * s
         val tile = DoubleArray(3)
+        val bands = if (top == 0.0) null else raster(size, palette)
+        val edge = top * size / PetalLayout.CANVAS
         for (py in 0 until height) {
+            // Keep square boundary rows at the original supersampling.
+            if (bands != null && (py + 1 <= edge || py >= edge + size)) {
+                if (palette.background != 0) {
+                    var at = py * size * 3
+                    repeat(size) {
+                        data[at++] = (palette.background ushr 16).toByte()
+                        data[at++] = (palette.background ushr 8).toByte()
+                        data[at++] = palette.background.toByte()
+                    }
+                }
+                continue
+            }
             for (px in 0 until size) {
                 var r = 0
                 var g = 0
@@ -165,6 +195,7 @@ object PetalRenderer {
                 data[at + 2] = ((b + n / 2) / n).toByte()
             }
         }
+        bands?.render(cells, size, data)
         return PetalRgb.wrap(size, height, data)
     }
 

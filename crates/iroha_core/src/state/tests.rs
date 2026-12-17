@@ -19867,7 +19867,7 @@ state_test! { sync space_directory_manifest_expiry_rebuilds_bindings_and_emits_e
         stx.world.uaid_dataspaces().get(&uaid).is_some(),
         "bindings should be populated while manifest is active"
     );
-    let_row! { expired_count = stx.world.expire_due_space_directory_manifests( 7, &stx.nexus.lane_config, stx.axt_current_slot(), ) };
+    let_row! { expired_count = stx.world.expire_due_space_directory_manifests( 7, stx.axt_current_slot(), ) };
     assert_eq!(expired_count, 1, "expected one manifest to expire");
     assert!(
         stx.world.uaid_dataspaces().get(&uaid).is_none(),
@@ -19894,7 +19894,7 @@ state_test! { sync space_directory_manifest_expiry_rebuilds_bindings_and_emits_e
     assert!(!stored.is_active());
     // Subsequent epochs should not emit duplicate events.
     stx.world.take_external_events();
-    let_row! { repeat_expired = stx.world.expire_due_space_directory_manifests( 10, &stx.nexus.lane_config, stx.axt_current_slot(), ) };
+    let_row! { repeat_expired = stx.world.expire_due_space_directory_manifests( 10, stx.axt_current_slot(), ) };
     assert_eq!(repeat_expired, 0);
     assert!(stx.world.take_external_events().is_empty());
 }
@@ -20110,7 +20110,7 @@ state_test! { sync axt_policy_map_rebuilds_from_space_directory_manifests
     assert_eq!(stx.axt_current_slot(), creation_time_ms);
     let_row! { stored = stx .world .axt_policies() .get(&dataspace) .expect("persisted policy") };
     assert_eq!(stored.manifest_root, expected_root);
-    let_row! { expired = stx.world.expire_due_space_directory_manifests( 1, &stx.nexus.lane_config, stx.axt_current_slot(), ) };
+    let_row! { expired = stx.world.expire_due_space_directory_manifests( 1, stx.axt_current_slot(), ) };
     assert_eq!(expired, 1);
     assert!(stx.world.axt_policies().get(&dataspace).is_none());
 }
