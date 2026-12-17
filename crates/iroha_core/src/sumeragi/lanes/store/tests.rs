@@ -89,6 +89,32 @@ fn read_only_frame_inspection_retains_original_funding_across_refusal() {
     assert_eq!(budget.reserved_bytes(), 0);
 }
 
+#[test]
+fn read_only_first_frame_requires_the_locked_file_even_for_identical_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (body, qc, source, budget, crypto) = fixture(1025);
+    let crypto: SharedCrypto = Arc::new(crypto);
+    let store = open(
+        dir.path(),
+        &source,
+        Arc::clone(&crypto),
+        &budget,
+        Arc::new(NoFaults),
+    );
+    store.append(&body, &qc).unwrap();
+    let path = store.dir.join(frame_name(1));
+    let copy = store.dir.join(frame_name(2));
+    fs::copy(&path, &copy).unwrap();
+    drop((store, body, qc));
+    let result = LaneFrameRead::open(&copy, 1, crypto, budget.clone(), schedule(&source));
+    assert!(
+        matches!(result, Err(ref error) if error.kind() == io::ErrorKind::InvalidData),
+        "frame one must be the file held by the original history lock"
+    );
+    File::open(path).unwrap().try_lock().unwrap();
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn read_only_first_frame_pins_the_verified_bytes_across_decode_refusal() {

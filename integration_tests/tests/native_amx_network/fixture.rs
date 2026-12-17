@@ -872,11 +872,11 @@ async fn restart_until<T, F>(
     height: u64,
     deadline: tokio::time::Instant,
     validators: usize,
-    startup: impl std::future::Future<Output = Result<T>>,
-    read: impl Fn(usize) -> F,
+    startup: impl std::future::Future<Output = Result<T>> + Send,
+    read: impl Fn(usize) -> F + Send + Sync,
 ) -> Result<()>
 where
-    F: std::future::Future<Output = Result<iroha_torii_shared::status::Status>>,
+    F: std::future::Future<Output = Result<iroha_torii_shared::status::Status>> + Send,
 {
     use eyre::WrapErr as _;
     use tokio::time::Instant;
@@ -921,7 +921,10 @@ where
 
 #[cfg(test)]
 mod restart_tests {
-    use std::{cell::Cell, future};
+    use std::{
+        future,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use iroha_torii_shared::status::Status;
     use tokio::time::{Instant, sleep};
@@ -931,7 +934,7 @@ mod restart_tests {
     #[tokio::test(start_paused = true)]
     async fn restart_checks_all_four_validators_concurrently_until_the_last_catches_up() {
         let barrier = tokio::sync::Barrier::new(4);
-        let calls = [const { Cell::new(0) }; 4];
+        let calls = [const { AtomicUsize::new(0) }; 4];
         let start = Instant::now();
         restart_until(
             0,
@@ -944,9 +947,9 @@ mod restart_tests {
                 let call = &calls[index];
                 async move {
                     barrier.wait().await;
-                    call.set(call.get() + 1);
+                    let previous = call.fetch_add(1, Ordering::Relaxed);
                     Ok(Status {
-                        blocks: if index == 3 && call.get() == 1 { 4 } else { 5 },
+                        blocks: if index == 3 && previous == 0 { 4 } else { 5 },
                         ..Status::default()
                     })
                 }
@@ -954,22 +957,23 @@ mod restart_tests {
         )
         .await
         .unwrap();
-        assert_eq!(calls.map(Cell::into_inner), [2; 4]);
+        assert_eq!(calls.map(AtomicUsize::into_inner), [2; 4]);
         assert_eq!(start.elapsed(), Duration::from_millis(200));
     }
 
     #[tokio::test(start_paused = true)]
     async fn restart_distinguishes_startup_timeout_from_incomplete_state_replay() {
         let deadline = Instant::now() + Duration::from_secs(1);
-        let error = restart_until(
+        let error = tokio::spawn(restart_until(
             0,
             5,
             deadline,
             4,
             future::pending::<Result<()>>(),
             |_| async { panic!("cannot poll State before startup") },
-        )
+        ))
         .await
+        .expect("restart task must complete without panicking")
         .unwrap_err();
         assert!(error.to_string().contains("during validator startup"));
         assert!(error.is::<tokio::time::error::Elapsed>());

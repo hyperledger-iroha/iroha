@@ -2441,6 +2441,11 @@ CORE_MUTATIONS = [
 
 
 
+    m("HC440", "Read-only lane source: accept a copy of the locked first frame",
+      ["sumeragi::lanes::store::tests::read_only_first_frame_requires_the_locked_file_even_for_identical_bytes"],
+      causes=(ExpectedFailure("frame one must be the file held by the original history lock",
+          "crates/iroha_core/src/sumeragi/lanes/store/tests.rs"),)),
+
     m("HC418", "Read-only lane source: discard a funded original on post-open NotFound",
       ["sumeragi::lanes::registry::tests::read_only_destruction_tests::read_only_post_open_not_found_retains_original_source"],
       causes=(ExpectedFailure("post-open NotFound must retain the original funded frame and authority without recapture",

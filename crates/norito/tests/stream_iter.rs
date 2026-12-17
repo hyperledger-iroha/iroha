@@ -1,4 +1,5 @@
 //! Streaming iterator regression coverage.
+use super::stream::stream_frames;
 use norito::core as norito_core;
 use norito::core::{DecodeFlagsGuard, WireLayout, header_flags};
 use norito::{
@@ -77,16 +78,14 @@ fn stream_map_iter_partial_then_finish() {
     }
     it.finish().unwrap();
     assert!(cnt == 1000);
-    // BTreeMap<u64,String> compressed streaming, consume fully via finish()
-    let mut bm: BTreeMap<u64, String> = BTreeMap::new();
-    for i in 0..5000u64 {
-        bm.insert(i * 3 + 1, format!("v-{i}"));
+    // With no entries consumed, finish must drain the stream and verify its CRC.
+    let bm: BTreeMap<_, _> = (0..5000u64)
+        .map(|i| (i * 3 + 1, format!("v-{i}")))
+        .collect();
+    for frame in stream_frames(&bm) {
+        let iter = StreamMapIter::<u64, String>::new_btree(Cursor::new(frame)).unwrap();
+        iter.finish().unwrap();
     }
-    let mut z = Vec::new();
-    serialize_into(&mut z, &bm, Compression::Zstd).unwrap();
-    let it2 = StreamMapIter::<u64, String>::new_btree(Cursor::new(z.clone())).unwrap();
-    // Don't consume any entries; just finish and verify CRC
-    it2.finish().unwrap();
 }
 #[test]
 fn stream_seq_iter_compact_len_roundtrip() {

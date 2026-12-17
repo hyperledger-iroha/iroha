@@ -423,6 +423,7 @@ fn open_elastic_lane(
             && record.merged_at > record.active_from
             && Some(record.merged_at) == applied.block_height
         {
+            super::require_merged_input(source, &record, hash)?;
             return Ok((record, hash));
         }
     }
@@ -493,7 +494,7 @@ fn late_peer_replays_retired_elastic_lane_after_same_number_recreation() -> Resu
         let peers = network.peers();
         let source = &peers[0];
         let returning = &peers[3];
-        rt.block_on(returning.shutdown());
+        rt.block_on(super::stop_lane_peer(returning))?;
         let (fixed_id, fixed_key) = fixed_lane_account();
         let (elastic_id, elastic_key) = elastic_lane_account();
         for account in [&fixed_id, &elastic_id] {
@@ -660,7 +661,7 @@ fn soak(
                 peer.id()
             );
             let stop_ms = now_ms();
-            rt.block_on(peer.shutdown());
+            rt.block_on(super::stop_lane_peer(peer))?;
             if let Some(boot) = boots.iter_mut().rev().find(|boot| boot.peer == victim) {
                 boot.end_ms = Some(stop_ms);
                 boot.ended = "stopped";
@@ -758,21 +759,22 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
     let fixed = source.client_for(&account, key.private_key().clone());
     let (account, key) = elastic_lane_account();
     let elastic = source.client_for(&account, key.private_key().clone());
-    let submit = |on_fixed: bool, sequence: u64| -> Result<u64> {
+    let submit = |on_fixed: bool, sequence: u64| -> Result<(u64, HashOf<SignedTransaction>)> {
         let client = if on_fixed { &fixed } else { &elastic };
         let hash = client.submit(
             Log::new(Level::INFO, format!("lane lifecycle {on_fixed} {sequence}")),
             FeePaymentIntent::authority(Vec::new(), None),
         )?;
-        client
+        let height = client
             .wait_for_transaction_applied_local(hash, Default::default())?
             .block_height
-            .ok_or_else(|| eyre!("missing applied height for {hash}"))
+            .ok_or_else(|| eyre!("missing applied height for {hash}"))?;
+        Ok((height, hash))
     };
     let restart = |peer: &NetworkPeer| -> Result<()> {
         let records = lane_records(peer)?;
         let height = min_committed_height(network)?;
-        rt.block_on(peer.shutdown());
+        rt.block_on(super::stop_lane_peer(peer))?;
         rt.block_on(super::restart_peer(network, peer))?;
         // No successor traffic may help this peer replay its original certified history.
         agree(network)?;
@@ -799,7 +801,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
         if records[&ELASTIC_LANE].closing.is_some() {
             break;
         }
-        height = submit(true, height)?;
+        (height, _) = submit(true, height)?;
         records = lane_records(source)?;
         ensure!(
             records
@@ -816,7 +818,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
     agree(network)?;
     restart(&peers[1]).wrap_err("restart while the original elastic lane is closing")?;
     while height < retirement {
-        let applied = submit(true, height)?;
+        let (applied, _) = submit(true, height)?;
         ensure!(applied == height + 1, "skipped a height during retirement");
         height = applied;
         let current = lane_records(source)?;
@@ -847,7 +849,8 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
     // become active and actually merge a certified block on all four validators.
     let mut replacement = None;
     for _ in 0..16 {
-        height = submit(false, height)?;
+        let (applied, hash) = submit(false, height)?;
+        height = applied;
         let current = lane_records(source)?;
         let Some(record) = current.get(&ELASTIC_LANE) else {
             ensure!(
@@ -871,9 +874,10 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
             continue;
         }
         ensure!(
-            record.merged_at > record.active_from && record.merged_at <= height,
-            "replacement inherited a frontier before activation"
+            record.merged_at > record.active_from && record.merged_at == height,
+            "replacement frontier does not match the new post-activation input"
         );
+        super::require_merged_input(source, record, hash)?;
         agree(network)?;
         restart(&peers[3]).wrap_err("restart after the replacement elastic lane merged")?;
         return Ok(object(vec![

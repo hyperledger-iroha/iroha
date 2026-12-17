@@ -268,6 +268,15 @@ impl RestoreFrame {
         }
         if let Some((directory, first)) = &history {
             directory.require_same_regular_file(super::frame_name(1), first)?;
+            // Only the locked descriptor can anchor frame one after EOF. A
+            // second open can select a different file even with identical bytes.
+            if height == 1
+                && let RecordState::Reading(artifact) = &read.state
+                && artifact.file_identity()? != iroha_fs::FileIdentity::of(first)?
+                && !cfg!(all(test, sumeragi_core_mutation = "HC440"))
+            {
+                return Err(invalid("lane frame one differs from its history lock"));
+            }
         } else if !matches!(read.state, RecordState::Absent) {
             return Err(invalid("lane frame has no pinned first frame"));
         }

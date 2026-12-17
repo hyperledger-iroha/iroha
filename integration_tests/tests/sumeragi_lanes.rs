@@ -120,6 +120,46 @@ fn start(name: &str) -> Result<Option<(SerializedNetwork, Runtime)>> {
     sandbox::start_network_blocking_or_skip(builder(), name)
 }
 
+/// Joining the harness alone cannot establish that this boot exited cleanly.
+async fn stop_lane_peer(peer: &NetworkPeer) -> Result<()> {
+    use eyre::{ensure, eyre};
+    use iroha_test_network::PeerLifecycleEvent;
+
+    let mut events = peer.events();
+    let pid = peer
+        .process_id()
+        .await
+        .filter(|_| peer.is_running())
+        .ok_or_else(|| eyre!("seat {} already stopped", peer.id()))?;
+    #[cfg(unix)]
+    let broker = peer.disposable_broker_shutdown_evidence().await?;
+    peer.shutdown().await;
+    #[cfg(unix)]
+    peer.verify_disposable_broker_shutdown(&broker, pid)?;
+
+    let mut exited = false;
+    loop {
+        use tokio::sync::broadcast::error::TryRecvError;
+        match events.try_recv() {
+            Ok(PeerLifecycleEvent::Terminated { status }) => {
+                ensure!(!exited && status.success(), "seat {pid} exit {status}");
+                exited = true;
+            }
+            Ok(PeerLifecycleEvent::ServerStarted | PeerLifecycleEvent::BlockApplied { .. }) => {}
+            Ok(PeerLifecycleEvent::Spawned | PeerLifecycleEvent::Killed) => {
+                bail!("seat {pid} was replaced or killed");
+            }
+            Err(TryRecvError::Lagged(_)) => bail!("seat {pid} lost lifecycle events"),
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
+    ensure!(
+        exited && !peer.is_running() && peer.process_id().await.is_none(),
+        "seat {pid} lacks a clean shutdown"
+    );
+    Ok(())
+}
+
 /// A live process without a ready server has not finished replay. Bound this
 /// wait with the network's startup deadline, without submitting recovery work.
 async fn restart_peer(network: &Network, peer: &NetworkPeer) -> Result<()> {
@@ -217,10 +257,72 @@ fn register_account_everywhere(network: &Network) -> Result<()> {
     wait_for_committed(network, height, Duration::from_secs(60))
 }
 
+/// A Global rescue can share a block with a merge that drops the same input.
+/// Check the actual trailing input and the certified range of this incarnation.
+fn require_merged_input(
+    peer: &NetworkPeer,
+    record: &iroha_data_model::sumeragi_lanes::SumeragiLaneRecord,
+    hash: iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
+) -> Result<()> {
+    use std::num::NonZeroU64;
+
+    use eyre::{ensure, eyre};
+    use iroha_data_model::{block::ExternalExecutionContext, transaction::TransactionEntrypoint};
+
+    let height = NonZeroU64::new(record.merged_at).ok_or_else(|| eyre!("no merge height"))?;
+    let reader =
+        iroha::blocking::AccountClient::from_client(peer.client().account_client().clone())?;
+    let mut stream = reader.blocks().subscribe(height)?;
+    let block = stream
+        .recv(Some(Duration::from_secs(60)))?
+        .ok_or_else(|| eyre!("missing merge carrier at {height}"))?;
+    stream.close()?;
+    ensure!(
+        block.header().height() == height
+            && record.dataspace == DataSpaceId::UNIVERSAL
+            && block
+                .lane_merge()
+                .is_some_and(|section| section.merges.iter().any(|range| {
+                    range.lane == record.lane
+                        && range.incarnation == record.incarnation
+                        && range.to == record.merged.height
+                        && range.tip_hash == record.merged.block_hash
+                        && range.tip_result == record.merged.result
+                })),
+        "merge carrier at {height} does not certify the observed frontier"
+    );
+    let mut found = false;
+    for (index, input) in block.network_entrypoints().enumerate() {
+        if !matches!(input, TransactionEntrypoint::External(tx) if tx.hash() == hash) {
+            continue;
+        }
+        let expected = ExternalExecutionContext::new(input.hash(), record.lane, record.dataspace);
+        ensure!(
+            !found
+                && block.network_entrypoint_count() - index <= block.merged_entrypoint_count()
+                && block
+                    .execution_context()
+                    .and_then(|ctx| ctx.external.get(index))
+                    == Some(&expected)
+                && block
+                    .network_output_at(u32::try_from(index)?)
+                    .is_some_and(|(_, output)| output.result.0.is_ok()),
+            "expected a single successful merged input at {height}"
+        );
+        found = true;
+    }
+    ensure!(
+        found,
+        "original input absent from merge carrier at {height}"
+    );
+    Ok(())
+}
+
 /// Submit a `Log` transaction (routed to lane 2) and wait until every peer merged a lane block
 /// beyond `merged`.
 fn log_through_the_lane(network: &Network, message: &str, merged: u64) -> Result<u64> {
-    running_peer(network)?.client().submit(
+    let source = running_peer(network)?;
+    let hash = source.client().submit(
         Log::new(Level::INFO, message.to_owned()),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
@@ -232,6 +334,7 @@ fn log_through_the_lane(network: &Network, message: &str, merged: u64) -> Result
             .map(|status| status.record.merged.height)
             .collect::<Vec<_>>();
         if frontiers.iter().all(|height| *height > merged) {
+            require_merged_input(source, &statuses[0].record, hash)?;
             return Ok(frontiers.into_iter().min().unwrap_or(merged));
         }
         if Instant::now() >= deadline {
@@ -261,7 +364,7 @@ fn a_fixed_lane_carries_transactions_over_p2p_across_a_restart() -> Result<()> {
         // instances resume, and the lane keeps carrying transactions.
         let height = committed_height(&network)?;
         for peer in network.peers() {
-            rt.block_on(peer.shutdown());
+            rt.block_on(stop_lane_peer(peer))?;
         }
         for peer in network.peers() {
             rt.block_on(restart_peer(&network, peer))?;

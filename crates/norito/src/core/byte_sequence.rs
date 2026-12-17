@@ -4,9 +4,8 @@ use super::*;
 
 /// Decode a byte element sequence into an already owned destination prefix.
 ///
-/// This uses the same advertised element framing as `ConstVec<u8>`, not
-/// `Vec<u8>`'s raw-byte specialization. V1 admits fixed or compact per-element
-/// length prefixes; reserved layout bits remain rejected. Returns the number of
+/// This follows `ConstVec<u8>` framing. Minor 0 uses fixed or compact
+/// per-element lengths and dense stores raw bytes. Returns the number of
 /// initialized bytes and exact source consumption. Trailing bytes are left for
 /// the caller's boundary policy. On error, destination contents are unspecified.
 /// Sequence, field, cumulative and nesting accounting remain active; neither
@@ -177,7 +176,8 @@ pub(super) fn decode_canonical_byte_array<const N: usize>(
 
 /// Decode a canonically framed one-byte element sequence without per-element field decoders.
 ///
-/// Returns `Ok(None)` without side effects unless the count header is followed by exactly
+/// Dense sequences use the raw byte decoder. In minor 0 this returns
+/// `Ok(None)` without side effects unless the count header is followed by exactly
 /// canonical `[len = 1][byte]` elements; the generic decoder then owns every rejection. For
 /// canonical input this performs the generic decoder's checks and budget charges in their
 /// original order: count admission, span planning storage, each element's field ceiling and
@@ -191,7 +191,7 @@ where
 {
     let flags = effective_decode_flags().unwrap_or_else(default_encode_flags);
     if is_dense_layout_code(flags) {
-        return decode_dense_byte_sequence::<T>(bytes).map(Some);
+        return decode_raw_byte_sequence::<T>(bytes).map(Some);
     }
     if validate_header_flags(flags).is_err() {
         return Ok(None);
@@ -243,26 +243,44 @@ where
         .map_err(|_| Error::LengthMismatch)
 }
 
-/// Decode a dense one-byte element sequence: its count, then its raw bytes.
-///
-/// The count, allocation and access accounting are those of the raw `Vec<u8>`
-/// decoder; dense byte sequences of every container share that layout.
-fn decode_dense_byte_sequence<'a, T>(bytes: &[u8]) -> Result<(Vec<T>, usize), Error>
+/// Decode the raw layout shared by `Vec<u8>` and dense byte sequences.
+pub(super) fn decode_raw_byte_sequence<'a, T>(bytes: &[u8]) -> Result<(Vec<T>, usize), Error>
 where
     T: DeserializePayload<'a>,
 {
-    let (len, offset) = read_seq_len_slice(bytes)?;
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let mut raw = try_decode_vec_with_capacity::<u8>(len)?;
+    let (slice, end) = take_prefixed_slice(bytes, 0, read_seq_len_slice)?;
+    let mut raw = try_decode_vec_with_capacity::<u8>(slice.len())?;
     raw.extend_from_slice(slice);
     let values = T::__norito_from_byte_elements(raw).map_err(|_| Error::LengthMismatch)?;
     record_slice_access(bytes, end);
     Ok((values, end))
+}
+
+/// Only `u8` implements the byte reconstruction hook. Scalar width alone
+/// would incorrectly select other one-byte types such as `bool` and `i8`.
+pub(super) fn is_dense_byte_sequence<'a, T: DeserializePayload<'a>>() -> bool {
+    dense_layout_active() && T::__norito_from_byte_elements(Vec::new()).is_ok()
+}
+
+/// Stream raw bytes into a collection whose count and storage have already
+/// been admitted, without creating a temporary vector or per-element spans.
+pub(super) fn visit_raw_bytes<'a, T: DeserializePayload<'a>>(
+    bytes: &[u8],
+    offset: usize,
+    count: usize,
+    mut on_value: impl FnMut(T) -> Result<(), Error>,
+) -> Result<usize, Error> {
+    let end = offset
+        .checked_add(count)
+        .ok_or_else(|| Error::LengthMismatch)?;
+    let raw = bytes
+        .get(offset..end)
+        .ok_or_else(|| Error::LengthMismatch)?;
+    record_slice_access(bytes, end);
+    for byte in raw.chunks_exact(1) {
+        on_value(T::__norito_scalar(byte)?)?;
+    }
+    Ok(end)
 }
 
 /// Visit every length-prefixed element span of a sequence with a known count.

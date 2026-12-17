@@ -8,9 +8,9 @@ where
 {
     /// Decode a canonical set directly into strictly ordered original-pool storage.
     ///
-    /// Preserve the owning set's logical tree and span charges, including their order.
-    /// The destination retains each element and its backing together. The enclosing
-    /// record must still authenticate the complete frame by streaming comparison.
+    /// Preserve the owning set's tree and sequence charges in order. Dense byte
+    /// sets borrow their raw bytes directly. Only individually framed elements
+    /// need span storage. The enclosing record still verifies the complete frame.
     ///
     /// # Errors
     /// Returns malformed framing, duplicate or reordered elements, original element
@@ -24,24 +24,33 @@ where
         V: std::borrow::Borrow<T>,
         E: From<iroha_allocation::ChargedBufferError>,
     {
+        enum Elements<'a> {
+            Raw(&'a [u8], usize),
+            Framed(ChargedElementSequence<'a>),
+        }
+
         self.with_payload(|bytes| {
-            let (count, _) = inspect_seq_len_slice(bytes)?;
-            validate_current_sequence_reservation(bytes, count)?;
+            let count = inspect_collection_count(bytes)?;
             reserve_decode_btree_allocation::<T, ()>(count)?;
-            let spans = ChargedElementSequence::try_from_payload(bytes, budget).map_err(
-                |error| match error {
-                    SequenceAdmissionError::Codec(error) => DecodeIntoError::Codec(error),
-                    SequenceAdmissionError::Allocation(error) => {
-                        DecodeIntoError::Destination(error.into())
-                    }
-                },
-            )?;
+            let elements = if byte_sequence::is_dense_byte_sequence::<T>() {
+                let (raw, used) = <&[u8] as DecodeFromSlice>::decode_from_slice(bytes)?;
+                Elements::Raw(raw, used)
+            } else {
+                let spans =
+                    ChargedElementSequence::try_from_payload(bytes, budget).map_err(|error| {
+                        match error {
+                            SequenceAdmissionError::Codec(error) => DecodeIntoError::Codec(error),
+                            SequenceAdmissionError::Allocation(error) => {
+                                DecodeIntoError::Destination(error.into())
+                            }
+                        }
+                    })?;
+                Elements::Framed(spans)
+            };
             let mut values = iroha_allocation::ChargedBuffer::<V>::new(count, budget)
                 .map_err(|error| DecodeIntoError::Destination(error.into()))?;
-            for span in spans.spans.as_slice() {
-                let element = span.get(bytes)?;
-                record_slice_access(element, span.len());
-                let value = decode(field_destination::canonical_field_from_slice(element))?;
+            let mut insert = |field| -> Result<(), DecodeIntoError<E>> {
+                let value = decode(field)?;
                 if values
                     .as_slice()
                     .last()
@@ -50,10 +59,25 @@ where
                     return Err(Error::LengthMismatch.into());
                 }
                 values.push_reserved(value);
-            }
-            if spans.used != bytes.len() {
-                return Err(Error::LengthMismatch.into());
-            }
+                Ok(())
+            };
+            let used = match elements {
+                Elements::Raw(raw, used) => {
+                    for byte in raw {
+                        insert(field_destination::raw_byte_element(byte))?;
+                    }
+                    used
+                }
+                Elements::Framed(spans) => {
+                    for span in spans.spans.as_slice() {
+                        let element = span.get(bytes)?;
+                        record_slice_access(element, span.len());
+                        insert(field_destination::canonical_field_from_slice(element))?;
+                    }
+                    spans.used
+                }
+            };
+            validate_decode_consumption(bytes, used)?;
             Ok(values)
         })
     }
@@ -105,8 +129,8 @@ impl PreparedElementSequence<'_, '_> {
 
     /// Visit canonical element fields using the same owning leaf relationship.
     ///
-    /// This is the generic element layout even for `u8`, as used by `ConstVec`;
-    /// `Vec<u8>`'s raw layout uses [`decode_raw_byte_sequence_into`]. Each caller
+    /// Spans always describe individually framed elements, including minor-0
+    /// `ConstVec<u8>`. Raw byte sequences use [`decode_raw_byte_sequence_into`]. Each caller
     /// uses [`CanonicalField::with_payload`] and prepared leaf/record storage.
     /// Nominal sequence storage remains charged to the active logical wire-work
     /// limits exactly as in the owning Vec decoder. This is not physical pool
@@ -424,7 +448,10 @@ pub fn inspect_element_sequence(bytes: &[u8]) -> Result<(usize, usize), Error> {
     Ok((count, used))
 }
 
-/// Plan an element sequence into initialized scratch using its sole scalar walker.
+/// Plan individually length-prefixed elements into initialized scratch.
+///
+/// This untyped planner always expects individual frames, even in dense layouts.
+/// Use [`decode_raw_byte_sequence_into`] for a dense byte sequence.
 ///
 /// This uses the same count admission, advertised flags, minimum framing check,
 /// logical span-storage charge, span order and complete-prefix consumption as
@@ -496,7 +523,7 @@ fn sccp_uid_ordered_set_preserves_tree_work_and_rejects_duplicate_or_reordered_m
     use iroha_allocation::{AllocationBudget, ChargedBufferError};
     let limits = DecodeLimits::new(1 << 20, 1 << 20, 1 << 20, 1 << 20, 64);
     let pool = AllocationBudget::new(1 << 20);
-    for flags in [0, header_flags::COMPACT_LEN] {
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
         let _flags = DecodeFlagsGuard::enter(flags);
         for items in [[1_u16, 2, 3], [1, 3, 2], [1, 1, 2]] {
             let mut bytes = Vec::new();
@@ -530,5 +557,55 @@ fn sccp_uid_ordered_set_preserves_tree_work_and_rejects_duplicate_or_reordered_m
             drop(value);
             assert_eq!(pool.reserved_bytes(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dense_ordered_byte_sets_match_owned_work_without_element_spans() {
+    use iroha_allocation::{AllocationBudget, ChargedBufferError};
+    let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+    // Only the set itself enters a field and only its values need pool storage.
+    let limits = DecodeLimits::new(3, 4, 3, 1 << 20, 1);
+    let pool = AllocationBudget::new(3);
+    for bytes in [&[0][..], &[3, 0, 1, 255]] {
+        let field = field_destination::canonical_field_from_slice::<BTreeSet<u8>>(bytes);
+        let (prepared, work) = with_decode_limits_measured(limits, || {
+            field.decode_ordered_set::<u8, ChargedBufferError>(&pool, |item| {
+                Ok(item.decode_owned()?)
+            })
+        });
+        let (owned, ordinary) =
+            with_decode_limits_measured(limits, || BTreeSet::<u8>::decode_from_slice(bytes));
+        assert_eq!(work, ordinary);
+        let prepared = prepared.unwrap();
+        assert!(prepared.as_slice().iter().eq(owned.unwrap().0.iter()));
+        assert_eq!(pool.reserved_bytes(), prepared.as_slice().len());
+    }
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn dense_ordered_byte_sets_require_strict_order_and_exact_consumption() {
+    use iroha_allocation::{AllocationBudget, ChargedBufferError};
+    let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+    let limits = DecodeLimits::new(3, 4, 3, 1 << 20, 1);
+    let pool = AllocationBudget::new(3);
+    let decode = |bytes: &[u8]| {
+        let field = field_destination::canonical_field_from_slice::<BTreeSet<u8>>(bytes);
+        with_decode_limits_scope(limits, || {
+            field.decode_ordered_set::<u8, ChargedBufferError>(&pool, |item| {
+                item.with_payload(|byte| Ok(u8::__norito_scalar(byte)?))
+            })
+        })
+    };
+    assert_eq!(decode(&[2, 1, 2]).unwrap().as_slice(), &[1, 2]);
+    for invalid in [&[2, 1, 1][..], &[2, 2, 1], &[2, 1], &[2, 1, 2, 3]] {
+        assert!(matches!(
+            decode(invalid),
+            Err(DecodeIntoError::Codec(Error::LengthMismatch))
+        ));
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

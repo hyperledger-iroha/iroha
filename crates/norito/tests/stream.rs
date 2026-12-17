@@ -1,3 +1,4 @@
+//! Streaming round trips and framing checks for supported compression modes.
 #![allow(clippy::manual_div_ceil)]
 use norito::{
     Compression, Error,
@@ -8,6 +9,21 @@ use norito::{
     stream_vec_fold_from_reader, stream_vecdeque_collect_from_reader,
 };
 use std::collections::{BTreeMap, HashMap};
+
+pub(super) fn stream_frames<T: NoritoSerialize>(value: &T) -> impl Iterator<Item = Vec<u8>> {
+    [
+        Compression::None,
+        #[cfg(feature = "compression")]
+        Compression::Zstd,
+    ]
+    .into_iter()
+    .map(move |compression| {
+        let mut frame = Vec::new();
+        serialize_into(&mut frame, value, compression).expect("encode stream");
+        frame
+    })
+}
+
 #[derive(
     Debug,
     PartialEq,
@@ -39,6 +55,7 @@ fn stream_large_payload_no_compression() {
     let decoded: BigData = deserialize_stream(buf.as_slice()).unwrap();
     assert_eq!(data, decoded);
 }
+#[cfg(feature = "compression")]
 #[test]
 fn stream_large_payload_zstd() {
     let data = BigData(vec![7; 5 * 1024 * 1024]);
@@ -60,19 +77,17 @@ fn stream_vec_fold_uncompressed() {
     assert_eq!(sum, expect);
 }
 #[test]
-fn stream_vec_collect_zstd() {
+fn stream_vec_collect_strings() {
     let data: Vec<String> = (0..2048).map(|i| format!("str-{}-{}", i, i * 17)).collect();
-    let mut buf = Vec::new();
-    serialize_into(&mut buf, &data, Compression::Zstd).unwrap();
-    let out: Vec<String> = stream_vec_collect_from_reader(buf.as_slice()).unwrap();
-    assert_eq!(out, data);
+    for frame in stream_frames(&data) {
+        let out: Vec<String> = stream_vec_collect_from_reader(frame.as_slice()).unwrap();
+        assert_eq!(out, data);
+    }
 }
 #[test]
 fn stream_vec_count_preflight_uses_authoritative_layout_and_cap() {
     let payload = vec![vec![1_u8; 7], vec![2_u8; 11], vec![3_u8; 13]];
-    for compression in [Compression::None, Compression::Zstd] {
-        let mut bytes = Vec::new();
-        serialize_into(&mut bytes, &payload, compression).expect("encode vector");
+    for bytes in stream_frames(&payload) {
         assert_eq!(
             inspect_stream_vec_len_bounded_from_reader::<_, Vec<u8>>(bytes.as_slice(), 3)
                 .expect("exact cap accepts vector"),
@@ -222,16 +237,13 @@ fn stream_vecdeque_collect_uncompressed() {
     assert_eq!(out, data);
 }
 #[test]
-fn stream_linkedlist_collect_zstd() {
+fn stream_linkedlist_collect() {
     use std::collections::LinkedList;
-    let mut data: LinkedList<i32> = LinkedList::new();
-    for i in 0..2048 {
-        data.push_back(i - 1024);
+    let data: LinkedList<i32> = (-1024..1024).collect();
+    for frame in stream_frames(&data) {
+        let out: LinkedList<i32> = stream_linkedlist_collect_from_reader(frame.as_slice()).unwrap();
+        assert!(out.iter().eq(data.iter()));
     }
-    let mut buf = Vec::new();
-    serialize_into(&mut buf, &data, Compression::Zstd).unwrap();
-    let out: LinkedList<i32> = stream_linkedlist_collect_from_reader(buf.as_slice()).unwrap();
-    assert!(out.iter().eq(data.iter()));
 }
 #[test]
 fn stream_sets_collect_uncompressed() {
@@ -255,40 +267,22 @@ fn stream_sets_collect_uncompressed() {
 }
 #[test]
 fn stream_maps_collect() {
-    // HashMap uncompressed
-    let mut hm: HashMap<String, u32> = HashMap::new();
-    for i in 0..512u32 {
-        hm.insert(format!("k-{}", i * 7), i * i + 1);
+    let hm: HashMap<_, _> = (0..512u32)
+        .map(|i| (format!("k-{}", i * 7), i * i + 1))
+        .collect();
+    for frame in stream_frames(&hm) {
+        let out =
+            norito::stream_hashmap_collect_from_reader::<_, String, u32>(frame.as_slice()).unwrap();
+        assert_eq!(hm, out);
     }
-    let mut buf = Vec::new();
-    serialize_into(&mut buf, &hm, Compression::None).unwrap();
-    let (len, compression) = {
-        let mut bytes = [0u8; 8];
-        bytes
-            .copy_from_slice(&buf[norito::core::Header::SIZE - 17..norito::core::Header::SIZE - 9]);
-        let comp = buf[norito::core::Header::SIZE - 18];
-        (u64::from_le_bytes(bytes), comp)
-    };
-    println!(
-        "hashmap hdr_len={} payload={} flags={} compression={}",
-        len,
-        buf.len() - norito::core::Header::SIZE,
-        buf[norito::core::Header::SIZE - 1],
-        compression
-    );
-    let out_hm =
-        norito::stream_hashmap_collect_from_reader::<_, String, u32>(buf.as_slice()).unwrap();
-    assert_eq!(hm, out_hm);
-    // BTreeMap compressed
-    let mut bm: BTreeMap<u64, String> = BTreeMap::new();
-    for i in 0..1024u64 {
-        bm.insert(i * 3 + 1, format!("v-{}", i * 11));
+    let bm: BTreeMap<_, _> = (0..1024u64)
+        .map(|i| (i * 3 + 1, format!("v-{}", i * 11)))
+        .collect();
+    for frame in stream_frames(&bm) {
+        let out = norito::stream_btreemap_collect_from_reader::<_, u64, String>(frame.as_slice())
+            .unwrap();
+        assert_eq!(bm, out);
     }
-    let mut buf2 = Vec::new();
-    serialize_into(&mut buf2, &bm, Compression::Zstd).unwrap();
-    let out_bm =
-        norito::stream_btreemap_collect_from_reader::<_, u64, String>(buf2.as_slice()).unwrap();
-    assert_eq!(bm, out_bm);
 }
 #[test]
 fn stream_vec_canonical_header_small_payload() {

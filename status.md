@@ -151,8 +151,9 @@ for the standalone daemon. The November findings in native escrow capture, the
 Parliament world pass and checkpoint capture did not recur. All 28 related
 tests passed on the completed Core test executable. Strict Clippy for the
 Core library and tests passed within budget with a warm cache and unchanged
-source. The combined consumer check and Core test build exceeded the budget
-while the source was changing.
+source. On clean `37206a7e8f`, the [combined consumer check](specs/compile_bloat_optimization_goals.md#active-local-build-goals)
+and warm Core test build met the 20-minute budget. Cold Core test compilation
+exceeded it. All five selected executor and IVM-host tests passed.
 Strict all-target validation on one frozen candidate remains open.
 The repaired Rust SDK client source
 passes its unit suite and strict lint. The [signed RS16 daemon runs](docs/validation/sumeragi_rs16_daemon/README.md)
@@ -349,9 +350,11 @@ It retains encrypted change keys after input consumption until an authenticated
 scan confirms the actual append order. The [N=3 local process harness](integration_tests/README.md)
 has repeatedly finalized spends of received outputs after restart and backup
 restore on fresh networks with anchored spends. Each spend followed an
-intervening payment on the same three pools. Intermittent availability
-transport failures under load and qualification of concurrent disjoint
-[same-pool spends](roadmap.md#ledger-consensus-and-configuration) remain open.
+intervening payment on the same three pools. A signed context read recovered
+from a typed capacity refusal within the original retry budget. The cause of
+earlier availability failures under load remains unresolved. Concurrent
+disjoint [same-pool spends](roadmap.md#ledger-consensus-and-configuration)
+still need qualification.
 See the [protocol](specs/private_settlement.md).
 
 The flattened derived indexes store one row per key/member, with separate
@@ -419,12 +422,12 @@ passed end to end. Its validator roll and final signing, and consumer decoder re
 open.
 
 The candidate retains release R’s [certified keyed State cutover](specs/runtime/taira_keyed_state_v1.md)
-and copied-store rehearsal. The local reconstruction of the Time and Ironwood
-predecessor and the kernel adoption successor differs from both reviewed
-selection IDs. Taira cutover qualification remains blocked on reconciling those
-identities against the authenticated selections. After the cutover,
-the [four-seat scoped-read schedule](specs/runtime/taira_read_scope_v1.md) selects
-`CanReadStateScope` after the keyed cutover. Each validator must attest before the
+and copied-store rehearsal. The local Time and Ironwood predecessor, kernel
+adoption and keyed profile match the [synthetic selection pins](specs/account_id_commitment.md).
+These fixtures confer no deployment authority. The
+[four-seat scoped-read schedule](specs/runtime/taira_read_scope_v1.md) requires
+its own certified predecessor and selects `CanReadStateScope` after the keyed
+cutover. Each validator must attest before the
 effective height. The genesis read operator can then grant the five documented scopes
 directly to BOI readers. BOI owns Linux artifact admission and the live window.
 The four seat signatures and the signed reader-grant transaction are outstanding.
@@ -443,6 +446,12 @@ require the explicitly approved OVH target.
 ## Build and release qualification
 
 Fresh combined Core, node, workspace and SDK qualification remains open.
+The [native bridge dependency check](crates/connect_norito_bridge/src/bridge_tail_tests.rs)
+rejects the direct `iroha` client dependency used by the
+[native payment workflow](crates/connect_norito_bridge/README.md#native-payments).
+The bridge and SDK owners need to reconcile payment session and recovery
+ownership with the client-free bridge requirement.
+
 The frozen layout checks reject the Stock replay field in
 `CommitGameCheckpointV1` and the stored `world.game_sessions` value.
 The values of `world.public_lane_stake_shares` and
@@ -481,8 +490,8 @@ fixture and arithmetic candidate. All 5,005 affected native tests pass: 35 artif
 admission, 4,633 data-model, two allocation-observer and 335 Primitives controls.
 The original harness failure from 17 standard `should panic` annotations remains
 retained; independent reconciliation verifies the exact actual native events.
-Strict workspace Clippy passed on the recorded upstream candidate. Merged-source
-lint qualification remains open. Native validation of the
+The merged workspace passed strict all-target Clippy, formatting and a warm
+locked build after the native bridge and test harness repairs. Native validation of the
 visibility, projection and receipt-method repairs remains required. These component
 results do not qualify the integrated release. Exact evidence and remaining criteria are in the
 [ZK goals](specs/zk_first_release_goals.md).

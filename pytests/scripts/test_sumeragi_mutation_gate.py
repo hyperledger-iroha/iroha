@@ -11273,6 +11273,18 @@ def test_read_only_lane_authority_destruction_mutation_retains_native_owners():
 
 
 
+def test_hc440_requires_the_first_frame_descriptor_to_match_the_lock():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC440"]
+    name = "read_only_first_frame_requires_the_locked_file_even_for_identical_bytes"
+    cause = "frame one must be the file held by the original history lock"
+    source = "crates/iroha_core/src/sumeragi/lanes/store/tests.rs"
+    assert rule.tests == (f"sumeragi::lanes::store::tests::{name}",)
+    assert rule.causes == (gate.ExpectedFailure(cause, source),)
+    assert not rule.scenarios and gate.has_switch("HC440", core=True)
+    assert cause in named_rust_function((ROOT / source).read_text(), name)
+    assert name in (ROOT / "specs/sumeragi.md").read_text()
+
+
 def test_hc418_preserves_exact_original_owner_control():
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC418"]
     assert rule.tests == ("sumeragi::lanes::registry::tests::read_only_destruction_tests::read_only_post_open_not_found_retains_original_source",)

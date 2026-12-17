@@ -943,7 +943,7 @@ mod tests {
     fn keyed_restore_rechecks_retained_prefix_and_successor_after_decode() {
         use std::num::NonZeroUsize;
 
-        for damaged in [2, 3, 4] {
+        for damaged in 1..=4 {
             let mut world = World::new();
             runtime::keyed_state::install_for_test(&mut world);
             let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1000)).unwrap();

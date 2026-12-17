@@ -2330,7 +2330,7 @@ fn read_len_readers_honor_compact_flags() {
         assert_eq!(len_slice, 3);
         assert_eq!(hdr_slice, 1, "varint header should consume one byte");
     }
-    // Sequence headers are fixed-width in v1.
+    // Both minor-0 layouts have fixed-width sequence counts.
     let mut seq_fixed = Vec::new();
     seq_fixed.extend_from_slice(&3u64.to_le_bytes());
     seq_fixed.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
@@ -2341,8 +2341,9 @@ fn read_len_readers_honor_compact_flags() {
         assert_eq!(seq_len_slice, 3);
         assert_eq!(seq_hdr_slice, 8);
         let _seq_payload = PayloadCtxGuard::enter(&seq_fixed);
+        let slice = payload_slice(Archived::<()>::start_of(&seq_fixed)).expect("sequence payload");
         let (seq_len_marker, seq_hdr_marker) =
-            read_seq_len_at(Archived::<()>::start_of(&seq_fixed)).expect("sequence len marker");
+            read_seq_len_slice(slice).expect("sequence len marker");
         assert_eq!(seq_len_marker, 3);
         assert_eq!(seq_hdr_marker, 8);
     }
@@ -2590,7 +2591,7 @@ fn tuple_serialization_preserves_explicit_flags_in_nested_containers() {
         reset_decode_state();
         let (tuple_payload, expected_payload) = {
             let _guard = DecodeFlagsGuard::enter(flags);
-            assert_eq!(tuple_serialization_flags(), flags);
+            assert_eq!(effective_layout_flags(), flags);
 
             let first = serialize(&value.0);
             let second = serialize(&value.1);
@@ -2621,78 +2622,118 @@ fn tuple_serialization_preserves_explicit_flags_in_nested_containers() {
     }
     reset_decode_state();
 }
-#[test]
-fn string_and_result_lengths_match_compact_payloads() {
-    use std::{borrow::Cow, rc::Rc, sync::Arc};
-    let _guard = DecodeFlagsGuard::enter(header_flags::COMPACT_LEN);
-    let value = String::from("ok");
-    let mut string_bytes = Vec::new();
-    serialize_to_buffer(&value, &mut string_bytes).expect("serialize string");
-    assert_eq!(string_bytes, [2, b'o', b'k']);
-    assert_eq!(value.encoded_len_hint(), Some(string_bytes.len()));
-    assert_eq!(value.encoded_len_exact(), Some(string_bytes.len()));
-    let borrowed = "ok";
-    let mut borrowed_bytes = Vec::new();
-    serialize_to_buffer(&borrowed, &mut borrowed_bytes).expect("serialize &str");
-    assert_eq!(borrowed_bytes, string_bytes);
-    assert_eq!(borrowed.encoded_len_hint(), Some(borrowed_bytes.len()));
-    assert_eq!(borrowed.encoded_len_exact(), Some(borrowed_bytes.len()));
-    let cow: Cow<'_, str> = Cow::Borrowed("ok");
-    let mut cow_bytes = Vec::new();
-    serialize_to_buffer(&cow, &mut cow_bytes).expect("serialize cow str");
-    assert_eq!(cow_bytes, string_bytes);
-    assert_eq!(cow.encoded_len_hint(), Some(cow_bytes.len()));
-    assert_eq!(cow.encoded_len_exact(), Some(cow_bytes.len()));
-    let boxed_str = String::from("ok").into_boxed_str();
-    let mut boxed_str_bytes = Vec::new();
-    serialize_to_buffer(&boxed_str, &mut boxed_str_bytes).expect("serialize box str");
-    assert_eq!(boxed_str_bytes, string_bytes);
-    assert_eq!(boxed_str.encoded_len_hint(), Some(boxed_str_bytes.len()));
-    assert_eq!(boxed_str.encoded_len_exact(), Some(boxed_str_bytes.len()));
-    let boxed = Box::new(String::from("ok"));
-    let mut boxed_bytes = Vec::new();
-    serialize_to_buffer(&boxed, &mut boxed_bytes).expect("serialize boxed string");
-    assert_eq!(boxed_bytes, [3, 2, b'o', b'k']);
-    assert_eq!(boxed.encoded_len_hint(), Some(boxed_bytes.len()));
-    assert_eq!(boxed.encoded_len_exact(), Some(boxed_bytes.len()));
-    let rc = Rc::new(String::from("ok"));
-    let mut rc_bytes = Vec::new();
-    serialize_to_buffer(&rc, &mut rc_bytes).expect("serialize rc string");
-    assert_eq!(rc_bytes, boxed_bytes);
-    assert_eq!(rc.encoded_len_hint(), Some(rc_bytes.len()));
-    assert_eq!(rc.encoded_len_exact(), Some(rc_bytes.len()));
-    let arc = Arc::new(String::from("ok"));
-    let mut arc_bytes = Vec::new();
-    serialize_to_buffer(&arc, &mut arc_bytes).expect("serialize arc string");
-    assert_eq!(arc_bytes, boxed_bytes);
-    assert_eq!(arc.encoded_len_hint(), Some(arc_bytes.len()));
-    assert_eq!(arc.encoded_len_exact(), Some(arc_bytes.len()));
-    let some = Some(String::from("ok"));
-    let mut some_bytes = Vec::new();
-    serialize_to_buffer(&some, &mut some_bytes).expect("serialize option some");
-    assert_eq!(some_bytes, [1, 3, 2, b'o', b'k']);
-    assert_eq!(some.encoded_len_hint(), Some(some_bytes.len()));
-    assert_eq!(some.encoded_len_exact(), Some(some_bytes.len()));
-    let none: Option<String> = None;
-    let mut none_bytes = Vec::new();
-    serialize_to_buffer(&none, &mut none_bytes).expect("serialize option none");
-    assert_eq!(none_bytes, [0]);
-    assert_eq!(none.encoded_len_hint(), Some(none_bytes.len()));
-    assert_eq!(none.encoded_len_exact(), Some(none_bytes.len()));
-    let ok: Result<String, String> = Ok(value);
-    let mut ok_bytes = Vec::new();
-    serialize_to_buffer(&ok, &mut ok_bytes).expect("serialize result ok");
-    assert_eq!(ok_bytes, [0, 3, 2, b'o', b'k']);
-    assert_eq!(ok.encoded_len_hint(), Some(ok_bytes.len()));
-    assert_eq!(ok.encoded_len_exact(), Some(ok_bytes.len()));
-    let err: Result<String, String> = Err(String::from("no"));
-    let mut err_bytes = Vec::new();
-    serialize_to_buffer(&err, &mut err_bytes).expect("serialize result err");
-    assert_eq!(err_bytes, [1, 3, 2, b'n', b'o']);
-    assert_eq!(err.encoded_len_hint(), Some(err_bytes.len()));
-    assert_eq!(err.encoded_len_exact(), Some(err_bytes.len()));
-    reset_decode_state();
+// These fixtures fit in one varint byte. Construct the expected payloads
+// independently of the serializer and its length helpers.
+fn short_field(layout: WireLayout, body: &[u8]) -> Vec<u8> {
+    assert!(body.len() < 128);
+    let mut bytes = match layout {
+        WireLayout::Fixed => (body.len() as u64).to_le_bytes().to_vec(),
+        WireLayout::Compact | WireLayout::Dense => vec![body.len() as u8],
+    };
+    bytes.extend_from_slice(body);
+    bytes
 }
+
+#[track_caller]
+fn assert_payload_lengths(value: &dyn SerializePayload, expected: &[u8]) {
+    let mut bytes = Vec::new();
+    serialize_to_buffer(value, &mut bytes).unwrap();
+    assert_eq!(bytes, expected);
+    assert_eq!(value.encoded_len_hint(), Some(bytes.len()));
+    assert_eq!(value.encoded_len_exact(), Some(bytes.len()));
+}
+
+#[test]
+fn string_and_result_lengths_match_all_layouts() {
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let text = short_field(layout, b"ok");
+        assert_payload_lengths(&String::from("ok"), &text);
+        assert_payload_lengths(&"ok", &text);
+        assert_payload_lengths(&Cow::Borrowed("ok"), &text);
+        assert_payload_lengths(&Cow::<str>::Owned(String::from("ok")), &text);
+        assert_payload_lengths(&Box::<str>::from("ok"), &text);
+
+        // Box<str> is the string itself. Box<String>, Rc and Arc frame a child.
+        let child = short_field(layout, &text);
+        assert_payload_lengths(&Box::new(String::from("ok")), &child);
+        assert_payload_lengths(&Rc::new(String::from("ok")), &child);
+        assert_payload_lengths(&Arc::new(String::from("ok")), &child);
+
+        let tagged = |tag, body: &[u8]| [&[tag][..], body].concat();
+        let error = short_field(layout, &short_field(layout, b"no"));
+        assert_payload_lengths(&Some(String::from("ok")), &tagged(1, &child));
+        assert_payload_lengths(&None::<String>, &[0]);
+        assert_payload_lengths(&Ok::<_, String>(String::from("ok")), &tagged(0, &child));
+        assert_payload_lengths(&Err::<String, _>(String::from("no")), &tagged(1, &error));
+    }
+}
+
+#[test]
+fn cell_lengths_follow_the_current_payload_and_layout() {
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let number = Cell::new(None::<u32>);
+        assert_payload_lengths(&number, &[0]);
+        number.set(Some(42));
+        let mut expected = vec![1];
+        expected.extend(short_field(layout, &42_u32.to_le_bytes()));
+        assert_payload_lengths(&number, &expected);
+
+        let text = Cell::new("");
+        assert_payload_lengths(&text, &short_field(layout, b""));
+        text.set("雪");
+        assert_payload_lengths(&text, &short_field(layout, "雪".as_bytes()));
+    }
+}
+
+#[test]
+fn cell_preserves_unknown_payload_lengths() {
+    #[derive(Clone, Copy)]
+    struct Unhinted(u32);
+    impl SerializePayload for Unhinted {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            self.0.serialize(writer)
+        }
+    }
+
+    let cell = Cell::new(Unhinted(42));
+    assert_eq!(cell.encoded_len_hint(), None);
+    assert_eq!(cell.encoded_len_exact(), None);
+}
+
+#[test]
+fn archived_cow_borrows_text_and_preserves_typed_errors() {
+    fn decode(bytes: &[u8]) -> Result<Cow<'_, str>, Error> {
+        with_payload_ctx(bytes, || Cow::try_deserialize(Archived::start_of(bytes)))
+    }
+
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let bytes = short_field(layout, "雪".as_bytes());
+        let value = decode(&bytes).unwrap();
+        assert!(matches!(value, Cow::Borrowed("雪")));
+        assert_eq!(value.as_ptr(), bytes[bytes.len() - "雪".len()..].as_ptr());
+
+        assert!(matches!(
+            decode(&bytes[..bytes.len() - 1]),
+            Err(Error::LengthMismatch)
+        ));
+        assert!(matches!(
+            decode(&short_field(layout, &[0xff])),
+            Err(Error::InvalidUtf8)
+        ));
+        let limits = DecodeLimits::new(8, 2, 8, 8, 8);
+        assert!(matches!(
+            with_decode_limits(limits, || decode(&bytes)),
+            Err(Error::FieldLengthExceeded {
+                length: 3,
+                limit: 2
+            })
+        ));
+    }
+}
+
 #[test]
 fn float_roundtrip() {
     let f32_val: f32 = 3.5;
@@ -3312,13 +3353,13 @@ fn encode_seq_payloads_counts_and_keeps_layout() {
     }
 }
 #[test]
-fn encode_slice_payloads_matches_length_prefixed_layout() {
+fn write_element_slice_matches_length_prefixed_layout() {
     let items = [0x0102_u16, 0x0304_u16, 0x0506_u16];
     for flags in [0, header_flags::COMPACT_LEN] {
         let _guard = DecodeFlagsGuard::enter(flags);
         let mut out = Vec::new();
         let mut encoder = Encoder::for_buffer(&mut out);
-        encode_slice_payloads(&mut encoder, &items).expect("encode length-prefixed slice");
+        write_element_slice(&mut encoder, &items).expect("encode length-prefixed slice");
         let mut expected = 3_u64.to_le_bytes().to_vec();
         for item in items {
             write_len_to_vec_with_flags(&mut expected, 2, flags);

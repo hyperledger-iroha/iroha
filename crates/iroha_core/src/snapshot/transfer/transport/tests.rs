@@ -136,7 +136,10 @@ fn portable_transfer_replays_a_fresh_stopped_received_store_on_a_strict_copy() {
         kura::{BlockCount, Kura},
         snapshot::{TryReadError, canonical_state_snapshot_hash, try_read_snapshot_with_limits},
         state::{State, StateReadOnly as _},
-        sumeragi::{certified_chain::CertifiedChain, node::replay_check},
+        sumeragi::{
+            certified_chain::CertifiedChain,
+            node::{NodeError, replay_check},
+        },
     };
     run(|| {
         let fixture = crate::snapshot::tests::transferred_checkpoint_fixture();
@@ -256,23 +259,39 @@ fn portable_transfer_replays_a_fresh_stopped_received_store_on_a_strict_copy() {
             restore(substitute.public_key()),
             Err(TryReadError::NotFound)
         ));
-        let mut restored = restore(&snapshot_key).unwrap();
-        restored.set_gov(gov);
-        restored.set_pipeline(pipeline);
-        assert!(restored.authenticate_restored_keyed_state().unwrap());
-        assert_eq!(restored.latest_block_hash_fast(), Some(received.block_hash));
-        let restored: Arc<State> = Arc::from(restored);
+        let read_claim = || -> Arc<State> {
+            let mut restored = restore(&snapshot_key).unwrap();
+            restored.set_gov(gov.clone());
+            restored.set_pipeline(pipeline.clone());
+            assert_eq!(restored.latest_block_hash_fast(), Some(received.block_hash));
+            Arc::from(restored)
+        };
+        let inputs = |state| replay_check::ReplayCheckInputs {
+            state,
+            source_lanes: copy.store_root().join("lanes"),
+            genesis_account: genesis_account.clone(),
+            consensus_mode,
+        };
+        // A separate inspection can authenticate this checkpoint, but its
+        // published State cannot stand in for a fresh snapshot on another run.
+        let inspected = read_claim();
+        assert!(inspected.authenticate_restored_keyed_state().unwrap());
+        assert!(matches!(
+            replay_check::check_replay(inputs(inspected), &mut |_, _| {
+                panic!("a consumed claim must not start successor replay")
+            }),
+            Err(replay_check::ReplayCheckError::Start(error))
+                if matches!(error.as_ref(), NodeError::Input(reason)
+                    if reason.contains("fresh authenticated snapshot claim"))
+        ));
+        // As in the stopped daemon, let preparation authenticate the claim itself.
+        let restored = read_claim();
         let mut progress = Vec::new();
-        let report = replay_check::check_replay(
-            replay_check::ReplayCheckInputs {
-                state: Arc::clone(&restored),
-                source_lanes: copy.store_root().join("lanes"),
-                genesis_account,
-                consensus_mode,
-            },
-            &mut |height, tip| progress.push((height, tip)),
-        )
-        .unwrap();
+        let report =
+            replay_check::check_replay(inputs(Arc::clone(&restored)), &mut |height, tip| {
+                progress.push((height, tip))
+            })
+            .unwrap();
         assert_eq!(report.start, replay_check::ReplayCheckStart::Snapshot(2));
         assert_eq!(report.outcome, replay_check::ReplayCheckOutcome::Matched);
         assert_eq!(report.replayed_to, 3);

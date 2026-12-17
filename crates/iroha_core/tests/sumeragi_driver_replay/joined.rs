@@ -32,6 +32,92 @@ use iroha_sumeragi::{
 };
 use parking_lot::Mutex;
 
+/// Exercise both first-signing owners on the same funded body before the
+/// proxy receives any Commit votes. Neither request has a certificate exemption.
+pub(super) fn sign_and_execute(
+    chain: &mut CertifiedTestChain,
+    body: &AvailableBody,
+    admission: &iroha_sumeragi::proposal_admission::ProposalAdmission,
+) -> (Hash32, Hash32) {
+    use iroha_core::sumeragi::driver::exec::{ExecDone, ExecOp};
+    use iroha_sumeragi::{
+        api::ExecOutcome,
+        crypto::SigningError,
+        message::Proposal,
+        preimage::att_digest,
+        testing::{prepare_signing_request, proposal_signing_request},
+    };
+
+    let h = body.header();
+    assert_eq!((h.height, h.origin_view), (chain.height() + 1, 0));
+    let committee = &body.source().config().committee;
+    let signer = fixture_keys()
+        .iter()
+        .map(|key| KeyPairSigner::new(key).unwrap())
+        .find(|signer| Some(signer.public_key()) == committee.get(h.proposer))
+        .unwrap();
+    let crypto = committee_crypto();
+    let verifier = Verifier::new(&crypto, &h.instance, &h.epoch, committee);
+    let block_hash = body.hash(&crypto);
+    // The first view above genesis carries neither a timeout nor a parent QC.
+    let digest = att_digest(&crypto, None, None);
+    let request = proposal_signing_request(body, block_hash, h.origin_view, digest, false);
+    let proposal = Proposal {
+        instance: h.instance,
+        height: h.height,
+        view: h.origin_view,
+        header: h.clone(),
+        justify: None,
+        parent_qc: None,
+        sig: signer.sign_proposal(&request, admission).unwrap(),
+    };
+    assert_eq!(
+        verifier
+            .verify_proposal_signature(h.proposer, &proposal)
+            .unwrap(),
+        (block_hash, digest)
+    );
+    let ExecDone::Executed(Ok(Some(ExecOutcome::Valid { result, admission }))) = chain
+        .replay_worker(ExecOp::Execute {
+            block: Arc::new(body.clone()),
+            block_hash,
+            certified: false,
+        })
+    else {
+        panic!("original proposal must execute before Prepare")
+    };
+    let prepare = |value| {
+        prepare_signing_request(
+            h.instance,
+            h.epoch,
+            h.height,
+            h.origin_view,
+            block_hash,
+            value,
+            false,
+        )
+    };
+    let mut changed = result;
+    changed.0[0] ^= 1;
+    assert!(matches!(
+        signer.sign_prepare(&prepare(changed), &admission),
+        Err(SigningError::InvalidInput)
+    ));
+    let vote = Vote {
+        kind: VoteKind::Prepare,
+        instance: h.instance,
+        epoch: h.epoch,
+        height: h.height,
+        view: h.origin_view,
+        block_hash,
+        result,
+        signer: h.proposer,
+        sig: signer.sign_prepare(&prepare(result), &admission).unwrap(),
+    };
+    verifier.verify_vote(&vote).unwrap();
+    (block_hash, result)
+}
+
 fn committee_crypto() -> BlsCrypto {
     let crypto = BlsCrypto::new();
     crypto

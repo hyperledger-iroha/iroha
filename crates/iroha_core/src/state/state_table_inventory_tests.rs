@@ -1152,14 +1152,8 @@ const ROOTS: &[Root] = &[
                 "crates/iroha_core/src/fastpq/mod.rs",
                 "const PERMISSION_TABLE_ROOT_DOMAIN: &[u8] = b\"fastpq:v1:permission-table:blake2b-256\";",
             ),
-            (
-                "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs",
-                "|| block.world.roles.iter(),",
-            ),
-            (
-                "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs",
-                "perm_root: permission_root,",
-            ),
+            (FINALIZED_SOURCE, "|| block.world.roles.iter(),"),
+            (FINALIZED_SOURCE, "perm_root: self.permission_root,"),
             (
                 "crates/iroha_core/src/state.rs",
                 ".then(|| crate::fastpq::permission_table_root(state.world.roles.iter()));",
@@ -3668,9 +3662,9 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/state.rs",
-                "let witness = state.retain_quantity_source_witness(witness)?;",
+                "|| state.retain_quantity_source_witness(witness),",
             ),
-            (FINALIZED_SOURCE, "perm_root: permission_root,"),
+            (FINALIZED_SOURCE, "perm_root: self.permission_root,"),
         ],
     },
     WitnessFamily {

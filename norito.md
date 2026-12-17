@@ -346,9 +346,11 @@ Payload rules (anything not listed follows the current layout):
    covers fields, sequence elements, strings, blobs and map keys and values.
 2. Every sequence, map and set count is a varint in the same form. The current layout
    writes a fixed little-endian `u64`.
-3. Byte sequences are `[count][raw bytes]`: `Vec<u8>`, `&[u8]`, `ConstVec<u8>` and
-   every other element sequence of `u8`. `SmallVec`, which no transaction or block
-   type uses, keeps per-element framing with varint count and prefixes.
+3. Byte sequences use `[count][raw bytes]`. This includes `Vec<u8>`, `&[u8]`,
+   `ConstVec<u8>`, deques, linked lists, sets and heaps of `u8`. Sets and heaps
+   retain canonical sort order. Repeated bytes in a heap have no extra framing.
+   `SmallVec`, which no transaction or block type uses, keeps per-element framing
+   with varint count and prefixes.
 4. A fixed `[u8; N]` is exactly `N` raw bytes wherever it appears: an `Option`
    payload, a sequence element, a tuple member or a map key. A record field keeps its
    own field prefix. Dense has no per-byte `[len = 1][byte]` framing for arrays or
@@ -376,12 +378,11 @@ frame never decodes as the current layout.
 
 ## Length Prefixes
 
-Norito uses length prefixes in multiple places, with explicit flags deciding the
-encoding:
+The advertised layout determines every length prefix.
 
-- Per-value prefixes (fields, elements, strings, blobs) use `COMPACT_LEN`.
-  - If set: unsigned varint (7-bit continuation).
-  - If not set: fixed 8-byte little-endian u64.
+- In minor 0, `COMPACT_LEN` selects unsigned varints for fields, elements,
+  strings and blobs. With the flag clear, prefixes use 8-byte little-endian
+  `u64` values. Dense always uses shortest-form varints.
 - Sequence length headers are fixed 8-byte little-endian u64 in minor-0 layouts and
   shortest-form varints in the dense layout.
 - The first-release standalone election finalization instruction, retained
@@ -389,12 +390,12 @@ encoding:
   each option weight as canonical `u128`. Proof public-input limbs are 32-byte
   little-endian values whose upper 16 bytes must be zero; no `u64` tally layout
   or fallback decoder is admitted.
-- `Vec<u8>` is encoded as a fixed-size sequence: `[len_u64][raw-bytes]` (no per-element
-  length prefixes). Borrowed `&[u8]` payloads use the same layout and stream without
-  copying their backing bytes; their slice decoder also requires the fixed count.
-  Decoders reject per-element length-prefixed byte vectors.
-- Every other sequence element is `[len][payload]`, with `len` encoded per
-  `COMPACT_LEN`.
+- `Vec<u8>` and borrowed `&[u8]` use `[count][raw bytes]` in all layouts.
+  Borrowed slices stream without copying their backing bytes.
+- Other sequences use `[len][payload]` for each element, except for the
+  [dense byte sequences](#dense-layout-header-minor-1) described above.
+  `SmallVec` always frames its elements, with fixed-width prefixes in both
+  minor-0 layouts and varints in dense.
 
 Encoders never trust a declared length and never retain a second copy of the
 encoded payload. How a length-delimited field obtains its length depends on the
@@ -507,8 +508,8 @@ frozen layout; snapshots and reads use constant-size counters. It includes the
 sequence count and element prefixes, and rejects overflow.
 This is an observation of the supplied elements, not a serializer or a promise
 about later bytes: callers must preserve their values and serialization behavior.
-The raw `Vec<u8>` specialization is a different layout and is excluded. Existing
-writers retain their checked count/write behavior and all v1 bytes are unchanged.
+This counter excludes raw byte sequences, including `Vec<u8>` in every layout
+and `ConstVec<u8>` in dense.
 
 Embedded instruction frames retain the counting destination through a
 codec-owned prefix writer. A size-only pass measures the concrete payload and
@@ -523,8 +524,7 @@ length, checksum, and finalized flags across two passes. The prefix runs in the
 enclosing layout context and receives the frame's destination; it is
 higher-ranked over that destination's lifetime. A prefix must append to the
 supplied destination. An incompatible destination or invalid frame extent
-fails with `NonCanonicalEncoding`. `ConstVec` retains individually framed byte elements; `SmallVec`
-retains fixed-width element length prefixes.
+fails with `NonCanonicalEncoding`.
 
 Buffered frame encoders compute the payload CRC64 once over the finished bytes;
 streaming frame writers batch small serializer writes before each checksum
@@ -975,7 +975,9 @@ scratch archived decoder or a limit override.
 Prepared sequence destinations supply initialized `SequenceSpan` scratch and
 initialized output storage. The existing scalar sequence walker validates the
 complete span plan before any element callback, preserving late-framing error
-precedence. Raw `Vec<u8>` and element-framed `ConstVec<u8>` retain distinct layouts.
+precedence. In minor 0, `ConstVec<u8>` frames each byte and `Vec<u8>` stores
+raw bytes. In dense, both use raw bytes. Prepared dense `BTreeSet<u8>` decoding
+checks strict byte order directly without allocating element spans.
 Logical sequence/storage limits still apply; they do not fund physical backing.
 Callers must admit every buffer and crypto leaf before the operation, validate
 intrinsic type/length bounds separately from local bank geometry, retain input
@@ -1921,17 +1923,21 @@ contract does not change key spellings, decoding, or the map wire layout.
 
 ## Heap Encoding
 
-`BinaryHeap<T>` uses the ordinary element-sequence layout: a fixed-width
-little-endian u64 count followed by each element's active-layout length prefix
-and payload. Elements appear in ascending `Ord` order. Within an equal-`Ord`
+`BinaryHeap<T>` uses the ordinary element-sequence layout. Minor 0 writes a
+fixed-width little-endian `u64` count. Dense writes a shortest-form varint
+count. Each element has a length prefix except in a dense `BinaryHeap<u8>`,
+which stores one raw byte per element, including repetitions.
+
+Elements appear in ascending `Ord` order. Within an equal-`Ord`
 group, their active-layout payload bytes appear in lexicographic order.
 Equality under `Ord` does not imply identical payloads; the encoded order must
 therefore be independent of heap backing, insertion history and reconstruction.
 Equal payloads retain every element and its multiplicity.
 
 The encoder admits the sorted-reference array through the original cumulative
-codec context before allocation. Uniquely ordered heaps use only that array.
-Tied groups additionally admit an exact three-usize metadata entry for every
+codec context before allocation. Uniquely ordered heaps and dense byte heaps
+use only that array, since equal bytes always have identical payloads.
+Other tied groups additionally admit an exact three-usize metadata entry for every
 tied element and one packed arena containing their measured payloads. Checked
 writes cannot exceed the measured key lengths. The comparator only borrows
 those admitted bytes; it neither serializes elements nor allocates sorting
@@ -1939,8 +1945,8 @@ scratch. The sequence emits the same key bytes that established tie order.
 
 Every real reference, metadata, key-arena and nested element allocation joins
 the original context, including each separate framing pass. Releasing local
-scratch does not reset cumulative charges. Length-only heap measurement must
-also construct real tie keys to establish canonical order; nested measurements
+scratch does not reset cumulative charges. Where the encoder needs tie keys,
+length-only measurement constructs the same keys. Nested measurements
 needed for those writes consume the same finite count-work allowance. The
 codec incorporates its already measured keys without counting their payloads
 again. No additional layout flag, frame identity or alternate decoder is used.

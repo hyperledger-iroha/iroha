@@ -17696,12 +17696,13 @@ public struct ToriiGovernanceUnlockStatsResponse: Decodable, Sendable {
 
 public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
     public struct Payload: Decodable, Sendable {
+        /// Lowercase hex digest of the submitted entrypoint.
         public let entrypointHash: String
+        /// Lowercase hex digest of the signed transaction, if the entrypoint carries one.
         public let signedTransactionHash: String?
         public let submittedAtMs: UInt64
         public let submittedAtHeight: UInt64
         public let signer: String
-        public let signerValue: ToriiJSONValue
 
         private enum CodingKeys: String, CodingKey {
             case entrypointHash = "entrypoint_hash"
@@ -17715,14 +17716,12 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
                     submittedAtMs: UInt64,
                     submittedAtHeight: UInt64,
                     signer: String,
-                    signedTransactionHash: String? = nil,
-                    signerValue: ToriiJSONValue? = nil) {
+                    signedTransactionHash: String? = nil) {
             self.entrypointHash = entrypointHash
             self.signedTransactionHash = signedTransactionHash
             self.submittedAtMs = submittedAtMs
             self.submittedAtHeight = submittedAtHeight
             self.signer = signer
-            self.signerValue = signerValue ?? .string(signer)
         }
 
         public init(from decoder: Decoder) throws {
@@ -17764,25 +17763,20 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
                     forKey: .signer, in: container, debugDescription: "Receipt signer cannot be all-zero."
                 )
             }
-            signerValue = .string(signer)
         }
     }
 
     public let payload: Payload
     public let signature: String
-    public let signatureValue: ToriiJSONValue
 
     private enum CodingKeys: String, CodingKey {
         case payload
         case signature
     }
 
-    public init(payload: Payload,
-                signature: String,
-                signatureValue: ToriiJSONValue? = nil) {
+    public init(payload: Payload, signature: String) {
         self.payload = payload
         self.signature = signature
-        self.signatureValue = signatureValue ?? .string(signature)
     }
 
     public init(from decoder: Decoder) throws {
@@ -17805,7 +17799,6 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
                 debugDescription: "Receipt signature must contain nonzero uppercase hexadecimal bytes."
             )
         }
-        signatureValue = .string(signature)
     }
 
     /// Lowercase entrypoint digest for pipeline status requests.
@@ -17816,11 +17809,16 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
         key: K,
         field: String
     ) throws -> String {
-        let literal = try ToriiCanonicalWire.canonicalHash(
-            container.decode(String.self, forKey: key),
-            key: key, container: container, field: field
-        )
-        return literal.dropFirst(5).prefix(64).lowercased()
+        let value = try container.decode(String.self, forKey: key)
+        // Torii JSON and NoritoBridge both encode HashOf as a checksummed literal.
+        guard let normalized = ToriiCanonicalHashLiteral.normalizedHex(from: value) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: key,
+                in: container,
+                debugDescription: "\(field) must be a canonical checksummed transaction hash"
+            )
+        }
+        return normalized
     }
 
     private static func decodeOptionalReceiptTransactionHash<K: CodingKey>(

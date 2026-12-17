@@ -24,8 +24,7 @@ use iroha_primitives::{
     unique_vec::UniqueVec,
 };
 use iroha_test_network::{
-    CommitteeValidatorP2pBootstrap, PeerLifecycleEvent,
-    unexecuted_genesis_factory_with_post_topology,
+    CommitteeValidatorP2pBootstrap, unexecuted_genesis_factory_with_post_topology,
 };
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use std::{collections::BTreeSet, num::NonZeroU64};
@@ -474,43 +473,6 @@ fn verify_paid_work(
     Ok(receipts)
 }
 
-/// Joining the harness alone cannot establish that this boot exited cleanly.
-async fn stop_disjoint_seat(peer: &NetworkPeer) -> Result<()> {
-    let mut events = peer.events();
-    let pid = peer
-        .process_id()
-        .await
-        .filter(|_| peer.is_running())
-        .ok_or_else(|| eyre!("seat {} already stopped", peer.id()))?;
-    #[cfg(unix)]
-    let broker = peer.disposable_broker_shutdown_evidence().await?;
-    peer.shutdown().await;
-    #[cfg(unix)]
-    peer.verify_disposable_broker_shutdown(&broker, pid)?;
-
-    let mut exited = false;
-    loop {
-        use tokio::sync::broadcast::error::TryRecvError;
-        match events.try_recv() {
-            Ok(PeerLifecycleEvent::Terminated { status }) => {
-                ensure!(!exited && status.success(), "seat {pid} exit {status}");
-                exited = true;
-            }
-            Ok(PeerLifecycleEvent::ServerStarted | PeerLifecycleEvent::BlockApplied { .. }) => {}
-            Ok(PeerLifecycleEvent::Spawned | PeerLifecycleEvent::Killed) => {
-                bail!("seat {pid} was replaced or killed");
-            }
-            Err(TryRecvError::Lagged(_)) => bail!("seat {pid} lost lifecycle events"),
-            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-        }
-    }
-    ensure!(
-        exited && !peer.is_running() && peer.process_id().await.is_none(),
-        "seat {pid} lacks a clean shutdown"
-    );
-    Ok(())
-}
-
 #[test]
 fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Result<()> {
     init_instruction_registry();
@@ -551,7 +513,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         let first_height = applied_on(network.all_peers(), &first)?;
         let second_height = applied_on(network.all_peers(), &second)?;
         for peer in &network.committee_validators()[..MEMBERS] {
-            rt.block_on(stop_disjoint_seat(peer))?;
+            rt.block_on(stop_lane_peer(peer))?;
         }
         let stalled = submit_lane_work(
             &network,
@@ -625,7 +587,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         );
         let height = committed_height(&network)?;
         for peer in network.all_peers() {
-            rt.block_on(stop_disjoint_seat(peer))?;
+            rt.block_on(stop_lane_peer(peer))?;
         }
         for peer in network.all_peers() {
             rt.block_on(restart_peer(&network, peer))?;
@@ -662,7 +624,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         settled.push((&new_second, applied_on(network.all_peers(), &new_second)?));
         verify_paid_work(&network, &baseline, &settled)?;
         for stopped in rt.block_on(futures_util::future::join_all(
-            network.all_peers().map(stop_disjoint_seat),
+            network.all_peers().map(stop_lane_peer),
         )) {
             stopped?;
         }

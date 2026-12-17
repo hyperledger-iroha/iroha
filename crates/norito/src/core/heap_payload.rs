@@ -2,8 +2,8 @@
 
 use super::{
     BinaryHeap, DecodeFlagsGuard, Encoder, Error, Layout, SerializePayload, alloc_checked,
-    effective_layout_flags, encode_seq_payloads, encode_seq_payloads_with, encoded_payload_len,
-    limit_to_u64, reserve_decode_allocation, write_counted_payload, write_len_with_flags,
+    collect_for_sort, dense_layout_active, effective_layout_flags, encode_seq_payloads,
+    encode_seq_payloads_with, encoded_payload_len, write_counted_payload, write_len_with_flags,
     write_sequence_payload,
 };
 
@@ -35,20 +35,13 @@ pub(super) fn serialize<T: SerializePayload + Ord>(
     heap: &BinaryHeap<T>,
     writer: &mut Encoder<'_>,
 ) -> Result<(), Error> {
-    // Preserve the reference-only path for elements with unique ordinary order.
-    let mut items = Vec::new();
-    let allocation_bytes = heap
-        .len()
-        .checked_mul(core::mem::size_of::<&T>())
-        .ok_or_else(|| Error::LengthMismatch)?;
-    reserve_decode_allocation(allocation_bytes)?;
-    items
-        .try_reserve_exact(heap.len())
-        .map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(allocation_bytes),
-        })?;
-    items.extend(heap.iter());
+    let mut items = collect_for_sort(heap.iter())?;
     items.sort_unstable();
+    // Equal bytes have identical payloads. Keep their dense raw layout even
+    // when the heap has ties, without constructing per-element sort keys.
+    if dense_layout_active() && T::__norito_byte_elements(&[]).is_some() {
+        return encode_seq_payloads::<T, _>(writer, items.iter().copied());
+    }
     let tie_count = (0..items.len())
         .filter(|&index| tied(&items, index))
         .count();

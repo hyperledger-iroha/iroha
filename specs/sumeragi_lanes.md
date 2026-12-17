@@ -704,7 +704,9 @@ per-peer serving budget, metadata and payload queue limits still apply.
 For a Status at a missing height the worker sends the original CommitQC at that
 height. A sync request can fetch one matching entry. A payload request must name
 the exact block hash and receives the original manifest and actual signed RS16 rows.
-The historical reader holds the first-frame lock through delivery. Each admitted
+The historical reader holds the first-frame lock through delivery. A read of
+frame one must open the same file as the lock, even if a second file contains
+identical signed bytes. Each admitted
 request retains its own read, row cursor and transport receipt through local refusal.
 Only admitted bytes consume the peer's serving credit. Committee changes invalidate
 old recipients. The worker has no signing or voting path and creates no store.
@@ -961,6 +963,10 @@ records, and requires the tip to remain applied and committed during the read.
 The regular four-validator lifecycle test uses the same drain and recreation
 checks with a short signed closing interval. It restarts one validator during
 closing, another after retirement and a third after the replacement merges.
+The fixed and elastic fixtures check the successful input in the Global
+merged suffix, its execution route, and the incarnation, hash and result
+of the observed frontier. A rescued input at the same height cannot qualify.
+Each controlled restart requires a successful exit of the original boot.
 All four must still return the original transaction at its original applied
 height without any further submissions. This test does not qualify the timed
 workload or its latency and liveness bounds.

@@ -52,20 +52,19 @@ class _Response:
     headers: Dict[str, str] = field(default_factory=dict)
 
 
+def _hash_literal(hash_hex: str) -> str:
+    """Encode a hash as the checksummed literal used by Norito JSON."""
+    tagged = f"hash:{hash_hex.upper()}"
+    checksum = binascii.crc_hqx(tagged.encode("ascii"), 0xFFFF)
+    return f"{tagged}#{checksum:04X}"
+
+
 def _canonical_hash(seed: int) -> str:
     """Return a canonical marked Iroha hash literal for mock payloads."""
 
     body_bytes = bytearray([seed & 0xFF] * 32)
     body_bytes[-1] |= 1
-    body = body_bytes.hex().upper()
-    crc = 0xFFFF
-    for byte in f"hash:{body}".encode("ascii"):
-        crc ^= byte << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return f"hash:{body}#{crc:04X}"
-
-
+    return _hash_literal(body_bytes.hex())
 
 
 class _ToriiHTTPServer(ThreadingHTTPServer):
@@ -850,8 +849,7 @@ class _MockState:
             return _Response(plan["submit_status"], headers={
                 **identities, "Preference-Applied": "return=minimal",
             })
-        body = f"hash:{hash_value.upper()}"
-        literal = f"{body}#{binascii.crc_hqx(body.encode('ascii'), 0xFFFF):04X}"
+        literal = _hash_literal(hash_value)
         # A synthetic transport fixture does not authenticate the receipt signer.
         response_body = {
             "payload": {
@@ -1116,6 +1114,7 @@ class _MockState:
 
     def _next_pipeline_hash_locked(self) -> str:
         self._pipeline_submit_seq += 1
+        # Keep the Iroha hash marker set without reusing a status lookup key.
         return f"{2 * self._pipeline_submit_seq - 1:064x}"
 
     # ------------------------------------------------------------------

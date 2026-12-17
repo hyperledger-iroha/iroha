@@ -273,9 +273,8 @@ final class ToriiClientTests: XCTestCase {
          "x-iroha-signed-transaction-hash": hash]
     }
 
-    private static func transactionReceipt(_ hash: String) -> Data {
-        let prefix = "hash:" + hash.uppercased()
-        let literal = prefix + String(format: "#%04X", ToriiCanonicalWire.crc16(Array(prefix.utf8)))
+    private static func transactionReceipt(_ hash: String) throws -> Data {
+        let literal = try XCTUnwrap(ToriiCanonicalHashLiteral.literal(fromNormalizedHex: hash))
         return Data("""
         {"payload":{"entrypoint_hash":"\(literal)","signed_transaction_hash":"\(literal)","submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
         """.utf8)
@@ -4862,7 +4861,7 @@ final class ToriiClientTests: XCTestCase {
                                                statusCode: 202,
                                                httpVersion: nil,
                                                headerFields: Self.transactionHeaders(envelope.hashHex))!
-                return (response, Self.transactionReceipt(envelope.hashHex))
+                return (response, try Self.transactionReceipt(envelope.hashHex))
             default:
                 XCTFail("unexpected request: \(request.url?.path ?? "")")
                 let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -4963,6 +4962,7 @@ final class ToriiClientTests: XCTestCase {
             let signed_transaction_versioned_hex: String
             let signed_transaction_hash_hex: String
             let receipt: ToriiSubmitTransactionResponse
+            let receipt_norito_base64: String
         }
         let fixtures = repositoryRootURL().appendingPathComponent("fixtures/sdk")
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(
@@ -4972,6 +4972,16 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(try ToriiClient.externalIntentHash(canonicalV1: wire), fixture.signed_transaction_hash_hex)
         XCTAssertEqual(fixture.receipt.hash, fixture.signed_transaction_hash_hex)
         XCTAssertEqual(fixture.receipt.payload.signedTransactionHash, fixture.signed_transaction_hash_hex)
+
+        #if canImport(Darwin)
+        let norito = try XCTUnwrap(Data(base64Encoded: fixture.receipt_norito_base64))
+        let json = try XCTUnwrap(NoritoNativeBridge.shared.decodeTransactionReceipt(norito))
+        let bridged = try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(bridged.hash, fixture.receipt.hash)
+        XCTAssertEqual(bridged.payload.signedTransactionHash, fixture.receipt.payload.signedTransactionHash)
+        XCTAssertEqual(bridged.payload.signer, fixture.receipt.payload.signer)
+        XCTAssertEqual(bridged.signature, fixture.receipt.signature)
+        #endif
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -5029,7 +5039,7 @@ final class ToriiClientTests: XCTestCase {
         let valid = Self.transactionHeaders(hash)
         let signed = "x-iroha-signed-transaction-hash"
         let entrypoint = "x-iroha-entrypoint-hash"
-        let receipt = Self.transactionReceipt(hash)
+        let receipt = try Self.transactionReceipt(hash)
         let duplicate = Data(#"{"payload":{},"#.utf8) + receipt.dropFirst()
         let cases: [([String: String], Data)] = [
             ([entrypoint: hash], Data()),
@@ -5038,7 +5048,7 @@ final class ToriiClientTests: XCTestCase {
             ([entrypoint: hash, signed: "\(hash), \(hash)"], Data()),
             ([entrypoint: hash, signed: hash, "x-iroha-reject-code": "rejected"], Data()),
             (Self.transactionHeaders(Self.pipelineHash), Data()),
-            (valid, Self.transactionReceipt(Self.pipelineHash)),
+            (valid, try Self.transactionReceipt(Self.pipelineHash)),
             (valid, duplicate),
         ]
         for (headers, data) in cases {
@@ -5078,16 +5088,6 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(receipt.hash, Self.pipelineHash)
         XCTAssertEqual(receipt.payload.entrypointHash, Self.pipelineHash)
         XCTAssertEqual(receipt.payload.signedTransactionHash, String(repeating: "b", count: 64))
-        let json = String(decoding: body, as: UTF8.self)
-        for invalid in [Self.pipelineHash, Self.pipelineHashLiteral.lowercased(),
-                        String(Self.pipelineHashLiteral.dropLast()) + "0"] {
-            let changed = json.replacingOccurrences(of: Self.pipelineHashLiteral, with: invalid)
-            XCTAssertThrowsError(try JSONDecoder().decode(
-                ToriiSubmitTransactionResponse.self, from: Data(changed.utf8)
-            ))
-        }
-        XCTAssertEqual(receipt.payload.signerValue, .string(Self.receiptSigner))
-        XCTAssertEqual(receipt.signatureValue, .string(Self.receiptSignature))
         XCTAssertEqual(receipt.payload.signer, Self.receiptSigner)
         XCTAssertEqual(receipt.signature, Self.receiptSignature)
 
@@ -5111,18 +5111,40 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: retiredStringNumber)
         )
+    }
 
-        let evenHashMarker = "hash:" + String(repeating: "C", count: 64) + "#38EA"
-        let retiredUntypedHash = """
-        {"payload":{"entrypoint_hash":"\(evenHashMarker)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
-        """.data(using: .utf8)!
-        XCTAssertThrowsError(
-            try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: retiredUntypedHash)
-        )
+    func testSubmitTransactionResponseRejectsMalformedNoritoHashes() throws {
+        // A Torii HTTP 202 receipt decoded by NoritoBridge supplied this hash and checksum.
+        let hex = "765C0E84B209AAE1806F7C20042A856C6FE19B5FDFFE8C492F666B2936DBC7AD"
+        let valid = "hash:\(hex)#ACB2"
+        XCTAssertTrue(ToriiCanonicalWire.isCanonicalHash(valid))
+        let invalidHashes = [
+            "hash:\(hex)#ACB3", "hash:\(hex)#acb2", "hash:\(hex)", hex, hex.lowercased(),
+            // Correct checksums isolate the case and typed-hash marker checks.
+            "hash:\(hex.lowercased())#50BD", "hash:\(String(repeating: "D", count: 63))C#8096",
+        ]
+        for invalid in invalidHashes {
+            XCTAssertFalse(ToriiCanonicalWire.isCanonicalHash(invalid), invalid)
+            for (entrypoint, signed) in [(invalid, valid), (valid, invalid)] {
+                let body = """
+                {"payload":{"entrypoint_hash":"\(entrypoint)","signed_transaction_hash":"\(signed)",
+                "submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
+                """
+                let field = entrypoint == invalid ? "entrypoint_hash" : "signed_transaction_hash"
+                XCTAssertThrowsError(try JSONDecoder().decode(
+                    ToriiSubmitTransactionResponse.self, from: Data(body.utf8)
+                )) { error in
+                    guard case DecodingError.dataCorrupted(let context) = error else {
+                        return XCTFail("Unexpected error for \(invalid): \(error)")
+                    }
+                    XCTAssertEqual(context.codingPath.last?.stringValue, field)
+                }
+            }
+        }
     }
 
     func testSubmitTransactionReceiptRejectsMalformedSignerAndSignature() throws {
-        let valid = Self.transactionReceipt(Self.pipelineHash)
+        let valid = try Self.transactionReceipt(Self.pipelineHash)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: valid) as? [String: Any])
         let payload = try XCTUnwrap(object["payload"] as? [String: Any])
         let invalidSigners: [Any] = [
@@ -5172,10 +5194,7 @@ final class ToriiClientTests: XCTestCase {
                                                statusCode: 202,
                                                httpVersion: nil,
                                                headerFields: Self.transactionHeaders(Self.pipelineHash))!
-                let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":"\(Self.pipelineHashLiteral)","submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
-                """.data(using: .utf8)!
-                return (response, body)
+                return (response, try Self.transactionReceipt(Self.pipelineHash))
             default:
                 XCTFail("unexpected request: \(request.url?.path ?? "")")
                 let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -5794,6 +5813,7 @@ final class ToriiClientTests: XCTestCase {
 
         let payload = try await makeClient().submitTransactionEntrypoint(data: Data([0xAA, 0xBB]))
         XCTAssertEqual(payload?.hash, Self.pipelineHash)
+        XCTAssertNil(payload?.payload.signedTransactionHash)
         XCTAssertEqual(payload?.payload.submittedAtMs, 3)
         XCTAssertEqual(payload?.payload.submittedAtHeight, 4)
         XCTAssertEqual(payload?.payload.signer, Self.receiptSigner)
@@ -16844,7 +16864,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                                statusCode: 202,
                                                httpVersion: nil,
                                                headerFields: Self.transactionHeaders(envelope.hashHex))!
-                return (response, Self.transactionReceipt(envelope.hashHex))
+                return (response, try Self.transactionReceipt(envelope.hashHex))
             default:
                 XCTFail("unexpected request: \(request.url?.path ?? "")")
                 let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!

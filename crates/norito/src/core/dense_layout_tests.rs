@@ -495,6 +495,121 @@ fn dense_byte_element_sequences_decode_their_raw_bytes() {
     assert!(decode_element_sequence_from_slice_serial::<u8>(&[3, 1, 2]).is_err());
 }
 
+fn archived_collection<C: for<'a> DeserializePayload<'a>>(bytes: &[u8]) -> Result<C, Error> {
+    with_payload_ctx(bytes, || C::try_deserialize(Archived::start_of(bytes)))
+}
+
+#[track_caller]
+fn check_byte_collection<C>(items: &[u8], wire: &[u8])
+where
+    C: FromIterator<u8>
+        + SerializePayload
+        + for<'a> DeserializePayload<'a>
+        + for<'a> DecodeFromSlice<'a>,
+{
+    // Canonical bytes also compare heaps and hash sets independently of their iteration order.
+    let encode = |value: &C| {
+        let mut bytes = Vec::new();
+        serialize_to_buffer(value, &mut bytes).unwrap();
+        bytes
+    };
+    let value = C::from_iter(items.iter().copied());
+    assert_eq!(encode(&value), wire);
+    assert_eq!(value.encoded_len_hint(), Some(wire.len()));
+    assert_eq!(value.encoded_len_exact(), Some(wire.len()));
+
+    // Each path has exactly one sequence's worth of elements available.
+    let limits = DecodeLimits::new(items.len(), usize::MAX, items.len(), usize::MAX, 8);
+    let archived = with_decode_limits(limits, || archived_collection::<C>(wire)).unwrap();
+    assert_eq!(encode(&archived), wire);
+
+    let mut followed = wire.to_vec();
+    followed.push(0xff);
+    let (decoded, used) = with_decode_limits(limits, || C::decode_from_slice(&followed)).unwrap();
+    assert_eq!(used, wire.len());
+    assert_eq!(encode(&decoded), wire);
+
+    let short = &wire[..wire.len() - 1];
+    assert!(archived_collection::<C>(short).is_err());
+    assert!(C::decode_from_slice(short).is_err());
+}
+
+fn check_byte_collections(items: &[u8], wire: &[u8]) {
+    check_byte_collection::<VecDeque<u8>>(items, wire);
+    check_byte_collection::<LinkedList<u8>>(items, wire);
+    check_byte_collection::<BTreeSet<u8>>(items, wire);
+    check_byte_collection::<HashSet<u8>>(items, wire);
+    check_byte_collection::<BinaryHeap<u8>>(items, wire);
+}
+
+#[test]
+fn dense_byte_collections_use_varint_counts_and_raw_bytes() {
+    let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+    check_byte_collections(&[], &[0]);
+    for (count, mut wire) in [(127_u8, vec![127]), (128, vec![0x80, 1])] {
+        let items: Vec<_> = (0..count).collect();
+        wire.extend_from_slice(&items);
+        check_byte_collections(&items, &wire);
+    }
+    check_byte_collection::<VecDeque<u8>>(&[9, 1, 9], &[3, 9, 1, 9]);
+    check_byte_collection::<LinkedList<u8>>(&[9, 1, 9], &[3, 9, 1, 9]);
+    check_byte_collection::<BinaryHeap<u8>>(&[9, 1, 9], &[3, 1, 9, 9]);
+}
+
+#[test]
+fn dense_byte_sets_reject_duplicate_elements() {
+    let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+    let duplicate = &[3, 1, 9, 9];
+    assert!(BTreeSet::<u8>::decode_from_slice(duplicate).is_err());
+    assert!(HashSet::<u8>::decode_from_slice(duplicate).is_err());
+    assert!(archived_collection::<BTreeSet<u8>>(duplicate).is_err());
+    assert!(archived_collection::<HashSet<u8>>(duplicate).is_err());
+}
+
+#[test]
+fn dense_heap_rejects_individual_byte_prefixes_at_the_frame_boundary() {
+    // The slice reader owns only the count and the next three bytes.
+    // A complete frame must reject the remaining bytes.
+    let payload = [3, 1, 1, 1, 9, 1, 9];
+    let frame =
+        frame_bare_with_header_flags::<BinaryHeap<u8>>(&payload, DENSE_LAYOUT_CODE).unwrap();
+    assert!(matches!(
+        decode_from_bytes::<BinaryHeap<u8>>(&frame),
+        Err(Error::LengthMismatch)
+    ));
+}
+
+#[test]
+fn dense_bools_keep_their_element_prefixes() {
+    let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+    let values = VecDeque::from([false, true]);
+    let mut wire = Vec::new();
+    serialize_to_buffer(&values, &mut wire).unwrap();
+    assert_eq!(wire, [2, 1, 0, 1, 1]);
+    assert_eq!(values.encoded_len_exact(), Some(wire.len()));
+    assert_eq!(
+        archived_collection::<VecDeque<bool>>(&wire).unwrap(),
+        values
+    );
+}
+
+#[test]
+fn minor_zero_byte_collections_keep_individual_element_lengths() {
+    let items = [0, 1, 255];
+    for (layout, prefix) in [
+        (WireLayout::Compact, &[1][..]),
+        (WireLayout::Fixed, &1_u64.to_le_bytes()[..]),
+    ] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let mut wire = (items.len() as u64).to_le_bytes().to_vec();
+        for byte in items {
+            wire.extend_from_slice(prefix);
+            wire.push(byte);
+        }
+        check_byte_collections(&items, &wire);
+    }
+}
+
 #[test]
 fn public_padding_helper_follows_the_layout() {
     assert_eq!(payload_padding_for_layout::<Record>(WireLayout::Dense), 0);

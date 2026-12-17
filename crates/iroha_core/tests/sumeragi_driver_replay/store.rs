@@ -148,7 +148,7 @@ fn drive_payment(crash_before_ack: bool) {
         driver::{persist, traits::BodyStore as _},
         records::FileRecordStore,
     };
-    use iroha_sumeragi::api::{Event, ExecOutcome};
+    use iroha_sumeragi::api::Event;
 
     let QueuedPayment {
         mut chain,
@@ -160,25 +160,7 @@ fn drive_payment(crash_before_ack: bool) {
     let state = Arc::clone(chain.state());
     let kura = Arc::clone(chain.kura());
     let height = usize::try_from(body.header().height).unwrap();
-    let block_hash = body.hash(&BlsCrypto::new());
-    let request = iroha_sumeragi::testing::proposal_signing_request(
-        &body,
-        block_hash,
-        0,
-        iroha_sumeragi::types::Hash32::ZERO,
-        false,
-    );
-    assert_eq!(admission.check(&request), Ok(()));
-    drop(request);
-    let ExecDone::Executed(Ok(Some(ExecOutcome::Valid { result, .. }))) =
-        chain.replay_worker(ExecOp::Execute {
-            block: Arc::new(body.clone()),
-            block_hash,
-            certified: false,
-        })
-    else {
-        panic!("original proposal must execute before signing")
-    };
+    let (block_hash, result) = super::joined::sign_and_execute(&mut chain, &body, &admission);
     let mut joined = Vec::new();
     let dir = tempfile::tempdir().unwrap();
     let records =
@@ -303,10 +285,28 @@ fn drive_payment(crash_before_ack: bool) {
                             joined.push(format!("append {height}"));
                             done
                         }
-                        ExecOp::Commit(_) => {
+                        ExecOp::Commit(ref job) => {
                             assert!(durable && !published);
-                            let done = chain.replay_worker(op);
-                            assert!(matches!(&done, ExecDone::Committed(Ok(_))));
+                            let retry = crash_before_ack.then(|| ExecOp::Commit(Arc::clone(job)));
+                            let mut done = chain.replay_worker(op);
+                            let ExecDone::Committed(Ok(applied)) = &done else {
+                                panic!("the original decision must publish")
+                            };
+                            if let Some(retry) = retry {
+                                // Lose the first worker reply. Retry the real commit before
+                                // losing Core feedback as well, without publishing twice.
+                                assert_eq!(queue.queued_len(), 0);
+                                assert_eq!(state.committed_height(), height);
+                                let budget = state.ivm_execution_budget();
+                                let held = budget.reserved_bytes();
+                                let ExecDone::Committed(Ok(repeated)) = chain.replay_worker(retry)
+                                else {
+                                    panic!("the published decision must remain retryable")
+                                };
+                                assert_eq!(&repeated, applied);
+                                assert!(budget.reserved_bytes() <= held);
+                                done = ExecDone::Committed(Ok(repeated));
+                            }
                             joined.push(format!("publish {height}"));
                             let actual = chain.committed(qc.height);
                             assert_eq!(

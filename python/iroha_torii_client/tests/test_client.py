@@ -4670,7 +4670,7 @@ def test_mock_server_pipeline_receipt_binds_both_hashes() -> None:
         payload = response.json()["payload"]
         assert response.headers["x-iroha-entrypoint-hash"] == transaction_hash
         assert response.headers["x-iroha-signed-transaction-hash"] == transaction_hash
-        assert payload["entrypoint_hash"] == "hash:" + "AB" * 32 + "#B99E"
+        assert payload["entrypoint_hash"] == _canonical_hash(0xAB)
         assert payload["signed_transaction_hash"] == payload["entrypoint_hash"]
 
         status = requests.get(

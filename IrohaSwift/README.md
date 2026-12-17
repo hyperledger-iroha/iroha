@@ -1829,11 +1829,15 @@ if #available(iOS 15.0, macOS 12.0, *) {
 ```
 
 If you need the immediate submission receipt without waiting for a terminal state,
-call `torii.submitTransaction(data: envelope.norito)` directly. An empty acknowledgment returns
-`nil`. For a JSON or Norito receipt the SDK checks the checksummed `hash:…#…` fields against the
-acknowledgment headers. It also requires a canonical signer multihash and a nonzero signature
-encoded as uppercase hexadecimal bytes. These checks do not authenticate the signer.
-Use the lowercase `receipt.hash` or `envelope.hashHex` with `torii.getTransactionStatus(hashHex:)`.
+call `torii.submitTransaction(data: envelope.norito)` directly. An empty acknowledgment
+returns `nil`. For JSON and NoritoBridge receipts, Swift validates the checksummed
+`hash:…#…` literals against the acknowledgment headers and exposes the hashes as
+lowercase hex. For this signed submission, `receipt.hash` (the entrypoint hash) and
+`receipt.payload.signedTransactionHash` both match `envelope.hashHex`. Use
+`receipt.hash` or `envelope.hashHex` with `torii.getTransactionStatus(hashHex:)`.
+The SDK requires a canonical signer multihash and a nonzero signature encoded as
+uppercase hexadecimal bytes. These format checks do not authenticate the signer.
+
 `submitTransaction` validates the transaction submit schema from `/v1/node/capabilities`
 (`data_model_version` + `signed_transaction_schema_hash_hex`) and throws
 `ToriiClientError.dataModelMismatch` or

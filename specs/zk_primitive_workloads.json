@@ -4830,7 +4830,7 @@
    "IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift": ["blake2b", "blake3"],
    "IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift": ["sha3"],
    "IrohaSwift/Sources/IrohaSwift/PrivacyX509TransactionV1.swift": ["blake3"],
-   "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift": ["blake3", "hkdf", "pedersen", "poseidon", "sha2-256", "sha3", "sm3"],
+   "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift": ["blake3", "hkdf", "iroha-hash", "pedersen", "poseidon", "sha2-256", "sha3", "sm3"],
    "IrohaSwift/Sources/IrohaSwift/VerifyingKeyBackendTag.swift": ["poseidon"],
    "IrohaSwift/Sources/IrohaSwift/ZkX509SigningPreparationV1.swift": ["sha2-256"],
    "IrohaSwift/Tests/IrohaSwiftTests/BootleLanternIssuanceClientV1Tests.swift": ["sha2-256"],

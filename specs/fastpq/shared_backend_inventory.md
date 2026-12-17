@@ -1,6 +1,6 @@
 # FASTPQ shared-backend inventory
 
-Updated: 2026-10-05, for task B.1 of the [ZK delivery plan](../zk_delivery_plan.md).
+This inventory covers task B.1 of the [ZK delivery plan](../zk_delivery_plan.md).
 The facts live in [`shared_backend_inventory.json`](shared_backend_inventory.json);
 this page explains how to read and maintain it. The inventory records where code
 is today. It does not claim that any owner is qualified, secure or migrated.
@@ -34,7 +34,7 @@ is today. It does not claim that any owner is qualified, secure or migrated.
 | `fastpq-isi-parameters` | canonical support | `crates/fastpq_isi/` | parameters and hashes for the canonical engine and several duplicates |
 | `fastpq-legacy-replay` | duplicate | `fastpq_prover` `src/proof.rs`, gated items of `src/backend.rs` and `src/trace.rs`, four `backend/` modules | tests, fuzz targets and `dev-tools` binaries only |
 | `privacy-execution-fork` | duplicate | `iroha_core_privacy` `execution_proofs/stark/` | RaceV1, classed RaceV1, all IVM step chips |
-| `privacy-substrate` | duplicate | `iroha_core_privacy` `privacy_engines/{transparent,aggregate,proof_managed_note}_stark*`, `privacy_outer_hash.rs` | IVM private notes, PQ-MASP, atomic settlement, ZK-ACE transforms, X509 |
+| `privacy-substrate` | duplicate | `iroha_core_privacy` `privacy_engines/{transparent,aggregate,proof_managed_note}_stark*`, `privacy_outer_hash.rs` | IVM private notes, PQ-MASP, atomic settlement, standalone [APX1 private swaps](../private_swap.md), ZK-ACE transforms, X509 |
 | `zk-ace-stark` | duplicate | `privacy_engines/zk_ace_stark.rs` | ZK-ACE |
 | `zk-x509-driver` | duplicate | `privacy_engines/zk_x509/stark.rs`, `stark/`, `composition_masking.rs`, `fixed_algebraic.rs` | X509 MAIN/CA |
 | `core-zk-native-stark` | duplicate | `iroha_core_zk` `src/stark.rs` | generic semantic verification, SoraCloud VK/BFV checks |
@@ -102,6 +102,10 @@ the IVM step chips, the Core FASTPQ lane and the ZK-AMS proof) is one migration
 unit, and its `files` list still names every importing file below it.
 
 ## Limits of the scan
+
+Importer roles follow file paths. A `source` entry can contain a test-only
+reference, as in the APZ1 ROM model and simulator. Use the module gates to
+determine which references reach a production build.
 
 Matching is textual: line comments are removed, a needle must stand at
 identifier boundaries and a fragment (at least 12 identifier characters) must

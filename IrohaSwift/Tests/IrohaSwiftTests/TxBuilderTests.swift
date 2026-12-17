@@ -4,7 +4,7 @@ import XCTest
 private final class StubPipelineClient: ToriiTransactionSubmitting {
     var submitted: [Data] = []
     var observedIdempotencyKeys: [String?] = []
-    var result: Swift.Result<ToriiSubmitTransactionResponse?, Error> = .success(makeSubmitReceipt())
+    var result: Swift.Result<ToriiSubmitTransactionResponse?, Error> = .success(nil)
     var queuedResults: [Swift.Result<ToriiSubmitTransactionResponse?, Error>] = []
 
     func submitTransaction(data: Data,
@@ -12,23 +12,8 @@ private final class StubPipelineClient: ToriiTransactionSubmitting {
         submitted.append(data)
         observedIdempotencyKeys.append(idempotencyKey)
         let nextResult = queuedResults.isEmpty ? result : queuedResults.removeFirst()
-        switch nextResult {
-        case .success(let response):
-            return response
-        case .failure(let error):
-            throw error
-        }
+        return try nextResult.get()
     }
-}
-
-private func makeSubmitReceipt() -> ToriiSubmitTransactionResponse {
-    ToriiSubmitTransactionResponse(
-        payload: .init(entrypointHash: String(repeating: "d", count: 64),
-                       submittedAtMs: 1,
-                       submittedAtHeight: 2,
-                       signer: "signer"),
-        signature: "deadbeef"
-    )
 }
 
 private struct StubTransportError: Error {}
@@ -36,7 +21,6 @@ private struct StubTransportError: Error {}
 private final class PipelineURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var statuses: [(kind: String, resolvedFrom: String)] = []
-    private static var submitStatusCode: Int = 202
     private static var submitResponses: [(Int, Data)] = []
     private static var observedPaths: [String] = []
     private static var observedIdempotencyKeys: [String?] = []
@@ -108,7 +92,6 @@ private final class PipelineURLProtocol: URLProtocol {
     static func reset() {
         lock.lock()
         statuses = []
-        submitStatusCode = 202
         submitResponses = []
         observedPaths = []
         observedIdempotencyKeys = []
@@ -151,7 +134,7 @@ private final class PipelineURLProtocol: URLProtocol {
         if !submitResponses.isEmpty {
             return submitResponses.removeFirst()
         }
-        return (submitStatusCode, Data())
+        return (202, Data())
     }
 
     private static func makeStatusBody(hash: String, kind: String, resolvedFrom: String) -> Data {
@@ -2344,7 +2327,7 @@ final class TxBuilderTests: XCTestCase {
         let stub = StubPipelineClient()
         stub.queuedResults = [
             .failure(ToriiClientError.transport(StubTransportError())),
-            .success(makeSubmitReceipt()),
+            .success(nil),
         ]
         let sdk = IrohaSDK(toriiClient: stub,
                            baseURL: URL(string: "https://example.test")!)
@@ -2373,7 +2356,7 @@ final class TxBuilderTests: XCTestCase {
         let stub = StubPipelineClient()
         stub.queuedResults = [
             .failure(ToriiClientError.api(ToriiAPIError(status: 503, message: "unavailable"))),
-            .success(makeSubmitReceipt()),
+            .success(nil),
         ]
         let sdk = IrohaSDK(toriiClient: stub,
                            baseURL: URL(string: "https://example.test")!)
@@ -2416,7 +2399,7 @@ final class TxBuilderTests: XCTestCase {
             let stub = StubPipelineClient()
             stub.queuedResults = [
                 .failure(ToriiClientError.api(ToriiAPIError(status: code, message: "redirect rejected"))),
-                .success(makeSubmitReceipt()),
+                .success(nil),
             ]
             let sdk = IrohaSDK(toriiClient: stub,
                                baseURL: URL(string: "https://example.test")!)

@@ -298,9 +298,8 @@ fn binary_carrier_keeps_the_original_inner_proof_budget_refusal() {
     let bytes = enc(&value).expect("framed carrier");
     let count = value.as_bytes().len();
     assert_eq!(count, 233_455);
-    // decode_vec_from_slice_with specializes Vec<u8> as u64 count + raw bytes:
-    // read_seq_len_slice charges count metadata, then try_decode_vec_with_capacity
-    // charges count owned bytes. It never enters the generic span/element planner.
+    // Vec<u8> charges one unit per byte for count metadata and one for
+    // owned storage. Raw bytes require no element spans.
     let carrier_charge = 2 * count;
     let complete_charge = carrier_charge + BallotProofBytesV1::LENGTH;
     assert_eq!(complete_charge, 699_922);

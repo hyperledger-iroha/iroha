@@ -992,14 +992,18 @@ stale refusal to the specific event the driver selected. Replay may repeat
 physical execution or notifications.
 
 The joined native replay takes a fee-paying settlement from Queue through
-signed availability. It starts the trace with canonical BLS Commit votes and carries
+signed availability. Rust signs and verifies the proposal and first Prepare
+with their original admissions and refuses a one-bit change to the result.
+The Lean trace starts with canonical BLS Commit votes and carries
 the locally formed QC through delayed body delivery, refused and retried
 append, Kura readback, State publication and Core acknowledgement. Lean
 re-encodes the votes and QC, derives the signer bitmap, hashes the QC and
 header, and checks the captured storage and feedback identities. Recheck one
 capture with `python3 scripts/formal/sumeragi_driver_replay.py --joined-capture FILE`.
 
-The fresh Rust run also discards the Kernel before it consumes `BlockApplied`.
+The separate crash case repeats the worker commit before Core receives feedback.
+It requires the same applied configuration without increasing the execution
+reservation, then discards the Kernel before it consumes `BlockApplied`.
 Strict Kura opens a copy of the stopped journals and selects the durable prefix.
 Rust checks each frame against that prefix and cold-replays it into a new State.
 Core starts at the paid tip after the production installer verifies the reopened

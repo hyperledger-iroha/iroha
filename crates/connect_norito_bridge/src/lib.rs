@@ -3297,6 +3297,10 @@ fn retail_fee_assessment_marker_v1(input: &[u8]) -> BridgeResult<Vec<u8>> {
         norito::json::from_slice(input).map_err(|_| BridgeError::RetailFeeAssessment)?;
     retail_fee_validate_assessment(&value)?;
     let bytes = norito::encode_canonical(&value).map_err(|_| BridgeError::RetailFeeAssessment)?;
+    retail_fee_marker_from_bytes(&bytes)
+}
+
+fn retail_fee_marker_from_bytes(bytes: &[u8]) -> BridgeResult<Vec<u8>> {
     // Every emitted marker must fit the same bound accepted by the decoder.
     if bytes.is_empty()
         || bytes.len() > (RETAIL_FEE_MARKER_MAX_BYTES - RETAIL_FEE_MARKER_PREFIX.len()) / 2
