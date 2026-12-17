@@ -590,6 +590,117 @@ fn committed_corruption_is_never_a_stale_lookup_or_remote_fetch() {
     assert!(capture.0.lock().unwrap().is_empty());
 }
 
+// Hold two independent descriptors between admission and completion. Serve runs first,
+// then Fetch goes to the front of the queue. Neither can allocate the physical read.
+fn pending_release_reads(f: &Fixture) -> PayloadWorker {
+    f.bodies.put(&f.source.block_hash(), &f.body).unwrap();
+    let mut worker = f.worker();
+    f.budget.set_limit_bytes(f.budget.reserved_bytes());
+    for work in [
+        PayloadWork::Serve {
+            to: f.signers[1].public_key().clone(),
+            height: f.source.height(),
+            block_hash: f.source.block_hash(),
+        },
+        PayloadWork::Fetch {
+            source: f.source.clone(),
+            peers: vec![f.signers[2].public_key().clone()],
+        },
+    ] {
+        let pending = f.poll(&mut worker, work);
+        assert!(pending.retry && pending.refused);
+        assert!(pending.events.is_empty() && pending.sends.is_empty());
+    }
+    worker
+}
+
+#[test]
+fn lock_superseded_release_preserves_pending_serve_and_fetch() {
+    for committed in [false, true] {
+        let mut f = Fixture::new();
+        if committed {
+            f.install_committed_body();
+        }
+        let limit = f.budget.limit_bytes();
+        let mut worker = pending_release_reads(&f);
+        let height = f.source.height();
+        let hash = f.source.block_hash();
+        let path = f.bodies.body_path(height, &hash);
+        assert!(path.is_file());
+        f.bodies.release(height, &[hash]).unwrap();
+        assert!(!f.bodies.retirement_authorized(height));
+        f.budget.set_limit_bytes(limit);
+
+        let capture = Capture::default();
+        let Ok(first) = worker.step(PayloadWork::Poll, &f.bodies, &f.blocks, &capture) else {
+            panic!("a lock-superseded body must not stop the availability worker");
+        };
+        assert!(first.retry && first.events.is_empty());
+        assert!(capture.0.lock().unwrap().is_empty());
+        let next = f.poll(&mut worker, PayloadWork::Poll);
+        let all = f.drain(&mut worker, next);
+        // Windows can keep deletion pending until both descriptors close.
+        assert!(path.parent().unwrap().is_dir() && !path.try_exists().unwrap());
+        if committed {
+            assert!(matches!(
+                all.events.as_slice(),
+                [Event::BodyAvailable { block }] if block == &f.body
+            ));
+            // Serve must send exactly the original manifest and signed rows to its peer.
+            let mut reference = f.worker();
+            let sent = f.poll(&mut reference, f.disseminate());
+            let expected = f.drain(&mut reference, sent);
+            assert!(!expected.sends.is_empty());
+            assert_eq!(all.sends, expected.sends);
+        } else {
+            // No local custody remains. Only Fetch may ask its peer for this exact hash.
+            assert!(all.events.is_empty());
+            assert!(matches!(
+                all.sends.as_slice(),
+                [(peers, WireMessage::PayloadRequest(request))]
+                    if peers.as_slice() == std::slice::from_ref(f.signers[2].public_key())
+                        && request.instance == f.source.instance()
+                        && request.height == height
+                        && request.block_hash == hash
+            ));
+        }
+    }
+}
+
+#[test]
+fn release_does_not_authorize_loss_of_a_republished_body() {
+    for (replace, release_other) in [(false, false), (true, false), (false, true)] {
+        let f = Fixture::new();
+        let height = f.source.height();
+        let hash = f.source.block_hash();
+        let mut other = hash;
+        other.0[0] ^= 1;
+        let limit = f.budget.limit_bytes();
+        f.bodies.put(&hash, &f.body).unwrap();
+        f.bodies.release(height, &[hash]).unwrap();
+        // A new publication must not inherit the release. Neither a different
+        // name for its inode nor a different inode at its name matches the read.
+        let mut worker = pending_stored_fetch(&f);
+        let path = f.bodies.body_path(height, &hash);
+        let moved = f.bodies.body_path(height, &other);
+        std::fs::rename(&path, &moved).unwrap();
+        if replace {
+            std::fs::copy(&moved, &path).unwrap();
+        }
+        let removed = if release_other { other } else { hash };
+        f.bodies.release(height, &[removed]).unwrap();
+        f.budget.set_limit_bytes(limit);
+        let capture = Capture::default();
+        assert!(
+            worker
+                .step(PayloadWork::Poll, &f.bodies, &f.blocks, &capture)
+                .is_err(),
+            "a previous release cannot authorize a later disappearance or replacement"
+        );
+        assert!(capture.0.lock().unwrap().is_empty());
+    }
+}
+
 #[test]
 fn disappearance_without_local_retirement_remains_a_storage_fault() {
     let f = Fixture::new();

@@ -212,6 +212,21 @@ the profile (§9); a changed descriptor changes every `S`.
   `prove_private_swap_stark_v1_with_rng(&Resolved, &witness, rng)`; the prover verifies its own
   proof before releasing it.
 
+APX1 and APZ1 use the same fixed-column and Merkle size calculations. Verification
+interpolates the compiled public columns at the authenticated query positions and
+the transcript's extension-field point. Adding a constant to every sample adds
+that same constant to the interpolant because the Lagrange weights sum to one.
+Matching columns still require exact comparison. Constraint weights follow the
+transcript order, with shared copy constraints before the profile equations.
+Both buffers are wiped after use.
+
+For a perfect binary tree with `n > 1` leaves (a power of two) and at most `q`
+distinct openings (`1 <= q <= n`), let `k = min(q, n/2)` and let `w` be the smallest
+power of two at least `k`. The exact maximum number of frontier hashes is
+`w - k + k log2(n/w)`. A one-leaf tree needs no sibling. This bound sets the
+fixed wire budget. Decoding still checks the minimal frontier for the actual
+opening set and the canonical padding.
+
 The node links these functions behind `PrivateSwapProofSystemV1` as
 `Apx1PrivateSwapProofSystemV1` (`crates/iroha_core/src/private_swap/protocol.rs`), which converts
 the ledger statement and the pool configuration field for field (`apx1_statement_input_v1`,
@@ -300,9 +315,13 @@ and committee. It authenticates the routed capsule, opens it, validates the paym
 openings against the priced intent, reconstructs the governed asset binding and applies
 the local evaluator. Approval binds the auditor, policy, committee, statement, proof,
 delta, roots, capsule, context and expiry. Prepare requires a strictly ordered list of
-authorized approvals meeting the governed threshold. It recomputes both addresses,
-lengths and the deadline, checks the certificate and rereads the retained payment and
-shared object before the proof checks and durable staging described above.
+authorized approvals meeting the governed threshold. The sponsor sends the final
+manifest, both routes' authority catalog, leg ordinal, approvals and availability
+certificate. The member reads the payment, capsule and policy from the inventory-pinned
+local record and resolves the shared evidence at the address in that record. It
+recomputes both addresses, lengths and the deadline, checks the certificate and
+approvals, and performs the proof checks and durable staging described above. Missing
+or changed custody prevents a vote even when the member remembers verifying the proofs.
 
 The restricted store holds one `.apl1` per local payment, one `.apw1` per shared address
 and one `.apq1` per staged result. Admission charges the sponsor for both full records on
@@ -326,8 +345,9 @@ RAYON_NUM_THREADS=4 cargo test --profile local-release --locked -p iroha_core --
 ### Authenticated validator operations
 
 `Client::private_swap_request_v1` signs one canonical Norito POST under
-`/v1/nexus/private-swaps/`. The shared route table bounds evidence frames at 24 MiB
-and selectors at 256 bytes. Torii resolves the selected runtime and the committed
+`/v1/nexus/private-swaps/`. The shared route table bounds availability uploads at
+24 MiB, Prepare frames at 4.5 MiB and selectors at 256 bytes. Torii resolves
+the selected runtime and the committed
 height locally. The sponsor requests `availability-shares`, `prepare-votes` and
 `commit-votes` from the corresponding participant validators. The signed `pool`
 read returns a public book head and configuration. The `bundle` read is restricted

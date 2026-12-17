@@ -6,8 +6,8 @@ use iroha_core::{
     private_settlement::SoftwarePrivateSettlementAuditorCredentialsV1,
     private_swap::{
         auditor::approve_priced_leg_v1,
-        availability::{PricedAvailabilityCertificateV1, PricedPrepareEvidenceV1},
-        committee::{PricedLocalLegV1, PricedPrepareRequestV1, PricedSharedEvidenceV1},
+        availability::PricedAvailabilityCertificateV1,
+        committee::{PricedLocalLegV1, PricedSharedEvidenceV1},
         coordinator::{priced_manifest_v1, priced_swap_statement_v1},
         protocol::{
             Apx1PrivateSwapProofSystemV1, PrivateSwapProofErrorV1, PrivateSwapProofSystemV1,
@@ -588,7 +588,7 @@ fn prepare(
     let requests = prepare_requests(
         sponsor, committees, legs, payments, intent, config, evidence,
     )?;
-    certify_requests(sponsor, committees, &requests)
+    certify_requests(sponsor, committees, &requests, &evidence.local)
 }
 
 /// Collect the two independent custody certificates and auditor approvals
@@ -688,22 +688,13 @@ fn prepare_requests(
             },
             intent.material.authority_context_height,
         )?;
-        let request = PricedPrepareV1 {
-            request: PricedPrepareRequestV1 {
-                manifest: manifest.clone(),
-                authorities: authorities.clone(),
-                leg_ordinal: u8::try_from(i)?,
-                shared: evidence.shared.clone(),
-                local: evidence.local[i].clone(),
-            },
-            evidence: PricedPrepareEvidenceV1 {
-                policy: leg.policy.clone(),
-                capsule: evidence.capsules[i].clone(),
-                approvals: vec![approval],
-                availability: availability[i].clone(),
-            },
-        };
-        Ok(request)
+        Ok(PricedPrepareV1 {
+            manifest: manifest.clone(),
+            authorities: authorities.clone(),
+            leg_ordinal: u8::try_from(i)?,
+            approvals: vec![approval],
+            availability: availability[i].clone(),
+        })
     };
     both_legs(attest)
 }
@@ -714,22 +705,24 @@ fn certify_requests(
     sponsor: &Client,
     committees: &[CommitteeEndpoints],
     requests: &[PricedPrepareV1; 2],
+    local: &[PricedLocalLegV1; 2],
 ) -> Result<PricedPrepareBarrierV1> {
-    let [a, b] = requests.each_ref().map(|r| &r.request);
+    let [a, b] = requests;
     ensure!(
         committees.len() == 2
             && a.leg_ordinal == 0
             && b.leg_ordinal == 1
             && a.manifest == b.manifest
             && a.authorities == b.authorities
-            && a.shared == b.shared,
+            && a.availability.body.shared_evidence_digest == a.manifest.shared_evidence_digest
+            && b.availability.body.shared_evidence_digest == a.manifest.shared_evidence_digest,
         "inconsistent Prepare request pair"
     );
     let prepares = both_legs(|i| {
         let committee = &committees[i];
         phase(committee, &members(sponsor, committee, &requests[i])?)
     })?;
-    let deltas = requests.each_ref().map(|r| r.request.local.delta.clone());
+    let deltas = local.each_ref().map(|leg| leg.delta.clone());
     let barrier =
         PricedPrepareBarrierV1::new(a.manifest.clone(), a.authorities.clone(), deltas, prepares)?;
     verify_priced_prepare_barrier_v1(&barrier)?;

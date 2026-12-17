@@ -4629,7 +4629,7 @@ def test_mock_server_pipeline_receipt_keeps_explicit_signed_hash_slot() -> None:
     server = ToriiMockServer().start()
     try:
         base_url = server.base_url.rstrip("/")
-        transaction_hash = "a" * 64
+        transaction_hash = "ab" * 32
         config = requests.post(
             f"{base_url}/__mock__/pipeline/config",
             json={
@@ -4647,7 +4647,7 @@ def test_mock_server_pipeline_receipt_keeps_explicit_signed_hash_slot() -> None:
         response.raise_for_status()
 
         payload = response.json()["payload"]
-        assert payload["entrypoint_hash"] == transaction_hash
+        assert payload["entrypoint_hash"] == _canonical_hash(0xAB)
         assert "signed_transaction_hash" in payload
         assert payload["signed_transaction_hash"] is None
 

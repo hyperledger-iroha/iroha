@@ -1506,11 +1506,13 @@ impl OwnerDirectory {
 
     /// Remove one safe single-link regular file through this retained owner directory.
     ///
-    /// Existing read permissions are preserved; private files still use [`Self::remove_private`].
+    /// Returns the native identity from the validated removal itself, or `None` if
+    /// absent at admission. A later file at the same name is a separate object.
+    /// Existing read permissions are preserved. Private files use [`Self::remove_private`].
     ///
     /// # Errors
     /// Refuses unsafe or changed files/ancestors and native removal/durability errors.
-    pub fn remove_regular(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
+    pub fn remove_regular(&self, name: impl AsRef<OsStr>) -> io::Result<Option<FileIdentity>> {
         let name = checked_name(name.as_ref())?;
         self.revalidate()?;
         let result = self.inner.remove_regular_native(name);

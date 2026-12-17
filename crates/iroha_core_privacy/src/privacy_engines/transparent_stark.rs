@@ -2285,15 +2285,23 @@ impl PrivacyOuterMerkleTreeV1 {
                 let (groups, remainder) = previous.as_chunks::<4>();
                 debug_assert!(remainder.is_empty());
                 let mut parents = vec![PrivacyOuterDigestV1::default(); previous.len() / 2];
-                parents
-                    .as_chunks_mut::<2>()
-                    .0
-                    .par_iter_mut()
-                    .zip(groups.par_iter())
-                    .enumerate()
-                    .for_each(|(i, (out, children))| {
-                        *out = paired.merkle_parents_v1(2 * i as u64, children);
-                    });
+                let output = parents.as_chunks_mut::<2>().0;
+                let hash_pair = |(i, (out, children)): (usize, (&mut [_; 2], &[_; 4]))| {
+                    *out = paired.merkle_parents_v1(2 * i as u64, children);
+                };
+                if groups.len() == 1 || rayon::current_num_threads() == 1 {
+                    output
+                        .iter_mut()
+                        .zip(groups)
+                        .enumerate()
+                        .for_each(hash_pair);
+                } else {
+                    output
+                        .par_iter_mut()
+                        .zip(groups.par_iter())
+                        .enumerate()
+                        .for_each(hash_pair);
+                }
                 parents
             };
             levels.push(next);

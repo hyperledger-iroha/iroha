@@ -1182,6 +1182,10 @@ CORE_MUTATIONS = [
       ["sumeragi::driver::tests::kernel::release_follows_its_lock_record"],
       causes=(ExpectedFailure("a release follows the durable record carrying its lock",
           "crates/iroha_core/src/sumeragi/driver/tests/kernel.rs"),)),
+    m("HC828", "Omit notification of durable body release to open reads",
+      ["sumeragi::driver::payload_worker_tests::lock_superseded_release_preserves_pending_serve_and_fetch"],
+      causes=(ExpectedFailure("a lock-superseded body must not stop the availability worker",
+          "crates/iroha_core/src/sumeragi/driver/payload_worker_tests.rs"),)),
 
     m("HC334", "omit native final freshness after original encoding and admission waits",
       ["sumeragi::executor::prepare_admission_tests::ct5_post_encoding_clock_advance_rolls_back_actual_begin_and_fees_with_original_decode",

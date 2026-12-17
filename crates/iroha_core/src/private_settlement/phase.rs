@@ -35,6 +35,7 @@ use crate::{
         },
         planner::{PrivateSwapLedgerReadV1, exact_priced_lock_keys_v1},
         protocol::{sign_priced_phase_vote_v1, verify_priced_prepare_barrier_v1},
+        transport::PricedPrepareV1,
     },
     state::{
         State, StateView,
@@ -167,32 +168,29 @@ impl PrivateSettlementPhaseSignerV1 {
         authoritative_height: u64,
     ) -> Result<PricedAvailabilityShareV1, PrivateSettlementCommitteeErrorV1> {
         let refused = PrivateSettlementCommitteeErrorV1::Rejected;
-        let (body, admission, verified) = {
+        let (checked, admission, verified) = {
             let snapshot = state.view();
             if u64::try_from(snapshot.height()).ok() != Some(authoritative_height) {
                 return Err(refused);
             }
             let view =
                 PricedCommitteeViewV1::read(&snapshot, authoritative_height).ok_or(refused)?;
-            let (body, _) = upload.checked_body(&view, &self.peer_id)?;
+            let checked = upload.checked_body(&view, &self.peer_id)?;
             upload.check_head(&view)?;
             let admission = store
-                .admit_priced_material_v1(upload, body)
+                .admit_priced_material_v1(upload, checked.body())
                 .map_err(|_| refused)?;
-            let verified = upload.verify_proofs(&view, &self.peer_id)?;
-            (body, admission, verified)
+            let verified = checked.verify_proofs(&view)?;
+            (checked, admission, verified)
         };
         let snapshot = state.view();
         if u64::try_from(snapshot.height()).ok() != Some(authoritative_height) {
             return Err(refused);
         }
         let view = PricedCommitteeViewV1::read(&snapshot, authoritative_height).ok_or(refused)?;
-        if upload.checked_body(&view, &self.peer_id)?.0 != body {
-            return Err(refused);
-        }
-        upload.check_head(&view)?;
+        checked.recheck(&view)?;
         admission.persist().map_err(|_| refused)?;
-        let share = body.sign_after_custody(&self.key_pair)?;
+        let share = checked.body().sign_after_custody(&self.key_pair)?;
         if let Some(verified) = verified {
             store.remember_priced_proofs_v1(verified);
         }
@@ -200,8 +198,8 @@ impl PrivateSettlementPhaseSignerV1 {
     }
 
     /// Verify the final priced availability certificate and local approvals
-    /// against a committed view. Require durable custody and both proofs,
-    /// then stage the exact note transition before signing Prepare.
+    /// against a committed view. Resolve the policy, capsule and both proofs
+    /// exclusively from custody, then stage the exact transition before signing.
     ///
     /// # Errors
     ///
@@ -211,8 +209,7 @@ impl PrivateSettlementPhaseSignerV1 {
         &self,
         state: &StateView<'_>,
         store: &PrivateSettlementFileSidecarStoreV1,
-        request: &PricedPrepareRequestV1,
-        evidence: &PricedPrepareEvidenceV1,
+        prepare: PricedPrepareV1,
         authoritative_height: u64,
     ) -> Result<PricedPhaseVoteV1, PrivateSettlementCommitteeErrorV1> {
         let refused = PrivateSettlementCommitteeErrorV1::Rejected;
@@ -220,23 +217,50 @@ impl PrivateSettlementPhaseSignerV1 {
             return Err(refused);
         }
         let view = PricedCommitteeViewV1::read(state, authoritative_height).ok_or(refused)?;
-        let expected = evidence.verify_for(&view, &self.peer_id, request)?;
-        let bundle = expected.local.bundle_id;
-        let ordinal = expected.local.leg_ordinal;
-        let (held, digest) = store
-            .priced_material_v1(bundle, ordinal)
-            .map_err(|_| refused)?;
-        if held != expected
-            || digest != request.local.digest().map_err(|_| refused)?
-            || store
-                .priced_shared_evidence_v1(expected.shared_evidence_digest)
-                .map_err(|_| refused)?
-                .as_ref()
-                != Some(&request.shared)
+        // Validate the sponsor-bound intent before any lookup. Never let a
+        // caller select a shared file independently of its own payment.
+        let PricedPrepareV1 {
+            manifest,
+            authorities,
+            leg_ordinal: ordinal,
+            approvals,
+            availability,
+        } = prepare;
+        manifest.validate().map_err(|_| refused)?;
+        let bundle = manifest.intent.bundle_id.0;
+        let body = &availability.body;
+        let leg = manifest.legs.get(usize::from(ordinal)).ok_or(refused)?;
+        if body.local.bundle_id != bundle
+            || body.local.leg_ordinal != ordinal
+            || body.local.payload_digest != leg.payload_digest
+            || body.shared_evidence_digest != manifest.shared_evidence_digest
+            || approvals.is_empty()
+            || approvals.len() > iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_AUDITORS_V1
         {
             return Err(refused);
         }
-        let verified = verify_stored_priced_prepare_v1(&view, store, &self.peer_id, request)
+        let (local, capsule, policy) = store
+            .priced_local_for_prepare_v1(&manifest.intent, body)
+            .map_err(|_| refused)?;
+        let shared = store
+            .priced_shared_evidence_v1(body.shared_evidence_digest)
+            .map_err(|_| refused)?
+            .ok_or(refused)?;
+        let request = PricedPrepareRequestV1 {
+            manifest,
+            authorities,
+            leg_ordinal: ordinal,
+            shared,
+            local,
+        };
+        let evidence = PricedPrepareEvidenceV1 {
+            policy,
+            capsule,
+            approvals,
+            availability,
+        };
+        evidence.verify_for(&view, &self.peer_id, &request)?;
+        let verified = verify_stored_priced_prepare_v1(&view, store, &self.peer_id, &request)
             .map_err(PricedCommitteeRefusalV1::redact)?;
         store
             .stage_priced_prepare_v1(&request.shared, &verified)

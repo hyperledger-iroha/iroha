@@ -118,42 +118,87 @@ fn parse_height(name: &str) -> Option<u64> {
         .flatten()
 }
 
+/// An unfinished file read belongs to one instance, logical name and physical object.
+/// The retained descriptor prevents inode reuse for the lifetime of the read.
+pub(super) struct BodyReadLease {
+    height: u64,
+    hash: Hash32,
+    file: FileIdentity,
+    released: AtomicBool,
+}
+
+impl BodyReadLease {
+    pub(super) fn is_released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+}
+
 // Retain the original directory and lock identity without holding a cross-operation lock.
 // Each writer opens its own descriptor of that exact lock so separate handles serialize.
 pub(super) struct BodyReadCustody {
     pub(super) directory: OwnerDirectory,
     lock: File,
-    // Only open, unfinished physical reads participate. No hash or height tombstones
-    // survive a read, so a new publication never inherits a prior release.
-    readers: Arc<Mutex<Vec<(FileIdentity, Weak<AtomicBool>)>>>,
+    // Weak registrations are swept at every admission and release. The high water
+    // mark depends only on concurrent physical reads, never on chain history.
+    readers: Arc<Mutex<Vec<Weak<BodyReadLease>>>>,
 }
 impl BodyReadCustody {
     /// Called under the operation lock, before open hands the descriptor to the worker.
-    pub(super) fn track(&self, identity: FileIdentity) -> io::Result<Arc<AtomicBool>> {
+    pub(super) fn track(
+        &self,
+        source: &AvailabilitySource,
+        file: FileIdentity,
+    ) -> Result<Arc<BodyReadLease>, BodyReadError> {
         let mut readers = self.readers.lock();
-        readers.retain(|(_, flag)| flag.strong_count() != 0);
-        readers.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let released = Arc::new(AtomicBool::new(false));
-        readers.push((identity, Arc::downgrade(&released)));
-        Ok(released)
+        readers.retain(|lease| lease.strong_count() != 0);
+        readers.try_reserve(1).map_err(|_| {
+            BodyReadError::Deferred(ivm::error::ExecutionDeferral::AllocationUnavailable.into())
+        })?;
+        let lease = Arc::new(BodyReadLease {
+            height: source.height(),
+            hash: source.block_hash(),
+            file,
+            released: AtomicBool::new(false),
+        });
+        readers.push(Arc::downgrade(&lease));
+        Ok(lease)
     }
 
-    /// Cancel only readers of the file actually removed by a durable-record release.
-    /// The operation lock serializes this notification with both open and completion.
-    fn released(&self, identity: FileIdentity) {
+    /// Notify only readers of the exact removal. The operation lock serializes
+    /// release with both admission and completion, including allocation retries.
+    fn released(&self, height: u64, hash: Hash32, file: FileIdentity) {
         if cfg!(all(test, sumeragi_core_mutation = "HC828")) {
             return;
         }
-        self.readers.lock().retain(|(file, flag)| {
-            let Some(flag) = flag.upgrade() else {
+        self.readers.lock().retain(|lease| {
+            let Some(lease) = lease.upgrade() else {
                 return false;
             };
-            if *file != identity {
+            if lease.height != height || lease.hash != hash || lease.file != file {
                 return true;
             }
-            flag.store(true, Ordering::Release);
-            false
+            lease.released.store(true, Ordering::Release);
+            true
         });
+    }
+
+    /// Some hosts keep the old name delete-pending until all its descriptors
+    /// close. Let those reads drain before admitting another read of that name.
+    pub(super) fn wait_for_removal(&self, source: &AvailabilitySource) -> io::Result<()> {
+        if self
+            .readers
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|lease| {
+                lease.height == source.height()
+                    && lease.hash == source.block_hash()
+                    && lease.is_released()
+            })
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
     }
 
     pub(super) fn revalidate(&self) -> io::Result<()> {
@@ -522,14 +567,8 @@ impl BodyStore for FileBodyStore {
         self.faults.before(FsStep::Remove, &display)?;
         for hash in hashes {
             self.custody.revalidate()?;
-            let name = hex::encode(hash.0);
-            let Some(original) = directory.open_regular_optional(&name)? else {
-                continue;
-            };
-            let identity = FileIdentity::of(&original)?;
-            directory.require_same_regular_file(&name, &original)?;
-            if directory.remove_regular(&name)? {
-                self.custody.released(identity);
+            if let Some(file) = directory.remove_regular(hex::encode(hash.0))? {
+                self.custody.released(height, *hash, file);
             }
         }
         self.faults.before(FsStep::SyncDir, &display)?;

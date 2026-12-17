@@ -1040,6 +1040,31 @@ fn abandoned_pruned_original_does_not_block_a_later_height() {
     assert_eq!(restored(&store, &third_source, &budget), third);
 }
 
+#[test]
+fn read_admission_waits_only_for_released_descriptors_of_its_own_name() {
+    let root = test_root();
+    let budget = AllocationBudget::new(1 << 25);
+    let (kept, kept_source) = fixture_in(1025, 2, &budget);
+    let (gone, gone_source) = fixture_in(2048, 2, &budget);
+    let store = open(root.path(), &kept_source, &budget);
+    store.put(&kept_source.block_hash(), &kept).unwrap();
+    store.put(&gone_source.block_hash(), &gone).unwrap();
+    let mut first = store.begin_read(gone_source.clone()).unwrap();
+    let second = store.begin_read(gone_source.clone()).unwrap();
+    store.release(2, &[gone_source.block_hash()]).unwrap();
+    assert!(matches!(first.poll(&budget), Ok(BodyReadPoll::Absent)));
+    assert!(matches!(
+        store.begin_read(gone_source.clone()),
+        Err(BodyReadError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+    ));
+    assert_eq!(restored(&store, &kept_source, &budget), kept);
+    drop(second);
+    let mut fresh = store.begin_read(gone_source.clone()).unwrap();
+    assert!(matches!(fresh.poll(&budget), Ok(BodyReadPoll::Absent)));
+    store.put(&gone_source.block_hash(), &gone).unwrap();
+    assert_eq!(restored(&store, &gone_source, &budget), gone);
+}
+
 /// The lock-superseded release (§7.4 body durability) drops exactly the named bodies of one
 /// unapplied height: the other bodies stay readable, a released body reads as absent, and a
 /// repeated release or a release of an absent height succeeds.

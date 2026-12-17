@@ -169,7 +169,7 @@ private final class PipelineURLProtocol: URLProtocol {
     private static var defaultSubmitBody: Data {
         let body: [String: Any] = [
             "payload": [
-                "entrypoint_hash": String(repeating: "d", count: 64),
+                "entrypoint_hash": "hash:\(String(repeating: "D", count: 64))#F071",
                 "signed_transaction_hash": NSNull(),
                 "submitted_at_ms": 1,
                 "submitted_at_height": 2,

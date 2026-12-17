@@ -1,13 +1,7 @@
 //! Object-safe, source-bound storage reads handed to the availability restoration worker.
 
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{io, sync::Arc};
 
 use iroha_allocation::AllocationBudget;
 use iroha_sumeragi::{
@@ -17,7 +11,7 @@ use iroha_sumeragi::{
 
 use super::{
     artifact_read::{ArtifactRead, ArtifactReadError},
-    bodies::BodyReadCustody,
+    bodies::{BodyReadCustody, BodyReadLease},
     body_record::{BodyDecodeError, BodyRecord, BodyRecordDecode},
 };
 
@@ -136,7 +130,7 @@ impl std::error::Error for BodyReadError {
 
 enum ReadState {
     Absent,
-    Reading(ArtifactRead, Arc<AtomicBool>),
+    Reading(ArtifactRead, Arc<BodyReadLease>),
     Decoding(BodyRecordDecode),
     Ready(BodyRecord),
     Consumed,
@@ -161,6 +155,9 @@ impl FileBodyRead {
         // The operation lock and child directory both retire before this call returns.
         let _guard = custody.lock().map_err(BodyReadError::Io)?;
         custody.revalidate().map_err(BodyReadError::Io)?;
+        custody
+            .wait_for_removal(&source)
+            .map_err(BodyReadError::Io)?;
         let state = match ArtifactRead::open_in_child(
             &custody.directory,
             &format!("{:020}", source.height()),
@@ -172,8 +169,8 @@ impl FileBodyRead {
             None => ReadState::Absent,
             Some(read) => {
                 let identity = read.file_identity().map_err(BodyReadError::Io)?;
-                let released = custody.track(identity).map_err(BodyReadError::Io)?;
-                ReadState::Reading(read, released)
+                let lease = custody.track(&source, identity)?;
+                ReadState::Reading(read, lease)
             }
         };
         custody.revalidate().map_err(BodyReadError::Io)?;
@@ -203,7 +200,7 @@ impl BodyReadJob for FileBodyRead {
                     self.state = ReadState::Absent;
                     return Ok(BodyReadPoll::Absent);
                 }
-                ReadState::Reading(read, released) => {
+                ReadState::Reading(read, lease) => {
                     // Cooperating pruning cannot unlink the original child between its
                     // open and held-file validation. Keep decoding outside this lock;
                     // arbitrary refund callbacks run only after its guard is released.
@@ -215,16 +212,18 @@ impl BodyReadJob for FileBodyRead {
                         // Release can retire a single proposal between polls without
                         // applying the height. Discard all its bytes. The caller still
                         // checks committed storage using the original authority.
-                        if released.load(Ordering::Acquire) {
+                        if lease.is_released() {
                             return Ok(None);
                         }
                         read.complete(budget).map(Some)
                     });
                     match completed {
                         Ok(None) => self.state = ReadState::Absent,
-                        Ok(Some(bytes)) => self.state = ReadState::Decoding(BodyRecordDecode::new(bytes)),
+                        Ok(Some(bytes)) => {
+                            self.state = ReadState::Decoding(BodyRecordDecode::new(bytes))
+                        }
                         Err((read, error)) => {
-                            self.state = ReadState::Reading(read, released);
+                            self.state = ReadState::Reading(read, lease);
                             return match error {
                                 ArtifactReadError::Allocation(error) => {
                                     Ok(BodyReadPoll::Pending(ByteAdmissionError::Buffer(error)))

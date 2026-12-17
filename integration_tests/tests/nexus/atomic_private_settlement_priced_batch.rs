@@ -143,7 +143,7 @@ fn certify(
         &evidence,
     )?;
     let approved = start.elapsed();
-    let barrier = certify_requests(sponsor, committees, &requests)?;
+    let barrier = certify_requests(sponsor, committees, &requests, &evidence.local)?;
     Ok(Prepared {
         proofs: [
             Hash::new(&evidence.local[0].apz_proof),

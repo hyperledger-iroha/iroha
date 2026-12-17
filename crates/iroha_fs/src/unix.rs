@@ -1160,6 +1160,7 @@ impl Directory {
     // The public removal bracket owns full entry and every-result exit custody.
     pub(super) fn remove_private_native(&self, name: &OsStr) -> io::Result<bool> {
         self.remove_file_native(name, true, None, LinkPolicy::Single)
+            .map(|removed| removed.is_some())
     }
 
     pub(super) fn remove_private_if_snapshot_native(
@@ -1168,14 +1169,16 @@ impl Directory {
         expected: &FileSnapshot,
     ) -> io::Result<bool> {
         self.remove_file_native(name, true, Some(expected), LinkPolicy::Single)
+            .map(|removed| removed.is_some())
     }
 
-    pub(super) fn remove_regular_native(&self, name: &OsStr) -> io::Result<bool> {
+    pub(super) fn remove_regular_native(&self, name: &OsStr) -> io::Result<Option<FileIdentity>> {
         self.remove_file_native(name, false, None, LinkPolicy::Single)
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {
         self.remove_file_native(name, false, None, LinkPolicy::Counted)
+            .map(|removed| removed.is_some())
     }
 
     fn remove_file_native(
@@ -1184,7 +1187,7 @@ impl Directory {
         private: bool,
         expected: Option<&FileSnapshot>,
         links: LinkPolicy,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<FileIdentity>> {
         let snapshot = |file: &File| {
             if private {
                 journal_snapshot(file)
@@ -1199,7 +1202,7 @@ impl Directory {
             self.open_regular_with_links(name, links)?
         };
         let Some(file) = admitted else {
-            return Ok(false);
+            return Ok(None);
         };
         let before = snapshot(&file)?;
         if expected.is_some_and(|expected| *expected != before) {
@@ -1214,7 +1217,7 @@ impl Directory {
             return Err(changed());
         }
         rustix::fs::unlinkat(&self.current().file, name, AtFlags::empty())?;
-        if links == LinkPolicy::Counted {
+        if !private {
             let after = FileSnapshot::from_metadata(&file.metadata()?);
             let mut expected = before;
             expected.links = before.links.checked_sub(1).ok_or_else(changed)?;
@@ -1226,7 +1229,7 @@ impl Directory {
             }
         }
         self.current().sync()?;
-        Ok(true)
+        Ok(Some(before.identity))
     }
 
     pub(super) fn reconcile_atomic_staging(
@@ -1523,7 +1526,9 @@ impl Directory {
                 }
                 pass.admit_file(snapshot.identity, snapshot.links)?;
                 if !pass.inspecting()
-                    && !self.remove_file_native(name, false, Some(&snapshot), policy)?
+                    && self
+                        .remove_file_native(name, false, Some(&snapshot), policy)?
+                        .is_none()
                 {
                     return Err(changed());
                 }
