@@ -76,8 +76,8 @@
   },
   "Amx.RelayHistory": {
     "crates/iroha_fs/src/unix.rs::pub(super) fn reconcile_atomic_staging(": "0fa854818865b62237a54839eb720f06bb952b23b541b937dcd118ec4a7ebe91",
-    "crates/iroha_fs/src/unix.rs::pub(super) fn sync(&self) -> io::Result<()> {": "5af6f43df50a0113e54a5b81c95410d672c9f14d7fe3665c7a67c06ba59a3119",
-    "crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(": "9e5d81da2fa59299f5078e0827ac5f10fa1e0271c62e4bdbbbe35978c37e6eac",
+    "crates/iroha_fs/src/unix.rs::pub(super) fn sync(&self) -> io::Result<()> {": "9757bd794dd3de2c0aa6a031321fde3c6f1ab7839844722a846dd5f60f920dd5",
+    "crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(": "bee13dd76a6d21aa1f97cf9b7b37cdb4ecf00c4c276b91babf50c4c6554a9951",
     "crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(": "9240fdf44c6198aa7c57ab8baa02c1b0c8b92bc38690563457c957c0111fab3f",
     "crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(": "eead3f237d5e70780e17ed1e262ffedfe2d598ff10d133994c39b1a69ef24b72",
     "crates/irohad/src/amx_relay/pending_custody.rs::fn acquire(": "3ca6622f86e6c25a84d3fb82253363c1cb06607a8613d93e5dee6470f6c3fddb",
@@ -91,8 +91,8 @@
     "crates/iroha_fs/src/unix.rs::#[cfg(any(target_vendor = \"apple\", target_os = \"linux\", target_os = \"android\"))]": "c1bdd02a1c13764369288266ff8967320463a921316314eeda44f8af501a18f0",
     "crates/iroha_fs/src/unix.rs::fn publish_new(source: &File, temporary:": "89471b25e6bf738188941885bf54c876666212e017b211d1a01bf6f07f016bee",
     "crates/iroha_fs/src/unix.rs::fn remove_file_native(": "8092b856842ed643347243cd5a4af9ff4545f2a261c39005e02e68e701837f19",
-    "crates/iroha_fs/src/unix.rs::pub(super) fn open_mutable(": "6aaccb1863fd775c08af76ac0573d9607110024bd2b3f19069f1cd20075329b5",
-    "crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(": "9e5d81da2fa59299f5078e0827ac5f10fa1e0271c62e4bdbbbe35978c37e6eac",
+    "crates/iroha_fs/src/unix.rs::pub(super) fn open_mutable(": "a71d457ad873a574640e4d4cc4d56d35b4005c7c06068027be55dad2929a4e5a",
+    "crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(": "bee13dd76a6d21aa1f97cf9b7b37cdb4ecf00c4c276b91babf50c4c6554a9951",
     "crates/irohad/src/amx_relay/ledger.rs::pub(super) fn begin_observation(": "89f42c46ec3971898ca3453a8e8f4cae71c8779141836abd044b55f8fb05abd1",
     "crates/irohad/src/amx_relay/pending_custody.rs::fn acquire(&self)": "3ca6622f86e6c25a84d3fb82253363c1cb06607a8613d93e5dee6470f6c3fddb",
     "crates/irohad/src/amx_relay/pending_custody.rs::fn admit(&mut self, key:": "01f4c3cefde7cfd3043995b30e1670ff2568ac73e5cfbb032e7ef62edacde4f3",
@@ -110,7 +110,7 @@
   },
   "Amx.RelayRestart": {
     "crates/iroha_fs/src/unix.rs::pub(super) fn reconcile_atomic_staging(": "0fa854818865b62237a54839eb720f06bb952b23b541b937dcd118ec4a7ebe91",
-    "crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(": "9e5d81da2fa59299f5078e0827ac5f10fa1e0271c62e4bdbbbe35978c37e6eac",
+    "crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(": "bee13dd76a6d21aa1f97cf9b7b37cdb4ecf00c4c276b91babf50c4c6554a9951",
     "crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(": "9240fdf44c6198aa7c57ab8baa02c1b0c8b92bc38690563457c957c0111fab3f",
     "crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(": "eead3f237d5e70780e17ed1e262ffedfe2d598ff10d133994c39b1a69ef24b72",
     "crates/irohad/src/amx_relay/ledger.rs::fn select_carrier_identity_native(": "9a13339e3e1aebe56271e6dd0214e64fe356a92143690b57da0d0d6575a9c5da",
@@ -128,7 +128,7 @@
   },
   "Amx.RelayRestartWindow": {
     "crates/iroha_fs/src/unix.rs::pub(super) fn reconcile_atomic_staging(": "0fa854818865b62237a54839eb720f06bb952b23b541b937dcd118ec4a7ebe91",
-    "crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(": "9e5d81da2fa59299f5078e0827ac5f10fa1e0271c62e4bdbbbe35978c37e6eac",
+    "crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(": "bee13dd76a6d21aa1f97cf9b7b37cdb4ecf00c4c276b91babf50c4c6554a9951",
     "crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(": "eead3f237d5e70780e17ed1e262ffedfe2d598ff10d133994c39b1a69ef24b72",
     "crates/irohad/src/amx_relay/ledger.rs::pub(super) fn begin_observation(": "89f42c46ec3971898ca3453a8e8f4cae71c8779141836abd044b55f8fb05abd1",
     "crates/irohad/src/amx_relay/pending_custody.rs::fn inventory(": "b073e44de82d4c0beec57c7de778d88dcaa933ed7be940076d7d92d5a55f4e25",
@@ -335,7 +335,7 @@
   },
   "Fastpq.Examples": {
     "crates/fastpq_isi/src/compact_challenge/tests.rs::fn query_decoding_checks_raw_acceptance_unbiased_range_occupancy_and_sorted_census(": "31a0ad0d5bbbb9b5b1ba801c5cb6a4af3e7e0768d0e9bccb06e35d9226bf279f",
-    "crates/iroha_core/src/fastpq/lane/durable.rs::fn raw_advertisement_never_advances_authenticated_statement_cursor(": "dcc40734f805f567ba112a9a537366b6286a4884a03044fa8ea17b1d208d128a"
+    "crates/iroha_core/src/fastpq/lane/durable.rs::fn raw_advertisement_never_advances_authenticated_statement_cursor(": "98cfad825ce1f2115ab3c10920f3c94f8401a5dbd3bb24fd9f7443e451f6275f"
   },
   "Fastpq.Field": {
     "crates/fastpq_prover/src/field.rs::const EPSILON_V1:": "3ae3f8ad088f9ccfb14945188f20ea53dee555ecd84d5a5c096f6938e73bebcb",
@@ -647,8 +647,8 @@
     "crates/iroha_core/src/fastpq/lane/durable.rs::fn persist(self,": "736c0b7268cc943082a93959309f39a99bbe9d84f2e0fc3880aad78fea5698b5",
     "crates/iroha_core/src/fastpq/lane/durable.rs::fn persist_ref(": "c74c2cb051355f33bfc30505b30b7d048e1714c4ba85f5f6940290142c366c95",
     "crates/iroha_core/src/fastpq/lane/durable.rs::fn position(job:": "73314f1d9cc40b78b2b65eaa3e17f985c4a5e319d58a5d148ca09ff6ae56c542",
-    "crates/iroha_core/src/fastpq/lane/durable.rs::fn recover_next(": "08d336790ed0864576e48e072f080172611b323cd9cadfe84fd9bde7eadc0425",
-    "crates/iroha_core/src/fastpq/lane/producer.rs::fn advance_job(": "e91cb50a41ed4e988c05c7cf1337278271c0ceaffdf1b586788a0c06766e03cf",
+    "crates/iroha_core/src/fastpq/lane/durable.rs::fn recover_next(": "a30d371df73fe7fc457c3a77f1380520de2df43324011a809462e4b837ee822f",
+    "crates/iroha_core/src/fastpq/lane/producer.rs::fn advance_job(": "2b812a838bb23beb8794669a8bd1cfade09d5abd10296bd820b6c3f94fbc304f",
     "crates/iroha_core/src/fastpq/lane/producer.rs::fn persist_completed(": "0cc818e7eb47c37873661d145083922ab08f3cf586d09430de4267a39191ccb4",
     "crates/iroha_core/src/fastpq/lane/source.rs::fn entry(&self, index:": "290cc0ffc591bc925d9cbe3ef1b648c0c004fec06ff8459b01a2869ea86b1c75",
     "crates/iroha_core/src/fastpq/lane/source.rs::fn prepare_owned<'a>(": "7b87b9f0437f94ffa838ae52320a3d16ddfb4842aeef778cb76b60e80623a6f9"

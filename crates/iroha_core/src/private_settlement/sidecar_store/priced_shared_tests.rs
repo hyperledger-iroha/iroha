@@ -608,6 +608,51 @@ fn priced_journal_recovers_each_create_stage_certify_and_prune_cut() {
 }
 
 #[test]
+fn each_priced_transition_flushes_once_and_a_failed_flush_stops_the_store() {
+    use super::super::fault_tests::cut_flush;
+    let (evidence, audits, verified, certificate) = priced_journal_fixture_v1();
+    let shared = evidence.shared();
+    let bundle = verified.bundle_id();
+    let tmp = tempfile::tempdir().unwrap();
+    for step in 0..4 {
+        for fails in [false, true] {
+            let root = tmp.path().join(format!("step-{step}-{fails}"));
+            let store = open_default(&root);
+            let run = |store: &PrivateSettlementFileSidecarStoreV1, operation| match operation {
+                0 => retain_payment_v1(store, &evidence, &audits, 0),
+                1 => store.stage_priced_prepare_v1(&shared, &verified),
+                2 => store.record_priced_registration_v1(&verified, &certificate),
+                3 => store.prune(u64::MAX).map(|_| ()),
+                _ => unreachable!(),
+            };
+            for prior in 0..step {
+                run(&store, prior).unwrap();
+            }
+            let (result, flushes) = cut_flush(if fails { 1 } else { 2 }, || run(&store, step));
+            assert_eq!(flushes, 1, "step {step}");
+            if !fails {
+                result.unwrap();
+                continue;
+            }
+            // Every write was issued, but none is known durable: nothing may be signed over
+            // them until a reopen has read back what the disk kept.
+            assert_eq!(result, Err(StoreError::Backend));
+            for operation in 0..4 {
+                assert_eq!(run(&store, operation), Err(StoreError::Backend));
+            }
+            drop(store);
+            let recovered = open_default(&root);
+            assert_eq!(
+                recovered.priced_material_v1(bundle.0, 0).is_ok(),
+                step < 3,
+                "step {step}"
+            );
+            run(&recovered, step).unwrap();
+        }
+    }
+}
+
+#[test]
 fn live_priced_commitments_refuse_inventory_loss_before_a_retry() {
     let (evidence, _, audits) = priced_evidence_v1();
     let tmp = tempfile::tempdir().unwrap();

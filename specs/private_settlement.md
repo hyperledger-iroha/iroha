@@ -986,7 +986,12 @@ At peak occupancy there are at most 4,096 slots. Freed slots are reused.
 To grow the inventory, the writer publishes one vacant slot and then its new
 size. To create a certified record it publishes the slot's creation intent,
 the record, and finally the held digest, in that order. Each publication uses
-the same fsynced staging and rename as the record. Nonterminal phase changes
+the same synced staging and rename as the record. The writer signs and
+acknowledges nothing until the whole transition is durable, so on Apple
+platforms the syncs inside one transition are write barriers and one full drive
+flush ends it (`iroha_fs::durable_commit`). A power failure then leaves a prefix
+of the transition, which is what a crash between two fsyncs leaves elsewhere. A
+failed final flush poisons the store until restart. Nonterminal phase changes
 replace only the record. A terminal transition persists its evidence in the
 record, then vacates the slot before releasing in-memory reservations. Retention
 pruning can subsequently unlink that terminal record.

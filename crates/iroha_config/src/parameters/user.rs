@@ -4995,6 +4995,8 @@ pub struct FastpqProducer {
     /// Maximum nonempty complete-effect statements admitted before allocation.
     #[config(default = "defaults::zk::fastpq::PRODUCER_MAX_SOURCE_STATEMENTS")]
     pub max_source_statements: std::num::NonZeroU32,
+    /// Background-priority proof threads (unset = as many as the process-wide Rayon pool).
+    pub worker_threads: Option<NonZeroUsize>,
 }
 impl FastpqProducer {
     fn parse(self) -> actual::FastpqProducer {
@@ -5016,6 +5018,9 @@ impl FastpqProducer {
             max_native_steps: self.max_native_steps,
             max_source_entries: self.max_source_entries,
             max_source_statements: self.max_source_statements,
+            worker_threads: self
+                .worker_threads
+                .or(defaults::zk::fastpq::PRODUCER_WORKER_THREADS),
         }
     }
 }
@@ -5029,6 +5034,7 @@ mod fastpq_producer_policy_tests {
             max_native_steps: defaults::zk::fastpq::PRODUCER_MAX_NATIVE_STEPS,
             max_source_entries: defaults::zk::fastpq::PRODUCER_MAX_SOURCE_ENTRIES,
             max_source_statements: defaults::zk::fastpq::PRODUCER_MAX_SOURCE_STATEMENTS,
+            worker_threads: None,
         }
     }
     #[test]
@@ -5041,6 +5047,15 @@ mod fastpq_producer_policy_tests {
             actual.max_source_entries,
             actual::FastpqProducer::default().max_source_entries
         );
+    }
+    #[test]
+    fn producer_policy_keeps_the_configured_worker_count() {
+        assert_eq!(policy().parse().worker_threads, None);
+        let configured = FastpqProducer {
+            worker_threads: NonZeroUsize::new(3),
+            ..policy()
+        };
+        assert_eq!(configured.parse().worker_threads, NonZeroUsize::new(3));
     }
     #[test]
     fn producer_policy_rejects_unbounded_native_turns_and_zero_timers() {

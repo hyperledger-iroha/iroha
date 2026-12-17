@@ -884,7 +884,9 @@ lookup onto the retry path even while the outer check selected a fresh append.
 wire digest. It checks both index observations, length, count and header hash,
 including the sidecar read for an evicted slot. A fresh append takes the next
 writer-locked slot. Ordinary publication synchronizes data, hashes and index
-before the marker. A marker write's file barrier is an observation that the
+before the marker. Apple platforms order these writes with `F_BARRIERFSYNC` and
+the marker's directory sync flushes the drive, so a visible marker implies
+durable block data and success implies both. A marker write's file barrier is an observation that the
 published data is durable. A fresh Unix write discharges it with the barrier
 already issued on the same single-link inode before the rename, unchanged
 since. A retried temporary, restart and stage recovery repeat it. If

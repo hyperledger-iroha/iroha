@@ -486,27 +486,34 @@ impl BodyStore for FileBodyStore {
                     ));
                 }
                 let display = self.dir.join(&height);
-                if original.directory.is_none() {
-                    if let Some(directory) = candidate {
-                        original.directory = Some(directory);
-                    } else {
-                        self.faults.before(FsStep::CreateDir, &display)?;
-                        self.custody.revalidate()?;
-                        original.directory = Some(self.custody.directory.ensure_child(&height)?);
-                    }
-                }
-                // Publication syncs the file, the height directory and its retained parent
-                // before acknowledging the body, including on retry after a partial write.
-                durable_artifact::publish_in(
-                    &*self.faults,
-                    original
-                        .directory
-                        .as_ref()
-                        .expect("retained publication height"),
-                    &display,
-                    &name,
-                    bytes,
-                    || self.custody.revalidate(),
+                // Publication syncs the file, the height directory and its retained parent in
+                // this order and makes all of them durable together before acknowledging the
+                // body, including on retry after a partial write.
+                iroha_fs::durable_commit(
+                    || {
+                        if original.directory.is_none() {
+                            if let Some(directory) = candidate {
+                                original.directory = Some(directory);
+                            } else {
+                                self.faults.before(FsStep::CreateDir, &display)?;
+                                self.custody.revalidate()?;
+                                original.directory =
+                                    Some(self.custody.directory.ensure_child(&height)?);
+                            }
+                        }
+                        durable_artifact::publish_in(
+                            &*self.faults,
+                            original
+                                .directory
+                                .as_ref()
+                                .expect("retained publication height"),
+                            &display,
+                            &name,
+                            bytes,
+                            || self.custody.revalidate(),
+                        )
+                    },
+                    |error| error,
                 )?;
                 self.custody.revalidate()?;
                 *pending = None;
@@ -529,28 +536,33 @@ impl BodyStore for FileBodyStore {
         {
             original.directory = None;
         }
-        self.custody.directory.visit_entries(|name| {
-            self.custody.revalidate()?;
-            let Some(h) = parse_height(&name.to_string_lossy()) else {
-                return Ok(());
-            };
-            if h > height {
-                return Ok(());
-            }
-            let directory = self.custody.directory.open_child(name)?;
-            self.faults.before(FsStep::Remove, &self.dir.join(name))?;
-            self.custody.revalidate()?;
-            directory.visit_entries(|body| {
+        iroha_fs::durable_commit(
+            || {
+                self.custody.directory.visit_entries(|name| {
+                    self.custody.revalidate()?;
+                    let Some(h) = parse_height(&name.to_string_lossy()) else {
+                        return Ok(());
+                    };
+                    if h > height {
+                        return Ok(());
+                    }
+                    let directory = self.custody.directory.open_child(name)?;
+                    self.faults.before(FsStep::Remove, &self.dir.join(name))?;
+                    self.custody.revalidate()?;
+                    directory.visit_entries(|body| {
+                        self.custody.revalidate()?;
+                        directory.remove_regular(body)?;
+                        Ok(())
+                    })?;
+                    self.custody.revalidate()?;
+                    directory.remove_empty()
+                })?;
+                self.faults.before(FsStep::SyncDir, &self.dir)?;
                 self.custody.revalidate()?;
-                directory.remove_regular(body)?;
-                Ok(())
-            })?;
-            self.custody.revalidate()?;
-            directory.remove_empty()
-        })?;
-        self.faults.before(FsStep::SyncDir, &self.dir)?;
-        self.custody.revalidate()?;
-        self.custody.directory.sync()?;
+                self.custody.directory.sync()
+            },
+            |error| error,
+        )?;
         self.custody.revalidate()
     }
 

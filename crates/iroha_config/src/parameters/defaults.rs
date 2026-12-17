@@ -4305,6 +4305,9 @@ pub mod zk {
         pub const PRODUCER_MAX_SOURCE_ENTRIES: std::num::NonZeroU32 = nonzero!(65_536_u32);
         /// Finite admitted canonical nonempty statement count.
         pub const PRODUCER_MAX_SOURCE_STATEMENTS: std::num::NonZeroU32 = nonzero!(16_384_u32);
+        /// Threads that prove and recheck artifacts at background priority (None = as many as
+        /// the process-wide Rayon pool).
+        pub const PRODUCER_WORKER_THREADS: Option<NonZeroUsize> = None;
         /// Default execution mode for the FASTPQ prover (`cpu` or `gpu`).
         pub const EXECUTION_MODE: &str = "cpu";
         /// Default Poseidon pipeline mode (`cpu` or `gpu`).

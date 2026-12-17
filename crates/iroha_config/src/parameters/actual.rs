@@ -2355,6 +2355,9 @@ pub struct FastpqProducer {
     pub max_source_entries: std::num::NonZeroU32,
     /// Complete nonempty source statements admitted before allocation.
     pub max_source_statements: std::num::NonZeroU32,
+    /// Background-priority proof threads, separate from execution and settlement
+    /// verification (None = as many as the process-wide Rayon pool).
+    pub worker_threads: Option<NonZeroUsize>,
 }
 impl Default for FastpqProducer {
     fn default() -> Self {
@@ -2365,6 +2368,7 @@ impl Default for FastpqProducer {
             max_native_steps: d::PRODUCER_MAX_NATIVE_STEPS,
             max_source_entries: d::PRODUCER_MAX_SOURCE_ENTRIES,
             max_source_statements: d::PRODUCER_MAX_SOURCE_STATEMENTS,
+            worker_threads: d::PRODUCER_WORKER_THREADS,
         }
     }
 }

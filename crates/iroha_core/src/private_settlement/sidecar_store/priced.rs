@@ -505,25 +505,27 @@ impl PrivateSettlementFileSidecarStoreV1 {
         )?;
         state.inventory.ensure_slot_available()?;
         let staged_bytes = encode_priced_staged_record_v1(verified, held.pin()?, false)?;
-        let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
-        state.poisoned = true;
-        state.inventory.change_priced(
-            self,
-            PricedRecordV1::Prepare(key),
-            None,
-            Some(Hash::new(&staged_bytes)),
-            || {
-                self.persist_priced_record_v1(
-                    directory,
-                    &priced_file_name_v1(key, PRICED_STAGED_PREPARE_EXTENSION_V1),
-                    &staged_bytes,
-                )
-            },
-        )?;
-        state.priced.staged.insert(key, verified.clone());
-        state.priced.canonical_bytes += staged_bytes.len() as u64;
-        state.poisoned = false;
-        Ok(())
+        Self::commit_transition_v1(state, |state| {
+            let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
+            state.poisoned = true;
+            state.inventory.change_priced(
+                self,
+                PricedRecordV1::Prepare(key),
+                None,
+                Some(Hash::new(&staged_bytes)),
+                || {
+                    self.persist_priced_record_v1(
+                        directory,
+                        &priced_file_name_v1(key, PRICED_STAGED_PREPARE_EXTENSION_V1),
+                        &staged_bytes,
+                    )
+                },
+            )?;
+            state.priced.staged.insert(key, verified.clone());
+            state.priced.canonical_bytes += staged_bytes.len() as u64;
+            state.poisoned = false;
+            Ok(())
+        })
     }
 
     /// The staged result of leg `leg_ordinal` of `bundle_id`, if any.

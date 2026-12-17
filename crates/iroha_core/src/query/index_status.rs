@@ -409,11 +409,13 @@ impl QueryIndexJournal {
                     path: tmp_path.clone(),
                     source,
                 })?;
-            file.sync_all()
-                .map_err(|source| QueryIndexJournalError::Write {
+            // The directory sync after the rename makes both the bytes and the name durable.
+            iroha_fs::sync_file_before_rename(&file).map_err(|source| {
+                QueryIndexJournalError::Write {
                     path: tmp_path.clone(),
                     source,
-                })?;
+                }
+            })?;
         }
         fs::rename(&tmp_path, &self.path).map_err(|source| QueryIndexJournalError::Write {
             path: self.path.clone(),

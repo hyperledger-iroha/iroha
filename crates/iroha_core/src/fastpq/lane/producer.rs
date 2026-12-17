@@ -604,8 +604,7 @@ impl Producer {
             self.job = None;
             return Ok(());
         }
-        let (proving, verification) = engine.limits();
-        if job.recover_next(self.state.kura(), proving, &verification)? {
+        if job.recover_next(self.state.kura(), engine.as_ref())? {
             return check(deadline);
         }
         check(deadline)?;

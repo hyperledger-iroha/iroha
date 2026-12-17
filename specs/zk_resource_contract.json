@@ -24517,14 +24517,12 @@
             "symbols": [
               "MANIFEST_CHUNK_MAX_DIGITS",
               "MANIFEST_CHUNK_GROW_ROWS",
-              "MANIFEST_CHUNK_SHRINK_ROWS",
-              "MANIFEST_CHUNK_WRITERS"
+              "MANIFEST_CHUNK_SHRINK_ROWS"
             ],
             "exprs": {
               "MANIFEST_CHUNK_MAX_DIGITS": "3",
               "MANIFEST_CHUNK_GROW_ROWS": "256",
-              "MANIFEST_CHUNK_SHRINK_ROWS": "8",
-              "MANIFEST_CHUNK_WRITERS": "16"
+              "MANIFEST_CHUNK_SHRINK_ROWS": "8"
             }
           },
           {

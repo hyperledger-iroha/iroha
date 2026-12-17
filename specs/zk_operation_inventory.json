@@ -11588,10 +11588,10 @@
     },
     {
      "token": "ordinary_effects",
-     "path": "crates/iroha_core/src/fastpq/lane/durable.rs",
-     "count": 1,
+     "path": "crates/iroha_core/src/fastpq/lane.rs",
+     "count": 2,
      "route": "not_admission",
-     "note": "Restart recovery of the lane producer (`FastpqWitnessJob::recover_next`): the node re-verifies an artifact it persisted itself in Kura against freshly prepared expectations before advancing its cursor; it admits no external proof."
+     "note": "The lane's proof engine verifies on its own background workers; the second call is the trait's default for test engines. Its one production caller is restart recovery of the lane producer (`FastpqWitnessJob::recover_next`): the node re-verifies an artifact it persisted itself in Kura against freshly prepared expectations before advancing its cursor; it admits no external proof."
     },
     {
      "token": "parliament_registration",

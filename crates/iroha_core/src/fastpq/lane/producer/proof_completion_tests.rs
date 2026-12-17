@@ -162,6 +162,15 @@ impl FastpqProofEngine for ObservedRealEngine {
         self.produced.fetch_add(1, Ordering::SeqCst);
         Ok(output)
     }
+    fn verify(
+        &self,
+        artifact: &[u8],
+        expected: ExpectedExecutionEffects<'_>,
+        budget: &AllocationBudget,
+        reservation: &mut AllocationReservation,
+    ) -> Result<offline_compact::VerifiedArtifact, offline_compact::VerificationError> {
+        self.inner.verify(artifact, expected, budget, reservation)
+    }
 }
 
 fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -466,11 +475,7 @@ fn reject_foreign_artifact(
     let job = restarted.job.as_mut().unwrap();
     let original = std::ptr::from_ref(job.source.entry(0).unwrap().effects());
     assert!(matches!(
-        job.recover_next(
-            &foreign,
-            ProvingLimits::default(),
-            &ExecutionEffectVerificationLimits::default(),
-        ),
+        job.recover_next(&foreign, &RealProofEngine::with_defaults()),
         Err(durable::DurableError::Verification(_))
     ));
     assert_eq!(job.next_statement, 0);
@@ -569,10 +574,7 @@ async fn missing_nonempty_h1_h2_complete_real_proofs_and_recover_after_restart_w
     let produced = Arc::new(AtomicUsize::new(0));
     let activity = Arc::new(parking_lot::Mutex::new(ProofActivity::default()));
     let engine: Arc<dyn FastpqProofEngine> = Arc::new(ObservedRealEngine {
-        inner: RealProofEngine {
-            proving: ProvingLimits::default(),
-            verification: ExecutionEffectVerificationLimits::default(),
-        },
+        inner: RealProofEngine::with_defaults(),
         calls: Arc::clone(&calls),
         produced: Arc::clone(&produced),
         activity: Arc::clone(&activity),

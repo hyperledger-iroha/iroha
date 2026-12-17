@@ -18,8 +18,10 @@ fast transaction validation.
   mutation, and spills entries beyond the configured hot capacity to the
   on-disk cold tier. Cold payloads are written using Norito encoding alongside a
   snapshot manifest (`manifest.json`) that records key hashes, value
-  fingerprints, and relative spill paths. The manifest is written atomically
-  (temp file + fsync) before the snapshot directory is promoted.
+  fingerprints, and relative spill paths. Each snapshot is staged and renamed into
+  place, so a running host sees only whole snapshots. Nothing is fsynced: the block
+  store rebuilds the World, a restarted node never reads the snapshots of an earlier
+  run, and its first snapshot writes every row again.
 - Runtime configuration lives under `iroha_config.parameters.tiered_state`
   (`enabled`, `hot_retained_keys`, `hot_retained_bytes`, `hot_retained_grace_snapshots`,
   `cold_store_root`, `da_store_root`, `max_snapshots`, `max_cold_bytes`). The node
