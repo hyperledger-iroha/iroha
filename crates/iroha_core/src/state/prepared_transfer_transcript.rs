@@ -111,7 +111,7 @@ impl StateTransaction<'_, '_> {
         if deltas.is_empty() {
             return None;
         }
-        let authority_digest = crate::fastpq::authority_digest(authority);
+        let authority_digest = self.prepared_transfer_digests.authority_digest(authority);
         let poseidon_preimage_digest = match deltas.as_slice() {
             [delta] => Some(self.prepared_transfer_digests.digest(
                 delta,

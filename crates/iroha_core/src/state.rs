@@ -574,6 +574,8 @@ use crate::{
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use iroha_data_model::da::types::BlobDigest;
 pub(crate) mod storage_transactions;
+mod transaction_config;
+pub use transaction_config::TransactionConfig;
 // Covers the inclusive 1 MiB canonical Kotodama argument-record boundary,
 // whose conservative decode/materialization escrow is a little over 2 Mi gas,
 // while retaining headroom for the entrypoint wrapper and contract body.
@@ -1752,7 +1754,7 @@ impl Default for WorldData {
 }
 
 // Every original field is admitted now, in the same order. Ordinary maps
-// retain a compact exclusive slot until first use. Cells, trigger sets,
+// borrow their parent directly until first mutable use. Cells, trigger sets,
 // quantity wrappers and explicitly prepaid maps keep their original journals.
 impl<'world, K: MvKey, V: MvValue> StorageField<'world, K, V> {
     fn world_transaction(&mut self) -> WorldMap<'_, 'world, K, V> {
@@ -8530,7 +8532,7 @@ impl Drop for GovernanceProposalsMutForTesting<'_, '_, '_> {
 }
 /// Insert one membership row only when absent, without cloning an index group.
 fn insert_index_member<K: MvKey, M: MvKey>(
-    index: &mut StorageTransaction<'_, (K, M), ()>,
+    index: &mut WorldMap<'_, '_, (K, M), ()>,
     key: &K,
     member: &M,
 ) -> bool {
@@ -8542,7 +8544,7 @@ fn insert_index_member<K: MvKey, M: MvKey>(
 }
 /// Remove one membership row only when present.
 fn remove_index_member<K: MvKey, M: MvKey>(
-    index: &mut StorageTransaction<'_, (K, M), ()>,
+    index: &mut WorldMap<'_, '_, (K, M), ()>,
     key: &K,
     member: &M,
 ) -> bool {
@@ -8553,7 +8555,7 @@ fn remove_index_member<K: MvKey, M: MvKey>(
     true
 }
 /// Increment the count after inserting a previously absent membership row.
-fn increment_index_count<K: MvKey>(counts: &mut StorageTransaction<'_, K, u64>, key: &K) {
+fn increment_index_count<K: MvKey>(counts: &mut WorldMap<'_, '_, K, u64>, key: &K) {
     let count = counts.get(key).copied().unwrap_or(0);
     counts.insert(
         key.clone(),
@@ -8561,7 +8563,7 @@ fn increment_index_count<K: MvKey>(counts: &mut StorageTransaction<'_, K, u64>, 
     );
 }
 /// Decrement the count after deleting an existing membership row.
-fn decrement_index_count<K: MvKey>(counts: &mut StorageTransaction<'_, K, u64>, key: &K) {
+fn decrement_index_count<K: MvKey>(counts: &mut WorldMap<'_, '_, K, u64>, key: &K) {
     let count = counts
         .get(key)
         .copied()
@@ -8659,21 +8661,21 @@ impl<'block> WorldTransaction<'block, '_> {
     pub fn musubi_domain_ownership_generations_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, DomainId, u64> {
-        &mut self.musubi_domain_ownership_generations
+        self.musubi_domain_ownership_generations.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Mutable Musubi archive-commitment storage.
     pub fn musubi_archives_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, ArchiveId, MusubiArchiveRecordV1> {
-        &mut self.musubi_archives
+        self.musubi_archives.journal_mut()
     }
     /// Provides mutable archive locations for finalized-publication tests.
     #[cfg(any(test, feature = "iroha-core-tests"))]
     pub fn musubi_archive_locations_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, MusubiArchiveLocationKeyV1, MusubiArchiveLocationV1> {
-        &mut self.musubi_archive_locations
+        self.musubi_archive_locations.journal_mut()
     }
     /// Provides mutable bundle attestations for finalized-publication tests.
     #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -8684,14 +8686,14 @@ impl<'block> WorldTransaction<'block, '_> {
         MusubiProviderBundleAttestationKeyV1,
         MusubiProviderBundleAttestationRecordV1,
     > {
-        &mut self.musubi_provider_bundle_attestations
+        self.musubi_provider_bundle_attestations.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Provides mutable access to durable smart-contract state for tests and API scaffolding.
     pub fn smart_contract_state_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, StatePath, Vec<u8>> {
-        &mut self.smart_contract_state
+        self.smart_contract_state.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Provides mutable access to contract manifests for tests that need to
@@ -8703,7 +8705,7 @@ impl<'block> WorldTransaction<'block, '_> {
         ContractArtifactId,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     > {
-        &mut self.contract_manifests
+        self.contract_manifests.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Install the minimal internally consistent active-address, materialized
@@ -8771,7 +8773,7 @@ impl<'block> WorldTransaction<'block, '_> {
         iroha_data_model::account::rekey::AccountAlias,
         iroha_data_model::account::AccountId,
     > {
-        &mut self.account_aliases
+        self.account_aliases.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Provides mutable access to reverse account-alias bindings for tests and API scaffolding.
@@ -8782,7 +8784,7 @@ impl<'block> WorldTransaction<'block, '_> {
         iroha_data_model::account::AccountId,
         BTreeSet<iroha_data_model::account::rekey::AccountAlias>,
     > {
-        &mut self.account_aliases_by_account
+        self.account_aliases_by_account.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Insert or replace an account rekey fixture while maintaining its reverse index.
@@ -9339,14 +9341,14 @@ impl<'block> WorldTransaction<'block, '_> {
         self.track_rwa_frozen(rwa_id, next_is_frozen);
     }
     fn track_escrow_index<K: MvKey>(
-        storage: &mut StorageTransaction<'block, (K, EscrowId), ()>,
+        storage: &mut WorldMap<'block, '_, (K, EscrowId), ()>,
         key: &K,
         escrow_id: EscrowId,
     ) {
         insert_index_member(storage, key, &escrow_id);
     }
     fn untrack_escrow_index<K: MvKey>(
-        storage: &mut StorageTransaction<'block, (K, EscrowId), ()>,
+        storage: &mut WorldMap<'block, '_, (K, EscrowId), ()>,
         key: &K,
         escrow_id: &EscrowId,
     ) {
@@ -9546,14 +9548,14 @@ impl<'block> WorldTransaction<'block, '_> {
         Ok(previous)
     }
     fn track_repo_agreement_index(
-        storage: &mut StorageTransaction<'block, (AccountId, RepoAgreementId), ()>,
+        storage: &mut WorldMap<'block, '_, (AccountId, RepoAgreementId), ()>,
         account_id: &AccountId,
         agreement_id: &RepoAgreementId,
     ) {
         insert_index_member(storage, account_id, agreement_id);
     }
     fn untrack_repo_agreement_index(
-        storage: &mut StorageTransaction<'block, (AccountId, RepoAgreementId), ()>,
+        storage: &mut WorldMap<'block, '_, (AccountId, RepoAgreementId), ()>,
         account_id: &AccountId,
         agreement_id: &RepoAgreementId,
     ) {
@@ -15439,30 +15441,22 @@ pub struct StateTransaction<'block, 'state> {
     pub(crate) governance_due_applied: bool,
     #[cfg(feature = "zk-preverify")]
     pub(crate) zk_dedup: &'block mut crate::zk::DedupCache,
-    /// Pipeline execution preferences snapshot for this transaction.
-    pub pipeline: iroha_config::parameters::actual::Pipeline,
+    /// Transaction-local pipeline preferences. Changes never propagate to the block.
+    pub pipeline: TransactionConfig<'block, iroha_config::parameters::actual::Pipeline>,
     /// The exact block-owned immutable policy; rollback never acquires another source.
     static_policy: &'block StaticExecutionPolicy,
-    /// Nexus configuration snapshot for this transaction.
-    pub nexus: iroha_config::parameters::actual::Nexus,
+    /// Nexus configuration published only with a staged lane lifecycle transition.
+    pub nexus: TransactionConfig<'block, iroha_config::parameters::actual::Nexus>,
     /// Active lane incarnation commitments for this transaction overlay.
-    pub lane_incarnations: BTreeMap<LaneId, Hash>,
+    pub lane_incarnations: TransactionConfig<'block, BTreeMap<LaneId, Hash>>,
     /// Latest active or retired incarnation commitment for every lane id seen by this overlay.
-    lane_incarnation_lineage: BTreeMap<LaneId, LaneIncarnationLineage>,
+    lane_incarnation_lineage: TransactionConfig<'block, BTreeMap<LaneId, LaneIncarnationLineage>>,
     /// Global activation height for recreated lane incarnations.
-    pub lane_incarnation_activation_heights: BTreeMap<LaneId, u64>,
-    /// Parent block incarnation activation map updated on transaction apply.
-    block_lane_incarnation_activation_heights: &'block mut BTreeMap<LaneId, u64>,
-    /// Parent block Nexus snapshot updated only when this transaction is applied.
-    block_nexus: &'block mut iroha_config::parameters::actual::Nexus,
+    pub lane_incarnation_activation_heights: TransactionConfig<'block, BTreeMap<LaneId, u64>>,
     /// Parent block manifest snapshot published with accepted lifecycle geometry.
     block_lane_manifests: &'block mut LaneManifestRegistryHandle,
     /// Parent block privacy snapshot published with accepted lifecycle manifests.
     block_lane_privacy_registry: &'block mut LanePrivacyRegistry,
-    /// Parent block incarnation map updated only when this transaction is applied.
-    block_lane_incarnations: &'block mut BTreeMap<LaneId, Hash>,
-    /// Parent block incarnation lineage updated only when this transaction is applied.
-    block_lane_incarnation_lineage: &'block mut BTreeMap<LaneId, LaneIncarnationLineage>,
     /// Parent block lifecycle staging slot updated only when this transaction is applied.
     block_pending_lane_lifecycle: &'block mut Option<PendingAutoscaleLaneLifecycle>,
     /// Whether an earlier accepted transaction already staged a lifecycle transition.
@@ -15477,10 +15471,8 @@ pub struct StateTransaction<'block, 'state> {
     pub lane_compliance: Option<Arc<LaneComplianceEngine>>,
     /// Fraud monitoring configuration snapshot for this transaction.
     pub fraud_monitoring: iroha_config::parameters::actual::FraudMonitoring,
-    /// Zero-knowledge configuration snapshot for this transaction.
-    pub zk: iroha_config::parameters::actual::Zk,
-    /// Parent block ZK configuration snapshot updated when the transaction commits.
-    block_zk: &'block mut iroha_config::parameters::actual::Zk,
+    /// Zero-knowledge configuration published on transaction apply.
+    pub zk: TransactionConfig<'block, iroha_config::parameters::actual::Zk>,
     /// Settlement engine snapshot for this transaction.
     pub settlement_engine: crate::settlement::SettlementEngine,
     /// Display chain identifier snapshot exposed through the display sysvar.
@@ -15664,7 +15656,7 @@ pub struct StateTransaction<'block, 'state> {
     /// transactions that begin with the initial executor and upgrade it later.
     pub(crate) executor_fuel_remaining: u64,
     /// Immutable payment digest hints for this block.
-    prepared_transfer_digests: &'block crate::fastpq::PreparedTransferDigests,
+    pub(crate) prepared_transfer_digests: &'block crate::fastpq::PreparedTransferDigests,
     /// Block-level transfer transcript accumulator shared across transactions.
     fastpq_transcripts:
         &'block mut BTreeMap<Hash, Vec<iroha_data_model::fastpq::TransferTranscript>>,
@@ -24718,14 +24710,14 @@ impl<'block> WorldTransaction<'block, '_> {
     pub fn provider_owners_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ProviderId, AccountId> {
-        &mut self.provider_owners
+        self.provider_owners.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Provides mutable access to provider-ingest completion authorities for tests.
     pub fn provider_ingest_completion_authorities_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ProviderId, ProviderIngestCompletionAuthorityV1> {
-        &mut self.provider_ingest_completion_authorities
+        self.provider_ingest_completion_authorities.journal_mut()
     }
 }
 
@@ -27862,31 +27854,31 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         iroha_data_model::runtime::lifecycle::ChangeSetId,
         iroha_data_model::runtime::lifecycle::ChangeSetRecordV1,
     > {
-        &mut self.runtime_change_sets
+        self.runtime_change_sets.journal_mut()
     }
     /// Provides mutable access to the pin-manifest registry for test scaffolding.
     pub fn pin_manifests_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ManifestDigest, PinManifestRecord> {
-        &mut self.pin_manifests
+        self.pin_manifests.journal_mut()
     }
     /// Provides mutable access to the alias-manifest registry during tests.
     pub fn manifest_aliases_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ManifestAliasId, ManifestAliasRecord> {
-        &mut self.manifest_aliases
+        self.manifest_aliases.journal_mut()
     }
     /// Provides mutable access to replication orders for deterministic test setup.
     pub fn replication_orders_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ReplicationOrderId, ReplicationOrderRecord> {
-        &mut self.replication_orders
+        self.replication_orders.journal_mut()
     }
     /// Provides mutable access to resolver directory records for deterministic tests.
     pub fn soradns_directory_records_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, DirectoryId, ResolverDirectoryRecordV1> {
-        &mut self.soradns_directory_records
+        self.soradns_directory_records.journal_mut()
     }
     /// Provides mutable access to the latest directory pointer for tests.
     pub fn soradns_directory_latest_mut_for_testing(
@@ -27898,11 +27890,11 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
     pub fn governance_referenda_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, String, GovernanceReferendumRecord> {
-        &mut self.governance_referenda
+        self.governance_referenda.journal_mut()
     }
     /// Test helper: get mutable access to elections storage for direct seeding.
     pub fn elections_mut(&mut self) -> &mut StorageTransaction<'block, String, ElectionState> {
-        &mut self.elections
+        self.elections.journal_mut()
     }
     /// Test helper: seed governance locks while retaining the exact expiry index.
     pub fn governance_locks_mut(&mut self) -> GovernanceLocksMutForTesting<'_, 'block, 'world> {
@@ -27912,7 +27904,7 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
     pub fn governance_slashes_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, String, GovernanceSlashLedger> {
-        &mut self.governance_slashes
+        self.governance_slashes.journal_mut()
     }
     /// Test helper: seed governance proposals while retaining the exact typed index.
     pub fn governance_proposals_mut(
@@ -27927,7 +27919,7 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
     pub fn sorafs_authority_proposals_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, [u8; 32], SorafsAuthorityProposalRecordV1> {
-        &mut self.sorafs_authority_proposals
+        self.sorafs_authority_proposals.journal_mut()
     }
     /// Test helper: get mutable access to stored proof records for direct seeding.
     pub fn proofs_mut_for_testing(
@@ -27937,31 +27929,31 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         iroha_data_model::proof::ProofId,
         iroha_data_model::proof::ProofRecord,
     > {
-        &mut self.proofs
+        self.proofs.journal_mut()
     }
     /// Test helper: get mutable access to public lane validators for direct seeding.
     pub fn public_lane_validators_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, (LaneId, AccountId), PublicLaneValidatorRecord> {
-        &mut self.public_lane_validators
+        self.public_lane_validators.journal_mut()
     }
     /// Test helper: get mutable access to public lane stake shares for direct seeding.
     pub fn public_lane_stake_shares_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, (LaneId, AccountId, AccountId), PublicLaneStakeShare> {
-        &mut self.public_lane_stake_shares
+        self.public_lane_stake_shares.journal_mut()
     }
     /// Test helper: get mutable access to stored proof tags for direct seeding.
     pub fn proof_tags_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, iroha_data_model::proof::ProofId, Vec<[u8; 4]>> {
-        &mut self.proof_tags
+        self.proof_tags.journal_mut()
     }
     /// Test helper: get mutable access to the tag → proof index for direct seeding.
     pub fn proofs_by_tag_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ([u8; 4], iroha_data_model::proof::ProofId), ()> {
-        &mut self.proofs_by_tag
+        self.proofs_by_tag.journal_mut()
     }
     /// Test helper: get mutable access to verifying-key registry for seeding.
     pub fn verifying_keys_mut_for_testing(
@@ -27971,20 +27963,20 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         iroha_data_model::proof::VerifyingKeyId,
         iroha_data_model::proof::VerifyingKeyRecord,
     > {
-        &mut self.verifying_keys
+        self.verifying_keys.journal_mut()
     }
     /// Test helper: get mutable access to the verifying-key circuit index for seeding.
     pub fn verifying_keys_by_circuit_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, (String, u32), iroha_data_model::proof::VerifyingKeyId>
     {
-        &mut self.verifying_keys_by_circuit
+        self.verifying_keys_by_circuit.journal_mut()
     }
     /// Test helper: get mutable access to shielded asset state for direct seeding.
     pub fn zk_assets_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, AssetDefinitionId, ZkAssetState> {
-        &mut self.zk_assets
+        self.zk_assets.journal_mut()
     }
 }
 /// Snapshot of consensus-key policy copied into runtime state.
@@ -41317,16 +41309,10 @@ impl<'state> StateBlock<'state> {
             u64::try_from(fields._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX);
         world.retail_fee_height = fields._curr_block.height().get();
         let executor_fuel_remaining = world.parameters.get().executor().fuel.get();
-        let zk = fields.zk.clone();
         let privacy_budget_after_block = fields.privacy_budget_in_block;
         let sccp_verifier_work_after_block = fields.sccp_verifier_work_in_block;
-        let nexus = fields.nexus.clone();
         let lane_manifests = Arc::clone(&fields.lane_manifests);
         let lane_privacy_registry = fields.lane_privacy_registry.clone();
-        let lane_incarnations = fields.lane_incarnations.clone();
-        let lane_incarnation_lineage = fields.lane_incarnation_lineage.clone();
-        let lane_incarnation_activation_heights =
-            fields.lane_incarnation_activation_heights.clone();
         let lane_lifecycle_already_staged_in_block = fields.pending_autoscale_lifecycle.is_some();
         let axt_block_start_snapshot = Arc::clone(
             fields
@@ -41378,19 +41364,14 @@ impl<'state> StateBlock<'state> {
             governance_due_applied: fields.governance_due_applied,
             #[cfg(feature = "zk-preverify")]
             zk_dedup: &mut fields.zk_dedup,
-            pipeline: fields.pipeline.clone(),
+            pipeline: TransactionConfig::new(&mut fields.pipeline),
             static_policy: fields.runtime_policy.static_inputs(),
-            nexus,
-            lane_incarnations,
-            lane_incarnation_lineage,
-            lane_incarnation_activation_heights,
-            block_lane_incarnation_activation_heights: &mut fields
-                .lane_incarnation_activation_heights,
-            block_nexus: &mut fields.nexus,
+            nexus: TransactionConfig::new(&mut fields.nexus),
+            lane_incarnations: TransactionConfig::new(&mut fields.lane_incarnations),
+            lane_incarnation_lineage: TransactionConfig::new(&mut fields.lane_incarnation_lineage),
+            lane_incarnation_activation_heights: TransactionConfig::new(&mut fields.lane_incarnation_activation_heights),
             block_lane_manifests: &mut fields.lane_manifests,
             block_lane_privacy_registry: &mut fields.lane_privacy_registry,
-            block_lane_incarnations: &mut fields.lane_incarnations,
-            block_lane_incarnation_lineage: &mut fields.lane_incarnation_lineage,
             block_pending_lane_lifecycle: &mut fields.pending_autoscale_lifecycle,
             lane_lifecycle_already_staged_in_block,
             pending_lane_lifecycle: None,
@@ -41398,8 +41379,7 @@ impl<'state> StateBlock<'state> {
             lane_privacy_registry,
             lane_compliance: fields.lane_compliance.clone(),
             fraud_monitoring: fields.fraud_monitoring.clone(),
-            zk,
-            block_zk: &mut fields.zk,
+            zk: TransactionConfig::new(&mut fields.zk),
             settlement_engine: fields.settlement_engine.clone(),
             chain_id: fields.chain_id.clone(),
             network_id: fields.network_id,
@@ -44659,11 +44639,16 @@ impl StateTransaction<'_, '_> {
         );
         self.nexus.lane_catalog = lifecycle_update.updated_catalog.clone();
         self.nexus.lane_config = lifecycle_update.updated_lane_config.clone();
-        self.lane_incarnations = lifecycle_update.updated_lane_incarnations.clone();
-        self.lane_incarnation_lineage = lifecycle_update.updated_lane_incarnation_lineage.clone();
-        self.lane_incarnation_activation_heights = lifecycle_update
-            .updated_lane_incarnation_activation_heights
-            .clone();
+        self.lane_incarnations
+            .stage(Box::new(lifecycle_update.updated_lane_incarnations.clone()));
+        self.lane_incarnation_lineage.stage(Box::new(
+            lifecycle_update.updated_lane_incarnation_lineage.clone(),
+        ));
+        self.lane_incarnation_activation_heights.stage(Box::new(
+            lifecycle_update
+                .updated_lane_incarnation_activation_heights
+                .clone(),
+        ));
         self.pending_lane_lifecycle = Some(PendingAutoscaleLaneLifecycle {
             catalog_update: lifecycle_update,
             updated_lane_manifests,
@@ -45589,16 +45574,11 @@ impl StateTransaction<'_, '_> {
             lane_incarnations,
             lane_incarnation_lineage,
             lane_incarnation_activation_heights,
-            block_nexus,
             block_lane_manifests,
             block_lane_privacy_registry,
-            block_lane_incarnations,
-            block_lane_incarnation_lineage,
-            block_lane_incarnation_activation_heights,
             block_pending_lane_lifecycle,
             pending_lane_lifecycle,
             zk,
-            block_zk,
             block_privacy_budget,
             privacy_budget_after_block,
             block_sccp_verifier_work,
@@ -45643,16 +45623,16 @@ impl StateTransaction<'_, '_> {
             ..
         } = self;
         if let Some(pending) = pending_lane_lifecycle {
-            *block_nexus = nexus.clone();
+            nexus.apply();
             *block_lane_manifests = Arc::clone(&pending.updated_lane_manifests);
             *block_lane_privacy_registry = pending.updated_lane_privacy.clone();
-            *block_lane_incarnations = lane_incarnations;
-            *block_lane_incarnation_lineage = lane_incarnation_lineage;
-            *block_lane_incarnation_activation_heights = lane_incarnation_activation_heights;
+            lane_incarnations.apply();
+            lane_incarnation_lineage.apply();
+            lane_incarnation_activation_heights.apply();
             *block_pending_lane_lifecycle = Some(pending);
         }
         canonical_runtime.apply();
-        *block_zk = zk;
+        zk.apply();
         *block_privacy_budget = privacy_budget_after_block;
         *block_sccp_verifier_work = sccp_verifier_work_after_block;
         if let Some(lane_id) = current_lane_id {

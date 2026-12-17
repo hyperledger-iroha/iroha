@@ -92,7 +92,8 @@ impl StateTransaction<'_, '_> {
         };
         if amount.is_zero()
             || receipt.block_height == 0
-            || norito::canonical_frame_len(&receipt)
+            || receipt
+                .budget_frame_len()
                 .map_err(|_| fail("Nexus receipt encoding failed"))?
                 > iroha_data_model::block::consensus::MAX_NEXUS_FEE_RECEIPT_BYTES
             || input

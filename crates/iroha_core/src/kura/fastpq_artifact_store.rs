@@ -305,7 +305,7 @@ impl Kura {
             limits.max_artifact_bytes.get(),
             KIND,
         )?;
-        if let Some(existing) = existing {
+        if let Some(existing) = existing.as_deref() {
             if existing != bytes {
                 return Err(invalid(
                     path,
@@ -357,11 +357,15 @@ impl Kura {
         // A failed sync can leave a visible name, which never suffices for a receipt.
         #[cfg(not(windows))]
         let _durability_original = {
+            // One complete admitted scratch buffer covers both exact reads.
+            // On retry the already compared bytes supply that backing.
+            let mut readback = existing.unwrap_or_else(|| Vec::with_capacity(bytes.len()));
             let (mut file, metadata) = self.open_bound_regular_file_with_exact_bytes_locked(
                 &namespace,
                 &path,
                 bytes,
                 limits.max_artifact_bytes.get(),
+                &mut readback,
                 KIND,
             )?;
             sync_artifact_file(&file).map_err(|error| Error::IO(error, path.clone()))?;
@@ -372,12 +376,15 @@ impl Kura {
                 &mut file,
                 &metadata,
                 bytes,
-                limits.max_artifact_bytes.get(),
+                &mut readback,
                 KIND,
             )?;
+            drop(readback);
             self.inventory_fastpq_artifacts(&namespace, limits)?;
             file
         };
+        #[cfg(windows)]
+        drop(existing);
         #[cfg(windows)]
         let _durability_original =
             self.finish_native_fastpq_object(&namespace, &path, bytes, limits)?;
@@ -1506,6 +1513,38 @@ mod tests {
             kura.refresh_total_disk_usage_bytes().unwrap(),
             before - 7 + 2
         );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn exact_readback_reuses_backing_and_rejects_prefix_suffix_and_drift() {
+        let bytes = vec![0x5a; 33 * 1024];
+        let mut drift = bytes.clone();
+        drift[16 * 1024] ^= 1;
+        let mut readback = Vec::with_capacity(bytes.len());
+        let ptr = readback.as_ptr();
+        let checks = crate::test_allocations::allocations_during(|| {
+            for len in [1, 16 * 1024 - 1, 16 * 1024, 16 * 1024 + 1, 32 * 1024] {
+                let expected = &bytes[..len];
+                assert!(
+                    Kura::evidence_bytes_match(&mut &bytes[..len], expected, &mut readback)
+                        .unwrap()
+                );
+                assert!(
+                    !Kura::evidence_bytes_match(&mut &bytes[..len - 1], expected, &mut readback)
+                        .unwrap()
+                );
+                assert!(
+                    !Kura::evidence_bytes_match(&mut &bytes[..len + 1], expected, &mut readback)
+                        .unwrap()
+                );
+            }
+            assert!(!Kura::evidence_bytes_match(&mut &drift[..], &bytes, &mut readback).unwrap());
+            assert_eq!(readback, drift);
+            assert!(Kura::evidence_bytes_match(&mut &bytes[..], &bytes, &mut readback).unwrap());
+        });
+        assert_eq!(checks, 0);
+        assert_eq!(readback.as_ptr(), ptr);
     }
 
     #[test]

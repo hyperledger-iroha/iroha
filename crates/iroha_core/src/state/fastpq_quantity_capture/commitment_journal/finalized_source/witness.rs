@@ -189,6 +189,7 @@ impl CapturedExecWitness {
     /// charged backing. No source, leaf, tape, census or allocation pool is rebuilt.
     pub(crate) fn admit_quantity_archive(
         &self,
+        workers: Option<&rayon::ThreadPool>,
     ) -> Result<AdmittedQuantityArchive, QuantityCaptureIssue> {
         self.verify_source_binding()
             .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
@@ -199,9 +200,10 @@ impl CapturedExecWitness {
             None
         } else {
             let archive = self.archive.as_ref().map_err(Clone::clone)?;
-            for index in 0..self.source.leaves.as_slice().len() {
-                let _checked = checked_entry(&self.source, archive, index)?;
-            }
+            let source = &self.source;
+            verify_archive_rows(source.leaves.as_slice().len(), workers, |index| {
+                checked_entry(source, archive, index).map(|_| ())
+            })?;
             Some(archive.clone())
         };
         Ok(AdmittedQuantityArchive {
@@ -582,6 +584,88 @@ impl AdmittedQuantityArchive {
         work_counts::counts()
     }
 }
+
+// A synchronous dispatch can take longer than checking a short proposal
+// locally when several validators compete for CPU on the same host.
+const PARALLEL_ARCHIVE_ROWS: usize = 8_192;
+
+/// After the original source and coverage checks, each tape depends only
+/// on its own immutable leaf, census entry and charged archive row. Check
+/// every digest before admission. Any worker miss reruns the ordinary pass
+/// in statement order, retaining the exact first error and original caller.
+fn verify_archive_rows(
+    count: usize,
+    workers: Option<&rayon::ThreadPool>,
+    check: impl Fn(usize) -> Result<(), QuantityCaptureIssue> + Sync,
+) -> Result<(), QuantityCaptureIssue> {
+    use rayon::prelude::*;
+    if count >= PARALLEL_ARCHIVE_ROWS
+        && let Some(workers) = workers
+        && workers.current_num_threads() > 1
+        && norito::core::unmetered_encode_root()
+        && workers.install(|| {
+            (0..count)
+                .into_par_iter()
+                .with_min_len(64)
+                .all(|index| norito::core::unmetered_encode_root() && check(index).is_ok())
+        })
+    {
+        return Ok(());
+    }
+    (0..count).try_for_each(check)
+}
+
+#[test]
+fn parallel_archive_checks_join_every_row_and_replay_refusals_in_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let workers = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let count = PARALLEL_ARCHIVE_ROWS + 1;
+    let visits: Vec<_> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+    verify_archive_rows(count, Some(&workers), |index| {
+        assert!(workers.current_thread_index().is_some());
+        visits[index].fetch_add(1, Relaxed);
+        Ok(())
+    })
+    .unwrap();
+    assert!(visits.iter().all(|seen| seen.load(Relaxed) == 1));
+
+    let sequential = AtomicUsize::new(0);
+    let check = |index| {
+        if workers.current_thread_index().is_none() {
+            assert_eq!(sequential.fetch_add(1, Relaxed), index);
+        }
+        match index {
+            71 => Err(QuantityCaptureIssue::InvalidFacts),
+            2_003 => Err(QuantityCaptureIssue::InterruptedScope),
+            _ => Ok(()),
+        }
+    };
+    for pool in [None, Some(&workers)] {
+        assert_eq!(
+            verify_archive_rows(count, pool, check),
+            Err(QuantityCaptureIssue::InvalidFacts)
+        );
+        assert_eq!(sequential.swap(0, Relaxed), 72);
+    }
+    let serial = |n| {
+        verify_archive_rows(n, Some(&workers), |index| {
+            assert!(workers.current_thread_index().is_none());
+            assert_eq!(sequential.fetch_add(1, Relaxed), index);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sequential.swap(0, Relaxed), n);
+    };
+    serial(PARALLEL_ARCHIVE_ROWS - 1);
+    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || serial(count));
+    let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+    serial(count);
+}
+
 fn checked_entry<'a>(
     source: &'a FinalizedQuantitySource,
     archive: &'a ChargedShared<FrozenQuantityArchive<QuantityArchivedEntry>>,

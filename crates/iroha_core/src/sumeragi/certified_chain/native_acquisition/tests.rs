@@ -534,3 +534,98 @@ fn delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding
     );
     drop((adopted, donor, body, borrowed, borrowed_body));
 }
+
+#[test]
+fn parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_read() {
+    use crate::sumeragi::test_chain::native_payment::{
+        PaymentKind, asset, fee_asset, payment_chain, recipient,
+    };
+    use iroha_data_model::{
+        asset::AssetId,
+        isi::Transfer,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder},
+    };
+
+    let (mut chain, signer) = payment_chain(PaymentKind::Applied, 2);
+    let payer = chain.genesis_account().clone();
+    let mut builder = TransactionBuilder::new(
+        chain.network_id(),
+        payer.clone(),
+        FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                fee_asset(),
+                1_u32.into(),
+            )],
+            None,
+        ),
+    );
+    builder.set_creation_time(std::time::Duration::from_millis(10_100));
+    let signed = builder
+        .with_instructions([Transfer::asset_quantity(
+            AssetId::of(asset("cash"), payer),
+            1_u32,
+            recipient(),
+        )])
+        .sign(signer.private_key());
+    assert_eq!(chain.commit(vec![signed]), [true]);
+
+    let view = chain.state().view();
+    let budget = view.execution_budget();
+    let height = NonZeroUsize::new(2).unwrap();
+    let expected = *view.block_hashes().get(1).unwrap();
+    let kura = view.kura();
+    let resident = kura.resident_parent(height).unwrap();
+    let acquire = || {
+        let mut read = NativeCarrierAcquisition::new_owned(
+            view.kura_handle(),
+            height,
+            expected,
+            budget.clone(),
+            usize::MAX,
+        );
+        let measured = read.complete_measured_with_parent(Some(kura)).unwrap();
+        read.recheck_original_source().unwrap();
+        assert_eq!(
+            read.original_bytes().unwrap().as_slice(),
+            resident.encode_wire().unwrap()
+        );
+        (read, measured)
+    };
+    let (first_read, first) = acquire();
+    let (second_read, second) = acquire();
+    assert!(!SharedSignedBlock::ptr_eq(first.block(), &resident));
+    assert!(SharedSignedBlock::ptr_eq(second.block(), &resident));
+    assert_eq!(first.proposal_identity(), second.proposal_identity());
+    assert_eq!(
+        first.executed_identity().unwrap(),
+        second.executed_identity().unwrap()
+    );
+    assert_ne!(
+        first_read.original_bytes().unwrap().as_slice().as_ptr(),
+        second_read.original_bytes().unwrap().as_slice().as_ptr()
+    );
+
+    let ordinary = |parent: bool| {
+        let mut result = None;
+        let mut source = view.canonical_history();
+        if parent {
+            source = source.for_parent_service();
+        }
+        source
+            .visit_executed_backwards_admitted_until(
+                height,
+                height,
+                |_, _| Ok(()),
+                |receipt| {
+                    result = Some(receipt.block().clone());
+                    Ok(core::ops::ControlFlow::Continue(()))
+                },
+            )
+            .unwrap();
+        result.unwrap()
+    };
+    assert!(!SharedSignedBlock::ptr_eq(&ordinary(true), &resident));
+    assert!(SharedSignedBlock::ptr_eq(&ordinary(true), &resident));
+    assert!(!SharedSignedBlock::ptr_eq(&ordinary(false), &resident));
+}

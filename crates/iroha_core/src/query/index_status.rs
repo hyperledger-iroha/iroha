@@ -4,16 +4,25 @@
 //! needs a durable notion of the latest query snapshot that survived restarts.
 //! This journal stores the latest indexed block height and hash under the Kura
 //! root so aggregate responses can report a stable snapshot marker.
-use super::journal_io::{journal_parent, open_journal_parent};
+//!
+//! Consecutive hashed markers can share the same durable directory entry. A
+//! segment starts with one complete Norito frame and grows only by appending
+//! equally sized frames. Startup verifies the complete prefix. A short final
+//! append has no authority and a complete damaged frame is an error. Creation,
+//! restart and rollover always go through the synced temporary and directory.
+#[cfg(unix)]
+use super::journal_io::{JournalParent, journal_file_metadata_unchanged};
+use super::journal_io::{journal_parent, open_journal_parent, read_bounded_journal_file};
 use iroha_crypto::HashOf;
 use iroha_data_model::block::BlockHeader;
 use norito::{
     codec::{Decode, Encode},
+    core::{Compression, Header, payload_padding_for_layout},
     decode_from_bytes, to_bytes,
 };
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 use thiserror::Error;
@@ -82,7 +91,90 @@ pub enum QueryIndexJournalError {
 pub struct QueryIndexJournal {
     path: PathBuf,
     status: QueryIndexStatus,
+    // A clone has its own in-memory snapshot. Writes by clones share the
+    // one file owner and cannot race an append against its replacement.
+    #[cfg(unix)]
+    append: std::sync::Arc<parking_lot::Mutex<Option<AppendTarget>>>,
 }
+
+/// Only a successfully promoted, directory-synced file can seed this owner.
+/// No file found by opening a path, including a restart, acquires this right.
+#[cfg(unix)]
+#[derive(Debug)]
+struct AppendTarget {
+    parent: JournalParent,
+    file: fs::File,
+    revision: fs::Metadata,
+    bytes: Vec<u8>,
+    height: u64,
+    stride: usize,
+}
+
+#[cfg(unix)]
+impl AppendTarget {
+    /// Compare all retained bytes (at most 4 KiB), descriptor and named
+    /// generation. A separate temporary could take precedence on restart.
+    fn check(&self, path: &Path, temp: &Path) -> io::Result<fs::Metadata> {
+        use std::os::unix::fs::FileExt as _;
+
+        self.parent.verify()?;
+        let opened = self.file.metadata()?;
+        let mut actual = [0; QueryIndexJournal::JOURNAL_MAX_BYTES as usize];
+        let actual = &mut actual[..self.bytes.len()];
+        if opened.len() != self.bytes.len() as u64 {
+            return Err(io::Error::other("query marker length changed"));
+        }
+        self.file.read_exact_at(actual, 0)?;
+        if actual != self.bytes.as_slice()
+            || !journal_file_metadata_unchanged(&opened, &fs::symlink_metadata(path)?)
+            || !matches!(fs::symlink_metadata(temp), Err(err) if err.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(io::Error::other("query marker binding changed"));
+        }
+        self.parent.verify()?;
+        Ok(opened)
+    }
+
+    fn can_append(&self, height: u64, frame: &[u8]) -> bool {
+        self.height.checked_add(1) == Some(height)
+            && self.stride == frame.len()
+            && self.bytes.len().saturating_add(frame.len())
+                <= QueryIndexJournal::JOURNAL_MAX_BYTES as usize
+            && same_frame_header(&self.bytes, frame)
+    }
+
+    fn append(&mut self, path: &Path, temp: &Path, height: u64, frame: &[u8]) -> io::Result<()> {
+        let before = self.check(path, temp)?;
+        if !journal_file_metadata_unchanged(&self.revision, &before) {
+            return Err(io::Error::other("query marker changed since the last sync"));
+        }
+        // The original descriptor was created with O_APPEND. Never truncate
+        // or seek over an acknowledged record, including after a short write.
+        self.file.write_all(frame)?;
+        self.file.sync_all()?;
+        self.bytes.extend_from_slice(frame);
+        self.revision = self.check(path, temp)?;
+        self.height = height;
+        Ok(())
+    }
+}
+
+/// An append has the same header except for the payload checksum. For a torn
+/// header, compare every available field byte with the first complete frame.
+fn same_frame_header(first: &[u8], next: &[u8]) -> bool {
+    let mut header = [0; Header::SIZE];
+    header.copy_from_slice(&first[..Header::SIZE]);
+    let len = next.len().min(Header::SIZE);
+    header[..len].copy_from_slice(&next[..len]);
+    let (Ok(a), Ok(b)) = (Header::read(first), Header::read(&header[..])) else {
+        return false;
+    };
+    a.schema == b.schema
+        && a.compression == b.compression
+        && a.layout() == b.layout()
+        && a.length == b.length
+}
+
 /// Closed deterministic recovery failures used only by real-file regression fixtures.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +212,7 @@ impl QueryIndexJournal {
     /// Filename used to persist query index status next to the block store.
     pub const JOURNAL_FILE: &'static str = "query-index-status.norito";
     const JOURNAL_VERSION: u32 = 1;
-    /// Maximum encoded bytes in one persisted status marker.
+    /// Maximum encoded bytes in one journal, including every appended marker.
     pub(crate) const JOURNAL_MAX_BYTES: u64 = 4 * 1024;
     /// Build the canonical journal path under the provided root.
     #[must_use]
@@ -137,6 +229,8 @@ impl QueryIndexJournal {
         Self {
             path: path.into(),
             status: QueryIndexStatus::default(),
+            #[cfg(unix)]
+            append: Default::default(),
         }
     }
     /// Load a journal from disk, preferring a valid temp file when present.
@@ -153,78 +247,92 @@ impl QueryIndexJournal {
         if path.as_os_str().is_empty() {
             return Ok(journal);
         }
-        let main = if path.exists() {
-            Some(Self::load_persisted(&path))
-        } else {
-            None
-        };
-        let tmp = if tmp_path.exists() {
-            Some(Self::load_persisted(&tmp_path))
-        } else {
-            None
-        };
-        let (persisted, read_path) = match (tmp, main) {
+        let main = Self::read_marker(&path, false).transpose();
+        let tmp = Self::read_marker(&tmp_path, true).transpose();
+        let (persisted, promote) = match (tmp, main) {
             (None, None) => return Ok(journal),
-            (Some(Ok(persisted)), _) => (persisted, tmp_path.clone()),
+            (Some(Ok(persisted)), _) => (persisted, true),
             (Some(Err(tmp_err)), None) => return Err(tmp_err),
-            (Some(Err(_)) | None, Some(Ok(persisted))) => (persisted, path.clone()),
+            (Some(Err(_)) | None, Some(Ok(persisted))) => (persisted, false),
             (None | Some(Err(_)), Some(Err(err))) => return Err(err),
         };
         journal.status = persisted.status;
-        if read_path != path {
-            Self::promote_temp_journal(&read_path, &path)?;
+        if promote {
+            Self::promote_temp_journal(&tmp_path, &path)?;
         }
         Ok(journal)
     }
-    fn load_persisted(path: &Path) -> Result<PersistedQueryIndexStatus, QueryIndexJournalError> {
-        let file = fs::File::open(path).map_err(|source| QueryIndexJournalError::Read {
+
+    fn read_marker(
+        path: &Path,
+        temporary: bool,
+    ) -> Result<Option<PersistedQueryIndexStatus>, QueryIndexJournalError> {
+        let bytes = read_bounded_journal_file(path, Self::JOURNAL_MAX_BYTES as usize).map_err(
+            |source| QueryIndexJournalError::Read {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
+        bytes
+            .map(|data| Self::last_marker(path, &data, temporary))
+            .transpose()
+    }
+
+    fn last_marker(
+        path: &Path,
+        bytes: &[u8],
+        temporary: bool,
+    ) -> Result<PersistedQueryIndexStatus, QueryIndexJournalError> {
+        let decode = |source| QueryIndexJournalError::Decode {
             path: path.to_path_buf(),
             source,
-        })?;
-        let metadata = file
-            .metadata()
-            .map_err(|source| QueryIndexJournalError::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if !metadata.is_file() || metadata.len() > Self::JOURNAL_MAX_BYTES {
-            return Err(QueryIndexJournalError::Read {
-                path: path.to_path_buf(),
-                source: std::io::Error::other(format!(
-                    "journal is not a regular file within the {}-byte limit",
-                    Self::JOURNAL_MAX_BYTES
-                )),
-            });
+        };
+        let invalid = || decode(norito::core::Error::LengthMismatch);
+        let header = Header::read(bytes).map_err(decode)?;
+        let stride = usize::try_from(header.length)
+            .ok()
+            .and_then(|len| {
+                len.checked_add(
+                    Header::SIZE
+                        + payload_padding_for_layout::<PersistedQueryIndexStatus>(header.layout()),
+                )
+            })
+            .ok_or_else(invalid)?;
+        if header.compression != Compression::None
+            || stride > bytes.len()
+            || (temporary && stride != bytes.len())
+        {
+            return Err(invalid());
         }
-        let mut bytes = Vec::new();
-        file.take(Self::JOURNAL_MAX_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|source| QueryIndexJournalError::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > Self::JOURNAL_MAX_BYTES {
-            return Err(QueryIndexJournalError::Read {
-                path: path.to_path_buf(),
-                source: std::io::Error::other(format!(
-                    "journal grew beyond the {}-byte limit while reading",
-                    Self::JOURNAL_MAX_BYTES
-                )),
-            });
+        let mut last: Option<PersistedQueryIndexStatus> = None;
+        for frame in bytes.chunks(stride) {
+            if !same_frame_header(bytes, frame) {
+                return Err(invalid());
+            }
+            if frame.len() != stride {
+                // Only the main name can have an interrupted append. A
+                // temporary always contains precisely one new complete tip.
+                break;
+            }
+            let record: PersistedQueryIndexStatus = decode_from_bytes(frame).map_err(decode)?;
+            if record.version != Self::JOURNAL_VERSION {
+                return Err(QueryIndexJournalError::UnsupportedVersion {
+                    path: path.to_path_buf(),
+                    version: record.version,
+                });
+            }
+            if (stride != bytes.len() && record.status.indexed_block_hash.is_none())
+                || last.as_ref().is_some_and(|prev| {
+                    prev.status.indexed_height.checked_add(1) != Some(record.status.indexed_height)
+                })
+            {
+                return Err(invalid());
+            }
+            last = Some(record);
         }
-        let persisted: PersistedQueryIndexStatus =
-            decode_from_bytes(&bytes).map_err(|source| QueryIndexJournalError::Decode {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if persisted.version != Self::JOURNAL_VERSION {
-            return Err(QueryIndexJournalError::UnsupportedVersion {
-                path: path.to_path_buf(),
-                version: persisted.version,
-            });
-        }
-        Ok(persisted)
+        last.ok_or_else(invalid)
     }
+
     fn temp_path(path: &Path) -> PathBuf {
         path.with_extension("norito.tmp")
     }
@@ -376,11 +484,13 @@ impl QueryIndexJournal {
         self.status.indexed_height = indexed_height;
         self.status.indexed_block_hash = indexed_block_hash;
     }
-    /// Persist the journal atomically to disk.
+    /// Persist the latest marker before returning. New names require both
+    /// file and directory durability. A consecutive append leaves the
+    /// already synced name unchanged and still syncs the original file.
     ///
     /// # Errors
     ///
-    /// Returns [`QueryIndexJournalError`] when encoding or writing fails.
+    /// Returns [`QueryIndexJournalError`] when encoding, binding or writing fails.
     pub fn persist(&self) -> Result<(), QueryIndexJournalError> {
         if self.path.as_os_str().is_empty() {
             return Ok(());
@@ -391,47 +501,89 @@ impl QueryIndexJournal {
         };
         let bytes = to_bytes(&payload).map_err(QueryIndexJournalError::Encode)?;
         let tmp_path = Self::temp_path(&self.path);
-        {
-            let parent = journal_parent(&self.path);
-            fs::create_dir_all(parent).map_err(|source| QueryIndexJournalError::Write {
-                path: self.path.clone(),
-                source,
-            })?;
-        }
-        {
-            let mut file =
-                fs::File::create(&tmp_path).map_err(|source| QueryIndexJournalError::Write {
-                    path: tmp_path.clone(),
-                    source,
-                })?;
-            file.write_all(&bytes)
-                .map_err(|source| QueryIndexJournalError::Write {
-                    path: tmp_path.clone(),
-                    source,
-                })?;
-            file.sync_all()
-                .map_err(|source| QueryIndexJournalError::Write {
-                    path: tmp_path.clone(),
-                    source,
-                })?;
-        }
-        fs::rename(&tmp_path, &self.path).map_err(|source| QueryIndexJournalError::Write {
+        let write = |source| QueryIndexJournalError::Write {
             path: self.path.clone(),
             source,
-        })?;
+        };
+        let stage = |source| QueryIndexJournalError::Write {
+            path: tmp_path.clone(),
+            source,
+        };
+        if bytes.len() > Self::JOURNAL_MAX_BYTES as usize {
+            return Err(write(io::Error::other(
+                "query marker exceeds its byte limit",
+            )));
+        }
+
+        #[cfg(unix)]
+        let eligible =
+            self.status.indexed_block_hash.is_some() && norito::core::unmetered_encode_root();
+        #[cfg(unix)]
+        let mut owner = self.append.lock();
+        // Take before any I/O. Short writes, sync failures, path changes or a
+        // failed compaction leave no right to extend an uncertain generation.
+        #[cfg(unix)]
+        if let Some(mut target) = owner.take()
+            && eligible
+            && target.can_append(self.status.indexed_height, &bytes)
         {
-            let parent = journal_parent(&self.path);
-            let dir = open_journal_parent(&self.path).map_err(|source| {
-                QueryIndexJournalError::Write {
-                    path: parent.to_path_buf(),
-                    source,
-                }
-            })?;
-            dir.sync_all()
-                .map_err(|source| QueryIndexJournalError::Write {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
+            target
+                .append(&self.path, &tmp_path, self.status.indexed_height, &bytes)
+                .map_err(write)?;
+            *owner = Some(target);
+            return Ok(());
+        }
+
+        let parent = journal_parent(&self.path);
+        let directory_error = |source| QueryIndexJournalError::Write {
+            path: parent.to_path_buf(),
+            source,
+        };
+        fs::create_dir_all(parent).map_err(directory_error)?;
+        let directory = open_journal_parent(&self.path).map_err(directory_error)?;
+        // Only unlink a direct regular recovery file. Never open a previously
+        // named inode for truncation or append, even after a refused write.
+        match crate::secure_file_metadata::from_path(&tmp_path) {
+            Ok(metadata)
+                if metadata.is_file() && crate::secure_file_metadata::is_single_link(&metadata) =>
+            {
+                fs::remove_file(&tmp_path).map_err(stage)?;
+            }
+            Ok(_) => return Err(stage(io::Error::other("invalid query marker temporary"))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(stage(error)),
+        }
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.read(true).append(true);
+        let mut file = options.open(&tmp_path).map_err(stage)?;
+        file.write_all(&bytes).map_err(stage)?;
+        file.sync_all().map_err(stage)?;
+        #[cfg(not(unix))]
+        drop(file);
+        #[cfg(unix)]
+        if !journal_file_metadata_unchanged(
+            &file.metadata().map_err(stage)?,
+            &fs::symlink_metadata(&tmp_path).map_err(stage)?,
+        ) {
+            return Err(stage(io::Error::other("query marker temporary changed")));
+        }
+        directory.verify().map_err(directory_error)?;
+        fs::rename(&tmp_path, &self.path).map_err(write)?;
+        directory.sync_all().map_err(directory_error)?;
+        #[cfg(unix)]
+        if eligible {
+            let mut target = AppendTarget {
+                parent: directory,
+                revision: file.metadata().map_err(write)?,
+                file,
+                height: self.status.indexed_height,
+                stride: bytes.len(),
+                bytes,
+            };
+            target.revision = target.check(&self.path, &tmp_path).map_err(write)?;
+            *owner = Some(target);
         }
         Ok(())
     }
@@ -442,6 +594,230 @@ mod tests {
     use iroha_crypto::Hash;
     fn sample_hash(byte: u8) -> HashOf<BlockHeader> {
         HashOf::from_untyped_unchecked(Hash::new([byte; Hash::LENGTH]))
+    }
+
+    fn hashed_marker(height: u64) -> Vec<u8> {
+        to_bytes(&PersistedQueryIndexStatus {
+            version: QueryIndexJournal::JOURNAL_VERSION,
+            status: QueryIndexStatus {
+                indexed_height: height,
+                indexed_block_hash: Some(sample_hash(height.to_le_bytes()[0])),
+            },
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn interrupted_appends_recover_only_complete_frames_and_never_promote_partial_temps() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = QueryIndexJournal::journal_path(directory.path());
+        let temp = QueryIndexJournal::temp_path(&path);
+        let prefix = [hashed_marker(1), hashed_marker(2)].concat();
+        let next = hashed_marker(3);
+        for end in 0..next.len() {
+            let segment = [prefix.as_slice(), &next[..end]].concat();
+            let tip = QueryIndexJournal::last_marker(&path, &segment, false).unwrap();
+            assert_eq!(tip.status.indexed_height, 2);
+            assert_eq!(tip.status.indexed_block_hash, Some(sample_hash(2)));
+            assert!(QueryIndexJournal::last_marker(&temp, &segment, true).is_err());
+            assert!(QueryIndexJournal::last_marker(&path, &next[..end], false).is_err());
+        }
+        let interrupted = [prefix.as_slice(), &next[..next.len() - 1]].concat();
+        fs::write(&temp, &interrupted).unwrap();
+        assert!(QueryIndexJournal::load(&path).is_err());
+        fs::write(&path, &interrupted).unwrap();
+        let mut loaded = QueryIndexJournal::load(&path).unwrap();
+        assert_eq!(loaded.snapshot().indexed_height, 2);
+        assert_eq!(fs::read(&temp).unwrap(), interrupted);
+        loaded.set_latest(3, Some(sample_hash(3)));
+        loaded.persist().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), next);
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn malformed_or_nonconsecutive_marker_segments_are_rejected() {
+        let path = Path::new(QueryIndexJournal::JOURNAL_FILE);
+        let first = hashed_marker(1);
+        let mut corrupt = hashed_marker(2);
+        *corrupt.last_mut().unwrap() ^= 1;
+        let mut bad_header = hashed_marker(2);
+        bad_header[0] ^= 1;
+        bad_header.truncate(Header::SIZE - 1);
+        for segment in [
+            [first.clone(), bad_header].concat(),
+            [first.clone(), corrupt.clone()].concat(),
+            [corrupt, hashed_marker(3)].concat(),
+            [first.clone(), first.clone()].concat(),
+            [first, hashed_marker(3)].concat(),
+            [hashed_marker(u64::MAX), hashed_marker(0)].concat(),
+        ] {
+            assert!(QueryIndexJournal::last_marker(path, &segment, false).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn consecutive_hashed_markers_share_one_inode_until_bounded_rollover() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = QueryIndexJournal::journal_path(directory.path());
+        let mut journal = QueryIndexJournal::new(&path);
+        let mut expected = hashed_marker(1);
+        let capacity = QueryIndexJournal::JOURNAL_MAX_BYTES / expected.len() as u64;
+        assert!(capacity > 2);
+        journal.set_latest(1, Some(sample_hash(1)));
+        journal.persist().unwrap();
+        let original = fs::File::open(&path).unwrap();
+        let inode = original.metadata().unwrap().ino();
+        let mut writer = journal.clone();
+        for height in 2..=capacity + 1 {
+            writer.set_latest(height, Some(sample_hash(height.to_le_bytes()[0])));
+            writer.persist().unwrap();
+            if height > capacity {
+                expected.clear();
+            }
+            expected.extend(hashed_marker(height));
+            assert_eq!(
+                fs::metadata(&path).unwrap().ino() == inode,
+                height <= capacity
+            );
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            assert!(!QueryIndexJournal::temp_path(&path).exists());
+            assert_eq!(
+                QueryIndexJournal::load(&path).unwrap().snapshot(),
+                writer.snapshot()
+            );
+        }
+        assert_eq!(journal.snapshot().indexed_height, 1);
+        let mut restarted = QueryIndexJournal::load(&path).unwrap();
+        restarted.set_latest(capacity + 2, Some(sample_hash(9)));
+        restarted.persist().unwrap();
+        // A fresh owner has replaced the cloned writer's last segment.
+        journal.set_latest(capacity + 2, Some(sample_hash(10)));
+        assert!(journal.persist().is_err());
+        assert_eq!(
+            QueryIndexJournal::load(&path).unwrap().snapshot(),
+            restarted.snapshot()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_append_refuses_mutation_rebinding_and_competing_temporaries() {
+        use std::os::unix::fs::symlink;
+
+        for change in [
+            "rewrite",
+            "replace",
+            "hardlink",
+            "symlink",
+            "parent",
+            "temporary",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("store");
+            let path = QueryIndexJournal::journal_path(&root);
+            let other = directory.path().join("other");
+            let temp = QueryIndexJournal::temp_path(&path);
+            let mut journal = QueryIndexJournal::new(&path);
+            journal.set_latest(1, Some(sample_hash(1)));
+            journal.persist().unwrap();
+            match change {
+                "rewrite" => fs::write(&path, hashed_marker(7)).unwrap(),
+                "replace" => {
+                    fs::rename(&path, &other).unwrap();
+                    fs::write(&path, hashed_marker(1)).unwrap();
+                }
+                "hardlink" => fs::hard_link(&path, &other).unwrap(),
+                "symlink" => {
+                    fs::rename(&path, &other).unwrap();
+                    symlink(&other, &path).unwrap();
+                }
+                "parent" => {
+                    fs::rename(&root, &other).unwrap();
+                    symlink(&other, &root).unwrap();
+                }
+                "temporary" => fs::write(&temp, hashed_marker(7)).unwrap(),
+                _ => unreachable!(),
+            }
+            let before = fs::read(&path).unwrap();
+            journal.set_latest(2, Some(sample_hash(2)));
+            assert!(journal.persist().is_err(), "{change}");
+            assert!(journal.append.lock().is_none());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            if other.is_file() {
+                assert_eq!(fs::read(&other).unwrap(), hashed_marker(1));
+            }
+            if temp.exists() {
+                assert_eq!(fs::read(&temp).unwrap(), hashed_marker(7));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_temporary_must_be_a_direct_single_link_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = QueryIndexJournal::journal_path(directory.path());
+        let temp = QueryIndexJournal::temp_path(&path);
+        let other = directory.path().join("other");
+        fs::write(&other, hashed_marker(1)).unwrap();
+        let mut journal = QueryIndexJournal::new(&path);
+        journal.set_latest(2, Some(sample_hash(2)));
+        for hard_link in [true, false] {
+            if hard_link {
+                fs::hard_link(&other, &temp).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&other, &temp).unwrap();
+            }
+            assert!(journal.persist().is_err());
+            assert!(QueryIndexJournal::load(&path).is_err());
+            assert!(!path.exists());
+            assert_eq!(fs::read(&other).unwrap(), hashed_marker(1));
+            fs::remove_file(&temp).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonconsecutive_hashless_and_metered_publications_use_a_fresh_segment() {
+        use norito::core::{EncodeWorkLimits, with_bounded_encode_work, with_decode_limits_scope};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = QueryIndexJournal::journal_path(directory.path());
+        let mut journal = QueryIndexJournal::new(&path);
+        for height in [1, 7, 6, 6] {
+            journal.set_latest(height, Some(sample_hash(height as u8)));
+            journal.persist().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), hashed_marker(height));
+        }
+        journal.set_latest(7, Some(sample_hash(7)));
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 4096,
+            max_byte_visits: 0,
+            max_operations: 0,
+            max_depth: 8,
+        };
+        let result = with_bounded_encode_work::<()>(limits, || match journal.persist() {
+            Err(QueryIndexJournalError::Encode(error)) => Err(error),
+            other => panic!("expected an encode refusal, got {other:?}"),
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), hashed_marker(6));
+        with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            journal.persist().unwrap();
+        });
+        assert_eq!(fs::read(&path).unwrap(), hashed_marker(7));
+        assert!(journal.append.lock().is_none());
+        journal.set_latest(8, None);
+        journal.persist().unwrap();
+        assert!(journal.append.lock().is_none());
+        assert_eq!(
+            QueryIndexJournal::load(&path).unwrap().snapshot(),
+            journal.snapshot()
+        );
     }
     #[test]
     fn load_missing_query_index_journal_returns_empty_snapshot() {

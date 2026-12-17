@@ -558,13 +558,17 @@ fn quoted_authority_record_gas(world: &impl WorldReadOnly, subject: FeeQuoteSubj
     let controller = match subject {
         FeeQuoteSubject::Signed(transaction)
         | FeeQuoteSubject::Execution(&super::ExecutionFeeInput { transaction, .. }) => {
+            // A present record admits only Recorded or a refusal, both
+            // priced at zero. This is a write quote only. Actual admission
+            // and execution still bind the witness and check for conflict.
+            let record = world.account_controller(transaction.authority());
+            if record.is_some() && norito::core::unmetered_encode_root() {
+                return 0;
+            }
             let Ok(witness) = transaction.bound_authority_witness() else {
                 return 0;
             };
-            match authority_record_step(
-                world.account_controller(transaction.authority()),
-                witness.view(),
-            ) {
+            match authority_record_step(record, witness.view()) {
                 Ok(AuthorityRecordStep::Write(controller)) => controller,
                 _ => return 0,
             }

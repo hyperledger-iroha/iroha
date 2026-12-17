@@ -180,3 +180,62 @@ fn directory_refresh_and_expiry_use_the_original_lane_projection() {
             .is_active()
     );
 }
+
+#[test]
+fn transaction_configuration_borrows_until_write_and_respects_publication_rules() {
+    let state = blank_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let pipeline = std::ptr::from_ref(&block.pipeline);
+    let nexus = std::ptr::from_ref(&block.nexus);
+    let zk = std::ptr::from_ref(&block.zk);
+    let lanes = std::ptr::from_ref(&block.lane_incarnations);
+    let lineage = std::ptr::from_ref(&block.lane_incarnation_lineage);
+    let activations = std::ptr::from_ref(&block.lane_incarnation_activation_heights);
+    let workers = block.pipeline.workers;
+    let slot = block.nexus.axt.slot_length_ms;
+    let limit = block.zk.max_verify_batch;
+    let lane = LaneId::new(49);
+
+    for commit in [false, true] {
+        let mut tx = block.transaction();
+        assert!(std::ptr::eq(pipeline, &*tx.pipeline));
+        assert!(std::ptr::eq(nexus, &*tx.nexus));
+        assert!(std::ptr::eq(zk, &*tx.zk));
+        assert!(std::ptr::eq(lanes, &*tx.lane_incarnations));
+        assert!(std::ptr::eq(lineage, &*tx.lane_incarnation_lineage));
+        assert!(std::ptr::eq(
+            activations,
+            &*tx.lane_incarnation_activation_heights
+        ));
+        tx.pipeline.workers = workers ^ 1;
+        tx.nexus.axt.slot_length_ms = nonzero!(9999_u64);
+        tx.lane_incarnations.insert(lane, Hash::new(b"child"));
+        tx.lane_incarnation_activation_heights.insert(lane, 11);
+        tx.zk.max_verify_batch = limit ^ 1;
+        let private = std::ptr::from_ref(&*tx.zk);
+        assert_ne!(private, zk);
+        tx.zk.max_verify_batch = limit ^ 2;
+        assert!(std::ptr::eq(private, &*tx.zk));
+        if commit {
+            tx.apply();
+        } else {
+            drop(tx);
+        }
+        // Pipeline edits are local. Only a lifecycle transition can promote
+        // the catalog and lane maps. ZK edits follow ordinary application.
+        assert_eq!(block.pipeline.workers, workers);
+        assert_eq!(block.nexus.axt.slot_length_ms, slot);
+        assert!(!block.lane_incarnations.contains_key(&lane));
+        assert!(
+            !block
+                .lane_incarnation_activation_heights
+                .contains_key(&lane)
+        );
+        assert_eq!(
+            block.zk.max_verify_batch,
+            if commit { limit ^ 2 } else { limit }
+        );
+    }
+    block.transaction().apply();
+    assert_eq!(block.zk.max_verify_batch, limit ^ 2);
+}

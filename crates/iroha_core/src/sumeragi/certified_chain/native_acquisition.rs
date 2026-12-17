@@ -282,13 +282,43 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
     pub(super) fn complete_measured(
         &mut self,
     ) -> Result<MeasuredBlockWire, ExecutionAttemptError<ChainReadError>> {
+        self.complete_measured_with_parent(None)
+    }
+
+    /// A parent service reader has just checked this original owner against
+    /// its State view. A residue of a previous attempt always resumes in place.
+    pub(super) fn complete_measured_with_parent(
+        &mut self,
+        parent: Option<&Kura>,
+    ) -> Result<MeasuredBlockWire, ExecutionAttemptError<ChainReadError>> {
         if self.index.get() == 1 || self.decoded.is_some() {
             return self.complete().map(MeasuredBlockWire::from);
         }
         let budget = self.budget.clone();
         budget.with_deferred_refund_notifications(|_| {
+            let initial_read = self.source.is_none();
             self.read_original()?;
-            let body = self.decode_into(|checked, shell| checked.into_measured(shell))?;
+            if initial_read
+                && let Some(kura) = parent
+                && let Some(resident) = kura.resident_parent(self.index)
+                && resident.hash() == self.expected
+                && resident.header().height().get() == self.index.get() as u64
+                && let Some(body) = kura.parent_frames.reuse_prepared(
+                    resident,
+                    self.bytes
+                        .as_ref()
+                        .expect("complete original frame")
+                        .charged_source(),
+                    &self.budget,
+                )
+            {
+                self.delivered = true;
+                return Ok(body);
+            }
+            let body = self.decode_into(|checked, shell| match parent {
+                Some(kura) => checked.into_measured_parent(shell, &kura.parent_frames),
+                None => checked.into_measured(shell),
+            })?;
             self.delivered = true;
             Ok(body)
         })

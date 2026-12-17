@@ -74,7 +74,7 @@ use iroha_primitives::{
     json::Json,
     numeric::{NumericOperationError, Quantity, RoundingMode},
 };
-use mv::storage::{StorageReadOnly, Transaction as StorageTransaction};
+use mv::storage::{DeferredTransaction, StorageReadOnly};
 use norito::{
     DecodeLimits, decode_canonical_with_limits,
     json::{self, Value},
@@ -2913,7 +2913,7 @@ fn bind_alias_record(
         .insert(alias_id, record);
 }
 fn drop_alias_binding_if_matches(
-    aliases: &mut StorageTransaction<'_, ManifestAliasId, ManifestAliasRecord>,
+    aliases: &mut DeferredTransaction<'_, '_, ManifestAliasId, ManifestAliasRecord>,
     alias: &ManifestAliasBinding,
     manifest: &ManifestDigest,
 ) {

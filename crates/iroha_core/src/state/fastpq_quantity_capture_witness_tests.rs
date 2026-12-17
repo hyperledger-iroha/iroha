@@ -713,7 +713,7 @@ fn optional_archive_pool_refusal_keeps_original_release_owner_through_witness() 
                 "optional refusal cannot alter canonical D7"
             );
             assert!(witness.verify_source_binding().is_ok());
-            let refusal = witness.admit_quantity_archive().err().unwrap();
+            let refusal = witness.admit_quantity_archive(None).err().unwrap();
             assert_eq!(
                 refusal,
                 QuantityCaptureIssue::Admission(original_refusal.clone())
@@ -733,7 +733,7 @@ fn optional_archive_pool_refusal_keeps_original_release_owner_through_witness() 
     assert!(registration.poll_wait(&wait, &mut task).is_ready());
     assert!(witness.verify_source_binding().is_ok());
     assert_eq!(
-        witness.admit_quantity_archive().err(),
+        witness.admit_quantity_archive(None).err(),
         Some(QuantityCaptureIssue::Admission(original_refusal))
     );
 }
