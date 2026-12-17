@@ -296,6 +296,8 @@ pub struct Kura {
     block_height_index: ResidentMutex<BlockHeightIndex>,
     /// Reverse lookup for committed transaction entrypoint hash to containing block heights.
     transaction_entrypoint_index: ResidentMutex<TransactionEntrypointIndex>,
+    /// Strict decoder inputs for recurring parent reads. This never authenticates a slot.
+    pub(crate) parent_frames: iroha_data_model::sumeragi_finality::ParentWireCache,
     /// Authenticated native identities of checkpoint heights for off-chain
     /// history reads; node-local and never consensus authority.
     history_checkpoints: history_checkpoints::HistoryCheckpoints,
@@ -469,6 +471,14 @@ impl Kura {
     pub(crate) fn transaction_history_budget(&self) -> iroha_allocation::AllocationBudget {
         self.transaction_history_budget.clone()
     }
+    /// Snapshot a resident candidate without loading or trusting it. The parent
+    /// reader still acquires the current frame independently and checks every byte.
+    pub(crate) fn resident_parent(
+        &self,
+        height: std::num::NonZeroUsize,
+    ) -> Option<iroha_data_model::block::SharedSignedBlock> {
+        self.block_data.lock().cached_body(height.get() - 1)
+    }
     /// Node-local checkpoints that let off-chain history reads start below the tip.
     pub(crate) fn history_checkpoints(&self) -> &history_checkpoints::HistoryCheckpoints {
         &self.history_checkpoints
@@ -563,33 +573,31 @@ impl Kura {
         // Validate the entire carrier before any membership is exposed, including
         // internal outputs, source joins and every retained Merkle cache node.
         index.inventories_by_height.entry(height).or_default();
+        let mut carrier_hash = None;
+        let unmetered = norito::core::unmetered_encode_root();
         for (input_index, entrypoint) in block.network_entrypoints().enumerate() {
             let input_index = u32::try_from(input_index).expect("validated Network index range");
             let (_, output) = block
                 .network_execution_output_at(input_index)
                 .expect("validated complete Network output join");
             let hash = entrypoint.hash();
-            let inserted = index
-                .inventories_by_height
-                .entry(height)
-                .or_default()
-                .entrypoint_hashes
-                .insert(hash);
-            index.nested_associations.inserted(inserted);
-            let inserted = index
-                .heights_by_entrypoint
-                .entry(hash)
-                .or_default()
-                .insert(height);
-            index.nested_associations.inserted(inserted);
-            if let Some(authority) = entrypoint.authority_opt() {
+            // Each per-height inventory is built from empty. Only the first
+            // occurrence needs to update the reverse height membership. Signal
+            // positions below remain per input, including repeated senders.
+            let inventory = index.inventories_by_height.entry(height).or_default();
+            if inventory.entrypoint_hashes.insert(hash) {
+                index.nested_associations.inserted(true);
                 let inserted = index
-                    .inventories_by_height
-                    .entry(height)
+                    .heights_by_entrypoint
+                    .entry(hash)
                     .or_default()
-                    .authorities
-                    .insert(authority.clone());
+                    .insert(height);
                 index.nested_associations.inserted(inserted);
+            }
+            if let Some(authority) = entrypoint.authority_opt()
+                && inventory.authorities.insert(authority.clone())
+            {
+                index.nested_associations.inserted(true);
                 let inserted = index
                     .heights_by_authority
                     .entry(authority.clone())
@@ -597,14 +605,10 @@ impl Kura {
                     .insert(height);
                 index.nested_associations.inserted(inserted);
             }
-            if let Some(timestamp_ms) = entrypoint.creation_time_ms() {
-                let inserted = index
-                    .inventories_by_height
-                    .entry(height)
-                    .or_default()
-                    .timestamps_ms
-                    .insert(timestamp_ms);
-                index.nested_associations.inserted(inserted);
+            if let Some(timestamp_ms) = entrypoint.creation_time_ms()
+                && inventory.timestamps_ms.insert(timestamp_ms)
+            {
+                index.nested_associations.inserted(true);
                 let inserted = index
                     .heights_by_timestamp_ms
                     .entry(timestamp_ms)
@@ -613,23 +617,26 @@ impl Kura {
                 index.nested_associations.inserted(inserted);
             }
             let status = output.result().is_ok();
-            let inserted = index
-                .inventories_by_height
-                .entry(height)
-                .or_default()
-                .result_statuses
-                .insert(status);
-            index.nested_associations.inserted(inserted);
-            let inserted = index
-                .heights_by_result_status
-                .entry(status)
-                .or_default()
-                .insert(height);
-            index.nested_associations.inserted(inserted);
+            if inventory.result_statuses.insert(status) {
+                index.nested_associations.inserted(true);
+                let inserted = index
+                    .heights_by_result_status
+                    .entry(status)
+                    .or_default()
+                    .insert(height);
+                index.nested_associations.inserted(inserted);
+            }
+            // Only the immutable carrier is common to all positions. A codec
+            // scope still observes the header traversal for every input.
+            let block_hash = if unmetered {
+                *carrier_hash.get_or_insert_with(|| block.hash())
+            } else {
+                block.hash()
+            };
             if !Self::insert_kaigi_signal_candidate(
                 index,
                 height,
-                block.hash(),
+                block_hash,
                 input_index,
                 entrypoint,
                 output.result(),
@@ -658,10 +665,9 @@ impl Kura {
                 return None;
             }
         };
-        let key = "kaigi_signal".parse::<Name>().ok()?;
         let signal = transaction
             .metadata()
-            .get(&key)?
+            .get("kaigi_signal")?
             .try_into_any_norito::<JsonValue>()
             .ok()?;
         let object = signal.as_object()?;
@@ -1558,6 +1564,7 @@ impl Kura {
                 transaction_entrypoint_index,
                 &resource_inventory,
             ),
+            parent_frames: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::new(
                 config.history_checkpoint_cache_capacity.get(),
             ),
@@ -1789,6 +1796,7 @@ impl Kura {
                 TransactionEntrypointIndex::complete_empty(),
                 &resource_inventory,
             ),
+            parent_frames: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::default(),
             retained_attestation: crate::sumeragi::finality::RetainedAttestation::default(),
             block_notify_tx,
@@ -6617,6 +6625,7 @@ impl Kura {
         path: &Path,
         expected_bytes: &[u8],
         max_bytes: usize,
+        readback: &mut Vec<u8>,
         kind: &str,
     ) -> Result<(std::fs::File, StableSidecarMetadata)> {
         let directory = path.parent().ok_or_else(|| {
@@ -6646,10 +6655,32 @@ impl Kura {
             &mut file,
             &metadata,
             expected_bytes,
-            max_bytes,
+            readback,
             kind,
         )?;
         Ok((file, metadata))
+    }
+    /// Reuse the first readback's backing, never its contents. The caller
+    /// already checked the expected length against the object cap. Require
+    /// EOF separately so an oversized suffix cannot grow the readback.
+    #[cfg(not(windows))]
+    fn evidence_bytes_match(
+        reader: &mut impl Read,
+        expected: &[u8],
+        readback: &mut Vec<u8>,
+    ) -> std::io::Result<bool> {
+        readback.clear();
+        reader.take(expected.len() as u64).read_to_end(readback)?;
+        if readback.as_slice() != expected {
+            return Ok(false);
+        }
+        let mut suffix = [0];
+        loop {
+            match reader.read(&mut suffix) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => return result.map(|count| count == 0),
+            }
+        }
     }
     #[allow(clippy::too_many_arguments)]
     #[cfg(not(windows))]
@@ -6660,7 +6691,7 @@ impl Kura {
         file: &mut std::fs::File,
         metadata: &StableSidecarMetadata,
         expected_bytes: &[u8],
-        max_bytes: usize,
+        readback: &mut Vec<u8>,
         kind: &str,
     ) -> Result<()> {
         #[cfg(windows)]
@@ -6673,10 +6704,7 @@ impl Kura {
         })?;
         file.seek(SeekFrom::Start(0))
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let mut readback = Vec::with_capacity(expected_bytes.len());
-        std::io::Read::by_ref(&mut *file)
-            .take(u64::try_from(max_bytes)?.saturating_add(1))
-            .read_to_end(&mut readback)
+        let exact = Self::evidence_bytes_match(file, expected_bytes, readback)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
         let opened = secure_file_metadata::from_file(file)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
@@ -6687,7 +6715,7 @@ impl Kura {
                     format!("{kind} disappeared during exact-object binding"),
                 )
             })?;
-        if readback != expected_bytes
+        if !exact
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &opened)
             || !Self::stable_sidecar_metadata_unchanged(metadata, &current)
             || !Self::progress_mutation_namespace_unchanged(namespace)
@@ -6717,7 +6745,7 @@ impl Kura {
         file: &mut std::fs::File,
         metadata: &StableSidecarMetadata,
         expected_bytes: &[u8],
-        max_bytes: usize,
+        readback: &mut Vec<u8>,
         kind: &str,
     ) -> Result<()> {
         #[cfg(windows)]
@@ -6730,10 +6758,7 @@ impl Kura {
         })?;
         file.seek(SeekFrom::Start(0))
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let mut readback = Vec::with_capacity(expected_bytes.len());
-        std::io::Read::by_ref(&mut *file)
-            .take(u64::try_from(max_bytes)?.saturating_add(1))
-            .read_to_end(&mut readback)
+        let exact = Self::evidence_bytes_match(file, expected_bytes, readback)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
         let opened = secure_file_metadata::from_file(file)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
@@ -6744,7 +6769,7 @@ impl Kura {
                     format!("{kind} disappeared after namespace mutation"),
                 )
             })?;
-        if readback != expected_bytes
+        if !exact
             || metadata.canonical_path != current.canonical_path
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &opened)
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &current.file)

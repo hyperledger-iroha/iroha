@@ -121,7 +121,11 @@ impl Carrier {
                     "parent-service original carrier owner changed",
                 ));
             }
-            self.body = Some(self.acquisition.complete_measured().map_err(source)?);
+            self.body = Some(
+                self.acquisition
+                    .complete_measured_with_parent(Some(view.kura()))
+                    .map_err(source)?,
+            );
         } else {
             self.recheck(view, budget)?;
         }

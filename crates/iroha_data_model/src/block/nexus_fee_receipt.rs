@@ -95,6 +95,17 @@ impl NexusFeeReceipt {
         WIDTHS.get(fee_amount.mantissa().twos_byte_len().checked_sub(1)?)
     }
 
+    /// Count this complete canonical receipt before settlement or publication.
+    ///
+    /// # Errors
+    /// Propagates the canonical encoder's failure, including active work limits.
+    pub fn budget_frame_len(&self) -> Result<usize, norito::Error> {
+        measured_len(
+            self,
+            self.flat_fee_lengths().map(|lengths| &lengths.receipt),
+        )
+    }
+
     /// Bind public receipt structure to the exact network input and applying height.
     /// Consensus execution/finality must independently authenticate the charge.
     /// The metered byte count is the one execution bills, [`fee_metered_bytes`]
@@ -323,7 +334,7 @@ mod tests {
                 let lengths = receipt.flat_fee_lengths();
                 assert_eq!(lengths.is_some(), amount < (1_u128 << 71));
                 assert_eq!(
-                    measured_len(&receipt, lengths.map(|s| &s.receipt)).unwrap(),
+                    receipt.budget_frame_len().unwrap(),
                     norito::encode_canonical(&receipt).unwrap().len()
                 );
                 let mut output = row(Some(receipt.clone()), None);
@@ -468,6 +479,69 @@ mod tests {
                 output
             );
         }
+    }
+
+    #[test]
+    fn staged_result_replays_paid_network_output_and_transfer_transcript() {
+        use crate::{
+            block::{
+                BlockResult, RESULT_CHUNK_BYTES, StagedBlockResult, payload::output_leaf_hash,
+            },
+            fastpq::{TransferDeltaTranscript, TransferTranscript},
+        };
+        use iroha_allocation::AllocationBudget;
+
+        let (input, receipt) = fixture(false);
+        let FeeDebitSource::Account(payer) = receipt.debit_source.clone() else {
+            unreachable!()
+        };
+        let receiver = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+        let batch_hash = Hash::from(input.hash());
+        let transcript = TransferTranscript {
+            batch_hash,
+            deltas: vec![TransferDeltaTranscript {
+                from_account: payer,
+                to_account: AccountId::new(receiver.public_key().clone()),
+                asset_definition: receipt.fee_asset_id.clone(),
+                amount: Quantity::from(1_u32),
+                from_balance_before: Quantity::from(10_u32),
+                from_balance_after: Quantity::from(9_u32),
+                to_balance_before: Quantity::zero(),
+                to_balance_after: Quantity::from(1_u32),
+                from_smt_witness: Default::default(),
+                to_smt_witness: Default::default(),
+            }],
+            authority_digest: Hash::new(b"authority"),
+            poseidon_preimage_digest: Some(Hash::new(b"transfer")),
+        };
+        let output = row(Some(receipt), None);
+        let mut result = BlockResult {
+            output_merkle: [output_leaf_hash(&output)].into_iter().collect(),
+            outputs: vec![output],
+            committed_fragment_count: 1,
+            fastpq_transcripts: [(batch_hash, vec![transcript.clone()])].into(),
+            ..BlockResult::default()
+        };
+        let budget = AllocationBudget::new(RESULT_CHUNK_BYTES);
+        let prepare =
+            |result: &BlockResult| StagedBlockResult::prepare(result, 0, u64::MAX, &budget);
+        let staged = prepare(&result).expect("ordinary paid result fits");
+        assert_eq!(budget.reserved_bytes(), RESULT_CHUNK_BYTES);
+        assert!(
+            prepare(&result).is_none(),
+            "pool pressure is a scratch miss"
+        );
+        assert_eq!(
+            norito::codec::encode_adaptive(&staged),
+            norito::codec::encode_adaptive(&result)
+        );
+        drop(staged);
+        assert_eq!(budget.reserved_bytes(), 0);
+        result
+            .fastpq_transcripts
+            .insert(batch_hash, vec![transcript; 8]);
+        assert!(prepare(&result).is_none(), "never replay partial results");
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     #[test]

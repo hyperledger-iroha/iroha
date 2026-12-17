@@ -1293,6 +1293,46 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
             durable.measurement().0,
             &restored.executed
         ));
+        for _ in 0..2 {
+            assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+            let retry = staging.get(&qc.block_hash).unwrap();
+            let receipt = staging.appended_identity(&retry).unwrap();
+            assert_eq!(receipt.measurement().1, measured);
+            assert!(SharedSignedBlock::ptr_eq(
+                receipt.measurement().0,
+                &restored.executed
+            ));
+        }
+        worker.commit(&body, &qc).unwrap();
+        assert_eq!(worker.state.committed_height(), 2);
+    });
+}
+
+#[test]
+fn restaging_cannot_create_or_resurrect_an_append_measurement() {
+    with_worker(|chain, worker, blocks, _| {
+        let (body, qc) = executed(chain, worker);
+        let staging = worker.context.staging.clone();
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let staged = staging.get(&qc.block_hash).unwrap();
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        assert!(staging.appended_identity(&staged).is_none());
+        blocks.append(&body, &qc).unwrap();
+        assert!(staging.appended_identity(&staged).is_some());
+        let PublicationPhase::Prepared { prepared_wire, .. } = &worker.live.as_ref().unwrap().phase
+        else {
+            panic!("original prepared owner");
+        };
+        norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+            || staging.stage_prepared(staged.clone(), prepared_wire),
+        );
+        assert!(staging.appended_identity(&staged).is_none());
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        assert!(staging.appended_identity(&staged).is_none());
+        // Reading an already committed height does not mint a new receipt.
+        blocks.append(&body, &qc).unwrap();
+        assert!(staging.appended_identity(&staged).is_none());
         worker.commit(&body, &qc).unwrap();
         assert_eq!(worker.state.committed_height(), 2);
     });

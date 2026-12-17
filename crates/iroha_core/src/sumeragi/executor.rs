@@ -2707,6 +2707,7 @@ impl<'s> Worker<'s> {
                 original.valid.as_ref(),
                 original.phase.ready().expect("original prepared result"),
                 &original.witness,
+                self.state.pipeline_parallelism().pool().as_deref(),
             )
         })();
         match capture {
@@ -3975,6 +3976,7 @@ impl<'s> Worker<'s> {
                 |height| {
                     current_view
                         .canonical_history()
+                        .for_parent_service()
                         .executed_block(height, |_, _| Ok(()))
                         .map(Some)
                 },
@@ -4045,8 +4047,21 @@ impl<'s> Worker<'s> {
         // One reading governs FIFO filtering, final SCCP recheck and payload assembly.
         // Retries of a retained original never replace its already authenticated time.
         let proposed_time = self.context.time_source.now();
-        let input_limit = self.proposal_sizing.input_limit(exec_budget_ms);
         let pending_before = queue.active_len();
+        // Publication and an unapplied parent already exclude a fresh build
+        // above. Avoid probing for growth in a replacement view or while a
+        // competing execution still holds resources on this worker.
+        let replacing = view != 0
+            || self.finishing.is_some()
+            || self.signature_decode.is_some()
+            || self.incoming_lane_reads.is_some()
+            || self.live.as_ref().is_some_and(|live| live.height == height);
+        let input_limit = self.proposal_sizing.packing_limit(
+            exec_budget_ms,
+            pending_before,
+            replacing,
+            merges.transactions,
+        );
         let fresh = match payload::select_with_input_limit(
             &current_view,
             queue,

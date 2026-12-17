@@ -9,6 +9,8 @@ use crate::da::commitment::{
 };
 #[cfg(any(test, feature = "test-fixtures"))]
 use crate::da::pin_intent::DaPinIntentBundle;
+#[cfg(any(test, feature = "transparent_api"))]
+use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_crypto::{Hash, HashOf, MerkleTree, SignatureOf};
 use iroha_data_model_derive::model;
 use iroha_schema::IntoSchema;
@@ -20,7 +22,10 @@ use norito::{
     },
 };
 #[cfg(any(test, feature = "transparent_api"))]
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 use std::{convert::TryInto, fmt, string::String, time::Duration, vec::Vec};
 pub mod proofs;
 /// Finality-verified historical retail activation; not a current-state proof.
@@ -190,16 +195,70 @@ impl norito::core::SerializePayload for ComparedBlockPayload<'_> {
     }
 }
 
+// Only transient bare result bytes live here. A separate process-wide pool
+// prevents an optional traversal from acquiring any caller's admission credit.
+#[cfg(any(test, feature = "transparent_api"))]
+static RESULT_ENCODING_BUDGET: LazyLock<AllocationBudget> =
+    LazyLock::new(|| AllocationBudget::new(32 * 1024 * 1024));
+#[cfg(any(test, feature = "transparent_api"))]
+const RESULT_CHUNK_BYTES: usize = 1024;
+
+#[cfg(any(test, feature = "transparent_api"))]
+struct StagedBlockResult {
+    storage: ChargedBuffer<[u8; RESULT_CHUNK_BYTES]>,
+    used: usize,
+}
+
+#[cfg(any(test, feature = "transparent_api"))]
+impl StagedBlockResult {
+    /// Size scratch by row count and remaining policy headroom. Neither is a
+    /// prediction used for framing. Only a complete Norito encoding can be replayed.
+    fn prepare(
+        result: &BlockResult,
+        payload_len: usize,
+        wire_limit: u64,
+        budget: &AllocationBudget,
+    ) -> Option<Self> {
+        let room = usize::try_from(wire_limit).ok()?.checked_sub(payload_len)?;
+        let chunks = result.outputs.len().min(room / RESULT_CHUNK_BYTES);
+        if chunks == 0
+            || !norito::core::unmetered_encode_root()
+            || !result.outputs.iter().all(payload::simple_network_success)
+        {
+            return None;
+        }
+        let mut storage = ChargedBuffer::new(chunks, budget).ok()?;
+        for _ in 0..chunks {
+            storage.push_reserved([0; RESULT_CHUNK_BYTES]);
+        }
+        let used = norito::codec::encode_adaptive_into_scratch(
+            result,
+            storage.as_mut_slice().as_flattened_mut(),
+        )
+        .ok()??;
+        Some(Self { storage, used })
+    }
+}
+
+#[cfg(any(test, feature = "transparent_api"))]
+impl norito::core::SerializePayload for StagedBlockResult {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoFrameError> {
+        std::io::Write::write_all(writer, &self.storage.as_slice().as_flattened()[..self.used])?;
+        Ok(())
+    }
+}
+
 /// Encode-only borrow of the sole `SignedBlock` layout for pre-mutation sizing and proposal hashing.
 /// No raw source constructor or alternate accepted decoder is exposed.
 #[derive(Encode)]
-struct SignedBlockOutputCandidate<'a> {
+struct SignedBlockOutputProjection<'a, R: norito::core::SerializePayload> {
     signatures: OutputFieldRef<'a, BlockSignatures>,
     payload: OutputFieldRef<'a, dyn norito::core::SerializePayload + 'a>,
-    result: Option<OutputFieldRef<'a, BlockResult>>,
+    result: Option<OutputFieldRef<'a, R>>,
     /// Always `None`: the executed wire never covers a commit certificate.
     commit_certificate: Option<OutputFieldRef<'a, CommitCertificate>>,
 }
+type SignedBlockOutputCandidate<'a> = SignedBlockOutputProjection<'a, BlockResult>;
 impl norito::NoritoSchema for SignedBlockOutputCandidate<'_> {
     fn nominal_name() -> String {
         <SignedBlock as norito::NoritoSchema>::nominal_name()
@@ -402,8 +461,9 @@ impl SignedBlock {
     /// Unmetered callers size the certificate-free candidate with the immutable stream that
     /// hashes it: its length is the counted frame plus the version byte, so every limit check
     /// sees the same values in the same order, and its hash is the identity of the installed
-    /// block (the result moves in unchanged and its custody is not encoded). The stream holds
-    /// no complete payload or frame buffer. A refused traversal, a decode-limit scope or
+    /// block (the result moves in unchanged and its custody is not encoded). A matched
+    /// proposal can stage the bare result once for all passes of the immutable stream,
+    /// without a whole block buffer. A refused traversal, a decode-limit scope or
     /// bounded encode work keeps the original counting pass and returns `None`; the caller
     /// then measures the identity itself.
     ///
@@ -452,6 +512,9 @@ impl SignedBlock {
             Some(bytes) => bytes,
             None => &self.payload,
         };
+        let limit = limits
+            .max_executed_wire_bytes
+            .min(consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES);
         let candidate = SignedBlockOutputCandidate {
             signatures: OutputFieldRef(&self.signatures),
             payload: OutputFieldRef(payload),
@@ -460,7 +523,22 @@ impl SignedBlock {
         };
         let measured = (!norito::core::decode_limits_active()
             && !norito::core::encode_work_accounting_active())
-        .then(|| Self::hash_immutable_block(&candidate, u64::MAX).ok())
+        .then(|| {
+            let staged = compared.as_ref().and_then(|bytes| {
+                StagedBlockResult::prepare(&result, bytes.0.len(), limit, &RESULT_ENCODING_BUDGET)
+            });
+            if let Some(bytes) = staged {
+                let projected = SignedBlockOutputProjection {
+                    signatures: OutputFieldRef(&self.signatures),
+                    payload: OutputFieldRef(payload),
+                    result: Some(OutputFieldRef(&bytes)),
+                    commit_certificate: None,
+                };
+                Self::hash_immutable_block(&projected, u64::MAX).ok()
+            } else {
+                Self::hash_immutable_block(&candidate, u64::MAX).ok()
+            }
+        })
         .flatten();
         let frame_len = match measured {
             // The measured wire carries the version byte the counted frame omits.
@@ -476,9 +554,6 @@ impl SignedBlock {
             .ok_or_else(|| {
                 SetExecutionOutputsError::Encoding("executed wire length overflows u64".into())
             })?;
-        let limit = limits
-            .max_executed_wire_bytes
-            .min(consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES);
         if actual > limit {
             return Err(SetExecutionOutputsError::ExecutedWireTooLarge { actual, limit });
         }

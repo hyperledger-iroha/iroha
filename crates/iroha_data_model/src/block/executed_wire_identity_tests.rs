@@ -291,6 +291,55 @@ fn output_leaf_hash_equals_the_streaming_typed_hash_and_keeps_metered_charges() 
 }
 
 #[test]
+fn staged_result_preserves_wire_identity_limits_and_metering() {
+    let proposal = output_test_support::proposal(32);
+    let wire = proposal.encode_wire().unwrap();
+    let payload_len = proposal.compared_proposal_payload(&wire).unwrap().0.len();
+    let mut limits = output_test_support::limits();
+    let install = |block: &mut SignedBlock, limits: &output_budget::ExecutionOutputLimits| {
+        block.set_execution_outputs_measured(
+            (0..32)
+                .map(|index| output_test_support::network(index, Ok(Vec::new())))
+                .collect(),
+            32,
+            BTreeMap::default(),
+            vec![],
+            crate::nexus::AxtPolicySnapshot::default(),
+            BTreeSet::default(),
+            limits,
+            Some(&wire),
+        )
+    };
+    let mut block = proposal.clone();
+    let measured = install(&mut block, &limits).unwrap().unwrap();
+    assert_eq!(measured, assert_exact_identity(&block));
+    let budget = AllocationBudget::new(32 * RESULT_CHUNK_BYTES);
+    let prepare = |block: &SignedBlock, limit| {
+        StagedBlockResult::prepare(block.result.as_ref().unwrap(), payload_len, limit, &budget)
+    };
+    assert!(prepare(&block, limits.max_executed_wire_bytes).is_some());
+    assert!(prepare(&block, payload_len as u64).is_none());
+    assert!(prepare(&executed_fixture(), u64::MAX).is_none());
+    norito::with_decode_limits_scope(norito::DecodeLimits::new(0, 0, 0, 0, 0), || {
+        assert!(prepare(&block, u64::MAX).is_none());
+    });
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    let mut limited = proposal;
+    limits.max_executed_wire_bytes = measured.0 - 1;
+    limits.max_total_output_bytes = limits.max_executed_wire_bytes;
+    limits.max_output_bytes = limits.max_executed_wire_bytes;
+    assert_eq!(
+        install(&mut limited, &limits),
+        Err(SetExecutionOutputsError::ExecutedWireTooLarge {
+            actual: measured.0,
+            limit: measured.0 - 1,
+        })
+    );
+    assert_eq!(limited.encode_wire().unwrap(), wire);
+}
+
+#[test]
 fn measured_output_installation_returns_the_installed_identity_and_original_refusals() {
     use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
     let rows = |block: &SignedBlock| {

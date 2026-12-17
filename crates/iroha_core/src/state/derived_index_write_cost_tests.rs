@@ -70,7 +70,7 @@ fn row_round_trip_clones(
 ) -> (usize, usize) {
     let inserted = member_clones(|| {
         let mut block = index.block();
-        let mut transaction = block.transaction();
+        let mut transaction = block.deferred_transaction();
         assert!(insert_index_member(&mut transaction, &GROUP, member));
         assert!(!insert_index_member(&mut transaction, &GROUP, member));
         transaction.apply();
@@ -78,7 +78,7 @@ fn row_round_trip_clones(
     });
     let removed = member_clones(|| {
         let mut block = index.block();
-        let mut transaction = block.transaction();
+        let mut transaction = block.deferred_transaction();
         assert!(remove_index_member(&mut transaction, &GROUP, member));
         assert!(!remove_index_member(&mut transaction, &GROUP, member));
         transaction.apply();

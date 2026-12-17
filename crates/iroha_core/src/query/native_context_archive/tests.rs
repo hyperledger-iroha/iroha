@@ -133,6 +133,45 @@ fn exact_canonical_projection_owns_original_pool_until_last_drop() {
 }
 
 #[test]
+fn prepaid_record_matches_stream_at_nested_length_boundaries() {
+    let lanes = SumeragiLaneState::default();
+    for size in [0, 127, 128, 4095, 4096, 16383, 16384] {
+        let writes = vec![ExecKv {
+            key: vec![42; 128],
+            value: vec![23; size],
+        }];
+        let mut source = projection(&lanes);
+        source.ordinary_writes = OrdinaryWritesRef(&writes);
+        let mut expected = Vec::new();
+        norito::core::write_canonical_to_writer(&source, &mut expected).unwrap();
+        let length = norito::canonical_frame_len(&source).unwrap();
+        assert_eq!(expected.len(), length);
+        let budget = AllocationBudget::new(length + 1);
+        let encode = |capacity| {
+            let mut backing = ChargedBuffer::new(capacity, &budget).unwrap();
+            let ptr = backing.spare_capacity_mut().as_ptr().cast::<u8>();
+            encode_prepaid_record(&source, backing).inspect(|bytes| {
+                assert_eq!(ptr, bytes.as_slice().as_ptr());
+                assert_eq!(bytes.as_slice(), expected);
+                assert_eq!(budget.reserved_bytes(), length);
+            })
+        };
+        drop(encode(length).unwrap());
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            drop(encode(length).unwrap());
+        });
+        assert!(encode(length - 1).is_err());
+        assert!(matches!(
+            encode(length + 1),
+            Err(NativeContextArchiveError::Codec(
+                norito::Error::LengthMismatch
+            ))
+        ));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn occupied_original_pool_refuses_then_retries_exact_projection_and_read() {
     let dir = tempfile::tempdir().unwrap();
     let lanes = SumeragiLaneState::default();

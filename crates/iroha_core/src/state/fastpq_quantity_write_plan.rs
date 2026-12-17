@@ -4,7 +4,9 @@
 //! execution. Each exact typed write consumes one permit, including repeated keys
 //! and unchanged quantities. Public callback state cannot reconstruct a permit.
 
-use super::fastpq_quantity_archive::{QuantityBalanceInput, QuantityKindInput};
+use super::fastpq_quantity_archive::{
+    QuantityBalanceInput, QuantityKindInput, quantity_clone_is_inline,
+};
 use super::fastpq_quantity_capture::QuantityCaptureIssue;
 use crate::execution_attempt::ExecutionDeferred;
 use iroha_allocation::{AllocationBudget, AllocationCharge, AllocationReservation, ChargedBuffer};
@@ -414,16 +416,16 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
                     return Err(error);
                 }
             }
-            add(before.admission_clone_layout().map_err(|_| {
-                QuantityWritePlanError::Deferred(
-                    iroha_allocation::AllocationRefusal::DemandOverflow.into(),
-                )
-            })?)?;
-            add(after.admission_clone_layout().map_err(|_| {
-                QuantityWritePlanError::Deferred(
-                    iroha_allocation::AllocationRefusal::DemandOverflow.into(),
-                )
-            })?)
+            for quantity in [before, after] {
+                if !quantity_clone_is_inline(quantity) {
+                    add(quantity.admission_clone_layout().map_err(|_| {
+                        QuantityWritePlanError::Deferred(
+                            iroha_allocation::AllocationRefusal::DemandOverflow.into(),
+                        )
+                    })?)?;
+                }
+            }
+            Ok(())
         })?;
         let backing = Layout::array::<ExpectedQuantityWrite<QuantityWriteKey, Quantity>>(ports)
             .map_err(|_| {
@@ -528,34 +530,27 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
                     })
                 }
             };
-            retain(
-                &mut reservation,
-                &mut charges,
-                before.admission_clone_layout().map_err(|_| {
+            let mut copy = |value: &Quantity| {
+                if quantity_clone_is_inline(value) {
+                    return Ok(value.clone());
+                }
+                retain(
+                    &mut reservation,
+                    &mut charges,
+                    value.admission_clone_layout().map_err(|_| {
+                        QuantityWritePlanError::Deferred(
+                            iroha_allocation::AllocationRefusal::DemandOverflow.into(),
+                        )
+                    })?,
+                )?;
+                value.try_clone_for_admission().map_err(|_| {
                     QuantityWritePlanError::Deferred(
-                        iroha_allocation::AllocationRefusal::DemandOverflow.into(),
+                        ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
                     )
-                })?,
-            )?;
-            let before = before.try_clone_for_admission().map_err(|_| {
-                QuantityWritePlanError::Deferred(
-                    ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
-                )
-            })?;
-            retain(
-                &mut reservation,
-                &mut charges,
-                after.admission_clone_layout().map_err(|_| {
-                    QuantityWritePlanError::Deferred(
-                        iroha_allocation::AllocationRefusal::DemandOverflow.into(),
-                    )
-                })?,
-            )?;
-            let after = after.try_clone_for_admission().map_err(|_| {
-                QuantityWritePlanError::Deferred(
-                    ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
-                )
-            })?;
+                })
+            };
+            let before = copy(before)?;
+            let after = copy(after)?;
             writes
                 .try_push(ExpectedQuantityWrite { key, before, after })
                 .map_err(|value| {

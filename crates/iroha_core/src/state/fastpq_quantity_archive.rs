@@ -324,6 +324,20 @@ impl QuantityTape {
     }
 }
 
+/// The pinned num-bigint BigDigits::clone copies a zero or single native
+/// digit inline, even when the source was prepared with a heap-backed Vec.
+/// Its entire destination is already paid for in the effect or write array.
+/// Wider clones must use the fallible exact-allocation path. Use the same
+/// predicate in the reservation pass and again before materialization.
+pub(super) fn quantity_clone_is_inline(value: &Quantity) -> bool {
+    let digit_bits = if cfg!(target_pointer_width = "64") {
+        64
+    } else {
+        32
+    };
+    value.mantissa().bit_len() <= digit_bits
+}
+
 fn visit_layouts(
     kind: QuantityKindInput<'_>,
     mut visit: impl FnMut(Layout) -> Result<(), QuantityCaptureIssue>,
@@ -370,6 +384,9 @@ fn visit_layouts(
         }
     };
     for quantity in quantities {
+        if quantity_clone_is_inline(quantity) {
+            continue;
+        }
         visit(
             quantity
                 .admission_clone_layout()
@@ -425,6 +442,9 @@ fn clone_quantity(
     reservation: &mut AllocationReservation,
     ledger: &mut ChargedBuffer<AllocationCharge>,
 ) -> Result<Quantity, QuantityCaptureIssue> {
+    if quantity_clone_is_inline(value) {
+        return Ok(value.clone());
+    }
     retain(
         value
             .admission_clone_layout()
@@ -1277,6 +1297,51 @@ mod tests {
         assert_eq!(owner.rows(), expected.as_slice());
         for (key, value) in &expected {
             assert_eq!(map.get(key), Some(value));
+        }
+    }
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    #[test]
+    fn inline_and_nested_copies_preserve_canonical_values_and_exact_charges() {
+        let bits = if cfg!(target_pointer_width = "64") {
+            64
+        } else {
+            32
+        };
+        for (value, inline) in [
+            (Quantity::zero(), true),
+            (Quantity::one(), true),
+            (Quantity::from((1_u128 << bits) - 1), true),
+            (Quantity::from(1_u128 << bits), false),
+            (Quantity::from(u128::MAX), false),
+        ] {
+            // Exercise heap-backed inputs as well as native constructors.
+            for original in [&value, &value.try_clone_for_admission().unwrap()] {
+                assert_eq!(quantity_clone_is_inline(original), inline);
+                let count = usize::from(!inline);
+                let demand = count
+                    * (size_of::<AllocationCharge>()
+                        + original.admission_clone_layout().unwrap().size());
+                let budget = AllocationBudget::new(demand);
+                {
+                    let mut reservation = budget.try_reserve_bytes(demand).unwrap();
+                    let mut ledger =
+                        ChargedBuffer::from_reservation(count, &mut reservation).unwrap();
+                    let copied = clone_quantity(original, &mut reservation, &mut ledger).unwrap();
+                    assert_eq!(reservation.remaining_bytes(), 0);
+                    assert_eq!(ledger.as_slice().len(), count);
+                    assert_eq!(budget.reserved_bytes(), demand);
+                    assert_eq!(
+                        norito::encode_canonical(&copied).unwrap(),
+                        norito::encode_canonical(original).unwrap()
+                    );
+                }
+                assert_eq!(budget.reserved_bytes(), 0);
+            }
         }
     }
 }

@@ -511,3 +511,35 @@ fn opaque_asset_transfer_routes_to_sender_single_scope_when_asset_definition_unr
         RoutingDecision::new(lane_id, dataspace_id)
     );
 }
+
+#[test]
+fn directory_routing_preserves_root_scopes_and_qualifies_every_domain() {
+    let (account, _) = gen_account_in("wonderland");
+    let (space, _, catalog, lanes, _) = routed_dataspace_fixture("paynet");
+    let mut state = state_with_asset_definitions(vec![], catalog, lanes);
+    let mut entry = crate::nexus::space_directory::AccountScopeDirectoryEntry::default();
+    for (step, expected) in [
+        (0, None),
+        (1, Some(space)),
+        (2, Some(space)),
+        (3, Some(DataSpaceId::UNIVERSAL)),
+        (4, None),
+    ] {
+        match step {
+            1 => entry.ensure_dataspace(space),
+            2 => entry.bind_domain(space, "cash".parse().unwrap()),
+            3 => entry.ensure_dataspace(DataSpaceId::UNIVERSAL),
+            4 => entry.bind_domain(DataSpaceId::new(999), "cash".parse().unwrap()),
+            _ => {}
+        }
+        state
+            .world
+            .account_scope_directory
+            .insert(account.clone(), entry.clone());
+        let view = state.view();
+        assert_eq!(
+            super::account_dataspace_target(Some(view.world()), &account, None).unwrap(),
+            expected
+        );
+    }
+}

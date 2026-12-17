@@ -5,19 +5,16 @@
 //! the most recent checkpoint without scanning external DA manifests ad hoc. Recovery handles temp
 //! and main candidates sequentially and applies fixed byte/allocation/shard limits before retaining
 //! a decoded checkpoint.
-use super::journal_io::{journal_parent, open_journal_parent};
-use crate::{
-    query::projection_checkpoint::{
-        QUERY_PROJECTION_CHECKPOINT_MAX_ASSET_DEFINITION_ID_BYTES,
-        QUERY_PROJECTION_CHECKPOINT_MAX_SHARDS,
-        QUERY_PROJECTION_CHECKPOINT_MAX_TOTAL_ASSET_DEFINITION_ID_BYTES, QueryProjectionCheckpoint,
-    },
-    secure_file_metadata::{self, SecureMetadata},
+use super::journal_io::{journal_parent, open_journal_parent, read_bounded_journal_file};
+use crate::query::projection_checkpoint::{
+    QUERY_PROJECTION_CHECKPOINT_MAX_ASSET_DEFINITION_ID_BYTES,
+    QUERY_PROJECTION_CHECKPOINT_MAX_SHARDS,
+    QUERY_PROJECTION_CHECKPOINT_MAX_TOTAL_ASSET_DEFINITION_ID_BYTES, QueryProjectionCheckpoint,
 };
 use norito::{DecodeLimits, decode_from_bytes_with_limits, to_bytes};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 use thiserror::Error;
@@ -496,104 +493,6 @@ fn validate_checkpoint_resource_bounds(
     }
     Ok(())
 }
-fn read_bounded_journal_file(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
-    let path_before = match direct_journal_file_metadata(path, max_bytes) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let nofollow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())
-            .expect("NOFOLLOW flag bits fit the platform custom-flags type");
-        options.custom_flags(nofollow);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options.open(path)?;
-    let opened_before = secure_file_metadata::from_file(&file)?;
-    if !journal_file_metadata_unchanged(&path_before, &opened_before) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "query projection checkpoint journal identity changed while opening",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(
-        usize::try_from(opened_before.len())
-            .unwrap_or(max_bytes)
-            .min(max_bytes),
-    );
-    Read::by_ref(&mut file)
-        .take(
-            u64::try_from(max_bytes)
-                .unwrap_or(u64::MAX)
-                .saturating_add(1),
-        )
-        .read_to_end(&mut bytes)?;
-    let opened_after = secure_file_metadata::from_file(&file)?;
-    let path_after = secure_file_metadata::from_path(path)?;
-    if bytes.len() > max_bytes
-        || !journal_file_metadata_unchanged(&opened_before, &opened_after)
-        || !journal_file_metadata_unchanged(&opened_before, &path_after)
-        || opened_after.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "query projection checkpoint journal changed or exceeded its hard byte limit while reading",
-        ));
-    }
-    Ok(Some(bytes))
-}
-fn direct_journal_file_metadata(path: &Path, max_bytes: usize) -> io::Result<SecureMetadata> {
-    let metadata = secure_file_metadata::from_path(path)?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || !secure_file_metadata::is_single_link(&metadata)
-        || metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "query projection checkpoint journal must be a bounded direct single-link regular file",
-        ));
-    }
-    Ok(metadata)
-}
-#[cfg(unix)]
-fn journal_file_metadata_unchanged(left: &SecureMetadata, right: &SecureMetadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    left.dev() == right.dev()
-        && left.ino() == right.ino()
-        && left.nlink() == 1
-        && right.nlink() == 1
-        && left.len() == right.len()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
-}
-#[cfg(windows)]
-fn journal_file_metadata_unchanged(left: &SecureMetadata, right: &SecureMetadata) -> bool {
-    left.volume_serial_number().is_some()
-        && left.file_index().is_some()
-        && left.volume_serial_number() == right.volume_serial_number()
-        && left.file_index() == right.file_index()
-        && left.number_of_links() == Some(1)
-        && right.number_of_links() == Some(1)
-        && left.file_size() == right.file_size()
-        && left.last_write_time() == right.last_write_time()
-        && left.creation_time() == right.creation_time()
-}
-#[cfg(not(any(unix, windows)))]
-fn journal_file_metadata_unchanged(_left: &SecureMetadata, _right: &SecureMetadata) -> bool {
-    false
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,7 +606,7 @@ mod tests {
         assert!(matches!(
             QueryProjectionCheckpointJournal::load(&path),
             Err(QueryProjectionCheckpointJournalError::Read { path: failed_path, source })
-                if failed_path == path && source.kind() == io::ErrorKind::InvalidData
+                if failed_path == path && source.kind() == std::io::ErrorKind::InvalidData
         ));
     }
     #[test]

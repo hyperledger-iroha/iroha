@@ -1052,7 +1052,7 @@ impl StateTransaction<'_, '_> {
                 dataspace_id: captured.dataspace_id(),
             },
         };
-        let authority_digest = crate::fastpq::authority_digest(authority);
+        let authority_digest = self.prepared_transfer_digests.authority_digest(authority);
         let (journal, frame) = match PreparedQuantityJournal::prepare(
             self,
             context,

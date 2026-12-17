@@ -1,5 +1,8 @@
 //! Reframe fields of the exact immutable V1 image checked by portable and native readers.
 
+mod parent;
+pub use parent::ParentWireCache;
+
 use super::{FinalityReadError, collect_proposal, malformed, proposal_wire};
 use crate::block::{
     BlockResult, CommitCertificate, PreparedSignatureBlockError,
@@ -21,12 +24,17 @@ use norito::{
 pub struct CheckedWire<'a> {
     block: SignedBlock,
     wire: &'a [u8],
+    prepared_registry: Option<parent::Registry>,
 }
 
 impl<'a> CheckedWire<'a> {
     pub(super) fn decode(wire: &'a [u8]) -> Result<Self, core::DecodeAttemptError> {
         let block = decode_framed_signed_block(wire)?;
-        Ok(Self { block, wire })
+        Ok(Self {
+            block,
+            wire,
+            prepared_registry: None,
+        })
     }
 
     /// Decode the full charged frame through the original prepared signature workspace.
@@ -40,6 +48,7 @@ impl<'a> CheckedWire<'a> {
         input: &'a ChargedBuffer<u8>,
     ) -> Result<Self, PreparedSignatureBlockError> {
         let wire = input.as_slice();
+        let prepared_registry = core::unmetered_encode_root().then(parent::Registry::capture);
         let block = decoder.decode(
             input,
             core::SequenceSpan {
@@ -48,7 +57,11 @@ impl<'a> CheckedWire<'a> {
             },
             norito::canonical_decode_limits(wire.len()),
         )?;
-        Ok(Self { block, wire })
+        Ok(Self {
+            block,
+            wire,
+            prepared_registry,
+        })
     }
 
     /// Borrow the original graph to check the selected header and height before delivery.

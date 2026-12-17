@@ -7102,11 +7102,16 @@ fn account_dataspace_target<W: WorldReadOnly>(
         return Ok(None);
     };
     // A persisted directory remains authoritative; SNS fallback cannot narrow it.
-    if world.account_scope_directory().get(account_id).is_some() {
-        let Ok(hierarchy) = world.account_scope_hierarchy(account_id) else {
+    if let Some(entry) = world.account_scope_directory().get(account_id) {
+        // Qualification preserves every key and can fail only while resolving
+        // a domain. Check even the last domain before choosing a route. With
+        // only root scopes the ordered directory already is the projection.
+        if entry.iter().any(|(_, domains)| !domains.is_empty())
+            && entry.hierarchy(world.dataspace_catalog()).is_err()
+        {
             return Ok(None);
-        };
-        let mut dataspaces = hierarchy.keys();
+        }
+        let mut dataspaces = entry.iter().map(|(id, _)| id);
         let Some(&dataspace_id) = dataspaces.next() else {
             return Ok(None);
         };
