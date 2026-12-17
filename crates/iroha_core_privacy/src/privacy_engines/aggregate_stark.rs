@@ -1810,27 +1810,38 @@ fn commit_serialized_rows_with_preparation_limit_v1(
     };
     let range_rows = rows.div_ceil(ranges).next_multiple_of(alignment);
     leaves.resize(rows, PrivacyOuterDigestV1::default());
-    let results = leaves
-        .par_chunks_mut(range_rows)
-        .enumerate()
-        .map(|(index, output)| {
-            let mut scratch = [
-                zeroize::Zeroizing::new(Vec::new()),
-                zeroize::Zeroizing::new(Vec::new()),
-            ];
-            let start = index * range_rows;
-            let end = start + output.len();
-            let mut first = start;
-            while first < end {
-                let batch_end = end.min(first + (batch_rows - first % batch_rows));
-                let (pair, count) = leaves_from(&mut scratch, first, batch_end)?;
-                let offset = first - start;
-                output[offset..offset + count].copy_from_slice(&pair[..count]);
-                first += count;
-            }
-            Ok::<_, AggregateStarkErrorV1>(())
-        })
-        .collect::<Vec<_>>();
+    let fill = |(index, output): (usize, &mut [PrivacyOuterDigestV1])| {
+        let mut scratch = [
+            zeroize::Zeroizing::new(Vec::new()),
+            zeroize::Zeroizing::new(Vec::new()),
+        ];
+        let start = index * range_rows;
+        let end = start + output.len();
+        let mut first = start;
+        while first < end {
+            let batch_end = end.min(first + (batch_rows - first % batch_rows));
+            let (pair, count) = leaves_from(&mut scratch, first, batch_end)?;
+            let offset = first - start;
+            output[offset..offset + count].copy_from_slice(&pair[..count]);
+            first += count;
+        }
+        Ok::<_, AggregateStarkErrorV1>(())
+    };
+    // Terminal FRI trees are rebuilt by the verifier. A single-worker
+    // pool offers no parallelism and may be busy with unrelated proving.
+    let results = if rayon::current_num_threads() == 1 || rows <= range_rows {
+        leaves
+            .chunks_mut(range_rows)
+            .enumerate()
+            .map(fill)
+            .collect::<Vec<_>>()
+    } else {
+        leaves
+            .par_chunks_mut(range_rows)
+            .enumerate()
+            .map(fill)
+            .collect()
+    };
     // The first failure in leaf order wins regardless of scheduling.
     for result in results {
         result?;
@@ -4735,63 +4746,8 @@ pub fn maximum_multiproof_frontier_len_v1(
     leaf_count: usize,
     maximum_opened_leaves: usize,
 ) -> Result<usize, AggregateStarkErrorV1> {
-    if leaf_count == 0
-        || !leaf_count.is_power_of_two()
-        || maximum_opened_leaves == 0
-        || maximum_opened_leaves > leaf_count
-    {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
-    let height =
-        usize::try_from(leaf_count.ilog2()).map_err(|_| AggregateStarkErrorV1::InvalidLayout)?;
-    let mut previous = vec![None; maximum_opened_leaves + 1];
-    previous[1] = Some(0_usize);
-    let mut maximum = 0_usize;
-    for current_height in 1..=height {
-        let half_capacity = 1_usize
-            .checked_shl(
-                u32::try_from(current_height - 1)
-                    .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?,
-            )
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        let capacity = half_capacity
-            .checked_mul(2)
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        let row_limit = maximum_opened_leaves.min(capacity);
-        let mut current = vec![None; maximum_opened_leaves + 1];
-        let mut row_maximum = 0_usize;
-        for (opened, entry) in current.iter_mut().enumerate().take(row_limit + 1).skip(1) {
-            let minimum_left = opened.saturating_sub(half_capacity);
-            let maximum_left = opened.min(half_capacity);
-            let mut best = None;
-            for left in minimum_left..=maximum_left {
-                let right = opened - left;
-                let candidate = match (left, right) {
-                    (0, right) => previous
-                        .get(right)
-                        .and_then(|value| *value)
-                        .and_then(|value| value.checked_add(1)),
-                    (left, 0) => previous
-                        .get(left)
-                        .and_then(|value| *value)
-                        .and_then(|value| value.checked_add(1)),
-                    (left, right) => previous
-                        .get(left)
-                        .and_then(|value| *value)
-                        .zip(previous.get(right).and_then(|value| *value))
-                        .and_then(|(left, right)| left.checked_add(right)),
-                };
-                if let Some(candidate) = candidate {
-                    best = Some(best.map_or(candidate, |prior: usize| prior.max(candidate)));
-                }
-            }
-            *entry = best;
-            row_maximum = row_maximum.max(best.ok_or(AggregateStarkErrorV1::InternalInvariant)?);
-        }
-        previous = current;
-        maximum = row_maximum;
-    }
-    Ok(maximum)
+    crate::merkle_frontier::maximum_len(leaf_count, maximum_opened_leaves)
+        .ok_or(AggregateStarkErrorV1::InvalidLayout)
 }
 /// Validate the entire statement-derived proof shape and canonical frontier sizes.
 pub fn validate_proof_shape_v1(
@@ -6599,6 +6555,29 @@ fn hash_opened_query_leaves_v1(
     })();
     OpenedQueryHashesV1 { leaves, outcome }
 }
+/// Keep each bounded verification batch on its caller when there is no
+/// parallelism. In particular, a synchronous node request must not queue
+/// behind a long prover task on the only global Rayon worker. Both paths
+/// return all outcomes in index order so the same error takes precedence.
+pub(super) fn map_verification_batch_v1<T: Sync, R: Send>(
+    batch: &[T],
+    evaluate: impl Fn(usize, &T) -> R + Sync,
+) -> Vec<R> {
+    if batch.len() <= 1 || rayon::current_num_threads() == 1 {
+        batch
+            .iter()
+            .enumerate()
+            .map(|(i, item)| evaluate(i, item))
+            .collect()
+    } else {
+        batch
+            .par_iter()
+            .enumerate()
+            .map(|(i, item)| evaluate(i, item))
+            .collect()
+    }
+}
+
 /// Verify all base, auxiliary, composition, and non-terminal FRI multiproofs.
 pub fn verify_all_merkle_openings_v1(
     proof: &AggregateStarkProofV1,
@@ -6628,24 +6607,20 @@ pub fn verify_all_merkle_openings_v1(
     let mut fri_leaves = (0..parameters.security_lanes)
         .map(|_| (0..fri_rounds).map(|_| BTreeMap::new()).collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    // Hash at most eight public query packages on the caller's Rayon pool.
+    // Hash at most eight public query packages at once.
     // Retain the original query/group/lane/round insertion order and first error.
     for (batch_number, queries) in proof.queries.chunks(OPENED_QUERY_HASH_BATCH_V1).enumerate() {
         let batch_start = batch_number * OPENED_QUERY_HASH_BATCH_V1;
-        let hashed = queries
-            .par_iter()
-            .enumerate()
-            .map(|(offset, query)| {
-                hash_opened_query_leaves_v1(
-                    query,
-                    expected_indices.get(batch_start + offset).copied(),
-                    parameters,
-                    domains,
-                    layout,
-                    fri_rounds,
-                )
-            })
-            .collect::<Vec<_>>();
+        let hashed = map_verification_batch_v1(queries, |offset, query| {
+            hash_opened_query_leaves_v1(
+                query,
+                expected_indices.get(batch_start + offset).copied(),
+                parameters,
+                domains,
+                layout,
+                fri_rounds,
+            )
+        });
         for query in hashed {
             for leaf in query.leaves {
                 let (target, error_mapping) = match leaf.target {
@@ -6740,20 +6715,17 @@ fn verify_merkle_jobs_v1(
     for batch in jobs.chunks(MERKLE_VERIFICATION_BATCH_V1) {
         // Indexed parallel collection preserves the serial protocol order.
         // Do not use try_for_each: its first reported error depends on scheduling.
-        let results = batch
-            .par_iter()
-            .map(|job| {
-                verify_canonical_multiproof_v1(
-                    context,
-                    job.node_role,
-                    job.root,
-                    job.leaf_count,
-                    job.leaves,
-                    job.frontier,
-                )
-                .map_err(|error| job.error_mapping.unwrap_or(error))
-            })
-            .collect::<Vec<_>>();
+        let results = map_verification_batch_v1(batch, |_, job| {
+            verify_canonical_multiproof_v1(
+                context,
+                job.node_role,
+                job.root,
+                job.leaf_count,
+                job.leaves,
+                job.frontier,
+            )
+            .map_err(|error| job.error_mapping.unwrap_or(error))
+        });
         for result in results {
             result?;
         }
@@ -9995,6 +9967,30 @@ mod tests {
                 .flat_map(|query| &query.leaves)
                 .any(|leaf| matches!(leaf.target, OpenedLeafTargetV1::Fri { .. }))
         );
+    }
+
+    #[test]
+    fn verification_batches_use_the_caller_at_width_one_and_preserve_order() {
+        for width in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let caller = std::thread::current().id();
+                let results = map_verification_batch_v1(&[2, 5, 7, 11], |i, x| {
+                    if width == 1 {
+                        assert_eq!(std::thread::current().id(), caller);
+                    }
+                    (i, *x)
+                });
+                assert_eq!(results, [(0, 2), (1, 5), (2, 7), (3, 11)]);
+                assert_eq!(
+                    map_verification_batch_v1(&[1], |_, _| std::thread::current().id()),
+                    [caller]
+                );
+            });
+        }
     }
 
     #[test]

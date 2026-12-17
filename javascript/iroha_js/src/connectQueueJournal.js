@@ -1,4 +1,3 @@
-import { Buffer } from "node:buffer";
 import { sha256 } from "@noble/hashes/sha2.js";
 
 import {
@@ -91,10 +90,10 @@ export class ConnectQueueJournal {
   }
 
   #runLocked(callback) {
-    const result = this.#mutex.then(async () => {
+    const result = this.#mutex.then(() => {
       // Open inside the operation so failures reach its caller and the next
       // queued operation can retry without creating another journal.
-      this.#store ??= await selectStore(this.#sessionKey, this.#config);
+      this.#store ??= selectStore(this.#sessionKey, this.#config);
       return callback(this.#store);
     });
     // Only the caller of the failed operation should receive its error.
@@ -163,19 +162,27 @@ class MemoryJournalStore {
 }
 
 class IndexedDbJournalStore {
-  static async open(sessionKey, config) {
-    const db = await openIndexedDb(
-      config.indexedDbName,
-      config.indexedDbVersion,
-      config.indexedDbFactory,
-    );
-    return new IndexedDbJournalStore(db, sessionKey, config);
-  }
+  #db;
 
-  constructor(db, sessionKey, config) {
-    this.db = db;
+  constructor(sessionKey, config) {
     this.sessionKey = sessionKey;
     this.config = config;
+  }
+
+  async #open() {
+    const { indexedDbName, indexedDbVersion, indexedDbFactory } = this.config;
+    const db = await openIndexedDb(indexedDbName, indexedDbVersion, indexedDbFactory);
+    const forget = () => {
+      if (this.#db === db) this.#db = undefined;
+    };
+    db.onclose = forget;
+    db.onversionchange = () => {
+      // Release upgrades in other tabs once outstanding transactions finish.
+      forget();
+      db.close();
+    };
+    this.#db = db;
+    return db;
   }
 
   async append(entry, nowMs) {
@@ -252,7 +259,18 @@ class IndexedDbJournalStore {
   }
 
   async #withStore(callback) {
-    const tx = this.db.transaction("records", "readwrite");
+    let tx;
+    if (this.#db) {
+      try {
+        tx = this.#db.transaction("records", "readwrite");
+      } catch (error) {
+        // An explicit close emits no close event. Reopen only if no
+        // transaction was created, never after a write or pop has started.
+        if (error?.name !== "InvalidStateError") throw error;
+        this.#db = undefined;
+      }
+    }
+    if (!tx) tx = (await this.#open()).transaction("records", "readwrite");
     const store = tx.objectStore("records");
     try {
       const [, result] = await Promise.all([transactionComplete(tx), callback(store)]);
@@ -270,14 +288,14 @@ class IndexedDbJournalStore {
   }
 }
 
-async function selectStore(sessionKey, config) {
+function selectStore(sessionKey, config) {
   if (config.storage === "memory") {
     return new MemoryJournalStore(config);
   }
   if (!hasIndexedDbSupport(config.indexedDbFactory)) {
     throw new ConnectJournalError("IndexedDB storage is unavailable");
   }
-  return IndexedDbJournalStore.open(sessionKey, config);
+  return new IndexedDbJournalStore(sessionKey, config);
 }
 
 function normalizeStorage(value) {
@@ -368,11 +386,11 @@ function decodeBase64Url(input) {
     const padLength = (4 - (normalized.length % 4)) % 4;
     padded = normalized + "=".repeat(padLength);
   }
-  const decoded = Buffer.from(padded, "base64");
-  if (decoded.toString("base64") !== padded) {
+  const decoded = atob(padded);
+  if (btoa(decoded) !== padded) {
     throw new ConnectJournalError("sessionId must be a valid base64url string");
   }
-  return new Uint8Array(decoded);
+  return Uint8Array.from(decoded, (byte) => byte.charCodeAt(0));
 }
 
 function hasIndexedDbSupport(factory) {

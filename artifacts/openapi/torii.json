@@ -102415,7 +102415,7 @@
     },
     "/v1/nexus/private-swaps/prepare-votes": {
       "post": {
-        "description": "The sponsor submits the priced manifest, certificate, original approvals and local evidence. The validator checks its exact custody and durably stages the verified leg before signing.",
+        "description": "The sponsor submits the final manifest, authority catalog, leg ordinal, local auditor approvals and availability certificate. The validator reads the proofs, payment, capsule and policy from its own custody and durably stages the verified leg before signing.",
         "operationId": "privateSwapPrepareVote",
         "parameters": [
           {
@@ -102479,7 +102479,7 @@
               "schema": {
                 "description": "One exact canonical Norito frame. Validate the schema, contents and bindings before use.",
                 "format": "binary",
-                "maxLength": 25165824,
+                "maxLength": 4718592,
                 "minLength": 1,
                 "type": "string",
                 "x-iroha-norito-frame": "iroha_core::private_swap::transport::PricedPrepareV1",

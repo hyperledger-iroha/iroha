@@ -1019,15 +1019,28 @@ decoding is sequential in V1, so its budget counters stay in the calling decode
 scope. Application-defined deserializers that create threads must pass a
 bounded decode operation explicitly. Lazy callers must use
 `stream_seq_iter_with_limits`, `StreamSeqIter::new_with_limits`, or the bounded
-`StreamMapIter` constructors so the iterator owns a cloneable budget context
-and reapplies it for every `next`/`finish` call. No thread-local guard is moved
-with an iterator.
+`StreamMapIter` constructors so the iterator owns a cloneable budget context.
+Each read applies the frame's layout and the iterator's budget for that call
+and restores the caller's context before returning.
 
 Streaming sequence and map readers bound counts, length prefixes and bodies
 by the header's declared uncompressed payload length. A truncated prefix
 returns `LengthMismatch` at that boundary. On an uncompressed stream it
-cannot consume bytes from the next frame. Compressed readers apply the bound
-to decompressed bytes and may buffer input ahead of the current read.
+cannot consume bytes from the next frame. A compressed payload must come from
+one zstd frame that expands to exactly the declared length. The decoder may
+buffer compressed input ahead of the current read.
+
+Streaming follows the same byte layout as slice decoding. `Vec<u8>` stores
+raw bytes after the count in every layout. Byte deques, lists and sets use
+raw bytes only in dense layout. Count inspection checks the declared count
+and minimum extent without validating the elements or checksum. Collectors
+charge the same destination storage as slice decoders and reject duplicate
+set elements and map keys. Each decoded field must consume its entire span.
+
+A sequence can continue after an invalid value if the reader consumed its
+complete body. An incomplete body, malformed prefix or failed map field ends
+iteration. Call `finish()` to drain unread fields and verify framing and
+checksum, including for an empty map. Draining skips value decoding.
 
 Explicitly unbounded low-level decode scopes remain an internal trusted-data
 concern; public byte-slice framed and exact-slice boundaries retain their

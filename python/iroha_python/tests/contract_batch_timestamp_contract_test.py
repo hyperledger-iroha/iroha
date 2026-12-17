@@ -108,7 +108,7 @@ def boundary(monkeypatch):
     client._require_local_signing_context = lambda context: types.SimpleNamespace(network_id=network_id)
     client._envelope_hash_hex = lambda signed: signed.hash
     submissions = []
-    def submit(wire, expected_hash):
+    def submit(wire, expected_hash, *, return_pending_on_timeout=False):
         assert wire == envelope.signed_transaction_versioned
         assert expected_hash == envelope.hash
         submissions.append(envelope)

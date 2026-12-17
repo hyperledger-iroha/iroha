@@ -1232,6 +1232,14 @@ payload. Use `getFeeSponsorProgram(programId, canonicalAuth)` to inspect one
 exact lifecycle record before selecting its revision. Contract/IVM drafts must
 include a positive gas bound in the intent.
 
+Fee quotes share one deadline across signing, HTTP, response processing and
+capacity retries. The budget is the configured request timeout capped at 15
+seconds, with 15 seconds for a zero timeout. A signer or observer can block
+its own thread. The transport receives only the time left after signing and
+request observers. The client checks the deadline again before accepting the
+quote. Only HTTP 429 permits a retry, with fresh authentication and at most
+four attempts. Explicit timestamp and nonce pairs allow one attempt.
+
 The metadata keys `fee_sponsor`, `gas_asset_id`, and `gas_limit` are retired and
 rejected. A sponsor rejection never falls back to charging the authority.
 

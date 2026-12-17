@@ -7,6 +7,10 @@ use crate::route_catalog::private_settlement as routes;
 
 /// One local APZ1 record and the shared APX1 record, including envelope overhead.
 pub const PRICED_EVIDENCE_REQUEST_MAX_BYTES_V1: usize = 24 * 1024 * 1024;
+/// The full barrier budget covers the manifest and catalog. Reserve another
+/// 512 KiB for the certificate, framing and up to 32 signed auditor approvals.
+pub const PRICED_PREPARE_REQUEST_MAX_BYTES_V1: usize =
+    iroha_data_model::nexus::PRICED_SETTLEMENT_MAX_RECORD_BYTES_V1 + 512 * 1024;
 /// Upper bound for a bundle, leg or pool selector including its Norito header.
 pub const PRICED_SELECTOR_MAX_BYTES_V1: usize = 256;
 /// Maximum bundle state plus its observation wrapper.
@@ -44,7 +48,8 @@ impl PrivateSwapRouteV1 {
     #[must_use]
     pub const fn request_limit(self) -> usize {
         match self {
-            Self::Availability | Self::Prepare => PRICED_EVIDENCE_REQUEST_MAX_BYTES_V1,
+            Self::Availability => PRICED_EVIDENCE_REQUEST_MAX_BYTES_V1,
+            Self::Prepare => PRICED_PREPARE_REQUEST_MAX_BYTES_V1,
             Self::Commit | Self::Pool | Self::Bundle => PRICED_SELECTOR_MAX_BYTES_V1,
         }
     }
@@ -63,7 +68,8 @@ mod tests {
     use super::{PrivateSwapRouteV1::*, *};
 
     #[test]
-    fn only_evidence_posts_receive_the_large_body_budget() {
+    fn only_uploads_receive_the_large_body_budget() {
+        const { assert!(PRICED_PREPARE_REQUEST_MAX_BYTES_V1 < PRICED_EVIDENCE_REQUEST_MAX_BYTES_V1) };
         for (route, suffix, limit) in [
             (
                 Availability,
@@ -73,7 +79,7 @@ mod tests {
             (
                 Prepare,
                 "prepare-votes",
-                PRICED_EVIDENCE_REQUEST_MAX_BYTES_V1,
+                PRICED_PREPARE_REQUEST_MAX_BYTES_V1,
             ),
             (Commit, "commit-votes", PRICED_SELECTOR_MAX_BYTES_V1),
             (Pool, "pool", PRICED_SELECTOR_MAX_BYTES_V1),

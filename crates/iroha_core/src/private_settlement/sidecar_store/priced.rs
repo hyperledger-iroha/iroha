@@ -594,6 +594,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
             &priced_file_name_v1(address, PRICED_SHARED_EVIDENCE_EXTENSION_V1),
             PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
         )?;
+        // The complete snapshot is owned. Its digest must still match the
+        // exact address pinned by the retained local record.
+        drop(state);
         let record = norito::decode_canonical::<DurablePricedSharedEvidenceV1>(&bytes)
             .map_err(|_| Error::Corrupt)?;
         if record.magic != PRICED_SHARED_EVIDENCE_MAGIC_V1

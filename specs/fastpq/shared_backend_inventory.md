@@ -81,7 +81,9 @@ The test re-derives every importer set from the source with the rules in the
   as a whole token outside comments;
 - a file starts or stops importing an engine, a consumer facade or a utility,
   or its role (source, test, bench, fuzz, cli) changes. This holds file by file
-  inside a listed `tree` as well;
+  inside a listed `tree` as well. Roles follow file paths. For example,
+  `iroha_core_privacy/src/merkle_frontier.rs` counts as a source importer of
+  `privacy-substrate` because its inline tests call the privacy proof layout;
 - a `const` or `static` equal to the Goldilocks modulus is defined in an
   unlisted file, in any spelling and across line breaks;
 - a source file or directory named `*stark*` or `*fri*` is not covered;

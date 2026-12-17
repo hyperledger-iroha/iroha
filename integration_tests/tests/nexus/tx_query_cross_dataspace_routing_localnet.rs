@@ -660,7 +660,10 @@ fn restricted_lane_records_match(
                 })
         })
 }
-fn wait_for_restricted_lane_instances(client: &Client, policy: &SumeragiLanePolicy) -> Result<()> {
+pub(super) fn wait_for_restricted_lane_instances(
+    client: &Client,
+    policy: &SumeragiLanePolicy,
+) -> Result<()> {
     let started = Instant::now();
     let mut observed = String::new();
     while started.elapsed() <= STATUS_WAIT_TIMEOUT {

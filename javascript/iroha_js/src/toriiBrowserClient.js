@@ -41,6 +41,7 @@ import {
 } from "./sccpRead.js";
 import {
   assertPipelineTransactionStatusMiss,
+  followAbortSignal,
   PIPELINE_STATUS_MISS_MAX_BYTES,
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
@@ -340,7 +341,7 @@ function normalizeTransactionPollOptions(opts) {
     intervalMs,
     timeoutMs,
     maxAttempts,
-    signal: signalFrom(opts),
+    signal: followAbortSignal(opts.signal),
     headers: opts.headers === undefined ? undefined : { ...opts.headers },
   };
 }
@@ -1065,33 +1066,18 @@ function responseStatus(response) {
 function requestSignal(options, timeoutMs) {
   const callerSignal = options.signal;
   if (!(timeoutMs > 0) || typeof AbortController !== FIELD_FUNCTION) {
-    return { signal: callerSignal, cleanup() {} };
+    return { signal: followAbortSignal(callerSignal), cleanup() {} };
   }
   const controller = new AbortController();
-  const onCallerAbort = () => controller.abort(callerSignal.reason);
-  if (callerSignal) {
-    if (callerSignal.aborted) {
-      onCallerAbort();
-    } else {
-      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
-    }
-  }
-  const cancelDeadline = controller.signal.aborted
+  const signal = callerSignal == null ? controller.signal
+    : AbortSignal.any([callerSignal, controller.signal]);
+  const cancelDeadline = signal.aborted
     ? undefined
     : scheduleTransportTimeout(
         () => controller.abort(abortError(`Torii request timed out after ${timeoutMs} ms`)),
         timeoutMs,
       );
-  let cleaned = false;
-  return {
-    signal: controller.signal,
-    cleanup() {
-      if (cleaned) return;
-      cleaned = true;
-      cancelDeadline?.();
-      callerSignal?.removeEventListener("abort", onCallerAbort);
-    },
-  };
+  return { signal, cleanup: () => cancelDeadline?.() };
 }
 
 function normalizeSuccessStatuses(value, context) {
@@ -1118,8 +1104,7 @@ function cancelResponseBodyBestEffort(response, reason) {
   }
 }
 
-async function fetchUntilAborted(fetchImpl, url, init) {
-  const { signal } = init;
+async function fetchUntilAborted(fetchImpl, url, init, signal) {
   throwIfAborted(signal);
   const pending = Reflect.apply(fetchImpl, undefined, [url, init]);
   if (!signal) return pending;
@@ -1141,7 +1126,11 @@ async function fetchToriiResponse(
   const expectedUrl = url.href;
   let response;
   try {
-    response = await fetchUntilAborted(fetchImpl, url, init);
+    // A custom Fetch may stop propagation on its own signal. Keep the
+    // signing, deadline and response-body signal private to the SDK.
+    response = await fetchUntilAborted(fetchImpl, url, {
+      ...init, signal: followAbortSignal(init.signal),
+    }, init.signal);
     if (init.redirect === "error" && response?.redirected === true) {
       rejectType(TEXT_TORII_ONE_SHOT_REQUEST_MUST_NOT_ACCEPT_A_REDIRECTED_RESPONSE);
     }
@@ -1955,8 +1944,8 @@ export class ToriiBrowserClient {
         credentials: "omit",
         cache: "no-store",
         redirect: "error",
-        signal,
-      });
+        signal: followAbortSignal(signal),
+      }, signal);
       return await readAccountCapabilitiesResponseV1(response, { signal, expectedUrl });
     } finally {
       cleanup();
@@ -2613,14 +2602,18 @@ export class ToriiBrowserClient {
     const client = this;
     return (async function* sseIterator() {
       const url = client._url(path, params);
+      const callerSignal = signalFrom(opts);
+      const signal = followAbortSignal(callerSignal);
       const init = {
         method: "GET",
         cache: "no-store",
         headers: streamRequestHeaders(client.#defaultHeaders),
-        signal: signalFrom(opts),
+        signal,
       };
       await client._applyDataspaceReadIdentity(url, init);
-      const response = await fetchUntilAborted(client.#fetchImpl, url, init);
+      const response = await fetchUntilAborted(client.#fetchImpl, url, {
+        ...init, signal: callerSignal,
+      }, signal);
       if (init.redirect === "error" && response?.redirected === true) {
         cancelResponseBodyBestEffort(response, "redirected event stream");
         rejectType(TEXT_TORII_ONE_SHOT_REQUEST_MUST_NOT_ACCEPT_A_REDIRECTED_RESPONSE);
@@ -2628,7 +2621,7 @@ export class ToriiBrowserClient {
       const status = responseStatus(response);
       if (status !== 200) {
         throw await toriiHttpErrorFromResponse(response, status, [200], {
-          maximumBodyBytes: DEFAULT_JSON_RESPONSE_MAX_BYTES, context: label, signal: init.signal,
+          maximumBodyBytes: DEFAULT_JSON_RESPONSE_MAX_BYTES, context: label, signal,
         });
       }
       if (typeof response?.body?.getReader !== FIELD_FUNCTION) {
@@ -2639,12 +2632,12 @@ export class ToriiBrowserClient {
       }
 
       for await (const event of readSseEvents(response.body, {
-        signal: init.signal, subscribeAbort, throwIfAborted,
+        signal, subscribeAbort, throwIfAborted,
       })) {
         if (event.event === "stream_error") throw streamGapFromEvent(event, label);
         yield event;
       }
-      throwIfAborted(init.signal);
+      throwIfAborted(signal);
       throw new ToriiStreamGapError(
         `${label}ended unexpectedly and cannot be resumed.`,
         { code: "stream_unexpected_eof" },

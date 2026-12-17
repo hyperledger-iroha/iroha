@@ -29,6 +29,7 @@ import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import {
   PIPELINE_STATUS_MISS_MAX_BYTES,
   assertPipelineTransactionStatusMiss,
+  followAbortSignal,
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
 import {
@@ -1241,14 +1242,6 @@ function throwIfAbortSignalAborted(signal) {
   if (aborted) throw abortReasonOrDefault(reason);
 }
 
-function abortControllerWithReason(controller, reason) {
-  if (reason === undefined) {
-    controller.abort();
-  } else {
-    controller.abort(reason);
-  }
-}
-
 function normalizeTransactionStatusOptions(options = {}) {
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
     throw new TypeError("transaction status options must be an object");
@@ -1312,7 +1305,7 @@ function normalizeTransactionStatusOptions(options = {}) {
     timeoutMs,
     maxAttempts,
     onStatus: options.onStatus ?? null,
-    signal,
+    signal: followAbortSignal(signal),
   });
 }
 
@@ -1729,46 +1722,15 @@ class BrowserToriiPipelineClient {
 
   async _open(path, init, externalSignal) {
     const controller = new AbortController();
-    let externalListenerAttached = false;
-    const detachExternalListener = () => {
-      if (!externalListenerAttached) return;
-      externalListenerAttached = false;
-      try {
-        removeAbortSignalListener(externalSignal, onAbort);
-      } catch {
-        // Listener cleanup is best-effort once the request is closed.
-      }
-    };
-    const onAbort = () => {
-      try {
-        const { reason } = abortSignalState(externalSignal);
-        abortControllerWithReason(controller, reason);
-      } catch (error) {
-        controller.abort(error);
-      }
-    };
-    if (externalSignal !== undefined && externalSignal !== null) {
-      const initial = abortSignalState(externalSignal);
-      if (initial.aborted) {
-        abortControllerWithReason(controller, initial.reason);
-      } else {
-        externalListenerAttached = true;
-        try {
-          addAbortSignalListener(externalSignal, onAbort);
-          const registered = abortSignalState(externalSignal);
-          if (registered.aborted) onAbort();
-        } catch (error) {
-          detachExternalListener();
-          throw error;
-        }
-      }
-    }
+    if (externalSignal != null) abortSignalState(externalSignal);
+    const signal = externalSignal == null ? controller.signal
+      : AbortSignal.any([externalSignal, controller.signal]);
     const timeout = setTimeout(
       () => controller.abort(new Error("Torii request timed out")),
       DEFAULT_TORII_REQUEST_TIMEOUT_MS,
     );
     try {
-      throwIfAbortSignalAborted(controller.signal);
+      throwIfAbortSignalAborted(signal);
       const url = new URL(`${this.baseUrl}${path}`).href;
       const response = await awaitStatusWithGuards(
         this.fetchImpl(url, {
@@ -1776,36 +1738,35 @@ class BrowserToriiPipelineClient {
           redirect: "error",
           referrerPolicy: "no-referrer",
           ...init,
-          signal: controller.signal,
+          // Fetch listeners must not suppress the response deadline.
+          signal: followAbortSignal(signal),
         }),
-        { signal: controller.signal, timeoutMs: null },
+        { signal, timeoutMs: null },
       );
       if (!response || !Number.isInteger(response.status)) {
         throw new Error("Torii fetch returned an invalid response");
       }
       if (response.redirected === true) {
-        await cancelResponseBody(response, controller.signal);
-        throwIfAbortSignalAborted(controller.signal);
+        await cancelResponseBody(response, signal);
+        throwIfAbortSignalAborted(signal);
         throw new Error("Torii refused a redirected response");
       }
       if (response.url && response.url !== url) {
-        await cancelResponseBody(response, controller.signal);
-        throwIfAbortSignalAborted(controller.signal);
+        await cancelResponseBody(response, signal);
+        throwIfAbortSignalAborted(signal);
         const context = init.method === "GET" ? "transaction status" : "transaction receipt";
         throw new TypeError(`${context} URL differs from the configured pipeline endpoint`);
       }
       return {
         response,
-        signal: controller.signal,
+        signal,
         close: () => {
           clearTimeout(timeout);
-          detachExternalListener();
           controller.abort(new Error("Torii response closed"));
         },
       };
     } catch (error) {
       clearTimeout(timeout);
-      detachExternalListener();
       throw error;
     }
   }

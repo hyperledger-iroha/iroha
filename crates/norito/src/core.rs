@@ -1948,14 +1948,7 @@ pub(crate) fn reserve_decode_sequence_storage<T>(capacity: usize) -> Result<usiz
     Ok(bytes)
 }
 pub(crate) fn try_decode_vec_with_capacity<T>(capacity: usize) -> Result<Vec<T>, Error> {
-    let bytes = reserve_decode_sequence_storage::<T>(capacity)?;
-    let mut values = Vec::new();
-    values
-        .try_reserve(capacity)
-        .map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(bytes),
-        })?;
-    Ok(values)
+    Vec::reserve_output(capacity)
 }
 /// Installs a payload context for as long as it lives; crate-private.
 ///
@@ -3418,40 +3411,24 @@ impl<'a, T: DecodeFromSlice<'a> + 'static, const N: usize> DecodeFromSlice<'a> f
         Ok((out, offset))
     }
 }
+include!("core/owned_collection_allocation.rs");
+mod collection;
+pub(crate) use collection::DecodeCollection;
 impl<'a, T> DecodeFromSlice<'a> for VecDeque<T>
 where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let len = inspect_collection_count(bytes)?;
-        let allocation_bytes = reserve_decode_sequence_storage::<T>(len)?;
-        let mut deque = VecDeque::new();
-        deque
-            .try_reserve(len)
-            .map_err(|_| Error::AllocationFailed {
-                bytes: limit_to_u64(allocation_bytes),
-            })?;
-        let used = decode_sequence_elements::<T, _>(bytes, |value| {
-            deque.push_back(value);
-            Ok(())
-        })?;
-        Ok((deque, used))
+        collection::sequence(bytes)
     }
 }
-include!("core/owned_collection_allocation.rs");
+
 impl<'a, T> DecodeFromSlice<'a> for LinkedList<T>
 where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let len = inspect_collection_count(bytes)?;
-        reserve_decode_allocation(linked_list_node_allocation_bytes::<T>(len)?)?;
-        let mut list = LinkedList::new();
-        let used = decode_sequence_elements::<T, _>(bytes, |value| {
-            list.push_back(value);
-            Ok(())
-        })?;
-        Ok((list, used))
+        collection::sequence(bytes)
     }
 }
 impl<'a, T> DecodeFromSlice<'a> for BinaryHeap<T>
@@ -3459,17 +3436,7 @@ where
     T: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let len = inspect_collection_count(bytes)?;
-        let allocation_bytes = reserve_decode_sequence_storage::<T>(len)?;
-        let mut heap = BinaryHeap::new();
-        heap.try_reserve(len).map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(allocation_bytes),
-        })?;
-        let used = decode_sequence_elements::<T, _>(bytes, |value| {
-            heap.push(value);
-            Ok(())
-        })?;
-        Ok((heap, used))
+        collection::sequence(bytes)
     }
 }
 impl<'a, T> DecodeFromSlice<'a> for BTreeSet<T>
@@ -3477,16 +3444,7 @@ where
     T: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let len = inspect_collection_count(bytes)?;
-        reserve_decode_btree_allocation::<T, ()>(len)?;
-        let mut out = BTreeSet::new();
-        let used = decode_sequence_elements::<T, _>(bytes, |value| {
-            if !out.insert(value) {
-                return Err(Error::LengthMismatch);
-            }
-            Ok(())
-        })?;
-        Ok((out, used))
+        collection::sequence(bytes)
     }
 }
 impl<'a, T> DecodeFromSlice<'a> for HashSet<T>
@@ -3494,20 +3452,7 @@ where
     T: for<'de> DeserializePayload<'de> + SerializePayload + Eq + Hash + Ord,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let len = inspect_collection_count(bytes)?;
-        let allocation_bytes = owned_hash_table_allocation_bytes::<T>(len)?;
-        reserve_decode_hash_table_allocation::<T>(len)?;
-        let mut out = HashSet::new();
-        out.try_reserve(len).map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(allocation_bytes),
-        })?;
-        let used = decode_sequence_elements::<T, _>(bytes, |value| {
-            if !out.insert(value) {
-                return Err(Error::LengthMismatch);
-            }
-            Ok(())
-        })?;
-        Ok((out, used))
+        collection::sequence(bytes)
     }
 }
 fn decode_map_field<T>(bytes: &[u8], offset: &mut usize) -> Result<T, Error>
@@ -3552,16 +3497,7 @@ where
     V: for<'de> DeserializePayload<'de> + SerializePayload,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let len = inspect_map_count(bytes)?;
-        reserve_decode_btree_allocation::<K, V>(len)?;
-        let mut out = BTreeMap::new();
-        let (_, used) = decode_map_entries::<K, V, _>(bytes, |key, value| {
-            if out.insert(key, value).is_some() {
-                return Err(Error::LengthMismatch);
-            }
-            Ok(())
-        })?;
-        Ok((out, used))
+        collection::map(bytes)
     }
 }
 impl<'a, K, V> DecodeFromSlice<'a> for HashMap<K, V>
@@ -3570,20 +3506,7 @@ where
     V: for<'de> DeserializePayload<'de> + SerializePayload,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let len = inspect_map_count(bytes)?;
-        let allocation_bytes = owned_hash_table_allocation_bytes::<(K, V)>(len)?;
-        reserve_decode_hash_table_allocation::<(K, V)>(len)?;
-        let mut out = HashMap::new();
-        out.try_reserve(len).map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(allocation_bytes),
-        })?;
-        let (_, used) = decode_map_entries::<K, V, _>(bytes, |key, value| {
-            if out.insert(key, value).is_some() {
-                return Err(Error::LengthMismatch);
-            }
-            Ok(())
-        })?;
-        Ok((out, used))
+        collection::map(bytes)
     }
 }
 
@@ -5782,376 +5705,8 @@ impl<'a, T: DeserializePayload<'a> + SerializePayload + 'static, const N: usize>
         Ok(out)
     }
 }
-pub mod stream {
-    use super::{
-        Compression, DecodeFlagsGuard, DeserializePayload, Error, Header, PayloadCtxGuard,
-        archived_payload_align, archived_payload_size, borrowed_archived_marker,
-    };
-    use crate::guarded_try_deserialize;
-    #[cfg(feature = "compression")]
-    use std::io::BufReader;
-    use std::{
-        alloc::{Layout, alloc_zeroed, dealloc},
-        io::{self, Read},
-        ptr::NonNull,
-    };
-    /// Validate the frame before opening its payload. Lazy sequence iterators
-    /// additionally require the layout to match any enclosing decode scope.
-    pub(crate) fn read_header<R: Read>(
-        reader: &mut R,
-        expected_schema: impl FnOnce() -> [u8; 16],
-        padding: usize,
-        require_match: bool,
-    ) -> Result<(Header, usize, DecodeFlagsGuard), Error> {
-        let header = Header::read(&mut *reader)?;
-        let flags = header.layout_code();
-        super::prepare_header_decode(flags, require_match)?;
-        if header.schema != expected_schema() {
-            return Err(Error::SchemaMismatch);
-        }
-        let payload_len = super::payload_len_to_usize(header.length)?;
-        if header.compression == Compression::None && !super::is_dense_layout_code(flags) {
-            skip_padding(reader, padding)?;
-        }
-        Ok((header, payload_len, DecodeFlagsGuard::enter(flags)))
-    }
-
-    pub(crate) fn inspect_sequence_len_from_reader<R>(
-        mut reader: R,
-        expected_schema: [u8; 16],
-        padding: usize,
-        max_elements: usize,
-    ) -> Result<usize, Error>
-    where
-        R: Read,
-    {
-        let (header, payload_len, _flags) =
-            read_header(&mut reader, || expected_schema, padding, false)?;
-        let limits = super::DecodeLimits::new(
-            max_elements,
-            usize::MAX,
-            usize::MAX,
-            usize::MAX,
-            super::MAX_VALUE_NESTING_DEPTH,
-        );
-        super::with_decode_limits(limits, || {
-            let mut payload = DigestingReader::new(
-                PayloadStream::new(reader, header.compression)?,
-                payload_len,
-                header.checksum,
-            );
-            let decoder = SeqLenDecoder::new(&mut payload, header.layout_code())?;
-            Ok(decoder.total_len())
-        })
-    }
-    pub(crate) fn fold_sequence_from_reader<R, T, Acc, Init, F>(
-        mut reader: R,
-        init: Init,
-        mut f: F,
-        expected_schema: [u8; 16],
-        padding: usize,
-    ) -> Result<Acc, Error>
-    where
-        R: Read,
-        T: for<'de> DeserializePayload<'de>,
-        Init: FnOnce(usize) -> Result<Acc, Error>,
-        F: FnMut(Acc, T) -> Acc,
-    {
-        let (header, payload_len, _flags) =
-            read_header(&mut reader, || expected_schema, padding, false)?;
-        let mut payload = DigestingReader::new(
-            PayloadStream::new(reader, header.compression)?,
-            payload_len,
-            header.checksum,
-        );
-        let mut len_decoder = SeqLenDecoder::new(&mut payload, header.layout_code())?;
-        let mut acc = init(len_decoder.total_len())?;
-        let mut scratch = AlignedScratch::default();
-        let archived_align = archived_payload_align::<T>();
-        while let Some(len) = len_decoder.next_len(&mut payload)? {
-            if len > payload.available() {
-                return Err(Error::LengthMismatch);
-            }
-            let _depth = super::DecodeDepthGuard::enter()?;
-            let bytes = scratch.read_exact(&mut payload, len, archived_align)?;
-            acc = decode_element(bytes, |value| f(acc, value))?;
-        }
-        len_decoder.verify(payload)?;
-        Ok(acc)
-    }
-
-    /// Decode a complete element under its own payload context. The fold's
-    /// callback runs in that context, outside the deserializer's panic guard.
-    pub(crate) fn decode_element<T: for<'de> DeserializePayload<'de>, U>(
-        bytes: &[u8],
-        consume: impl FnOnce(T) -> U,
-    ) -> Result<U, Error> {
-        if bytes.is_empty() && archived_payload_size::<T>() != 0 {
-            return Err(Error::LengthMismatch);
-        }
-        let _context = PayloadCtxGuard::enter(bytes);
-        let archived = borrowed_archived_marker::<T>(bytes);
-        guarded_try_deserialize(|| T::try_deserialize(archived)).map(consume)
-    }
-
-    #[inline]
-    pub(crate) fn skip_padding<R: Read>(reader: &mut R, mut padding: usize) -> Result<(), Error> {
-        if padding == 0 {
-            return Ok(());
-        }
-        let mut buf = [0u8; 1024];
-        while padding > 0 {
-            let chunk = padding.min(buf.len());
-            let read = reader.read(&mut buf[..chunk])?;
-            if read == 0 {
-                return Err(Error::LengthMismatch);
-            }
-            if buf[..read].iter().any(|&b| b != 0) {
-                return Err(Error::LengthMismatch);
-            }
-            padding -= read;
-        }
-        Ok(())
-    }
-    /// Reusable initialized storage for a single streamed sequence element.
-    #[derive(Default)]
-    pub(crate) struct AlignedScratch {
-        allocation: Option<(NonNull<u8>, Layout)>,
-    }
-    impl AlignedScratch {
-        pub(crate) fn read_exact<R: Read>(
-            &mut self,
-            reader: &mut DigestingReader<R>,
-            len: usize,
-            align: usize,
-        ) -> Result<&[u8], Error> {
-            if len == 0 {
-                return Ok(&[]);
-            }
-            let ptr = match self.allocation {
-                Some((ptr, layout)) if len <= layout.size() && align <= layout.align() => ptr,
-                _ => {
-                    let layout =
-                        Layout::from_size_align(len, align).map_err(|_| Error::LengthMismatch)?;
-                    super::reserve_decode_allocation(len)?;
-                    // SAFETY: layout is non-empty. Read implementations may inspect
-                    // the destination before writing, so initialize every byte.
-                    let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or_else(|| {
-                        Error::AllocationFailed {
-                            bytes: super::limit_to_u64(len),
-                        }
-                    })?;
-                    *self = Self {
-                        allocation: Some((ptr, layout)),
-                    };
-                    ptr
-                }
-            };
-            // SAFETY: the allocation owned by self holds at least len initialized
-            // bytes, and the exclusive borrow prevents reuse while the slice lives.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
-            reader.read_exact(bytes)?;
-            Ok(bytes)
-        }
-    }
-    impl Drop for AlignedScratch {
-        fn drop(&mut self) {
-            if let Some((ptr, layout)) = self.allocation {
-                // SAFETY: this is the unique allocation from read_exact and its original layout.
-                unsafe { dealloc(ptr.as_ptr(), layout) };
-            }
-        }
-    }
-    pub(super) enum PayloadStream<R: Read> {
-        Plain(R),
-        #[cfg(feature = "compression")]
-        Zstd(zstd::Decoder<'static, BufReader<R>>),
-    }
-    impl<R: Read> PayloadStream<R> {
-        pub(super) fn new(reader: R, compression: Compression) -> Result<Self, Error> {
-            match compression {
-                Compression::None => Ok(Self::Plain(reader)),
-                Compression::Zstd => {
-                    #[cfg(feature = "compression")]
-                    {
-                        Ok(Self::Zstd(zstd::Decoder::new(reader)?))
-                    }
-                    #[cfg(not(feature = "compression"))]
-                    {
-                        let _ = reader;
-                        Err(io::Error::other("compression support disabled").into())
-                    }
-                }
-            }
-        }
-    }
-    impl<R: Read> Read for PayloadStream<R> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            match self {
-                PayloadStream::Plain(inner) => inner.read(buf),
-                #[cfg(feature = "compression")]
-                PayloadStream::Zstd(decoder) => decoder.read(buf),
-            }
-        }
-    }
-    /// Reads the declared uncompressed payload, tracking its boundary and
-    /// checksum together. Prefixes and bodies use the same bounded reads.
-    pub(crate) struct DigestingReader<R> {
-        inner: R,
-        digest: super::PayloadChecksum,
-        remaining: usize,
-        checksum: u64,
-    }
-    impl<'r> DigestingReader<Box<dyn Read + 'r>> {
-        /// Erase the reader type for iterators while allowing collectors to borrow it.
-        pub(crate) fn boxed<R: Read + 'r>(
-            reader: R,
-            header: &Header,
-            payload_len: usize,
-        ) -> Result<Self, Error> {
-            let inner: Box<dyn Read + 'r> = match PayloadStream::new(reader, header.compression)? {
-                PayloadStream::Plain(reader) => Box::new(reader),
-                #[cfg(feature = "compression")]
-                PayloadStream::Zstd(decoder) => Box::new(decoder),
-            };
-            Ok(Self::new(inner, payload_len, header.checksum))
-        }
-    }
-    impl<R: Read> DigestingReader<R> {
-        pub(super) fn new(inner: R, payload_len: usize, checksum: u64) -> Self {
-            Self {
-                inner,
-                digest: super::PayloadChecksum::new(),
-                remaining: payload_len,
-                checksum,
-            }
-        }
-
-        pub(crate) fn available(&self) -> usize {
-            self.remaining
-        }
-
-        pub(crate) fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), Error> {
-            let remaining = self
-                .remaining
-                .checked_sub(buf.len())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            self.inner.read_exact(buf)?;
-            self.digest.update(buf);
-            self.remaining = remaining;
-            Ok(())
-        }
-
-        pub(crate) fn read_prefix(&mut self, compact: bool) -> Result<u64, Error> {
-            if !compact {
-                let mut bytes = [0; 8];
-                self.read_exact(&mut bytes)?;
-                return Ok(u64::from_le_bytes(bytes));
-            }
-            let (value, _) = super::decode_varint(|| {
-                let mut byte = [0];
-                self.read_exact(&mut byte)?;
-                Ok(byte[0])
-            })?;
-            Ok(value)
-        }
-
-        /// Only dense counts are varints. Compact and dense fields use varint
-        /// lengths. Before reserving storage, require space for every prefix.
-        pub(crate) fn read_count(
-            &mut self,
-            flags: u8,
-            fields_per_entry: usize,
-        ) -> Result<usize, Error> {
-            let raw = self.read_prefix(super::is_dense_layout_code(flags))?;
-            super::enforce_decode_sequence_length(raw)?;
-            let count = super::payload_len_to_usize(raw)?;
-            let prefix_bytes = if super::compact_len_enabled_for_flags(flags) {
-                1
-            } else {
-                8
-            };
-            let fields = count
-                .checked_mul(fields_per_entry)
-                .ok_or_else(|| Error::LengthMismatch)?;
-            if fields > self.remaining / prefix_bytes {
-                return Err(Error::LengthMismatch);
-            }
-            Ok(count)
-        }
-
-        pub(crate) fn verify(&mut self) -> Result<(), Error> {
-            if self.remaining != 0 {
-                return Err(Error::LengthMismatch);
-            }
-            if self.digest.sum64() != self.checksum {
-                return Err(Error::ChecksumMismatch);
-            }
-            Ok(())
-        }
-    }
-    /// Streaming reader for the per-element length prefixes of one sequence.
-    pub(crate) struct SeqLenDecoder {
-        flags: u8,
-        total: usize,
-        remaining: usize,
-    }
-    impl SeqLenDecoder {
-        #[inline]
-        fn map_unexpected_eof(err: Error) -> Error {
-            match err {
-                Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => Error::LengthMismatch,
-                other => other,
-            }
-        }
-        pub(crate) fn new<R: Read>(
-            reader: &mut DigestingReader<R>,
-            flags: u8,
-        ) -> Result<Self, Error> {
-            super::validate_layout_code(flags)?;
-            let total = reader
-                .read_count(flags, 1)
-                .map_err(Self::map_unexpected_eof)?;
-            Ok(Self {
-                flags,
-                total,
-                remaining: total,
-            })
-        }
-        pub(crate) fn next_len<R: Read>(
-            &mut self,
-            reader: &mut DigestingReader<R>,
-        ) -> Result<Option<usize>, Error> {
-            if self.remaining == 0 {
-                return Ok(None);
-            }
-            let compact = super::compact_len_enabled_for_flags(self.flags);
-            let raw = reader
-                .read_prefix(compact)
-                .map_err(Self::map_unexpected_eof)?;
-            // Preserve conversion before the field limit for compact prefixes.
-            let len = if compact {
-                let len = super::len_u64_to_usize(raw)?;
-                super::enforce_decode_field_length(raw)?;
-                len
-            } else {
-                super::enforce_decode_field_length(raw)?;
-                super::len_u64_to_usize(raw)?
-            };
-            self.remaining -= 1;
-            Ok(Some(len))
-        }
-        pub(crate) fn total_len(&self) -> usize {
-            self.total
-        }
-        pub(crate) fn verify<R: Read>(&self, mut reader: DigestingReader<R>) -> Result<(), Error> {
-            if self.remaining != 0 {
-                return Err(Error::LengthMismatch);
-            }
-            reader.verify()
-        }
-    }
-}
+/// Frame readers for the streaming collection APIs.
+pub mod stream;
 
 impl<T: SerializePayload> SerializePayload for VecDeque<T> {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
@@ -6217,11 +5772,7 @@ where
         let payload = payload_slice(archived)?;
         let (len, hdr) = read_seq_len_slice(payload)?;
         check_sequence_prefix_extent(payload, effective_layout_flags(), len, hdr)?;
-        let output_bytes = reserve_decode_sequence_storage::<T>(len)?;
-        let mut out = BinaryHeap::new();
-        out.try_reserve(len).map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(output_bytes),
-        })?;
+        let mut out = Self::reserve_output(len)?;
         if byte_sequence::is_dense_byte_sequence::<T>() {
             byte_sequence::visit_raw_bytes(payload, hdr, len, |value| {
                 out.push(value);
@@ -8174,9 +7725,10 @@ where
     let used = decode_field_erased(bytes, FieldDecodeBoundary::Canonical, &mut slot)?;
     Ok((slot.into_value()?, used))
 }
-/// Decode a declared child span, requiring the entire span to be consumed.
+/// Require complete payload consumption. If a decoder did not report full byte
+/// access, canonical field decoding compares the value against the original bytes.
 #[inline]
-fn decode_canonical_value<T>(field: &[u8]) -> Result<T, Error>
+pub(crate) fn decode_canonical_value<T>(field: &[u8]) -> Result<T, Error>
 where
     T: SerializePayload + for<'de> DeserializePayload<'de>,
 {

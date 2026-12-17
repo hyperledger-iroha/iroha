@@ -1556,6 +1556,12 @@ fails. This identifies the transaction to reconcile without proving dispatch or
 admission. The facade snapshots the receipt before waiting so a delegated waiter
 cannot change the validated result.
 
+When a draft helper runs with `wait=False`, a lost POST acknowledgment can leave
+the result uncertain. The helper retains the signed envelope and hash with
+`submission.status` set to `submission_timeout_pending_status`. Reconcile that
+hash before retrying. Failures during data model validation, a connection
+timeout before dispatch, and errors reading an HTTP rejection still raise.
+
 Public pipeline status is metadata-only. `get_transaction_status(...)` returns exactly the
 canonical hash, closed status kind, optional positive 64-bit unsigned block height, scope,
 and resolution source. It rejects retired rejection, diagnostic, trigger, and batch fields.
@@ -1580,6 +1586,8 @@ matching the requested hash and scope. They return `None` only for an HTTP `404`
 `pipeline_transaction_status_not_found` and the same hash and
 scope in `details.pipeline_transaction_status_not_found`. Other responses, including
 unrelated `404` errors, `202`, and `204`, raise an error.
+An uncompressed status or absence response must match any declared
+`Content-Length`. The SDK checks the wait deadline between streamed chunks.
 Polling intervals must be finite and non-negative. If provided, `max_attempts` must be
 a positive integer. A standalone wait with `timeout=0` times out without a read.
 Submit-and-wait helpers require any supplied timeout to be finite and positive and

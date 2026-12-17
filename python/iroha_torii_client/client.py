@@ -212,9 +212,8 @@ from .vpn_validation import (
     require_vpn_trust_digest as _vpn_require_trust_digest,
 )
 
-# Bounded response reads count the bytes yielded by Requests after transfer
-# decoding. Content-Length remains an early rejection hint, never the sole
-# authority, because it may be missing, dishonest, or describe encoded bytes.
+# Bounded reads count decoded bytes independently of Content-Length. An
+# uncompressed body must also match its declared length when one is supplied.
 _KAIGI_RELAY_RESPONSE_MAX_BYTES = 64 * 1024 * 1024
 
 IROHA_POEM_KANA_HALFWIDTH = _account_id_codec.IROHA_POEM_KANA_HALFWIDTH
@@ -1038,8 +1037,10 @@ def _read_bounded_response_body(
     response: requests.Response,
     maximum_body_bytes: int,
     context: str,
+    *,
+    check_deadline: Optional[Callable[[], object]] = None,
 ) -> bytes:
-    """Drain one streamed response through a strict actual-byte bound and close it."""
+    """Read bounded decoded bytes, checking the wait budget between chunks, then close."""
 
     if (
         isinstance(maximum_body_bytes, bool)
@@ -1057,8 +1058,13 @@ def _read_bounded_response_body(
                 raise ValueError(
                     f"{context} response Content-Length must be a canonical unsigned decimal integer"
                 )
+            # HEAD and 304 can advertise the length of a separate representation.
+            method = getattr(getattr(response, "request", None), "method", None)
+            status = getattr(response, "status_code", None)
             maximum_literal = str(maximum_body_bytes)
-            if len(raw_content_length) > len(maximum_literal) or (
+            if method == "HEAD" or status in (204, 205, 304) or status in range(100, 200):
+                raw_content_length = None
+            elif len(raw_content_length) > len(maximum_literal) or (
                 len(raw_content_length) == len(maximum_literal)
                 and raw_content_length > maximum_literal
             ):
@@ -1067,7 +1073,11 @@ def _read_bounded_response_body(
                 )
 
         body = bytearray()
+        if check_deadline is not None:
+            check_deadline()
         for chunk in response.iter_content(chunk_size=8192, decode_unicode=False):
+            if check_deadline is not None:
+                check_deadline()
             if not chunk:
                 continue
             if not isinstance(chunk, (bytes, bytearray)):
@@ -1077,6 +1087,13 @@ def _read_bounded_response_body(
                     f"{context} response exceeds its {maximum_body_bytes}-byte size bound"
                 )
             body.extend(chunk)
+        # Requests yields decoded chunks, whereas Content-Length counts encoded bytes.
+        if (
+            raw_content_length is not None
+            and response.headers.get("Content-Encoding", "identity").strip().lower() == "identity"
+            and raw_content_length != str(len(body))
+        ):
+            raise ValueError(f"{context} response Content-Length does not match its body")
         return bytes(body)
     finally:
         response.close()
@@ -8561,6 +8578,8 @@ class ToriiClient(
         response: requests.Response,
         maximum_body_bytes: int,
         context: str,
+        *,
+        check_deadline: Optional[Callable[[], object]] = None,
     ) -> Optional[Mapping[str, Any]]:
         ToriiClient._require_application_json_media_type(response, context)
         try:
@@ -8568,6 +8587,7 @@ class ToriiClient(
                 response,
                 maximum_body_bytes,
                 context,
+                check_deadline=check_deadline,
             )
         except (TypeError, ValueError) as exc:
             raise RuntimeError(str(exc)) from exc

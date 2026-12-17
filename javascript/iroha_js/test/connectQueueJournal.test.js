@@ -299,6 +299,54 @@ test("a transient IndexedDB open failure only rejects the first operation", asyn
   assert.deepEqual((await journal.records(direction)).map((record) => record.sequence), [2n]);
 });
 
+for (const closure of ["browser", "explicit"]) {
+  test(`after ${closure} IndexedDB close, queued operations reopen once and keep stored records`, async (t) => {
+    const factory = new FakeIndexedDbFactory();
+    const opens = t.mock.method(factory, "open");
+    const journal = new ConnectQueueJournal("AQID", { indexedDbFactory: factory });
+    const direction = ConnectDirection.APP_TO_WALLET;
+    await journal.append(direction, 1, [1]);
+    const [[name, db]] = factory.databases;
+    const replacement = new FakeDatabase();
+    replacement.stores = db.stores;
+    factory.databases.set(name, replacement);
+    db.transaction = () => { throw new DOMException("closed", "InvalidStateError"); };
+    if (closure === "browser") db.onclose();
+    const append = journal.append(direction, 2, [2]);
+    const pop = journal.popOldest(direction, 2);
+    const [, records] = await Promise.all([append, pop]);
+    assert.deepEqual(records.map((record) => record.sequence), [1n, 2n]);
+    assert.equal(opens.mock.callCount(), 2);
+    assert.deepEqual(await journal.records(direction), []);
+  });
+}
+
+test("IndexedDB never replays a pop when a deletion throws InvalidStateError", async (t) => {
+  const factory = new FakeIndexedDbFactory();
+  const journal = new ConnectQueueJournal("AQID", { indexedDbFactory: factory });
+  await journal.append("app", 1, [1]);
+  const [db] = factory.databases.values();
+  const remove = t.mock.method(db.stores.get("records"), "delete", () => {
+    throw new DOMException("failed deletion", "InvalidStateError");
+  }, { times: 1 });
+  await assert.rejects(journal.popOldest("app"), /failed deletion/u);
+  assert.equal(remove.mock.callCount(), 1);
+  assert.deepEqual((await journal.records("app")).map((record) => record.sequence), [1n]);
+});
+
+test("a version change releases the connection for another tab and reopens at the configured version", async (t) => {
+  const factory = new FakeIndexedDbFactory();
+  const opens = t.mock.method(factory, "open");
+  const journal = new ConnectQueueJournal("AQID", { indexedDbFactory: factory, indexedDbVersion: 3 });
+  await journal.records("app");
+  const [db] = factory.databases.values();
+  db.close = t.mock.fn();
+  db.onversionchange?.({ oldVersion: 3, newVersion: null });
+  assert.equal(db.close.mock.callCount(), 1);
+  await journal.append("app", 1, [1]);
+  assert.deepEqual(opens.mock.calls.map(({ arguments: args }) => args[1]), [3, 3]);
+});
+
 test("indexeddb journal continues queued operations after a failed transaction", async () => {
   const factory = new FakeIndexedDbFactory();
   const direction = ConnectDirection.WALLET_TO_APP;

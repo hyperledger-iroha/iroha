@@ -2101,6 +2101,16 @@ forgotten signing view of its height. Files found on restart carry an unknown si
 stay until apply. The block of the highest honest lock stays held by its honest Prepare signers:
 releasing it needs a durable lock at a higher view, and no honest member holds one.
 
+When a durable record permits release of one unapplied body, the file store marks
+unfinished physical reads matching the height, block hash and removed file identity
+under the same operation lock as removal. New reads of that name wait for the
+released descriptors to close. The interrupted reads discard their partial bytes
+and check committed storage with their original authority. If neither store has
+the body, Serve stays silent and Fetch can request it from peers. A missing file
+alone does not authorize cancellation.
+Reusing a name grants no authority over its new file. Retirement at an applied height
+still requires authenticated committed storage for a read interrupted by pruning.
+
 Every lock above a committed block's commit view certifies that same block (§7.5). Under the
 checked-lock, tracked-signature and ordered-write hypotheses, every live quorum therefore
 contains an honest commit-view Prepare signer that stored the body and cannot release it under
@@ -5348,7 +5358,7 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC825 | Lock-superseded release judges a body by its first signed view instead of the maximum | `sumeragi::driver::custody::tests::release_keeps_bodies_signed_above_the_lock` | A body signed below a later lock and again at or above it (a re-proposal) is kept: only the maximum view at which this node signed it is compared with the durable lock |
 | HC826 | Lock-superseded release is queued with its record instead of after it is durable | `sumeragi::driver::tests::kernel::release_follows_its_lock_record` | A release is queued only when the record carrying its lock is durable; a record superseded before it was written decides nothing, so a crash never leaves this node a signer above its durable lock without the body |
 | HC827 | Autoscale opens elastic lanes beyond the global execution ceiling | `sumeragi::lanes::step::tests::scale_out_stops_at_the_global_execution_ceiling` | Scale-out never makes lane 0 and the open elastic lanes target more transactions per second than the global chain's input slots per block cadence (`specs/sumeragi_lanes.md` §6.2); the ceiling never blocks scale-in. |
-| HC828 | Skip notification to readers of a released body file | `sumeragi::bodies::tests::release_cancels_only_readers_of_the_original_file_after_republication` | The suspended read of the released file returns absence even after the same signed body is published again. A sibling read at the same height and a fresh read of the new file both restore their signed bodies. |
+| HC828 | Skip notification to readers of a released body file | `sumeragi::bodies::tests::release_cancels_only_readers_of_the_original_file_after_republication`, `sumeragi::driver::payload_worker_tests::lock_superseded_release_preserves_pending_serve_and_fetch` | Only the interrupted read of the removed file reports absence, even after republication. Sibling and fresh reads remain valid. Serve and Fetch check committed storage before responding or requesting the body from peers. |
 | HC838 | SR46 omits the durable refusal before publishing the halt | `sumeragi::driver::tests::kernel::contradiction_refuses_restart_until_quarantine` | A verified uncovered vote closes the shared gate and bars startup with the same key until quarantine or key replacement, even when persistence holds the halt report. |
 | HC839 | Treat a global installation as freshness for an already active lane missing from the log | `sumeragi::lanes::registry::startup_isolation_tests::missing_installation_for_an_active_lane_is_record_loss` | With a matching global record, generated key and store id, a missing installation and file for an already active incarnation still yield R2. |
 | HC985 | Native execution omits the deterministic parent/input time-floor check before CT1/CT5 | `deterministic_time_floor_rejects_before_local_clock_refusal`: a genuinely authored proposal below its parent cadence floor returns `Invalid` under a clock that would otherwise defer it; retry and certified execution preserve that verdict without State effects | Original native rejection before local clock refusal |

@@ -213,6 +213,7 @@ mod tests {
                 FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder,
                 TransactionResult,
                 error::{TransactionLimitError, TransactionRejectionReason},
+                fee_metered_bytes,
             },
         };
         use iroha_primitives::numeric::Quantity;
@@ -244,7 +245,7 @@ mod tests {
             fee_amount: 1_u32.into(),
             settlement: NexusFeeSettlementV1::Burn,
             schedule: NexusFeeScheduleInputs {
-                tx_bytes_len: norito::canonical_frame_len(tx.payload()).unwrap() as u64,
+                tx_bytes_len: fee_metered_bytes(&tx).unwrap() as u64,
                 instruction_count: 0,
                 gas_used: 0,
                 base_fee: 1_u32.into(),
@@ -258,6 +259,11 @@ mod tests {
             paid_transaction(std::iter::repeat_n(call, copies), binding, height).is_ok()
         };
         let mut result = TransactionResult::new(Ok(Vec::new()));
+        assert!(!check(&result, 42, 1));
+        let mut payload_only = receipt.clone();
+        payload_only.schedule.tx_bytes_len =
+            norito::canonical_frame_len(tx.payload()).unwrap() as u64;
+        result.set_nexus_fee_receipt(Some(payload_only));
         assert!(!check(&result, 42, 1));
         result.set_nexus_fee_receipt(Some(receipt.clone()));
         assert!(check(&result, 42, 1));

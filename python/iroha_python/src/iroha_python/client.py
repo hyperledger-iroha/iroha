@@ -12210,7 +12210,11 @@ class ToriiClient(
         return self._submit_signed_transaction(payload)
 
     def _submit_signed_transaction(
-        self, payload: bytes, expected_hash: Optional[str] = None
+        self,
+        payload: bytes,
+        expected_hash: Optional[str] = None,
+        *,
+        return_pending_on_timeout: bool = False,
     ) -> Optional[Any]:
         if type(payload) is not bytes:
             raise TypeError("signed transaction must be exact immutable bytes")
@@ -12229,19 +12233,45 @@ class ToriiClient(
         endpoint, query = _pipeline_request_target(
             self._session, "POST", self._base_url + TRANSACTION_SUBMISSION_ROUTE_V1, {}
         )
-        response = self._request(
-            "POST",
-            TRANSACTION_SUBMISSION_ROUTE_V1,
-            params=query or None,
-            data=payload,
-            headers={
-                "Content-Type": "application/x-norito",
-                "Accept": "application/x-norito, application/json",
-                "Accept-Encoding": "identity",
-            },
-            allow_retry=False,
-            stream=True,
-        )
+        # A timeout during the capabilities check cannot represent a lost
+        # acknowledgment. Only dispatch and receipt transport can be ambiguous.
+        response = None
+        try:
+            response = self._request(
+                "POST",
+                TRANSACTION_SUBMISSION_ROUTE_V1,
+                params=query or None,
+                data=payload,
+                headers={
+                    "Content-Type": "application/x-norito",
+                    "Accept": "application/x-norito, application/json",
+                    "Accept-Encoding": "identity",
+                },
+                allow_retry=False,
+                stream=True,
+            )
+            return self._read_transaction_acknowledgment(response, endpoint, hash_hex, crypto)
+        except (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            TimeoutError,
+        ) as exc:
+            if (
+                not return_pending_on_timeout
+                or isinstance(exc, requests.ConnectTimeout)
+                or (response is not None and response.status_code != 202)
+            ):
+                raise
+            return {
+                "ok": False,
+                "status": "submission_timeout_pending_status",
+                "error": str(exc),
+            }
+
+    def _read_transaction_acknowledgment(
+        self, response: requests.Response, endpoint: str, hash_hex: str, crypto: ModuleType
+    ) -> Optional[Any]:
         _require_pipeline_response_endpoint(response, endpoint, "transaction acknowledgment")
         self._expect_status(
             response,
@@ -12259,13 +12289,14 @@ class ToriiClient(
             encoding = _submission_header(response, "Content-Encoding", context)
             if encoding is not None and encoding.lower() != "identity":
                 raise RuntimeError("transaction acknowledgment must use identity Content-Encoding")
-            declared_length = _submission_header(response, "Content-Length", context)
+            _submission_header(response, "Content-Length", context)
         except BaseException:
             response.close()
             raise
-        body = _read_bounded_response_body(response, limit, context)
-        if declared_length is not None and declared_length != str(len(body)):
-            raise RuntimeError("transaction acknowledgment Content-Length does not match its body")
+        try:
+            body = _read_bounded_response_body(response, limit, context)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         if not body:
             # A proxy can preserve admission even when it cannot sign a receipt.
             return None
@@ -16134,6 +16165,8 @@ class ToriiClient(
             self._session, "GET", self._base_url + path, {"hash": normalized_hash, "scope": scope}
         )
         owner, remaining = _STATUS_WAIT_BUDGET.get()
+        if owner is not self:
+            remaining = None
         response = self._request(
             "GET",
             path,
@@ -16141,13 +16174,14 @@ class ToriiClient(
             headers={"Accept": "application/json"},
             timeout=timeout,
             stream=True,
-            _retry_remaining=remaining if owner is self else None,
+            _retry_remaining=remaining,
         )
         _require_pipeline_response_endpoint(response, endpoint, "transaction status")
         self._expect_status(response, {200, 404})
         if response.status_code == 404:
             envelope = self._bounded_strict_json_object_response(
-                response, _PIPELINE_STATUS_NOT_FOUND_MAX_BYTES, "transaction status absence"
+                response, _PIPELINE_STATUS_NOT_FOUND_MAX_BYTES, "transaction status absence",
+                check_deadline=remaining,
             )
             code = _PIPELINE_STATUS_NOT_FOUND_CODE
             if (
@@ -16162,7 +16196,8 @@ class ToriiClient(
                 )
             return None
         payload = self._bounded_strict_json_object_response(
-            response, _PIPELINE_STATUS_MAX_BYTES, "transaction status response"
+            response, _PIPELINE_STATUS_MAX_BYTES, "transaction status response",
+            check_deadline=remaining,
         )
         status = _normalize_public_pipeline_status(payload, normalized_hash)
         if status["scope"] != scope:
@@ -16475,16 +16510,9 @@ class ToriiClient(
             private_key_hex=private_key_hex,
         )
         hash_hex = self._envelope_hash_hex(envelope)
-        try:
-            status = self._submit_signed_transaction(envelope.signed_transaction_versioned, hash_hex)
-        except (requests.RequestException, TimeoutError) as exc:
-            if wait:
-                raise
-            status = {
-                "ok": False,
-                "status": "submission_timeout_pending_status",
-                "error": str(exc),
-            }
+        status = self._submit_signed_transaction(
+            envelope.signed_transaction_versioned, hash_hex, return_pending_on_timeout=not wait
+        )
         result: Dict[str, Any] = {
             "envelope": envelope,
             "hash": hash_hex,

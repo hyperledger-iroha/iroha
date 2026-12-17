@@ -1,85 +1,147 @@
-// Collectors may borrow their reader. The public iterator owns one for its
-// entire lifetime. Both paths read exactly the same count and field prefixes.
-struct MapStream<'r> {
-    reader: core::stream::DigestingReader<Box<dyn Read + 'r>>,
-    compact: bool,
+// Collectors may borrow their reader. A lazy iterator owns its reader.
+// Each field has separate storage so a large key never increases a value's budget.
+struct MapStream<R: Read> {
+    reader: core::stream::DigestingReader<core::stream::PayloadStream<R>>,
+    flags: u8,
     remaining: usize,
-    _flags_guard: core::DecodeFlagsGuard,
-}
-
-#[derive(Default)]
-struct MapBuffers {
     key: Vec<u8>,
     value: Vec<u8>,
 }
 
-impl<'r> MapStream<'r> {
-    fn new<R: Read + 'r>(
-        mut reader: R,
-        expected_schema: [u8; 16],
-        padding: usize,
-    ) -> Result<Self, Error> {
-        let (header, payload_len, flags_guard) =
-            core::stream::read_header(&mut reader, || expected_schema, padding, false)?;
-        let flags = header.layout_code();
-        let mut reader = core::stream::DigestingReader::boxed(reader, &header, payload_len)?;
-        let remaining = reader.read_count(flags, 2)?;
+impl<R: Read> MapStream<R> {
+    fn new<M: NoritoSchema>(reader: R) -> Result<Self, Error> {
+        let (mut reader, flags) = core::stream::open::<M, _>(reader, false)?;
+        let _layout = core::DecodeFlagsGuard::enter(flags);
+        let remaining = reader.read_count(flags, 2 * core::len_prefix_len_with_flags(0, flags))?;
         Ok(Self {
             reader,
-            compact: core::compact_len_enabled_for_flags(flags),
+            flags,
             remaining,
-            _flags_guard: flags_guard,
+            key: Vec::new(),
+            value: Vec::new(),
         })
     }
 
-    fn read_field(&mut self, buffer: &mut Vec<u8>) -> Result<(), Error> {
-        let raw = self.reader.read_prefix(self.compact)?;
-        core::enforce_decode_field_length(raw)?;
-        let length = core::payload_len_to_usize(raw)?;
-        if length > self.reader.available() {
-            return Err(Error::LengthMismatch);
-        }
-        try_resize_decode_buffer(buffer, length)?;
-        self.reader.read_exact(buffer)?;
-        Ok(())
-    }
-
-    fn read_entry<K, V, T>(
-        &mut self,
-        buffers: &mut MapBuffers,
-        consume: impl FnOnce(K, V) -> Result<T, Error>,
-    ) -> Result<T, Error>
+    fn read_entry<K, V>(&mut self) -> Result<(K, V), Error>
     where
-        K: for<'de> NoritoDeserialize<'de>,
-        V: for<'de> NoritoDeserialize<'de>,
+        K: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
+        V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
     {
-        self.read_field(&mut buffers.key)?;
-        let key = with_decoded_map_field(&buffers.key, Ok)?;
-        self.read_field(&mut buffers.value)?;
-        let result = with_decoded_map_field(&buffers.value, |value| consume(key, value))?;
+        let _layout = core::DecodeFlagsGuard::enter(self.flags);
+        self.reader.read_map_field(self.flags, &mut self.key)?;
+        let key = core::decode_canonical_value(&self.key)?;
+        self.reader.read_map_field(self.flags, &mut self.value)?;
+        let value = core::decode_canonical_value(&self.value)?;
         self.remaining -= 1;
-        Ok(result)
+        Ok((key, value))
     }
 
-    fn verify(&mut self) -> Result<(), Error> {
-        self.reader.verify()
+    fn finish(mut self) -> Result<(), Error> {
+        let _layout = core::DecodeFlagsGuard::enter(self.flags);
+        while self.remaining != 0 {
+            self.reader.read_map_field(self.flags, &mut self.key)?;
+            self.reader.read_map_field(self.flags, &mut self.value)?;
+            self.remaining -= 1;
+        }
+        self.reader.verify_frame()
     }
 }
 
-// Keep each field's context and depth guard local to that field, including
-// the collector's insertion while the value context is active.
-fn with_decoded_map_field<T, U>(
-    bytes: &[u8],
-    consume: impl FnOnce(T) -> Result<U, Error>,
-) -> Result<U, Error>
+fn stream_map_collect_core<R, K, V, M>(reader: R) -> Result<M, Error>
 where
-    T: for<'de> NoritoDeserialize<'de>,
+    R: Read,
+    K: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
+    V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
+    M: core::DecodeCollection<(K, V)> + NoritoSchema,
 {
-    let _context = core::PayloadCtxGuard::enter(bytes);
-    let _depth = core::DecodeDepthGuard::enter()?;
-    let archived = core::borrowed_archived_marker::<T>(bytes);
-    let value = guarded_try_deserialize(|| T::try_deserialize(archived))?;
-    consume(value)
+    let mut stream = MapStream::new::<M>(reader)?;
+    let mut map = M::reserve_output(stream.remaining)?;
+    while stream.remaining != 0 {
+        let entry = stream.read_entry()?;
+        let _layout = core::DecodeFlagsGuard::enter(stream.flags);
+        let _context = core::PayloadCtxGuard::enter(&stream.value);
+        let _depth = core::DecodeDepthGuard::enter()?;
+        map.push_decoded(entry)?;
+    }
+    stream.finish()?;
+    Ok(map)
+}
+
+type OwnedMapStream = MapStream<Box<dyn Read>>;
+type ReadEntry<K, V> = fn(&mut OwnedMapStream) -> Result<(K, V), Error>;
+
+/// Streaming iterator over a top-level `HashMap<K,V>` or `BTreeMap<K,V>` payload.
+/// A field failure ends iteration so a value can never be mistaken for the next key.
+pub struct StreamMapIter<K, V> {
+    stream: Option<OwnedMapStream>,
+    // Bind canonical decoding at construction so iterating a previously
+    // constructed stream does not require additional bounds on K and V.
+    read_entry: ReadEntry<K, V>,
+    decode_budget: Option<core::DecodeBudgetContext>,
+}
+
+impl<K, V> StreamMapIter<K, V>
+where
+    K: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
+    V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
+{
+    fn new<M: NoritoSchema>(
+        reader: impl Read + 'static,
+        limits: Option<DecodeLimits>,
+    ) -> Result<Self, Error> {
+        let decode_budget = limits.map(core::DecodeBudgetContext::new);
+        let reader: Box<dyn Read> = Box::new(reader);
+        let stream = core::with_optional_decode_budget(decode_budget.as_ref(), || {
+            MapStream::new::<M>(reader)
+        })?;
+        Ok(Self {
+            stream: Some(stream),
+            read_entry: MapStream::read_entry,
+            decode_budget,
+        })
+    }
+
+    /// Open a hash map archive for lazy reading.
+    pub fn new_hash<R: Read + 'static>(reader: R) -> Result<Self, Error>
+    where
+        K: Eq + std::hash::Hash + Ord,
+    {
+        Self::new::<HashMap<K, V>>(reader, None)
+    }
+    /// Construct a bounded lazy iterator over a `HashMap` archive.
+    pub fn new_hash_with_limits<R: Read + 'static>(
+        reader: R,
+        limits: DecodeLimits,
+    ) -> Result<Self, Error>
+    where
+        K: Eq + std::hash::Hash + Ord,
+    {
+        Self::new::<HashMap<K, V>>(reader, Some(limits))
+    }
+    /// Open a tree map archive for lazy reading.
+    pub fn new_btree<R: Read + 'static>(reader: R) -> Result<Self, Error>
+    where
+        K: Ord,
+    {
+        Self::new::<BTreeMap<K, V>>(reader, None)
+    }
+    /// Construct a bounded lazy iterator over a `BTreeMap` archive.
+    pub fn new_btree_with_limits<R: Read + 'static>(
+        reader: R,
+        limits: DecodeLimits,
+    ) -> Result<Self, Error>
+    where
+        K: Ord,
+    {
+        Self::new::<BTreeMap<K, V>>(reader, Some(limits))
+    }
+    /// Consume unread fields without decoding values, then check the checksum.
+    /// Call this even for an empty map, whose iterator yields no entries.
+    pub fn finish(self) -> Result<(), Error> {
+        core::with_optional_decode_budget(self.decode_budget.as_ref(), || {
+            self.stream.ok_or_else(|| Error::LengthMismatch)?.finish()
+        })
+    }
 }
 
 impl<K, V> Iterator for StreamMapIter<K, V>
@@ -89,35 +151,23 @@ where
 {
     type Item = Result<(K, V), Error>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.stream.remaining == 0 {
+        let stream = self.stream.as_mut()?;
+        if stream.remaining == 0 {
             return None;
         }
-        Some(core::with_optional_decode_budget(
-            self.decode_budget.as_ref(),
-            || {
-                let pair = self
-                    .stream
-                    .read_entry(&mut self.buffers, |k, v| Ok((k, v)))?;
-                if self.stream.remaining == 0 {
-                    self.stream.verify()?;
-                }
-                Ok(pair)
-            },
-        ))
+        let result = core::with_optional_decode_budget(self.decode_budget.as_ref(), || {
+            let pair = (self.read_entry)(stream)?;
+            if stream.remaining == 0 {
+                stream.reader.verify_frame()?;
+            }
+            Ok(pair)
+        });
+        // A final CRC mismatch remains observable through finish().
+        if result.is_err()
+            && !(stream.remaining == 0 && matches!(result, Err(Error::ChecksumMismatch)))
+        {
+            self.stream = None;
+        }
+        Some(result)
     }
-}
-fn try_resize_decode_buffer(buffer: &mut Vec<u8>, length: usize) -> Result<(), Error> {
-    if length > buffer.capacity() {
-        let additional = length
-            .checked_sub(buffer.len())
-            .ok_or_else(|| Error::LengthMismatch)?;
-        core::reserve_decode_allocation(additional)?;
-        buffer
-            .try_reserve(additional)
-            .map_err(|_| Error::AllocationFailed {
-                bytes: u64::try_from(length).unwrap_or(u64::MAX),
-            })?;
-    }
-    buffer.resize(length, 0);
-    Ok(())
 }

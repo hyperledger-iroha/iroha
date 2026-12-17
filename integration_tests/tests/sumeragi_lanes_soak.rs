@@ -1,7 +1,9 @@
 //! P2P lane soak (`specs/sumeragi_lanes.md`, `specs/sumeragi.md` §13.5), a module of the
 //! `sumeragi_lanes` test crate: four validators run the global chain, a fixed lane and an
 //! elastic lane over real P2P under sustained load while the test network shuts down and
-//! restarts its own validators, one at a time.
+//! restarts its own validators, one at a time. Before a planned stop the
+//! submitters drain that peer only. They continue to feed the other three
+//! without retrying any submitted transaction.
 //!
 //! Load: a dedicated account's `Log` transactions are routed to the fixed lane by an account
 //! route; Alice's and a second-shard account's `Log` transactions take the default route, whose
@@ -238,6 +240,57 @@ struct Probe {
     ok: bool,
 }
 
+/// Coordinate a planned stop with the choice of ingress. A running process
+/// can otherwise exit after selection but before it has relayed an input.
+/// Never hold the bookkeeping lock during a network call.
+#[derive(Default)]
+struct LoadIngress {
+    draining: Option<usize>,
+    active: [usize; 4],
+}
+
+impl LoadIngress {
+    fn reserve(&mut self, sequence: u64, running: impl Fn(usize) -> bool) -> Option<usize> {
+        let count = self.active.len();
+        let index = (0..count)
+            .cycle()
+            .skip((sequence % count as u64) as usize)
+            .take(count)
+            .find(|&index| self.draining != Some(index) && running(index))?;
+        self.active[index] += 1;
+        Some(index)
+    }
+
+    fn finish(&mut self, index: usize) {
+        self.active[index] = self.active[index].checked_sub(1).expect("reserved ingress");
+    }
+
+    fn drain(&mut self, index: usize) -> bool {
+        self.draining = Some(index);
+        self.active[index] == 0
+    }
+}
+
+#[test]
+fn planned_restart_drains_original_calls_and_keeps_other_ingress_live() {
+    let mut ingress = LoadIngress::default();
+    // Submission 99 selects the third restart victim just before the stop.
+    assert_eq!(ingress.reserve(99, |_| true), Some(3));
+    assert_eq!(ingress.reserve(103, |_| true), Some(3));
+    assert!(!ingress.drain(3));
+    assert_eq!(ingress.reserve(107, |i| i != 0), Some(1));
+    ingress.finish(3);
+    assert!(!ingress.drain(3));
+    ingress.finish(3);
+    assert!(ingress.drain(3));
+    assert_eq!(ingress.reserve(111, |i| i == 3), None);
+    ingress.draining = None;
+    assert_eq!(ingress.reserve(111, |_| true), Some(3));
+    ingress.finish(1);
+    ingress.finish(3);
+    assert_eq!(ingress.active, [0; 4]);
+}
+
 /// Load of one account: `Log` transactions submitted one at a time through a running peer.
 struct Submitter {
     name: &'static str,
@@ -261,6 +314,7 @@ impl Submitter {
     fn spawn(
         &self,
         peers: Vec<NetworkPeer>,
+        ingress: Arc<Mutex<LoadIngress>>,
         stop: Arc<AtomicBool>,
         probes: Arc<Mutex<Vec<Probe>>>,
     ) -> thread::JoinHandle<()> {
@@ -270,26 +324,27 @@ impl Submitter {
             let mut sequence = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 sequence += 1;
-                let Some(peer) = peers
-                    .iter()
-                    .cycle()
-                    .skip(usize::try_from(sequence).unwrap_or(0) % peers.len())
-                    .take(peers.len())
-                    .find(|peer| peer.is_running())
-                else {
+                let selected = ingress
+                    .lock()
+                    .expect("ingress lock")
+                    .reserve(sequence, |index| peers[index].is_running());
+                let Some(index) = selected else {
                     thread::sleep(Duration::from_millis(200));
                     continue;
                 };
                 let start_ms = now_ms();
-                let result = peer.client_for(&account, key.private_key().clone()).submit(
-                    Log::new(Level::INFO, format!("lane soak {name} {sequence}")),
-                    FeePaymentIntent::authority(Vec::new(), None),
-                );
+                let result = peers[index]
+                    .client_for(&account, key.private_key().clone())
+                    .submit(
+                        Log::new(Level::INFO, format!("lane soak {name} {sequence}")),
+                        FeePaymentIntent::authority(Vec::new(), None),
+                    );
                 let probe = Probe {
                     start_ms,
                     end_ms: now_ms(),
                     ok: result.is_ok(),
                 };
+                ingress.lock().expect("ingress lock").finish(index);
                 probes.lock().expect("probe lock").push(probe);
                 if result.is_ok() {
                     submitted.fetch_add(1, Ordering::Relaxed);
@@ -404,6 +459,56 @@ fn lifecycle_builder() -> NetworkBuilder {
     })
 }
 
+/// One bounded burst of distinct second-shard transactions. Waiting for a
+/// status read between each admission can leave the measured rate below
+/// the signed scale-out threshold after a long chain replay. Submit once,
+/// then require local State to account for every original before continuing.
+fn elastic_burst(
+    client: &iroha::blocking::Client,
+    round: u8,
+    burst: u8,
+) -> Result<(u64, HashOf<SignedTransaction>)> {
+    let account = client.account_client();
+    let mut hashes = Vec::with_capacity(4);
+    for index in 0..4 {
+        let mut payload =
+            account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+                [iroha_data_model::isi::InstructionBox::from(Log::new(
+                    Level::INFO,
+                    format!("elastic {round} {burst} {index}"),
+                ))],
+                FeePaymentIntent::authority(Vec::new(), None),
+                Default::default(),
+            ))?;
+        let quote = client
+            .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })?;
+        ensure!(
+            payload
+                .fee_payment
+                .has_same_payer_and_gas_bound(&quote.intent),
+            "elastic quote changed payer or gas bound"
+        );
+        payload.fee_payment = quote.intent;
+        let tx = account.sign_transaction(payload)?;
+        let hash = tx.hash();
+        ensure!(!hashes.contains(&hash), "duplicate burst input");
+        ensure!(
+            client.submit_transaction(&tx)? == hash,
+            "unexpected admission hash"
+        );
+        hashes.push(hash);
+    }
+    let mut last = None;
+    for hash in hashes {
+        let height = client
+            .wait_for_transaction_applied_local(hash, Default::default())?
+            .block_height
+            .ok_or_else(|| eyre!("missing elastic height"))?;
+        last = last.max(Some((height, hash)));
+    }
+    last.ok_or_else(|| eyre!("missing burst inputs"))
+}
+
 /// Establish an applied transaction carried by the current elastic incarnation.
 fn open_elastic_lane(
     source: &NetworkPeer,
@@ -411,23 +516,42 @@ fn open_elastic_lane(
 ) -> Result<(SumeragiLaneRecord, HashOf<SignedTransaction>)> {
     let (id, key) = elastic_lane_account();
     let elastic = source.client_for(&id, key.private_key().clone());
-    for index in 0..16 {
-        let hash = elastic.submit(
-            Log::new(Level::INFO, format!("elastic {round} {index}")),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )?;
-        let applied = elastic.wait_for_transaction_applied_local(hash, Default::default())?;
-        if let Some(record) = lane_records(source)?.remove(&ELASTIC_LANE)
-            && record.merged.height > 0
-            && record.closing.is_none()
+    let mut incarnation = None;
+    let mut last_height = 0;
+    for burst in 0..16 {
+        let (height, hash) = elastic_burst(&elastic, round, burst)?;
+        ensure!(height > last_height, "elastic input did not advance Global");
+        last_height = height;
+        let Some(record) = lane_records(source)?.remove(&ELASTIC_LANE) else {
+            ensure!(
+                incarnation.is_none(),
+                "elastic lane disappeared during scale-out"
+            );
+            continue;
+        };
+        ensure!(
+            record.incarnation == *incarnation.get_or_insert(record.incarnation)
+                && record.active_from == record.created_at + 2,
+            "elastic lane changed before its first witnessed merge"
+        );
+        if record.merged.height > 0
             && record.merged_at > record.active_from
-            && Some(record.merged_at) == applied.block_height
+            && record.merged_at == height
+            && record.admits_anchor(height)
         {
             super::require_merged_input(source, &record, hash)?;
             return Ok((record, hash));
         }
+        ensure!(
+            record.closing.is_none(),
+            "elastic lane closed without a witnessed merge at {height}, created at {}",
+            record.created_at
+        );
     }
-    bail!("no newly merged elastic work in round {round}")
+    bail!(
+        "no newly merged elastic work in round {round} through {last_height}, opened: {}",
+        incarnation.is_some()
+    )
 }
 
 /// Exercise all three restart boundaries even if an extended workload fails earlier.
@@ -453,22 +577,27 @@ fn elastic_lane_restarts_during_closing_after_retirement_and_after_recreation() 
                 FeePaymentIntent::authority(Vec::new(), None),
             )?;
         }
-        let (original, hash) = open_elastic_lane(source, 0)?;
+        // Reproduce a timed stop just after scale-out, before the new
+        // incarnation has merged any work. Only drive the default route
+        // until creation so no elastic transaction is in flight.
+        let elastic = source.client_for(&id, key.private_key().clone());
+        for index in 0..8 {
+            if lane_records(source)?.contains_key(&ELASTIC_LANE) {
+                break;
+            }
+            elastic.submit(
+                Log::new(Level::INFO, format!("before drain {index}")),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )?;
+        }
+        ensure!(
+            lane_records(source)?
+                .get(&ELASTIC_LANE)
+                .is_some_and(|record| record.merged.height == 0),
+            "fixture needs an unmerged elastic incarnation"
+        );
         agree(&network)?;
         drain_and_recreate(&network, &rt)?;
-        // No new submission may cause a lagging validator to catch up here.
-        for peer in network.peers() {
-            let reader = peer.client_for(&id, key.private_key().clone());
-            let recovered = reader.wait_for_transaction_applied_local(hash, Default::default())?;
-            ensure!(recovered.block_height == Some(original.merged_at));
-            let records = lane_records(peer)?;
-            ensure!(
-                records.get(&ELASTIC_LANE).is_some_and(|record| {
-                    record.incarnation != original.incarnation && record.merged.height > 0
-                }),
-                "missing merged replacement after replay"
-            );
-        }
         Ok(())
     })();
     rt.block_on(network.shutdown());
@@ -639,9 +768,22 @@ fn soak(
         ),
         Submitter::new("elastic", elastic_lane_account()),
     ];
+    let ingress = LoadIngress::default();
+    ensure!(
+        peers.len() == ingress.active.len(),
+        "expected four soak peers"
+    );
+    let ingress = Arc::new(Mutex::new(ingress));
     let handles: Vec<_> = submitters
         .iter()
-        .map(|submitter| submitter.spawn(peers.clone(), Arc::clone(&stop), Arc::clone(&probes)))
+        .map(|submitter| {
+            submitter.spawn(
+                peers.clone(),
+                Arc::clone(&ingress),
+                Arc::clone(&stop),
+                Arc::clone(&probes),
+            )
+        })
         .collect();
 
     let outcome = (|| -> Result<()> {
@@ -660,6 +802,15 @@ fn soak(
                 "peer {} exited before its restart",
                 peer.id()
             );
+            // This wait remains part of the steady interval. Do not extend
+            // the restart window to excuse slow or failed submissions.
+            wait_until(CHECK_WINDOW, "original ingress calls did not drain", || {
+                Ok(ingress.lock().expect("ingress lock").drain(victim))
+            })?;
+            if Instant::now() + DOWNTIME + CHECK_WINDOW >= deadline {
+                ingress.lock().expect("ingress lock").draining = None;
+                break;
+            }
             let stop_ms = now_ms();
             rt.block_on(super::stop_lane_peer(peer))?;
             if let Some(boot) = boots.iter_mut().rev().find(|boot| boot.peer == victim) {
@@ -689,12 +840,17 @@ fn soak(
                 },
             });
             started?;
+            ingress.lock().expect("ingress lock").draining = None;
             for _ in 0..2 {
                 if !progress.check_after(network, deadline)? {
                     break;
                 }
             }
         }
+        // Losing the time for another restart must not shorten the workload.
+        // Judge any remaining full window and keep the submitters running
+        // through the final partial window, which check_after does not judge.
+        while progress.check_after(network, deadline)? {}
         ensure!(!windows.is_empty(), "no validator was restarted under load");
         progress.require_elastic_lane()
     })();
@@ -758,18 +914,16 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
     let (account, key) = fixed_lane_account();
     let fixed = source.client_for(&account, key.private_key().clone());
     let (account, key) = elastic_lane_account();
-    let elastic = source.client_for(&account, key.private_key().clone());
-    let submit = |on_fixed: bool, sequence: u64| -> Result<(u64, HashOf<SignedTransaction>)> {
-        let client = if on_fixed { &fixed } else { &elastic };
-        let hash = client.submit(
-            Log::new(Level::INFO, format!("lane lifecycle {on_fixed} {sequence}")),
+    let submit_fixed = |sequence: u64| -> Result<u64> {
+        let hash = fixed.submit(
+            Log::new(Level::INFO, format!("lane lifecycle fixed {sequence}")),
             FeePaymentIntent::authority(Vec::new(), None),
         )?;
-        let height = client
+        let height = fixed
             .wait_for_transaction_applied_local(hash, Default::default())?
             .block_height
             .ok_or_else(|| eyre!("missing applied height for {hash}"))?;
-        Ok((height, hash))
+        Ok(height)
     };
     let restart = |peer: &NetworkPeer| -> Result<()> {
         let records = lane_records(peer)?;
@@ -784,13 +938,52 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
         );
         Ok(())
     };
+    let finish_closing = |closing: &SumeragiLaneRecord, mut height: u64| -> Result<u64> {
+        let retirement = closing
+            .retirement_height()
+            .ok_or_else(|| eyre!("missing closing interval"))?;
+        ensure!(height < retirement, "missed the closing interval");
+        while height < retirement {
+            let applied = submit_fixed(height)?;
+            ensure!(applied == height + 1, "skipped a height during retirement");
+            height = applied;
+            let current = lane_records(source)?;
+            if height < retirement {
+                ensure!(
+                    current
+                        .get(&ELASTIC_LANE)
+                        .is_some_and(|record| record.incarnation == closing.incarnation
+                            && record.closing == closing.closing
+                            && record.anchor_freshness == closing.anchor_freshness
+                            && record.merged.height >= closing.merged.height),
+                    "lost or rebound closing lane at {height}"
+                );
+            } else {
+                ensure!(
+                    !current.contains_key(&ELASTIC_LANE),
+                    "lane still present at {retirement}"
+                );
+            }
+        }
+        Ok(height)
+    };
+
+    // The timed load can end between incarnations, during closing or
+    // before a newly created lane has merged anything. Finish an existing
+    // close at its exact boundary. Pin a fresh, proven dependency for the
+    // three restarts instead of borrowing an earlier incarnation's progress.
+    if let Some(closing) = lane_records(source)?.get(&ELASTIC_LANE)
+        && closing.closing.is_some()
+    {
+        finish_closing(closing, min_committed_height(network)?)?;
+        agree(network)?;
+    }
+    let (original, original_hash) = open_elastic_lane(source, 0)?;
+    agree(network)?;
     let mut records = lane_records(source)?;
-    let original = records
-        .get(&ELASTIC_LANE)
-        .ok_or_else(|| eyre!("missing elastic lane at drain"))?;
     ensure!(
-        original.merged.height > 0,
-        "drain must include a globally merged lane dependency"
+        records.get(&ELASTIC_LANE) == Some(&original) && original.merged.height > 0,
+        "drain must include the original globally merged lane dependency"
     );
     let incarnation = original.incarnation;
     let fixed_before = records[&FIXED_LANE].merged.height;
@@ -801,7 +994,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
         if records[&ELASTIC_LANE].closing.is_some() {
             break;
         }
-        (height, _) = submit(true, height)?;
+        height = submit_fixed(height)?;
         records = lane_records(source)?;
         ensure!(
             records
@@ -817,88 +1010,52 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
     ensure!(height < retirement, "missed the closing interval");
     agree(network)?;
     restart(&peers[1]).wrap_err("restart while the original elastic lane is closing")?;
-    while height < retirement {
-        let (applied, _) = submit(true, height)?;
-        ensure!(applied == height + 1, "skipped a height during retirement");
-        height = applied;
-        let current = lane_records(source)?;
-        if height < retirement {
-            ensure!(
-                current
-                    .get(&ELASTIC_LANE)
-                    .is_some_and(|record| record.incarnation == incarnation
-                        && record.closing == closing.closing
-                        && record.anchor_freshness == closing.anchor_freshness
-                        && record.merged.height >= closing.merged.height),
-                "lost or rebound closing lane at {height}"
-            );
-        } else {
-            ensure!(
-                !current.contains_key(&ELASTIC_LANE),
-                "lane still present at {retirement}"
-            );
-            ensure!(
-                current[&FIXED_LANE].merged.height > fixed_before,
-                "independent fixed lane stopped merging while draining"
-            );
-        }
-    }
+    finish_closing(closing, height)?;
+    ensure!(
+        lane_records(source)?[&FIXED_LANE].merged.height > fixed_before,
+        "independent fixed lane stopped merging while draining"
+    );
     agree(network)?;
     restart(&peers[2]).wrap_err("restart after original elastic lane retirement")?;
     // Load returns on the second shard. The original ID must acquire a new genesis,
     // become active and actually merge a certified block on all four validators.
-    let mut replacement = None;
-    for _ in 0..16 {
-        let (applied, hash) = submit(false, height)?;
-        height = applied;
-        let current = lane_records(source)?;
-        let Some(record) = current.get(&ELASTIC_LANE) else {
-            ensure!(
-                replacement.is_none(),
-                "replacement disappeared before its first merge"
-            );
-            continue;
-        };
+    let (record, _) = open_elastic_lane(source, 1)?;
+    ensure!(
+        record.incarnation != incarnation
+            && record.created_at > retirement
+            && record.closing.is_none(),
+        "invalid recreated lane"
+    );
+    agree(network)?;
+    restart(&peers[3]).wrap_err("restart after the replacement elastic lane merged")?;
+    // No further submission may help any peer recover the original.
+    for peer in peers {
+        let reader = peer.client_for(&account, key.private_key().clone());
+        let recovered =
+            reader.wait_for_transaction_applied_local(original_hash, Default::default())?;
+        ensure!(recovered.block_height == Some(original.merged_at));
         ensure!(
-            record.incarnation != incarnation
-                && record.created_at > retirement
-                && record.active_from == record.created_at + 2
-                && record.closing.is_none(),
-            "invalid recreated lane"
+            lane_records(peer)?.get(&ELASTIC_LANE) == Some(&record),
+            "replacement changed after replay"
         );
-        ensure!(
-            record.incarnation == *replacement.get_or_insert(record.incarnation),
-            "replacement changed before its first merge"
-        );
-        if record.merged.height == 0 {
-            continue;
-        }
-        ensure!(
-            record.merged_at > record.active_from && record.merged_at == height,
-            "replacement frontier does not match the new post-activation input"
-        );
-        super::require_merged_input(source, record, hash)?;
-        agree(network)?;
-        restart(&peers[3]).wrap_err("restart after the replacement elastic lane merged")?;
-        return Ok(object(vec![
-            (
-                "closing",
-                Value::from(
-                    closing
-                        .closing
-                        .ok_or_else(|| eyre!("missing closing height"))?,
-                ),
-            ),
-            ("anchor_freshness", Value::from(closing.anchor_freshness)),
-            ("retired_at", Value::from(retirement)),
-            ("created_at", Value::from(record.created_at)),
-            ("active_from", Value::from(record.active_from)),
-            ("merged_at", Value::from(record.merged_at)),
-            ("original", Value::from(hex::encode(incarnation))),
-            ("replacement", Value::from(hex::encode(record.incarnation))),
-        ]));
     }
-    bail!("renewed load never merged through a recreated elastic lane")
+    Ok(object(vec![
+        (
+            "closing",
+            Value::from(
+                closing
+                    .closing
+                    .ok_or_else(|| eyre!("missing closing height"))?,
+            ),
+        ),
+        ("anchor_freshness", Value::from(closing.anchor_freshness)),
+        ("retired_at", Value::from(retirement)),
+        ("created_at", Value::from(record.created_at)),
+        ("active_from", Value::from(record.active_from)),
+        ("merged_at", Value::from(record.merged_at)),
+        ("original", Value::from(hex::encode(incarnation))),
+        ("replacement", Value::from(hex::encode(record.incarnation))),
+    ]))
 }
 
 /// Agreement after stopping submissions includes every configured peer and its applied tip.

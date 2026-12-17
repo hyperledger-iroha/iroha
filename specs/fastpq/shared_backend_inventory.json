@@ -768,6 +768,10 @@
       ],
       "importers": [
         {
+          "path": "crates/iroha_core_privacy/src/merkle_frontier.rs",
+          "role": "source"
+        },
+        {
           "path": "crates/iroha_core_privacy/src/privacy_engines/apz1_rom_model.rs",
           "role": "source"
         },

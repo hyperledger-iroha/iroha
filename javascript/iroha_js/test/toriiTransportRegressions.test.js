@@ -2,6 +2,7 @@
 //! capability preflight, transaction hashes and event-stream filters/cancellation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { ToriiClient } from "../src/toriiClient.js";
 import { ToriiBrowserClient } from "../src/toriiBrowserClient.js";
@@ -506,15 +507,18 @@ test("ToriiBrowserClient.streamEvents filters with the same grammar and surfaces
   assert.equal(requested.searchParams.get("filter"), 'tx_status = "Approved"');
 });
 
-test("ToriiBrowserClient.streamEvents stops on abort and on early exit", async () => {
+test("ToriiBrowserClient.streamEvents stops on abort and on early exit", { timeout: 5_000 }, async () => {
   let cancelled = 0;
   const client = new ToriiBrowserClient("https://node.example", {
     fetchImpl: async () => sseResponse(['data: {"category":"Other","event":"Time","summary":"t"}\n\n'], { onCancel: () => { cancelled += 1; } }),
   });
   const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
   const events = client.streamEvents({ filter: 'block_status = "Applied"', signal: controller.signal });
   assert.deepEqual((await events.next()).value.data, { category: "Other", event: "Time", summary: "t" });
   const pending = events.next();
+  // Let the stream subscribe and block on the next read before cancelling.
+  await new Promise((resolve) => setImmediate(resolve));
   controller.abort(new Error("unsubscribe"));
   await assert.rejects(pending, /unsubscribe/u);
   assert.equal(cancelled, 1, "aborting cancels the response body");
@@ -581,6 +585,23 @@ test("ToriiBrowserClient.getNodeCapabilities is an unsigned public read", async 
   assert.equal(headers.get("authorization"), "Bearer testing");
   assert.equal(headers.get("x-api-token"), "test-token");
 });
+
+for (const method of ["getNodeCapabilities", "getAccountCapabilities"]) {
+  test(`browser ${method} preserves cancellation before handling a late response`, async () => {
+    const controller = new AbortController();
+    controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+    const reason = new Error("cancel preflight");
+    const client = new ToriiBrowserClient("https://node.example", {
+      timeoutMs: 5_000,
+      fetchImpl: async (_, { signal }) => {
+        signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+        controller.abort(reason);
+        return jsonResponse({}, 403);
+      },
+    });
+    await assert.rejects(client[method]({ signal: controller.signal }), (error) => error === reason);
+  });
+}
 
 test("browser node capabilities must come from the configured endpoint", async () => {
   const expected = "https://node.example/prefix/v1/node/capabilities";
@@ -778,6 +799,33 @@ for (const [kind, makeResponse, error] of [
   });
 }
 
+test("cancelling a pending rejection subscription stops the read before submission", async () => {
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  const requests = [];
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: (url, init) => {
+      requests.push([init.method, new URL(url).pathname]);
+      started.resolve(init.signal);
+      return response.promise;
+    },
+  });
+  const pending = client.submitTransactionAndWait(SIGNED_TRANSACTION, {
+    signal: controller.signal, captureRejection: true,
+  });
+  const signal = await started.promise;
+  const reason = new Error("cancel before POST");
+  controller.abort(reason);
+  const cancelled = signal.aborted;
+  response.resolve(jsonResponse({}, 403));
+  await assert.rejects(pending, (error) => error === reason);
+  assert.equal(cancelled, true);
+  assert.deepEqual(requests, [["GET", "/v1/events/sse"]]);
+});
+
 test("rejection capture opens a direct reader before posting and releases it afterward", async () => {
   let cancelled = 0;
   const response = sseResponse([], { onCancel: () => { cancelled += 1; } });
@@ -852,6 +900,34 @@ const unexpectedFetch = async () => assert.fail("unexpected network request");
 const nexusStatusClient = (fetchImpl = unexpectedFetch) => new NexusAppClient({
   toriiBaseUrl: statusBaseUrl, chainDiscriminant: 369, fetchImpl,
 }).toriiClient;
+
+test("browser transaction submission observes cancellation even when a sibling listener stops propagation", async () => {
+  const fixture = JSON.parse(readFileSync(
+    new URL("../../../fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json", import.meta.url),
+  ));
+  const signed = Buffer.from(fixture.expected.signed_transaction_versioned_hex, "hex");
+  const hash = fixture.expected.signed_transaction_hash_hex;
+  const controller = new AbortController();
+  const reason = new Error("wallet closed during submission");
+  controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+  let posts = 0;
+  const client = new ToriiBrowserClient(statusBaseUrl, {
+    networkPrefix: fixture.transfer_input.account_chain_discriminant,
+    timeoutMs: 5_000,
+    fetchImpl: async () => {
+      posts += 1;
+      controller.abort(reason);
+      return new Response(null, { status: 202, headers: {
+        "x-iroha-entrypoint-hash": hash,
+        "x-iroha-signed-transaction-hash": hash,
+      } });
+    },
+  });
+  const submit = () => client.submitTransaction(signed, { signal: controller.signal });
+  await assert.rejects(submit(), (error) => error === reason);
+  await assert.rejects(submit(), (error) => error === reason);
+  assert.equal(posts, 1);
+});
 
 for (const [name, makeClient, timeoutName] of [
   ["ToriiClient", (fetchImpl = unexpectedFetch) => new ToriiClient(statusBaseUrl, { fetchImpl }), "TransactionTimeoutError"],
@@ -1003,6 +1079,51 @@ for (const [name, makeClient, timeoutName] of [
       { name: timeoutName },
     );
     assert.equal(calls, 1);
+  });
+
+  for (const method of ["getTransactionStatus", "waitForTransactionStatus"]) {
+    test(`${name} ${method} honors abort when a sibling listener stops propagation`, async () => {
+      const controller = new AbortController();
+      const reason = new Error("stop before status response");
+      controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+      const fetchImpl = async () => {
+        controller.abort(reason);
+        return jsonResponse({
+          hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
+          status: { kind: "Applied", block_height: 7 },
+        });
+      };
+      const client = name === "ToriiBrowserClient"
+        ? new ToriiBrowserClient(statusBaseUrl, { timeoutMs: 5_000, fetchImpl })
+        : makeClient(fetchImpl);
+      await assert.rejects(
+        client[method](TRANSACTION_HASH, { signal: controller.signal }),
+        (error) => error === reason,
+      );
+    });
+  }
+
+  test(`${name} stops a stalled status read when Fetch consumes its own abort event`, async () => {
+    const controller = new AbortController();
+    const reason = new Error("stop stalled Fetch");
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const client = makeClient((_url, { signal }) => {
+      signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+      started.resolve();
+      return reply.promise;
+    });
+    const outcome = client.getTransactionStatus(TRANSACTION_HASH, { signal: controller.signal })
+      .catch((error) => error);
+    await started.promise;
+    controller.abort(reason);
+    const beforeReply = await Promise.race([outcome, new Promise((resolve) => setImmediate(resolve))]);
+    reply.resolve(jsonResponse({
+      hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
+      status: { kind: "Applied", block_height: 7 },
+    }));
+    await outcome;
+    assert.equal(beforeReply, reason);
   });
 
   test(`${name} propagates caller cancellation through a stalled status read`, { timeout: 2_000 }, async () => {

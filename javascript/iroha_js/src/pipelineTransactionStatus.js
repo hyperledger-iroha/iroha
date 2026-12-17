@@ -6,6 +6,12 @@ import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
 export const PIPELINE_STATUS_MISS_MAX_BYTES = 4096;
 const MISS_CODE = "pipeline_transaction_status_not_found";
 
+// A sibling listener can stop propagation on the caller's signal before a
+// transaction wait or request sees it. A private follower still aborts.
+export function followAbortSignal(signal) {
+  return signal == null ? signal : AbortSignal.any([signal]);
+}
+
 /** Check a bounded HTTP 404 body against the exact pipeline status lookup. */
 export function assertPipelineTransactionStatusMiss(text, contentType, hash, scope) {
   const context = "pipeline transaction status HTTP 404";

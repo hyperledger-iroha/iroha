@@ -1810,7 +1810,8 @@ class HttpClientTransport private constructor(
             check(!closed) { "HTTP client is closed" }
             FeeQuoteRetryV1(scheduler, config.requestTimeout(), !canonicalAuth.hasExplicitFreshness,
                 request = { buildVpnRequest("POST", "/v1/fees/quote", body, canonicalAuth, FEE_QUOTE_RESPONSE_MAX_BYTES) },
-                execute = { request -> notifyRequest(request); executor.execute(request) },
+                beforeDispatch = ::notifyRequest,
+                execute = executor::execute,
                 consume = { request, response ->
                 require(response.body.size.toLong() <= FEE_QUOTE_RESPONSE_MAX_BYTES) {
                     "fee quote response exceeds the $FEE_QUOTE_RESPONSE_MAX_BYTES byte limit"

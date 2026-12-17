@@ -60,6 +60,8 @@ from iroha_python.tx import (
     _normalize_u128_quantity,
 )
 
+from .helpers import signed_transaction_fixture
+
 CANONICAL_GENESIS_HASH = bytes([0xA5]) * 32
 NETWORK_ID = NetworkId.from_bytes(CANONICAL_GENESIS_HASH)
 FEE_PAYMENT = authority_fee_payment(charge_limits=[])
@@ -2349,18 +2351,19 @@ def test_submit_transaction_draft_result_wait_false_preserves_hash_after_submit_
     client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     class FakeEnvelope:
-        signed_transaction_versioned = b"signed"
-        hash = bytes.fromhex("ab" * 32)
+        signed_transaction_versioned, hash = signed_transaction_fixture()
 
     envelope = FakeEnvelope()
     client._sign_transaction_draft = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: envelope
     )
 
-    def fake_submit(_wire: bytes, _expected_hash: str) -> object:
+    def fake_submit(method: str, path: str, **kwargs: object) -> object:
+        assert (method, path) == ("POST", "/v1/pipeline/transactions")
         raise requests.Timeout("submit timed out")
 
-    client._submit_signed_transaction = fake_submit  # type: ignore[method-assign]
+    client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
+    client._request = fake_submit  # type: ignore[method-assign]
     client.wait_for_transaction_status = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: pytest.fail("wait=False must not poll status")
     )
@@ -2371,7 +2374,7 @@ def test_submit_transaction_draft_result_wait_false_preserves_hash_after_submit_
         wait=False,
     )
 
-    assert result["hash"] == "ab" * 32
+    assert result["hash"] == envelope.hash
     assert result["envelope"] is envelope
     assert result["submission"] == {
         "ok": False,
@@ -2385,17 +2388,18 @@ def test_submit_transaction_draft_result_wait_true_raises_submit_timeout() -> No
     client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     class FakeEnvelope:
-        signed_transaction_versioned = b"signed"
-        hash = bytes.fromhex("cd" * 32)
+        signed_transaction_versioned, hash = signed_transaction_fixture()
 
     client._sign_transaction_draft = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: FakeEnvelope()
     )
 
-    def fake_submit(_wire: bytes, _expected_hash: str) -> object:
+    def fake_submit(method: str, path: str, **kwargs: object) -> object:
+        assert (method, path) == ("POST", "/v1/pipeline/transactions")
         raise requests.Timeout("submit timed out")
 
-    client._submit_signed_transaction = fake_submit  # type: ignore[method-assign]
+    client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
+    client._request = fake_submit  # type: ignore[method-assign]
 
     with pytest.raises(requests.Timeout, match="submit timed out"):
         client._submit_transaction_draft_result(
@@ -2409,17 +2413,18 @@ def test_submit_transaction_draft_result_wait_false_does_not_hide_rejection() ->
     client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     class FakeEnvelope:
-        signed_transaction_versioned = b"signed"
-        hash = bytes.fromhex("ef" * 32)
+        signed_transaction_versioned, hash = signed_transaction_fixture()
 
     client._sign_transaction_draft = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: FakeEnvelope()
     )
 
-    def fake_submit(_wire: bytes, _expected_hash: str) -> object:
+    def fake_submit(method: str, path: str, **kwargs: object) -> object:
+        assert (method, path) == ("POST", "/v1/pipeline/transactions")
         raise RuntimeError("signature rejected")
 
-    client._submit_signed_transaction = fake_submit  # type: ignore[method-assign]
+    client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
+    client._request = fake_submit  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError, match="signature rejected"):
         client._submit_transaction_draft_result(

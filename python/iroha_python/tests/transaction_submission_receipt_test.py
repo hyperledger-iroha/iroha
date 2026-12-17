@@ -167,6 +167,68 @@ def test_transaction_submission_checks_adapter_for_the_effective_query(monkeypat
     assert session.calls == []
 
 
+@pytest.mark.parametrize("failure", [requests.ReadTimeout, requests.ConnectionError, TimeoutError])
+def test_nonwaiting_draft_propagates_failed_preflight_before_post(monkeypatch, failure):
+    client, session = _client(_response(), monkeypatch)
+    envelope = SimpleNamespace(signed_transaction_versioned=WIRE, hash=HASH)
+    draft = SimpleNamespace(sign=Mock(return_value=envelope))
+    preflight = Mock(side_effect=failure("node capabilities unavailable"))
+    monkeypatch.setattr(client, "_ensure_data_model_validation", preflight)
+    with pytest.raises(failure, match="node capabilities unavailable"):
+        client._submit_transaction_draft_result(draft, private_key=b"test", wait=False)
+    preflight.assert_called_once()
+    assert session.calls == []
+
+
+@pytest.mark.parametrize("during_body", [False, True])
+def test_nonwaiting_draft_retains_identity_after_lost_acknowledgment(monkeypatch, during_body):
+    response = _response()
+    client, session = _client(response, monkeypatch)
+    failure = requests.ConnectionError("lost acknowledgment")
+    request = Mock(return_value=response)
+    if during_body:
+        response.iter_content = Mock(side_effect=failure)
+        response.close = Mock()
+    else:
+        request.side_effect = failure
+    monkeypatch.setattr(session, "request", request)
+    envelope = SimpleNamespace(signed_transaction_versioned=WIRE, hash=HASH)
+    draft = SimpleNamespace(sign=Mock(return_value=envelope))
+    result = client._submit_transaction_draft_result(draft, private_key=b"test", wait=False)
+    assert result["hash"] == HASH
+    assert result["envelope"] is envelope
+    assert result["submission"]["status"] == "submission_timeout_pending_status"
+    request.assert_called_once()
+    assert request.call_args.args[0] == "POST"
+    assert request.call_args.kwargs["data"] == WIRE
+    if during_body:
+        response.close.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", [requests.ConnectTimeout, requests.exceptions.InvalidHeader])
+def test_nonwaiting_draft_propagates_request_setup_failures(monkeypatch, failure):
+    client, session = _client(_response(), monkeypatch)
+    request = Mock(side_effect=failure("no submission"))
+    monkeypatch.setattr(session, "request", request)
+    envelope = SimpleNamespace(signed_transaction_versioned=WIRE, hash=HASH)
+    draft = SimpleNamespace(sign=Mock(return_value=envelope))
+    with pytest.raises(failure, match="no submission"):
+        client._submit_transaction_draft_result(draft, private_key=b"test", wait=False)
+    request.assert_called_once()
+
+
+def test_nonwaiting_draft_does_not_treat_failed_error_read_as_pending(monkeypatch):
+    response = StubResponse(400)
+    response._content = False
+    response.iter_content = Mock(side_effect=requests.ReadTimeout("lost error body"))
+    client, session = _client(response, monkeypatch)
+    envelope = SimpleNamespace(signed_transaction_versioned=WIRE, hash=HASH)
+    draft = SimpleNamespace(sign=Mock(return_value=envelope))
+    with pytest.raises(requests.ReadTimeout, match="lost error body"):
+        client._submit_transaction_draft_result(draft, private_key=b"test", wait=False)
+    assert [call["method"] for call in session.calls] == ["POST"]
+
+
 @pytest.mark.parametrize("source", ["auth", "hook", "cookies", "headers"])
 def test_transaction_submission_rechecks_session_after_preflight(monkeypatch, source):
     client, session = _client(_response(), monkeypatch)

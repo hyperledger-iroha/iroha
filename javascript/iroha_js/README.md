@@ -1097,6 +1097,10 @@ a monotonic deadline across status reads, callbacks and delays. An interval of z
 still yields to the event loop between attempts so cancellation can run.
 An attempt limit can end a wait before its deadline. Node and Nexus pass
 `onStatus` a copy so edits cannot alter the final response or error details.
+Transaction waits and the Node rejection subscription observe cancellation
+even if another listener stops propagation on the caller's signal. The
+browser clients use `AbortSignal.any` for cancellation and timeouts. Cancelling a wait
+leaves any transaction already sent to Torii available for reconciliation.
 
 In Node, state-resolved rejections throw `TransactionStatusError` with the authoritative
 status payload and `blockHeight`. Use `{ captureRejection: true }` to establish
@@ -5045,7 +5049,7 @@ and pops remove corrupt entries, including records with a checksum mismatch.
 import {
   ConnectDirection,
   ConnectQueueJournal,
-} from "@iroha/iroha-js";
+} from "@iroha/iroha-js/connect-browser";
 
 const journal = new ConnectQueueJournal(preview.sidBase64Url, {
   maxRecordsPerQueue: 32,
@@ -5068,7 +5072,10 @@ IndexedDB is the default browser store. Use `storage: "memory"` only when a
 test harness intentionally wants ephemeral storage. `journal.sessionKey` is
 available immediately. The first operation opens the store, and the next
 operation retries if opening failed. Failed IndexedDB operations roll back
-any additions or deletions in that transaction.
+any additions or deletions in that transaction. If the browser closes the
+connection, the next operation reopens it. The journal also closes its
+connection when another tab requests an upgrade or deletion. After an
+upgrade, open a journal with the new `indexedDbVersion` to keep using it.
 
 ### Connect queue diagnostics
 
@@ -6263,6 +6270,13 @@ at execution. A rejected transaction, different owner, changed award
 history or conflicting prefix cannot produce an execution receipt.
 See [the proof format](../../docs/source/stock_replay.md#sumeragi-execution-certificates)
 for the deployment and frame size limits.
+
+For paged verification, `createNativeStockHistoryV1` starts a reader at height
+zero using the same policy and network pins. Supply each page to `advance`
+before checking an observation with `review` or `receipt`. A saved `previous`
+position sets a lower bound for observations. The reader still verifies the
+history from the beginning. `splitNativeStockEvidenceV1` partitions an archive
+for transport without verifying it.
 
 The pending-request method belongs to the wallet. It must match the request,
 replay the current authenticated row, check consent and consume the request

@@ -960,8 +960,21 @@ agreement check the authorized fixture reader streams each peer's Global
 blocks from the pinned genesis through the common applied tip. It checks
 the height and parent of every header, compares block hashes and live lane
 records, and requires the tip to remain applied and committed during the read.
-The regular four-validator lifecycle test uses the same drain and recreation
-checks with a short signed closing interval. It restarts one validator during
+Before a planned stop, the timed soak excludes that peer from new requests
+and waits up to one check window for its original calls to return. This wait
+remains in the steady interval. Other peers continue taking submissions.
+When another restart no longer fits, load continues to the deadline.
+Every complete remaining window is checked for progress.
+A client never resubmits an input. A volatile admission lost with its sole
+ingress before dissemination is outside this managed restart guarantee.
+The timed load can end during scale-in or before a new incarnation's first
+merge. After the workers stop, the fixture finishes any existing close at
+its committed boundary and proves a fresh merged input on the second shard.
+Scale-out uses bursts of four distinct signed inputs, submitted once each.
+All four must reach local State before the next burst. The last applied
+height must carry the witnessed input in the certified merged suffix.
+The regular four-validator test starts this phase with an unmerged lane and
+a short signed closing interval. Both tests restart one validator during
 closing, another after retirement and a third after the replacement merges.
 The fixed and elastic fixtures check the successful input in the Global
 merged suffix, its execution route, and the incarnation, hash and result

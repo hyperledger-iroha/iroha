@@ -114,7 +114,7 @@ where
             .ok_or(Error::LengthMismatch)?;
         let payload =
             core::read_zstd_payload(compressed, &header, window_log_max, core::max_archive_len())?;
-        decode_payload_exact(&payload)
+        core::decode_canonical_value(&payload)
     }
     #[cfg(not(feature = "compression"))]
     {

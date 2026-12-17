@@ -215,6 +215,7 @@ import {
 } from "./toriiErrors.js";
 import {
   assertPipelineTransactionStatusMiss,
+  followAbortSignal,
   PIPELINE_STATUS_MISS_MAX_BYTES,
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
@@ -923,14 +924,20 @@ function signalAbortReason(signal) {
 // sees cancellation. A private follower receives the actual abort independently.
 // Reuse it across reads and retries so cleanup detaches from the same target.
 const abortFollowers = new WeakMap();
+function privateAbortSignal(signal) {
+  if (!signal || !hasAbortSignalBrand(signal)) return signal;
+  let follower = abortFollowers.get(signal);
+  if (!follower) {
+    follower = followAbortSignal(signal);
+    abortFollowers.set(signal, follower);
+  }
+  return follower;
+}
+
 function addSignalAbortListener(signal, listener) {
   if (!signal) return;
-  if (hasAbortSignalBrand(signal) && eventTargetAddEventListener !== null) {
-    let follower = abortFollowers.get(signal);
-    if (!follower) {
-      follower = AbortSignal.any([signal]);
-      abortFollowers.set(signal, follower);
-    }
+  const follower = privateAbortSignal(signal);
+  if (follower !== signal && eventTargetAddEventListener !== null) {
     Reflect.apply(eventTargetAddEventListener, follower, ["abort", listener, { once: true }]);
     return;
   }
@@ -5636,7 +5643,7 @@ export class ToriiClient {
           canonicalAuth: this.#canonicalRequestAuth,
         }),
         "The transaction rejection stream",
-      ), transactionHash, pollOptions.signal)
+      ), transactionHash, privateAbortSignal(pollOptions.signal))
       : null;
     try {
       try {

@@ -9,7 +9,7 @@
     "crates/iroha_data_model/src/sumeragi_amx/state.rs::fn relay_prepared(": "1cb3b160f5366b3e71c58cb25ad767cb82e21fecfaa44f0be0b205655c87b185"
   },
   "Amx.DecisionContext": {
-    "crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for RelayGlobalAmxHandoffV1": "59f9ba06f36e4d06347c1772a349361fcbe4f2121b01b90fa1f4f4c3e0f0ea9b",
+    "crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for RelayGlobalAmxHandoffV1": "75f8359cf7bbc2631f1d40bd819086e695e884f07bebcb880c4e60d18312b420",
     "crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(": "6ce678d859e5163b4f18bb9d8f114a8a582dc245be363afbaff7532af81f8fac",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn covers_decision_intervals(": "030206075b0ab2641f13778d9d293cdcf11ab6fcb28a09fe84c35ccbcabcd3dc",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn decision_context_filter(": "cad943211a04b83d7d7859f768e84683bfd356c3da5823b4f524a8b229d7e430",
@@ -21,9 +21,10 @@
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(": "f2cca5aca14bc15ab8e0c6e2b0d32e842580d4ac62b21a9c787ab288cec11972",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn unresolved_yes(": "5ae41f656bd0a1bceb62dcc2608e7ff72a9e18c1edb28081e44411452508c8ff",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn validate(&self)": "14bac02db951825b16867a55b4c5da6176ac5c54bbddf6e9b04e3804f18f68e7",
-    "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn apply_handoff_retaining_evicted(": "739d78fa74e3b96c0f3775d0a0abd2d8722ac0a4a51a1b3cee9bada0bb503f40",
+    "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn apply_handoff_retaining_evicted(": "d0591bfd02f3c9f4af195fb8bce7316b7f1e18872f0662810947a45ff9ce1ce1",
     "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn context(&self, epoch:": "a25eaa0944741ecf42f27f2276ccd2f0e27bb4a93cca0c44cf4984f1a1b9cc78",
     "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_block_with_contexts(": "0bfa59cb1d98ca917562b3010bbb32f5bc1bd0b514d7d22262c80935d3d19945",
+    "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_handoff(": "b80f11ae538f3c2b8ba6fdc734abecad006338bca3451b6be0078f48bf78a8ea",
     "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_record_with_contexts(": "f7f1dbb2450f041ed6a9de127a70e6ea484b02508973a2a6deea9320318ee9f5",
     "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs::pub fn into_parts(self)": "28212dfbc9e6b701c3162dac8d6205c9fd89a04a5c64ed04f7f6b19094001812"
   },
@@ -96,7 +97,7 @@
   "Amx.RelayReservation": {
     "crates/iroha_fs/src/unix.rs::#[cfg(any(target_vendor = \"apple\", target_os = \"linux\", target_os = \"android\"))]": "c1bdd02a1c13764369288266ff8967320463a921316314eeda44f8af501a18f0",
     "crates/iroha_fs/src/unix.rs::fn publish_new(source: &File, temporary:": "89471b25e6bf738188941885bf54c876666212e017b211d1a01bf6f07f016bee",
-    "crates/iroha_fs/src/unix.rs::fn remove_file_native(": "c73359b4d2d2ff59197b9d6ac13f25c6512e3b0ec093b5ffcde0e064e1ce6b6e",
+    "crates/iroha_fs/src/unix.rs::fn remove_file_native(": "8092b856842ed643347243cd5a4af9ff4545f2a261c39005e02e68e701837f19",
     "crates/iroha_fs/src/unix.rs::pub(super) fn open_mutable(": "6aaccb1863fd775c08af76ac0573d9607110024bd2b3f19069f1cd20075329b5",
     "crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(": "9e5d81da2fa59299f5078e0827ac5f10fa1e0271c62e4bdbbbe35978c37e6eac",
     "crates/irohad/src/amx_relay.rs::fn awaiting_resident(": "41e8b8d8cc56de795aa6e53583feca00873c761d342086063ff563a9dd4cf5bd",

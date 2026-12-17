@@ -486,7 +486,7 @@ pub mod codec {
         let _reset = DecodeResetGuard;
         let _flags = core::DecodeFlagsGuard::enter(flags);
         crate::with_decode_limits(crate::canonical_decode_limits(bytes.len()), || {
-            super::decode_payload_exact(bytes)
+            super::core::decode_canonical_value(bytes)
         })
     }
     /// Bare encode in an explicit layout.
@@ -519,7 +519,7 @@ pub mod codec {
         let _reset = DecodeResetGuard;
         let _flags = core::DecodeFlagsGuard::enter(layout.code());
         crate::with_decode_limits(crate::canonical_decode_limits(bytes.len()), || {
-            super::decode_payload_exact(bytes)
+            super::core::decode_canonical_value(bytes)
         })
     }
     /// Bare decode from an exact slice using a type-provided slice decoder.
@@ -5460,7 +5460,12 @@ where
     if header.compression == Compression::Zstd {
         // The reader already checked its unverified declaration before the allocation charge.
         #[cfg(feature = "compression")]
-        return decode_payload_exact(&core::read_zstd_payload(reader, &header, None, u64::MAX)?);
+        return core::decode_canonical_value(&core::read_zstd_payload(
+            reader,
+            &header,
+            None,
+            u64::MAX,
+        )?);
         #[cfg(not(feature = "compression"))]
         return Err(std::io::Error::other("compression support disabled").into());
     }
@@ -5492,7 +5497,7 @@ where
     if crc != header.checksum {
         return Err(Error::ChecksumMismatch);
     }
-    decode_payload_exact(&payload)
+    core::decode_canonical_value(&payload)
 }
 fn decode_from_uncompressed_bytes<T>(bytes: &[u8], header: core::Header) -> Result<T, Error>
 where
@@ -5501,7 +5506,7 @@ where
 {
     let payload = checked_uncompressed_payload::<T>(bytes, &header)?;
     let _flags = core::DecodeFlagsGuard::enter(header.layout_code());
-    decode_payload_exact(payload)
+    core::decode_canonical_value(payload)
 }
 fn checked_uncompressed_payload<'a, T: NoritoSerialize>(
     bytes: &'a [u8],
@@ -5561,22 +5566,6 @@ fn validate_frame_payload<'a, T: NoritoSerialize>(
     Ok(payload)
 }
 
-/// Decode one complete bare payload under the already-selected layout flags.
-///
-/// Instrumented decoders report complete consumption without another encode.
-/// Custom decoders that do not report complete byte access fall back to an
-/// allocation-free canonical byte comparison inside `decode_field_canonical`.
-fn decode_payload_exact<T>(payload: &[u8]) -> Result<T, Error>
-where
-    T: SerializePayload,
-    for<'de> T: DeserializePayload<'de>,
-{
-    let (value, used) = core::decode_field_canonical::<T>(payload)?;
-    if used != payload.len() {
-        return Err(Error::LengthMismatch);
-    }
-    Ok(value)
-}
 /// Prelude with commonly used items.
 pub mod prelude {
     pub use super::{
@@ -6321,21 +6310,13 @@ where
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
     F: FnMut(Acc, T) -> Acc,
 {
-    type Top<U> = Vec<U>;
-    core::stream::fold_sequence_from_reader(
-        reader,
-        move |_| Ok(acc),
-        f,
-        norito::schema::identity::frame_hash::<Top<T>>(),
-        core::payload_alignment_padding_for::<Top<T>>(),
-    )
+    core::stream::fold_vec(reader, acc, f)
 }
 /// Inspect the element count of a top-level `Vec<T>` under an exact semantic cap.
 ///
 /// This uses the same header, compression, layout-flag, and sequence-length decoder as
-/// [`stream_vec_collect_from_reader`]. It stops after the sequence plan, so it is suitable only for
-/// resource-admission preflight: callers must still perform a complete decode to validate element
-/// bytes, the payload checksum, and trailing data.
+/// [`stream_vec_collect_from_reader`]. It checks only the declared count and minimum payload
+/// extent. A complete decode must still validate the elements, payload boundary and checksum.
 ///
 /// # Errors
 ///
@@ -6349,13 +6330,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    type Top<U> = Vec<U>;
-    core::stream::inspect_sequence_len_from_reader(
-        reader,
-        norito::schema::identity::frame_hash::<Top<T>>(),
-        core::payload_alignment_padding_for::<Top<T>>(),
-        max_elements,
-    )
+    core::stream::inspect_vec_len::<R, T>(reader, max_elements)
 }
 /// Collect a top-level `Vec<T>` by streaming, without buffering the entire payload.
 pub fn stream_vec_collect_from_reader<R, T>(reader: R) -> Result<Vec<T>, Error>
@@ -6363,16 +6338,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    core::stream::fold_sequence_from_reader(
-        reader,
-        core::try_decode_vec_with_capacity,
-        |mut acc: Vec<T>, item| {
-            acc.push(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<Vec<T>>(),
-        core::payload_alignment_padding_for::<Vec<T>>(),
-    )
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `VecDeque<T>` by streaming.
 pub fn stream_vecdeque_collect_from_reader<R, T>(
@@ -6382,26 +6348,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    use std::collections::VecDeque;
-    core::stream::fold_sequence_from_reader(
-        reader,
-        |len| {
-            let bytes = core::reserve_decode_sequence_storage::<T>(len)?;
-            let mut values = VecDeque::new();
-            values
-                .try_reserve(len)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
-                })?;
-            Ok(values)
-        },
-        |mut acc: VecDeque<T>, item| {
-            acc.push_back(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<VecDeque<T>>(),
-        core::payload_alignment_padding_for::<VecDeque<T>>(),
-    )
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `LinkedList<T>` by streaming.
 pub fn stream_linkedlist_collect_from_reader<R, T>(
@@ -6411,17 +6358,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    use std::collections::LinkedList;
-    core::stream::fold_sequence_from_reader(
-        reader,
-        |_| Ok(LinkedList::new()),
-        |mut acc: LinkedList<T>, item| {
-            acc.push_back(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<LinkedList<T>>(),
-        core::payload_alignment_padding_for::<LinkedList<T>>(),
-    )
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `HashSet<T>` by streaming.
 pub fn stream_hashset_collect_from_reader<R, T>(
@@ -6431,26 +6368,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + std::hash::Hash + Eq + Ord + core::NoritoSerialize,
 {
-    use std::collections::HashSet;
-    core::stream::fold_sequence_from_reader(
-        reader,
-        |len| {
-            let bytes = core::reserve_decode_sequence_storage::<T>(len)?;
-            let mut values = HashSet::new();
-            values
-                .try_reserve(len)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
-                })?;
-            Ok(values)
-        },
-        |mut acc: HashSet<T>, item| {
-            acc.insert(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<HashSet<T>>(),
-        core::payload_alignment_padding_for::<HashSet<T>>(),
-    )
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `BTreeSet<T>` by streaming.
 pub fn stream_btreeset_collect_from_reader<R, T>(
@@ -6460,45 +6378,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + Ord + core::NoritoSerialize,
 {
-    use std::collections::BTreeSet;
-    core::stream::fold_sequence_from_reader(
-        reader,
-        |_| Ok(BTreeSet::new()),
-        |mut acc: BTreeSet<T>, item| {
-            acc.insert(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<BTreeSet<T>>(),
-        core::payload_alignment_padding_for::<BTreeSet<T>>(),
-    )
-}
-fn stream_map_collect_core<R, K, V, M, Init, Insert>(
-    reader: R,
-    expected_schema: [u8; 16],
-    padding: usize,
-    init: Init,
-    mut insert: Insert,
-) -> Result<M, Error>
-where
-    R: Read,
-    K: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
-    V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
-    Init: FnOnce(usize) -> Result<M, Error>,
-    Insert: FnMut(&mut M, K, V) -> Option<V>,
-{
-    let mut stream = MapStream::new(reader, expected_schema, padding)?;
-    let mut map = init(stream.remaining)?;
-    let mut buffers = MapBuffers::default();
-    while stream.remaining != 0 {
-        stream.read_entry(&mut buffers, |key, value| {
-            if insert(&mut map, key, value).is_some() {
-                return Err(Error::LengthMismatch);
-            }
-            Ok(())
-        })?;
-    }
-    stream.verify()?;
-    Ok(map)
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `HashMap<K,V>` by streaming with minimal buffering.
 ///
@@ -6509,21 +6389,7 @@ where
     K: for<'de> NoritoDeserialize<'de> + NoritoSerialize + Eq + std::hash::Hash + Ord,
     V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
 {
-    stream_map_collect_core(
-        reader,
-        crate::schema::identity::frame_hash::<HashMap<K, V>>(),
-        core::payload_alignment_padding_for::<HashMap<K, V>>(),
-        |entries| {
-            let bytes = core::reserve_decode_sequence_storage::<(K, V)>(entries)?;
-            let mut map = HashMap::new();
-            map.try_reserve(entries)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
-                })?;
-            Ok(map)
-        },
-        HashMap::insert,
-    )
+    stream_map_collect_core::<R, K, V, _>(reader)
 }
 /// Collect a top-level `BTreeMap<K,V>` by streaming with minimal buffering.
 pub fn stream_btreemap_collect_from_reader<R, K, V>(reader: R) -> Result<BTreeMap<K, V>, Error>
@@ -6532,13 +6398,7 @@ where
     K: for<'de> NoritoDeserialize<'de> + NoritoSerialize + Ord,
     V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
 {
-    stream_map_collect_core(
-        reader,
-        crate::schema::identity::frame_hash::<BTreeMap<K, V>>(),
-        core::payload_alignment_padding_for::<BTreeMap<K, V>>(),
-        |_| Ok(BTreeMap::new()),
-        BTreeMap::insert,
-    )
+    stream_map_collect_core::<R, K, V, _>(reader)
 }
 /// Types that can be finalized via `finish()` to verify integrity
 /// (e.g., CRC) when a stream is not fully consumed.
@@ -6640,14 +6500,14 @@ where
 {
     StreamSeqIter::<T>::new_with_limits(reader, limits)
 }
+
 /// Streaming iterator over a top-level `Vec<T>` payload.
+///
+/// An invalid value consumes its complete element. A failed framing or body
+/// read ends iteration because the next element boundary is unknown.
 pub struct StreamSeqIter<T> {
-    reader: Option<core::stream::DigestingReader<Box<dyn Read>>>,
-    len_decoder: core::stream::SeqLenDecoder,
-    remaining: usize,
-    _flags_guard: core::DecodeFlagsGuard,
-    scratch: core::stream::AlignedScratch,
-    archived_align: usize,
+    stream: Option<core::stream::SequenceStream<Box<dyn Read>>>,
+    incomplete: bool,
     decode_budget: Option<core::DecodeBudgetContext>,
     _marker: std::marker::PhantomData<T>,
 }
@@ -6660,23 +6520,13 @@ where
     /// # Errors
     ///
     /// Returns an error when the archive header or sequence metadata is invalid.
-    pub fn new<R: Read + 'static>(mut reader: R) -> Result<Self, Error> {
-        let (header, payload_len, flags_guard) = core::stream::read_header(
-            &mut reader,
-            crate::schema::identity::frame_hash::<Vec<T>>,
-            core::payload_alignment_padding_for::<Vec<T>>(),
-            true,
-        )?;
-        let mut digesting = core::stream::DigestingReader::boxed(reader, &header, payload_len)?;
-        let len_decoder = core::stream::SeqLenDecoder::new(&mut digesting, header.layout_code())?;
-        let remaining = len_decoder.total_len();
+    pub fn new<R: Read + 'static>(reader: R) -> Result<Self, Error> {
         Ok(Self {
-            reader: Some(digesting),
-            len_decoder,
-            remaining,
-            _flags_guard: flags_guard,
-            scratch: core::stream::AlignedScratch::default(),
-            archived_align: core::archived_payload_align::<T>(),
+            incomplete: false,
+            stream: Some(core::stream::SequenceStream::vector::<T>(
+                Box::new(reader) as Box<dyn Read>,
+                true,
+            )?),
             decode_budget: None,
             _marker: std::marker::PhantomData,
         })
@@ -6696,36 +6546,17 @@ where
         iterator.decode_budget = Some(context);
         Ok(iterator)
     }
-    fn verify_tail(&mut self) -> Result<(), Error> {
-        if let Some(reader) = self.reader.take() {
-            self.len_decoder.verify(reader)?;
-        }
-        Ok(())
-    }
-
     /// Consume every unread element body and verify the payload checksum.
     ///
     /// # Errors
     ///
     /// Returns an error when unread sequence metadata or bodies are malformed,
     /// checksum verification fails, or the iterator's decode budget is exceeded.
-    pub fn finish(mut self) -> Result<(), Error> {
-        let decode_budget = self.decode_budget.clone();
-        core::with_optional_decode_budget(decode_budget.as_ref(), || {
-            if let Some(reader) = self.reader.as_mut() {
-                while self.remaining != 0 {
-                    let len = self
-                        .len_decoder
-                        .next_len(reader)?
-                        .ok_or_else(|| Error::LengthMismatch)?;
-                    if len > reader.available() {
-                        return Err(Error::LengthMismatch);
-                    }
-                    self.scratch.read_exact(reader, len, self.archived_align)?;
-                    self.remaining -= 1;
-                }
-            }
-            self.verify_tail()
+    pub fn finish(self) -> Result<(), Error> {
+        core::with_optional_decode_budget(self.decode_budget.as_ref(), || match self.stream {
+            Some(mut stream) => stream.finish::<T>(),
+            None if self.incomplete => Err(Error::LengthMismatch),
+            None => Ok(()),
         })
     }
 }
@@ -6735,130 +6566,23 @@ where
 {
     type Item = Result<T, Error>;
     fn next(&mut self) -> Option<Self::Item> {
-        let decode_budget = self.decode_budget.clone();
-        core::with_optional_decode_budget(decode_budget.as_ref(), || {
-            let Some(reader) = self.reader.as_mut() else {
-                return Ok(None);
-            };
-            if self.remaining == 0 {
-                self.verify_tail()?;
-                return Ok(None);
-            }
-            let Some(len) = self.len_decoder.next_len(reader)? else {
-                self.verify_tail()?;
-                return Err(Error::LengthMismatch);
-            };
-            if len > reader.available() {
-                return Err(Error::LengthMismatch);
-            }
-            let _depth = core::DecodeDepthGuard::enter()?;
-            let bytes = self.scratch.read_exact(reader, len, self.archived_align)?;
-            // Once the body is read, even an invalid value consumes its entry.
-            // On the last entry a framing or checksum error takes precedence.
-            let value = core::stream::decode_element(bytes, std::convert::identity);
-            self.remaining -= 1;
-            if self.remaining == 0 {
-                self.verify_tail()?;
-            }
-            value.map(Some)
-        })
-        .transpose()
-    }
-}
-/// Streaming iterator over a top-level `HashMap<K,V>`/`BTreeMap<K,V>` payload.
-pub struct StreamMapIter<K, V> {
-    stream: MapStream<'static>,
-    buffers: MapBuffers,
-    decode_budget: Option<core::DecodeBudgetContext>,
-    _marker: std::marker::PhantomData<(K, V)>,
-}
-impl<K, V> StreamMapIter<K, V>
-where
-    K: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
-    V: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
-{
-    fn new_with_schema<R: Read + 'static>(
-        reader: R,
-        expected_schema: [u8; 16],
-        padding: usize,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            stream: MapStream::new(reader, expected_schema, padding)?,
-            buffers: MapBuffers::default(),
-            decode_budget: None,
-            _marker: std::marker::PhantomData,
-        })
-    }
-    pub fn new_hash<R: Read + 'static>(reader: R) -> Result<Self, Error>
-    where
-        K: Eq + std::hash::Hash + Ord,
-    {
-        type Top<KK, VV> = HashMap<KK, VV>;
-        Self::new_with_schema(
-            reader,
-            norito::schema::identity::frame_hash::<Top<K, V>>(),
-            core::payload_alignment_padding_for::<Top<K, V>>(),
-        )
-    }
-    /// Construct a bounded lazy iterator over a `HashMap` archive.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the archive metadata is invalid or exceeds `limits`.
-    pub fn new_hash_with_limits<R: Read + 'static>(
-        reader: R,
-        limits: DecodeLimits,
-    ) -> Result<Self, Error>
-    where
-        K: Eq + std::hash::Hash + Ord,
-    {
-        let context = core::DecodeBudgetContext::new(limits);
-        let mut iterator = context.with(|| Self::new_hash(reader))?;
-        iterator.decode_budget = Some(context);
-        Ok(iterator)
-    }
-    pub fn new_btree<R: Read + 'static>(reader: R) -> Result<Self, Error>
-    where
-        K: Ord,
-    {
-        type Top<KK, VV> = BTreeMap<KK, VV>;
-        Self::new_with_schema(
-            reader,
-            norito::schema::identity::frame_hash::<Top<K, V>>(),
-            core::payload_alignment_padding_for::<Top<K, V>>(),
-        )
-    }
-    /// Construct a bounded lazy iterator over a `BTreeMap` archive.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the archive metadata is invalid or exceeds `limits`.
-    pub fn new_btree_with_limits<R: Read + 'static>(
-        reader: R,
-        limits: DecodeLimits,
-    ) -> Result<Self, Error>
-    where
-        K: Ord,
-    {
-        let context = core::DecodeBudgetContext::new(limits);
-        let mut iterator = context.with(|| Self::new_btree(reader))?;
-        iterator.decode_budget = Some(context);
-        Ok(iterator)
-    }
-    /// Finish the map stream by consuming remaining bytes and verifying CRC.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when unread map metadata or bodies are malformed,
-    /// checksum verification fails, or the iterator's decode budget is exceeded.
-    pub fn finish(mut self) -> Result<(), Error> {
         core::with_optional_decode_budget(self.decode_budget.as_ref(), || {
-            while self.stream.remaining != 0 {
-                self.stream.read_field(&mut self.buffers.key)?;
-                self.stream.read_field(&mut self.buffers.value)?;
-                self.stream.remaining -= 1;
+            let stream = self.stream.as_mut()?;
+            let before = stream.remaining();
+            let value = (before != 0).then(|| stream.read_value::<T>());
+            if stream.remaining() == 0 {
+                // Report the final framing or checksum error exactly once,
+                // even if the last value was also invalid.
+                let result = stream.finish::<T>();
+                self.stream = None;
+                if let Err(err) = result {
+                    return Some(Err(err));
+                }
+            } else if stream.remaining() == before {
+                self.stream = None;
+                self.incomplete = true;
             }
-            self.stream.verify()
+            value
         })
     }
 }

@@ -92,8 +92,8 @@ fn contend(
     );
     let bodies = requests.map(|r| {
         priced_phase_body_v1(
-            &r.request.manifest,
-            &r.request.authorities,
+            &r.manifest,
+            &r.authorities,
             leg,
             PrivateSettlementPhaseV1::Prepare,
             None,
@@ -233,40 +233,41 @@ fn execute(
                 &registration.config,
                 &evidence,
             )?;
-            Ok((requests, evidence.successor, dispatched, proved))
+            Ok((requests, evidence, dispatched, proved))
         },
     )
     .into_iter();
-    let (a, successor, a_start, a_end) = orders
+    let (a, first, a_start, a_end) = orders
         .next()
         .ok_or_else(|| eyre!("missing first order"))??;
-    let (b, other, b_start, b_end) = orders
+    let (b, second, b_start, b_end) = orders
         .next()
         .ok_or_else(|| eyre!("missing second order"))??;
     ensure!(
         a_start.max(b_start) < a_end.min(b_end),
         "proof intervals did not overlap"
     );
+    let (successor, other) = (first.successor, second.successor);
     ensure!(successor != other && successor.epoch == other.epoch);
-    let proofs = [&a, &b].map(|pair| {
+    let proofs = [&first, &second].map(|evidence| {
         [
-            Hash::new(&pair[0].request.local.apz_proof),
-            Hash::new(&pair[1].request.local.apz_proof),
-            Hash::new(&pair[0].request.shared.apx_proof),
+            Hash::new(&evidence.local[0].apz_proof),
+            Hash::new(&evidence.local[1].apz_proof),
+            Hash::new(&evidence.shared.apx_proof),
         ]
     });
     ensure!(proofs.iter().flatten().collect::<BTreeSet<_>>().len() == 6);
-    for pair in [&a, &b] {
+    for (pair, evidence) in [(&a, &first), (&b, &second)] {
         ensure!(
-            pair[0].request.manifest == pair[1].request.manifest
-                && pair[0].request.authorities == pair[1].request.authorities
-                && pair[0].request.shared == pair[1].request.shared
-                && pair[0].request.manifest.intent.swap.predecessor == old
+            pair[0].manifest == pair[1].manifest
+                && pair[0].authorities == pair[1].authorities
+                && pair[0].manifest.shared_evidence_digest == evidence.shared.digest()?
+                && pair[0].manifest.intent.swap.predecessor == old
         );
     }
     for i in 0..2 {
-        let left = &a[i].request.local.statement;
-        let right = &b[i].request.local.statement;
+        let left = &first.local[i].statement;
+        let right = &second.local[i].statement;
         ensure!(
             left.pool_id == right.pool_id
                 && left.anchor_root == right.anchor_root
@@ -277,9 +278,9 @@ fn execute(
     }
     let prepares = both_legs(|i| contend(&sponsor, &committees[i], i, [&a[i], &b[i]]))?;
     let barrier = PricedPrepareBarrierV1::new(
-        a[0].request.manifest.clone(),
-        a[0].request.authorities.clone(),
-        a.each_ref().map(|r| r.request.local.delta.clone()),
+        a[0].manifest.clone(),
+        a[0].authorities.clone(),
+        first.local.each_ref().map(|r| r.delta.clone()),
         prepares,
     )?;
     verify_priced_prepare_barrier_v1(&barrier)?;
@@ -408,7 +409,7 @@ fn execute(
     eprintln!(
         "BCK26_DLMM_CONTENTION_V1 orders=2 peers=12 books=1 visits=4 apz=4 apx=2 winner_prepares=6 other_prepares=2 prepare_refusals=8 commit_votes=6 commit_refusals=2 stale_refusals=8 winners=1 carriers=4 fees=3 roots=2 nullifiers=4 outputs=6 winner={} other={} receipt={} height={at} block={} verified_us={} apz0_hash={} apz1_hash={} apx_hash={} other_apz0_hash={} other_apz1_hash={} other_apx_hash={}",
         barrier.manifest.intent.bundle_id.as_hash(),
-        b[0].request.manifest.intent.bundle_id.as_hash(),
+        b[0].manifest.intent.bundle_id.as_hash(),
         receipt.digest()?,
         finality.anchor.block_hash,
         start.elapsed().as_micros(),

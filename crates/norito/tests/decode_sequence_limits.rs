@@ -691,6 +691,67 @@ fn bounded_lazy_map_retains_limits_for_nested_values() {
     }
 }
 #[test]
+fn stream_collectors_charge_owned_storage_before_reading_entries() {
+    use norito::core::{
+        DecodeFromSlice, Header, WireLayout, WireLayoutGuard, with_decode_limits_measured,
+    };
+
+    fn check<C>(value: C, field_bytes: u64, collect: impl Fn(&mut &[u8]) -> Result<C, Error>)
+    where
+        C: norito::NoritoSerialize + for<'de> DecodeFromSlice<'de> + PartialEq + std::fmt::Debug,
+    {
+        let frame = frame_with_flags(&value, WireLayout::Dense.code());
+        let payload = &frame[Header::SIZE..];
+        assert_eq!(payload[0], 1);
+
+        // Eight bytes cover the count and inline values, but no node or hash table.
+        let limits = DecodeLimits::new(1, 1, 1, 8, 8);
+        let error =
+            norito::with_decode_limits(limits, || C::decode_from_slice(payload)).unwrap_err();
+        let Error::TotalAllocationExceeded {
+            attempted: backing, ..
+        } = error
+        else {
+            panic!("unexpected slice refusal {error:?}");
+        };
+        // Streams have already charged the count when reserving the same storage.
+        let mut reader = frame.as_slice();
+        let error = norito::with_decode_limits(limits, || collect(&mut reader)).unwrap_err();
+        assert!(
+            matches!(error, Error::TotalAllocationExceeded { attempted, limit: 8 } if attempted == 1 + backing),
+            "{error:?}"
+        );
+        assert_eq!(reader, &payload[1..]);
+
+        let (decoded, usage) =
+            with_decode_limits_measured(unrestricted_limits(1), || collect(&mut frame.as_slice()));
+        assert_eq!(decoded.unwrap(), value);
+        // Each map field also needs a scratch buffer. Dense byte sequences need neither.
+        assert_eq!(
+            usage.total_allocated_bytes() as u64,
+            1 + backing + 2 * field_bytes
+        );
+    }
+
+    let _layout = WireLayoutGuard::enter(WireLayout::Dense);
+    check(LinkedList::from([1_u8]), 0, |r| {
+        norito::stream_linkedlist_collect_from_reader(r)
+    });
+    check(BTreeSet::from([1_u8]), 0, |r| {
+        norito::stream_btreeset_collect_from_reader(r)
+    });
+    check(HashSet::from([1_u8]), 0, |r| {
+        norito::stream_hashset_collect_from_reader(r)
+    });
+    check(BTreeMap::from([(1_u8, 2_u8)]), 2, |r| {
+        norito::stream_btreemap_collect_from_reader(r)
+    });
+    check(HashMap::from([(1_u8, 2_u8)]), 2, |r| {
+        norito::stream_hashmap_collect_from_reader(r)
+    });
+}
+
+#[test]
 fn collection_decoders_are_bounded() {
     fn assert_bounded<T>(value: &T)
     where

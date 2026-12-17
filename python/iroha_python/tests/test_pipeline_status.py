@@ -268,6 +268,25 @@ def test_get_transaction_status_rejects_malformed_absence_json(prefix: bytes) ->
         client.get_transaction_status(TRANSACTION_HASH)
 
 
+@pytest.mark.parametrize("status_code", [200, 404])
+@pytest.mark.parametrize("difference", [-1, 1])
+def test_wait_rejects_misframed_status_before_observer(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, difference: int
+) -> None:
+    response = StubResponse(status_code, _absence() if status_code == 404 else APPLIED_STATUS)
+    response.headers["Content-Length"] = str(len(response.content) + difference)
+    close = Mock()
+    monkeypatch.setattr(response, "close", close)
+    session = RecordingSession(response)
+    client = ToriiClient("https://torii.example", session=session)
+    observer = Mock()
+    with pytest.raises(RuntimeError, match="Content-Length"):
+        client.wait_for_transaction_status(TRANSACTION_HASH, on_status=observer, max_attempts=1)
+    close.assert_called_once()
+    observer.assert_not_called()
+    assert len(session.calls) == 1
+
+
 def test_get_transaction_status_requires_height_in_the_wire_range() -> None:
     status = {"kind": "Applied", "block_height": (1 << 64) - 1}
     session = RecordingSession(StubResponse(payload={**APPLIED_STATUS, "status": status}))
@@ -343,6 +362,33 @@ def poll_clock(monkeypatch: pytest.MonkeyPatch) -> Mock:
     )
     monkeypatch.setattr("iroha_python.client.time", clock)
     return clock
+
+
+@pytest.mark.parametrize("status_code", [200, 404])
+def test_wait_stops_draining_stream_at_deadline(
+    monkeypatch: pytest.MonkeyPatch, poll_clock: Mock, status_code: int
+) -> None:
+    response = StubResponse(status_code, _absence() if status_code == 404 else APPLIED_STATUS)
+    next_read = Mock()
+
+    def chunks(**kwargs: Any):
+        poll_clock.monotonic.return_value += 1
+        yield response.content
+        next_read()
+        yield b" "
+
+    close = Mock()
+    monkeypatch.setattr(response, "close", close)
+    monkeypatch.setattr(response, "iter_content", chunks)
+    session = RecordingSession(response)
+    client = ToriiClient("https://torii.example", session=session)
+    observer = Mock()
+    with pytest.raises(TimeoutError, match=TRANSACTION_HASH):
+        client.wait_for_transaction_status(TRANSACTION_HASH, timeout=1, on_status=observer)
+    next_read.assert_not_called()
+    close.assert_called_once()
+    observer.assert_not_called()
+    assert len(session.calls) == 1
 
 
 @pytest.mark.parametrize("failure", ["http", "transport"])

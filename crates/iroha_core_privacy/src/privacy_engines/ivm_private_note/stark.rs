@@ -540,9 +540,12 @@ const COPY_WIDTH: usize = PRIVATE_NOTE_COPY_WIDTH_V1;
 const DISTINCT_RIGHT_BITS_OFFSET: usize = SCRATCH_VM_DIFFERENCE_BITS_OFFSET;
 const VM_DIFFERENCE_BITS_OFFSET: usize = SCRATCH_VM_DIFFERENCE_BITS_OFFSET;
 include!("../shared_note_profile_constraints.rs");
+// APX1 appends two equations to this row. Leave space before writing any
+// private residues so extending the row never reallocates live witness data.
+// The private-note relation still emits exactly its declared constraint count.
 define_note_profile_constraint_residues_v1!(
     private_note_shared_constraint_residues_v1,
-    PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1
+    PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1 + 2
 );
 
 fn private_note_profile_constraint_residues_inner_v1(
