@@ -223,6 +223,10 @@ impl fmt::Display for SignerRoleV1 {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "sorafs_manifest::signer::protocol::SignerPurposeBindingV1")]
 #[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a signed purpose binding lives briefly during one signature check"
+)]
 pub enum SignerPurposeBindingV1 {
     /// The four ordinary native transaction roles and foundational promotion
     /// carry their authority in the signed payload or public key itself.
@@ -986,7 +990,11 @@ mod musubi_purpose_tests {
         // The same variant order as `SignerPurposeBindingV1`: the Musubi variant is the twelfth,
         // and each controller follows its account.
         #[derive(Encode)]
-        #[allow(dead_code)]
+        #[allow(
+            dead_code,
+            clippy::large_enum_variant,
+            reason = "mirrors SignerPurposeBindingV1 variant for variant"
+        )]
         enum ExpectedLayout {
             NativeOrPromotion,
             ReleaseManifest,

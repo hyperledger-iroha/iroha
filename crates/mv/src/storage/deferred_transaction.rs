@@ -170,7 +170,13 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
         advance_unopened(&mut parent.failed, &mut parent.applied_transactions);
     }
 
+    // The always-inlined `apply` passes only the pointer; the large journal
+    // moves out of its allocation in this cold function.
     #[inline(never)]
+    #[allow(
+        clippy::boxed_local,
+        reason = "keeps the large journal move out of the inlined caller"
+    )]
     fn apply_initialized(journal: Box<Transaction<'_, K, V>>) {
         journal.apply();
     }
