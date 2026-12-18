@@ -866,6 +866,10 @@ fn authenticated_opening(
     })
 }
 
+#[allow(
+    clippy::suspicious_operation_groupings,
+    reason = "the board is sealed at the credential list's anchor; anchors have no sealed time"
+)]
 fn check_open_board(
     board: &ParliamentBallotBoardRecordV1,
     voter: BallotBodyContextV1,
