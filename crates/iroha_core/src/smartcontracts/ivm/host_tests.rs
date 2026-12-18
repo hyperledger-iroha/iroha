@@ -83,6 +83,7 @@ fn test_state_value_gas(path: &impl AsRef<str>, value_len: usize) -> u64 {
 }
 include!("host/core_codec_and_contract_tests.rs");
 include!("host/native_event_tests.rs");
+include!("host/point_state_tests.rs");
 
 #[test]
 fn remote_spend_asset_scope_respects_registered_balance_policy() {
