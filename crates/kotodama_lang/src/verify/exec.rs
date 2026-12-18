@@ -249,6 +249,12 @@ pub(super) struct Machine<'p> {
     list_poppers: BTreeSet<String>,
     /// Proved specifications of the seiyaku this one calls.
     pub(super) callees: Vec<super::CalleeSpecification>,
+    /// Check public methods at arbitrary points in a queued transaction.
+    pub(super) queued_ledger: bool,
+    /// A positive universal assumption includes facts scoped to its binder.
+    pub(super) has_quantified_reads: bool,
+    /// Retry a summary chain with admitted reads at the intermediate state.
+    pub(super) project_reads: bool,
 }
 
 pub(super) type Outcomes = Vec<(State, Value)>;
@@ -298,6 +304,9 @@ impl<'p> Machine<'p> {
                 intrinsic == CompilerIntrinsic::ListPop
             }),
             callees: Vec::new(),
+            queued_ledger: false,
+            has_quantified_reads: false,
+            project_reads: false,
         }
     }
 
@@ -423,7 +432,12 @@ impl<'p> Machine<'p> {
         } else {
             // A private summary must hold after any caller prefix. Its `old` ledger
             // includes queued effects. Executable reads still use self.observed.
-            let ledger = if function.modifiers.kind == FunctionKind::Private {
+            let queued = self.queued_ledger
+                && matches!(
+                    function.modifiers.kind,
+                    FunctionKind::Kotoage | FunctionKind::View
+                );
+            let ledger = if function.modifiers.kind == FunctionKind::Private || queued {
                 Ledger::unrestricted
             } else {
                 Ledger::arbitrary
@@ -639,6 +653,7 @@ impl<'p> Machine<'p> {
     ) -> Modelled<FormulaId> {
         let entry = self.entry.clone().unwrap_or_else(|| state.clone());
         let mut context = SpecContext::new(state, &entry, result);
+        context.assuming(&clause.condition);
         let value = self.spec(&clause.condition, &mut context)?;
         let formula = value.boolean()?;
         let facts = context.into_facts();
@@ -2567,6 +2582,7 @@ impl<'p> Machine<'p> {
         self.fresh.abstracted_since(mark);
         for clause in &function.spec.ensures {
             let mut context = SpecContext::new(&state, &before, Some(&value));
+            context.assuming(&clause.condition);
             let formula = self.spec(&clause.condition, &mut context)?.boolean()?;
             let mut parts = context.into_facts();
             parts.push(formula);
