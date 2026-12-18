@@ -97,14 +97,14 @@ impl Aspect {
         &mut self,
         machine: &mut Machine<'_>,
         path: &[FormulaId],
-        indexed: Option<&clauses::Failures<'_>>,
-        i: usize,
+        // The failure index and the position of this check in it.
+        indexed: Option<(&clauses::Failures<'_>, usize)>,
         check: &Check,
         goal: FormulaId,
         note: String,
     ) {
         let failed = machine.arena.not(check.condition);
-        if let Some(index) = indexed {
+        if let Some((index, i)) = indexed {
             if goal == machine.arena.truth() {
                 self.push(Vec::new(), goal, note);
                 return;
@@ -615,8 +615,7 @@ fn conditional_fault(
             aspects.rejections.failure(
                 machine,
                 &faulted,
-                index.as_ref(),
-                i,
+                index.as_ref().map(|index| (index, i)),
                 expected,
                 goal,
                 format!("{}, source: {}", describe(check), describe(expected)),
@@ -674,8 +673,7 @@ fn faults_are_faults(
             aspects.rejections.failure(
                 machine,
                 path,
-                indexed.as_ref(),
-                i,
+                indexed.as_ref().map(|index| (index, i)),
                 check,
                 falsity,
                 format!("{note}, source: {}", describe(check)),
@@ -715,8 +713,7 @@ fn rejected(
         aspects.rejections.failure(
             machine,
             path,
-            indexed.as_ref(),
-            i,
+            indexed.as_ref().map(|index| (index, i)),
             check,
             goal,
             format!("instruction {at}, source: {}", describe(check)),

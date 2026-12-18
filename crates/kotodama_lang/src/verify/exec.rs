@@ -3121,33 +3121,6 @@ pub(super) fn project(value: Value, index: usize) -> Modelled<Value> {
     }
 }
 
-#[cfg(test)]
-mod chain_tests {
-    use super::{Arena, decide_path, decided};
-
-    #[test]
-    fn only_the_complete_positive_suffix_exposes_a_short_circuit_value() {
-        let mut arena = Arena::new();
-        let a = arena.bool_var("mark");
-        let b = arena.bool_var("index");
-        let c = arena.bool_var("recent");
-        let extra = arena.bool_var("earlier");
-        let ab = arena.implies(a, b);
-        let guard = arena.and(vec![ab, a]);
-        let rule = arena.implies(guard, c);
-        let whole = arena.and(vec![extra, rule, guard]);
-        let partial = arena.and(vec![extra, rule, a]);
-        let wrong = arena.and(vec![rule, extra, ab]);
-        let denied = arena.not(whole);
-        assert_eq!(decide_path(&arena, &[whole], c, true), Some(true));
-        assert_eq!(decide_path(&arena, &[whole], b, true), Some(true));
-        assert_eq!(decided(&arena, &[whole], c), None);
-        for fact in [partial, wrong, denied] {
-            assert_eq!(decide_path(&arena, &[fact], c, true), None);
-        }
-    }
-}
-
 /// Nonnegative integer upper bound by structural induction. Accept
 /// nonnegative literals, a conditional and a conditional plus one. Cache
 /// both arms of shared subexpressions and reject overly deep expressions.
@@ -3183,4 +3156,31 @@ pub(super) fn upper_len(arena: &Arena, len: &Poly) -> Option<usize> {
         k.checked_add(inc)
     }
     high(arena, len, &mut BTreeMap::new(), 0)
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::{Arena, decide_path, decided};
+
+    #[test]
+    fn only_the_complete_positive_suffix_exposes_a_short_circuit_value() {
+        let mut arena = Arena::new();
+        let a = arena.bool_var("mark");
+        let b = arena.bool_var("index");
+        let c = arena.bool_var("recent");
+        let extra = arena.bool_var("earlier");
+        let ab = arena.implies(a, b);
+        let guard = arena.and(vec![ab, a]);
+        let rule = arena.implies(guard, c);
+        let whole = arena.and(vec![extra, rule, guard]);
+        let partial = arena.and(vec![extra, rule, a]);
+        let wrong = arena.and(vec![rule, extra, ab]);
+        let denied = arena.not(whole);
+        assert_eq!(decide_path(&arena, &[whole], c, true), Some(true));
+        assert_eq!(decide_path(&arena, &[whole], b, true), Some(true));
+        assert_eq!(decided(&arena, &[whole], c), None);
+        for fact in [partial, wrong, denied] {
+            assert_eq!(decide_path(&arena, &[fact], c, true), None);
+        }
+    }
 }
