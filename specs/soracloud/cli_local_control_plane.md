@@ -647,8 +647,19 @@ limits including bounded QEMU overhead. Its launch barrier verifies a private
 token and exact procfs/cgroup membership before exec. Startup, QMP, bridge,
 shutdown, and cleanup all use bounded deadlines.
 
-To qualify a deployment, prepare verified native-ISA Debian guest assets and
-run the ignored privileged smoke on the target Linux/KVM host:
+The portable smoke checks guest preparation, root disk custody and reuse of
+lease disks. It then requests the ignored guest boot and HTTP health test.
+All four tests live in `irohad_lib`. The runner requires a passing result
+for each exact test name.
+
+**Guest boot remains blocked.** The Rust test harness cannot arm the
+first-instruction self-exec dispatcher required by the Linux supervisor.
+Only the root-custodied stock `iroha3d` or `iroha3d_taira` can do that.
+The full profile must stay unsuccessful until a stock daemon demonstrates
+the guest boot, health response, resource limits and worker shutdown.
+For a separate diagnostic on an existing disposable four-validator Taira
+devnet, `python3 scripts/taira_devnet.py check` revalidates the retained
+restart record and current routed guest identities.
 
 Preparation requires Python and e2fsprogs. The preparer checks Debian's HTTPS
 `SHA512SUMS` against the repository pin for the selected architecture and
@@ -710,22 +721,44 @@ Inrou V1 accepts only `Isolated` networking. `Open` and `Allowlist` are
 rejected until kernel-owned counters can meter every guest byte; no unmetered
 QEMU `guestfwd` path is built.
 
-Focused validation includes:
+### Readiness checks
 
-- `inrou_v1_backend_and_capacity_are_unconditional_runtime_facts`
+`scripts/ci/run_soracloud_production_readiness.sh --profile focused`
+requires a passing test for every requested filter in every selected
+Cargo target. A missing or wholly ignored selection fails the gate.
+The runner builds `sorafs-node` from the locked workspace, takes its exact
+executable path from Cargo and explicitly runs the CLI preseed interoperability
+test against it. The full and load profiles require real network startup
+for their four-peer tests. A sandbox socket restriction fails those tests.
+Local runs build the locked `iroha3d` and `iroha` programs and use the
+paths Cargo reported. If release inputs are present, the network resolver
+authenticates the selected programs and rejects incomplete release inputs.
+On non-Linux systems the full profile records guest boot as blocked before
+requesting any guest downloads.
+
+The focused worker checks include the following regressions.
+
+- `inrou_v1_hosted_capacity_is_an_unconditional_runtime_fact`
 - `inrou_failed_preflight_fences_still_assigned_host_and_submits_withdrawal`
 - `inrou_lease_storage_refuses_to_shadow_revision_private_disks`
 - `ensure_inrou_portable_lease_disks_create_reusable_raw_images`
 - `hosted_http_readiness_requires_guest_health_even_with_a_live_listener`
 - `inrou_bridge_caps_unconfirmed_egress_across_restart_until_commit`
 - `durable_inrou_egress_restart_finalizes_a_replaced_revision_with_its_last_precharge`
+- `build_inrou_user_data_never_formats_existing_portable_block_mounts`
+- `ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy`
+
+Linux additionally runs the following isolation checks. Other hosts report
+this step as skipped. Native Linux/AArch64 KVM qualification and a live
+four-replica canary require separate evidence.
+
+- `inrou_stock_self_exec_custody_predicate_is_exact`
+- `inrou_external_test_wrapper_cannot_arm_stock_self_exec`
 - `bubblewrap_surface_unshares_every_mandatory_namespace`
 - `private_network_table_accepts_only_loopback`
-- `launch_barrier_blocks_exec_and_rejects_cgroup_drift`
+- `launch_barrier_refuses_release_before_child_spawn`
+- `anonymous_launch_barrier_requires_exact_gate_and_ack_tokens`
 - `inrou_owner_firewall_setup_drains_preexisting_public_connections`
-- `build_inrou_user_data_never_formats_existing_portable_block_mounts`
-- `ensure_inrou_portable_lease_disks_create_reusable_raw_images`
-- `ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy`
 
 ## Hosted-Service Workflow
 

@@ -173,6 +173,7 @@ import {
 import {
   isExactJsonMediaType,
   JSON_RESPONSE_MAX_BYTES,
+  matchesFetchContentLength,
   maybeBoundedJsonResponse, maybeJsonResponse,
   PIPELINE_FASTPQ_RECOVERY_JSON_MAX_BYTES,
   PIPELINE_RECOVERY_JSON_MAX_BYTES,
@@ -2455,7 +2456,7 @@ export class ToriiClient {
     }
     const response = await this._request("POST", "/v1/fees/quote", {
       headers: JSON_REQUEST_HEADERS,
-      body: JSON.stringify({ payload, authority_witness: authorityWitness }),
+      body: encodeFeeQuoteRequest(payload, payloadOrDraft?.payloadJson, authorityWitness),
       signal,
       canonicalAuth,
     });
@@ -2470,7 +2471,7 @@ export class ToriiClient {
       "fee quote response",
       { signal, plainObjects: true },
     );
-    return validateFeeQuoteForDraft(payload, body, "fee quote response");
+    return validateFeeQuoteForSelection(draft, body, "fee quote response");
   }
 
   /**
@@ -5315,7 +5316,7 @@ export class ToriiClient {
       requireDirectResponse(response, resolveBaseRelativeUrl(this._baseUrl, path), "transaction batch response");
       status = responseStatusWithoutUserGetter(response);
       if (status !== 202 && status !== 207 &&
-          ((status >= 200 && status < 300) || this._getHeader(response, "x-iroha-transactions-accepted") !== null)) {
+          (status < 300 || status >= 600 || this._getHeader(response, "x-iroha-transactions-accepted") !== null)) {
         rejectType("unexpected transaction batch acknowledgement status");
       }
     } catch (cause) {
@@ -7692,16 +7693,12 @@ export class ToriiClient {
       );
       rejectType(`${context} must use the application/x-norito media type`);
     }
-    const declaredLength = this._getHeader(response, "content-length");
     const { bytes } = await this._readBoundedResponseBytes(
       response,
       AUTHENTICATED_BLOCK_PROOFS_MAX_BLOCK_WIRE_BYTES_V1,
       context,
       { signal },
     );
-    if (declaredLength !== null && Number(declaredLength) !== bytes.byteLength) {
-      rejectType(`${context} Content-Length does not match the response body`);
-    }
     if (bytes.byteLength === 0) {
       rejectType(`${context} must not be empty`);
     }
@@ -10411,8 +10408,10 @@ export class ToriiClient {
       rejectResponse(bodyReadAbortError(signal, context));
     }
     let contentLength;
+    let contentEncoding;
     try {
       contentLength = this.#getHeader(response, "content-length");
+      if (contentLength !== null) contentEncoding = this.#getHeader(response, "content-encoding");
     } catch (error) {
       rejectResponse(error);
     }
@@ -10593,7 +10592,7 @@ export class ToriiClient {
     if (signalIsAborted(signal)) {
       rejectResponse(bodyReadAbortError(signal, context));
     }
-    if (contentLength !== null && Number(contentLength) !== byteLength) {
+    if (contentLength !== null && !matchesFetchContentLength(Number(contentLength), byteLength, contentEncoding)) {
       rejectResponse(new TypeError(`${context} Content-Length does not match its body`));
     }
     return { bytes, body };
@@ -20596,6 +20595,40 @@ function normalizeFeePaymentIntentResponse(intent, context) {
   return normalizeFeePaymentIntentValue(intent, context);
 }
 
+// Native drafts expose a convenience view that can round large JSON integers.
+// Compare it with the exact source without converting the source back to Number
+// on the wire. Direct data space instructions can already carry bigint values.
+function matchesFeeQuoteView(view, exact) {
+  if (view === exact) return true;
+  if (typeof exact === "bigint") return view === Number(exact);
+  if (arrayIsArray(exact)) {
+    return arrayIsArray(view) && view.length === exact.length &&
+      exact.every((value, index) => matchesFeeQuoteView(view[index], value));
+  }
+  if (!isPlainObject(exact) || !isPlainObject(view)) return false;
+  const keys = Object.keys(exact);
+  return keys.length === Object.keys(view).length && keys.every((key) =>
+    objectHasOwn(view, key) && matchesFeeQuoteView(view[key], exact[key]));
+}
+
+function encodeFeeQuoteRequest(payload, payloadJson, witness) {
+  if (payloadJson === undefined) {
+    return JSON.stringify({ payload, authority_witness: witness }, (_key, value) =>
+      typeof value === "bigint" ? JSON.rawJSON(value.toString()) : value);
+  }
+  const context = "quoteFees payloadJson";
+  if (typeof payloadJson !== "string") rejectType(`${context} must be a string`);
+  // Require a single payload before embedding the exact native JSON next to
+  // the witness. The strict parser rejects duplicate keys at every depth.
+  const envelope = parseStrictLosslessJson(`{"payload":${payloadJson}}`, context, {
+    floatingPointPaths: [["payload"]],
+  });
+  if (Object.keys(envelope).length !== 1 || !matchesFeeQuoteView(payload, envelope.payload)) {
+    rejectType(`${context} does not match the draft payload`);
+  }
+  return `{"payload":${payloadJson},"authority_witness":${JSON.stringify(witness)}}`;
+}
+
 function normalizeFeeQuoteDraft(payload, context) {
   const record = ensureRecord(payload, context);
   const authority = ensureCanonicalAccountId(
@@ -20831,6 +20864,10 @@ function validateFeeQuoteForDraft(
 ) {
   const candidate = payloadOrDraft?.payload ?? payloadOrDraft;
   const draft = normalizeFeeQuoteDraft(candidate, "fee quote draft payload");
+  return validateFeeQuoteForSelection(draft, quote, context);
+}
+
+function validateFeeQuoteForSelection(draft, quote, context) {
   const record = requireExactFeeQuoteObject(
     quote,
     FEE_QUOTE_RESPONSE_KEYS,

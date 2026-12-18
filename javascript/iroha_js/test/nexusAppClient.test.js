@@ -2429,7 +2429,8 @@ test("NexusAppClient enforces abort and timeout around injected waiters", async 
       async submitTransaction() {
         return { hashHex: fixtureSignedTransactionHashHex };
       },
-      waitForTransactionStatus() {
+      waitForTransactionStatus(_hashHex, { signal }) {
+        signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
         waiterStarted();
         return new Promise(() => {});
       },
@@ -2450,6 +2451,7 @@ test("NexusAppClient enforces abort and timeout around injected waiters", async 
     return true;
   });
 
+  let waiterSignal;
   const timed = new NexusAppClient({
     chainDiscriminant: fixtureChainDiscriminant,
     signingPublicKey: fixturePublicKey,
@@ -2465,7 +2467,8 @@ test("NexusAppClient enforces abort and timeout around injected waiters", async 
       async submitTransaction() {
         return { hashHex: fixtureSignedTransactionHashHex };
       },
-      waitForTransactionStatus() {
+      waitForTransactionStatus(_hashHex, { signal }) {
+        waiterSignal = signal;
         return new Promise(() => {});
       },
     },
@@ -2478,6 +2481,8 @@ test("NexusAppClient enforces abort and timeout around injected waiters", async 
     (error) => {
       assert.ok(error instanceof NexusAppError);
       assert.equal(error.code, "status_wait_timeout");
+      assert.equal(waiterSignal?.aborted, true);
+      assert.equal(waiterSignal.reason, error.cause);
       assert.equal(error.submissionState, "submitted");
       assert.equal(error.signedTransactionHashHex, fixtureSignedTransactionHashHex);
       return true;

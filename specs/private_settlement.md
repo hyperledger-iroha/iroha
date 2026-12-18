@@ -1075,13 +1075,22 @@ owner-private `.inventory-size` frame fixes the number of numbered slots in
 `.inventory`. A new store publishes size zero before creating that directory.
 At peak occupancy there are at most 4,096 slots. Freed slots are reused.
 
-To grow the inventory, the writer publishes one vacant slot and then its new
-size. To create a certified record it publishes the slot's creation intent,
-the record, and finally the held digest, in that order. Each publication uses
-the same fsynced staging and rename as the record. Ordinary nonterminal phase changes
-replace only the record. A terminal transition persists its evidence in the
-record, then vacates the slot before releasing in-memory reservations. Retention
-pruning can subsequently unlink that terminal record.
+To grow the inventory, the writer publishes one vacant slot and then the new
+inventory size. To create a certified record, it publishes the slot's creation
+intent, the record and finally the held digest. Each publication uses the same
+staging, sync and rename sequence.
+
+The writer signs or acknowledges a transition only after
+`iroha_fs::durable_commit` makes the whole transition durable. On Apple
+platforms, write barriers order the publications and one full drive flush
+completes the transition. A power failure can leave a prefix of the transition,
+just as a crash between syncs can on other platforms. A failed final flush
+poisons the store until restart.
+
+Ordinary nonterminal phase changes replace only the record. A terminal
+transition writes its evidence to the record, then vacates the slot before
+releasing in-memory reservations. Retention pruning can subsequently unlink
+that terminal record.
 
 Each priced leg uses the same allocator for its payment and a separate slot
 for its staged result, including the registration marker. Each intent pins the
@@ -1090,7 +1099,7 @@ leg, the record kind and both permitted states of that record.
 On restart the store checks every allocated slot, including vacant slots.
 It can discard one excess vacant slot from interrupted growth, resolve a
 creation intent from the absence or presence of its validated initial record,
-vacate a held slot whose exact record is durably terminal, resolve a priced
+vacate a held slot whose exact record is durably terminal, or resolve a priced
 record change from its validated old or new state. A missing held
 record, an unaccounted nonterminal record, or a missing or malformed inventory
 in a populated store returns `Corrupt`. A successful scan reconstructs

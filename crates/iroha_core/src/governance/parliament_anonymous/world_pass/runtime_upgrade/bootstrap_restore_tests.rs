@@ -362,26 +362,28 @@ fn assert_selection(world: &impl WorldReadOnly, expected: Option<&str>) {
 fn check_governed_activation(module: &str) {
     use crate::runtime::{attestation, change_set};
     use iroha_data_model::isi::runtime_upgrade::AttestRuntimeSupportV1;
-    use iroha_model_base::peer::PeerId;
 
     let (original, at, attempt, change) = scheduled_addition(module);
     let target = change.id().unwrap();
-    let validators = change_set::test_support::release_signers(4);
-    let committee: Vec<_> = validators
-        .iter()
-        .map(|key| key.public_key().clone())
-        .collect();
     let height = change.effective_height;
+    let support_height = height.checked_sub(1).expect("height before activation");
+    assert!(support_height > at.height);
     // Two independent restores of the very same G3 approval. A consensus quorum cannot
     // substitute for the missing fourth release statement.
     for count in [3, 4] {
         let branch = state(roundtrip(&original, at.height));
-        let mut topology = branch.commit_topology.block();
-        topology.clear();
-        topology.extend(committee.iter().cloned().map(PeerId::new));
-        topology.commit();
+        // The signed genesis fixture's ready slots cover both the support block
+        // and the following activation boundary. Neither reads commit topology.
+        let validators =
+            change_set::test_support::install_support_committee(&branch, support_height);
         let (statements, activation_ms) = {
             let world = branch.world.view();
+            let committee = attestation::support_committee(&world, support_height).unwrap();
+            assert_eq!(committee.len(), 4);
+            assert_eq!(
+                attestation::support_committee(&world, height).unwrap(),
+                committee
+            );
             let record = world.runtime_change_sets.get(&target).unwrap();
             assert_eq!(record.change_set, change);
             assert_eq!(record.status, ChangeSetStatusV1::Scheduled);
@@ -407,7 +409,7 @@ fn check_governed_activation(module: &str) {
                 .collect();
             (statements, activation_ms)
         };
-        let mut block = branch.block(header(at.height + 1, at.timestamp_ms + 1));
+        let mut block = branch.block(header(support_height, at.timestamp_ms + 1));
         let mut tx = block.transaction();
         for attestation in statements {
             AttestRuntimeSupportV1 { attestation }

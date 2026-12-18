@@ -15,7 +15,6 @@ import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.Executor
-import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -138,12 +137,16 @@ class HttpClientTransport private constructor(
     private var closed = false
     private val pendingPolls = LinkedHashSet<CompletableFuture<Map<String, Any>>>()
     private val pendingFeeQuotes = LinkedHashSet<CompletableFuture<*>>()
-    private val lazyScheduler = lazy {
+    // Status and fee quote retries can block in a signer, executor or observer.
+    // Never run those callbacks on the thread that expires the waits.
+    private val deadlines = clientScheduler("iroha-http-deadline")
+    private val retries = clientScheduler("iroha-http-retry")
+
+    private fun clientScheduler(name: String) = lazy {
         ScheduledThreadPoolExecutor(1) { r ->
-            Thread(r, "iroha-http-pipeline-poll").apply { isDaemon = true }
+            Thread(r, name).apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
     }
-    private val scheduler: ScheduledExecutorService by lazyScheduler
 
     override fun submitTransaction(transaction: SignedTransaction): CompletableFuture<ClientResponse> {
         val hashHex = SignedTransactionHasher.hashHex(transaction)
@@ -319,7 +322,7 @@ class HttpClientTransport private constructor(
             }
             pendingPolls.add(future)
             poll.remainingNanos()?.let { remaining ->
-                poll.deadline = scheduler.schedule(poll::timeout, remaining, TimeUnit.NANOSECONDS)
+                poll.deadline = deadlines.value.schedule(poll::timeout, remaining, TimeUnit.NANOSECONDS)
             }
         }
         future.whenComplete { _, _ ->
@@ -563,13 +566,15 @@ class HttpClientTransport private constructor(
         val polls = synchronized(lifecycleLock) {
             if (closed) return
             closed = true
-            if (lazyScheduler.isInitialized()) scheduler.shutdownNow()
             (pendingPolls.toList() + pendingFeeQuotes.toList()).also {
                 pendingPolls.clear()
                 pendingFeeQuotes.clear()
             }
         }
+        // Settle callers before interrupting any blocked retry on the client worker.
         polls.forEach { it.cancel(false) }
+        if (retries.isInitialized()) retries.value.shutdownNow()
+        if (deadlines.isInitialized()) deadlines.value.shutdownNow()
         executor.close()
     }
     fun newNoritoRpcClient(): NoritoRpcClient = config.toNoritoRpcClient(executor)
@@ -653,18 +658,20 @@ class HttpClientTransport private constructor(
      * Create the anonymous SORA Parliament family client
      * (`specs/parliament_private_ballot_design.md` sections 6 and 12.3).
      *
-     * It borrows this client's executor, base URI, timeout and local-HTTP opt-in. The configured
-     * default headers apply to its two public reads only: a ballot submission carries none of
-     * them, no canonical authentication and no observer or telemetry callback.
+     * It uses this client's base URI, timeout and local-HTTP opt-in. All three requests
+     * omit configured headers, canonical authentication and observer callbacks. Supply a
+     * dedicated [ballotExecutor] without account connections, cookies or telemetry.
+     * The caller owns that executor. Reusing the account executor is rejected.
      */
-    fun newAnonymousBallotToriiClientV1(): AnonymousBallotToriiClientV1 =
-        AnonymousBallotToriiClientV1.builder()
-            .executor(executor)
+    fun newAnonymousBallotToriiClientV1(ballotExecutor: HttpTransportExecutor): AnonymousBallotToriiClientV1 {
+        executor.requireSeparateExecutor(ballotExecutor)
+        return AnonymousBallotToriiClientV1.builder()
+            .executor(ballotExecutor)
             .baseUri(config.baseUri())
             .setAllowLocalDevelopmentHttp(config.allowLocalDevelopmentHttp())
             .timeout(config.requestTimeout())
-            .defaultHeaders(config.defaultHeaders())
             .build()
+    }
 
     fun sorafsGatewayClient(): SorafsGatewayClient = sorafsGatewayClient
     fun sorafsGatewayFetch(request: GatewayFetchRequest): CompletableFuture<ClientResponse> = sorafsGatewayClient.fetch(request)
@@ -1808,7 +1815,7 @@ class HttpClientTransport private constructor(
         )
         val operation = synchronized(lifecycleLock) {
             check(!closed) { "HTTP client is closed" }
-            FeeQuoteRetryV1(scheduler, config.requestTimeout(), !canonicalAuth.hasExplicitFreshness,
+            FeeQuoteRetryV1(deadlines.value, retries.value, config.requestTimeout(), !canonicalAuth.hasExplicitFreshness,
                 request = { buildVpnRequest("POST", "/v1/fees/quote", body, canonicalAuth, FEE_QUOTE_RESPONSE_MAX_BYTES) },
                 beforeDispatch = ::notifyRequest,
                 execute = executor::execute,
@@ -2123,58 +2130,24 @@ class HttpClientTransport private constructor(
                         it.completeExceptionally(error)
                     }
                 }
-                val statusCode = response.statusCode
-                val rejectCode = extractRejectCode(response)
-                val responseBody = HttpErrorMessageExtractor.extractMessage(response.body)
-                val inconsistentAcceptance = statusCode == 202 &&
-                    (rejectCode != null || !response.matchesExternalTransaction(hashHex, request.uri))
-                if (submissionOutcomeIsAmbiguous(statusCode) || inconsistentAcceptance) {
-                    val error = AmbiguousTransactionSubmissionException(
-                        hashHex,
-                        statusCode,
-                        rejectCode,
-                        responseBody,
-                        if (inconsistentAcceptance) {
-                            IllegalStateException("Torii acknowledgement does not confirm the signed transaction")
-                        } else null,
-                    )
-                    notifyFailure(request, error)
-                    return@handle CompletableFuture<ClientResponse>().also {
-                        it.completeExceptionally(error)
-                    }
-                }
-                if (statusCode != 202) {
-                    val error = TransactionSubmissionHttpException.from(
-                        hashHex,
-                        statusCode,
-                        rejectCode,
-                        response.body,
-                    )
+                val error = response.externalTransactionFailure(hashHex, request.uri)
+                if (error != null) {
                     notifyFailure(request, error)
                     return@handle CompletableFuture<ClientResponse>().also {
                         it.completeExceptionally(error)
                     }
                 }
                 val clientResponse = ClientResponse(
-                    statusCode,
+                    response.statusCode,
                     response.body,
                     response.message,
                     hashHex,
-                    rejectCode,
                 )
                 notifyResponse(request, clientResponse)
                 CompletableFuture.completedFuture(clientResponse)
             }.thenCompose { it }
         }
     }
-
-    private fun submissionOutcomeIsAmbiguous(statusCode: Int): Boolean =
-        statusCode in 300..399 ||
-            statusCode == 408 ||
-            statusCode == 409 ||
-            statusCode == 425 ||
-            statusCode == 429 ||
-            statusCode >= 500
 
     private fun emitDeviceProfileTelemetry() {
         if (!config.telemetryOptions().enabled || !deviceProfileEmitted.compareAndSet(false, true)) return
@@ -2236,53 +2209,34 @@ class HttpClientTransport private constructor(
         }
     }
 
-    /**
-     * Poll until a terminal status. Synchronously completed requests (and zero intervals) loop here
-     * instead of recursing, so long waits cannot overflow the stack; positive intervals hop to the
-     * scheduler thread.
-     */
+    /** Handle one read. Even a completed response with zero delay queues its retry on the scheduler. */
     private fun pollPipelineStatus(poll: PipelinePoll) {
-        val future = poll.result
-        while (!poll.ended()) {
-            val request = try {
-                ToriiRequestBuilder.buildStatusRequest(
-                    config.baseUri(),
-                    poll.hashHex,
-                    config.requestTimeout(),
-                    config.defaultHeaders(),
-                    config.allowLocalDevelopmentHttp(),
-                ).also(::notifyRequest)
-            } catch (error: Throwable) {
-                // A scheduled request observer can throw a checked exception. Settle
-                // the public wait even when the caller has disabled its deadline.
-                if (!poll.ended()) future.completeExceptionally(error)
-                return
-            }
-            if (poll.ended()) return
-            val responseFuture = executor.execute(request)
-            if (!responseFuture.isDone) {
-                poll.active = responseFuture
-                // A timeout or cancellation may have raced with executor admission.
-                if (poll.ended()) {
-                    responseFuture.cancel(false)
-                    return
-                }
-                responseFuture.whenComplete { response, throwable ->
-                    poll.active = null
-                    if (observePipelineStatus(poll, request, response, throwable)) scheduleNextPoll(poll)
-                }
-                return
-            }
-            val outcome: Pair<TransportResponse?, Throwable?> = try {
-                responseFuture.join() to null
-            } catch (error: Throwable) {
-                null to error
-            }
-            if (!observePipelineStatus(poll, request, outcome.first, outcome.second)) return
-            if (poll.options.intervalMillis > 0L) {
-                scheduleNextPoll(poll)
-                return
-            }
+        if (poll.ended()) return
+        val request = try {
+            ToriiRequestBuilder.buildStatusRequest(
+                config.baseUri(),
+                poll.hashHex,
+                config.requestTimeout(),
+                config.defaultHeaders(),
+                config.allowLocalDevelopmentHttp(),
+            ).also(::notifyRequest)
+        } catch (error: Throwable) {
+            // A scheduled request observer can throw a checked exception. Settle
+            // the public wait even when the caller has disabled its deadline.
+            if (!poll.ended()) poll.result.completeExceptionally(error)
+            return
+        }
+        if (poll.ended()) return
+        val responseFuture = executor.execute(request)
+        poll.active = responseFuture
+        // A timeout or cancellation may have raced with executor admission.
+        if (poll.ended()) {
+            responseFuture.cancel(false)
+            return
+        }
+        responseFuture.whenComplete { response, throwable ->
+            poll.active = null
+            if (observePipelineStatus(poll, request, response, throwable)) scheduleNextPoll(poll)
         }
     }
 
@@ -2343,8 +2297,7 @@ class HttpClientTransport private constructor(
             if (configuredMaxAttempts != null && nextAttempts >= configuredMaxAttempts) { future.completeExceptionally(TransactionTimeoutException("Transaction $hashHex did not reach a terminal status after $nextAttempts attempts", hashHex, nextAttempts, payload)); return false }
             return true
         } catch (e: Throwable) {
-            // Scheduled callbacks share the deadline thread. Check the clock
-            // before publishing their errors even if the timer has yet to run.
+            // Check the clock before publishing an error even if the timer has yet to run.
             if (!poll.ended()) future.completeExceptionally(e)
             return false
         }
@@ -2352,16 +2305,11 @@ class HttpClientTransport private constructor(
 
     private fun scheduleNextPoll(poll: PipelinePoll) {
         if (poll.ended()) return
-        val interval = poll.options.intervalMillis
-        if (interval <= 0L) {
-            pollPipelineStatus(poll)
-            return
-        }
         synchronized(lifecycleLock) {
             if (closed || poll.result.isDone) return
-            poll.waiting = scheduler.schedule(
+            poll.waiting = retries.value.schedule(
                 { pollPipelineStatus(poll) },
-                interval,
+                poll.options.intervalMillis,
                 TimeUnit.MILLISECONDS,
             )
         }
@@ -3943,9 +3891,30 @@ private fun TransportResponse.matchesTransactionRequestUri(requestUri: URI): Boo
     return finalUri == null || finalUri == requestUri || finalUri == requestUri.toHttpUrlOrNull()?.toUri()
 }
 
-/** Bind the acknowledgement to the submitted intent and any reported network destination. */
-internal fun TransportResponse.matchesExternalTransaction(hashHex: String, submissionUri: URI): Boolean =
-    matchesTransactionRequestUri(submissionUri) &&
-        headers["x-iroha-entrypoint-hash"]?.singleOrNull() == hashHex &&
-        headers["x-iroha-signed-transaction-hash"]?.singleOrNull() == hashHex &&
-        !headers.containsKey("x-iroha-reject-code")
+/** Classify the reply to a single signed dispatch before publishing an admission outcome. */
+internal fun TransportResponse.externalTransactionFailure(
+    hashHex: String,
+    submissionUri: URI,
+): RuntimeException? {
+    val bytes = body
+    val rejectCode = HttpErrorMessageExtractor.extractRejectCode(headers, "x-iroha-reject-code", bytes)
+    val conflict = when {
+        !matchesTransactionRequestUri(submissionUri) ->
+            IllegalStateException("Torii submission response must come from the requested URI without redirects")
+        statusCode == 202 && (
+            rejectCode != null || headers.containsKey("x-iroha-reject-code") ||
+                headers["x-iroha-entrypoint-hash"]?.singleOrNull() != hashHex ||
+                headers["x-iroha-signed-transaction-hash"]?.singleOrNull() != hashHex
+            ) -> IllegalStateException("Torii acknowledgement does not confirm the signed transaction")
+        else -> null
+    }
+    return when {
+        conflict != null || statusCode !in 200..499 || statusCode in 300..399 ||
+            statusCode == 408 || statusCode == 409 || statusCode == 425 || statusCode == 429 ->
+            AmbiguousTransactionSubmissionException(
+                hashHex, statusCode, rejectCode, HttpErrorMessageExtractor.extractMessage(bytes), conflict,
+            )
+        statusCode != 202 -> TransactionSubmissionHttpException.from(hashHex, statusCode, rejectCode, bytes)
+        else -> null
+    }
+}

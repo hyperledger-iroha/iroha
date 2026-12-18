@@ -2051,8 +2051,13 @@ activatable only after the fourth.
   stored under its own scope and whose body instance, roster root and
   registration mapping must be the ones its attempt and the stored credentials
   give. Each credential must name the sole instruction of an input executed
-  between its election's draw and its close, at or below the cut's height. A
-  credential or board that belongs to no attempt, or any row of a selection
+  between its election's draw and its close, at or below the cut's height.
+  Across the whole cut, each such (height, Network input index) pair must be
+  distinct and the index must fit the `u32` output lookup. History replay
+  authenticates the signed original and its successful outcome. The restored
+  due index must match the tables and contain at most 16 nonterminal attempts,
+  the V1 ceiling across admission policies. A credential or board that belongs
+  to no attempt, or any row of a selection
   that does not install the family, is refused. Restore checks the current cut
   and its predecessor; a seal or board the node cannot rebuild defers the
   restore instead of refusing the tables.
@@ -2358,7 +2363,11 @@ network has activated the family, and binding production use stays disabled
     The disposable four-validator harness must obtain a genuine approval
     before testing the stored runtime proposal, mined ballots, rejection
     controls, finality, restart and replay. It cannot borrow a deployment's
-    bootstrap certificate.
+    bootstrap certificate. The positive fixture's eight-block native epoch
+    also requires a real beacon session and provisioned signers before the
+    first boundary. With no active session, publication stops at height seven.
+    The candidate-only admission control keeps the baseline epoch and changes
+    only the signed testing policy.
   - Node-local bounds (section 3.10): the partition's own budget is
     configured in `[queue.anonymous_ballots]` (resident ballots and their
     retained bytes, verifier concurrency, verification rate and burst over
@@ -2375,6 +2384,11 @@ network has activated the family, and binding production use stays disabled
     not subtracted from the block's ordinary input-count and wire limits, and
     an update of `gov.parliament_ballot` is not validated against
     outstanding capacity commitments.
+  - Each generation retains its candidate vector. The 8 MiB per-snapshot
+    limit alone cannot bound the complete Torii attempt projection to 16 MiB.
+    TODO: account for retained generations and reserve room for mandatory
+    transitions, including Confirmation, before admitting work. Enforcing a
+    new aggregate limit only at restore could make committed State unreadable.
   - A root whose family a change set retires while ballots are pending: the
     route follows the parent's selection, the pass the block's.
 
@@ -2424,7 +2438,20 @@ drafts are separate. A candidate certificate cannot authorize enactment.
   disclosure and proposal digest. It atomically records the choice in the
   credential directory and confirms the bytes read back before starting the
   native proof and stamp job. Cancellation discards the job result. A retry
-  recovers the same choice. A `202` reports peer handling.
+  recovers the same choice. A `202` reports peer handling. The operator driver
+  uses `--resume` to persist a confirmed envelope before sending it. Until the
+  nullifier and choice appear in the whole board, it can relay exactly those
+  bytes after checking the seal, durable intent, proof and stamp again. The
+  driver records each send opportunity under the seat lock and rotates from
+  the original peer through repeated `--ballot-peer` arguments. Attempts are
+  spaced by a quarter of the casting window, clamped to one through sixty
+  seconds. In resume mode a transport failure or HTTP 429 or 503 on the
+  public wallet request returns exit code 75. The driver records no new
+  acknowledgement and checks the board again before the next relay.
+  Cancellation, seal or intent mismatches and invalid proofs stop the driver.
+  The Rust public reads and submissions require an HTTPS endpoint
+  or loopback HTTP, without URL credentials, query or fragment. Direct
+  connections still expose network metadata.
 - **Selective execution evidence.** Given an independently verified compact
   certificate and authenticated ballot state at the chosen input, the
   ballot crate's `verify_selective_ballot_v1` authenticates the two Merkle

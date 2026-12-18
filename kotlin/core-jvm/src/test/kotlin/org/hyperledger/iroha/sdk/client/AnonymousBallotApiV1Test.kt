@@ -87,8 +87,12 @@ class AnonymousBallotApiV1Test {
             .addObserver(observer)
             .build()
 
-        HttpClientTransport(executor, config).use { transport ->
-            transport.newAnonymousBallotToriiClientV1().use { client ->
+        val accountExecutor = StubExecutor(null)
+        HttpClientTransport(accountExecutor, config).use { transport ->
+            assertFailsWith<IllegalArgumentException> {
+                transport.newAnonymousBallotToriiClientV1(accountExecutor)
+            }
+            transport.newAnonymousBallotToriiClientV1(executor).use { client ->
                 assertNull(client.submitAnonymousBallot(envelope).join())
                 val submission = executor.requests.single()
                 assertEquals("POST", submission.method)
@@ -98,19 +102,19 @@ class AnonymousBallotApiV1Test {
                 assertContentEquals(envelope, submission.body)
                 assertEquals(RequestReplayPolicy.ONE_SHOT, submission.replayPolicy)
 
-                // A read of the same client keeps the configured listener credential but adds no
-                // fresh canonical signature from the client-wide signer.
+                // Whole records must never identify the wallet to the peer.
                 executor.next = noritoResponse(byteArrayOf(1, 2, 3))
                 client.getAnonymousBallotBoard(scope).join()
-                val read = executor.requests.last()
-                assertEquals(listOf("listener-secret"), read.headers["X-API-Token"])
-                assertFalse(read.headers.keys.any {
-                    it.equals(CanonicalRequestSigner.HEADER_NONCE, true) ||
-                        it.equals(CanonicalRequestSigner.HEADER_TIMESTAMP_MS, true)
-                })
+                client.getAnonymousParliamentAttempt(attemptId).join()
+                assertEquals(3, executor.requests.size)
+                for (read in executor.requests.drop(1)) {
+                    assertEquals(mapOf("Accept" to listOf("application/x-norito")), read.headers)
+                    assertTrue(read.body.isEmpty())
+                }
             }
         }
         // No observer or telemetry hook ever saw a ballot request or response.
+        assertTrue(accountExecutor.requests.isEmpty())
         assertEquals(0, observer.calls)
     }
 
@@ -122,7 +126,6 @@ class AnonymousBallotApiV1Test {
             AnonymousBallotToriiClientV1.builder()
                 .baseUri(server.url("/").toUri())
                 .setAllowLocalDevelopmentHttp(true)
-                .defaultHeaders(configuredHeaders)
                 .build()
                 .use { client -> client.submitAnonymousBallot(envelope).get(10, TimeUnit.SECONDS) }
             val recorded = assertNotNull(server.takeRequest(10, TimeUnit.SECONDS))
@@ -247,7 +250,7 @@ class AnonymousBallotApiV1Test {
     fun boardAndAttemptReadsArePublicBoundedNoritoReads() {
         val record = ByteArray(4_096) { (it % 251).toByte() }
         val executor = StubExecutor(noritoResponse(record))
-        client(executor, defaultHeaders = mapOf("X-API-Token" to "listener-secret")).use { client ->
+        client(executor).use { client ->
             assertContentEquals(record, client.getAnonymousBallotBoard(scope).join())
             assertContentEquals(record, client.getAnonymousBallotBoard("cd".repeat(64)).join())
             assertContentEquals(record, client.getAnonymousParliamentAttempt(attemptId).join())
@@ -257,8 +260,7 @@ class AnonymousBallotApiV1Test {
         for (request in executor.requests) {
             assertEquals("GET", request.method)
             assertContentEquals(ByteArray(0), request.body)
-            assertEquals(listOf("application/x-norito"), request.headers["Accept"])
-            assertEquals(listOf("listener-secret"), request.headers["X-API-Token"])
+            assertEquals(mapOf("Accept" to listOf("application/x-norito")), request.headers)
             assertEquals(RequestReplayPolicy.RETRY_SAFE, request.replayPolicy)
             assertFalse(request.headers.keys.any { it.startsWith("X-Iroha-", ignoreCase = true) })
         }
@@ -317,20 +319,23 @@ class AnonymousBallotApiV1Test {
         }
         client(exact).use { assertContentEquals(byteArrayOf(8), it.getAnonymousBallotBoard(scope).join()) }
 
-        // Reads own Accept, and a credentialed read refuses public plain HTTP before dispatch.
+        // The local HTTP opt-in is confined to local origins for both public reads.
         val unused = StubExecutor(noritoResponse(byteArrayOf(1)))
-        client(unused, defaultHeaders = mapOf("accept" to "application/json")).use { client ->
-            assertFailsWith<IllegalArgumentException> { client.getAnonymousBallotBoard(scope) }
+        for (allowLocalHttp in listOf(false, true)) {
+            client(unused, URI.create("http://torii.example"), allowLocalHttp).use { client ->
+                assertFailsWith<IllegalArgumentException> { client.getAnonymousBallotBoard(scope) }
+                assertFailsWith<IllegalArgumentException> { client.getAnonymousParliamentAttempt(attemptId) }
+            }
         }
-        client(unused, URI.create("http://torii.example"), defaultHeaders = mapOf("X-API-Token" to "t")).use { client ->
+        client(unused, URI.create("http://127.0.0.1:8080")).use { client ->
             assertFailsWith<IllegalArgumentException> { client.getAnonymousParliamentAttempt(attemptId) }
         }
         assertTrue(unused.requests.isEmpty())
-        // A public read without credentials follows the ordinary public-route transport policy.
-        client(unused, URI.create("http://torii.example")).use { client ->
+        client(unused, URI.create("http://127.0.0.1:8080"), allowLocalHttp = true).use { client ->
             client.getAnonymousBallotBoard(scope).join()
+            client.getAnonymousParliamentAttempt(attemptId).join()
         }
-        assertEquals(1, unused.requests.size)
+        assertEquals(2, unused.requests.size)
     }
 
     @Test
@@ -353,12 +358,10 @@ class AnonymousBallotApiV1Test {
         executor: HttpTransportExecutor,
         baseUri: URI = base,
         allowLocalHttp: Boolean = false,
-        defaultHeaders: Map<String, String> = emptyMap(),
     ): AnonymousBallotToriiClientV1 = AnonymousBallotToriiClientV1.builder()
         .executor(executor)
         .baseUri(baseUri)
         .setAllowLocalDevelopmentHttp(allowLocalHttp)
-        .defaultHeaders(defaultHeaders)
         .build()
 
     /** The failure of one submission answered with [response] (`null`: a transport failure). */

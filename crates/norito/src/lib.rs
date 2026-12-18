@@ -1040,6 +1040,8 @@ pub mod json {
     mod escape;
     #[doc(hidden)]
     pub use canonical::validate_canonical_json_with_buffer;
+    mod structure;
+    use structure::{document_json_value_depth, pretty_format_minified_json};
     mod validated;
     pub use bounded::{
         BoundedJsonError, FastJsonWrite, JsonWriteSink, bounded_json_value_len_at_depth,
@@ -1935,124 +1937,6 @@ pub mod json {
         key_hash::hash_const(s)
     }
 
-    // Native variants for Value
-    fn write_value_to_string(v: &Value, out: &mut String, pretty: bool, depth: usize) {
-        use native::Value as V;
-        enum Task<'a> {
-            Value(&'a Value, usize),
-            Array {
-                values: &'a [Value],
-                index: usize,
-                depth: usize,
-            },
-            Object {
-                entries: std::collections::btree_map::Iter<'a, String, Value>,
-                first: bool,
-                depth: usize,
-            },
-        }
-        fn write_line_indent(out: &mut String, depth: usize) {
-            out.push('\n');
-            for _ in 0..depth {
-                out.push_str("  ");
-            }
-        }
-        let mut tasks = vec![Task::Value(v, depth)];
-        while let Some(task) = tasks.pop() {
-            match task {
-                Task::Value(value, depth) => match value {
-                    V::Null => out.push_str("null"),
-                    V::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-                    V::Number(value) => match value {
-                        native::Number::I64(value) => value.write_json(out),
-                        native::Number::U64(value) => value.write_json(out),
-                        native::Number::U128(value) => value.write_json(out),
-                        native::Number::F64(value) => value.write_json(out),
-                    },
-                    V::String(value) => write_json_string(value, out),
-                    V::Array(values) => {
-                        out.push('[');
-                        if values.is_empty() {
-                            out.push(']');
-                        } else {
-                            tasks.push(Task::Array {
-                                values,
-                                index: 0,
-                                depth,
-                            });
-                        }
-                    }
-                    V::Object(values) => {
-                        out.push('{');
-                        if values.is_empty() {
-                            out.push('}');
-                        } else {
-                            tasks.push(Task::Object {
-                                entries: values.iter(),
-                                first: true,
-                                depth,
-                            });
-                        }
-                    }
-                },
-                Task::Array {
-                    values,
-                    index,
-                    depth,
-                } => {
-                    let Some(value) = values.get(index) else {
-                        if pretty {
-                            write_line_indent(out, depth);
-                        }
-                        out.push(']');
-                        continue;
-                    };
-                    if index != 0 {
-                        out.push(',');
-                    }
-                    if pretty {
-                        write_line_indent(out, depth + 1);
-                    }
-                    tasks.push(Task::Array {
-                        values,
-                        index: index + 1,
-                        depth,
-                    });
-                    tasks.push(Task::Value(value, depth + 1));
-                }
-                Task::Object {
-                    mut entries,
-                    first,
-                    depth,
-                } => {
-                    let Some((key, value)) = entries.next() else {
-                        if pretty {
-                            write_line_indent(out, depth);
-                        }
-                        out.push('}');
-                        continue;
-                    };
-                    if !first {
-                        out.push(',');
-                    }
-                    if pretty {
-                        write_line_indent(out, depth + 1);
-                    }
-                    write_json_string(key, out);
-                    out.push(':');
-                    if pretty {
-                        out.push(' ');
-                    }
-                    tasks.push(Task::Object {
-                        entries,
-                        first: false,
-                        depth,
-                    });
-                    tasks.push(Task::Value(value, depth + 1));
-                }
-            }
-        }
-    }
     /// serde-style API: serialize any `JsonSerialize` payload to a compact string.
     pub fn to_string<T: JsonSerialize + ?Sized>(value: &T) -> Result<String, Error> {
         to_json(value)
@@ -2121,11 +2005,6 @@ pub mod json {
     /// nesting limit remains enforceable without allocating the enclosing document.
     #[doc(hidden)]
     pub fn validate_json_at_depth(s: &str, root_depth: usize) -> Result<(), Error> {
-        if root_depth == 0 {
-            return Err(Error::Message(
-                "JSON root depth must be at least 1".to_owned(),
-            ));
-        }
         let mut parser = Parser::new(s);
         parser.skip_value_at_depth(root_depth)?;
         parser.finish_document()
@@ -2174,14 +2053,7 @@ pub mod json {
     pub use value_drop::drop_json_value_iteratively;
     use value_drop::{IterativeValueDropGuard, ValueParseFrame, ValueParseState};
     fn parse_value_internal(p: &mut Parser<'_>, depth: usize) -> Result<Value, Error> {
-        enum AttachAction {
-            ParseNext(usize),
-            Close,
-        }
-        p.skip_ws();
-        let (profile, _) = preflight::value_profile_at_depth(p.input(), p.position(), depth)
-            .map_err(|error| p.lexical_preflight_error(error))?;
-        ensure_json_value_depth(profile.max_nesting_depth())?;
+        let (profile, _) = p.preflight_value(depth)?;
         let frame_capacity = profile.max_nesting_depth().saturating_sub(depth);
         let mut state = ValueParseState::with_frame_capacity(frame_capacity)?;
         let mut next_depth = depth;
@@ -2199,9 +2071,7 @@ pub mod json {
                     let entries = p.preflight_container_entries(b'[')?;
                     let values = try_decode_vec_with_capacity(entries)?;
                     p.bump();
-                    p.skip_ws();
-                    if p.peek() == Some(b']') {
-                        p.bump();
+                    if p.try_consume_char(b']')? {
                         Some(Value::Array(values))
                     } else {
                         let child_depth = next_depth.saturating_add(1);
@@ -2218,9 +2088,7 @@ pub mod json {
                     crate::core::reserve_decode_btree_allocation::<String, Value>(entries)
                         .map_err(Error::from_decode_resource)?;
                     p.bump();
-                    p.skip_ws();
-                    if p.peek() == Some(b'}') {
-                        p.bump();
+                    if p.try_consume_char(b'}')? {
                         Some(Value::Object(Map::new()))
                     } else {
                         let key = p.parse_object_key()?;
@@ -2245,80 +2113,39 @@ pub mod json {
             };
             loop {
                 let mut completed = IterativeValueDropGuard::new(state.take_completed());
-                if state.frames.is_empty() {
+                let Some(frame) = state.frames.last_mut() else {
                     return Ok(completed.take());
-                }
-                let action = match state
-                    .frames
-                    .last_mut()
-                    .expect("non-empty iterative JSON frame stack")
-                {
+                };
+                match frame {
                     ValueParseFrame::Array {
                         values,
                         child_depth,
                     } => {
                         values.push(completed.take());
-                        p.skip_ws();
-                        match p.peek() {
-                            Some(b',') => {
-                                p.bump();
-                                p.skip_ws();
-                                AttachAction::ParseNext(*child_depth)
-                            }
-                            Some(b']') => {
-                                p.bump();
-                                AttachAction::Close
-                            }
-                            _ => {
-                                let (byte, line, col) = p.pos_meta(p.position());
-                                return Err(Error::ExpectedCommaOrArrayEnd { byte, line, col });
-                            }
+                        if p.consume_separator_or_end(b']')? {
+                            next_depth = *child_depth;
+                            continue 'parse;
                         }
                     }
                     ValueParseFrame::Object {
                         values,
-                        key: pending_key,
+                        key,
                         child_depth,
                     } => {
-                        let key = pending_key
-                            .take()
-                            .expect("iterative JSON object frame has no pending key");
-                        if values.contains_key(&key) {
-                            return Err(Error::duplicate_field(key));
+                        let name = key.take().expect("pending JSON object key");
+                        if values.contains_key(&name) {
+                            return Err(Error::duplicate_field(name));
                         }
-                        values.insert(key, completed.take());
-                        p.skip_ws();
-                        match p.peek() {
-                            Some(b',') => {
-                                p.bump();
-                                p.skip_ws();
-                                *pending_key = Some(p.parse_object_key()?);
-                                AttachAction::ParseNext(*child_depth)
-                            }
-                            Some(b'}') => {
-                                p.bump();
-                                AttachAction::Close
-                            }
-                            _ => {
-                                let (byte, line, col) = p.pos_meta(p.position());
-                                return Err(Error::ExpectedCommaOrObjectEnd { byte, line, col });
-                            }
+                        values.insert(name, completed.take());
+                        if p.consume_separator_or_end(b'}')? {
+                            *key = Some(p.parse_object_key()?);
+                            next_depth = *child_depth;
+                            continue 'parse;
                         }
-                    }
-                };
-                match action {
-                    AttachAction::ParseNext(depth) => {
-                        next_depth = depth;
-                        continue 'parse;
-                    }
-                    AttachAction::Close => {
-                        let frame = state
-                            .frames
-                            .pop()
-                            .expect("iterative JSON frame stack became empty");
-                        state.completed = Some(frame.finish());
                     }
                 }
+                let frame = state.frames.pop().expect("completed JSON container");
+                state.completed = Some(frame.finish());
             }
         }
     }
@@ -2331,6 +2158,42 @@ pub mod json {
     mod tests {
         use super::*;
         use crate::json;
+
+        #[test]
+        fn duplicate_keys_are_reported_after_the_complete_child() {
+            let input = r#" {"key":0, "\u006bey":[{}, 1]  }"#;
+            let mut owned = Parser::new(input);
+            let mut skipped = Parser::new(input);
+            for error in [
+                Value::json_deserialize(&mut owned).unwrap_err(),
+                skipped.skip_value().unwrap_err(),
+            ] {
+                assert!(matches!(error, Error::DuplicateField { field } if field == "key"));
+            }
+            assert_eq!(owned.input_from_pos(), "  }");
+            assert_eq!(skipped.input_from_pos(), "}");
+
+            // A lexical skip only finds the boundary. A typed reader owns key checks.
+            let mut lexical = Parser::new(input);
+            lexical.skip_value_lexical().unwrap();
+            lexical.finish_document().unwrap();
+        }
+
+        #[test]
+        fn separator_errors_leave_the_unexpected_byte_unread() {
+            for &end in b"]}" {
+                let mut parser = Parser::new(" , \n ?");
+                assert!(parser.consume_separator_or_end(end).unwrap());
+                let error = parser.consume_separator_or_end(end).unwrap_err();
+                assert!(matches!(
+                    (end, error),
+                    (b']', Error::ExpectedCommaOrArrayEnd { .. })
+                        | (b'}', Error::ExpectedCommaOrObjectEnd { .. })
+                ));
+                assert_eq!(parser.input_from_pos(), "?");
+            }
+        }
+
         #[test]
         fn core_resource_errors_roundtrip_exact_fields_without_fresh_scope() {
             use crate::core::{
@@ -3395,86 +3258,6 @@ pub mod json {
         let minified = to_json(value)?;
         Ok(pretty_format_minified_json(&minified))
     }
-    /// Pretty-format a minified JSON string without reparsing.
-    fn pretty_format_minified_json(input: &str) -> String {
-        let bytes = input.as_bytes();
-        let mut out = String::with_capacity(input.len() + input.len() / 4);
-        let mut indent = 0usize;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b' ' | b'\n' | b'\r' | b'\t' => {
-                    i += 1; // drop whitespace
-                }
-                b'"' => {
-                    let start = i;
-                    i += 1;
-                    while i < bytes.len() {
-                        match bytes[i] {
-                            b'\\' => {
-                                i += 1;
-                                if i < bytes.len() {
-                                    i += 1;
-                                }
-                            }
-                            b'"' => {
-                                i += 1;
-                                break;
-                            }
-                            _ => i += 1,
-                        }
-                    }
-                    out.push_str(&input[start..i]);
-                }
-                b'{' | b'[' => {
-                    let open = bytes[i];
-                    let close = if open == b'{' { b'}' } else { b']' };
-                    if bytes.get(i + 1) == Some(&close) {
-                        out.push(open as char);
-                        out.push(close as char);
-                        i += 2;
-                        continue;
-                    }
-                    out.push(open as char);
-                    indent += 1;
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push_str("  ");
-                    }
-                    i += 1;
-                }
-                b'}' | b']' => {
-                    if indent > 0 {
-                        indent = indent.saturating_sub(1);
-                    }
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push_str("  ");
-                    }
-                    out.push(bytes[i] as char);
-                    i += 1;
-                }
-                b',' => {
-                    out.push(',');
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push_str("  ");
-                    }
-                    i += 1;
-                }
-                b':' => {
-                    out.push(':');
-                    out.push(' ');
-                    i += 1;
-                }
-                other => {
-                    out.push(other as char);
-                    i += 1;
-                }
-            }
-        }
-        out
-    }
     mod string_decode;
     pub use string_decode::unescape_json_string;
     /// A minimal JSON parser over `&str`.
@@ -3611,15 +3394,9 @@ pub mod json {
             }
             b
         }
-        /// Skip any ASCII whitespace.
+        /// Skip JSON whitespace.
         pub fn skip_ws(&mut self) {
-            while let Some(b) = self.peek() {
-                if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
-                    self.i += 1;
-                } else {
-                    break;
-                }
-            }
+            self.i = skip_json_whitespace(self.s, self.i);
         }
         /// Expect the next non-whitespace byte to equal `b`.
         pub fn expect(&mut self, b: u8) -> Result<(), Error> {
@@ -3637,7 +3414,7 @@ pub mod json {
         pub fn consume_char(&mut self, b: u8) -> Result<(), Error> {
             self.expect(b)
         }
-        /// Compatibility: try to consume an expected byte, returning true if consumed.
+        /// Consume an expected byte after whitespace, returning whether it was present.
         pub fn try_consume_char(&mut self, b: u8) -> Result<bool, Error> {
             self.skip_ws();
             if self.peek() == Some(b) {
@@ -3647,15 +3424,28 @@ pub mod json {
                 Ok(false)
             }
         }
-        /// Compatibility: consume a comma if present after optional whitespace.
+        /// Consume a comma if present after optional whitespace.
         pub fn consume_comma_if_present(&mut self) -> Result<bool, Error> {
-            self.skip_ws();
-            if self.peek() == Some(b',') {
-                self.bump();
-                Ok(true)
-            } else {
-                Ok(false)
+            self.try_consume_char(b',')
+        }
+
+        /// After a complete child, consume the separator and stand at the
+        /// next item, or consume the closing delimiter and return false.
+        fn consume_separator_or_end(&mut self, end: u8) -> Result<bool, Error> {
+            if self.consume_comma_if_present()? {
+                self.skip_ws();
+                return Ok(true);
             }
+            if self.peek() == Some(end) {
+                self.bump();
+                return Ok(false);
+            }
+            let (byte, line, col) = self.pos_meta(self.i);
+            Err(if end == b']' {
+                Error::ExpectedCommaOrArrayEnd { byte, line, col }
+            } else {
+                Error::ExpectedCommaOrObjectEnd { byte, line, col }
+            })
         }
         /// Parse a JSON `null` token.
         pub fn parse_null(&mut self) -> Result<(), Error> {
@@ -4034,11 +3824,8 @@ pub mod json {
         /// intended for typed dispatch (notably tagged enums) that immediately parses the borrowed
         /// fragment and therefore must not copy an attacker-sized `content` subtree first.
         pub fn raw_value_slice(&mut self) -> Result<&'a str, Error> {
-            self.skip_ws();
+            let (_, end) = self.preflight_value(1)?;
             let start = self.i;
-            let (profile, end) = preflight::value_profile_at_depth(self.input(), start, 1)
-                .map_err(|error| self.lexical_preflight_error(error))?;
-            ensure_json_value_depth(profile.max_nesting_depth())?;
             self.i = end;
             Ok(&self.input()[start..end])
         }
@@ -4093,13 +3880,26 @@ pub mod json {
         /// decoder. The lexical walk validates the complete value grammar,
         /// including strings, numbers, delimiters, and nesting depth.
         pub fn skip_value_lexical(&mut self) -> Result<(), Error> {
+            self.raw_value_slice().map(|_| ())
+        }
+
+        /// Check the entire value and its inherited depth without advancing
+        /// past its first byte. Callers decide whether to consume or decode it.
+        fn preflight_value(
+            &mut self,
+            root_depth: usize,
+        ) -> Result<(JsonPreflightProfile, usize), Error> {
+            if root_depth == 0 {
+                return Err(Error::Message(
+                    "JSON root depth must be at least 1".to_owned(),
+                ));
+            }
             self.skip_ws();
-            let start = self.i;
-            let (profile, end) = preflight::value_profile_at_depth(self.input(), start, 1)
-                .map_err(|error| self.lexical_preflight_error(error))?;
+            let (profile, end) =
+                preflight::value_profile_at_depth(self.input(), self.i, root_depth)
+                    .map_err(|error| self.lexical_preflight_error(error))?;
             ensure_json_value_depth(profile.max_nesting_depth())?;
-            self.i = end;
-            Ok(())
+            Ok((profile, end))
         }
         fn lexical_preflight_error(&self, error: preflight::JsonPreflightError) -> Error {
             if error.resource_kind() == Some(preflight::JsonPreflightResource::NestingDepth) {
@@ -4145,62 +3945,35 @@ pub mod json {
         /// Skip an exact JSON value that will appear at `root_depth` in its enclosing document.
         #[doc(hidden)]
         pub fn skip_value_at_depth(&mut self, root_depth: usize) -> Result<(), Error> {
-            if root_depth == 0 {
-                return Err(Error::Message(
-                    "JSON root depth must be at least 1".to_owned(),
-                ));
-            }
             enum Frame {
-                Array {
-                    child_depth: usize,
-                },
+                Array,
                 Object {
-                    keys: std::collections::BTreeSet<String>,
-                    pending_key: Option<String>,
-                    child_depth: usize,
+                    keys: BTreeSet<String>,
+                    pending_key: String,
                 },
             }
-            enum Action {
-                ParseNext(usize),
-                Close,
-            }
-            self.skip_ws();
-            let (profile, _) =
-                preflight::value_profile_at_depth(self.input(), self.position(), root_depth)
-                    .map_err(|error| self.lexical_preflight_error(error))?;
-            ensure_json_value_depth(profile.max_nesting_depth())?;
-            let mut frames = Vec::<Frame>::new();
-            let mut next_depth = root_depth;
+
+            let (profile, _) = self.preflight_value(root_depth)?;
+            let mut frames =
+                Vec::with_capacity(profile.max_nesting_depth().saturating_sub(root_depth));
             'parse: loop {
-                ensure_json_value_depth(next_depth)?;
+                ensure_json_value_depth(root_depth + frames.len())?;
                 self.skip_ws();
                 match self.peek() {
                     Some(b'{') => {
                         self.bump();
-                        self.skip_ws();
-                        if self.peek() == Some(b'}') {
-                            self.bump();
-                        } else {
-                            let pending_key = Some(self.parse_object_key()?);
-                            let child_depth = next_depth.saturating_add(1);
+                        if !self.try_consume_char(b'}')? {
                             frames.push(Frame::Object {
-                                keys: std::collections::BTreeSet::new(),
-                                pending_key,
-                                child_depth,
+                                keys: BTreeSet::new(),
+                                pending_key: self.parse_object_key()?,
                             });
-                            next_depth = child_depth;
                             continue 'parse;
                         }
                     }
                     Some(b'[') => {
                         self.bump();
-                        self.skip_ws();
-                        if self.peek() == Some(b']') {
-                            self.bump();
-                        } else {
-                            let child_depth = next_depth.saturating_add(1);
-                            frames.push(Frame::Array { child_depth });
-                            next_depth = child_depth;
+                        if !self.try_consume_char(b']')? {
+                            frames.push(Frame::Array);
                             continue 'parse;
                         }
                     }
@@ -4218,70 +3991,29 @@ pub mod json {
                         return Err(Error::UnexpectedEof { byte, line, col });
                     }
                 }
-                loop {
-                    let Some(frame) = frames.last_mut() else {
-                        return Ok(());
-                    };
-                    self.skip_ws();
-                    let action = match frame {
-                        Frame::Array { child_depth } => match self.peek() {
-                            Some(b',') => {
-                                self.bump();
-                                self.skip_ws();
-                                Action::ParseNext(*child_depth)
-                            }
-                            Some(b']') => {
-                                self.bump();
-                                Action::Close
-                            }
-                            _ => {
-                                let (byte, line, col) = self.pos_meta(self.i);
-                                return Err(Error::ExpectedCommaOrArrayEnd { byte, line, col });
-                            }
-                        },
-                        Frame::Object {
-                            keys,
-                            pending_key,
-                            child_depth,
-                        } => {
-                            let key = pending_key
-                                .take()
-                                .expect("iterative JSON object frame has no pending key");
-                            if !keys.insert(key.clone()) {
-                                return Err(Error::duplicate_field(key));
-                            }
-                            match self.peek() {
-                                Some(b',') => {
-                                    self.bump();
-                                    self.skip_ws();
-                                    *pending_key = Some(self.parse_object_key()?);
-                                    Action::ParseNext(*child_depth)
-                                }
-                                Some(b'}') => {
-                                    self.bump();
-                                    Action::Close
-                                }
-                                _ => {
-                                    let (byte, line, col) = self.pos_meta(self.i);
-                                    return Err(Error::ExpectedCommaOrObjectEnd {
-                                        byte,
-                                        line,
-                                        col,
-                                    });
-                                }
+                while let Some(frame) = frames.last_mut() {
+                    match frame {
+                        Frame::Array => {
+                            if self.consume_separator_or_end(b']')? {
+                                continue 'parse;
                             }
                         }
-                    };
-                    match action {
-                        Action::ParseNext(depth) => {
-                            next_depth = depth;
-                            continue 'parse;
-                        }
-                        Action::Close => {
-                            frames.pop();
+                        Frame::Object { keys, pending_key } => {
+                            // A duplicate is reported only after its value and trailing
+                            // whitespace. The set returns the matching name without a copy.
+                            self.skip_ws();
+                            if let Some(duplicate) = keys.replace(std::mem::take(pending_key)) {
+                                return Err(Error::duplicate_field(duplicate));
+                            }
+                            if self.consume_separator_or_end(b'}')? {
+                                *pending_key = self.parse_object_key()?;
+                                continue 'parse;
+                            }
                         }
                     }
+                    frames.pop();
                 }
+                return Ok(());
             }
         }
         /// Parse a JSON object key and return a borrowed `&str` when no escapes are present,
@@ -4761,62 +4493,6 @@ pub mod json {
     #[cfg(all(feature = "parallel-stage1", feature = "bench-internal"))]
     pub use stage1::{build_struct_index_parallel_bench, build_struct_index_parallel_with_chunks};
 
-    fn document_json_value_depth(input: &str) -> usize {
-        let bytes = input.as_bytes();
-        let mut container_depth = 0_usize;
-        let mut maximum_depth = usize::from(
-            bytes
-                .iter()
-                .any(|byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t')),
-        );
-        let first_forbidden_depth = MAX_JSON_VALUE_NESTING_DEPTH.saturating_add(1);
-        let mut in_string = false;
-        let mut escaped = false;
-        for (offset, &byte) in bytes.iter().enumerate() {
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            if byte == b'"' {
-                in_string = true;
-                continue;
-            }
-            let matching_close = match byte {
-                b'{' => Some(b'}'),
-                b'[' => Some(b']'),
-                b'}' | b']' => {
-                    container_depth = container_depth.saturating_sub(1);
-                    None
-                }
-                _ => None,
-            };
-            let Some(matching_close) = matching_close else {
-                continue;
-            };
-            container_depth = container_depth.saturating_add(1);
-            maximum_depth = maximum_depth.max(container_depth);
-            if maximum_depth >= first_forbidden_depth {
-                return first_forbidden_depth;
-            }
-            let mut next = offset.saturating_add(1);
-            while matches!(bytes.get(next), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-                next = next.saturating_add(1);
-            }
-            if bytes.get(next).copied() != Some(matching_close) {
-                maximum_depth = maximum_depth.max(container_depth.saturating_add(1));
-                if maximum_depth >= first_forbidden_depth {
-                    return first_forbidden_depth;
-                }
-            }
-        }
-        maximum_depth
-    }
     /// A light walker over the structural index.
     pub struct TapeWalker<'a> {
         input: &'a str,
@@ -4930,10 +4606,7 @@ pub mod json {
             let Some((off, b'}')) = self.peek_struct() else {
                 return Ok(false);
             };
-            Ok(self.input.as_bytes().get(self.raw..off).is_some_and(|gap| {
-                gap.iter()
-                    .all(|b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
-            }))
+            Ok(skip_json_whitespace(self.input.as_bytes(), self.raw) == off)
         }
         /// Consume an object end.
         pub fn expect_object_end(&mut self) -> Result<(), Error> {
@@ -4950,11 +4623,7 @@ pub mod json {
         }
 
         fn check_colon(&self, missing: usize) -> Result<usize, Error> {
-            let mut off = self.raw;
-            let bytes = self.input.as_bytes();
-            while matches!(bytes.get(off), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-                off += 1;
-            }
+            let mut off = skip_json_whitespace(self.input.as_bytes(), self.raw);
             match self.peek_struct() {
                 Some((idx, b':')) if idx == off => return Ok(off),
                 Some((idx, b'"')) if idx == off => {
@@ -5028,13 +4697,7 @@ pub mod json {
             self.finish_item(b']')
         }
         fn skip_ws_raw(&mut self) {
-            let bytes = self.input.as_bytes();
-            while self.raw < bytes.len() {
-                match bytes[self.raw] {
-                    b' ' | b'\n' | b'\r' | b'\t' => self.raw += 1,
-                    _ => break,
-                }
-            }
+            self.raw = skip_json_whitespace(self.input.as_bytes(), self.raw);
         }
         /// Skip over the next JSON value using the structural index when possible.
         pub fn skip_value(&mut self) -> Result<(), Error> {
@@ -5332,6 +4995,7 @@ pub mod json {
     pub mod scratch;
     pub use raw_value::RawValue;
     mod preflight;
+    use preflight::skip_json_whitespace;
     pub use preflight::{
         JsonPreflightError, JsonPreflightLimits, JsonPreflightProfile, JsonPreflightResource,
         JsonPreflightSyntax, preflight_slice,

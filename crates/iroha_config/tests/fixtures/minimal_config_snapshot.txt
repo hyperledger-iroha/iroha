@@ -1568,6 +1568,7 @@ Root {
                 max_native_steps: 16,
                 max_source_entries: 65536,
                 max_source_statements: 16384,
+                worker_threads: None,
             },
             execution_mode: Cpu,
             poseidon_mode: Cpu,

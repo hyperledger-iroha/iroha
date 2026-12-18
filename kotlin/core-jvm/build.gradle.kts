@@ -107,6 +107,8 @@ tasks.test {
             .file("fixtures/musubi/instructions_v1.json"),
     )
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/crypto/ed25519_public_key_admission_v1.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/governance/parliament_api_v1.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/governance/anonymous_ballot_http_v1/drafts.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("crates/iroha_aigis/tests/fixtures/empty-context.bin"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/multisig_wire_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/id_commitment_vectors.json"))

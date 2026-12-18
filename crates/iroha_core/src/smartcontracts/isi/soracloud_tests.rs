@@ -16289,19 +16289,7 @@ fn consensus_hf_repo_parser_and_source_id_reject_alias_spellings() {
 }
 /// The peer of a sample validator, from the sample key pair that binds its account.
 fn sample_validator_peer_id(validator_account_id: &AccountId) -> String {
-    [
-        &*ALICE_KEYPAIR,
-        &*BOB_KEYPAIR,
-        &*iroha_test_samples::CARPENTER_KEYPAIR,
-    ]
-    .into_iter()
-    .find(|pair| {
-        validator_account_id
-            .bind_signer_key(pair.public_key())
-            .is_ok()
-    })
-    .map(|pair| PeerId::from(pair.public_key().clone()).to_string())
-    .expect("Soracloud sample validators are sample accounts")
+    PeerId::from(sample_validator_key(validator_account_id)).to_string()
 }
 fn sample_inrou_host_capability(
     validator_account_id: AccountId,

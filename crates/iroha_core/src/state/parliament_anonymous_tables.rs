@@ -11,7 +11,7 @@
 //! - `world.parliament_anonymous_due`: the due index, every nonterminal attempt with the
 //!   scopes of its boards. Listing reads it, so a block reads at most `K` attempts whatever
 //!   the tables keep of terminal ones (design §9). [`store_attempt`] and [`store_board`]
-//!   keep it, and restore refuses a cut whose index is not the one its tables give;
+//!   keep it, and restore requires an exact index within the V1 admission ceiling;
 //! - `world.parliament_anonymous_runtime_enactments`: the committed G3 receipt of each runtime
 //!   attempt the selected result owner executed, keyed by the attempt. The owner writes it in
 //!   the effect's own transaction, so the certified World state root binds the receipt
@@ -36,8 +36,8 @@ use iroha_data_model::{
     account::AccountId,
     governance::{
         anonymous_ballot::{
-            BallotScopeV1, ParliamentBallotBoardRecordV1, ParliamentBallotPurposeV1,
-            ParliamentCredentialRecordV1,
+            BallotScopeV1, ParliamentBallotBoardRecordV1, ParliamentBallotParametersV1,
+            ParliamentBallotPurposeV1, ParliamentCredentialRecordV1,
         },
         types::{AssignmentId, GovernanceAttemptId},
     },
@@ -228,6 +228,13 @@ pub(crate) fn validate_cut(
         }
     }
 
+    // The committed cap can change after admission. No V1 policy could have admitted
+    // more than this many live attempts, even if the index matches the tables.
+    if due.len() > usize::from(ParliamentBallotParametersV1::MAX_NONTERMINAL_ATTEMPTS) {
+        return Err(Invalid(
+            "the anonymous Parliament due index exceeds the V1 admission ceiling".to_owned(),
+        ));
+    }
     let mut accepted = BTreeSet::new();
     for (id, attempt) in attempts.iter() {
         if attempt.attempt().id != *id {
@@ -270,6 +277,20 @@ pub(crate) fn validate_cut(
             "a credential names the assignment {assignment:?}, which no anonymous Parliament attempt accepted"
         )));
     }
+    drop(accepted);
+    // The original holds one instruction. Even across different elections, a Network
+    // output can witness only one registration. History replay authenticates the hash.
+    let mut sources = BTreeSet::new();
+    for (_, record) in registrations.iter() {
+        let source = record.source;
+        let index = u32::try_from(source.input_index).map_err(|_| {
+            Invalid("credential source exceeds the Network input index range".to_owned())
+        })?;
+        if !sources.insert((source.height, index)) {
+            return Err(Invalid("two credentials name one signed input".to_owned()));
+        }
+    }
+    drop(sources);
     type StoredBoard<'a> = (&'a BallotScopeV1, &'a ParliamentBallotBoardRecordV1);
     let mut boards: BTreeMap<GovernanceAttemptId, Vec<StoredBoard<'_>>> = BTreeMap::new();
     for (scope, board) in stored_boards.iter() {

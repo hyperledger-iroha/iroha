@@ -25,6 +25,18 @@ use iroha_torii_shared::route_catalog::runtime_governance as routes;
 
 use super::*;
 
+/// A public ballot peer could not confirm handling. Retain the same intent and envelope,
+/// check the board and retry with bounded backoff. No peer-controlled text is retained.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub enum AnonymousBallotPeerUnavailable {
+    /// The public request failed in transport, possibly after reaching the peer.
+    #[error("anonymous ballot transport failed")]
+    Transport,
+    /// The peer deferred the request or was unavailable.
+    #[error("anonymous ballot peer returned HTTP {0}")]
+    Deferred(StatusCode),
+}
+
 /// Path of the account- and session-free submission route.
 pub(crate) const ANONYMOUS_BALLOT_SUBMIT_PATH: &str = "v1/gov/anonymous-ballots";
 /// Prefix of the public board read; the scope follows as 128 lowercase hex digits.
@@ -132,14 +144,38 @@ impl Client {
         Ok(instruction)
     }
 
-    fn public_ballot_request(&self, method: HttpMethod, url: Url) -> DefaultRequestBuilder {
+    /// Validate the public endpoint before constructing a ballot request or forwarding
+    /// a relay destination to another process. Plain HTTP is limited to loopback.
+    ///
+    /// # Errors
+    /// Rejects URL credentials, query strings, fragments and insecure remote origins.
+    pub fn validate_anonymous_ballot_endpoint(url: &Url) -> Result<()> {
+        let local = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain("localhost")) => true,
+            _ => false,
+        };
+        eyre::ensure!(
+            url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && (url.scheme() == "https" || (url.scheme() == "http" && local)),
+            "use a credential-free HTTPS or loopback ballot endpoint"
+        );
+        Ok(())
+    }
+
+    fn public_ballot_request(&self, method: HttpMethod, url: Url) -> Result<DefaultRequestBuilder> {
+        Self::validate_anonymous_ballot_endpoint(&self.torii_url)?;
         let builder =
             DefaultRequestBuilder::new(method, url).with_transport(self.http_transport.clone());
-        if self.torii_request_timeout.is_zero() {
+        Ok(if self.torii_request_timeout.is_zero() {
             builder
         } else {
             builder.timeout(self.torii_request_timeout)
-        }
+        })
     }
 
     /// The submission request: the envelope frame and its media type, and none of this client's
@@ -147,12 +183,32 @@ impl Client {
     pub(crate) fn anonymous_ballot_submission_request(
         &self,
         envelope: &CanonicalAnonymousBallotEnvelopeV1,
-    ) -> DefaultRequestBuilder {
+    ) -> Result<DefaultRequestBuilder> {
         let url = join_torii_url(&self.torii_url, ANONYMOUS_BALLOT_SUBMIT_PATH);
-        self.public_ballot_request(HttpMethod::POST, url)
+        Ok(self
+            .public_ballot_request(HttpMethod::POST, url)?
             .header("Content-Type", APPLICATION_NORITO)
             .max_response_bytes(4096)
-            .body(envelope.as_bytes().to_vec())
+            .body(envelope.as_bytes().to_vec()))
+    }
+
+    fn send_public_ballot_request(
+        &self,
+        builder: DefaultRequestBuilder,
+    ) -> Result<Response<Vec<u8>>> {
+        let response = builder
+            .build()?
+            .send_blocking()
+            .map_err(|_| AnonymousBallotPeerUnavailable::Transport)?;
+        if matches!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ) {
+            return Err(AnonymousBallotPeerUnavailable::Deferred(response.status()).into());
+        }
+        self.enforce_alias_policy(&response)
+            .map_err(|_| eyre!("anonymous ballot peer failed alias verification"))?;
+        Ok(response)
     }
 
     /// POST `/v1/gov/anonymous-ballots`: submit one canonical signerless ballot envelope.
@@ -167,7 +223,8 @@ impl Client {
     /// a stable rejection code (`400`),
     /// a body above the node's limit (`413`), local back-pressure or deferral (`429`) and an
     /// unavailable node (`503`). Only the status is reported. An untrusted peer's response
-    /// body can contain identifying material.
+    /// body can contain identifying material. Transport errors, 429 and 503 return
+    /// [`AnonymousBallotPeerUnavailable`].
     pub fn submit_anonymous_ballot(
         &self,
         envelope: &CanonicalAnonymousBallotEnvelopeV1,
@@ -175,10 +232,8 @@ impl Client {
         if &envelope.envelope()?.network_id != self.network_id() {
             return Err(eyre!("anonymous ballot belongs to another network"));
         }
-        let response = self
-            .anonymous_ballot_submission_request(envelope)
-            .build()?
-            .send_blocking()?;
+        let response =
+            self.send_public_ballot_request(self.anonymous_ballot_submission_request(envelope)?)?;
         if response.status() != StatusCode::ACCEPTED {
             return Err(eyre!(
                 "anonymous ballot returned HTTP {}",
@@ -233,8 +288,8 @@ impl Client {
     }
 
     fn anonymous_family_read(&self, url: Url, max_bytes: usize, what: &str) -> Result<Vec<u8>> {
-        let response = self.send_builder(
-            self.public_ballot_request(HttpMethod::GET, url)
+        let response = self.send_public_ballot_request(
+            self.public_ballot_request(HttpMethod::GET, url)?
                 .header("Accept", APPLICATION_NORITO)
                 .max_response_bytes(max_bytes),
         )?;
@@ -251,14 +306,43 @@ mod tests {
     use crate::client::{
         evidence_http_tests::{
             base_url, capture_request, capture_requests, client_with_base_url, empty_response,
-            json_response,
+            json_response, with_mock_http,
         },
         tests::assert_canonical_account_signed_json_request,
     };
 
     #[test]
+    fn public_peer_urls_cannot_carry_credentials_or_insecure_remote_origins() {
+        for url in [
+            "https://peer.example/path",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8081",
+        ] {
+            Client::validate_anonymous_ballot_endpoint(&url.parse().unwrap()).unwrap();
+        }
+        for url in [
+            "http://peer.example",
+            "https://account@peer.example",
+            "https://peer.example/?key=value",
+            "https://peer.example/#account",
+        ] {
+            let url = url.parse().unwrap();
+            assert!(Client::validate_anonymous_ballot_endpoint(&url).is_err());
+            let mut client = client_with_base_url(base_url());
+            client.torii_url = url;
+            let ballot = envelope(*client.network_id());
+            assert!(client.anonymous_ballot_submission_request(&ballot).is_err());
+            let err = client
+                .anonymous_ballot_board(&BallotScopeV1::new([1; 64]))
+                .unwrap_err();
+            assert!(err.to_string().contains("credential-free"));
+            assert!(!err.to_string().contains("peer.example"));
+        }
+    }
+
+    #[test]
     fn public_records_and_acknowledgements_never_use_account_headers() {
-        let mut client = client_with_base_url(base_url());
+        let mut client = client_with_base_url("https://mock.local/".parse().unwrap());
         for name in [
             "Authorization",
             "Cookie",
@@ -319,8 +403,62 @@ mod tests {
     }
 
     #[test]
+    fn only_transient_ballot_responses_invite_an_exact_retry() {
+        let client = client_with_base_url("https://mock.local/".parse().unwrap());
+        let ballot = envelope(*client.network_id());
+        with_mock_http(
+            |_| Err(eyre!("untrusted peer-identifier")),
+            |transport| {
+                let error = client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .submit_anonymous_ballot(&ballot)
+                    .unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<AnonymousBallotPeerUnavailable>(),
+                    Some(AnonymousBallotPeerUnavailable::Transport)
+                ));
+                assert!(!format!("{error:?}").contains("peer-identifier"));
+            },
+        );
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::BAD_REQUEST,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::OK,
+        ] {
+            let mut response = json_response(status, "peer-identifier");
+            response
+                .headers_mut()
+                .insert(HEADER_SORA_PROOF, "invalid!".parse().unwrap());
+            let (_, requests) = capture_requests(response, |transport| {
+                let c = client.clone().with_test_http_transport(transport);
+                for error in [
+                    c.submit_anonymous_ballot(&ballot).unwrap_err(),
+                    c.anonymous_ballot_board(&BallotScopeV1::new([7; 64]))
+                        .unwrap_err(),
+                ] {
+                    assert_eq!(
+                        error.is::<AnonymousBallotPeerUnavailable>(),
+                        matches!(
+                            status,
+                            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                        )
+                    );
+                    assert!(!format!("{error:?}").contains("peer-identifier"));
+                    if status == StatusCode::OK {
+                        assert!(error.to_string().contains("alias verification"));
+                    }
+                }
+            });
+            assert_eq!(requests.len(), 2);
+        }
+    }
+
+    #[test]
     fn untrusted_error_bodies_are_not_returned_to_the_wallet() {
-        let client = client_with_base_url(base_url());
+        let client = client_with_base_url("https://mock.local/".parse().unwrap());
         let ballot = envelope(*client.network_id());
         let (_, sent) = capture_requests(
             json_response(StatusCode::BAD_REQUEST, r#"{"message":"peer-identifier"}"#),
@@ -345,7 +483,7 @@ mod tests {
             governance::types::{ProposalKind, RuntimeUpgradeProposal},
             runtime::lifecycle::{ChangeSetId, RuntimeNoticeV1, RuntimeUpgradeActionV1},
         };
-        let client = client_with_base_url(base_url());
+        let client = client_with_base_url("https://mock.local/".parse().unwrap());
         let request = CreateAnonymousParliamentAttemptV1 {
             proposal: ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
                 proposal_operator: client.account.clone(),
@@ -380,7 +518,7 @@ mod tests {
                 DeployContractProposal, ProposalKind,
             },
         };
-        let mut client = client_with_base_url(base_url());
+        let mut client = client_with_base_url("https://mock.local/".parse().unwrap());
         for name in [
             HEADER_ACCOUNT,
             HEADER_PUBLIC_KEY,
@@ -509,7 +647,7 @@ mod tests {
 
     #[test]
     fn a_ballot_request_carries_none_of_the_clients_credentials() {
-        let mut client = client_with_base_url(base_url());
+        let mut client = client_with_base_url("https://mock.local/".parse().unwrap());
         for (name, value) in [
             ("X-API-Token", "listener-secret"),
             ("Authorization", "Bearer session"),
@@ -524,6 +662,7 @@ mod tests {
         let envelope = envelope(*client.network_id());
         let snapshot = client
             .anonymous_ballot_submission_request(&envelope)
+            .expect("valid endpoint")
             .build()
             .expect("a request")
             .snapshot();
@@ -548,7 +687,7 @@ mod tests {
     fn read_paths_carry_one_canonical_lowercase_key() {
         assert_eq!(lower_hex(&[0x00, 0xab, 0x5f]), "00ab5f");
         let scope = BallotScopeV1::new([0xcd; 64]);
-        let client = client_with_base_url(base_url());
+        let client = client_with_base_url("https://mock.local/".parse().unwrap());
         let url = join_torii_url_with_path_segments(
             &client.torii_url,
             ANONYMOUS_BALLOT_BOARD_PATH,

@@ -10,6 +10,7 @@ from sumeragi_rust_source import _declaration, _source_code, read_body
 ROOT = Path(__file__).resolve().parents[2]
 ATTEMPT = "crates/iroha_core/src/governance/parliament_anonymous/restore.rs"
 WORLD = "crates/iroha_core/src/state/parliament_anonymous_tables.rs"
+PARAMETERS = "crates/iroha_data_model/src/parameter/parliament_ballot.rs"
 OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/SnapshotHeightSource.lean"
 
 # Match both passes and all intervening guards, including bootstrap-authority caching
@@ -116,6 +117,13 @@ RULES = {
         }
     }
 
+    // The committed cap can change after admission. No V1 policy could have admitted
+    // more than this many live attempts, even if the index matches the tables.
+    if due.len() > usize::from(ParliamentBallotParametersV1::MAX_NONTERMINAL_ATTEMPTS) {
+        return Err(Invalid(
+            "the anonymous Parliament due index exceeds the V1 admission ceiling".to_owned(),
+        ));
+    }
     let mut accepted = BTreeSet::new();
     for (id, attempt) in attempts.iter() {
         if attempt.attempt().id != *id {
@@ -158,6 +166,20 @@ RULES = {
             "a credential names the assignment {assignment:?}, which no anonymous Parliament attempt accepted"
         )));
     }
+    drop(accepted);
+    // The original holds one instruction. Even across different elections, a Network
+    // output can witness only one registration. History replay authenticates the hash.
+    let mut sources = BTreeSet::new();
+    for (_, record) in registrations.iter() {
+        let source = record.source;
+        let index = u32::try_from(source.input_index).map_err(|_| {
+            Invalid("credential source exceeds the Network input index range".to_owned())
+        })?;
+        if !sources.insert((source.height, index)) {
+            return Err(Invalid("two credentials name one signed input".to_owned()));
+        }
+    }
+    drop(sources);
     type StoredBoard<'a> = (&'a BallotScopeV1, &'a ParliamentBallotBoardRecordV1);
     let mut boards: BTreeMap<GovernanceAttemptId, Vec<StoredBoard<'_>>> = BTreeMap::new();
     for (scope, board) in stored_boards.iter() {
@@ -290,6 +312,10 @@ def sources(root=ROOT):
         hit = _declaration(code, head, None, WORLD)
         end = code.index(";", code.index("=", hit.end())) + 1
         items[key] = text[hit.start():end]
+    text = (root / PARAMETERS).read_text()
+    code = _source_code(text)
+    hit = _declaration(code, "pub const MAX_NONTERMINAL_ATTEMPTS:", "ParliamentBallotParametersV1", PARAMETERS)
+    items["max_nonterminal"] = text[hit.start():code.index(";", hit.end()) + 1]
     return items
 
 
@@ -297,6 +323,7 @@ def generate(items=None):
     items = sources() if items is None else items
     patterns = {key: (rule[3], items[key]) for key, rule in RULES.items()}
     patterns.update({key: (rule, items[key]) for key, (_, rule) in CONSTANTS.items()})
+    patterns["max_nonterminal"] = ("pub const MAX_NONTERMINAL_ATTEMPTS: u16 = 16;", items["max_nonterminal"])
     values = capture(patterns)
     ops = {"<": "<", "<=": "≤", ">": ">", ">=": "≥", "!=": "≠", "==": "="}
     def op(name):
@@ -436,6 +463,8 @@ structure WorldChecks (A : Type) where
   /-- Installation on the selected family in MEMBERS order. None is a local read failure. -/
   installed : Option (Fin 5 → Bool)
   registrations : Registrations
+  /-- Height and full Network input index projected from a boxed credential record. -/
+  registrationSource : Nat → Nat × Nat
   boards : List Board
   due : List (Nat × List Nat)
   receipts : List (Nat × Nat)
@@ -459,6 +488,13 @@ def derivedDue (w : WorldChecks A) (attempts : List (Nat × A)) : List (Nat × L
 
 def electionCredentials (r : Registrations) (accepted : List Nat) : Registrations :=
   accepted.filterMap fun a => (r.lookup a).map (fun value => (a, value))
+
+def registrationSources (w : WorldChecks A) : List (Nat × Nat) :=
+  w.registrations.map (fun pair => w.registrationSource pair.2)
+
+def sourcePositionsAdmitted (w : WorldChecks A) : Bool :=
+  decide (registrationSources w).Nodup &&
+    (registrationSources w).all (fun slot => decide (slot.2 < 2^32))
 
 def authorize (w : WorldChecks A) (network height : Nat) (a : A) (cached : Option BootstrapId) :
     Option (Option BootstrapId) := do
@@ -488,11 +524,13 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
+    decide (w.due.length ≤ 16) &&
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&
     w.due == derivedDue w attempts &&
     w.enactments cut attempts w.receipts &&
     (w.registrations.all fun pair => accepted.contains pair.1) &&
+    sourcePositionsAdmitted w &&
     (w.boards.all fun b => boardAdmitted cut (fun id => attempts.any (fun pair => pair.1 == id)) b) &&
     checkWorldAttempts cut network (fun n a => structural n a && w.retry attempts a)
       w attempts none w.boards

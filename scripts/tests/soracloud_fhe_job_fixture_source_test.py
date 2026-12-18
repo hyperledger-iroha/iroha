@@ -72,7 +72,8 @@ PROTECTED_FUNCTION_SHA256 = {
 }
 
 PROTECTED_INITIAL_FUNCTION_SHA256 = {
-    'state_with_initial_soracloud_permission': '6c71b4c5a5eb806d5c554217df414098f0713b47c890a8231faf283cdcead5d7',
+    'state_with_initial_soracloud_permission': '4ce9cea702dfd756f45e8cc9e5478d6695d98fb2bc6cda9ff598c04edfae908f',
+    'state_with_initial_soracloud_permission_on_chain': 'e018bd1ee4ed54929802ff0eeeef2a3551949a8dd6b111323e453c2400563b65',
     'initial_soracloud_header': '16fe1749ae84ccd93c527fcf764e560a6a4c2ba70470a70d232456a16d8c6852',
     'initial_soracloud_fixture_owns_original_genesis_and_preserves_exact_permission': '2456a57011b8eee5797894a87666f52c50ceaccf524ec270d24fb3a6d110d534',
 }
@@ -666,8 +667,11 @@ class SoracloudFheJobFixtureSourceTest(unittest.TestCase):
         source = SOURCE.read_text()
         initial_fixture = INITIAL_FIXTURE_SOURCE.read_text()
         for name, old, new, occurrences in (
-            ("state_with_initial_soracloud_permission", "let state = prepared.state;", "let state = Arc::clone(&prepared.state);", 1),
-            ("state_with_initial_soracloud_permission", "startup::apply_genesis(", "startup::discard_genesis(", 1),
+            ("state_with_initial_soracloud_permission", "state_with_initial_soracloud_permission_on_chain(", "state_with_soracloud_permission_on_chain(", 1),
+            ("state_with_initial_soracloud_permission", "00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000001", 1),
+            ("state_with_initial_soracloud_permission_on_chain", "config.chain_id = chain_id;", "// chain binding removed", 1),
+            ("state_with_initial_soracloud_permission_on_chain", "let state = prepared.state;", "let state = Arc::clone(&prepared.state);", 1),
+            ("state_with_initial_soracloud_permission_on_chain", "startup::apply_genesis(", "startup::discard_genesis(", 1),
             ("initial_soracloud_header", "state.view().latest_block_hash()", "None", 1),
             ("initial_soracloud_fixture_owns_original_genesis_and_preserves_exact_permission", "require_soracloud_permission(&ALICE_ID, &transaction)?;", "// permission assertion removed", 2),
         ):

@@ -1123,10 +1123,13 @@ The default `JsonDeserialize::json_from_value` adapter serializes its native
 `Value` input through the count-first bounded writer. Its exact temporary JSON
 buffer is charged to the active decode scope before allocation; the subsequent
 typed parser retains that scope and independently charges its destination owners.
-This complete-document scratch is not a single decoded string field. The native
-`Value` writer identifies empty arrays and objects explicitly: an empty terminal
-at structural depth 33 requires no child level, while populated containers retain
-the original child-level guard. Its paired sink entry and exit remain mandatory.
+This complete-document scratch is not a single decoded string field.
+
+The checked writers for native `Value` trees and already validated JSON text
+both admit an empty array or object at structural depth 33. A populated
+container needs another level for its children. The text writer preserves
+whitespace inside empty containers. Every successful container entry has a
+matching exit, including when the sink refuses a write.
 
 Owned `Parser` strings, `Parser`/`TapeWalker` string-reference and key readers,
 and native string/map conversions check decoded UTF-8 field bytes against the

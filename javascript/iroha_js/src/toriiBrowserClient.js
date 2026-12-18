@@ -45,7 +45,7 @@ import {
   PIPELINE_STATUS_MISS_MAX_BYTES,
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
-import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
+import { isExactJsonMediaType, matchesFetchContentLength } from "./toriiBoundedResponse.js";
 import { requireAccountRowController } from "./accountControllerRead.js";
 import { normalizeMultisigSpecPayload } from "./multisigSpecResponse.js";
 import { inspectToriiAccountIdentityViaNativeTransport, requireToriiNativeIdentity } from "./nativeAccountInspection.js";
@@ -1518,6 +1518,7 @@ async function readBoundedResponseBytes(response, maximumBodyBytes, context, sig
   }
   const rawContentLength = response?.headers?.get?.("content-length");
   let declaredLength = null;
+  let contentEncoding;
   if (rawContentLength !== null && rawContentLength !== undefined) {
     if (
       typeof rawContentLength !== "string"
@@ -1526,6 +1527,7 @@ async function readBoundedResponseBytes(response, maximumBodyBytes, context, sig
       rejectType(`${context} Content-Length${TEXT_MUST_BE_A_2}canonical unsigned decimal integer`);
     }
     declaredLength = Number(rawContentLength);
+    contentEncoding = response.headers.get("content-encoding");
     if (
       !Number.isSafeInteger(declaredLength)
       || declaredLength > maximumBodyBytes
@@ -1608,7 +1610,7 @@ async function readBoundedResponseBytes(response, maximumBodyBytes, context, sig
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  if (declaredLength !== null && declaredLength !== totalBytes) {
+  if (declaredLength !== null && !matchesFetchContentLength(declaredLength, totalBytes, contentEncoding)) {
     rejectType(`${context} Content-Length${TEXT_DOES_NOT_MATCH_THE}response body`);
   }
   return bytes;

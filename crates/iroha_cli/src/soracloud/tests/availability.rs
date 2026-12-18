@@ -131,6 +131,17 @@ fn availability_accounts_for_guest_trust_vmm_overhead_storage_and_spares() {
     bundle.service.replicas = NonZeroU16::new(1).unwrap();
     bundle.container.resources.cpu_millis = NonZeroU32::new(1_000).unwrap();
     bundle.container.resources.memory_bytes = NonZeroU64::new(512 * 1024 * 1024).unwrap();
+    // Exercise ISA exclusion independently of which native guest Taira publishes.
+    let images = &bundle.container.inrou.as_ref().unwrap().guest_images;
+    assert_eq!(images.len(), 1);
+    let (&isa, image) = images.first_key_value().unwrap();
+    let other_isa = match isa {
+        SoraInrouGuestIsaV1::X8664 => SoraInrouGuestIsaV1::Aarch64,
+        SoraInrouGuestIsaV1::Aarch64 => SoraInrouGuestIsaV1::X8664,
+    };
+    for host in &mut snapshot.active_inrou_hosts {
+        host.supported_guest_isas = BTreeSet::from([other_isa]);
+    }
     let request = [(&bundle, &SoraServiceMutationPreconditionV1::ServiceAbsent)];
     let check = |snapshot: &NetworkControlPlaneSnapshotV1| {
         availability::preflight(&targets, snapshot, request)
@@ -142,7 +153,7 @@ fn availability_accounts_for_guest_trust_vmm_overhead_storage_and_spares() {
             .contains("no guest image for host ISA")
     );
     let host = &mut snapshot.active_inrou_hosts[0];
-    host.supported_guest_isas = BTreeSet::from([SoraInrouGuestIsaV1::Aarch64]);
+    host.supported_guest_isas = BTreeSet::from([isa]);
     assert!(
         check(&snapshot)
             .unwrap_err()
@@ -150,7 +161,7 @@ fn availability_accounts_for_guest_trust_vmm_overhead_storage_and_spares() {
             .contains("guest artifact differs")
     );
     let host = &mut snapshot.active_inrou_hosts[0];
-    host.trusted_guest_artifact = sample_published_inrou_artifact(0xAB);
+    host.trusted_guest_artifact = image.published_artifact.clone();
     let resources = bundle.container.resources;
     let cpu = u32::try_from(resources.checked_inrou_host_cpu_millis().unwrap()).unwrap();
     let memory = resources.checked_inrou_host_memory_bytes().unwrap();

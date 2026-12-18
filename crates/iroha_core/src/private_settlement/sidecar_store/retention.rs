@@ -157,53 +157,62 @@ impl PrivateSettlementFileSidecarStoreV1 {
         }
         let key = priced_staged_leg_key_v1(verified.bundle_id().0, verified.leg_ordinal());
         let mut guard = self.state.lock().map_err(|_| Error::Backend)?;
-        let state = &mut *guard;
-        ensure_healthy_v1(state)?;
-        let index = &mut state.priced;
-        if index.staged.get(&key) != Some(verified) {
-            return Err(Error::InvalidTransition);
-        }
-        if index.registered.contains(&key) {
-            return Ok(());
-        }
-        let directory = index.directory.as_ref().ok_or(Error::Corrupt)?;
-        let held = index.held.get(&key).ok_or(Error::Corrupt)?;
-        let shared = *index
-            .shared
-            .get(&held.body.shared_evidence_digest)
-            .ok_or(Error::Corrupt)?;
-        let charge = held.charge_bytes(shared)?;
-        let name = priced_file_name_v1(key, PRICED_STAGED_PREPARE_EXTENSION_V1);
-        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        validate_sidecar_target_v1(directory, &name, true)?;
-        let old =
-            read_private_journal_bytes_v1(directory, &name, PRICED_STAGED_PREPARE_MAX_BYTES_V1)?;
-        let pin = held.pin()?;
-        let bytes = encode_priced_staged_record_v1(verified, pin, true)?;
-        if old.as_slice() != encode_priced_staged_record_v1(verified, pin, false)?.as_slice()
-            || bytes.len() != old.len()
-        {
-            return Err(Error::Corrupt);
-        }
-        state.poisoned = true;
-        state.inventory.change_priced(
-            self,
-            PricedRecordV1::Prepare(key),
-            Some(Hash::new(old.as_slice())),
-            Some(Hash::new(&bytes)),
-            || {
-                directory
-                    .write_atomic_from_staging(&self.staging, &name, &bytes, PublishMode::Replace)
-                    .map_err(|_| Error::Backend)
-            },
-        )?;
-        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        state
-            .accounting
-            .release(&held.sponsor, true, false, charge)?;
-        index.registered.insert(key);
-        state.poisoned = false;
-        Ok(())
+        ensure_healthy_v1(&guard)?;
+        Self::commit_transition_v1(&mut guard, |state| {
+            let index = &mut state.priced;
+            if index.staged.get(&key) != Some(verified) {
+                return Err(Error::InvalidTransition);
+            }
+            if index.registered.contains(&key) {
+                return Ok(());
+            }
+            let directory = index.directory.as_ref().ok_or(Error::Corrupt)?;
+            let held = index.held.get(&key).ok_or(Error::Corrupt)?;
+            let shared = *index
+                .shared
+                .get(&held.body.shared_evidence_digest)
+                .ok_or(Error::Corrupt)?;
+            let charge = held.charge_bytes(shared)?;
+            let name = priced_file_name_v1(key, PRICED_STAGED_PREPARE_EXTENSION_V1);
+            validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+            validate_sidecar_target_v1(directory, &name, true)?;
+            let old = read_private_journal_bytes_v1(
+                directory,
+                &name,
+                PRICED_STAGED_PREPARE_MAX_BYTES_V1,
+            )?;
+            let pin = held.pin()?;
+            let bytes = encode_priced_staged_record_v1(verified, pin, true)?;
+            if old.as_slice() != encode_priced_staged_record_v1(verified, pin, false)?.as_slice()
+                || bytes.len() != old.len()
+            {
+                return Err(Error::Corrupt);
+            }
+            state.poisoned = true;
+            state.inventory.change_priced(
+                self,
+                PricedRecordV1::Prepare(key),
+                Some(Hash::new(old.as_slice())),
+                Some(Hash::new(&bytes)),
+                || {
+                    directory
+                        .write_atomic_from_staging(
+                            &self.staging,
+                            &name,
+                            &bytes,
+                            PublishMode::Replace,
+                        )
+                        .map_err(|_| Error::Backend)
+                },
+            )?;
+            validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+            state
+                .accounting
+                .release(&held.sponsor, true, false, charge)?;
+            index.registered.insert(key);
+            state.poisoned = false;
+            Ok(())
+        })
     }
 
     /// The caller holds the store mutex and supplies the authoritative height.

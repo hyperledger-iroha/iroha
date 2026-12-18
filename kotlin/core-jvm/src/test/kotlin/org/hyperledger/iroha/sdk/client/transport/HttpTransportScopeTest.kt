@@ -164,23 +164,28 @@ class HttpTransportScopeTest {
     }
 
     @Test
-    fun scheduledPollHonorsDeadlineAfterSlowObservers() {
+    fun scheduledPollHonorsDeadlineWhileRetryOrObserverIsBlocked() {
         val hash = "ab".repeat(32)
         val timeoutMs = 500L
         val queued = TransportResponse.builder().setStatusCode(200).setBody(
             """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}""".toByteArray(),
         ).build()
-        for (stage in listOf("request", "status", "response", "failure")) {
+        for (stage in listOf("dispatch", "request", "status", "response", "failure")) {
             var calls = 0
-            var observed = false
+            val blocked = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val lateResponse = CompletableFuture<TransportResponse>()
             fun overrun() {
-                // The second poll runs on the scheduler that owns the timer.
-                observed = true
-                Thread.sleep(timeoutMs)
+                blocked.countDown()
+                check(release.await(8, TimeUnit.SECONDS))
             }
             val backend = object : HttpTransportExecutor {
                 override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
                     if (++calls == 2) {
+                        if (stage == "dispatch") {
+                            overrun()
+                            return lateResponse
+                        }
                         if (stage == "failure") return CompletableFuture<TransportResponse>().also {
                             it.completeExceptionally(IOException("connection reset"))
                         }
@@ -205,7 +210,8 @@ class HttpTransportScopeTest {
                     if (stage == "failure") overrun()
                 }
             }
-            val options = PipelineStatusOptions(intervalMillis = 1, timeoutMillis = timeoutMs, observer = { _, _, attempt ->
+            val interval = if (stage == "dispatch") 0L else 1L
+            val options = PipelineStatusOptions(intervalMillis = interval, timeoutMillis = timeoutMs, observer = { _, _, attempt ->
                 if (attempt == 2 && stage == "status") {
                     overrun()
                     throw IOException("status observer failed")
@@ -213,12 +219,59 @@ class HttpTransportScopeTest {
             })
             HttpClientTransport(backend, ClientConfig.builder().addObserver(observer).build()).use { client ->
                 val result = client.waitForTransactionStatus(hash, options)
-                val error = assertFailsWith<ExecutionException> { result.get(5, TimeUnit.SECONDS) }
-                val timeout = assertIs<TransactionTimeoutException>(error.cause, stage)
-                assertTrue(observed, stage)
-                assertEquals(hash, timeout.hashHex)
-                assertEquals(if (stage == "status") 2 else 1, timeout.attempts)
-                assertEquals(if (stage == "request") 1 else 2, calls)
+                try {
+                    assertTrue(blocked.await(3, TimeUnit.SECONDS), stage)
+                    val error = assertFailsWith<ExecutionException>(stage) { result.get(3, TimeUnit.SECONDS) }
+                    val timeout = assertIs<TransactionTimeoutException>(error.cause, stage)
+                    assertEquals(hash, timeout.hashHex)
+                    assertEquals(if (stage == "status") 2 else 1, timeout.attempts)
+                    assertEquals(if (stage == "request") 1 else 2, calls)
+                } finally {
+                    release.countDown()
+                }
+                if (stage == "dispatch") {
+                    assertFailsWith<CancellationException> { lateResponse.get(3, TimeUnit.SECONDS) }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun closeStopsABlockedRetryAndCancelsItsLateResponse() {
+        val entered = CountDownLatch(1)
+        val interrupted = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val backend = object : DeferredBackend() {
+            override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
+                val pending = super.execute(request)
+                if (responses.size == 2) {
+                    entered.countDown()
+                    try {
+                        check(release.await(8, TimeUnit.SECONDS))
+                    } catch (_: InterruptedException) {
+                        interrupted.countDown()
+                    }
+                }
+                return pending
+            }
+        }
+        val hash = "ab".repeat(32)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val wait = client.waitForTransactionStatus(hash, PipelineStatusOptions(intervalMillis = 0))
+            backend.responses.single().complete(
+                TransportResponse.builder().setStatusCode(200).setBody(
+                    """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}""".toByteArray(),
+                ).build(),
+            )
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                client.close()
+                assertTrue(wait.isCancelled)
+                assertTrue(interrupted.await(3, TimeUnit.SECONDS))
+                assertFailsWith<CancellationException> { backend.responses.last().get(3, TimeUnit.SECONDS) }
+                assertEquals(0, backend.closes)
+            } finally {
+                release.countDown()
             }
         }
     }

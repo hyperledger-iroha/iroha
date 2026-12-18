@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import iroha_torii_client.parliament_api as parliament_api_module
 import pytest
 import requests
 from client_test_support import CANONICAL_OWNER
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from iroha_torii_client import (
     PARLIAMENT_ATTEMPT_CREATE_WIRE_ID_V1,
     PARLIAMENT_ATTEMPT_DRAFT_PATH_V1,
@@ -25,7 +27,9 @@ from iroha_torii_client import (
     ParliamentTransitionDraftResponseV1,
     ToriiCanonicalRequestAuth,
     ToriiClient,
+    canonical_network_request_signature_message,
 )
+from iroha_torii_client.account_id_commitment import AccountIdBytes
 from iroha_torii_client.norito_frame import (
     schema_hash_for_type_name,
     validate_opaque_norito_frame,
@@ -1587,12 +1591,29 @@ def test_anonymous_draft_has_normal_account_authentication(public_anonymous_draf
     kind, path, instruction, frame, response, _ = public_anonymous_draft
     session = RecordingSession()
     session.queue(_json_response(response))
+    key = Ed25519PrivateKey.generate()
+    public_key = key.public_key().public_bytes_raw()
+    owner = AccountIdBytes.single_key("ed25519", public_key)
+    auth = ToriiCanonicalRequestAuth(
+        network_id=NETWORK_ID,
+        account_id=owner.to_i105(753),
+        signer=key.sign,
+        public_key=public_key,
+    )
     result = ToriiClient("https://node.test", session=session).draft_anonymous_parliament_instruction_v1(
-        kind, instruction, expected_frame=frame, canonical_auth=_auth()
+        kind, instruction, expected_frame=frame, canonical_auth=auth
     )
     assert result.payload_hex == response["payload_hex"]
     call, = session.calls
     assert call["url"] == "https://node.test" + path
     assert call["method"] == "POST" and not call["allow_redirects"]
     assert json.loads(call["data"]) == instruction
-    assert call["headers"]["X-Iroha-Signature"]
+    headers = call["headers"]
+    assert headers["X-Iroha-Account"] == "0x" + owner.bytes.hex()
+    assert base64.b64decode(headers["X-Iroha-Public-Key"], validate=True) == public_key
+    message = canonical_network_request_signature_message(
+        NETWORK_ID, "POST", path, call["data"],
+        timestamp_ms=int(headers["X-Iroha-Timestamp-Ms"]),
+        nonce=headers["X-Iroha-Nonce"],
+    )
+    key.public_key().verify(base64.b64decode(headers["X-Iroha-Signature"], validate=True), message)

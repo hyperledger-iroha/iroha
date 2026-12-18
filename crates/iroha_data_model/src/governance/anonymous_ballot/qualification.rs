@@ -9,9 +9,10 @@
 //! or governance instruction asserts qualification, and engineering completion, local
 //! tests or this module never constitute it. The constant records production
 //! qualification; it does not prohibit engineering testing of the actual candidate.
-//! Core integration is pending, including production enforcement at binding attempt
-//! creation, registration, sealing, admission, inclusion, certification and enactment.
-//! The local protocol tests run without claiming this record exists.
+//! Core selects a [purpose](super::ParliamentBallotPurposeV1) from the release and
+//! committed authority at attempt creation. Registration and retries recheck the recorded
+//! authority. A candidate-testing policy authorizes testing on a root that has installed
+//! the family. Its certificate cannot authorize enactment.
 //!
 //! The certificate-scoped network-bootstrap purpose of Taira
 //! ([`ParliamentNetworkBootstrapV1`](super::ParliamentNetworkBootstrapV1)) is production

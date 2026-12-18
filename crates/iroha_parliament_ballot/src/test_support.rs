@@ -239,31 +239,31 @@ pub const FIXTURE_BALLOTS: [FixtureBallot; 5] = [
         member: 0,
         vote: BallotChoiceV1::Aye,
         tape: 0x10,
-        nonce: offset_nonce(110_609_495),
+        nonce: offset_nonce(1_514_254_650),
     },
     FixtureBallot {
         member: 1,
         vote: BallotChoiceV1::Nay,
         tape: 0x11,
-        nonce: offset_nonce(400_695_293),
+        nonce: offset_nonce(8_200_301),
     },
     FixtureBallot {
         member: 2,
         vote: BallotChoiceV1::Aye,
         tape: 0x12,
-        nonce: offset_nonce(812_400_381),
+        nonce: offset_nonce(616_402_358),
     },
     FixtureBallot {
         member: 3,
         vote: BallotChoiceV1::Abstain,
         tape: 0x13,
-        nonce: offset_nonce(153_706_119),
+        nonce: offset_nonce(68_680_544),
     },
     FixtureBallot {
         member: 0,
         vote: BallotChoiceV1::Nay,
         tape: 0x14,
-        nonce: offset_nonce(213_200_714),
+        nonce: offset_nonce(63_171_221),
     },
 ];
 
@@ -271,7 +271,7 @@ pub const FIXTURE_BALLOTS: [FixtureBallot; 5] = [
 pub const FORGED_PROOF_BYTE: usize = 1_000;
 
 /// Pinned 28-bit stamp nonce of the forged ballot.
-pub const FORGED_NONCE: [u8; 32] = offset_nonce(202_597_833);
+pub const FORGED_NONCE: [u8; 32] = offset_nonce(65_146_288);
 
 /// The authorization (every field but the stamp) of fixture ballot `index`, proved once.
 pub fn fixture_authorization(index: usize) -> AnonymousBallotAuthorizationV1 {
@@ -279,6 +279,21 @@ pub fn fixture_authorization(index: usize) -> AnonymousBallotAuthorizationV1 {
     PROOFS[index]
         .get_or_init(|| prove_fixture(&scoped_context(), &FIXTURE_BALLOTS[index]))
         .clone()
+}
+
+/// Check the scripted start before a wallet test enters an unbounded 28-bit search.
+pub fn verified_fixture(index: usize) -> FixtureBallot {
+    let fixture = FIXTURE_BALLOTS[index];
+    assert!(
+        iroha_data_model::governance::anonymous_ballot::digests::verify_stamp_v1(
+            &fixture_authorization(index),
+            scoped_context().context(),
+            &AdmissionNonceV1::new(fixture.nonce),
+        )
+        .expect("stamp"),
+        "re-mine fixture {index} before exercising the wallet search"
+    );
+    fixture
 }
 
 /// Prove a fixture ballot directly through the proof crate, independently of the wallet.
@@ -515,7 +530,7 @@ pub(crate) fn signed_fixture_ballot(
             .unwrap();
     let target =
         stamp_payload_digest_encoded_v1(&authorization, context.encoded_context()).unwrap();
-    let envelope = fixture_envelope_v1(&authorization, offset_nonce(402_357_515)).unwrap();
+    let envelope = fixture_envelope_v1(&authorization, offset_nonce(633_939_385)).unwrap();
     assert!(
         iroha_data_model::governance::anonymous_ballot::digests::verify_stamp_encoded_v1(
             &authorization,

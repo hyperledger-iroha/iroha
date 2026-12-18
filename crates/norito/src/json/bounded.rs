@@ -96,7 +96,7 @@ pub trait JsonWriteSink {
     /// Enter an array or object which the writer has established is empty.
     ///
     /// The matching [`Self::end_container`] is still required. Between these calls the
-    /// writer must emit only that empty container's delimiters. Checked built-in sinks
+    /// writer may emit only its delimiters and optional JSON whitespace. Checked built-in sinks
     /// admit the terminal structural level without reserving a nonexistent child level.
     /// Other sinks retain their ordinary paired container ownership by default.
     fn begin_empty_container(&mut self) -> Result<(), BoundedJsonError> {
@@ -357,7 +357,11 @@ pub fn bounded_json_value_len_at_depth(
         depth: enclosing_depth,
         ..CheckedJsonSink::new(Destination::Count { limit: max_bytes })
     };
-    write_value_to(value, &mut counter, enclosing_depth)?;
+    write_value_to(
+        value,
+        &mut counter,
+        MAX_JSON_VALUE_NESTING_DEPTH.saturating_sub(enclosing_depth),
+    )?;
     Ok(counter.length)
 }
 
@@ -724,10 +728,11 @@ pub fn write_json_unbounded<T: FastJsonWrite + ?Sized>(value: &T, output: &mut S
 }
 impl FastJsonWrite for Value {
     fn write_json(&self, output: &mut String) {
-        super::write_value_to_string(self, output, false, 0);
+        write_value_to(self, &mut UnboundedJsonSink::new(output), usize::MAX)
+            .expect("an ordinary string accepts every JSON value");
     }
     fn write_json_to(&self, output: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
-        write_value_to(self, output, 0)
+        write_value_to(self, output, MAX_JSON_VALUE_NESTING_DEPTH)
     }
 }
 impl<T: JsonSerialize + ?Sized> FastJsonWrite for Box<T> {
@@ -1091,151 +1096,113 @@ impl<T: JsonObjectKey + ?Sized> JsonObjectKey for &T {
         (**self).visit_json_key_text_checked(visitor)
     }
 }
-pub(super) fn write_value_to<S: JsonWriteSink + ?Sized>(
+
+pub(super) fn begin_value_container<S: JsonWriteSink + ?Sized>(
+    output: &mut S,
+    empty: bool,
+) -> Result<(), BoundedJsonError> {
+    if empty {
+        output.begin_empty_container()
+    } else {
+        output.begin_container()
+    }
+}
+
+/// Walk native values in wire order, retaining one iterator per open container.
+/// Checked callers pass their remaining depth. Only an ordinary string writer
+/// can outgrow the fixed stack when given a deeper, programmatically built tree.
+fn write_value_to<S: JsonWriteSink + ?Sized>(
     value: &Value,
     output: &mut S,
-    depth: usize,
+    max_depth: usize,
 ) -> Result<(), BoundedJsonError> {
-    enum Frame<'a> {
-        Value(&'a Value, usize),
-        Array {
-            values: core::slice::Iter<'a, Value>,
-            child_depth: usize,
-            wrote_value: bool,
-        },
-        Object {
-            values: std::collections::btree_map::Iter<'a, String, Value>,
-            child_depth: usize,
-            wrote_value: bool,
-        },
+    enum Children<'a> {
+        Array(core::slice::Iter<'a, Value>),
+        Object(std::collections::btree_map::Iter<'a, String, Value>),
     }
 
-    // One frame is needed for each admitted container plus its current child.
-    // The extra slot lets an unchecked custom sink reach the first forbidden
-    // child and receive the same `Unsupported` error as the recursive walker.
-    const FRAME_CAPACITY: usize = MAX_JSON_VALUE_NESTING_DEPTH + 1;
-    let mut frames: [Option<Frame<'_>>; FRAME_CAPACITY] = [const { None }; FRAME_CAPACITY];
-    frames[0] = Some(Frame::Value(value, depth));
-    let mut frame_count = 1_usize;
+    // Write a scalar immediately or return the children to visit next.
+    #[inline]
+    fn write_or_descend<'a>(
+        value: &'a Value,
+        output: &mut (impl JsonWriteSink + ?Sized),
+        remaining: usize,
+    ) -> Result<Option<Children<'a>>, BoundedJsonError> {
+        if remaining == 0 {
+            return Err(BoundedJsonError::Unsupported);
+        }
+        match value {
+            Value::Null => output.push_str("null")?,
+            Value::Bool(value) => output.push_str(if *value { "true" } else { "false" })?,
+            Value::Number(native::Number::I64(value)) => write_i64_to(*value, output)?,
+            Value::Number(native::Number::U64(value)) => write_u128_to(u128::from(*value), output)?,
+            Value::Number(native::Number::U128(value)) => write_u128_to(*value, output)?,
+            Value::Number(native::Number::F64(value)) => write_f64_to(*value, output)?,
+            Value::String(text) => write_json_string_to(text, output)?,
+            Value::Array(items) => return Ok(Some(Children::Array(items.iter()))),
+            Value::Object(items) => return Ok(Some(Children::Object(items.iter()))),
+        }
+        Ok(None)
+    }
 
-    let mut entered_containers = 0_usize;
-    let result = (|| {
-        while frame_count != 0 {
-            frame_count -= 1;
-            let frame = frames[frame_count]
-                .take()
-                .expect("JSON value writer frame must be initialized");
-            match frame {
-                Frame::Value(value, depth) => {
-                    if depth >= MAX_JSON_VALUE_NESTING_DEPTH {
-                        return Err(BoundedJsonError::Unsupported);
-                    }
-                    match value {
-                        Value::Null => output.push_str("null")?,
-                        Value::Bool(value) => {
-                            output.push_str(if *value { "true" } else { "false" })?;
-                        }
-                        Value::Number(native::Number::I64(value)) => write_i64_to(*value, output)?,
-                        Value::Number(native::Number::U64(value)) => {
-                            write_u128_to(u128::from(*value), output)?;
-                        }
-                        Value::Number(native::Number::U128(value)) => {
-                            write_u128_to(*value, output)?;
-                        }
-                        Value::Number(native::Number::F64(value)) => write_f64_to(*value, output)?,
-                        Value::String(value) => write_json_string_to(value, output)?,
-                        Value::Array(values) => {
-                            if values.is_empty() {
-                                output.begin_empty_container()?;
-                            } else {
-                                output.begin_container()?;
-                            }
-                            entered_containers += 1;
-                            output.push('[')?;
-                            let child_depth =
-                                depth.checked_add(1).ok_or(BoundedJsonError::Unsupported)?;
-                            frames[frame_count] = Some(Frame::Array {
-                                values: values.iter(),
-                                child_depth,
-                                wrote_value: false,
-                            });
-                            frame_count += 1;
-                        }
-                        Value::Object(values) => {
-                            if values.is_empty() {
-                                output.begin_empty_container()?;
-                            } else {
-                                output.begin_container()?;
-                            }
-                            entered_containers += 1;
-                            output.push('{')?;
-                            let child_depth =
-                                depth.checked_add(1).ok_or(BoundedJsonError::Unsupported)?;
-                            frames[frame_count] = Some(Frame::Object {
-                                values: values.iter(),
-                                child_depth,
-                                wrote_value: false,
-                            });
-                            frame_count += 1;
-                        }
-                    }
-                }
-                Frame::Array {
-                    mut values,
-                    child_depth,
-                    wrote_value,
-                } => {
-                    if let Some(value) = values.next() {
-                        if wrote_value {
-                            output.push(',')?;
-                        }
-                        frames[frame_count] = Some(Frame::Array {
-                            values,
-                            child_depth,
-                            wrote_value: true,
-                        });
-                        frame_count += 1;
-                        frames[frame_count] = Some(Frame::Value(value, child_depth));
-                        frame_count += 1;
-                    } else {
-                        output.push(']')?;
-                        output.end_container();
-                        entered_containers -= 1;
-                    }
-                }
-                Frame::Object {
-                    mut values,
-                    child_depth,
-                    wrote_value,
-                } => {
-                    if let Some((key, value)) = values.next() {
-                        if wrote_value {
-                            output.push(',')?;
-                        }
-                        write_json_string_to(key, output)?;
-                        output.push(':')?;
-                        frames[frame_count] = Some(Frame::Object {
-                            values,
-                            child_depth,
-                            wrote_value: true,
-                        });
-                        frame_count += 1;
-                        frames[frame_count] = Some(Frame::Value(value, child_depth));
-                        frame_count += 1;
-                    } else {
-                        output.push('}')?;
-                        output.end_container();
-                        entered_containers -= 1;
-                    }
-                }
+    let mut container = write_or_descend(value, output, max_depth)?;
+    if container.is_none() {
+        return Ok(());
+    }
+    let mut parents = [const { None }; MAX_JSON_VALUE_NESTING_DEPTH];
+    let mut overflow = Vec::new();
+    let mut open = 0;
+    let result = (|| loop {
+        let first = container.is_some();
+        if let Some(children) = container.take() {
+            let (delimiter, empty) = match &children {
+                Children::Array(items) => ('[', items.len() == 0),
+                Children::Object(items) => ('{', items.len() == 0),
+            };
+            begin_value_container(output, empty)?;
+            if let Some(slot) = parents.get_mut(open) {
+                *slot = Some(children);
+            } else {
+                overflow.push(children);
             }
+            open += 1;
+            output.push(delimiter)?;
         }
 
-        Ok(())
+        let parent = if let Some(slot) = parents.get_mut(open - 1) {
+            slot.as_mut()
+        } else {
+            overflow.last_mut()
+        }
+        .expect("every open container has a parent iterator");
+        let (next, close) = match parent {
+            Children::Array(items) => (items.next().map(|item| (None, item)), ']'),
+            Children::Object(items) => (items.next().map(|(key, item)| (Some(key), item)), '}'),
+        };
+        if let Some((key, child)) = next {
+            if !first {
+                output.push(',')?;
+            }
+            if let Some(key) = key {
+                write_json_string_to(key, output)?;
+                output.push(':')?;
+            }
+            container = write_or_descend(child, output, max_depth - open)?;
+        } else {
+            output.push(close)?;
+            output.end_container();
+            if open > parents.len() {
+                overflow.pop();
+            }
+            open -= 1;
+            if open == 0 {
+                return Ok(());
+            }
+        }
     })();
-    while entered_containers != 0 {
+    // A refused opener, key, value or closer still owns its successful enters.
+    for _ in 0..open {
         output.end_container();
-        entered_containers -= 1;
     }
     result
 }
@@ -1588,6 +1555,30 @@ mod tests {
     fn programmatic_object_depth_matches_the_parser_boundary() {
         assert_programmatic_depth_boundary(nested_object_value);
     }
+
+    #[test]
+    fn ordinary_values_resume_siblings_after_deep_nesting() {
+        let depth = MAX_JSON_VALUE_NESTING_DEPTH * 2;
+        let nested = nested_alternating_value(depth);
+        let value = Value::Array(vec![nested, Value::Bool(false), Value::Array(vec![])]);
+        let mut output = String::from("prefix:");
+        value.write_json(&mut output);
+        assert_eq!(
+            output,
+            format!("prefix:[{},false,[]]", nested_alternating_json(depth))
+        );
+
+        // Even a sink with no limit of its own must respect the checked entry point.
+        output.clear();
+        assert_eq!(
+            value.write_json_to(&mut UnboundedJsonSink::new(&mut output)),
+            Err(BoundedJsonError::Unsupported)
+        );
+        let prefix = r#"{"nested":["#.repeat((MAX_JSON_VALUE_NESTING_DEPTH - 1) / 2);
+        assert_eq!(output, format!("[{prefix}"));
+        super::super::drop_json_value_iteratively(value);
+    }
+
     #[test]
     fn programmatic_value_writer_fits_a_128k_stack() {
         std::thread::Builder::new()
@@ -2192,7 +2183,7 @@ mod empty_terminal_tests {
             }
         }
         let (value, text) = nested_empty(MAX_JSON_VALUE_NESTING_DEPTH, false, true);
-        for remaining in [text.len(), text.len() - 1] {
+        for remaining in 0..=text.len() {
             let mut sink = RecordingSink {
                 depth: 3,
                 entries: 0,
@@ -2205,7 +2196,9 @@ mod empty_terminal_tests {
             } else {
                 assert_eq!(result, Err(BoundedJsonError::BodyTooLarge));
             }
-            assert_eq!(sink.entries, MAX_JSON_VALUE_NESTING_DEPTH);
+            if remaining >= text.len() - 1 {
+                assert_eq!(sink.entries, MAX_JSON_VALUE_NESTING_DEPTH);
+            }
             assert_eq!(sink.exits, sink.entries);
             assert_eq!(
                 sink.depth, 3,

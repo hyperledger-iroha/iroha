@@ -16,7 +16,8 @@ import org.hyperledger.iroha.sdk.json.JsonNumber
 
 /** One read-only quote, with fresh authentication per capacity retry and one cancellation owner. */
 internal class FeeQuoteRetryV1<T>(
-    private val scheduler: ScheduledExecutorService,
+    private val deadlines: ScheduledExecutorService,
+    private val retries: ScheduledExecutorService,
     timeout: Duration,
     private val freshAuthentication: Boolean,
     private val request: () -> TransportRequest,
@@ -50,7 +51,7 @@ internal class FeeQuoteRetryV1<T>(
         try {
             synchronized(timerLock) {
                 if (result.isDone) return result
-                deadline = scheduler.schedule(::timeout, remainingNanos(), TimeUnit.NANOSECONDS)
+                deadline = deadlines.schedule(::timeout, remainingNanos(), TimeUnit.NANOSECONDS)
             }
             dispatch()
         } catch (error: Exception) {
@@ -65,8 +66,7 @@ internal class FeeQuoteRetryV1<T>(
         result.completeExceptionally(lastCapacity ?: TimeoutException("fee quote exceeded its bounded deadline"))
     }
 
-    // A retry and its timer can share the same scheduler thread. Check the
-    // clock after synchronous callbacks even if the timer has yet to run.
+    // Check the clock after synchronous callbacks even if the timer has yet to run.
     private fun ended(remaining: Long = remainingNanos()): Boolean {
         if (!result.isDone && remaining <= 0L) timeout()
         return result.isDone
@@ -134,7 +134,7 @@ internal class FeeQuoteRetryV1<T>(
         }
         try {
             synchronized(timerLock) {
-                if (!result.isDone) waiting = scheduler.schedule(::dispatch, delay, TimeUnit.MILLISECONDS)
+                if (!result.isDone) waiting = retries.schedule(::dispatch, delay, TimeUnit.MILLISECONDS)
             }
         } catch (scheduleError: Exception) {
             result.completeExceptionally(scheduleError)

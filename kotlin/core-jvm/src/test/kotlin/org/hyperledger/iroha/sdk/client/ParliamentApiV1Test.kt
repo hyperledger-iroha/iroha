@@ -2,6 +2,8 @@ package org.hyperledger.iroha.sdk.client
 
 import java.math.BigInteger
 import java.net.URI
+import java.security.KeyPairGenerator
+import java.security.Signature
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
@@ -73,14 +75,39 @@ class ParliamentApiV1Test {
                 }
                 continue
             }
+            val network = TestNetworkIds.canonical()
+            val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+            val publicKey = TestEd25519Keys.rawPublicKey(keyPair.public)
+            val owner = AccountAddress.fromAccount(publicKey, "ed25519")
+            val auth = ToriiCanonicalRequestAuth(
+                owner.toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT),
+                RequestSigner.ed25519(keyPair.private),
+                publicKey,
+            )
             val executor = object : HttpTransportExecutor {
                 var calls = 0
                 override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
                     calls++
                     assertEquals(fixture["path"], request.uri.rawPath)
                     assertEquals("POST", request.method)
-                    assertTrue(request.headers.keys.any { it.equals("X-Iroha-Signature", true) })
                     assertContentEquals(body, request.body)
+                    val headers = request.headers
+                    assertEquals(owner.canonicalHex(), headers.getValue(CanonicalRequestSigner.HEADER_ACCOUNT).single())
+                    val timestamp = headers.getValue(CanonicalRequestSigner.HEADER_TIMESTAMP_MS).single().toLong()
+                    val nonce = headers.getValue(CanonicalRequestSigner.HEADER_NONCE).single()
+                    val signature = headers.getValue(CanonicalRequestSigner.HEADER_SIGNATURE).single()
+                    assertContentEquals(
+                        publicKey,
+                        Base64.getDecoder().decode(headers.getValue(CanonicalRequestSigner.HEADER_PUBLIC_KEY).single()),
+                    )
+                    val verifier = Signature.getInstance("Ed25519")
+                    verifier.initVerify(keyPair.public)
+                    verifier.update(
+                        CanonicalRequestSigner.canonicalRequestSignatureMessage(
+                            network, "POST", request.uri, body, timestamp, nonce,
+                        ),
+                    )
+                    assertTrue(verifier.verify(Base64.getDecoder().decode(signature)))
                     return CompletableFuture.completedFuture(
                         TransportResponse(200, encode(response), "OK", mapOf("Content-Type" to listOf("application/json")), request.uri, false),
                     )
@@ -88,10 +115,9 @@ class ParliamentApiV1Test {
             }
             val config = ClientConfig.builder()
                 .setBaseUri(URI.create("https://torii.example"))
-                .setLocalSigningContext(LocalSigningContext(TestNetworkIds.canonical()))
+                .setLocalSigningContext(LocalSigningContext(network))
                 .build()
             HttpClientTransport(executor, config).use { client ->
-                val auth = applicationAuth()
                 val expected = client.draftAnonymousParliamentInstructionV1(kind, body, frame, auth).join()
                 assertEquals(hex, expected.payloadHex)
                 assertEquals(fixture["wire_id"], expected.wireId)

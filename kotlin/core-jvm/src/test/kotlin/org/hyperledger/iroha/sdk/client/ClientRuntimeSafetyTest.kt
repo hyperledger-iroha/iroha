@@ -3,8 +3,11 @@ package org.hyperledger.iroha.sdk.client
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.KeyPairGenerator
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
@@ -159,6 +162,47 @@ class ClientRuntimeSafetyTest {
         """{"code":"pipeline_transaction_status_not_found","message":"No transaction status is available for the exact requested hash and scope.","details":{"pipeline_transaction_status_not_found":{"hash":"$hash","scope":"global"}}}"""
 
     @Test
+    fun statusPollingWithZeroIntervalReleasesCallerAndCompletionThreadForCancellation() {
+        val hash = "ab".repeat(32)
+        val missing = TransportResponse.builder()
+            .setStatusCode(404)
+            .addHeader("Content-Type", "application/json")
+            .setBody(statusMiss(hash).toByteArray())
+            .build()
+        for (immediate in listOf(true, false)) {
+            val first = CompletableFuture<TransportResponse>()
+            if (immediate) first.complete(missing)
+            val retry = CompletableFuture<TransportResponse>()
+            val retryThread = CompletableFuture<Thread>()
+            val releaseRetry = CountDownLatch(1)
+            val polls = AtomicInteger()
+            val executor = object : HttpTransportExecutor {
+                override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
+                    if (polls.incrementAndGet() == 1) return first
+                    retryThread.complete(Thread.currentThread())
+                    check(releaseRetry.await(3, TimeUnit.SECONDS))
+                    return retry
+                }
+            }
+            val config = ClientConfig.builder().setBaseUri(URI("https://torii.example")).build()
+            HttpClientTransport(executor, config).use { client ->
+                val wait = client.waitForTransactionStatus(hash, PipelineStatusOptions(0L, null))
+                if (!immediate) first.complete(missing)
+
+                // Cancel while the scheduler is inside execute, before it can register the retry future.
+                try {
+                    assertNotEquals(Thread.currentThread(), retryThread.get(3, TimeUnit.SECONDS))
+                    assertTrue(wait.cancel(false))
+                } finally {
+                    releaseRetry.countDown()
+                }
+                assertFailsWith<CancellationException> { retry.get(3, TimeUnit.SECONDS) }
+                assertEquals(2, polls.get())
+            }
+        }
+    }
+
+    @Test
     fun statusPollingWithZeroIntervalAndSynchronousTransportDoesNotRecurse() {
         val hash = "a".repeat(63) + "b"
         val pending = 20_000
@@ -185,9 +229,10 @@ class ClientRuntimeSafetyTest {
                 return CompletableFuture.completedFuture(response)
             }
         }
-        val client = HttpClientTransport(executor, ClientConfig.builder().setBaseUri(URI("https://torii.example")).build())
-
-        val status = client.waitForTransactionStatus(hash, PipelineStatusOptions(0L, null, null, null)).join()
+        val config = ClientConfig.builder().setBaseUri(URI("https://torii.example")).build()
+        val status = HttpClientTransport(executor, config).use { client ->
+            client.waitForTransactionStatus(hash, PipelineStatusOptions(0L, null, null, null)).join()
+        }
 
         assertEquals(pending + 1, polls.get())
         assertEquals("state", status["resolved_from"])

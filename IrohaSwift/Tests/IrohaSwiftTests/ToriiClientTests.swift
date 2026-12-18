@@ -16894,6 +16894,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         let url = root.appendingPathComponent("fixtures/governance/anonymous_ballot_http_v1/drafts.json")
         let fixtures = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let client = makeClient()
+        let signer = try Curve25519.Signing.PrivateKey(rawRepresentation: canonicalSigningSeed).publicKey
+        let account = try XCTUnwrap(canonicalRequestAccountHeaderValue(authority))
         for kind in ToriiParliamentAPIV1.AnonymousDraft.allCases {
             let fixture = try XCTUnwrap(fixtures[kind.rawValue] as? [String: Any])
             var instruction = try XCTUnwrap(fixture["request"] as? [String: Any])
@@ -16917,7 +16919,18 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                 let target = try XCTUnwrap(request.url)
                 XCTAssertEqual(request.httpMethod, "POST")
                 XCTAssertEqual(target.path, path)
-                XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Iroha-Signature"))
+                XCTAssertEqual(toriiClientTestBodyData(from: request), body)
+                XCTAssertEqual(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerAccount), account)
+                XCTAssertEqual(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerPublicKey),
+                               signer.rawRepresentation.base64EncodedString())
+                let timestamp = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerTimestampMs))
+                let nonce = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerNonce))
+                let signature = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerSignature))
+                let message = try ToriiCanonicalRequest.signatureMessage(
+                    networkId: TestNetworkIds.canonical, method: "POST", url: target, body: body,
+                    timestampMs: XCTUnwrap(UInt64(timestamp)), nonce: nonce
+                )
+                XCTAssertTrue(signer.isValidSignature(try XCTUnwrap(Data(base64Encoded: signature)), for: message))
                 return (try XCTUnwrap(HTTPURLResponse(url: target, statusCode: 200, httpVersion: nil,
                     headerFields: ["Content-Type": "application/json"])), response)
             }
@@ -17932,6 +17945,30 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                 XCTFail("\(fixtureCase.id): unexpected error: \(error)")
             }
         }
+    }
+
+    func testPipelineFinalityFlagsRequireGlobalState() throws {
+        for scope in ["local", "global"] {
+            for source in ["queue", "cache", "state"] {
+                for kind in ["Applied", "Rejected", "Expired", "Committed"] {
+                    let json = """
+                    {"hash":"\(Self.pipelineHash)","status":{"kind":"\(kind)","block_height":64},"scope":"\(scope)","resolved_from":"\(source)"}
+                    """
+                    let result = try JSONDecoder().decode(ToriiPipelineTransactionStatus.self, from: Data(json.utf8))
+                    let authoritative = scope == "global" && source == "state"
+                    XCTAssertEqual(result.state.kind, kind, json)
+                    XCTAssertEqual(result.isTerminal, authoritative && kind != "Committed", json)
+                    XCTAssertEqual(result.isApplied, authoritative && kind == "Applied", json)
+                    XCTAssertEqual(result.isRejected, authoritative && kind == "Rejected", json)
+                }
+            }
+        }
+        let missingHeight = """
+        {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}
+        """
+        let result = try JSONDecoder().decode(ToriiPipelineTransactionStatus.self, from: Data(missingHeight.utf8))
+        XCTAssertFalse(result.isTerminal)
+        XCTAssertFalse(result.isApplied)
     }
 
     func testPipelineStatusStateMapping() throws {

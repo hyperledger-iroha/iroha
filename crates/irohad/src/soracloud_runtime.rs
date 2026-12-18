@@ -22950,6 +22950,11 @@ fn write_atomic_file<T>(
         SoracloudAtomicFileIdentity::from_metadata(&file.metadata()?, &tmp_path)?;
     let result = (|| {
         let (value, expected_bytes) = write(&mut file)?;
+        // The parent directory sync after the rename makes the contents and the name durable
+        // together; only non-Unix hosts, which have no directory sync here, flush the file alone.
+        #[cfg(unix)]
+        iroha_fs::sync_file_before_rename(&file)?;
+        #[cfg(not(unix))]
         file.sync_all()?;
         let written_identity =
             SoracloudAtomicFileIdentity::from_metadata(&file.metadata()?, &tmp_path)?;

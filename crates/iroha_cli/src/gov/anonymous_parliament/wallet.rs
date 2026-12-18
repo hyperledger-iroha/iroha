@@ -34,6 +34,15 @@ pub struct WalletTools {
     /// Path to the same-release parliament_ballot_wallet executable.
     #[arg(long, default_value = "parliament_ballot_wallet")]
     ballot_wallet_bin: PathBuf,
+    /// Additional public Torii endpoint for relaying an unconfirmed ballot. Repeat to rotate peers.
+    #[arg(long = "ballot-peer", value_parser = ballot_peer)]
+    ballot_peers: Vec<url::Url>,
+}
+
+fn ballot_peer(raw: &str) -> Result<url::Url, String> {
+    let url = raw.parse().map_err(|_| "invalid ballot peer URL")?;
+    Client::validate_anonymous_ballot_endpoint(&url).map_err(|error| error.to_string())?;
+    Ok(url)
 }
 
 /// Open the private state shared by manual registration and the batch driver.

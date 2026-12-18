@@ -1,6 +1,7 @@
 package org.hyperledger.iroha.sdk.client
 
 import java.time.Duration
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
@@ -20,7 +21,8 @@ import org.junit.jupiter.api.Test
 
 /** Advance the monotonic clock inside callbacks before the scheduler can fire the deadline. */
 class FeeQuoteDeadlineTest {
-    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private val deadlines = Executors.newSingleThreadScheduledExecutor()
+    private val retries = Executors.newSingleThreadScheduledExecutor()
     private val budget = Duration.ofSeconds(10)
     private var now = 0L
     private val signed = TransportRequest.builder().setMethod("POST").build()
@@ -28,17 +30,19 @@ class FeeQuoteDeadlineTest {
     private val requests = mutableListOf<TransportRequest>()
 
     @AfterEach fun close() {
-        scheduler.shutdownNow()
+        retries.shutdownNow()
+        deadlines.shutdownNow()
     }
 
     private fun operation(
         freshAuthentication: Boolean = true,
+        timeout: Duration = budget,
         sign: () -> Unit = {},
         observe: (TransportRequest) -> Unit = {},
         execute: () -> CompletableFuture<TransportResponse> = { CompletableFuture.completedFuture(ok) },
         consume: (TransportResponse) -> Unit = {},
     ) = FeeQuoteRetryV1(
-        scheduler, budget, freshAuthentication,
+        deadlines, retries, timeout, freshAuthentication,
         request = { sign(); signed },
         beforeDispatch = observe,
         execute = { requests.add(it); execute() },
@@ -97,7 +101,7 @@ class FeeQuoteDeadlineTest {
             check(release.await(5, TimeUnit.SECONDS))
             pending
         })
-        val dispatch = scheduler.submit { operation.start() }
+        val dispatch = retries.submit { operation.start() }
         try {
             assertTrue(entered.await(2, TimeUnit.SECONDS))
             val cancelled = CompletableFuture.supplyAsync { operation.result.cancel(false) }
@@ -134,6 +138,34 @@ class FeeQuoteDeadlineTest {
         )
         assertSame(capacity, failure(operation))
         assertEquals(1, requests.size)
+    }
+
+    @Test fun `a blocked retry times out with its capacity error before dispatch returns`() {
+        val capacity = ToriiApiException(429, null, "capacity", null, null)
+        val busy = TransportResponse.builder().setStatusCode(429).build()
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pending = CompletableFuture<TransportResponse>()
+        val quote = operation(
+            timeout = Duration.ofSeconds(1),
+            execute = {
+                if (requests.size == 1) CompletableFuture.completedFuture(busy) else {
+                    blocked.countDown()
+                    check(release.await(8, TimeUnit.SECONDS))
+                    pending
+                }
+            },
+            consume = { if (it.statusCode == 429) throw capacity },
+        ).start()
+        try {
+            assertTrue(blocked.await(3, TimeUnit.SECONDS))
+            val error = assertFailsWith<ExecutionException> { quote.get(3, TimeUnit.SECONDS) }
+            assertSame(capacity, error.cause)
+        } finally {
+            release.countDown()
+        }
+        assertFailsWith<CancellationException> { pending.get(3, TimeUnit.SECONDS) }
+        assertEquals(2, requests.size)
     }
 
     @Test fun `an observer capacity error on a successful response cannot trigger a retry`() {

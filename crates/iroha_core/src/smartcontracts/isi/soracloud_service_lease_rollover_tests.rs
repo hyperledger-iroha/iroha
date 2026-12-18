@@ -7,9 +7,13 @@ fn seed_three_reporters(
     count: usize,
     last_open: bool,
 ) -> Result<(SoraDeploymentBundleV1, SoraInrouServicePlacementRecordV1), eyre::Report> {
-    for validator in [&*BOB_ID, &*CARPENTER_ID] {
+    for (validator, signer) in [
+        (&*BOB_ID, &*BOB_KEYPAIR),
+        (&*CARPENTER_ID, &*iroha_test_samples::CARPENTER_KEYPAIR),
+    ] {
         Register::account(Account::new(validator.clone()))
             .execute(&SAMPLE_GENESIS_ACCOUNT_ID, stx)?;
+        record_signer(stx, signer);
         insert_active_public_lane_validator(stx, validator.clone(), 500);
     }
     for validator in [&*ALICE_ID, &*BOB_ID, &*CARPENTER_ID] {

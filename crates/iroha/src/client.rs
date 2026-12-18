@@ -1,6 +1,7 @@
 //! End-point querying logic, including custom public and authenticated routes.
 mod account_alias_readers;
 mod anonymous_ballot;
+pub use anonymous_ballot::AnonymousBallotPeerUnavailable;
 mod authority_originals;
 pub(crate) mod bounded_async_response;
 #[cfg(test)]

@@ -235,7 +235,7 @@ fn a_registration_records_the_acceptance_and_the_credential_together() {
     );
 
     // The seat's own genuine registration is accepted.
-    arm(&mut tx, &signed(&other_member, input(&driver, 1)));
+    arm_at(&mut tx, &signed(&other_member, input(&driver, 1)), 4);
     input(&driver, 1)
         .execute(&other_member, &mut tx)
         .expect("the second seat registers its credential");
@@ -297,6 +297,64 @@ fn refused(
         ),
         "{what} is refused"
     );
+}
+
+#[test]
+fn restore_bounds_nonterminal_attempts_even_when_the_due_index_matches() {
+    use iroha_data_model::governance::{
+        anonymous_ballot::{FrozenParliamentAttemptPolicyV1, ParliamentBallotParametersV1},
+        types::RiskTierV1,
+    };
+
+    use super::test_driver::{CADENCE_BLOCKS, CREATED_HEIGHT, lifecycle_parameters, pipeline};
+
+    let limit = ParliamentBallotParametersV1::MAX_NONTERMINAL_ATTEMPTS;
+    let parameters = ParliamentBallotParametersV1 {
+        max_nonterminal_attempts: limit,
+        ..ParliamentBallotParametersV1::default()
+    };
+    let policy = FrozenParliamentAttemptPolicyV1::freeze_v1(
+        &pipeline(),
+        &lifecycle_parameters(),
+        Some(&parameters),
+        1_000,
+        CADENCE_BLOCKS,
+    )
+    .expect("a valid policy at the V1 ceiling");
+    let world = activated_world();
+    let mut block = world.block();
+    block
+        .set_parameter_for_testing(Parameter::Custom(
+            parameters.to_custom_parameter().expect("ballot parameters"),
+        ))
+        .expect("commit the V1 ceiling");
+    let attempt = |code| {
+        let mut driver = Driver::for_proposal(
+            deployment(u8::try_from(code).expect("small cap")),
+            RiskTierV1::Standard,
+        );
+        driver.state.policy = policy.clone();
+        driver
+    };
+    for code in 0..limit {
+        let driver = attempt(code);
+        block
+            .parliament_anonymous_attempts
+            .insert(driver.id(), driver.state);
+    }
+    crate::state::parliament_anonymous_tables::seed_due_index(&mut block);
+    assert_eq!(block.parliament_anonymous_due.len(), usize::from(limit));
+    validate_cut(&block, &chain(), &network(), CREATED_HEIGHT).expect("the exact ceiling restores");
+    let extra = attempt(limit);
+    block
+        .parliament_anonymous_attempts
+        .insert(extra.id(), extra.state);
+    crate::state::parliament_anonymous_tables::seed_due_index(&mut block);
+    assert_eq!(block.parliament_anonymous_due.len(), usize::from(limit) + 1);
+    assert!(matches!(
+        validate_cut(&block, &chain(), &network(), CREATED_HEIGHT),
+        Err(AnonymousTablesRestoreError::Invalid(reason)) if reason.contains("V1 admission ceiling")
+    ));
 }
 
 #[test]
@@ -459,7 +517,9 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         .find_map(|candidate| candidate.accepted().first().copied())
         .expect("a public body accepted a seat");
     let mut public = records.clone();
-    public.push((public_assignment, records[0].1));
+    let mut extra = records[0].1;
+    extra.source.input_index = 4;
+    public.push((public_assignment, extra));
     refused(
         &driver,
         &public,
@@ -467,6 +527,26 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         "a credential of a public body's seat",
     );
     // Each credential names the sole instruction of an input between the draw and the close.
+    let mut colliding = records.clone();
+    assert_ne!(
+        colliding[0].1.source.entrypoint_hash,
+        colliding[1].1.source.entrypoint_hash
+    );
+    colliding[1].1.source.input_index = records[0].1.source.input_index;
+    refused(
+        &driver,
+        &colliding,
+        &[(scope, board.clone())],
+        "different credentials claiming the same signed input position",
+    );
+    let mut oversized = records.clone();
+    oversized[0].1.source.input_index = u64::from(u32::MAX) + 1;
+    refused(
+        &driver,
+        &oversized,
+        &[(scope, board.clone())],
+        "a credential without a representable Network output index",
+    );
     let close_height = driver.height;
     let mut late = records.clone();
     late[0].1.source.height = close_height;

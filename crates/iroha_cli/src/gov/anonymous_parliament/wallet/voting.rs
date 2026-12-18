@@ -16,8 +16,8 @@ use iroha_data_model::{
     NetworkId,
     governance::{
         anonymous_ballot::{
-            BallotChoiceV1, BallotScopeV1, Digest512, NullifierV1, ParliamentBallotBoardRecordV1,
-            RegisterParliamentCredentialV1,
+            ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1, BallotChoiceV1, BallotScopeV1, Digest512,
+            NullifierV1, ParliamentBallotBoardRecordV1, RegisterParliamentCredentialV1,
             framing::{enc, frame_digest},
         },
         types::{BodyInstanceId, GovernanceAttemptId, ParliamentBody, ParliamentSeatAssignmentV1},
@@ -134,11 +134,61 @@ fn already_handled(directory: &PrivateDirectory, acknowledged: &[u8]) -> Result<
     Ok(false)
 }
 
-/// Submit at most one logical ballot, keeping the wallet's durable choice across retries.
-/// Peers acknowledge both pending and accepted nullifiers with 202. Only a matching corpus
-/// entry establishes inclusion. Never submit again after an acknowledged wallet exit. If
-/// the peer handled a POST and the response was lost, recovery can send the same logical
-/// statement again. The nullifier and the persisted choice are identical in that case.
+/// Reserve one relay turn under the seat lock. Slot zero is the original peer.
+/// Keep the start of the original proof job separate from the bounded retry cadence.
+fn reserve_dispatch(
+    directory: &PrivateDirectory,
+    now: u64,
+    window_ms: u64,
+    extra_peers: usize,
+    handled: bool,
+) -> Result<Option<usize>> {
+    let peers = u64::try_from(extra_peers)?
+        .checked_add(1)
+        .ok_or_else(|| eyre!("too many ballot peers"))?;
+    let next = match directory.read_optional("relay.nrt", 256)? {
+        None => {
+            ensure!(!handled, "acknowledged ballot is missing its relay record");
+            directory.write_atomic("cast-start-ms", &now.to_le_bytes(), PublishMode::Replace)?;
+            0
+        }
+        Some(bytes) => {
+            let (last, previous): (u64, u64) = norito::decode_canonical(&bytes)?;
+            // A short window still needs time for a retry. The ordinary delay is one minute.
+            if now.saturating_sub(last) < (window_ms / 4).clamp(1_000, 60_000) {
+                return Ok(None);
+            }
+            (previous % peers + 1) % peers
+        }
+    };
+    directory.write_atomic(
+        "relay.nrt",
+        &norito::encode_canonical(&(now, next))?,
+        PublishMode::Replace,
+    )?;
+    directory.sync()?;
+    Ok(Some(usize::try_from(next)?))
+}
+
+/// Only the same-release wallet's temporary failure code permits a retry. A failed
+/// peer read can close stdin before the parent finishes writing the choice.
+fn record_dispatch(
+    directory: &PrivateDirectory,
+    acknowledged: &[u8],
+    code: Option<i32>,
+) -> Result<bool> {
+    match code {
+        Some(0) => {
+            publish_exact(directory, "handled.nrt", acknowledged)?;
+            Ok(true)
+        }
+        Some(75) => Ok(false),
+        _ => Err(eyre!("ballot wallet failed with exit code {code:?}")),
+    }
+}
+
+/// Originate at most one logical ballot. An empty 202 covers both pending and committed
+/// nullifiers. Relay the retained envelope until the public corpus includes it or time runs out.
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn cast(
     client: &Client,
@@ -235,23 +285,34 @@ pub(in super::super) fn cast(
         &norito::encode_canonical(&(scope, choice))?,
     )?;
     let acknowledged = norito::encode_canonical(&(scope, id, choice))?;
-    if already_handled(&directory, &acknowledged)? {
+    let handled = already_handled(&directory, &acknowledged)?;
+    if handled {
+        ensure!(
+            directory
+                .read_optional("ready-ballot.nrt", ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1)?
+                .is_some(),
+            "acknowledged ballot is missing its prepared envelope"
+        );
+    }
+    let Some(peer) = reserve_dispatch(
+        &directory,
+        now,
+        record.context.policy.binding.casting_window_ms,
+        tools.ballot_peers.len(),
+        handled,
+    )?
+    else {
         return Ok(false);
-    }
-    // No acknowledgment exists. An interrupted POST can still be pending upstream.
-    // First allow time for inclusion and let the other seats proceed.
-    if let Some(previous) = directory.read_optional("cast-start-ms", 8)? {
-        let last = u64::from_le_bytes(previous.as_slice().try_into()?);
-        if now < last.saturating_add(60_000) {
-            return Ok(false);
-        }
-    }
-    directory.write_atomic("cast-start-ms", &now.to_le_bytes(), PublishMode::Replace)?;
-    directory.sync()?;
+    };
     lock.set_len(0)?;
-    let mut child = Command::new(&tools.ballot_wallet_bin)
-        .arg(config_path)
-        .arg(dir)
+    let mut wallet = Command::new(&tools.ballot_wallet_bin);
+    wallet.arg(config_path).arg(dir).arg("--resume");
+    if peer != 0 {
+        let url = &tools.ballot_peers[peer - 1];
+        Client::validate_anonymous_ballot_endpoint(url)?;
+        wallet.arg(url.as_str());
+    }
+    let mut child = wallet
         .stdin(Stdio::piped())
         .stdout(Stdio::from(lock.try_clone()?))
         .stderr(Stdio::inherit())
@@ -273,8 +334,9 @@ pub(in super::super) fn cast(
         .ok_or_else(|| eyre!("wallet stdin unavailable"))?
         .write_all(input);
     let status = child.wait()?;
-    ensure!(status.success(), "ballot wallet exited with {status}");
-    publish_exact(&directory, "handled.nrt", &acknowledged)?;
+    if !record_dispatch(&directory, &acknowledged, status.code())? {
+        return Ok(false);
+    }
     wrote?;
     Ok(true)
 }
@@ -289,7 +351,66 @@ mod tests {
     );
 
     #[test]
-    fn acknowledged_ballot_is_never_dispatched_after_restart() -> Result<()> {
+    fn a_busy_or_foreign_seat_never_starts_a_relay() -> Result<()> {
+        let state: Attempt =
+            norito::decode_canonical(&std::fs::read(Path::new(VECTORS).join("attempt.nrt"))?)?;
+        let role = ParliamentBody::PolicyJury;
+        let seats = state.body(role).unwrap().seats();
+        let client = Client::builder(crate::fallback_config()).build()?;
+        let seat = seats
+            .iter()
+            .find(|s| &s.member != client.account())
+            .unwrap();
+        let tools = WalletTools {
+            credential_draft_bin: "unused".into(),
+            ballot_wallet_bin: "unused".into(),
+            ballot_peers: vec![],
+        };
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("owner");
+        let directory = PrivateDirectory::open_or_create(&path)?;
+        let relay = || {
+            cast(
+                &client,
+                &state,
+                role,
+                seat,
+                &path,
+                BallotChoiceV1::Aye,
+                Path::new("unused"),
+                &tools,
+            )
+        };
+        let lock = directory.open_lock("cast.lock")?;
+        lock.try_lock()?;
+        assert!(!relay()?);
+        drop(lock);
+        assert!(relay().unwrap_err().to_string().contains("does not own"));
+        assert!(directory.read_optional("relay.nrt", 256)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_peer_failure_advances_rotation_without_forging_a_receipt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = PrivateDirectory::open_or_create(temp.path().join("seat"))?;
+        let _lock = root.open_lock("cast.lock")?;
+        assert_eq!(reserve_dispatch(&root, 1_000, 60_000, 1, false)?, Some(0));
+        assert!(!record_dispatch(&root, b"statement", Some(75))?);
+        for code in [None, Some(1), Some(101)] {
+            assert!(record_dispatch(&root, b"statement", code).is_err());
+        }
+        assert!(!already_handled(&root, b"statement")?);
+        assert_eq!(reserve_dispatch(&root, 16_000, 60_000, 1, false)?, Some(1));
+        assert!(record_dispatch(&root, b"statement", Some(0))?);
+        assert!(already_handled(&root, b"statement")?);
+        assert!(!record_dispatch(&root, b"statement", Some(75))?);
+        assert!(already_handled(&root, b"statement")?);
+        Ok(())
+    }
+
+    #[test]
+    fn acknowledged_ballot_survives_restart_without_replacing_the_choice() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = PrivateDirectory::open_or_create(temp.path().join("owner"))?;
         let mut lock = root.open_lock("cast.lock")?;
@@ -302,6 +423,34 @@ mod tests {
         lock.set_len(0)?;
         assert!(already_handled(&root, b"statement")?);
         assert!(already_handled(&root, b"other").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_receipts_allow_bounded_cross_peer_relay_after_restart() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("owner");
+        let root = PrivateDirectory::open_or_create(&path)?;
+        assert!(reserve_dispatch(&root, 1_000, 60_000, 2, true).is_err());
+        assert_eq!(reserve_dispatch(&root, 1_000, 60_000, 2, false)?, Some(0));
+        drop(root);
+        let root = PrivateDirectory::open(path)?;
+        assert_eq!(reserve_dispatch(&root, 999, 60_000, 2, true)?, None);
+        assert_eq!(reserve_dispatch(&root, 15_999, 60_000, 2, true)?, None);
+        assert_eq!(reserve_dispatch(&root, 16_000, 60_000, 2, true)?, Some(1));
+        assert_eq!(reserve_dispatch(&root, 31_000, 60_000, 2, false)?, Some(2));
+        assert_eq!(reserve_dispatch(&root, 46_000, 60_000, 2, true)?, Some(0));
+        assert_eq!(reserve_dispatch(&root, 105_999, 1_800_000, 0, true)?, None);
+        assert_eq!(
+            reserve_dispatch(&root, 106_000, 1_800_000, 0, true)?,
+            Some(0)
+        );
+        assert_eq!(
+            root.read("cast-start-ms", 8)?.as_slice(),
+            &1_000u64.to_le_bytes()
+        );
+        root.write_atomic("relay.nrt", &[0; 2], PublishMode::Replace)?;
+        assert!(reserve_dispatch(&root, 166_000, 60_000, 0, true).is_err());
         Ok(())
     }
 

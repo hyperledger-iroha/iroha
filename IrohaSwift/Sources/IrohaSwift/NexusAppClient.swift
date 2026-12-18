@@ -274,12 +274,52 @@ public protocol NexusTransactionCodec: Sendable {
                                    signature: NexusWalletSignature) throws -> SignedTransactionEnvelope
 }
 
-public protocol NexusToriiSubmitting: AnyObject {
+public protocol NexusToriiSubmitting: AnyObject, Sendable {
     /// Return nil for a successful minimal acknowledgement. An ordinary receipt
     /// must bind both the entrypoint and signed transaction to the local hash.
     func submitNexusTransaction(_ envelope: SignedTransactionEnvelope) async throws -> ToriiSubmitTransactionResponse?
+    /// Cooperate with task cancellation so the caller can stop an in-flight read at the deadline.
     func waitForNexusTransactionStatus(hashHex: String,
                                        options: PipelineStatusPollOptions) async throws -> String
+}
+
+private extension NexusToriiSubmitting {
+    func waitForStatusUntilDeadline(hashHex: String,
+                                    options: PipelineStatusPollOptions,
+                                    deadline: DispatchTime) async throws -> String? {
+        // Joining a task group would block the caller if a custom transport ignored cancellation.
+        // The first result closes the stream, so a late response cannot publish a receipt.
+        let (results, continuation) = AsyncThrowingStream<String, Error>.makeStream()
+        let waiter = Task {
+            do {
+                try Task.checkCancellation()
+                let status = try await self.waitForNexusTransactionStatus(hashHex: hashHex, options: options)
+                try Task.checkCancellation()
+                continuation.yield(status)
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        let timer = Task {
+            guard deadline != .distantFuture else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now < deadline.uptimeNanoseconds {
+                do {
+                    try await Task.sleep(nanoseconds: deadline.uptimeNanoseconds - now)
+                } catch {
+                    return
+                }
+            }
+            continuation.finish()
+        }
+        defer {
+            waiter.cancel()
+            timer.cancel()
+        }
+        var iterator = results.makeAsyncIterator()
+        return try await iterator.next()
+    }
 }
 
 extension ToriiClient: NexusToriiSubmitting {
@@ -608,11 +648,12 @@ public final class NexusAppClient {
             // A custom submitter can return a status even after cancellation or timeout.
             let timeout = options.pipelineStatusPollOptions.timeout
             let deadline = timeout > 0 ? DispatchTime.now() + timeout : .distantFuture
-            let observedStatus: String
+            let observedStatus: String?
             do {
-                observedStatus = try await toriiSubmitter.waitForNexusTransactionStatus(
+                observedStatus = try await toriiSubmitter.waitForStatusUntilDeadline(
                     hashHex: hash,
-                    options: options.pipelineStatusPollOptions
+                    options: options.pipelineStatusPollOptions,
+                    deadline: deadline
                 )
             } catch {
                 if Task.isCancelled || error is CancellationError { throw cancelled }
@@ -621,7 +662,7 @@ public final class NexusAppClient {
                                     submissionState: submitted)
             }
             if Task.isCancelled { throw cancelled }
-            guard DispatchTime.now() < deadline else {
+            guard let observedStatus, DispatchTime.now() < deadline else {
                 throw NexusAppError(code: "status_wait_failed",
                                     message: "Timed out waiting for Torii pipeline status for transaction \(hash).",
                                     submissionState: submitted)

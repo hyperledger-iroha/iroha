@@ -235,6 +235,8 @@ fn initial_soracloud_business_world(
             .header();
         let mut block = seed_state.block(header);
         let mut transaction = block.transaction();
+        // The fixture executes as Alice without submitting her first signed transaction.
+        record_signer(&mut transaction, &ALICE_KEYPAIR);
         seed_domain_name_lease_tx(&mut transaction, &SAMPLE_GENESIS_ACCOUNT_ID, &wonderland);
         insert_active_public_lane_validator(&mut transaction, ALICE_ID.clone(), 1_000);
         assert!(transaction.world.parameters().crypto_policy().is_none());
@@ -552,18 +554,9 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
     );
     Ok(())
 }
-/// The key of a sample validator account. An ID no longer holds its key, so
-/// the fixtures keep the sample key pairs that made `ALICE_ID` and `BOB_ID`.
+/// Resolve the key from the same sample registry that created the validator account.
 fn sample_validator_key(account: &AccountId) -> iroha_crypto::PublicKey {
-    [
-        &*iroha_test_samples::ALICE_KEYPAIR,
-        &*iroha_test_samples::BOB_KEYPAIR,
-    ]
-    .into_iter()
-    .map(iroha_crypto::KeyPair::public_key)
-    .find(|key| AccountId::new((*key).clone()) == *account)
-    .expect("a sample validator account")
-    .clone()
+    iroha_test_samples::sample_account_key(account).expect("a sample validator account")
 }
 fn insert_active_public_lane_validator(
     state_transaction: &mut StateTransaction<'_, '_>,

@@ -194,6 +194,52 @@ mod json_cleanup_comb;
 use json_cleanup_comb::{CombContainer, deep_comb, pair};
 
 #[test]
+fn skipping_an_object_stores_each_decoded_key_once() {
+    let allocation = |length| {
+        let input = format!(r#"{{"{}":null}}"#, "k".repeat(length));
+        let (result, _, bytes) = measured(|| json::validate_json(&input));
+        result.unwrap();
+        bytes
+    };
+    // The set node and the traversal stack have the same size in both cases.
+    let short = allocation(16);
+    assert_eq!(allocation(16 + 4096), short + 4096);
+}
+
+#[test]
+fn value_writers_need_no_scratch_allocation_at_the_checked_depth_limit() {
+    use json::{FastJsonWrite, MAX_JSON_VALUE_NESTING_DEPTH, Value};
+
+    let mut value = Value::Array(Vec::new());
+    for depth in 1..MAX_JSON_VALUE_NESTING_DEPTH {
+        let kind = if depth % 2 == 0 {
+            CombContainer::Object
+        } else {
+            CombContainer::Array
+        };
+        value = pair(kind, value, Value::Null);
+    }
+    let expected = json::to_json(&value).unwrap();
+    let mut output = String::with_capacity(expected.len());
+    assert_eq!(measured(|| value.write_json(&mut output)), ((), 0, 0));
+    assert_eq!(output, expected);
+    let len = expected.len();
+    assert_eq!(
+        measured(|| json::bounded_json_value_len_at_depth(&value, len, 0)),
+        (Ok(len), 0, 0)
+    );
+    assert_eq!(
+        measured(|| json::to_json_bounded(&value, len - 1)),
+        (Err(BoundedJsonError::BodyTooLarge), 0, 0)
+    );
+    let too_deep = Value::Array(vec![value]);
+    assert_eq!(
+        measured(|| json::to_json_bounded(&too_deep, usize::MAX)),
+        (Err(BoundedJsonError::Unsupported), 0, 0)
+    );
+}
+
+#[test]
 fn deep_array_comb_cleanup_uses_default_stack_and_releases_every_owner() {
     let (value, built) = measured_ownership(|| deep_comb(CombContainer::Array, 4_096));
     let ((), dropped) = measured_ownership(|| json::drop_json_value_iteratively(value));

@@ -142,6 +142,46 @@ final class NexusAppClientTests: XCTestCase {
         XCTAssertEqual(error.submissionState, .submitted(transactionHashHex: try XCTUnwrap(torii.submittedHash)))
     }
 
+    func testDeadlineAndCancellationReleaseCallerBeforeStalledWaiterReturns() async throws {
+        for cancel in [false, true] {
+            let started = expectation(description: "Status wait started")
+            let finished = expectation(description: "Transfer returned to caller")
+            let stopped = expectation(description: "Status waiter stopped")
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            let torii = FakeToriiSubmitter()
+            torii.beforeReturningStatus = {
+                started.fulfill()
+                // Simulate a transport which ignores cancellation until a late read completes.
+                await Task {
+                    var iterator = gate.makeAsyncIterator()
+                    _ = await iterator.next()
+                }.value
+                XCTAssertTrue(Task.isCancelled)
+                stopped.fulfill()
+            }
+            let client = makePollingClient(torii: torii)
+            let session = try await client.startConnect()
+            let input = sampleInput()
+            let transfer = Task {
+                defer { finished.fulfill() }
+                return try await client.transferWithWallet(
+                    session: session, input: input,
+                    options: NexusFinalizeOptions(pipelineStatusPollOptions: .init(timeout: cancel ? 30 : 0.1))
+                )
+            }
+            await fulfillment(of: [started], timeout: 2)
+            if cancel { transfer.cancel() }
+            await fulfillment(of: [finished], timeout: 2)
+            release.finish()
+            await fulfillment(of: [stopped], timeout: 2)
+            let error = await expectNexusErrorAsync { _ = try await transfer.value }
+            XCTAssertEqual(torii.submitCount, 1)
+            XCTAssertEqual(torii.waitCount, 1)
+            XCTAssertEqual(error.code, cancel ? "status_wait_aborted" : "status_wait_failed")
+            XCTAssertEqual(error.submissionState, .submitted(transactionHashHex: try XCTUnwrap(torii.submittedHash)))
+        }
+    }
+
     func testCancelledDelegatedWaiterCannotReturnApplied() async throws {
         let torii = FakeToriiSubmitter()
         torii.beforeReturningStatus = { withUnsafeCurrentTask { $0?.cancel() } }
@@ -1251,7 +1291,8 @@ final class NexusAppClientTests: XCTestCase {
         case timeout
     }
 
-    private final class FakeToriiSubmitter: NexusToriiSubmitting {
+    // Tests configure each fake before transfer and read its counters after the wait has started.
+    private final class FakeToriiSubmitter: NexusToriiSubmitting, @unchecked Sendable {
         private(set) var submittedHash: String?
         private(set) var submitCount = 0
         private(set) var waitCount = 0

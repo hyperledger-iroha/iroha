@@ -1,4 +1,5 @@
 //! Background complete-effect work retaining its original authenticated native source.
+mod background;
 mod durable;
 mod producer;
 mod source;
@@ -345,10 +346,42 @@ trait FastpqProofEngine: Send + Sync + 'static {
         budget: &AllocationBudget,
         reservation: &mut AllocationReservation,
     ) -> Result<FastpqProofOutput, ProvingError>;
+    /// Freshly verify a complete artifact this node stored earlier.
+    fn verify(
+        &self,
+        artifact: &[u8],
+        expected: ExpectedExecutionEffects<'_>,
+        budget: &AllocationBudget,
+        reservation: &mut AllocationReservation,
+    ) -> Result<offline_compact::VerifiedArtifact, offline_compact::VerificationError> {
+        offline_compact::verify_quantity_ordinary_artifact(
+            artifact,
+            expected,
+            &self.limits().1,
+            budget,
+            reservation,
+        )
+    }
 }
+/// The production backend. Sources and durable records stay with the calling blocking
+/// worker; proving and verification run on background workers of their own, because
+/// nothing the network decides waits for either.
 struct RealProofEngine {
     proving: ProvingLimits,
     verification: ExecutionEffectVerificationLimits,
+    workers: background::BackgroundWorkers,
+}
+#[cfg(test)]
+impl RealProofEngine {
+    /// The production backend with default limits and workers.
+    fn with_defaults() -> Self {
+        Self {
+            proving: ProvingLimits::default(),
+            verification: ExecutionEffectVerificationLimits::default(),
+            workers: background::BackgroundWorkers::new(None)
+                .expect("test hosts can start proof workers"),
+        }
+    }
 }
 impl FastpqProofEngine for RealProofEngine {
     fn limits(&self) -> (ProvingLimits, ExecutionEffectVerificationLimits) {
@@ -363,15 +396,34 @@ impl FastpqProofEngine for RealProofEngine {
     ) -> Result<FastpqProofOutput, ProvingError> {
         // The facade owner retains the mandatory self-verifier identity;
         // no extra verification or second allocation reservation is performed here.
-        let produced = offline_compact::prove_quantity_ordinary_artifact(
-            statement,
-            expected,
-            self.proving,
-            &self.verification,
-            budget,
-            reservation,
-        )?;
+        let produced = self.workers.run(|| {
+            offline_compact::prove_quantity_ordinary_artifact(
+                statement,
+                expected,
+                self.proving,
+                &self.verification,
+                budget,
+                reservation,
+            )
+        })?;
         Ok(FastpqProofOutput::Produced(produced))
+    }
+    fn verify(
+        &self,
+        artifact: &[u8],
+        expected: ExpectedExecutionEffects<'_>,
+        budget: &AllocationBudget,
+        reservation: &mut AllocationReservation,
+    ) -> Result<offline_compact::VerifiedArtifact, offline_compact::VerificationError> {
+        self.workers.run(|| {
+            offline_compact::verify_quantity_ordinary_artifact(
+                artifact,
+                expected,
+                &self.verification,
+                budget,
+                reservation,
+            )
+        })
     }
 }
 struct RegisteredFastpqLane {
@@ -576,12 +628,20 @@ fn build_engine(cfg: &Fastpq) -> Option<Arc<dyn FastpqProofEngine>> {
         .transport
         .max_wire_bytes
         .min(usize::try_from(cfg.proof_sidecar_max_bytes.get()).unwrap_or(usize::MAX));
+    let workers = match background::BackgroundWorkers::new(cfg.producer.worker_threads) {
+        Ok(workers) => workers,
+        Err(err) => {
+            warn!(%err, "fastpq lane: failed to start background proof workers");
+            return None;
+        }
+    };
     Some(Arc::new(RealProofEngine {
         proving: ProvingLimits {
             digest_execution,
             ..ProvingLimits::default()
         },
         verification,
+        workers,
     }))
 }
 fn configured_digest_execution(cfg: &Fastpq) -> fastpq_prover::Result<DigestExecutionV1> {
@@ -1687,8 +1747,8 @@ mod tests {
         let mut verification = ExecutionEffectVerificationLimits::default();
         verification.transport.max_wire_bytes = 0;
         let engine: Arc<dyn FastpqProofEngine> = Arc::new(RealProofEngine {
-            proving: ProvingLimits::default(),
             verification,
+            ..RealProofEngine::with_defaults()
         });
         assert!(prove_entry(&engine, &job).is_err());
     }

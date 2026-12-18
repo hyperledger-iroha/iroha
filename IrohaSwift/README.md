@@ -1899,8 +1899,11 @@ polls. The finality policy is not configurable: only a global, state-resolved `A
 observation with a positive block height proves execution. State-resolved failures bubble
 up as `PipelineStatusError.failure` (`Rejected`/`Expired`), while queue/cache hints remain
 pending even when they carry a terminal kind. Other non-final observations eventually yield
-`PipelineStatusError.timeout` when no terminal status arrives in time. Failure errors expose
-the status kind but never public rejection or execution details.
+`PipelineStatusError.timeout` when no terminal status arrives in time.
+`ToriiPipelineTransactionStatus.isTerminal`, `isApplied`, and `isRejected` all require
+global scope and State resolution. For local submission observations, inspect
+`state` to see the reported kind and poll the transaction hash for finality.
+Failure errors expose the status kind but never public rejection or execution details.
 
 Need to monitor a transaction initiated elsewhere? Use the dedicated helper:
 
@@ -1927,8 +1930,14 @@ A submitter error or a receipt with a missing or conflicting hash leaves the
 outcome unknown. An ordinary receipt must bind both its entrypoint and signed
 transaction hashes to the local envelope. A successful minimal acknowledgement
 may omit the receipt. Once acknowledged, a cancelled status wait reports
-`status_wait_aborted` with `.submitted`. Task cancellation detected before
-dispatch still throws `CancellationError`.
+`status_wait_aborted` and a timeout reports `status_wait_failed`. Both retain
+`.submitted`. Task cancellation detected before dispatch still throws
+`CancellationError`.
+
+Custom `NexusToriiSubmitting` implementations must conform to `Sendable` and
+should stop in-flight reads on task cancellation. The client cancels the wait
+at the deadline and ignores late replies, even if the transport is still
+finishing a read. A timeout of zero keeps the wait cancellable without a deadline.
 
 ### Caller-managed transaction archive
 

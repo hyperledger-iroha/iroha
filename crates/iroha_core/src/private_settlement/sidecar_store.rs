@@ -18,7 +18,7 @@ pub use admission::{
 #[cfg(test)]
 mod fault_tests;
 #[cfg(test)]
-use fault_tests::PrivateDirectory;
+use fault_tests::{PrivateDirectory, durable_commit};
 #[cfg(test)]
 use inventory::SidecarInventorySlotV1;
 use inventory::{INVENTORY_DIRECTORY, INVENTORY_SIZE, InventoryIndex};
@@ -76,9 +76,9 @@ use iroha_data_model::{
     },
     privacy::{PrivacyCommitmentV1, PrivacyNullifierV1, PrivacyPoolIdV1},
 };
-#[cfg(not(test))]
-use iroha_fs::PrivateDirectory;
 use iroha_fs::{FileIdentity, FileSnapshot, PublishMode};
+#[cfg(not(test))]
+use iroha_fs::{PrivateDirectory, durable_commit};
 use iroha_model_base::peer::PeerId;
 use norito::codec::{Decode, Encode};
 use std::{
@@ -4038,7 +4038,44 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
     }
 
+    /// Run one transition of the locked store as a single durable commit.
+    ///
+    /// A transition writes its inventory intent, its record and its acknowledgement in that
+    /// order, so a power failure leaves a prefix of them, which reopening recovers. Nothing is
+    /// signed or acknowledged before this returns, so only its end has to wait for the disk.
+    /// If that last flush fails the durability of the whole transition is unknown and the
+    /// store stays poisoned until it is reopened.
+    fn commit_transition_v1<T>(
+        state: &mut SidecarStoreStateV1,
+        transition: impl FnOnce(
+            &mut SidecarStoreStateV1,
+        ) -> Result<T, PrivateSettlementSidecarStoreErrorV1>,
+    ) -> Result<T, PrivateSettlementSidecarStoreErrorV1> {
+        let mut flushed = true;
+        let result = durable_commit(
+            || transition(state),
+            |_| {
+                flushed = false;
+                PrivateSettlementSidecarStoreErrorV1::Backend
+            },
+        );
+        state.poisoned |= !flushed;
+        result
+    }
+
     fn persist_lifecycle_record_v1(
+        &self,
+        state: &mut SidecarStoreStateV1,
+        digest: Hash,
+        metadata: &IndexedPrivateSettlementSidecarV1,
+        durable: &DurablePrivateSettlementSidecarV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        Self::commit_transition_v1(state, |state| {
+            self.write_lifecycle_record_v1(state, digest, metadata, durable)
+        })
+    }
+
+    fn write_lifecycle_record_v1(
         &self,
         state: &mut SidecarStoreStateV1,
         digest: Hash,
@@ -4110,6 +4147,16 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
+        Self::commit_transition_v1(&mut state, |state| {
+            self.prune_locked_v1(state, authoritative_height)
+        })
+    }
+
+    fn prune_locked_v1(
+        &self,
+        state: &mut SidecarStoreStateV1,
+        authoritative_height: u64,
+    ) -> Result<usize, PrivateSettlementSidecarStoreErrorV1> {
         let candidates = state
             .index
             .iter()
@@ -4129,13 +4176,13 @@ impl PrivateSettlementFileSidecarStoreV1 {
             match self.remove_record_v1(digest) {
                 Ok(()) => {}
                 Err(failure) if failure.may_have_committed => {
-                    remove_index_v1(&mut state, digest, &metadata)?;
+                    remove_index_v1(state, digest, &metadata)?;
                     state.poisoned = true;
                     return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
                 }
                 Err(_) => return Err(PrivateSettlementSidecarStoreErrorV1::Backend),
             }
-            remove_index_v1(&mut state, digest, &metadata)?;
+            remove_index_v1(state, digest, &metadata)?;
             removed = removed
                 .checked_add(1)
                 .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)?;
@@ -4156,19 +4203,19 @@ impl PrivateSettlementFileSidecarStoreV1 {
             match self.remove_provisional_record_v1(digest) {
                 Ok(()) => {}
                 Err(failure) if failure.may_have_committed => {
-                    remove_provisional_index_v1(&mut state, digest, &metadata)?;
+                    remove_provisional_index_v1(state, digest, &metadata)?;
                     state.poisoned = true;
                     return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
                 }
                 Err(_) => return Err(PrivateSettlementSidecarStoreErrorV1::Backend),
             }
-            remove_provisional_index_v1(&mut state, digest, &metadata)?;
+            remove_provisional_index_v1(state, digest, &metadata)?;
             removed = removed
                 .checked_add(1)
                 .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)?;
         }
         removed
-            .checked_add(self.prune_priced_v1(&mut state, authoritative_height)?)
+            .checked_add(self.prune_priced_v1(state, authoritative_height)?)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)
     }
 
@@ -4261,24 +4308,26 @@ impl PrivateSettlementFileSidecarStoreV1 {
         digest: Hash,
         bytes: &[u8],
     ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
-        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        state.inventory.ensure_slot_available()?;
-        // Any error after beginning an intent requires a fresh inventory scan.
-        state.poisoned = true;
-        let slot = state.inventory.begin_create(
-            &self.root,
-            &self.inventory_directory,
-            &self.staging,
-            digest,
-        )?;
-        self.persist_record_v1(digest, bytes, false)
-            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
-        state
-            .inventory
-            .acknowledge(&self.inventory_directory, &self.staging, slot, digest)?;
-        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        state.poisoned = false;
-        Ok(())
+        Self::commit_transition_v1(state, |state| {
+            validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+            state.inventory.ensure_slot_available()?;
+            // Any error after beginning an intent requires a fresh inventory scan.
+            state.poisoned = true;
+            let slot = state.inventory.begin_create(
+                &self.root,
+                &self.inventory_directory,
+                &self.staging,
+                digest,
+            )?;
+            self.persist_record_v1(digest, bytes, false)
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+            state
+                .inventory
+                .acknowledge(&self.inventory_directory, &self.staging, slot, digest)?;
+            validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+            state.poisoned = false;
+            Ok(())
+        })
     }
 
     fn persist_record_v1(

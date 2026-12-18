@@ -17982,8 +17982,9 @@ public struct ToriiPipelineTransactionStatus: Decodable, Sendable {
         status.state
     }
 
+    /// Local submission observations and queue or cache hints cannot settle a global wait.
     public var isTerminal: Bool {
-        guard resolvedFrom == "state" else { return false }
+        guard scope == "global", resolvedFrom == "state" else { return false }
         switch state {
         case .applied:
             return status.blockHeight.map { $0 > 0 } == true
@@ -17995,11 +17996,11 @@ public struct ToriiPipelineTransactionStatus: Decodable, Sendable {
     }
 
     public var isApplied: Bool {
-        state == .applied && resolvedFrom == "state" && status.blockHeight.map { $0 > 0 } == true
+        state == .applied && isTerminal
     }
 
     public var isRejected: Bool {
-        state == .rejected && resolvedFrom == "state"
+        state == .rejected && isTerminal
     }
 
 }

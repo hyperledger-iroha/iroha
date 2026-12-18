@@ -12,6 +12,11 @@ internal open class HttpTransportScope private constructor(
     private var closed = false
     private val pending = LinkedHashSet<Operation>()
 
+    /** Reject use of the same account executor for a credential-free transport. */
+    fun requireSeparateExecutor(candidate: HttpTransportExecutor) {
+        require(candidate !== this && candidate !== backend) { "A separate HTTP executor is required" }
+    }
+
     override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> =
         dispatch(streaming = false) { backend.execute(request) }
 

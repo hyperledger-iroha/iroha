@@ -12,6 +12,7 @@ use std::{
 use eyre::{Context as _, Result, ensure, eyre};
 use iroha::{
     blocking::Client,
+    client::TransactionFinalityFailure,
     crypto::{Algorithm, ExposedPrivateKey, KeyPair},
     data_model::prelude::*,
 };
@@ -23,7 +24,10 @@ use iroha_data_model::{
     governance::{
         GovernanceAnchorV1,
         anonymous_ballot::*,
-        types::{DeliberationPhaseV1, GovernanceAttemptId, ParliamentBody, ProposalKind},
+        types::{
+            DeliberationPhaseV1, GovernanceAttemptId, ParliamentBody, ParliamentSeatAssignmentV1,
+            ProposalKind,
+        },
     },
     isi::governance::{
         ParliamentEndorsePublicFindingV1, ParliamentInvitationDecisionV1,
@@ -180,11 +184,24 @@ fn transition(
 }
 
 /// A timeout, unrelated validation error or HTTP failure is never a credential verdict.
-fn check_registration_refusal(result: Result<u64>, expected: &str) -> Result<()> {
+fn check_registration_refusal(result: Result<u64>, expected: &str) -> Result<u64> {
     use iroha_data_model::isi::error::InstructionExecutionError;
     let error = result
         .err()
         .ok_or_else(|| eyre!("invalid registration was applied"))?;
+    // The blocking SDK combines the global status with the signer's authenticated
+    // details read. A matching local admission refusal alone cannot prove rollback.
+    let height = error
+        .downcast_ref::<TransactionFinalityFailure>()
+        .map(TransactionFinalityFailure::response)
+        .filter(|response| {
+            response.scope == "global"
+                && response.resolved_from == "state"
+                && response.status.kind == "Rejected"
+        })
+        .and_then(|response| response.status.block_height)
+        .filter(|height| *height > 0)
+        .ok_or_else(|| eyre!("missing committed registration rejection height"))?;
     let Some(TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
         InstructionExecutionError::InvariantViolation(message),
     ))) = error.downcast_ref::<TransactionRejectionReason>()
@@ -195,7 +212,7 @@ fn check_registration_refusal(result: Result<u64>, expected: &str) -> Result<()>
         message.as_ref() == format!("anonymous Parliament step refused: {expected}"),
         "registration failed for a different reason"
     );
-    Ok(())
+    Ok(height)
 }
 
 fn public_example(
@@ -258,20 +275,26 @@ fn vote_config(
     store(dir, name, config.as_bytes())
 }
 
+struct PolicySeat {
+    assignment: ParliamentSeatAssignmentV1,
+    commitment: CredentialCommitmentV1,
+    wallet: PathBuf,
+}
+
 fn invitations(
     network: &Network,
     id: GovernanceAttemptId,
     citizens: &BTreeMap<AccountId, Client>,
     root: &Path,
     examples: &Path,
-) -> Result<(Vec<PathBuf>, BallotBodyContextV1)> {
+) -> Result<(Vec<PolicySeat>, BallotBodyContextV1)> {
     let peer = &network.peers()[0];
     let state = read(peer, id)?;
     let generation = state
         .generations()
         .first()
         .ok_or_else(|| eyre!("initial sortition is missing"))?;
-    let mut wallets = Vec::new();
+    let mut seats = Vec::new();
     let mut voter = None;
     let mut first_registration = None;
     for election in generation.elections() {
@@ -312,9 +335,10 @@ fn invitations(
                 let instruction = signer
                     .client()
                     .post_parliament_credential_draft(&registration)?;
-                if election.body() == POLICY && wallets.len() < 2 {
+                let commitment = registration.registration.commitment;
+                if election.body() == POLICY && seats.len() < 2 {
                     let before = read(peer, id)?;
-                    if let Some(first) = first_registration.as_ref() {
+                    let rejected_at = if let Some(first) = first_registration.as_ref() {
                         // A different invited signer cannot reuse the first commitment.
                         check_registration_refusal(
                             harness::submit_applied(
@@ -322,30 +346,37 @@ fn invitations(
                                 signer.client().post_parliament_credential_draft(first)?,
                             ),
                             "the commitment is already registered for a seat of this election attempt",
-                        )?;
+                        )?
                     } else {
                         let mut forged = registration.clone();
                         let mut auth = forged.registration.authorization.into_bytes();
                         auth[0] ^= 1;
                         forged.registration.authorization = RegistrationAuthorizationV1::new(auth);
+                        first_registration = Some(registration);
                         check_registration_refusal(
                             harness::submit_applied(
                                 signer,
                                 signer.client().post_parliament_credential_draft(&forged)?,
                             ),
                             "the registration proof is rejected",
-                        )?;
-                        first_registration = Some(registration);
+                        )?
+                    };
+                    harness::await_height_on_every_peer(network, rejected_at)?;
+                    for validator in network.validators() {
+                        ensure!(
+                            read(validator, id)? == before,
+                            "rejected proof changed the attempt"
+                        );
                     }
-                    ensure!(
-                        read(peer, id)? == before,
-                        "rejected proof changed the attempt"
-                    );
                 }
                 harness::submit_applied(signer, instruction)?;
                 if election.body() == POLICY {
                     voter = Some(body);
-                    wallets.push(wallet);
+                    seats.push(PolicySeat {
+                        assignment: seat.clone(),
+                        commitment,
+                        wallet,
+                    });
                 }
             } else {
                 transition(
@@ -362,9 +393,9 @@ fn invitations(
             }
         }
     }
-    ensure!(wallets.len() == 3, "unexpected Policy Jury size");
+    ensure!(seats.len() == 3, "unexpected Policy Jury size");
     Ok((
-        wallets,
+        seats,
         voter.ok_or_else(|| eyre!("no Policy Jury credential"))?,
     ))
 }
@@ -454,6 +485,41 @@ struct Opened {
     board: ParliamentBallotBoardRecordV1,
 }
 
+/// Rebuild both projections from the actual seats that registered above. A peer
+/// returning the right set of commitments under substituted assignments must fail.
+fn check_membership(board: &ParliamentBallotBoardRecordV1, seats: &[PolicySeat]) -> Result<()> {
+    let list = board.context.sealed_list()?;
+    let pairs: Vec<_> = seats
+        .iter()
+        .map(|seat| SealedRegistrationPairV1 {
+            assignment_id: seat.assignment.assignment_id,
+            commitment: seat.commitment,
+        })
+        .collect();
+    let mapping =
+        digests::registration_mapping_digest_v1(&list, &board.context.list_digest, &pairs)?;
+    let mut assignments: Vec<_> = seats.iter().map(|seat| seat.assignment.clone()).collect();
+    assignments.sort_unstable_by(|a, b| a.assignment_id.as_bytes().cmp(b.assignment_id.as_bytes()));
+    let election_attempt_id = board.context.body_context.election_attempt_id;
+    let roster = digests::anonymous_roster_root_v1(&AnonymousParliamentRosterRootPreimageV1 {
+        election_attempt_id,
+        assignments,
+        anonymous_ballot: Some(AnonymousRosterBindingV1 {
+            list_digest: board.context.list_digest,
+            seats: list.seats,
+            profile_id: list.profile_id,
+        }),
+    })?;
+    ensure!(
+        mapping == board.registration_mapping_digest
+            && roster == board.roster_root
+            && checked_anonymous_body_instance_id_v1(election_attempt_id, &roster)?
+                == board.body_instance_id,
+        "certified seal differs from registered seats"
+    );
+    Ok(())
+}
+
 fn authenticated_opening(
     network: &Network,
     voter: BallotBodyContextV1,
@@ -474,15 +540,34 @@ fn authenticated_opening(
     )?;
     verifier.verify(&first)?;
     let mut sealed = None;
-    let mut opened = None;
+    let mut opened: Option<(GovernanceAnchorV1, CastingOpenedV1)> = None;
+    let mut clock = None;
     for h in 2..=harness::tip(&client)? {
         let block = verifier.verify(&proof(h)?)?;
         verifier.retain_recent_decisions(3);
+        let time = u64::try_from(block.header().creation_time().as_millis())?;
         for output in block.block().execution_outputs() {
             let ExecutionOutputV1::GovernanceBlockStart(row) = output else {
                 break;
             };
+            row.validate()?;
+            ensure!(
+                row.anchor.height() == h && row.anchor.timestamp_ms() == time,
+                "governance anchor differs from its certified block"
+            );
             let GovernanceOutputAnchorV1::Pass(anchor) = row.anchor else {
+                if let GovernanceBlockStartEventV1::CastingClockEstablished(event) = &row.event
+                    && opened.is_some_and(|(_, opening)| opening.scope == event.scope)
+                {
+                    let at = BallotCastingClockV1 {
+                        height: h,
+                        timestamp_ms: time,
+                    };
+                    ensure!(
+                        clock.replace((at, *event)).is_none(),
+                        "repeated casting clock"
+                    );
+                }
                 continue;
             };
             match &row.event {
@@ -498,7 +583,7 @@ fn authenticated_opening(
                     if event.body_context == voter =>
                 {
                     ensure!(
-                        opened.replace((anchor, event.clone())).is_none(),
+                        opened.replace((anchor, *event)).is_none(),
                         "repeated casting opening"
                     );
                 }
@@ -510,7 +595,14 @@ fn authenticated_opening(
     let (opening, event) = opened.ok_or_else(|| eyre!("missing certified casting opening"))?;
     let bytes = client.client().anonymous_ballot_board(&event.scope)?;
     let board: ParliamentBallotBoardRecordV1 = norito::decode_canonical(&bytes)?;
-    check_open_board(&board, voter, proposal, anchor, &seal, opening, &event)?;
+    check_open_board(
+        &board,
+        voter,
+        proposal,
+        (anchor, &seal),
+        (opening, &event),
+        clock.ok_or_else(|| eyre!("missing certified casting clock"))?,
+    )?;
     Ok(Opened {
         anchor,
         scope: event.scope,
@@ -522,18 +614,28 @@ fn check_open_board(
     board: &ParliamentBallotBoardRecordV1,
     voter: BallotBodyContextV1,
     proposal: &ProposalKind,
-    anchor: GovernanceAnchorV1,
-    seal: &SealedCredentialListPublishedV1,
-    opening: GovernanceAnchorV1,
-    event: &CastingOpenedV1,
+    (anchor, seal): (GovernanceAnchorV1, &SealedCredentialListPublishedV1),
+    (opening, event): (GovernanceAnchorV1, &CastingOpenedV1),
+    (at, clock): (BallotCastingClockV1, CastingClockEstablishedV1),
 ) -> Result<()> {
     board.validate()?;
     ensure!(
-        board.sealed_timestamp_ms == anchor.timestamp_ms,
-        "board seal timestamp differs from the certified seal"
+        anchor.height < opening.height
+            && board.sealed_timestamp_ms == anchor.timestamp_ms
+            && anchor.timestamp_ms <= event.opening_at_ms
+            && event.opening_at_ms <= opening.timestamp_ms
+            && opening.height.checked_add(1) == Some(at.height)
+            && opening.timestamp_ms <= at.timestamp_ms
+            && board.casting_clock == Some(at)
+            && clock.scope == event.scope
+            && clock.casting_window_ms == board.context.policy.binding.casting_window_ms
+            && at.timestamp_ms.checked_add(clock.casting_window_ms) == Some(clock.closing_ms),
+        "board chronology differs from certified execution"
     );
     ensure!(
         board.context.body_context == voter
+            && seal.body_context == voter
+            && event.body_context == voter
             && board.context.proposal_digest == digests::proposal_digest_v1(proposal)?
             && board.purpose
                 == ParliamentBallotPurposeV1::CandidateTesting(
@@ -541,12 +643,13 @@ fn check_open_board(
                 )
             && board.opening_at_ms == Some(event.opening_at_ms)
             && board.proposal_content_id
-                == iroha_data_model::governance::types::ProposalContentId::derive_v1(proposal)
+                == iroha_data_model::governance::types::ProposalContentId::derive_checked_v1(
+                    proposal
+                )?
             && board.body_instance_id == seal.body_instance_id
             && board.body_instance_id == event.body_instance_id
             && board.context.policy_hash == event.policy_hash
             && board.opening == Some(opening)
-            && board.casting_clock.is_some()
             && board.roster_root == seal.roster_root
             && board.context.list_digest == seal.list_digest
             && board.registration_mapping_digest == seal.registration_mapping_digest
@@ -682,14 +785,32 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
         .ok_or_else(|| eyre!("missing sortition generation"))?
         .slot();
     harness::carry_to_height(network, &admin, slot, "native Parliament draw")?;
-    let (wallets, voter) = invitations(network, id, &clients, root, &examples)?;
+    let (seats, voter) = invitations(network, id, &clients, root, &examples)?;
     govern_to_opening(network, id, &clients)?;
     let opened = authenticated_opening(network, voter, &proposal)?;
+    check_membership(&opened.board, &seats)?;
+    ensure!(
+        opened.board.context.policy.binding.stamp_difficulty_bits == 28
+            && opened.board.context.policy.binding.casting_window_ms == CASTING_WINDOW_MS,
+        "unexpected candidate stamp or casting window"
+    );
+    let restart = || -> Result<()> {
+        let height = harness::tip(&admin)?;
+        harness::await_height_on_every_peer(network, height)?;
+        for peer in network.validators() {
+            runtime.block_on(peer.shutdown());
+        }
+        for peer in network.validators() {
+            let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
+            runtime.block_on(peer.start_checked(layers.iter(), None))?;
+        }
+        harness::await_height_on_every_peer(network, height)
+    };
     let mut entries = Vec::new();
     // Two of three reaches ceil(2S/3), but turnout is below the absolute floor of three.
-    // Retry the first wallet through another peer with a fresh proof and the same choice.
+    // Retry after a full restart so an in-memory pending claim cannot mask a lost nullifier.
     for (peer, index, choice) in [(0, 0, "aye"), (1, 1, "nay"), (2, 0, "aye")] {
-        let wallet = &wallets[index];
+        let wallet = &seats[index].wallet;
         let directory = PrivateDirectory::open(wallet)?;
         if peer < 2 {
             store(
@@ -697,6 +818,21 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
                 "sealed-board.nrt",
                 &norito::encode_canonical(&opened.board)?,
             )?;
+        } else {
+            restart()?;
+            let mut restored = opened.board.clone();
+            restored.entries.clone_from(&entries);
+            let expected = norito::encode_canonical(&restored)?;
+            for validator in network.validators() {
+                ensure!(
+                    validator
+                        .client()
+                        .client()
+                        .anonymous_ballot_board(&opened.scope)?
+                        == expected,
+                    "open board changed across retained-store restart"
+                );
+            }
         }
         let name = format!("peer-{peer}.toml");
         vote_config(&directory, network, &network.peers()[peer], &name)?;
@@ -717,6 +853,15 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
                 "a duplicate or changed corpus entry was committed"
             );
             if board.entries.len() == expected {
+                ensure!(
+                    board.closure.is_none()
+                        && board
+                            .entries
+                            .iter()
+                            .zip([BallotChoiceV1::Aye, BallotChoiceV1::Nay])
+                            .all(|(entry, vote)| entry.scope == opened.scope && entry.vote == vote),
+                    "unexpected vote or closed board during casting"
+                );
                 entries = board.entries;
                 break;
             }
@@ -726,7 +871,7 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
             );
         }
     }
-    let wallet = &wallets[0];
+    let wallet = &seats[0].wallet;
     let pre = PrivateDirectory::open(wallet)?;
     let config = wallet.join("peer-0.toml");
     let closing = opened
@@ -740,6 +885,14 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
     wait_until(closing)?;
     carry(network)?;
     let before = closed_reads(network, &opened, id)?;
+    let closed: ParliamentBallotBoardRecordV1 = norito::decode_canonical(&before.0)?;
+    let mut expected = opened.board.clone();
+    expected.entries = entries;
+    expected.closure = closed.closure;
+    ensure!(
+        expected == closed,
+        "closure changed the frozen board or accepted votes"
+    );
     store(&pre, "closed.nrt", &before.0)?;
     let verify = |config: &Path| -> Result<()> {
         public_example(
@@ -756,15 +909,7 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
         Ok(())
     };
     verify(&config)?;
-    let height = harness::tip(&admin)?;
-    for peer in network.validators() {
-        runtime.block_on(peer.shutdown());
-    }
-    for peer in network.validators() {
-        let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-        runtime.block_on(peer.start_checked(layers.iter(), None))?;
-    }
-    harness::await_height_on_every_peer(network, height)?;
+    restart()?;
     ensure!(
         closed_reads(network, &opened, id)? == before,
         "closed board or attempt changed on retained-store restart"
@@ -782,16 +927,157 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
 #[test]
 fn registration_rejections_require_the_exact_committed_verdict() {
     use iroha_data_model::isi::error::InstructionExecutionError;
+    use iroha_torii_shared::{PipelineTransactionStatus, PipelineTransactionStatusResponse};
     let rejection = || {
-        Err(eyre::Report::new(TransactionRejectionReason::Validation(
+        eyre::Report::new(TransactionRejectionReason::Validation(
             ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(
                 "anonymous Parliament step refused: the registration proof is rejected".into(),
             )),
-        )))
+        ))
+    };
+    let rejected_at = |height| {
+        let hash = iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+            b"refused credential",
+        ));
+        let response = PipelineTransactionStatusResponse::new(
+            hash.to_string(),
+            PipelineTransactionStatus {
+                kind: "Rejected".into(),
+                block_height: height,
+            },
+            "global".into(),
+            "state".into(),
+        );
+        let failure = TransactionFinalityFailure::from_response(hash, response)
+            .unwrap()
+            .unwrap();
+        Err(rejection().wrap_err(failure))
     };
     let reason = "the registration proof is rejected";
-    check_registration_refusal(rejection(), reason).unwrap();
-    assert!(check_registration_refusal(rejection(), "the assignment already responded").is_err());
+    assert_eq!(
+        check_registration_refusal(rejected_at(Some(42)), reason).unwrap(),
+        42
+    );
+    assert!(
+        check_registration_refusal(rejected_at(Some(42)), "the assignment already responded")
+            .is_err()
+    );
+    assert!(check_registration_refusal(Err(rejection()), reason).is_err());
+    assert!(check_registration_refusal(rejected_at(None), reason).is_err());
     assert!(check_registration_refusal(Err(eyre!("timeout")), reason).is_err());
     assert!(check_registration_refusal(Ok(42), reason).is_err());
+}
+
+#[test]
+fn the_opening_binds_the_registered_assignments_and_successor_clock() -> Result<()> {
+    use iroha_data_model::governance::types::AssignmentId;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fixtures/governance/anonymous_ballot_http_v1");
+    let mut board: ParliamentBallotBoardRecordV1 =
+        norito::decode_canonical(&std::fs::read(fixtures.join("board.nrt"))?)?;
+    let state: AnonymousParliamentAttemptStateV1 =
+        norito::decode_canonical(&std::fs::read(fixtures.join("attempt.nrt"))?)?;
+    let registrations: Vec<(AssignmentId, ParliamentCredentialRecordV1)> =
+        norito::decode_canonical(&std::fs::read(fixtures.join("registrations.nrt"))?)?;
+    let voter = board.context.body_context;
+    let jury = state.body(voter.body_role).unwrap();
+    let mut seats: Vec<_> = jury
+        .seats()
+        .iter()
+        .map(|seat| {
+            let (_, record) = registrations
+                .iter()
+                .find(|(id, _)| *id == seat.assignment_id)
+                .unwrap();
+            PolicySeat {
+                assignment: seat.clone(),
+                commitment: record.commitment,
+                wallet: PathBuf::new(),
+            }
+        })
+        .collect();
+    check_membership(&board, &seats)?;
+    seats.reverse();
+    check_membership(&board, &seats)?;
+    // The list of commitments is unchanged, but two citizens have been interchanged.
+    let (first, rest) = seats.split_first_mut().unwrap();
+    std::mem::swap(&mut first.commitment, &mut rest[0].commitment);
+    assert!(check_membership(&board, &seats).is_err());
+    let (first, rest) = seats.split_first_mut().unwrap();
+    std::mem::swap(&mut first.commitment, &mut rest[0].commitment);
+    // Restoring the mapping but changing the members changes the roster root.
+    std::mem::swap(&mut first.assignment.member, &mut rest[0].assignment.member);
+    assert!(check_membership(&board, &seats).is_err());
+
+    let seal = SealedCredentialListPublishedV1 {
+        body_context: voter,
+        body_instance_id: board.body_instance_id,
+        roster_root: board.roster_root,
+        list_digest: board.context.list_digest,
+        registration_mapping_digest: board.registration_mapping_digest,
+        sealed_list_bytes: SealedCredentialListBytesV1::from_list(&board.context.sealed_list()?)?,
+    };
+    let opening = board.opening.unwrap();
+    let scope = CanonicalAnonymousBallotEnvelopeV1::from_canonical_bytes(std::fs::read(
+        fixtures.join("ballot.nrt"),
+    )?)?
+    .envelope()?
+    .ballot
+    .scope;
+    let opened = CastingOpenedV1 {
+        body_context: voter,
+        body_instance_id: board.body_instance_id,
+        scope,
+        policy_hash: board.context.policy_hash,
+        opening_at_ms: board.opening_at_ms.unwrap(),
+    };
+    let at = BallotCastingClockV1 {
+        height: opening.height + 1,
+        timestamp_ms: opening.timestamp_ms + 1,
+    };
+    let casting_window_ms = board.context.policy.binding.casting_window_ms;
+    let mut clock = CastingClockEstablishedV1 {
+        scope,
+        casting_window_ms,
+        closing_ms: at.timestamp_ms + casting_window_ms,
+    };
+    let check = |board: &ParliamentBallotBoardRecordV1, at, clock| {
+        check_open_board(
+            board,
+            voter,
+            state.proposal(),
+            (jury.sealed_at(), &seal),
+            (opening, &opened),
+            (at, clock),
+        )
+    };
+    assert!(check(&board, at, clock).is_err());
+    board.casting_clock = Some(at);
+    check(&board, at, clock)?;
+    let late = BallotCastingClockV1 {
+        height: at.height + 1,
+        ..at
+    };
+    board.casting_clock = Some(late);
+    assert!(check(&board, late, clock).is_err());
+    let early = BallotCastingClockV1 {
+        timestamp_ms: opening.timestamp_ms - 1,
+        ..at
+    };
+    board.casting_clock = Some(early);
+    assert!(
+        check(
+            &board,
+            early,
+            CastingClockEstablishedV1 {
+                closing_ms: early.timestamp_ms + casting_window_ms,
+                ..clock
+            }
+        )
+        .is_err()
+    );
+    board.casting_clock = Some(at);
+    clock.closing_ms += 1;
+    assert!(check(&board, at, clock).is_err());
+    Ok(())
 }

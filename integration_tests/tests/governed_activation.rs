@@ -306,6 +306,68 @@ fn four_validators_activate_the_anonymous_ballot_family_through_parliament() -> 
     Ok(())
 }
 
+/// The queue reports a stable code and deliberately omits the instruction detail.
+/// Bind the wire to the single local instruction before submission and check both
+/// the admission metadata and the canonical response, never diagnostic text.
+fn require_inactive_creator(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> Result<()> {
+    const REJECTION: &str = "PRTRY:RUNTIME_REJECTED";
+    ensure!(
+        status == reqwest::StatusCode::BAD_REQUEST
+            && headers
+                .get_all("x-iroha-reject-code")
+                .iter()
+                .map(|v| v.as_bytes())
+                .eq([REJECTION.as_bytes()]),
+        "expected one runtime rejection at HTTP admission"
+    );
+    let refusal: iroha_torii_shared::ErrorEnvelope = norito::decode_canonical(body)?;
+    ensure!(
+        refusal.code() == "definition_inactive"
+            && refusal
+                .details
+                .as_ref()
+                .and_then(|d| d.reject_code.as_deref())
+                == Some(REJECTION),
+        "the selected runtime refused the creator for a different reason"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_inactive_creator_needs_the_exact_queue_verdict() -> Result<()> {
+    use iroha_torii_shared::{ErrorDetails, ErrorEnvelope};
+    use reqwest::{StatusCode, header::HeaderMap};
+    let mut headers = HeaderMap::new();
+    headers.insert("x-iroha-reject-code", "PRTRY:RUNTIME_REJECTED".parse()?);
+    let envelope = |code: &str, reason: &str| {
+        norito::encode_canonical(
+            &ErrorEnvelope::new(code, "definition_inactive").with_details(ErrorDetails {
+                reject_code: Some(reason.to_owned()),
+                ..Default::default()
+            }),
+        )
+    };
+    let valid = envelope("definition_inactive", "PRTRY:RUNTIME_REJECTED")?;
+    let status = StatusCode::BAD_REQUEST;
+    require_inactive_creator(status, &headers, &valid)?;
+    for bad in [
+        envelope("definition_restricted", "PRTRY:RUNTIME_REJECTED")?,
+        envelope("definition_inactive", "PRTRY:ADMISSION_DEFERRED")?,
+        vec![],
+    ] {
+        assert!(require_inactive_creator(status, &headers, &bad).is_err());
+    }
+    assert!(require_inactive_creator(StatusCode::SERVICE_UNAVAILABLE, &headers, &valid).is_err());
+    assert!(require_inactive_creator(status, &HeaderMap::new(), &valid).is_err());
+    headers.append("x-iroha-reject-code", "PRTRY:RUNTIME_REJECTED".parse()?);
+    assert!(require_inactive_creator(status, &headers, &valid).is_err());
+    Ok(())
+}
+
 #[test]
 #[ignore = "T4 requires four disposable validators and the signed candidate-only genesis"]
 fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition() -> Result<()> {
@@ -314,15 +376,20 @@ fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition()
             AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
             ParliamentCandidateTestingPolicyV1, authenticate_parliament_candidate_genesis_v1,
         },
+        isi::SetParameter,
+        parameter::Parameter,
         runtime::lifecycle::RuntimeUpgradeActionV1,
     };
 
     let context = "parliament_candidate_only_t4";
-    let (network, runtime) = sandbox::start_network_blocking_or_skip(
-        anonymous_ballot::genesis(builder(context)?)?,
-        context,
-    )?
-    .ok_or_else(|| eyre!("candidate-only control requires real localhost sockets"))?;
+    // Change just the candidate policy on the same baseline as the activation prefix.
+    // The positive voting fixture also shortens the native epoch and needs a provisioned
+    // beacon session before that boundary. Neither is part of this admission control.
+    let policy = ParliamentCandidateTestingPolicyV1::CANDIDATE_V1.to_custom_parameter()?;
+    let control =
+        builder(context)?.with_genesis_instruction(SetParameter::new(Parameter::Custom(policy)));
+    let (network, runtime) = sandbox::start_network_blocking_or_skip(control, context)?
+        .ok_or_else(|| eyre!("candidate-only control requires real localhost sockets"))?;
     runtime.block_on(network.ensure_blocks(1))?;
     ensure!(network.validators().len() == 4, "four validators required");
     let (_, original) =
@@ -345,25 +412,62 @@ fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition()
 
     // Submit the genuine source-bound creator against the release's own draft. A diagnostic
     // about funding, signing, notice or proposal policy would prove nothing about installation.
-    let refusal = harness::submit_applied(
-        &client,
-        CreateAnonymousRuntimeUpgradeAttemptV1 {
+    let instruction =
+        iroha_data_model::isi::InstructionBox::from(CreateAnonymousRuntimeUpgradeAttemptV1 {
             request: AnonymousRuntimeUpgradeRequestV1::Initial {
                 action: RuntimeUpgradeActionV1::Schedule(draft.change_set),
                 provenance: Vec::new(),
             },
-        }
-        .into(),
-    )
-    .expect_err("a candidate genesis cannot authorize an unbound instruction");
-    let reason = format!("{refusal:?}");
+        });
     ensure!(
-        reason.contains(CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID)
-            && (reason.contains("definition_inactive")
-                || reason.contains("DefinitionInactive")
-                || reason.contains("No active interface answers wire ID")),
-        "unexpected refusal for the unselected candidate creator: {reason}"
+        iroha_data_model::isi::instruction_wire_id(&instruction)
+            == Some(CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID),
+        "unexpected runtime creator wire"
     );
+    runtime.block_on(async {
+        use iroha::client::{AccountTransactionDraft, FeeQuoteRequest};
+        use iroha_data_model::transaction::FeePaymentIntent;
+        let account = client.account_client();
+        let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
+            [instruction],
+            FeePaymentIntent::authority(Vec::new(), None),
+            Default::default(),
+        ))?;
+        let quote = account
+            .quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })
+            .await?;
+        ensure!(
+            payload
+                .fee_payment
+                .has_same_payer_and_gas_bound(&quote.intent),
+            "fee quote changed the payer or gas bound"
+        );
+        payload.fee_payment = quote.intent;
+        let signed = account.sign_transaction(payload)?;
+        let endpoint = client
+            .client()
+            .endpoint()
+            .join(iroha_torii_shared::route_catalog::pipeline::TRANSACTION.path())?;
+        let mut response = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(120))
+            .build()?
+            .post(endpoint)
+            .header("Content-Type", "application/x-norito")
+            .header("Accept", "application/x-norito")
+            .body(signed.encode_wire_v1()?)
+            .send()
+            .await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                body.len().saturating_add(chunk.len()) <= 64 * 1024,
+                "oversized transaction response"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        require_inactive_creator(response.status(), response.headers(), &body)
+    })?;
     harness::carry_to_height(
         &network,
         &client,

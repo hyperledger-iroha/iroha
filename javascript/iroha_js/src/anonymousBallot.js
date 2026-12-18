@@ -15,7 +15,10 @@ async function boundedBody(response, maximum) {
     await response.body?.cancel();
     throw new Error("Invalid anonymous ballot response length or encoding");
   }
-  const chunks = [];
+  // A fragmented response must not retain an allocation per chunk. Grow one
+  // buffer within the route limit and copy each chunk before the next read.
+  const limit = length === null ? maximum : Number(length);
+  let bytes = new Uint8Array(length === null ? 0 : limit);
   let size = 0;
   if (response.body) {
     const reader = response.body.getReader();
@@ -23,23 +26,25 @@ async function boundedBody(response, maximum) {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        size += value.byteLength;
-        if (size > maximum) {
+        const nextSize = size + value.byteLength;
+        if (nextSize > limit) {
           await reader.cancel();
           throw new Error("Anonymous ballot response exceeds its bound");
         }
-        // The transport may reuse this byte buffer on the next read.
-        chunks.push(new Uint8Array(value));
+        if (nextSize > bytes.length) {
+          const next = new Uint8Array(Math.min(limit, Math.max(nextSize, bytes.length * 2, 4096)));
+          next.set(bytes);
+          bytes = next;
+        }
+        bytes.set(value, size);
+        size = nextSize;
       }
     } finally {
       reader.releaseLock();
     }
   }
-  if (length !== null && size !== Number(length)) throw new Error("Truncated anonymous ballot response");
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  return bytes;
+  if (length !== null && size !== limit) throw new Error("Truncated anonymous ballot response");
+  return size === bytes.length ? bytes : bytes.slice(0, size);
 }
 
 /** HTTP refusal with an SDK-authored message and optional stable Torii code. */

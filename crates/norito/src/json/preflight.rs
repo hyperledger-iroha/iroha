@@ -423,6 +423,18 @@ struct StringProfile {
     escaped: bool,
 }
 
+/// JSON admits exactly these four ASCII whitespace bytes.
+pub(super) fn is_json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\n' | b'\r' | b'\t')
+}
+
+pub(super) fn skip_json_whitespace(bytes: &[u8], mut offset: usize) -> usize {
+    while bytes.get(offset).copied().is_some_and(is_json_whitespace) {
+        offset += 1;
+    }
+    offset
+}
+
 /// Count the initial bytes that JSON string decoding copies verbatim.
 pub(super) fn plain_string_prefix(bytes: &[u8]) -> usize {
     const ONES: u64 = u64::from_le_bytes([1; 8]);
@@ -485,9 +497,7 @@ impl<'a> Scanner<'a> {
         Some(byte)
     }
     fn skip_whitespace(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-            self.offset += 1;
-        }
+        self.offset = skip_json_whitespace(self.bytes, self.offset);
     }
     fn expect(&mut self, byte: u8, syntax: JsonPreflightSyntax) -> Result<(), JsonPreflightError> {
         if self.bump() != Some(byte) {
@@ -1035,6 +1045,20 @@ mod tests {
             MAX_JSON_VALUE_NESTING_DEPTH,
         )
     }
+    #[test]
+    fn skip_whitespace_stops_at_every_non_json_byte() {
+        for byte in 0..=u8::MAX {
+            let input = [b'X', b' ', b'\t', b'\r', b'\n', byte];
+            let end = if [9, 10, 13, 32].contains(&byte) {
+                6
+            } else {
+                5
+            };
+            assert_eq!(skip_json_whitespace(&input, 1), end);
+            assert_eq!(skip_json_whitespace(&input, end), end);
+        }
+    }
+
     #[test]
     fn plain_string_prefix_matches_scalar_for_every_byte_and_lane() {
         for position in 0..24 {

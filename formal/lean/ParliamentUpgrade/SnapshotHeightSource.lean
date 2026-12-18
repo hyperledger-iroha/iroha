@@ -132,6 +132,8 @@ structure WorldChecks (A : Type) where
   /-- Installation on the selected family in MEMBERS order. None is a local read failure. -/
   installed : Option (Fin 5 → Bool)
   registrations : Registrations
+  /-- Height and full Network input index projected from a boxed credential record. -/
+  registrationSource : Nat → Nat × Nat
   boards : List Board
   due : List (Nat × List Nat)
   receipts : List (Nat × Nat)
@@ -155,6 +157,13 @@ def derivedDue (w : WorldChecks A) (attempts : List (Nat × A)) : List (Nat × L
 
 def electionCredentials (r : Registrations) (accepted : List Nat) : Registrations :=
   accepted.filterMap fun a => (r.lookup a).map (fun value => (a, value))
+
+def registrationSources (w : WorldChecks A) : List (Nat × Nat) :=
+  w.registrations.map (fun pair => w.registrationSource pair.2)
+
+def sourcePositionsAdmitted (w : WorldChecks A) : Bool :=
+  decide (registrationSources w).Nodup &&
+    (registrationSources w).all (fun slot => decide (slot.2 < 2^32))
 
 def authorize (w : WorldChecks A) (network height : Nat) (a : A) (cached : Option BootstrapId) :
     Option (Option BootstrapId) := do
@@ -184,11 +193,13 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
+    decide (w.due.length ≤ 16) &&
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&
     w.due == derivedDue w attempts &&
     w.enactments cut attempts w.receipts &&
     (w.registrations.all fun pair => accepted.contains pair.1) &&
+    sourcePositionsAdmitted w &&
     (w.boards.all fun b => boardAdmitted cut (fun id => attempts.any (fun pair => pair.1 == id)) b) &&
     checkWorldAttempts cut network (fun n a => structural n a && w.retry attempts a)
       w attempts none w.boards

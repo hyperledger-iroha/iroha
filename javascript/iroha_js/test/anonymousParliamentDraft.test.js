@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { ToriiClient } from "../src/toriiClient.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { canonicalRequestSignatureMessage, NetworkId } from "../src/canonicalRequest.js";
+import { LocalSigningContext, ToriiClient } from "../src/toriiClient.js";
 
 const drafts = JSON.parse(readFileSync(new URL(
   "../../../fixtures/governance/anonymous_ballot_http_v1/drafts.json", import.meta.url,
@@ -9,7 +11,7 @@ const drafts = JSON.parse(readFileSync(new URL(
 
 for (const [kind, fixture] of Object.entries(drafts)) {
   test("authenticated anonymous Parliament draft binds the local " + kind + " frame", async () => {
-    const client = new ToriiClient("https://node.invalid");
+    const networkId = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
     const canonicalAuth = {
       accountId: "alice-1@wonderland",
       privateKey: Buffer.alloc(32, 7),
@@ -25,14 +27,27 @@ for (const [kind, fixture] of Object.entries(drafts)) {
     const expected = { wire_id: fixture.wire_id, payload_hex: hex };
     let response = expected;
     let count = 0;
-    client._request = async (method, path, options) => {
+    const fetchImpl = async (url, { method, body, headers, redirect }) => {
       count += 1;
       assert.equal(method, "POST");
-      assert.equal(path, fixture.path);
-      assert.deepEqual(JSON.parse(options.body), request);
-      assert.equal(options.canonicalAuth.accountId, canonicalAuth.accountId);
+      assert.equal(String(url), "https://node.invalid" + fixture.path);
+      assert.equal(redirect, "error");
+      assert.deepEqual(JSON.parse(body), request);
+      assert.equal(headers["X-Iroha-Account"], canonicalAuth.accountId);
+      const publicKey = ed25519.getPublicKey(canonicalAuth.privateKey);
+      assert.equal(headers["X-Iroha-Public-Key"], Buffer.from(publicKey).toString("base64"));
+      const message = canonicalRequestSignatureMessage({
+        networkId, method, path: fixture.path, query: "", body,
+        timestampMs: Number(headers["X-Iroha-Timestamp-Ms"]),
+        nonce: headers["X-Iroha-Nonce"],
+      });
+      const signature = Buffer.from(headers["X-Iroha-Signature"], "base64");
+      assert.ok(ed25519.verify(signature, message, publicKey));
       return new Response(JSON.stringify(response), { headers: { "Content-Type": "application/json" } });
     };
+    const client = new ToriiClient("https://node.invalid", {
+      fetchImpl, localSigningContext: new LocalSigningContext(networkId, 753),
+    });
     const draft = (body = request, local = frame) =>
       client.draftAnonymousParliamentInstructionV1(kind, body, local, { canonicalAuth });
     assert.deepEqual(await draft(), expected);

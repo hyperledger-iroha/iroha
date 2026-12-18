@@ -5,8 +5,6 @@ package org.hyperledger.iroha.sdk.client
 
 import java.net.URI
 import java.time.Duration
-import java.util.Collections
-import java.util.LinkedHashMap
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import org.hyperledger.iroha.sdk.client.transport.HttpTransportScope
@@ -134,9 +132,9 @@ object AnonymousBallotApiV1 {
  * which this client does not provide: the node and the network path still see the connection's
  * address (design section 6).
  *
- * **Reads.** The board and attempt reads are ordinary public reads of whole records. They carry
- * the configured default headers (for example a listener API token) but no account signature,
- * and they take no credential, assignment or nullifier as a selector.
+ * **Reads.** The client requests the whole board or attempt with only the Norito media
+ * type in `Accept`. The two reads share the submission policy for headers and HTTPS.
+ * Neither takes a credential, assignment or nullifier as a selector.
  *
  * Input validation fails synchronously with [IllegalArgumentException] before any dispatch.
  * A response with another status completes the future with [AnonymousBallotToriiExceptionV1];
@@ -148,8 +146,6 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
     private val baseUri: URI = requireBaseUri(builder.baseUri)
     private val allowLocalDevelopmentHttp: Boolean = builder.allowLocalDevelopmentHttp
     private val timeout: Duration? = builder.timeout
-    private val readHeaders: Map<String, String> =
-        Collections.unmodifiableMap(LinkedHashMap(builder.defaultHeaders))
 
     /** Cancels this client's calls; an injected executor remains application-owned. */
     override fun close() {
@@ -180,9 +176,6 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
      */
     fun submitAnonymousBallot(envelope: ByteArray): CompletableFuture<Void?> {
         AnonymousBallotApiV1.requireEnvelope(envelope)
-        require(TransportSecurity.isHttpEndpointAllowed(baseUri, allowLocalDevelopmentHttp)) {
-            "anonymous ballot submission requires an HTTPS Torii endpoint"
-        }
         val request = TransportRequest.builder()
             .setUri(resolve(AnonymousBallotApiV1.SUBMIT_PATH))
             .setMethod("POST")
@@ -269,26 +262,13 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
         )
 
     private fun read(path: String, maximumBytes: Int, context: String): CompletableFuture<ByteArray> {
-        require(readHeaders.keys.none { it.equals("Accept", ignoreCase = true) }) {
-            "Accept must not be overridden for anonymous-family reads"
-        }
-        val target = resolve(path)
-        TransportSecurity.requireHttpRequestAllowed(
-            "AnonymousBallotToriiClientV1",
-            baseUri,
-            target,
-            readHeaders,
-            null,
-            allowLocalDevelopmentHttp = allowLocalDevelopmentHttp,
-        )
-        val builder = TransportRequest.builder()
-            .setUri(target)
+        val request = TransportRequest.builder()
+            .setUri(resolve(path))
             .setMethod("GET")
             .addHeader("Accept", AnonymousBallotApiV1.MEDIA_TYPE)
             .setMaximumResponseBytes(maximumBytes.toLong())
             .setTimeout(timeout)
-        readHeaders.forEach { (name, value) -> builder.addHeader(name, value) }
-        val request = builder.build()
+            .build()
         return execute(request, context) { response ->
             requireExactProvenance(request, response, context)
             val status = response.statusCode
@@ -332,6 +312,9 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
     }
 
     private fun resolve(path: String): URI {
+        require(TransportSecurity.isHttpEndpointAllowed(baseUri, allowLocalDevelopmentHttp)) {
+            "anonymous ballot requests require an HTTPS Torii endpoint"
+        }
         val normalized = path.removePrefix("/")
         val base = baseUri.toString()
         return URI.create(if (base.endsWith('/')) base + normalized else "$base/$normalized")
@@ -343,7 +326,6 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
         internal var baseUri: URI = URI.create("http://localhost:8080")
         internal var allowLocalDevelopmentHttp: Boolean = false
         internal var timeout: Duration? = Duration.ofSeconds(15)
-        internal val defaultHeaders = LinkedHashMap<String, String>()
 
         /** Borrow an HTTP executor; without one the client owns a default OkHttp backend. */
         fun executor(executor: HttpTransportExecutor): Builder = apply { this.executor = executor }
@@ -354,7 +336,7 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
         /**
          * Allow plain HTTP to the same loopback or private IPv4 origin; disabled by default.
          * See [ClientConfig.Builder.setAllowLocalDevelopmentHttp] for the admitted addresses.
-         * Without it a ballot submission requires HTTPS.
+         * Without it all three routes require HTTPS.
          */
         fun setAllowLocalDevelopmentHttp(allow: Boolean): Builder = apply {
             this.allowLocalDevelopmentHttp = allow
@@ -362,18 +344,6 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
 
         /** Set the per-request timeout; `null` delegates to the executor. */
         fun timeout(timeout: Duration?): Builder = apply { this.timeout = timeout }
-
-        /**
-         * Add one header for the two public reads only; a ballot submission never carries it.
-         * `Accept` is owned by the client.
-         */
-        fun addHeader(name: String, value: String): Builder = apply { defaultHeaders[name] = value }
-
-        /** Replace the read-only headers (see [addHeader]). */
-        fun defaultHeaders(headers: Map<String, String>?): Builder = apply {
-            defaultHeaders.clear()
-            if (headers != null) defaultHeaders.putAll(headers)
-        }
 
         /** Build the client. */
         fun build(): AnonymousBallotToriiClientV1 = AnonymousBallotToriiClientV1(this)

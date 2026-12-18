@@ -17,6 +17,17 @@ export function isExactJsonMediaType(value) {
   );
 }
 
+// Fetch decodes compressed streams but can retain the wire Content-Length.
+// Callers bound both sizes independently. Keep exact lengths for identity,
+// unknown encodings and empty acknowledgements.
+export function matchesFetchContentLength(wireBytes, decodedBytes, contentEncoding) {
+  return wireBytes === decodedBytes || (
+    wireBytes > 0 && decodedBytes > 0 && typeof contentEncoding === "string" &&
+    contentEncoding.split(",").every((coding) =>
+      /^[ \t]*(?:gzip|x-gzip|deflate|br|zstd)[ \t]*$/i.test(coding))
+  );
+}
+
 /**
  * Parse optional JSON through a caller-owned bounded byte reader.
  *

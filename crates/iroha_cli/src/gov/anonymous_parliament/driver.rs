@@ -453,7 +453,22 @@ mod tests {
                 "--finding-root",
                 &id,
                 "--vote",
-                "aye"
+                "aye",
+                "--ballot-peer",
+                "http://remote.example/",
+            ]))
+            .is_err()
+        );
+        assert!(
+            crate::Args::try_parse_from(args.into_iter().chain([
+                "--finding-root",
+                &id,
+                "--vote",
+                "aye",
+                "--ballot-peer",
+                "https://peer.example/",
+                "--ballot-peer",
+                "http://127.0.0.1:8080/",
             ]))
             .is_ok()
         );

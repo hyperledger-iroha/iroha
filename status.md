@@ -963,6 +963,9 @@ passes.
   from a test executable older than its sources.
 - **Services:** Musubi publication/paid contracts, standalone elections,
   SCCP live corridors and Inrou Linux/AArch64/KVM isolation remain unqualified.
+  The [Inrou guest smoke](specs/soracloud/cli_local_control_plane.md#inrou-smoke)
+  cannot boot a guest from the Rust test harness. The supervisor requires
+  the stock daemon's self-exec dispatcher.
   [SoraNet private reads](specs/soranet/private_reads.md) require admitted streams,
   certified directory evidence and a single-use puzzle ticket per hop.
   Direct fetchers refuse mandatory relay requests.

@@ -7,6 +7,8 @@ import {
 } from "./crypto.js";
 import { ToriiClient } from "./toriiClient.js";
 import { isIdempotentSubmissionRejection } from "./toriiErrors.js";
+import { followAbortSignal } from "./pipelineTransactionStatus.js";
+import { awaitWithSignal } from "./transportGuards.js";
 import { authorityWitnessJson, singleAuthorityWitness } from "./authorityWitness.js";
 import { CRYPTO_ALGORITHMS } from "./cryptoAlgorithms.js";
 import {
@@ -987,9 +989,15 @@ export function buildExecutableBatchTransaction(input, options = {}) {
  * @returns {{payload: object, payloadJson: string, payloadBytes: Buffer, payloadHash: Buffer}}
  */
 export function buildTransactionPayload(input, options = {}) {
+  return buildPreparedTransactionPayload(prepareTransactionInput(this, input, options));
+}
+
+// Capture the exact instruction and metadata JSON once, before an external
+// signer waits for a quote. Replaying the builder must not consult caller state.
+function prepareTransactionInput(context, input, options) {
   const wire = normalizeNativeCodecOptions(options);
   const networkId = transactionNetworkIdBytes(input, "input");
-  const native = resolveNativeBinding(this);
+  const native = resolveNativeBinding(context);
   if (!native || typeof native.buildTransactionPayload !== "function") {
     throw new Error("native binding 'build_transaction_payload' is unavailable");
   }
@@ -1002,16 +1010,31 @@ export function buildTransactionPayload(input, options = {}) {
     ttlMs = null,
     nonce = null,
   } = input;
-  const result = native.buildTransactionPayload(
+  return {
+    native,
     networkId,
-    normalizeAuthority(authority),
-    serializeInstructionPayloads(instructions, "instructions"),
-    feePaymentIntentToNoritoJson(feePayment),
-    normalizeMetadataPayload(metadata, "transaction metadata"),
+    authority: normalizeAuthority(authority),
+    instructions: serializeInstructionPayloads(instructions, "instructions"),
+    feePayment: feePaymentIntentToNoritoJson(feePayment),
+    metadata: normalizeMetadataPayload(metadata, "transaction metadata"),
     creationTimeMs,
     ttlMs,
     nonce,
-    wire.layout,
+    layout: wire.layout,
+  };
+}
+
+function buildPreparedTransactionPayload(prepared) {
+  const result = prepared.native.buildTransactionPayload(
+    prepared.networkId,
+    prepared.authority,
+    prepared.instructions,
+    prepared.feePayment,
+    prepared.metadata,
+    prepared.creationTimeMs,
+    prepared.ttlMs,
+    prepared.nonce,
+    prepared.layout,
   );
   const payloadJson = result?.payload_json ?? result?.payloadJson ?? null;
   const payloadBytes = result?.payload_bytes ?? result?.payloadBytes ?? null;
@@ -1139,6 +1162,33 @@ export function signQuotedTransactionPayload(input, options = {}) {
   };
 }
 
+// Delegated clients can keep or change their request. Keep the validation and
+// signing draft private, including its byte buffers and nested fee selection.
+async function requestDraftQuote(client, draft, canonicalAuth, authorityWitness, cancellation) {
+  const request = {
+    payload: structuredClone(draft.payload),
+    payloadJson: draft.payloadJson,
+    payloadBytes: Buffer.from(draft.payloadBytes),
+    payloadHash: Buffer.from(draft.payloadHash),
+  };
+  cancellation?.throwIfAborted();
+  try {
+    const pending = client.quoteFees(request, {
+      canonicalAuth,
+      authorityWitness,
+      signal: followAbortSignal(cancellation),
+    });
+    const quote = await awaitWithSignal(pending, cancellation);
+    cancellation?.throwIfAborted();
+    // Validate and apply one observation, even if the client reuses its
+    // response object or implements a property as a computed value.
+    return structuredClone(quote);
+  } catch (error) {
+    cancellation?.throwIfAborted();
+    throw error;
+  }
+}
+
 /**
  * Guided fee flow: freeze one unsigned payload, quote it through Torii, replace
  * only the fee limits, and sign the exact result. Optional `feeLimitMarginBps`
@@ -1153,7 +1203,9 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
   if (!client || typeof client.quoteFees !== "function") {
     throw new TypeError("client must provide quoteFees(payload, options)");
   }
-  const { feeLimitMarginBps = 10_000 } = options;
+  const { feeLimitMarginBps = 10_000, signal } = options;
+  const cancellation = followAbortSignal(signal);
+  cancellation?.throwIfAborted();
   if (!Number.isSafeInteger(feeLimitMarginBps) || feeLimitMarginBps < 10_000) {
     throw new RangeError("options.feeLimitMarginBps must be a safe integer >= 10000");
   }
@@ -1163,10 +1215,6 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
     ...draftInput
   } = input ?? {};
   const draft = buildTransactionPayload.call(this, draftInput);
-  const canonicalAuth = options.canonicalAuth ?? {
-    accountId: draftInput.authority,
-    privateKey,
-  };
   // The signed transaction carries the signer's single-key witness; the quote
   // bills those bytes (specs/account_id_commitment.md section 5.8).
   const signerAlgorithm = normalizePrivateKeyAlgorithm(
@@ -1174,30 +1222,36 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
     "input.privateKeyAlgorithm",
     CRYPTO_ALGORITHMS.ED25519,
   );
-  const authorityWitness = authorityWitnessJson(singleAuthorityWitness(
-    signerAlgorithm,
-    transactionContext(this).crypto.publicKeyFromPrivate(
-      toBuffer(privateKey, "input.privateKey"),
-      { algorithm: signerAlgorithm },
-    ),
-  ));
-  const quote = ToriiClient.validateFeeQuoteForDraft(
-    draft,
-    await client.quoteFees(draft, {
-      canonicalAuth,
-      authorityWitness,
-      signal: options.signal,
-    }),
-    "quoteAndSignTransaction fee quote",
-  );
-  const signed = signQuotedTransactionPayload.call(this, {
-    networkId: draftInput.networkId,
-    payload: draft,
-    quotedFeePayment: feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps }),
-    privateKey,
-    privateKeyAlgorithm,
-  });
-  return { ...signed, draft, quote };
+  const signingKey = toBuffer(privateKey, "input.privateKey");
+  try {
+    const canonicalAuth = options.canonicalAuth ?? {
+      accountId: draft.payload.authority,
+      privateKey: Buffer.from(signingKey),
+    };
+    const authorityWitness = authorityWitnessJson(singleAuthorityWitness(
+      signerAlgorithm,
+      transactionContext(this).crypto.publicKeyFromPrivate(signingKey, { algorithm: signerAlgorithm }),
+    ));
+    const response = await requestDraftQuote(
+      client, draft, canonicalAuth, authorityWitness, cancellation,
+    );
+    cancellation?.throwIfAborted();
+    const quote = ToriiClient.validateFeeQuoteForDraft(
+      draft, response, "quoteAndSignTransaction fee quote",
+    );
+    const quotedFeePayment = feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps });
+    cancellation?.throwIfAborted();
+    const signed = signQuotedTransactionPayload.call(this, {
+      networkId: draftInput.networkId,
+      payload: draft,
+      quotedFeePayment,
+      privateKey: signingKey,
+      privateKeyAlgorithm,
+    });
+    return { ...signed, draft, quote };
+  } finally {
+    signingKey.fill(0);
+  }
 }
 
 /**
@@ -1354,6 +1408,8 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
   const {
     canonicalAuth, authorityWitness, feeLimitMarginBps = FEE_LIMIT_MARGIN_BPS_DEFAULT, signal,
   } = options;
+  const cancellation = followAbortSignal(signal);
+  cancellation?.throwIfAborted();
   if (!canonicalAuth || typeof canonicalAuth !== "object") {
     throw new TypeError("options.canonicalAuth is required to quote the wallet payload");
   }
@@ -1366,17 +1422,25 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
   if (input?.feePayment?.payer !== "authority") {
     throw new TypeError("input.feePayment must use payer authority for an external signer");
   }
-  const walletDraft = buildTransactionPayload.call(this, input);
+  const prepared = prepareTransactionInput(this, input, {});
+  const walletDraft = buildPreparedTransactionPayload(prepared);
+  const response = await requestDraftQuote(
+    client, walletDraft, canonicalAuth, authorityWitness, cancellation,
+  );
+  cancellation?.throwIfAborted();
   const quote = ToriiClient.validateFeeQuoteForDraft(
-    walletDraft,
-    await client.quoteFees(walletDraft, { canonicalAuth, authorityWitness, signal }),
-    "prepareExternalSignerTransactionPayload fee quote",
+    walletDraft, response, "prepareExternalSignerTransactionPayload fee quote",
   );
   if (quote.intent?.payer !== "authority") {
     throw new Error("fee quote did not return an authority-paid intent");
   }
   const feePayment = feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps });
-  const draft = buildTransactionPayload.call(this, { ...input, feePayment });
+  cancellation?.throwIfAborted();
+  const draft = buildPreparedTransactionPayload({
+    ...prepared,
+    creationTimeMs: prepared.creationTimeMs ?? walletDraft.payload.creation_time_ms,
+    feePayment: feePaymentIntentToNoritoJson(feePayment),
+  });
   return {
     ...draft,
     signingHash: transactionPayloadSigningHash.call(this, draft.payloadBytes),

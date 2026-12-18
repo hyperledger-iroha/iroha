@@ -143,8 +143,10 @@ iroha soracloud service dev --container ./container_manifest.json --service ./se
 Run a generated hosted `release.sh` only against an explicitly enabled,
 currently qualified PortableVM V1 validator.
 
-For deployment qualification, run the ignored privileged Inrou V1 smoke
-against a verified guest asset class on the target Linux/KVM host:
+The Inrou V1 smoke exercises disk preparation with verified guest assets.
+Its guest boot remains blocked because the test harness cannot arm the stock
+daemon's self-exec dispatcher. Deployment qualification still requires
+a real Linux/KVM boot and guest health evidence.
 
 Install e2fsprogs for guest filesystem preparation. The preparer checks the
 architecture-specific archive against both Debian's HTTPS checksum manifest

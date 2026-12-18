@@ -18,7 +18,7 @@ import {
   validateBrowserTransferSignable,
 } from "./transactionCodec.js";
 import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
-import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
+import { isExactJsonMediaType, matchesFetchContentLength } from "./toriiBoundedResponse.js";
 import { networkIdBytes } from "./networkId.js";
 import {
   parseSubmissionReceiptJson,
@@ -1404,6 +1404,7 @@ async function readBoundedResponseText(
   maxBytes = MAX_TORII_RESPONSE_BYTES,
 ) {
   const declaredLength = responseHeader(response, "content-length");
+  let contentEncoding;
   if (declaredLength !== null && declaredLength !== undefined) {
     if (typeof declaredLength !== "string" || !/^(?:0|[1-9]\d*)$/u.test(declaredLength)) {
       await cancelResponseBody(response, signal);
@@ -1413,12 +1414,13 @@ async function readBoundedResponseText(
       await cancelResponseBody(response, signal);
       throw new Error(`${context} exceeds ${maxBytes} response bytes`);
     }
+    contentEncoding = responseHeader(response, "content-encoding");
   }
   const checkLength = (length) => {
     if (length > maxBytes) {
       throw new Error(`${context} exceeds ${maxBytes} response bytes`);
     }
-    if (declaredLength != null && length !== Number(declaredLength)) {
+    if (declaredLength != null && !matchesFetchContentLength(Number(declaredLength), length, contentEncoding)) {
       throw new Error(`${context} Content-Length does not match its body`);
     }
   };
@@ -2834,10 +2836,18 @@ export class NexusAppClient {
         }
       };
       checkWait();
+      // Keep the guard's signal private. A delegated waiter can stop event
+      // propagation, and a local deadline should also stop its pending read.
+      const deadlineController = timeoutMs === null ? null : new AbortController();
+      const signals = [statusOptions.signal, deadlineController?.signal].filter(Boolean);
+      const waiterOptions = Object.freeze({
+        ...statusOptions,
+        signal: signals.length ? AbortSignal.any(signals) : null,
+      });
       try {
         const pendingStatus = Reflect.apply(waitForTransactionStatus, toriiClient, [
           finalized.hashHex,
-          statusOptions,
+          waiterOptions,
         ]);
         status = await awaitStatusWithGuards(
           pendingStatus,
@@ -2855,6 +2865,7 @@ export class NexusAppClient {
             message = "transaction reached a fixed failure status";
             observedStatus = error.status;
           } else if (error instanceof BrowserTransactionStatusTimeoutError) {
+            deadlineController?.abort(error);
             code = "status_wait_timeout";
             message = "transaction status wait timed out";
             observedStatus = error.payload;

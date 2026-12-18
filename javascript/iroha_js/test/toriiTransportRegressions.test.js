@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 
 import { ToriiClient } from "../src/toriiClient.js";
 import { ToriiBrowserClient } from "../src/toriiBrowserClient.js";
@@ -901,6 +902,25 @@ const nexusStatusClient = (fetchImpl = unexpectedFetch) => new NexusAppClient({
   toriiBaseUrl: statusBaseUrl, chainDiscriminant: 369, fetchImpl,
 }).toriiClient;
 
+test("executed block readers preserve the exact Norito bytes decoded by Fetch", async () => {
+  const wire = Buffer.from([1, 0, 255, 128]);
+  const headers = {
+    "content-type": "application/x-norito",
+    "content-encoding": "gzip",
+    "content-length": String(gzipSync(wire).length),
+  };
+  for (const Client of [ToriiClient, ToriiBrowserClient]) {
+    const client = new Client(statusBaseUrl, {
+      fetchImpl: async () => new Response(wire, { headers }),
+    });
+    assert.deepEqual(Buffer.from(await client.getLedgerExecutedBlockWire(7)), wire);
+    const truncated = new Client(statusBaseUrl, {
+      fetchImpl: async () => new Response(wire, { headers: { ...headers, "content-encoding": "identity" } }),
+    });
+    await assert.rejects(truncated.getLedgerExecutedBlockWire(7), /Content-Length/u);
+  }
+});
+
 test("browser transaction submission observes cancellation even when a sibling listener stops propagation", async () => {
   const fixture = JSON.parse(readFileSync(
     new URL("../../../fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json", import.meta.url),
@@ -934,6 +954,31 @@ for (const [name, makeClient, timeoutName] of [
   ["ToriiBrowserClient", (fetchImpl = unexpectedFetch) => new ToriiBrowserClient(statusBaseUrl, { fetchImpl }), "ToriiBrowserTransactionTimeoutError"],
   ["NexusAppClient", nexusStatusClient, "BrowserTransactionStatusTimeoutError"],
 ]) {
+  test(`${name} bounds compressed and decoded status responses independently`, async () => {
+    const code = "pipeline_transaction_status_not_found";
+    const miss = JSON.stringify({
+      code, message: "not found", details: { [code]: { hash: TRANSACTION_HASH, scope: "global" } },
+    });
+    // Fetch exposes the decoded stream and retains the encoded Content-Length.
+    const read = (body, encoding, length = gzipSync(body).length) => {
+      const client = makeClient(async () => new Response(body, { status: 404, headers: {
+        "content-type": "application/json",
+        ...(encoding === undefined ? {} : { "content-encoding": encoding }),
+        "content-length": String(length),
+      } }));
+      return client.getTransactionStatus(TRANSACTION_HASH);
+    };
+    assert.equal(await read(miss.padEnd(4096), "GZip"), null);
+    await assert.rejects(read(miss.padEnd(4097), "gzip"), /4096/u);
+    await assert.rejects(read(miss, "gzip", 4097), /4096/u);
+    await assert.rejects(read(miss, "gzip", 0), /Content-Length/u);
+    await assert.rejects(read("", "gzip"), /Content-Length/u);
+    await assert.rejects(read(miss, "gzip", "01"), /Content-Length/u);
+    for (const encoding of [undefined, "identity", "unknown", "gzip, unknown"]) {
+      await assert.rejects(read(miss, encoding, miss.length + 1), /Content-Length/u);
+    }
+  });
+
   test(`${name} requires a height for state Applied and keeps heightless hints pending`, async () => {
     const status = (source, height) => ({
       hash: TRANSACTION_HASH, scope: "global", resolved_from: source,

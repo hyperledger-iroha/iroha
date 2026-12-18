@@ -37,16 +37,23 @@ bytes before returning a draft. Runtime upgrades use their own signed creator.
 Keep voter secrets local. Choices and tallies are public, and the network
 origin may be visible.
 
-`AnonymousBallotToriiClientV1` (from `HttpClientTransport.newAnonymousBallotToriiClientV1()`)
+`AnonymousBallotToriiClientV1` (from `HttpClientTransport.newAnonymousBallotToriiClientV1(ballotExecutor)`)
 covers the three anonymous Parliament routes
 (`specs/parliament_private_ballot_design.md` sections 6 and 12.3).
 `submitAnonymousBallot` posts a wallet-produced canonical envelope frame
 (at most 262,144 bytes) to `/v1/gov/anonymous-ballots` over HTTPS with only
-`Content-Type: application/x-norito`: no configured header, canonical
-authentication, observer or telemetry. Its empty `202` means the node handled
-the ballot, not finalized acceptance. `getAnonymousBallotBoard` (64-byte scope,
+`Content-Type: application/x-norito`. It omits all configured headers and
+canonical authentication and bypasses account observers and telemetry.
+An empty `202` means the node handled the ballot. Check the public board
+for inclusion. `getAnonymousBallotBoard` (64-byte scope,
 1 MiB bound) and `getAnonymousParliamentAttempt` (32-byte id, 16 MiB bound) are
-public reads returning raw canonical Norito bytes. Refusals are
+public reads returning raw canonical Norito bytes. Both use only the Norito
+media type in `Accept` and omit all configured headers. All three requests
+require HTTPS unless the client explicitly permits local development HTTP.
+The factory requires a separate executor and rejects the account executor.
+Use `AnonymousBallotToriiClientV1.builder()` for a client with its own default
+executor. An injected executor must use a separate connection pool and
+omit cookies, credentials and identifying telemetry. Refusals are
 `AnonymousBallotToriiExceptionV1` with the status and stable code. The SDK does
 not prove, stamp or decode ballots.
 
@@ -593,7 +600,9 @@ If `submitTransaction` cannot obtain an authoritative admission result, it fails
 pipeline status. An external binary submission requires HTTP `202` and exactly one each of
 `x-iroha-entrypoint-hash` and `x-iroha-signed-transaction-hash`, both equal to the local hash.
 Missing or conflicting identities, contradictory rejection codes, redirects, and a reported
-final URI that conflicts with the submission URI leave admission ambiguous.
+final URI that conflicts with the submission URI leave admission ambiguous. This also
+applies to HTTP errors from a redirected or different destination and to missing, invalid
+or informational HTTP statuses.
 This transport returns the receipt body as raw bytes. It does not verify the receipt's
 hash fields or authenticate its signer. Other non-ambiguous HTTP responses fail with
 `TransactionSubmissionHttpException`, retaining the hash, status, reject code and bounded
@@ -635,11 +644,13 @@ observations remain progress.
 
 `PipelineStatusOptions.timeoutMillis` covers the entire wait, including pending requests and
 polling intervals. Zero expires before dispatch and `null` disables the deadline. A timeout or
-cancellation stops the current read and any scheduled retry. Negative intervals and timeouts
-are rejected. Detailed transaction reads require an involved account or operator to send a
-one-shot canonical signed `FindTransactions` query bound to the exact genesis-derived
-`NetworkId`; Kotlin intentionally exposes no details helper until its generated signed-query
-surface supports that contract.
+cancellation stops the current read and any scheduled retry. A zero polling interval schedules
+each retry immediately so even a synchronously completing transport returns a cancellable wait.
+The deadline runs separately so it can expire while a retry or its observer is blocked.
+Negative intervals and timeouts are rejected. Detailed transaction reads require an involved
+account or operator to send a one-shot canonical signed `FindTransactions` query bound to the
+exact genesis-derived `NetworkId`. Kotlin intentionally exposes no details helper until its
+generated signed-query surface supports that contract.
 
 ### Connect queue journal
 
@@ -1238,7 +1249,9 @@ seconds, with 15 seconds for a zero timeout. A signer or observer can block
 its own thread. The transport receives only the time left after signing and
 request observers. The client checks the deadline again before accepting the
 quote. Only HTTP 429 permits a retry, with fresh authentication and at most
-four attempts. Explicit timestamp and nonce pairs allow one attempt.
+four attempts. A blocked retry leaves both quote and transaction status deadlines active.
+When the quote expires during a retry, the client reports the last HTTP 429.
+Explicit timestamp and nonce pairs allow one attempt.
 
 The metadata keys `fee_sponsor`, `gas_asset_id`, and `gas_limit` are retired and
 rejected. A sponsor rejection never falls back to charging the authority.

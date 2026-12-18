@@ -1,6 +1,9 @@
 // Exact per-entry batch admission responses, with injected canonical codec/HTTP owners.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { gzipSync } from "node:zlib";
 import { ToriiClient as SourceToriiClient, TransactionBatchAdmissionAmbiguousError } from "../src/toriiClient.js";
 import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
 import { ToriiHttpError } from "../src/toriiErrors.js";
@@ -25,6 +28,13 @@ const wireOutcomes = [
   { signed_transaction_hash: `hash:${"AB".repeat(32)}#B99E`, status: 202, reject_code: null },
   { signed_transaction_hash: `hash:${"CD".repeat(32)}#2A02`, status: 503, reject_code: "transaction_dispatch_outcome_unknown" },
 ];
+const expectedPartial = {
+  acceptedCount: 1,
+  outcomes: [
+    { signed_transaction_hash: "ab".repeat(32), status: 202, reject_code: null },
+    { signed_transaction_hash: "cd".repeat(32), status: 503, reject_code: "transaction_dispatch_outcome_unknown" },
+  ],
+};
 
 async function submitPartial(body, count = "1", type = "application/json") {
   let posts = 0;
@@ -51,15 +61,35 @@ async function submitPartial(body, count = "1", type = "application/json") {
 }
 
 test("submitTransactionBatch binds ordered HashOf outcomes and exposes raw status hashes", async () => {
-  assert.deepEqual(await submitPartial(JSON.stringify(wireOutcomes)), {
-    acceptedCount: 1,
-    outcomes: [
-      { signed_transaction_hash: "ab".repeat(32), status: 202, reject_code: null },
-      { signed_transaction_hash: "cd".repeat(32), status: 503, reject_code: "transaction_dispatch_outcome_unknown" },
-    ],
-  });
+  assert.deepEqual(await submitPartial(JSON.stringify(wireOutcomes)), expectedPartial);
   const refused = wireOutcomes.map((entry) => ({ ...entry, status: 403, reject_code: null }));
   assert.equal((await submitPartial(JSON.stringify(refused), "0")).acceptedCount, 0);
+});
+
+test("submitTransactionBatch reads a gzip HTTP 207 through Fetch without replaying the POST", async (t) => {
+  const body = JSON.stringify(wireOutcomes);
+  const compressed = gzipSync(body);
+  assert.notEqual(compressed.length, Buffer.byteLength(body));
+  const requests = [];
+  const server = createServer((request, response) => {
+    request.resume();
+    requests.push([request.method, request.url]);
+    response.writeHead(207, {
+      "content-type": "application/json",
+      "content-encoding": "gzip",
+      "content-length": compressed.length,
+      "x-iroha-transactions-accepted": "1",
+    });
+    response.end(compressed);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const client = new ToriiClient(`http://127.0.0.1:${server.address().port}`, {
+    [TORII_TEST_NATIVE_BINDING]: canonicalTransactionCodecNative(),
+  });
+  assert.deepEqual(await client.submitTransactionBatch(payloads), expectedPartial);
+  assert.deepEqual(requests, [["POST", "/v1/pipeline/transactions/batch"]]);
 });
 
 test("submitTransactionBatch rejects substituted, noncanonical or incomplete partial outcomes", async () => {
@@ -126,6 +156,9 @@ test("ambiguous batch replies retain immutable local hashes in input order", asy
   const accepted = { "x-iroha-transactions-accepted": "2" };
   for (const [label, reply] of [
     ["lost", () => { throw new Error("disconnected"); }],
+    ["network error", () => Response.error()],
+    ["provisional", () => ({ status: 100 })],
+    ["invalid final status", () => ({ status: 600 })],
     ["wrong endpoint", () => ({ url: BASE_URL + "/other", status: 202, headers: new Headers(accepted) })],
     ["missing count", () => new Response(null, { status: 202 })],
     ["partial 202", () => new Response(null, { status: 202, headers: { "x-iroha-transactions-accepted": "1" } })],

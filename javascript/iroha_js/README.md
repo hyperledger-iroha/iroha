@@ -1026,7 +1026,9 @@ with its registered off-chain signing key when applicable. Supply the wallet
 controller in `authorityWitness` using its JSON form
 (`{ kind: "Single", payload: "<key multihash>" }`). Torii requires the witness
 to bind the draft authority and includes its encoded size in the quote. The
-wallet account pays the fee and must hold the fee asset.
+wallet account pays the fee and must hold the fee asset. The signing payload
+retains the quoted instructions, metadata, nonce, lifetime and creation time,
+including a creation time chosen automatically by the native builder.
 `feePaymentFromQuote(quote, { marginBps })` converts a quote's signed intent
 (authority or sponsor) into the `feePayment` input with the same scaling.
 It accepts the `nexus` and `pipeline_gas` charge kinds and rounds each maximum
@@ -1075,7 +1077,11 @@ Node's `submitTransactionBatch` requires an empty HTTP 202 response with the
 full accepted count for an all-accepted batch. On HTTP 207 it checks the
 count and each outcome's hash against the input at the same position and
 returns `signed_transaction_hash` as lowercase hex for status lookups.
-If the response is lost or contradictory, use
+The response size limit applies to the declared wire length and to the
+decoded body. Fetch may retain the compressed length after decompression.
+For cross-origin requests, expose `Content-Encoding` when serving compressed
+responses with `Content-Length`. If the response is lost, contradictory,
+or lacks a final HTTP status, use
 `TransactionBatchAdmissionAmbiguousError.transactionHashes` to check the
 locally derived hashes in input order. A batch can be partially accepted.
 Reconcile each transaction independently before deciding whether to retry.
@@ -1484,8 +1490,15 @@ exact program/revision, and gas bound, and rejects any quote whose components,
 debit decision, or exact sponsor-capacity evidence is inconsistent. This check
 also runs for injected client implementations before the helper replaces only
 `fee_payment` and signs. Pass `{ feeLimitMarginBps: 20000 }` for 2x fee
-headroom; the default 10000 preserves exact quoted limits. Only actual charges
+headroom. The default 10000 preserves exact quoted limits. Only actual charges
 are debited.
+
+Pass the complete draft to `quoteFees` to retain the native `payloadJson`
+integer tokens, including values outside JavaScript's safe integer range.
+A conflicting `payload` view fails before dispatch. Both guided signing
+helpers keep their own draft while waiting for the quote. Cancelling via
+`options.signal` stops signing or preparation of the signing hash even if a
+custom client finishes the quote later.
 Contract/IVM drafts require a positive `gasLimit`. The metadata keys
 `fee_sponsor`, `gas_asset_id`, and `gas_limit` are retired and rejected, and a
 sponsor rejection never falls back to the authority.
@@ -1576,8 +1589,9 @@ is rejected before finalization, and the signal is checked again after
 finalization and capability capture but before Torii submission. Wait-enabled
 injected Torii clients must provide `waitForTransactionStatus`. The deadline
 includes synchronous work inside that method and validation of its result.
-A zero timeout skips the
-waiter after submission and reports `status_wait_timeout`. Retry logic
+The waiter receives a signal that aborts on caller cancellation or expiry of
+the local deadline. A zero timeout skips the waiter after submission and
+reports `status_wait_timeout`. Retry logic
 must inspect both `code` and `submissionState`. An `operation_aborted` result with
 `not_submitted` was stopped before dispatch; `submission_outcome_unknown` with
 `unknown` may already have reached Torii and includes
@@ -4567,7 +4581,11 @@ JSON and a trusted compact Norito frame from the wallet (for enrollment,
 `registration.nrt`). The SDK checks the exact wire ID and bytes before returning
 the draft. Runtime upgrades require their own signed creator. Keep voter secrets
 local and send a wallet-produced ballot only through `AnonymousBallotClientV1`.
-The choice and tally are public. The network origin may be visible.
+That client omits account credentials on submission and public reads. It accepts
+up to 256 KiB per ballot, 1 MiB per board and 16 MiB per attempt. Response bytes
+must match any declared length, even when delivered in fragments. An empty 202
+acknowledges handling. Check the public board for inclusion. The choice and
+tally are public. The network origin may be visible.
 
 The governance ISI builders mirror the first-release Torii DTOs. Proposal
 builders contain immutable proposal content only; Parliament derives lifecycle

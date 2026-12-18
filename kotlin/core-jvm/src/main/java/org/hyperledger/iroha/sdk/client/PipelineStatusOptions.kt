@@ -6,6 +6,7 @@ package org.hyperledger.iroha.sdk.client
  * Only state-resolved `Applied` proves execution. State-resolved `Rejected` and
  * `Expired` are terminal failures. Queue and cache observations remain progress.
  *
+ * [intervalMillis] of zero schedules the next read immediately, without retrying inline.
  * [timeoutMillis] covers both in-flight requests and intervals between them.
  * A null timeout disables this deadline. Zero expires before the first request.
  * [maxAttempts] limits the number of completed observations, including HTTP 404.

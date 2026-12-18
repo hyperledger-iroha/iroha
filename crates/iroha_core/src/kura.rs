@@ -6854,7 +6854,7 @@ impl Kura {
         if let Err(error) = temporary
             .write_all(bytes)
             .and_then(|()| temporary.flush())
-            .and_then(|()| temporary.sync_all())
+            .and_then(|()| iroha_fs::sync_file(&temporary))
         {
             drop(temporary);
             let _ = Self::remove_bound_progress_temp_if_present(namespace, temp_path);
@@ -9266,7 +9266,8 @@ impl BlockStore {
     /// Make the published marker and its directory entry durable. `fresh` is the temporary
     /// this writer created and synced, with its post-sync metadata, when the rename just
     /// published it. The file barrier repeats only when the published object is not
-    /// provably that already-durable descriptor; the directory barrier always runs.
+    /// provably that already-synced descriptor; the directory barrier always runs, and makes
+    /// every file ordered before it on this device durable.
     fn sync_commit_marker_file_after(
         path: &Path,
         parent: &Path,
@@ -9432,7 +9433,7 @@ impl BlockStore {
                 temporary
                     .write_all(&bytes)
                     .and_then(|()| temporary.flush())
-                    .and_then(|()| temporary.sync_all())
+                    .and_then(|()| iroha_fs::sync_file_before_rename(&temporary))
                     .map_err(|error| Error::IO(error, temporary_path.clone()))?;
                 // Only Unix compares the retained descriptor; elsewhere it closes here.
                 secure_file_metadata::from_file(&temporary)
@@ -9922,7 +9923,8 @@ impl BlockStore {
         if !self.fsync.is_due(now, force) {
             return Ok(());
         }
-        // Sync index last so the commit marker only advances after data/hashes/index are durable.
+        // Sync index last so the commit marker only advances after data/hashes/index. A pending
+        // marker makes them durable with its own final sync; without one they sync by themselves.
         self.sync_target(FsyncTarget::Data, Self::ensure_data_file)?;
         self.sync_target(FsyncTarget::Hashes, Self::ensure_hashes_file)?;
         self.sync_target(FsyncTarget::Index, Self::ensure_index_file)?;
@@ -10020,7 +10022,14 @@ impl BlockStore {
         open: impl Fn(&mut Self) -> Result<&mut FileWrap>,
     ) -> Result<()> {
         let start = Instant::now();
-        let result = open(self)?.try_io(|inner| inner.sync_data());
+        let marker_follows = self.commit_marker_pending.is_some();
+        let result = open(self)?.try_io(|inner| {
+            if marker_follows {
+                order_before_marker(inner)
+            } else {
+                inner.sync_data()
+            }
+        });
         match result {
             Ok(()) => {
                 self.fsync_telemetry.record_success(target, start.elapsed());

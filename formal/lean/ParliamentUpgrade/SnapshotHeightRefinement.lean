@@ -123,12 +123,24 @@ theorem world_attempt {A : Type} {cut network heights structural} {w : WorldChec
     validate cut (heights a).facts (heights a).results (heights a).certificate = true ∧
     structural network a = true := by
   simp only [validateWorldCut, Bool.and_eq_true] at pass
-  have checked := List.all_eq_true.mp pass.1.1.1.1.1.2 (key, a) mem
+  have checked := List.all_eq_true.mp pass.1.1.1.1.1.1.2 (key, a) mem
   simp only [Bool.and_eq_true, beq_iff_eq] at checked
   have both : (structural network a && w.retry attempts a) = true :=
     structural_all _ _ _ w attempts _ _ pass.2 key a mem
   simp only [Bool.and_eq_true] at both
   exact ⟨checked.1, checked.2, both.1⟩
+
+/-- The due index fits the V1 ceiling and every registration names a distinct
+representable input position. Authenticating its original is a history obligation. -/
+theorem world_bounds {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts} (pass : validateWorldCut cut network heights structural w attempts = true) :
+    w.due.length ≤ 16 ∧ (registrationSources w).Nodup ∧
+    ∀ slot ∈ registrationSources w, slot.2 < 2^32 := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  constructor
+  · exact of_decide_eq_true pass.1.1.1.1.1.1.1.2
+  · simpa only [sourcePositionsAdmitted, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
+      using pass.1.1.2
 
 /-- Successful restoration runs the retry check against this same cut. The native
 lineage predicate itself is an observation outside the height projection. -/

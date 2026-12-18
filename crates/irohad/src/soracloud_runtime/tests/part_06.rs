@@ -144,7 +144,9 @@ exec python3 /var/lib/soracloud/materialization/bundle/app/inrou-health.py
     // Keep the root-only smoke environment fail-safe even when an assertion
     // panics: a detached QEMU process under the reserved identity would
     // poison every subsequent qualification attempt on this host.
-    let smoke_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+    // Run the blocking HTTP clients outside the Tokio runtime. Join the probe
+    // before shutdown and retain any panic until the worker has been reaped.
+    let check_guest = || -> Result<()> {
         let service_dir = temp_dir
             .path()
             .join("services")
@@ -271,7 +273,14 @@ ssh_port_22_listening=0\n",
             "the running guest must expose the exact admitted limits and hardening state"
         );
         Ok(())
-    }));
+    };
+    let smoke_result = thread::scope(|scope| {
+        let probe = thread::Builder::new().spawn_scoped(scope, check_guest);
+        match probe {
+            Ok(probe) => probe.join(),
+            Err(error) => Ok(Err(error.into())),
+        }
+    });
     shutdown.send();
     let supervisor_result =
         match tokio::time::timeout(Duration::from_secs(60), supervisor.start()).await {
