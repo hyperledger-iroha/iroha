@@ -12,7 +12,7 @@ import {
   withNoritoWireLayout,
 } from "../src/noritoValueCodecs.js";
 import {
-  _browserSignedTransferTransactionHashHex, browserSignedTransactionHashHex, browserTransactionPayloadHashHex,
+  _browserSignedTransferTransactionHashHex, browserSignedTransactionHashHex, browserTransactionIntentHashHex, browserTransactionPayloadHashHex,
   buildBrowserTransferPayload, finalizeBrowserSignedTransaction,
   validateBrowserTransferSignable,
 } from "../src/transactionCodec.js";
@@ -103,9 +103,20 @@ function signable(payload, layout) {
   };
 }
 
+test("unsigned current payloads reproduce the ledger IDs in the Rust fixtures", () => {
+  const fixtures = load("transaction_payloads.json");
+  assert.ok(fixtures.length > 0);
+  for (const entry of fixtures) {
+    const payload = validateNoritoFrame(Buffer.from(entry.payload_base64, "base64")).payload;
+    assert.equal(browserTransactionIntentHashHex(payload, 753), entry.signed_hash, entry.name);
+    assert.notEqual(browserTransactionPayloadHashHex(payload, 753), entry.signed_hash, entry.name);
+  }
+});
+
 test("dense transfer fixture hashes and typed structure validation need no native addon", () => {
   assert.equal(browserTransactionPayloadHashHex(densePayload, 753, denseOptions), dense.signing_hash);
   const expectedIntentHash = markedHash(Buffer.concat([Buffer.of(0), withNoritoWireLayout("dense", () => encodeNoritoField(densePayload))]));
+  assert.equal(browserTransactionIntentHashHex(densePayload, 753, denseOptions), expectedIntentHash.toString("hex"));
   assert.equal(browserSignedTransactionHashHex(denseSigned, 753, denseBareOptions), expectedIntentHash.toString("hex"));
   assert.equal(browserSignedTransactionHashHex(Buffer.concat([Buffer.of(1), currentSigned]), 753), current.signed_hash);
   assert.throws(() => browserSignedTransactionHashHex(denseSigned, 753), /version-1/);

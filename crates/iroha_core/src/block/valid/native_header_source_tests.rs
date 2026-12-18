@@ -51,6 +51,18 @@ fn native_header_source_binds_complete_original_wire_and_header_context() {
     );
     source.validate_body(&proposal).unwrap();
     assert!(
+        ValidBlock::native_header_source_with_beacon(
+            &proposal,
+            predecessor.state(),
+            header,
+            &payload,
+            &mut crate::sumeragi::certified_chain::SuccessorContextPreparation::default(),
+            Some(crate::block::pq_beacon::PqEvidence::Freeze(&[4; 48])),
+        )
+        .is_err(),
+        "a signed non-PQ epoch cannot accept a PQ sideframe"
+    );
+    assert!(
         ValidBlock::native_header_source(
             &proposal,
             chain.state(),

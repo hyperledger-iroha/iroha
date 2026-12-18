@@ -60,7 +60,7 @@ impl AuthenticatedGenesisOutputSource {
     }
 }
 
-/// Whether an original instruction assigns either mandatory policy or a child foundation.
+/// Neither mandatory policies nor either explicit founding recipe can use legacy policies.
 fn signs_policy(block: &SignedBlock) -> bool {
     let crypto = CryptoAdmissionPolicyV1::parameter_id();
     let staking = PublicLaneStakingPolicy::parameter_id();
@@ -77,7 +77,8 @@ fn signs_policy(block: &SignedBlock) -> bool {
                 .downcast_ref::<SetParameter>()
                 .is_some_and(|set| {
                     matches!(set.inner(), Parameter::Custom(custom)
-                        if custom.id() == &crypto || custom.id() == &staking || custom.id() == child)
+                        if custom.id() == &crypto || custom.id() == &staking || custom.id() == child
+                            || custom.id().name().as_ref() == crate::runtime::keyed_state::genesis::PARAMETER)
                 })
         })
     })

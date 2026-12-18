@@ -7,6 +7,35 @@
 use super::*;
 use iroha_data_model::sumeragi::epoch::{ValidatorEpochAuthorizationV1, ValidatorEpochDecisionV1};
 
+/// Only public key and proof references survive ranking. The same projection
+/// can re-admit a retained election after local rollback without reranking.
+pub(super) struct FutureMembers<'a> {
+    entries: [Option<(&'a PeerId, &'a [u8])>; MAX_VALIDATORS],
+    len: usize,
+}
+
+impl<'a> FutureMembers<'a> {
+    pub(super) fn new(
+        members: impl ExactSizeIterator<Item = (&'a PeerId, &'a [u8])>,
+    ) -> Result<Self, BoundaryCaptureError> {
+        let len = members.len();
+        if len > MAX_VALIDATORS {
+            return Err("oversized future committee".into());
+        }
+        let mut entries = [None; MAX_VALIDATORS];
+        for (entry, member) in entries.iter_mut().zip(members) {
+            *entry = Some(member);
+        }
+        Ok(Self { entries, len })
+    }
+
+    pub(super) fn members(&self) -> impl ExactSizeIterator<Item = (&'a PeerId, &'a [u8])> + '_ {
+        self.entries[..self.len]
+            .iter()
+            .map(|entry| entry.expect("complete future committee"))
+    }
+}
+
 /// A complete checked boundary decision that still borrows its selecting prestate.
 pub(super) struct BoundaryInputs<'a> {
     pub(super) current: &'a ValidatorEpochContextV1,
@@ -16,15 +45,16 @@ pub(super) struct BoundaryInputs<'a> {
     // the exact original committee remains borrowed until funded materialization.
     pub(super) committee: &'a [iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1],
     pub(super) entropy: BoundaryEntropy,
-    pub(super) future: SelectedCommittee<'a>,
-    pub(super) policy: &'a ValidatorElectionPolicyV1,
+    pub(super) future: FutureMembers<'a>,
+    pub(super) preparation_version: u16,
+    pub(super) policy: Option<&'a ValidatorElectionPolicyV1>,
     pub(super) future_first: u64,
     pub(super) future_last: u64,
     pub(super) next_params: crate::sumeragi::schedule::ChainParamsRecord,
     pub(super) after_next_params: crate::sumeragi::schedule::ChainParamsRecord,
 }
 
-/// Every frozen seat needs its actual beacon-share readiness and original XOR custody.
+/// Every frozen seat needs protocol-specific readiness and original XOR custody.
 /// The caller verifies the genuine attempt and every supplied proof before this check;
 /// a target quorum never substitutes for the complete immutable target roster.
 pub(super) fn prepared_committee_ready(
@@ -38,7 +68,9 @@ pub(super) fn prepared_committee_ready(
     } else {
         transition.readiness.len() == preparation.committee.len()
     };
-    if transition.credentials.is_none() || !complete_readiness {
+    let pq_ready = !transition.pq_readiness.is_empty()
+        && transition.pq_readiness.len() == preparation.committee.len();
+    if !pq_ready && (transition.credentials.is_none() || !complete_readiness) {
         return false;
     }
     let has_custody = |seat: &iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1| {
@@ -58,10 +90,12 @@ pub(super) fn prepared_committee_ready(
     complete_custody
 }
 
-/// Read all boundary decisions from B−1 once; later B transactions cannot change this result.
+/// Read selection from the authenticated eligibility cut and custody from B−1.
+/// Later B transactions cannot change this result.
 /// No credential renewal is needed to retain the current generation. Invalid public proof or
 /// custody-ledger corruption refuses the source, while incomplete legitimate target readiness
 /// produces an exact cancellation and unchanged-generation retention.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn boundary_inputs<'a>(
     world: &'a impl WorldReadOnly,
     hashes: &(impl BlockHashRead + ?Sized),
@@ -69,6 +103,8 @@ pub(super) fn boundary_inputs<'a>(
     policy: &'a ValidatorElectionPolicyV1,
     height: u64,
     original_budget: &AllocationBudget,
+    eligibility: &'a impl WorldReadOnly,
+    draw: Option<iroha_data_model::sumeragi_finality::pq_beacon::OutcomeV1>,
 ) -> Result<Option<BoundaryInputs<'a>>, Attempt<BoundaryCaptureError>> {
     current.validate()?;
     if height != current.authorization.last_height {
@@ -77,7 +113,10 @@ pub(super) fn boundary_inputs<'a>(
     if current.mode != iroha_data_model::parameter::system::ConsensusMode::Npos {
         return Err("a finite boundary requires the authenticated NPoS policy".into());
     }
-    let parameters = world
+    // On PqV1 the eligibility cut is B−2. A lawful policy update in the
+    // opening block applies to future elections and cannot veto this draw.
+    // For an installed session both views still name the same B−1 cut.
+    let parameters = eligibility
         .sumeragi_npos_parameters()
         .map_err(|error| error.map_rejection(BoundaryCaptureError::Invalid))?
         .ok_or("boundary lacks signed NPoS parameters")?;
@@ -90,7 +129,25 @@ pub(super) fn boundary_inputs<'a>(
     {
         return Err("future election policy is not the original signed prestate policy".into());
     }
-    let entropy = authenticated_boundary_entropy(world, hashes, current, height)?;
+    let entropy = match (current.authorization.beacon, draw) {
+        (BeaconEpochBindingV1::PqV1, Some(outcome)) => {
+            if world.active_global_beacon_key_session().is_some()
+                || world.global_beacon_pulses().iter().next().is_some()
+                || world.global_beacon_key_sessions().iter().next().is_some()
+            {
+                return Err("threshold state on a PQ epoch".into());
+            }
+            BoundaryEntropy {
+                leader_seed: outcome.leader_seed(),
+                election_seed: outcome.election_seed(),
+                beacon: BeaconEpochBindingV1::PqV1,
+            }
+        }
+        (BeaconEpochBindingV1::PqV1, None) | (_, Some(_)) => {
+            return Err("boundary requires the exact genesis-selected beacon evidence".into());
+        }
+        (_, None) => authenticated_boundary_entropy(world, hashes, current, height)?,
+    };
     let anchor_index = height
         .checked_sub(2)
         .and_then(|index| usize::try_from(index).ok())
@@ -129,21 +186,59 @@ pub(super) fn boundary_inputs<'a>(
     let after_next_params = crate::sumeragi::schedule::ChainParamsRecord::from_parameters(
         world.parameters().sumeragi(),
     );
-    let source = CheckedElectionView::new(world, policy, original_budget)?;
+    let source = CheckedElectionView::new(eligibility, policy, original_budget)?;
+    let upgrade = crate::state::validator_committee::voting_upgrade(world)
+        .map_err(|error| error.map_rejection(BoundaryCaptureError::Invalid))?;
     let completed = world.validator_committee_transitions().get(&next_epoch);
+    // The verified B−2 State determines candidate identities and stake.
+    // A late readiness change cannot steer activation after disclosure.
+    if draw.is_some()
+        && (upgrade.is_some()
+            || completed
+                != eligibility
+                    .validator_committee_transitions()
+                    .get(&next_epoch))
+    {
+        return Err("post-freeze committee change or voting upgrade in PQ epoch".into());
+    }
     let (last_height, decision, transition_id, generation, committee, beacon) =
         if let Some(transition) = completed {
             if transition.outcome.is_some() {
                 return Err("boundary attempt is already terminal".into());
             }
-            transition
-                .preparation
-                .validate_against_preparing_authorization(&current.authorization)?;
-            crate::state::validator_committee::verify_progress(world, transition)?;
             let preparation = &transition.preparation;
-            let ready = prepared_committee_ready(&source, transition);
+            current.validate_preparation(preparation)?;
+            crate::state::validator_committee::check_voting_order(
+                upgrade,
+                preparation.network_id,
+                preparation.selection_epoch,
+                preparation.version,
+            )?;
+            crate::state::validator_committee::validate_readiness_policy(
+                current.authorization.beacon,
+                transition,
+            )?;
+            crate::state::validator_committee::verify_progress(world, transition)?;
+            // The target must qualify before the draw and keep its custody
+            // through the opening. Mandatory slashing may remove that custody
+            // at B−1. Cancel that attempt without stalling B or reranking E+2.
+            let ready = prepared_committee_ready(&source, transition)
+                && (draw.is_none()
+                    || prepared_committee_ready(
+                        &CheckedElectionView::new(world, policy, original_budget)?,
+                        transition,
+                    ));
             let id = preparation.transition_id()?;
-            if ready {
+            if ready && draw.is_some() {
+                (
+                    preparation.last_height,
+                    ValidatorEpochDecisionV1::Activate,
+                    id,
+                    preparation.authority_generation,
+                    preparation.committee.as_slice(),
+                    BeaconEpochBindingV1::PqV1,
+                )
+            } else if ready {
                 let credentials = transition
                     .credentials
                     .as_ref()
@@ -161,7 +256,7 @@ pub(super) fn boundary_inputs<'a>(
                     id,
                     preparation.authority_generation,
                     preparation.committee.as_slice(),
-                    credentials.beacon,
+                    BeaconEpochBindingV1::Installed(credentials.beacon),
                 )
             } else {
                 (
@@ -198,12 +293,14 @@ pub(super) fn boundary_inputs<'a>(
         }) {
             return Err("retained authority requires fresh incumbent key publications".into());
         }
-        let incumbent = world
-            .global_beacon_key_sessions()
-            .get(&entropy.beacon.session_id)
-            .ok_or("retained beacon is absent")?;
-        if !incumbent.is_active_at(next_first) {
-            return Err("retained beacon does not cover the next epoch".into());
+        if let BeaconEpochBindingV1::Installed(binding) = entropy.beacon {
+            let incumbent = world
+                .global_beacon_key_sessions()
+                .get(&binding.session_id)
+                .ok_or("retained beacon is absent")?;
+            if !incumbent.is_active_at(next_first) {
+                return Err("retained beacon does not cover the next epoch".into());
+            }
         }
     }
     let generation_id = if decision == ValidatorEpochDecisionV1::Activate {
@@ -215,14 +312,19 @@ pub(super) fn boundary_inputs<'a>(
         current.authorization.authority_id
     };
     let authorization = ValidatorEpochAuthorizationV1 {
-        version: 1,
+        version: match (decision, completed) {
+            (ValidatorEpochDecisionV1::Activate, Some(transition)) => {
+                transition.preparation.version
+            }
+            _ => 1,
+        },
         network_id: current.network_id,
         epoch: next_epoch,
         first_height: next_first,
         last_height,
         authority_generation: generation,
         authority_id: generation_id,
-        beacon: BeaconEpochBindingV1::Installed(beacon),
+        beacon,
         previous_authorization_id: current
             .authorization
             .authorization_id()
@@ -247,7 +349,28 @@ pub(super) fn boundary_inputs<'a>(
     {
         return Err("future attempt cannot be overwritten or rerolled".into());
     }
+    // The E+1 roster has just been decided. On successful handoff it already votes
+    // with the target algorithm. Cancellation continues with the unmodified incumbent.
+    let preparing = committee
+        .first()
+        .ok_or("missing preparing committee")?
+        .validator
+        .public_key()
+        .try_algorithm()
+        .map_err(|error| error.to_string())?;
+    let elected = match upgrade {
+        Some(plan) => {
+            plan.election_algorithm(current.network_id, current.authorization.epoch, preparing)?
+        }
+        None => preparing,
+    };
+    let preparation_version = if elected == preparing {
+        1
+    } else {
+        iroha_data_model::sumeragi::epoch::VOTING_UPGRADE_VERSION
+    };
     let future = source.select(
+        elected,
         current.network_id,
         current.authorization.epoch,
         entropy.election_seed,
@@ -260,8 +383,13 @@ pub(super) fn boundary_inputs<'a>(
         authorization,
         committee,
         entropy,
-        future,
-        policy,
+        future: FutureMembers::new(
+            future
+                .seats()
+                .map(|seat| (&seat.record.peer_id, seat.proof)),
+        )?,
+        preparation_version,
+        policy: Some(policy),
         future_first,
         future_last,
         next_params,

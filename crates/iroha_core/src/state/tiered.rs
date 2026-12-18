@@ -4253,7 +4253,15 @@ mod measured_bytes_impls {
                 )
                 .saturating_add(self.readiness.capacity().saturating_mul(size_of::<
                     iroha_data_model::nexus::ValidatorCommitteeSeatReadinessV1,
-                >()));
+                >()))
+                .saturating_add(
+                    self.pq_readiness
+                        .capacity()
+                        .saturating_mul(size_of::<iroha_data_model::nexus::PqSeatReadinessV1>()),
+                );
+            for ready in &self.pq_readiness {
+                bytes = bytes.saturating_add(ready.signature.measured_bytes_extra());
+            }
             for seat in &preparation.committee {
                 bytes = bytes
                     .saturating_add(seat.validator.measured_bytes_extra())

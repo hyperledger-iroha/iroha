@@ -16,12 +16,53 @@ use iroha_data_model::{
     game::{GameOutcomeV1, GamePayoutPolicyV1, GameSessionRecordV1, game_winner_amounts_v1},
 };
 use iroha_primitives::numeric::Quantity;
-use iroha_wallet::stock::{StockFinalityPolicyV1, StockPositionV1, StockSourceV1};
+use iroha_wallet::stock::{
+    StockDeploymentPolicyV1, StockFinalityPolicyV1, StockPositionV1, StockSourceV1,
+};
 use napi::bindgen_prelude::Uint8Array;
 use napi_derive::napi;
 use norito::codec::{Decode, Encode};
 
 use super::{hash_literal, invalid, network_guard};
+
+fn stock_policy_guard(policy: &[u8], prefix: f64) -> napi::Result<super::ChainDiscriminantGuard> {
+    let prefix = iroha_js_codec::checked_network_prefix(prefix).map_err(super::codec_to_napi)?;
+    StockDeploymentPolicyV1::check_network_prefix(policy, prefix)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(super::ChainDiscriminantGuard::enter(prefix))
+}
+
+/// Authenticate a locally pinned public NPoS policy for the release check.
+/// This checks the signed root and key assignments only. A reader must
+/// still replay every decision and both frames at each later election.
+#[napi(js_name = "verifyStockPqBeaconPolicyV1")]
+pub fn verify_stock_pq_beacon_policy_v1(
+    policy: Uint8Array,
+    network: Uint8Array,
+    prefix: f64,
+) -> napi::Result<bool> {
+    use iroha_data_model::{
+        block::decode_framed_signed_block, parameter::system::ConsensusMode,
+        sumeragi::epoch::BeaconEpochBindingV1, sumeragi_finality::authenticated_genesis,
+    };
+    let _guard = stock_policy_guard(&policy, prefix)?;
+    let network = crate::parse_transaction_network_id_bytes(&network)?;
+    let pins = StockDeploymentPolicyV1::decode_frame(&policy)
+        .map_err(|_| invalid("invalid Stock deployment"))?;
+    if pins.network != network || !matches!(pins, StockDeploymentPolicyV1::Strict(_)) {
+        return Err(invalid("expected the pinned strict Stock network"));
+    }
+    pins.checked_parts()
+        .map_err(|_| invalid("invalid strict Stock trust anchors"))?;
+    let genesis =
+        decode_framed_signed_block(&pins.genesis).map_err(|_| invalid("invalid Stock genesis"))?;
+    let epoch = authenticated_genesis(&genesis)
+        .map_err(|_| invalid("unauthenticated Stock genesis"))?
+        .into_parts()
+        .0;
+    Ok(epoch.mode == ConsensusMode::Npos
+        && epoch.authorization.beacon == BeaconEpochBindingV1::PqV1)
+}
 
 fn canonical<T: Decode + Encode>(bytes: &[u8], limit: usize) -> napi::Result<T> {
     if bytes.is_empty() || bytes.len() > limit {
@@ -330,7 +371,7 @@ fn verify_source(
     previous_digest: Uint8Array,
     receipt: Option<(Option<Uint8Array>, Uint8Array)>,
 ) -> napi::Result<String> {
-    let _network = network_guard(network_prefix)?;
+    let _network = stock_policy_guard(policy.as_ref(), network_prefix)?;
     let network = crate::parse_transaction_network_id_bytes(network.as_ref())?;
     let session = stock_session_id(session_id)?;
     let previous = stock_position(&previous_height, &previous_digest)?;

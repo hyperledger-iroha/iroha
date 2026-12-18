@@ -349,6 +349,28 @@ class BeaconGateTests(unittest.TestCase):
             'smartcontracts::isi::retail_daily_limit::finality_tests::finalized_activation_evidence_is_anchored_on_native_certified_finality',
             'smartcontracts::isi::retail_daily_limit::finality_tests::restricted_home_on_global_root_has_certified_rejection_without_activation_evidence',
             'smartcontracts::isi::retail_daily_limit::finality_tests::activation_evidence_refuses_substituted_coordinates_entries_and_carriers',
+            'kura::native_frame_continuation_tests::each_native_frame_boundary_validates_the_durable_marker_once',
+            'sumeragi::certified_chain::native_acquisition::tests::delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding',
+            'sumeragi::executor::parent_service_custody_tests::leader_execution_continues_its_assembly_parent_service_without_new_reads',
+            'sumeragi::executor::parent_service_custody_tests::prepared_publication_keeps_its_original_owner_and_credits_on_execution_refusal',
+            'sumeragi::executor::parent_service_custody_tests::worker_refuses_merged_entrypoints_in_a_received_proposal_before_projecting_its_header',
+            'execution_attempt::tests::json_limit_of_a_retired_nested_decode_is_a_verdict_not_a_deferral',
+            'execution_attempt::tests::json_refusal_of_a_live_local_scope_or_the_allocator_still_defers',
+            'execution_attempt::tests::short_json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict',
+            'execution_attempt::tests::account_address_refusal_follows_the_norito_rule',
+            'execution_attempt::tests::two_archive_ceilings_complete_a_short_frame_without_deferral',
+            'sumeragi::executor::publication_tests::published_state_releases_only_its_certified_fees_before_archive_completion',
+            'sumeragi::executor::publication_tests::prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append',
+            'sumeragi::executor::publication::tests::terminal_state_publication_preserves_the_diagnostic_on_first_return_and_retry',
+            'sumeragi::lanes::merge::tests::native_lane_queue_splits_at_global_input_capacity_and_merges_both_frames',
+            'sumeragi::lanes::merge::tests::merge_metadata_depth_one_short_defers_then_includes_the_same_candidate',
+            'sumeragi::lanes::merge::tests::merge_never_hashes_a_refused_global_input',
+            'sumeragi::lanes::merge::tests::merge_never_hashes_a_lane_candidate_before_its_own_checks',
+            'sumeragi::lanes::merge::tests::merge_never_routes_a_refused_own_input',
+            'sumeragi::lanes::merge::tests::a_proposal_carrying_merged_entrypoints_is_refused_before_its_prefix_is_hashed',
+            'sumeragi::lanes::merge::tests::merge_cannot_replace_a_foreign_original_root',
+            'sumeragi::lanes::merge::tests::merge_retries_the_original_alignment_fault_after_a_local_refusal',
+            'sumeragi::driver::tests::kernel::pending_custody_coalesces_acquire_only_for_a_wanted_body_in_the_original_pool',
         )
         root = SCRIPT.resolve().parents[1]
         gate.validate_native_consensus_test_registration(root)
@@ -453,11 +475,11 @@ class BeaconGateTests(unittest.TestCase):
     def test_current_amx_owner_requires_funded_native_leg_rejects_original_malformed_frames_flags_and_payload_bound(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_rejects_original_malformed_frames_flags_and_payload_bound')
 
-    def test_current_amx_owner_requires_partial_native_multisig_retains_original_member_ledger_spans_and_key_pointer_through_retry(self):
-        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::partial_native_multisig_retains_original_member_ledger_spans_and_key_pointer_through_retry')
+    def test_current_amx_owner_requires_funded_native_leg_matches_ordinary_canonical_single_multisig_uuid_scope_and_digits(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_matches_ordinary_canonical_single_multisig_uuid_scope_and_digits')
 
-    def test_current_amx_owner_requires_partial_native_member_values_survive_original_ledger_refusal_without_prefix_refund(self):
-        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::partial_native_member_values_survive_original_ledger_refusal_without_prefix_refund')
+    def test_current_amx_owner_requires_funded_native_leg_destination_reset_retains_backing_and_rechecks_original_frame(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_destination_reset_retains_backing_and_rechecks_original_frame')
 
     def test_current_amx_owner_requires_partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry')
@@ -471,8 +493,8 @@ class BeaconGateTests(unittest.TestCase):
     def test_current_amx_owner_requires_borrowed_policy_validation_preserves_canonical_causes_and_member_storage(self):
         self.assert_current_amx_owner_control_required('data-model', 'account::controller::borrowed_validation_tests::borrowed_policy_validation_preserves_canonical_causes_and_member_storage')
 
-    def test_current_amx_owner_requires_invalid_native_multisig_retains_original_policy_and_member_prefix_on_replay(self):
-        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::invalid_native_multisig_retains_original_policy_and_member_prefix_on_replay')
+    def test_current_amx_owner_requires_completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund')
 
     def test_current_amx_owner_requires_borrowed_public_key_recheck_preserves_canonical_limits_and_original_backing(self):
         self.assert_current_amx_owner_control_required('crypto', 'prepared_decode::tests::borrowed_public_key_recheck_preserves_canonical_limits_and_original_backing')
@@ -538,7 +560,18 @@ class BeaconGateTests(unittest.TestCase):
                              'the original instruction bridge allocation control must be selected')
         assert_native_coverage(self, labels=('native original JSON attempt refusal and instruction bridge diagnostics',))
 
-    def assert_model_multisig_replay_required(self, leaf):
+    def test_fixed_account_and_witness_controls_are_required_in_both_scopes(self):
+        for regression in (
+            'account::commitment_codec_tests::the_payload_is_that_of_a_byte_vector_in_every_layout',
+            'account::commitment_codec_tests::retired_layouts_and_other_counts_are_refused',
+            'account::controller::canonical_decode::tests::borrowed_account_payload_matches_the_owned_decoder_without_allocation',
+            'account::controller::canonical_decode::tests::multisig_direct_decode_validation_preserves_errors_and_recovers_across_layouts',
+            'account::witness::codec_tests::multisig_structure_failures',
+        ):
+            with self.subTest(regression=regression):
+                self.assert_current_amx_owner_control_required('data-model', regression)
+
+    def assert_native_leg_diagnostic_required(self, leaf):
         root = SCRIPT.resolve().parents[1]
         parent = root / 'crates/iroha_data_model/src/sumeragi_amx/native/leg_decode.rs'
         source = parent.with_suffix('') / 'tests.rs'
@@ -550,19 +583,22 @@ class BeaconGateTests(unittest.TestCase):
         for scope in gate.QUALIFICATION_SCOPES:
             stages = gate.qualification_stages(scope)['data-model']
             names = [name for _, tests in stages for name in tests]
+            prefix = 'sumeragi_amx::native::leg_decode::tests::'
+            self.assertCountEqual([name for name in names if name.startswith(prefix)],
+                                  [prefix + name for name in declared])
             self.assertEqual(names.count(regression), 1,
-                             'the original multisig allocation replay control must be selected')
+                             'the original native leg diagnostic control must be selected')
             focused = gate.focused_regression_stages(scope, ('data-model=' + regression,))
             self.assertEqual([name for _, tests in focused['data-model'] for name in tests], [regression])
             listing = '\n'.join(name + ': test' for name in names if name != regression)
             with self.assertRaisesRegex(gate.CheckError, 'required regressions missing'):
                 gate.require_tests(listing, stages)
 
-    def test_multisig_threshold_diagnostic_replay_is_required_in_both_scopes(self):
-        self.assert_model_multisig_replay_required('invalid_native_multisig_threshold_replay_preserves_original_cause_without_diagnostic_allocations')
+    def test_native_leg_header_error_order_is_required_in_both_scopes(self):
+        self.assert_native_leg_diagnostic_required('funded_native_leg_preserves_canonical_header_error_order_without_crc_preview')
 
-    def test_multisig_member_diagnostic_replay_is_required_in_both_scopes(self):
-        self.assert_model_multisig_replay_required('invalid_native_multisig_member_replay_preserves_original_cause_without_diagnostic_allocations')
+    def test_native_leg_prefix_refusal_order_is_required_in_both_scopes(self):
+        self.assert_native_leg_diagnostic_required('funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_without_preview')
 
     def test_original_amx_worker_partial_and_completed_controls_are_required_in_both_scopes(self):
         assert_native_coverage(self, labels=('native original AMX Worker partial and completed retry custody',))
@@ -660,6 +696,7 @@ class BeaconGateTests(unittest.TestCase):
                 "outstanding_occurrence_invalidation_preserves_original_decode_refusal",
                 "cancel_wrapper_decode_refusal_rolls_back_and_retries_original_signed_approval",
                 "expiry_child_decode_refusal_rolls_back_and_retries_original_signed_approval",
+                "nested_tolerant_refusal_in_a_proposal_instruction_defers_at_every_ceiling",
             )),
             ("smartcontracts/isi/multisig.rs", "smartcontracts::isi::multisig::tests", False, (
                 "multisig_expiry_traversal_rejects_cycles_and_excessive_depth",
@@ -682,7 +719,7 @@ class BeaconGateTests(unittest.TestCase):
             for leaf in leaves:
                 self.assertEqual(names.count(leaf), 1, (relative, leaf))
                 expected.append(prefix + "::" + leaf)
-        self.assertEqual(len(expected), 17)
+        self.assertEqual(len(expected), 18)
         for platform in ("darwin", "linux"):
             spec = importlib.util.spec_from_file_location("monetary_authority_gate", gate.__file__)
             selected_gate = importlib.util.module_from_spec(spec)
@@ -1528,7 +1565,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                 self.assertEqual(len(library), 103)
                 for prefix, count in library_groups.items():
                     self.assertEqual(sum(name.startswith(prefix) for name in library), count)
-                for harness, count in (("allocation", 39), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 131)):
+                for harness, count in (("allocation", 39), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 134)):
                     names = [test for _, tests in selected[harness] for test in tests]
                     self.assertEqual(len(names), count)
                     self.assertEqual(len(set(names)), count)
@@ -1596,6 +1633,12 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         writer = admission_source[body_start + 1:module_end - 1]
         ordinary = admission_source[:module_start] + admission_source[module_end:]
         checkpoint = names((root / "vendor/concread/src/internals/bptree/checkpoint_tests.rs").read_text())
+        for leaf in (
+            "deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit",
+            "untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer",
+            "deferred_checkpoint_edits_nesting_apply_and_abort_match_an_eager_checkpoint",
+        ):
+            self.assertEqual(checkpoint.count(leaf), 1, leaf)
         replacement = [name for name in names(
             (root / "crates/mv/src/storage/admitted_tests.rs").read_text()
         ) if name.startswith("admitted_replacement_")]
@@ -1646,7 +1689,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                       (root / "vendor/concread/src/ebrcell/mod.rs").read_text())
         self.assertIn('#[cfg(test)]\nmod abandonment_tests;',
                       (root / "vendor/concread/src/bptree/mod.rs").read_text())
-        self.assertEqual((len(admitted), len(storage), len(mapped), len(names(ordinary)), len(names(writer)), len(checkpoint), len(paired), len(borrowed), len(clear)), (36, 30, 24, 46, 6, 9, 9, 7, 7))
+        self.assertEqual((len(admitted), len(storage), len(mapped), len(names(ordinary)), len(names(writer)), len(checkpoint), len(paired), len(borrowed), len(clear)), (36, 30, 24, 46, 6, 12, 9, 7, 7))
         self.assertIn('#[path = "admitted_map_custody/storage.rs"]\nmod storage_custody;',
                       (root / "crates/mv/tests/admitted_map_custody.rs").read_text())
         self.assertEqual(len(capture), 6)
@@ -2441,9 +2484,9 @@ class BasicReleaseQualificationTests(unittest.TestCase):
     def test_both_scopes_require_generated_genesis_and_occupied_reset_contracts(self):
         required = {
             "cli": (
-                "address::tests::public_key_output_roundtrips_taira_i105_and_cli_format",
-                "address::tests::public_key_output_rejects_multisig",
-                "address::tests::public_key_output_rejects_malformed_and_wrong_prefix",
+                "address::tests::convert_public_key_input_emits_canonical_i105",
+                "address::tests::public_key_output_is_not_offered",
+                "address::tests::address_output_rejects_malformed_and_wrong_prefix",
                 "taira_public_reset::validator_config::tests::materialization_binds_every_validator_state_path_and_preserves_other_fields",
                 "taira_public_reset::validator_config::tests::materialization_rejects_changed_missing_and_wrong_peer_state_paths",
                 "taira_public_reset::validator_config::tests::materialization_rejects_inheritance_identity_drift_and_source_bindings",
@@ -3219,7 +3262,7 @@ class FocusedPrequalificationTests(unittest.TestCase):
             selected = gate.qualification_stages(scope)
             requested = tuple(harness + "=" + test for harness in gate.MV_OWNERSHIP_HARNESSES
                               for _, tests in selected[harness] for test in tests)
-            self.assertEqual(len(requested), 375)
+            self.assertEqual(len(requested), 378)
             copies = FixtureCopies({name: "/copies/" + name for name in gate.HARNESS_TARGETS})
             output = io.StringIO()
             with self.subTest(scope=scope), \
@@ -3245,7 +3288,7 @@ class FocusedPrequalificationTests(unittest.TestCase):
             shipping.assert_not_called()
             network.assert_not_called()
             evidence.assert_not_called()
-            self.assertIn("375 focused regressions", output.getvalue())
+            self.assertIn("378 focused regressions", output.getvalue())
             self.assertIn("Development diagnostic only; prepare builds without regression checks.", output.getvalue())
             self.assertNotIn("[taira-check] PASS:", output.getvalue())
 

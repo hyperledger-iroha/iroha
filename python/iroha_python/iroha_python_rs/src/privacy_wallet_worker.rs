@@ -8,6 +8,13 @@
 //! a native Rust closure. Settlement proving accepts only canonical public
 //! Norito objects. Both paths decode owner material only inside Rust, wipe it
 //! after terminal use, and return public artifacts only.
+//! Commands 16 and 17 manage a separate network-bound Ed25519 role vault.
+//! They expose only account identities and compiled profile information.
+//! Command 19 builds one selected public pool or credential instruction without signing it.
+#[path = "privacy_wallet_worker_vault.rs"]
+mod role_vault;
+pub(crate) use role_vault::{orchard_pool_instruction, public_setup_from_json};
+
 use crate::{
     privacy_native_actions::{
         OrchardOrderedContractCallsV1, PRIVACY_NATIVE_ACTION_MAX_SIGNED_TRANSACTION_BYTES_V1,
@@ -668,6 +675,12 @@ pub enum CommandKind {
     ScanIronwoodReceiptsWithViewingKey = 13,
     ImportIronwoodDeposit = 14,
     ImportIronwoodDepositSeed = 15,
+    /// Create or reopen the authenticated local role vault.
+    OpenRoleVault = 16,
+    /// Read public role identities, or report that no vault has been opened.
+    RoleVaultStatus = 17,
+    /// Construct a public setup instruction for the selected network.
+    BuildPublicSetup = 19,
 }
 impl TryFrom<u8> for CommandKind {
     type Error = WorkerError;
@@ -688,6 +701,9 @@ impl TryFrom<u8> for CommandKind {
             13 => Ok(Self::ScanIronwoodReceiptsWithViewingKey),
             14 => Ok(Self::ImportIronwoodDeposit),
             15 => Ok(Self::ImportIronwoodDepositSeed),
+            16 => Ok(Self::OpenRoleVault),
+            17 => Ok(Self::RoleVaultStatus),
+            19 => Ok(Self::BuildPublicSetup),
             _ => Err(WorkerError::UnknownCommand),
         }
     }
@@ -834,6 +850,7 @@ pub fn run_pipe_session(
     }
     let mut vault = WitnessVault::default();
     let mut private_settlement_vault = PrivateSettlementWitnessVaultV1::default();
+    let mut roles = role_vault::Session::default();
     let mut expected_sequence = 1_u64;
     while let Some(frame) = read_frame(reader, &auth_key)? {
         if frame.sequence != expected_sequence {
@@ -843,6 +860,11 @@ pub fn run_pipe_session(
             .checked_add(1)
             .ok_or(WorkerError::ReplayOrOutOfOrder)?;
         let response = match frame.kind {
+            CommandKind::OpenRoleVault
+            | CommandKind::RoleVaultStatus
+            | CommandKind::BuildPublicSetup => {
+                CommandResponse::RoleVault(roles.request(frame.kind, &frame.payload)?)
+            }
             CommandKind::ImportPrivateSettlement
             | CommandKind::InspectPrivateSettlement
             | CommandKind::CancelPrivateSettlement
@@ -867,6 +889,7 @@ pub fn run_pipe_session(
 }
 enum CommandResponse {
     Pong,
+    RoleVault(Vec<u8>),
     Lease(WitnessLease),
     Cancelled,
     SignedAction(Box<SignedActionResponseV1>),
@@ -982,7 +1005,10 @@ fn dispatch(vault: &mut WitnessVault, kind: CommandKind, payload: &[u8]) -> Comm
         CommandKind::ImportPrivateSettlement
         | CommandKind::InspectPrivateSettlement
         | CommandKind::CancelPrivateSettlement
-        | CommandKind::ProvePrivateSettlement => Err(WorkerError::UnknownCommand),
+        | CommandKind::ProvePrivateSettlement
+        | CommandKind::OpenRoleVault
+        | CommandKind::RoleVaultStatus
+        | CommandKind::BuildPublicSetup => Err(WorkerError::UnknownCommand),
     };
     result.unwrap_or_else(CommandResponse::Error)
 }
@@ -1026,7 +1052,10 @@ fn dispatch_private_settlement(
         | CommandKind::ExportIronwoodViewingKey
         | CommandKind::ScanIronwoodReceiptsWithViewingKey
         | CommandKind::ImportIronwoodDeposit
-        | CommandKind::ImportIronwoodDepositSeed => Err(WorkerError::UnknownCommand),
+        | CommandKind::ImportIronwoodDepositSeed
+        | CommandKind::OpenRoleVault
+        | CommandKind::RoleVaultStatus
+        | CommandKind::BuildPublicSetup => Err(WorkerError::UnknownCommand),
     };
     result.unwrap_or_else(CommandResponse::Error)
 }
@@ -1572,6 +1601,7 @@ fn encode_response(response: CommandResponse) -> Vec<u8> {
     let mut output = Vec::with_capacity(128);
     match response {
         CommandResponse::Pong => output.push(0),
+        CommandResponse::RoleVault(public) => return public,
         CommandResponse::IronwoodPublic(bytes) => {
             output.push(6);
             put_bytes_u32(&mut output, &bytes).expect("bounded Ironwood public response");

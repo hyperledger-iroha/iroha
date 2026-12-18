@@ -25,8 +25,8 @@ pub use crate::mldsa::{
     generate_mldsa_keypair_from_os, generate_mldsa_keypair_from_rng,
     generate_mldsa_keypair_from_seed, mldsa_public_key_from_secret_key, sign_mldsa,
     sign_mldsa_deterministic, sign_mldsa_from_os, sign_mldsa_from_rng, sign_mldsa65_detached,
-    validate_mldsa_public_key, validate_mldsa_secret_key, validate_mldsa_signature, verify_mldsa,
-    verify_mldsa65_detached,
+    sign_mldsa65_from_rng_into, validate_mldsa_public_key, validate_mldsa_secret_key,
+    validate_mldsa_signature, verify_mldsa, verify_mldsa65_detached,
 };
 #[cfg(feature = "test-vectors")]
 pub use crate::mlkem::mlkem_test_vector;

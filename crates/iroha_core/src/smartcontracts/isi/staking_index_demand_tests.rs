@@ -66,14 +66,14 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
     assert_eq!(
         std::mem::size_of::<PublicLaneStakeShareKey>()
             + std::mem::size_of::<IndexedValidatorStake>()
-            + 3 * (33 + std::mem::size_of::<AllocationCharge>())
             + 4 * std::mem::size_of::<AllocationCharge>()
             + 3 * std::mem::size_of::<usize>(),
         iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES,
-        "configured minimum must cover fixed owners, every key and exact quantity magnitudes"
+        "configured minimum must cover inline accounts and exact quantity magnitudes"
     );
     let first = stake_index_demand_account(0x11);
-    let second = stake_index_demand_account(0x22);
+    let pq = KeyPair::try_from_seed(vec![0x22; 32], Algorithm::MlDsa).unwrap();
+    let second = iroha_test_samples::sample_account_of(pq.public_key());
     let delegator = stake_index_demand_account(0x33);
     let mut rows = [
         stake_index_demand_row(LaneId::new(2), &first, &first),
@@ -86,17 +86,18 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
             .expect("canonical rows fit both groups");
     assert_eq!(demand.share_rows, 3);
     assert_eq!(demand.validator_groups, 2);
-    assert_eq!(demand.account_clone_charges, 8);
-    assert_eq!(demand.account_clone_bytes, 8 * 33);
+    // Both account types occupy the same inline ID. No controller key
+    // or second allocation is retained by a share or validator group.
+    assert_eq!(demand.account_clone_charges, 0);
+    assert_eq!(demand.account_clone_bytes, 0);
     let (_, _, charges, retained_bytes) = demand.checked_retained_layouts().unwrap();
     assert_eq!(demand.quantity_charges, 8);
     assert_eq!(demand.quantity_bytes, 6 * std::mem::size_of::<usize>());
-    assert_eq!(charges, Layout::array::<AllocationCharge>(16).unwrap());
+    assert_eq!(charges, Layout::array::<AllocationCharge>(8).unwrap());
     assert_eq!(
         retained_bytes,
         3 * std::mem::size_of::<PublicLaneStakeShareKey>()
             + 2 * std::mem::size_of::<IndexedValidatorStake>()
-            + 8 * (33 + std::mem::size_of::<AllocationCharge>())
             + 8 * std::mem::size_of::<AllocationCharge>()
             + 6 * std::mem::size_of::<usize>()
     );

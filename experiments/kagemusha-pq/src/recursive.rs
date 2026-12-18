@@ -22,6 +22,17 @@ use plonky2::{
     },
 };
 
+use std::sync::{Arc, OnceLock};
+
+mod compact;
+pub(crate) use compact::Transfer;
+mod fixed;
+#[cfg(test)]
+pub(crate) use compact::test_transport;
+mod setup;
+pub use setup::MAX_SETUP;
+
+type VerificationData = plonky2::plonk::circuit_data::VerifierCircuitData<F, Config, 2>;
 pub(crate) type Proof = ProofWithPublicInputs<F, Config, 2>;
 type Parent = ProofWithPublicInputsTarget<2>;
 type Data = CircuitData<F, Config, 2>;
@@ -37,19 +48,41 @@ struct Targets {
 
 /// Locally compiled trusted proof parameters and the inactive-parent proof.
 pub struct Engine {
-    data: Data,
+    data: Arc<Data>,
     targets: Targets,
+    verifier: Verifier,
+}
+
+impl std::ops::Deref for Engine {
+    type Target = Verifier;
+    fn deref(&self) -> &Verifier {
+        &self.verifier
+    }
+}
+
+/// A pinned verification context. No spending secrets. A standalone verifier
+/// lazily reconstructs and keeps the public constants and copy constraints.
+pub struct Verifier {
+    data: VerificationData,
+    base_key: Key,
     base: Proof,
     length: usize,
+    fixed: OnceLock<Result<fixed::Source, &'static str>>,
+}
+
+fn circuit_domain(role: u8) -> Vec<F> {
+    // The backend digest does not commit the source of the gate constraints.
+    // Bind the pinned suite and relation version, and separate the inactive key.
+    let mut domain =
+        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT"
+            .to_vec();
+    domain.push(role);
+    domain.into_iter().map(F::from_canonical_u8).collect()
 }
 
 fn builder(role: u8) -> B {
     let mut b = B::new(config());
-    // The backend digest does not commit the source of the gate constraints.
-    // Bind the pinned suite and relation version, and separate the inactive key.
-    let mut domain = b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-43-3-1".to_vec();
-    domain.push(role);
-    b.set_domain_separator(domain.into_iter().map(F::from_canonical_u8).collect());
+    b.set_domain_separator(circuit_domain(role));
     b
 }
 
@@ -187,19 +220,27 @@ impl Engine {
                 data.common == shape,
                 "recursive geometry changed after pinning the empty verifier"
             );
+            let data = Arc::new(data);
             return Ok((
                 Self {
+                    verifier: Verifier {
+                        data: data.verifier_data(),
+                        base_key,
+                        length: base.to_bytes().len(),
+                        fixed: OnceLock::from(Ok(fixed::Source::Shared(data.clone()))),
+                        base,
+                    },
                     data,
                     targets,
-                    length: base.to_bytes().len(),
-                    base,
                 },
                 sizes,
             ));
         }
         bail!("recursive circuit shape did not stabilize")
     }
+}
 
+impl Verifier {
     /// Exact padded circuit rows, including witness masking.
     pub fn rows(&self) -> usize {
         self.data.common.degree()
@@ -221,17 +262,20 @@ impl Engine {
     }
 
     pub(crate) fn read(&self, bytes: &[u8]) -> Result<(Proof, Statement)> {
-        let p = codec::decode(bytes, &self.data.common, &self.base)?;
+        let p = self.expand(bytes)?;
         let statement = self.verify(&p)?;
         Ok((p, statement))
     }
+}
 
+impl Engine {
     pub(crate) fn prove(
         &self,
         owner: &Opening,
         step: &Step,
         previous: Option<&Proof>,
         incoming: Option<&Proof>,
+        signature: &crate::authorization::Signature,
     ) -> Result<Proof> {
         ensure!(
             previous.is_some() == (step.op != BOOT) && incoming.is_some() == (step.op == RECEIVE),
@@ -239,7 +283,7 @@ impl Engine {
         );
         let mut pw = PartialWitness::new();
         let t = &self.targets;
-        t.step.set(&mut pw, owner, step)?;
+        t.step.set(&mut pw, owner, step, signature)?;
         pw.set_verifier_data_target(&t.key, &self.data.verifier_only)?;
         pw.set_proof_with_pis_target(&t.own, previous.unwrap_or(&self.base))?;
         pw.set_proof_with_pis_target(&t.peer, incoming.unwrap_or(&self.base))?;

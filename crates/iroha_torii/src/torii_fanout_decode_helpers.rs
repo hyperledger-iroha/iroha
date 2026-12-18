@@ -1462,6 +1462,15 @@ async fn acquire_query_pool_credit_from(
     bytes: usize,
 ) -> Option<tokio::sync::OwnedSemaphorePermit> {
     let permits = pool.permits_for_parts([u64::try_from(bytes).ok()?])?;
+    acquire_query_pool_permits(app, pool, permits).await
+}
+
+/// Queue a single acquisition, including independently rounded parts that must start together.
+async fn acquire_query_pool_permits(
+    app: &AppState,
+    pool: &ByteWeightedMemoryPool,
+    permits: NonZeroU32,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
     let semaphore = pool.semaphore.clone();
     if app.query_queue_timeout.is_zero() {
         return semaphore.try_acquire_many_owned(permits.get()).ok();

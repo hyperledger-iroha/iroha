@@ -197,8 +197,13 @@ export function createStockNativeBridgeV1(runtime) {
     } = native;
     requireStock([create, advance, fork, clear, review, receipt].every(fn => typeof fn === "function"),
       "native history verifier is unavailable");
-    const handle = create(policy, network.toBytes(), networkPrefix,
+    const started = create(policy, network.toBytes(), networkPrefix,
       prior?.height ?? "", Buffer.from(prior?.digestHex ?? "", "hex"));
+    exactRecord(started, ["handle", "firstHeight", "lastHeight"]);
+    const { handle, firstHeight, lastHeight } = started;
+    requireStock(validHeight(firstHeight) && validHeight(lastHeight)
+      && BigInt(firstHeight) <= BigInt(lastHeight)
+      && (!prior || BigInt(prior.height) <= BigInt(lastHeight)), "invalid native witness interval");
     return reader(handle, "0", prior);
 
     function reader(owner, current, floor) {
@@ -219,11 +224,12 @@ export function createStockNativeBridgeV1(runtime) {
       // Keep the capability inside the closure. A fork has its own native
       // verifier and approved row, so a rejected retry cannot move its parent.
       return Object.freeze({
+        firstHeight, lastHeight,
         get height() { return current; },
         fork() { return reader(fork(owner), current, floor); },
         clearReview() { clear(owner); },
         advance({ pageBytes, through }) {
-          requireStock(validHeight(through) && BigInt(through) > BigInt(current),
+          requireStock(validHeight(through) && BigInt(through) > BigInt(current) && BigInt(through) <= BigInt(lastHeight),
             "invalid history target");
           const page = copyBytes(pageBytes, MAX_EVIDENCE_BYTES, "history page");
           const next = advance(owner, page, through);

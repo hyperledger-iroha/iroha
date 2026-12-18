@@ -1,6 +1,6 @@
 [package]
 name = "iroha_adoption_import"
-description = "Minamoto's foundation adoption import: the predecessor account ID decoder, the re-keying function and the SORA 2 claim mapping. Deleted after Minamoto's adoption."
+description = "Offline adoption tools for Minamoto claims and Taira proof and BPNG ledger preservation. Delete each import after adoption."
 publish = false
 
 edition.workspace = true
@@ -16,6 +16,7 @@ workspace = true
 iroha_data_model = { workspace = true, features = ["application-model"] }
 iroha_crypto = { workspace = true }
 iroha_primitives = { workspace = true }
+iroha_sumeragi = { workspace = true }
 hex = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["base-codec"] }
 sha2 = { version = "0.11.1", default-features = false }

@@ -2345,24 +2345,11 @@ fn canonical_request_replay_binding(
     .map_err(|_| canonical_request_capacity_error())
 }
 
-fn verify_canonical_request_for_network(
-    state: &Arc<CoreState>,
+/// Check the singleton and presence rules before an endpoint queues a signed request.
+/// This neither decodes credentials nor admits a nonce. The verifier always runs it again.
+pub(crate) fn canonical_request_auth_headers_present(
     headers: &HeaderMap,
-    CanonicalRequestParts { method, uri, body }: CanonicalRequestParts<'_>,
-    expected_account: Option<&AccountId>,
-    network_id: &NetworkId,
-    context: &norito::core::DecodeBudgetContext,
-    replay: Option<&mut CanonicalRequestReplayContext<'_>>,
-) -> Result<Option<VerifiedCanonicalRequest>, crate::Error> {
-    context.with(|| {
-
-    // Axum routes query-bearing fee-quote URIs to the same handler. Reject them before any
-    // authentication can commit replay state or bypass the endpoint-specific signer policy.
-    if uri.path() == "/v1/fees/quote" && uri.query().is_some() {
-        return Err(crate::Error::Query(ValidationFail::NotPermitted(
-            "fee quote requests must not contain query parameters".to_owned(),
-        )));
-    }
+) -> Result<bool, crate::Error> {
     validate_canonical_request_singleton_headers(headers)?;
     let account_hdr = headers.get(HEADER_ACCOUNT);
     let signature_hdr = headers.get(HEADER_SIGNATURE);
@@ -2377,7 +2364,7 @@ fn verify_canonical_request_for_network(
         && witness_hdr.is_none()
         && public_key_hdr.is_none();
     if all_missing {
-        return Ok(None);
+        return Ok(false);
     }
     if witness_hdr.is_some() {
         if signature_hdr.is_some() || timestamp_hdr.is_some() || nonce_hdr.is_some() {
@@ -2390,10 +2377,68 @@ fn verify_canonical_request_for_network(
                 "X-Iroha-Witness must not be combined with X-Iroha-Public-Key".to_owned(),
             )));
         }
+        return Ok(true);
+    }
+    if account_hdr.is_none()
+        || signature_hdr.is_none()
+        || timestamp_hdr.is_none()
+        || nonce_hdr.is_none()
+        || public_key_hdr.is_none()
+    {
+        return Err(crate::Error::Query(ValidationFail::NotPermitted(
+            "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key must be set together".to_owned(),
+        )));
+    }
+    Ok(true)
+}
+
+fn verify_canonical_request_for_network(
+    state: &Arc<CoreState>,
+    headers: &HeaderMap,
+    request: CanonicalRequestParts<'_>,
+    expected_account: Option<&AccountId>,
+    network_id: &NetworkId,
+    context: &norito::core::DecodeBudgetContext,
+    replay: Option<&mut CanonicalRequestReplayContext<'_>>,
+) -> Result<Option<VerifiedCanonicalRequest>, crate::Error> {
+    context.with(|| {
+        // Axum routes query-bearing fee-quote URIs to the same handler. Reject them before any
+        // authentication can commit replay state or bypass the endpoint-specific signer policy.
+        if request.uri.path() == "/v1/fees/quote" && request.uri.query().is_some() {
+            return Err(crate::Error::Query(ValidationFail::NotPermitted(
+                "fee quote requests must not contain query parameters".to_owned(),
+            )));
+        }
+        if !canonical_request_auth_headers_present(headers)? {
+            return Ok(None);
+        }
+        verify_present_canonical_credentials(
+            state,
+            headers,
+            request,
+            expected_account,
+            network_id,
+            context,
+            replay,
+        )
+    })
+}
+
+/// Verify a complete credential set inside the original request's decode scope.
+fn verify_present_canonical_credentials(
+    state: &Arc<CoreState>,
+    headers: &HeaderMap,
+    CanonicalRequestParts { method, uri, body }: CanonicalRequestParts<'_>,
+    expected_account: Option<&AccountId>,
+    network_id: &NetworkId,
+    context: &norito::core::DecodeBudgetContext,
+    replay: Option<&mut CanonicalRequestReplayContext<'_>>,
+) -> Result<Option<VerifiedCanonicalRequest>, crate::Error> {
+    if headers.contains_key(HEADER_WITNESS) {
         validate_canonical_request_target(method, uri)?;
         let witness_b64 = parse_required_header_exact_text(headers, HEADER_WITNESS)?;
         let witness = decode_witness_value(witness_b64, "X-Iroha-Witness")?;
-        let explicit_account = if account_hdr.is_some() {
+        let explicit_account = if headers.contains_key(HEADER_ACCOUNT) {
             let account_literal = parse_required_header_exact_text(headers, HEADER_ACCOUNT)?;
             let account = parse_account_header_value(state, account_literal, context)?;
             if account != witness.subject_account {
@@ -2434,7 +2479,8 @@ fn verify_canonical_request_for_network(
             &witness,
             "X-Iroha-Witness",
             "X-Iroha-Witness signature payload",
-         context)?;
+            context,
+        )?;
         let signer = verified_signers
             .first()
             .expect("non-empty witness signer set")
@@ -2451,16 +2497,6 @@ fn verify_canonical_request_for_network(
             auth_config.nonce_ttl,
             replay,
         )?));
-    }
-    if account_hdr.is_none()
-        || signature_hdr.is_none()
-        || timestamp_hdr.is_none()
-        || nonce_hdr.is_none()
-        || public_key_hdr.is_none()
-    {
-        return Err(crate::Error::Query(ValidationFail::NotPermitted(
-            "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key must be set together".to_owned(),
-        )));
     }
     validate_canonical_request_target(method, uri)?;
     let account_literal = parse_required_header_exact_text(headers, HEADER_ACCOUNT)?;
@@ -2517,8 +2553,6 @@ fn verify_canonical_request_for_network(
         auth_config.nonce_ttl,
         replay,
     )?))
-
-    })
 }
 /// Verify canonical request headers for the fee-quote endpoint.
 ///

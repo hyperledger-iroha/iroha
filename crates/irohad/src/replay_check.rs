@@ -28,6 +28,7 @@ use iroha_core::{
 use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::num::NonZeroUsize;
 
+pub(crate) mod stock_row;
 mod suffix_inventory;
 pub use suffix_inventory::KagemushaSuffixRowInventoryV1;
 mod sorafs_authority_inspect;
@@ -343,6 +344,16 @@ fn check_replay_with_owner(
     config: &Config,
     on_matched: impl FnOnce(MatchedReplay<'_>, &Arc<State>) -> ReportResult<(), MainError>,
 ) -> ReportResult<ReplayCheckReportV1, MainError> {
+    check_replay_observed(config, |_, _| {}, on_matched)
+}
+
+// A point-in-time observer may detach bounded evidence on the temporary
+// State. No evidence is released until the entire ordinary replay succeeds.
+fn check_replay_observed(
+    config: &Config,
+    mut observe: impl FnMut(&State, u64),
+    on_matched: impl FnOnce(MatchedReplay<'_>, &Arc<State>) -> ReportResult<(), MainError>,
+) -> ReportResult<ReplayCheckReportV1, MainError> {
     let store_root = config.kura.store_dir.resolve_relative_path();
     match std::fs::symlink_metadata(&store_root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -478,6 +489,7 @@ fn check_replay_with_owner(
             consensus_mode,
         },
         &mut |height, stored| {
+            observe(&state, height);
             if height.is_multiple_of(PROGRESS_INTERVAL) || height == stored {
                 eprintln!(
                     "check-replay: replayed {height}/{stored} blocks ({} s)",

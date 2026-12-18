@@ -1,4 +1,12 @@
-//! One-time Minamoto import of XOR balances and SORA 2 claim rights.
+//! One-time adoption checks for Minamoto and Taira.
+//!
+//! [`bpng`] compares Taira’s Digital Kina balances, authority bindings and
+//! KAGEMUSHA ledger originals at its own independently certified checkpoint.
+//! The separate `taira-proof-export` binary converts the predecessor BLS
+//! certificate container into untrusted, current-format proof files. It never
+//! authorizes a checkpoint. Remove both Taira tools after adoption.
+//!
+//! Minamoto retains XOR balances and SORA 2 claim rights.
 //! See `specs/account_id_commitment.md` sections 9.3.2 through 9.3.6.
 //!
 //! `R` maps a predecessor account ID (`specs/account_structure.md` §2.3:
@@ -58,6 +66,7 @@ use self::predecessor::{
     predecessor_i105, predecessor_id_bytes, predecessor_non_signing_key,
 };
 
+pub mod bpng;
 pub mod predecessor;
 pub mod sora2_claim;
 pub mod xor_balances;

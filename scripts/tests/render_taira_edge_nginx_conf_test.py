@@ -64,6 +64,50 @@ def _write_roster(
     path.write_text("\n".join(parts), encoding="utf-8")
 
 
+def test_taira_mlkem_opt_in_keeps_other_routes_unchanged(tmp_path: Path) -> None:
+    path = tmp_path / "validator_roster.toml"
+    _write_roster(path)
+    validators = MODULE.load_edge_validators(path)
+    original = MODULE.render_edge_nginx_conf(validators)
+    prefix = "/v1/connect/ml-kem-768/v1/"
+    assert prefix not in original
+    updated = MODULE.render_edge_nginx_conf(validators, taira_mlkem_loopback_port=18971)
+    snippet = "\n".join(MODULE.render_taira_mlkem_locations(18971)) + "\n"
+    assert updated.count(snippet) == 1
+    assert updated.replace(snippet, "") == original
+    assert updated.index("server_name taira.sora.org;") < updated.index(snippet)
+    for path in (f"= {prefix}ws", f"^~ {prefix}"):
+        route = _location_block(updated, f"  location {path} {{")
+        assert "proxy_pass http://127.0.0.1:18971;" in route
+        assert "proxy_next_upstream off;" in route
+        assert "proxy_request_buffering off;" in route
+        assert "access_log off;" in route
+        assert "proxy_set_header X-Real-IP $remote_addr;" in route
+        assert "proxy_set_header X-Real-IP $http_x_real_ip;" not in route
+        assert ("proxy_set_header Upgrade $http_upgrade;" in route) == path.endswith("ws")
+
+
+def test_taira_mlkem_refuses_untrusted_destinations(tmp_path: Path) -> None:
+    path = tmp_path / "validator_roster.toml"
+    _write_roster(path)
+    validators = MODULE.load_edge_validators(path)
+    for port in (0, 80, 443, 65536, 18080, 18083, True, "18085;"):
+        try:
+            MODULE.render_edge_nginx_conf(validators, taira_mlkem_loopback_port=port)
+        except ValueError as error:
+            assert "Taira ML-KEM" in str(error)
+        else:
+            raise AssertionError("expected rejection of conflicting or malformed port")
+    try:
+        MODULE.render_edge_nginx_conf(
+            validators, public_host="other.example", taira_mlkem_loopback_port=18971,
+        )
+    except ValueError as error:
+        assert "exact Taira public hostname" in str(error)
+    else:
+        raise AssertionError("expected rejection of non-Taira hostname")
+
+
 def test_load_edge_validators_uses_explicit_edge_upstreams(tmp_path: Path) -> None:
     roster_path = tmp_path / "validator_roster.toml"
     _write_roster(roster_path)

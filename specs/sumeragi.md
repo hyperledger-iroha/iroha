@@ -70,16 +70,21 @@ and wire definitions below describe that candidate, not a claim of release or li
    executor MAY answer `Failed` from a local wall-clock comparison (`ClockAhead`,
    `StaleDueWork`) for a block executed with `certified = false`. This is liveness-only: it
    delays only that node's Prepare vote and is never a validity verdict.
-6. **Cryptography.** EUF-CMA signatures with aggregation. Production: BLS12-381 in the min-pk
-   setting, `iroha_crypto::Algorithm::BlsNormal` (public key = compressed G1 point, 48 bytes;
-   signature and aggregate = compressed G2 point, 96 bytes). Proof-of-possession is checked by the
-   application when a key enters a committee, so rogue-key attacks are excluded. Collision-resistant
-   `H`. The simulator uses a fake scheme with identical interfaces and provenance tracking (§13).
+6. **Cryptography.** Signed genesis fixes the initial voting suite. Section 10 governs a later NPoS handoff. The application
+   checks possession of every committee key. The simulator uses a fake scheme with identical
+   interfaces and provenance tracking (§13). Combined runtime and network qualification remain open.
 
-   **Consensus signing suite (application binding).** The current signer/verifier migration
-   is implemented; combined runtime and network qualification remain open. Production
-   signatures of kinds `0x01`–`0x05` (§3.3) and of the RS16 availability statements (§12.8) are
-   made and checked only through the consensus API `iroha_crypto::bls::consensus`. It signs
+   **ML-DSA-65.** Each public key has 1,952 bytes. Its possession proof signs the public key
+   bytes with context `iroha.sumeragi.validator-pop.v1`. Each consensus signature covers the
+   complete allowlisted preimage `P` below with context `iroha.sumeragi.consensus.v1`. The
+   certificate carries the 3,309-byte detached signatures in signer bitmap order, exactly one
+   per selected signer. The verifier checks every signature against that position's key and
+   preimage, including each timeout's own view. The native ML-DSA committee limit is 31.
+
+   **BLS-normal.** BLS12-381 uses min-pk with a compressed 48-byte G1 public key and a
+   compressed 96-byte G2 signature or aggregate. BLS signatures of kinds `0x01`–`0x05`
+   (§3.3) and of the RS16 availability statements (§12.8) use the consensus API
+   `iroha_crypto::bls::consensus`. It signs
    `m = SHA-256(P)` for an allowlisted preimage `P`, as `sk · hash_to_G2(m, DST_SIG)` with
    `DST_SIG = ASCII("BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_")`, the IETF min-pk
    proof-of-possession ciphersuite. `ConsensusDigest::from_preimage(P)` returns `SHA-256(P)` iff
@@ -2686,6 +2691,39 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    exact committee geometry/order, complete PoPs, generation ownership and certified decision.
    The core checks ID equality, interval membership, exact epoch continuity and retained-generation
    committee equality. Context IDs never depend on which exact quorum produced a local receipt.
+   Ordinary candidate admission, activation, rebinding and election use the incumbent voting
+   algorithm. Each election filters by one algorithm before sizing the largest eligible
+   `3f+1` prefix. Fewer than four eligible seats yield no preparation.
+
+   **Governed voting upgrade.** An authorized `SetParameter` may publish
+   `validator_voting_upgrade_v1` on an existing NPoS network. Its closed fields are
+   `network_id` (original genesis), `selection_epoch` E (strictly future, E+2 representable),
+   `source` (BLS-normal) and `target` (ML-DSA-65). Reject another network, genesis,
+   a different incumbent algorithm, or replacement before completion of the prior E+2
+   handoff. Validators must implement both verifiers before governance uses this rule.
+   The order opens target candidate admission through E. All stake, consent, proof,
+   liability, key lead-time and eligibility checks still apply. Candidate registration
+   cannot change the voting roster.
+
+   Only at E does the original B−1 State order select ML-DSA-65 seats. Mark the resulting
+   preparation version 2. All fields retain their canonical positions. The version is
+   covered by the frozen transition ID and hence the beacon session ID. The E+1 voters
+   certify version 2 `Activate` for E+2 only for that exact target, with full readiness,
+   custody and installed beacon credentials. Missing readiness yields version 1
+   `RetainAndCancel` for the exact frozen ID. An empty election or cancellation cannot
+   retry automatically. The next simultaneous election follows the actual E+1 outcome.
+   Ordinary preparations, activations, retention and genesis keep version 1.
+   Reject mixed committees, downgrade, gratuitous version 2 or an ordinary version 1
+   suite change. A handoff changes neither the network ID nor any earlier certificate.
+
+   Full, portable and sparse verification link every activation and cancellation to the
+   incumbent-certified selecting boundary. Verify the transition ID, preparing authority,
+   bounds, generation, original roster and beacon session. Retain the outstanding selection
+   across page boundaries and bounded pruning. A reader missing this evidence must recover
+   it before accepting the change. Verify each height with the keys authorized for that
+   height, including the old quorum at the activation boundary. Supplementary execution
+   signatures remain independent. A BLS trust root stays classical and NPoS still requires
+   the threshold BLS pulse. No voting order changes the separate Stock wallet trust policy.
 2. **Lagged parameters, applied authority.** Ordinary chain parameters retain lag two. At the
    penultimate height `B−1`, `BlockApplied` installs an explicit pending slot for `B+1`.
    It MUST NOT install a prospective roster or copy incumbents into that slot. Height `B` is
@@ -2705,6 +2743,18 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    immutable generation. Subsequent selection creates a new transition/transcript. A frozen
    committee cannot shrink or reroll in place. Key rotation takes effect only with its complete
    authenticated context, never through an in-place core config replacement.
+   In a DKG, the recipient signs its encryption key and acceptance. The dealer signs its
+   commitment and encrypted share. Each signature uses the exact seat identity. Even partial
+   transcripts must use one native suite. Restart verification preserves the original roster,
+   session and signed rows. This changes no threshold group, share proof or pulse. NPoS still
+   requires threshold BLS for randomness. The public-state allowance for a global beacon
+   installation authorized by an ML-DSA roster includes two detached signatures per target
+   seat and directed edge, plus each target public key, including canonical byte framing at the
+   31-seat maximum. A BLS incumbent may use the same allowance only for the exact
+   ML-DSA target session of a certified voting upgrade, during its live preparation window
+   and with the installed predecessor. The incumbent still supplies the exact signing quorum.
+   The transcript itself cannot select the allowance. The 4 MiB base remains the limit for
+   every other lifecycle action. The signed transaction and block limits still apply.
 5. **Fresh scheduling and obligations.** Even retained committees receive fresh authenticated
    epoch leader randomness, consumed by the actual topology permutation. Retention extends a
    generation's lifetime and makes no forward-security claim. Exit requests do not end voting
@@ -3613,8 +3663,8 @@ certificate under its authenticated historical authority. Missing frames, missin
 reordered keys, incomplete or forged proofs of possession and broken parent links are errors;
 local append history is not a substitute for verification. The canonical result preimage is
 at most 64 KiB and decodes under explicit Norito collection, field, allocation and nesting
-limits. Authority has exactly 4..31 members in `3f + 1` geometry, 48-byte BLS-normal keys and
-96-byte proofs. Genesis block and transaction signatures are verified against its network-pinned
+limits. Authority has exactly 4..31 members in `3f + 1` geometry and the uniform key and
+proof widths specified by §1 item 6. Genesis block and transaction signatures are verified against its network-pinned
 body before the reader uses its registered authority. Genesis's `Genesis` receipt authenticates
 that signed body, not the result-only execution preimage added afterwards: `R_g` is anchored by
 the verified height-2 certificate's signed `parent_result`, or by independent deterministic
@@ -4791,6 +4841,10 @@ restart and full release qualification remain separate required controls.
 | DM55 | Account key admission erases the key decoder's original resource fields and scope | `account::curve::tests::admit_public_key_keeps_the_key_decoders_original_resource_cause` | Key admission (`CurveId::admit_public_key`, the account layer's one key decode since an `AccountId` carries no key) returns the key decoder's own resource cause: the same `DecodeResourceError` fields, scoped exactly when the decoder's refusal is. The mutation collapses the cause into the fieldless `DecodeResourceLimit` at `AccountAddressError::from_decode_error`. |
 | DM56 | Account literal JSON reservation replaces the original scoped refusal with a fieldless bound | `account::json_tests::canonical_account_json_preserves_original_refusal_fields_scope_and_retry` | The raw-length reservation charged before the I105 parser runs (`reserve_account_literal_json_decode`, shared by `AccountId` and `AccountAddress` JSON) returns the original scoped refusal with its exact `TotalAllocationExceeded` fields to the enclosing attempt, and the same context retries the unchanged literal. The ID parser itself charges no decode allocation. |
 | DM57 | Numeric I105 readings convert the remaining readings after one meets the resource bound | `account::commitment::tests::numeric_sentinels_meet_the_resource_bound_before_any_conversion` | Every reading of a numeric-sentinel literal meets the payload bound before any reading is converted; a reading over the bound ends the parse with `DecodeResourceLimit` and no conversion. The mutation omits only that terminal check, restoring conversion of the readings that fit. |
+| DM59 | Activate a homogeneous committee from another voting suite | `sumeragi::epoch::tests::activation_preserves_the_genesis_voting_suite` |
+| DM60 | Freeze a valid target using another voting suite | `sumeragi::epoch::tests::frozen_preparation_preserves_the_genesis_voting_suite` |
+| DM61 | Apply a voting order outside its scheduled election | `sumeragi::epoch::tests::voting_upgrade_is_bound_to_the_network_and_a_single_election` |
+| DM62 | Activate without a prior certified preparation | `sumeragi_finality::preparation::tests::activation_and_cancellation_settle_the_exact_frozen_election` |
 | DM58 | Numeric I105 readings record an allocator refusal as an undecodable reading and convert the rest | `account::commitment::tests::numeric_conversion_refusal_ends_the_parse_before_a_later_reading` | An allocator refusal while converting one reading of a numeric-sentinel literal ends the parse with `DecodeResourceLimit`: no later reading is converted, and no other reading's ID or error replaces it, so a parse never depends on the node's allocator. The mutation omits only that terminal arm, letting a later reading's ID decide the parse. |
 | DM25 | persisted AccountId storage keys: erase original typed refusal at canonical delegation | `json_key_codec::tests::account_storage_keys_preserve_original_refusal_fields_scope_and_retry` | The actual canonical AccountId key owner admits the original literal and preserves carried resource fields and exact scoped identity through real mv Storage restoration. The test retries the unchanged source with the same original finite context and verifies cumulative debit and context-pool refund. The mutation stringifies only a genuine typed refusal after the current canonical decode; valid/malformed parsing and writer bytes remain unchanged. |
 | DM26 | persisted role assignment keys: erase original account refusal at canonical delegation | `role::native_assignment_tests::role_assignment_storage_keys_preserve_original_account_refusal_and_retry` | The account component of the actual `account|role` storage key uses canonical AccountId JSON admission while role grammar errors remain terminal. Direct keys and real committed role Storage restoration preserve original fields/scope, retry and refund. The mutation omits only the returned account refusal cause; it restores no retired text parser or alternate decoder. |
@@ -5018,6 +5072,12 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC813 | Anonymous ballot queue lets a second ballot claim a pending `(scope, nullifier)` | `queue::anonymous_ballots::tests::an_identity_has_one_verified_pending_holder_until_its_carrier_leaves` | A verified pending ballot is the one resident holder of its identity until its carrier leaves the queue, so rerandomized copies are dropped before verification and only one is offered to a proposer |
 | HC814 | Anonymous ballot route gives a ballot a lane on a global root whose selection does not install the family | `sumeragi::lanes::routing::tests::an_anonymous_ballot_routes_to_lane_zero_only_where_the_global_root_installs_the_family` | A ballot routes to lane zero only on a global root whose committed selection installs the anonymous family; every other root, and every native lane, gives it no route |
 | HC815 | Network output owner executes a ballot in a block whose governance pass ran no Parliament item | `state::output_capacity::producer::tests::network::ballots::a_ballot_needs_a_block_whose_governance_pass_ran_parliaments_items` | Only a block whose pass ran Parliament's items has boards to decide a ballot against; any other block that carries one is invalid and records nothing |
+| HC817 | Election counts foreign-suite candidates toward committee sizing | `sumeragi::epoch_election::tests::election_ranks_only_the_incumbent_suite_before_committee_sizing` |
+| HC818 | Global staking admission ignores the incumbent voting suite | `smartcontracts::isi::staking::tests::global_candidate_follows_the_authenticated_incumbent_signing_suite` |
+| HC819 | Accept a mixed validator suite in a partial DKG | `beacon::tests::dkg_refuses_mixed_identity_suites_before_the_roster_is_complete` |
+| HC820 | Size a full ML-DSA beacon rotation as a BLS transcript | `state::threshold_key_lifecycle_certificate_tests::lifecycle_transcript_allowance_follows_the_authorizing_suite` |
+| HC821 | Replace a live voting order with a second parameter write | `smartcontracts::isi::staking::tests::voting_upgrade_admits_bonded_candidates_without_changing_current_voters` |
+| HC822 | Extend the voting upgrade allowance to a different beacon session | `state::threshold_key_lifecycle_certificate_tests::oversized_upgrade_requires_the_exact_frozen_session` |
 | HC816 | Kura accepts a visible marker after publication error without confirming durability | `kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement` | A matching marker requires successful file and directory sync and a matching reread before acknowledgement. A repeated sync failure leaves publication indeterminate. |
 | HC985 | Native execution omits the deterministic parent/input time-floor check before CT1/CT5 | `deterministic_time_floor_rejects_before_local_clock_refusal`: a genuinely authored proposal below its parent cadence floor returns `Invalid` under a clock that would otherwise defer it; retry and certified execution preserve that verdict without State effects | Original native rejection before local clock refusal |
 

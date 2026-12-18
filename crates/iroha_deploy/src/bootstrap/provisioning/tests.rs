@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use iroha_crypto::{ExposedPrivateKey, KeyPair};
+use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
 use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
 
 use super::*;
 use crate::bootstrap::tests::{authenticated, metadata};
 
 #[test]
-fn selected_provisioning_fields_require_bls_endpoints_and_bounded_faucet_authority() {
+fn selected_provisioning_fields_require_validator_endpoints_and_bounded_faucet_authority() {
     let checkpoint = NativeFinalityFixture::new().checkpoint();
     let mut metadata_record = metadata(&checkpoint);
     validate(&metadata_record).unwrap();

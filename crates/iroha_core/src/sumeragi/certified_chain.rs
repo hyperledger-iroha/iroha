@@ -24,7 +24,7 @@
 //!   Hash journals and structural frame decoding alone grant no execution authority.
 //! - [`CertifiedChain::certified`]: the committed read **plus the local `CommitQC`**. The
 //!   certificate must certify exactly this header and result (kind, height, block hash, result,
-//!   instance) and verify under the exact BLS quorum of the committee of its height.
+//!   instance) and verify under the exact native quorum of the committee of its height.
 //!   Native finality also requires
 //!   the authenticated result, schedule and signed availability; signatures alone are insufficient.
 //! - [`CertifiedChain::certified_from_execution`]: the same full certificate checks
@@ -76,8 +76,8 @@ use iroha_data_model::{
             TrustedBlockProofAnchor, TrustedBlockProofAnchorError, TrustedExecutionOutputAnchor,
         },
     },
-    sumeragi::epoch::ValidatorEpochContextV1,
-    sumeragi_finality::{CertifiedResultError, CertifiedResultV1, EpochValidationScope},
+    sumeragi::epoch::{BeaconEpochBindingV1, ValidatorEpochContextV1},
+    sumeragi_finality::{CertifiedResultError, CertifiedResultV1, EpochValidationScope, pq_beacon},
     transaction::TransactionEntrypoint,
 };
 use iroha_sumeragi::{
@@ -134,7 +134,8 @@ mod identity;
 pub(crate) use identity::committed_identity;
 pub(crate) use prefix_checkpoints::{FinalityPrefixCheckpoints, PrefixCheckpoint};
 use query_projection::{
-    CertificateSource, CheckedFrameRef, ParentProjection, PrefixRef, ProjectedCertificateSource,
+    CertificateSource, CheckedFrameRef, ParentBeacon, ParentProjection, PrefixRef,
+    ProjectedCertificateSource,
 };
 mod terminal_selection;
 pub(crate) use artifacts::PrefixArtifacts;
@@ -722,11 +723,18 @@ fn validate_frame_result(
         .map_err(|error| frame_result_error(height, error))?;
     let commitment = certified_result.commitment();
     if let Some(header) = header {
-        super::epoch_beacon::control::verify_result(
-            &header.control_witness,
-            commitment.beacon.as_ref(),
-        )
-        .map_err(|error| malformed(error.to_string()))?;
+        if commitment.schedule.current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+            // The original header commits the phase and draw. Public openings are
+            // checked separately by the PQ execution verifier.
+            pq_beacon::validate_control(commitment, header)
+                .map_err(|error| malformed(error.to_string()))?;
+        } else {
+            super::epoch_beacon::control::verify_result(
+                &header.control_witness,
+                commitment.beacon.as_ref(),
+            )
+            .map_err(|error| malformed(error.to_string()))?;
+        }
         if commitment.beacon.as_ref().is_some_and(|pulse| {
             pulse.context.instance != header.instance.0
                 || pulse.context.epoch != header.epoch.epoch
@@ -1486,7 +1494,7 @@ impl core::fmt::Debug for CertifiedPrefixCursor {
 /// publisher source authorization, finalized archive capture) pay a cost that grows with the
 /// chain. Such a reader instead resumes from the highest retained prefix strictly below its target
 /// whose tip is still its own view's block at that height; every later height is verified under
-/// the exact BLS quorum of its committee as before. Entries are process-local and in-memory only,
+/// the exact native quorum of its committee as before. Entries are process-local and in-memory only,
 /// never serialized or accepted from a peer, and never carry an epoch validation scope.
 static SHARED_PREFIXES: std::sync::Mutex<Vec<CertifiedPrefixCursor>> =
     std::sync::Mutex::new(Vec::new());
@@ -2050,9 +2058,33 @@ fn verify_boundary_context(
                 "boundary selection anchor differs from certified parent".into(),
             ));
         }
-        let pulse = parent.beacon.as_ref().ok_or_else(|| {
-            malformed("boundary predecessor omits its certified selection pulse".into())
-        })?;
+        if authority.material.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+            let ParentBeacon::Pq([leader, election]) = &parent.beacon else {
+                return Err(malformed(
+                    "boundary predecessor omits the certified PQ draw".into(),
+                ));
+            };
+            if boundary.next.leader_seed != *leader {
+                return Err(malformed(
+                    "boundary leader seed differs from certified PQ draw".into(),
+                ));
+            }
+            if boundary
+                .preparation
+                .as_ref()
+                .is_some_and(|preparation| preparation.election_seed != *election)
+            {
+                return Err(malformed(
+                    "frozen election seed differs from certified PQ draw".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let ParentBeacon::Threshold(pulse) = &parent.beacon else {
+            return Err(malformed(
+                "boundary predecessor omits its certified selection pulse".into(),
+            ));
+        };
         let expected_seed = crate::beacon::global_threshold_beacon_npos_successor_seed_v1(
             pulse,
             height,
@@ -2568,6 +2600,37 @@ pub struct CertifiedPrefix {
     prefix: VerifiedPrefix,
 }
 impl CertifiedPrefix {
+    /// Start a private phase replay from an already verified, funded parent.
+    /// A failed multi-block replay must leave the original schedule and tip intact.
+    /// No caller-provided receipt, roster or replacement pool can seed this copy.
+    pub(super) fn fork_for_phase(
+        &self,
+    ) -> Result<iroha_allocation::ChargedBuffer<Self>, ExecutionAttemptError<ChainReadError>> {
+        let (Some(budget), PrefixAuthority::Funded(authority), None) = (
+            self.original_budget.as_ref(),
+            &self.prefix.authority,
+            self.prefix.proof_source,
+        ) else {
+            return Err(ExecutionAttemptError::Deferred(
+                retained_query_authority::invariant(),
+            ));
+        };
+        let mut slot = admit_verification_slot::<Self>(budget)?;
+        slot.push_reserved(Self {
+            original_budget: Some(budget.clone()),
+            instance: self.instance,
+            root_scope: self.root_scope,
+            prefix: VerifiedPrefix {
+                tip: self.prefix.tip.clone(),
+                schedule: self.prefix.schedule.clone(),
+                authority: PrefixAuthority::Funded(authority.clone()),
+                validation: EpochValidationScope::new(),
+                proof_source: None,
+            },
+        });
+        Ok(slot)
+    }
+
     /// Construct directly in one exact original-pool slot without a complete prefix on the stack.
     /// All authentication is shared with `new`; admission itself confers no source authority.
     /// The immutable authority owns its exact epoch material, native configuration,
@@ -2709,7 +2772,7 @@ impl CertifiedPrefix {
         self.instance
     }
 
-    /// Verify the exact next canonical carrier with BLS quorum and signed availability checks.
+    /// Verify the exact next canonical carrier with native quorum and signed availability checks.
     ///
     /// # Errors
     /// Rejects changed/skipped parents, result/context substitutions, malformed certificates,
@@ -3179,7 +3242,7 @@ impl<V: StateReadOnly + ?Sized> core::fmt::Debug for CertifiedChain<'_, V> {
 }
 
 impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
-    /// A reader over `view` with exact BLS quorum and native source checks.
+    /// A reader over `view` with exact committee quorum and native source checks.
     ///
     /// # Errors
     /// The view has no genesis, or Kura's genesis is not the view's network genesis.

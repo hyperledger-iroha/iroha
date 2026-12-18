@@ -521,18 +521,16 @@ pub(super) fn materialize(
                 .map(|member| (&member.validator, member.proof_of_possession.as_slice())),
         )?;
     }
-    let future_count = inputs.future.seats().len();
-    if future_count > 0 {
-        demand.committee(
-            future_count,
-            inputs
-                .future
-                .seats()
-                .map(|seat| (&seat.record.peer_id, seat.proof)),
-        )?;
-        demand.quantity(&inputs.policy.min_self_bond)?;
-        demand.quantity(&inputs.policy.min_nomination_bond)?;
-    }
+    let future_count = inputs.future.members().len();
+    let policy = if future_count > 0 {
+        let policy = inputs.policy.ok_or("future committee lacks a policy")?;
+        demand.committee(future_count, inputs.future.members())?;
+        demand.quantity(&policy.min_self_bond)?;
+        demand.quantity(&policy.min_nomination_bond)?;
+        Some(policy)
+    } else {
+        None
+    };
     let mut owner = Construction::new(demand, budget)?;
     let current = owner.context(inputs.current)?;
     let next = ValidatorEpochContextV1 {
@@ -550,11 +548,9 @@ pub(super) fn materialize(
         )?,
         leader_seed: inputs.entropy.leader_seed,
     };
-    let preparation = if future_count == 0 {
-        None
-    } else {
+    let preparation = if let Some(policy) = policy {
         Some(ValidatorCommitteePreparationV1 {
-            version: 1,
+            version: inputs.preparation_version,
             network_id: current.network_id,
             selection_epoch: current.authorization.epoch,
             selection_height: current.authorization.last_height,
@@ -576,15 +572,11 @@ pub(super) fn materialize(
                 .authorization_id()
                 .map_err(|error| BoundaryCaptureError::Invalid(error.to_string()))?,
             election_seed: inputs.entropy.election_seed,
-            eligibility: owner.policy(inputs.policy)?,
-            committee: owner.committee(
-                future_count,
-                inputs
-                    .future
-                    .seats()
-                    .map(|seat| (&seat.record.peer_id, seat.proof)),
-            )?,
+            eligibility: owner.policy(policy)?,
+            committee: owner.committee(future_count, inputs.future.members())?,
         })
+    } else {
+        None
     };
     let boundary = ValidatorEpochBoundaryV1 {
         version: 1,

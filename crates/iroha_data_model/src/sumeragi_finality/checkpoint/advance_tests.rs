@@ -452,7 +452,12 @@ fn advance_epoch_boundary_keeps_parent_beacon_barrier_and_successor_refusals() {
         let parent = changed.decisions.get_mut(&2).unwrap();
         match mutation {
             0 => parent.beacon = None,
-            1 => parent.beacon.as_mut().unwrap().seed[0] ^= 1,
+            1 => {
+                let Some(DecisionBeacon::Threshold(pulse)) = parent.beacon.as_mut() else {
+                    panic!("expected the certified threshold pulse");
+                };
+                pulse.seed[0] ^= 1;
+            }
             2 => {
                 parent.block_hash =
                     HashOf::from_untyped_unchecked(Hash::new(b"other boundary parent"))

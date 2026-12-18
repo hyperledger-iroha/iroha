@@ -91,7 +91,7 @@ impl SumeragiCommitCheckpointV1 {
         // bounded independently of the number of retained authenticated decisions.
         let initial = native.initial_epoch();
         let checkpoint = Self {
-            genesis_hash: native.genesis.hash(),
+            genesis_hash: native.signed_genesis()?.hash(),
             network: initial.network_id,
             chain: native.chain_id().into(),
             instance: native.instance(),
@@ -254,7 +254,9 @@ impl SumeragiCommitVerifierV1 {
     /// alone cannot authenticate a later epoch. Never pass arbitrary incoming checkpoint
     /// bytes to this function. The separate `native` owner must already have authenticated
     /// and independently selected the intended signed global genesis. Its later decisions
-    /// are not imported or needed; no earlier ordinary blocks are replayed here.
+    /// are not imported or needed; no earlier ordinary blocks are replayed here. The record
+    /// contains no frozen election. Before crossing an activation or cancellation boundary,
+    /// authenticate the earlier selecting certificate under its own incumbent epoch.
     ///
     /// # Errors
     /// Rejects malformed/bounded layout, a private root, or any difference in genesis,
@@ -290,7 +292,7 @@ impl SumeragiCommitVerifierV1 {
             matches!(
                 native.root_scope(),
                 crate::block::consensus::SumeragiRootScope::Global
-            ) && checkpoint.genesis_hash == native.genesis.hash()
+            ) && checkpoint.genesis_hash == native.signed_genesis()?.hash()
                 && checkpoint.network == native.initial_epoch().network_id
                 && checkpoint.chain == native.chain_id()
                 && checkpoint.instance == native.instance()
@@ -344,6 +346,7 @@ impl SumeragiCommitVerifierV1 {
             instance: checkpoint.instance,
             initial: checkpoint.initial.clone(),
             epochs,
+            selections: BTreeMap::new(),
         }
     }
 }

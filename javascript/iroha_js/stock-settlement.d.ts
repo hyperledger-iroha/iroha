@@ -251,6 +251,44 @@ export function verifyNativeStockOpenReceiptV1(input:
   Parameters<typeof verifyNativeStockFinalityV1>[0] & { readonly transactionHashHex: string }
 ): ReturnType<typeof verifyNativeStockFinalityV1>;
 
+/** Process-local verification state. An empty reader or genesis alone cannot authorize a review. */
+export interface StockHistoryReaderV1 {
+  /** Inclusive local witness interval, independent of current replay progress. */
+  readonly firstHeight: string;
+  readonly lastHeight: string;
+  readonly height: string;
+  /** Accept 1–256 contiguous decisions in a bounded frame, never beyond through. */
+  advance(input: { readonly pageBytes: Uint8Array; readonly through: string }): string;
+  review(input: {
+    readonly observationBytes: Uint8Array;
+    readonly sessionId: string;
+  }): ReturnType<typeof verifyNativeStockFinalityV1>;
+  receipt(input: {
+    readonly observationBytes: Uint8Array;
+    readonly sessionId: string;
+    readonly transactionHashHex: string;
+    readonly opening: boolean;
+  }): ReturnType<typeof verifyNativeStockFinalityV1>;
+  /** Isolate speculative reads, including any pending review. */
+  fork(): StockHistoryReaderV1;
+  clearReview(): void;
+}
+
+/** Start at pinned genesis. A supplied position must be reproduced by the verified history. */
+export function createNativeStockHistoryV1(input: {
+  readonly policyBytes: Uint8Array;
+  readonly networkId: NetworkId;
+  readonly networkPrefix: number;
+  readonly previous?: StockPositionV1;
+}): StockHistoryReaderV1;
+
+/** Repack a bounded offline archive. All returned frames still require verification. */
+export function splitNativeStockEvidenceV1(evidenceBytes: Uint8Array, maxDecisions: number): {
+  readonly pages: readonly Uint8Array[];
+  readonly observationBytes: Uint8Array;
+  readonly height: string;
+};
+
 /** Decode a single fee-bound entry instruction. Wallet policy must approve all returned terms. */
 export function inspectStockEntryPayloadV1(
   signable: import("./transaction-codec.js").ValidatedBrowserTransactionSignable,

@@ -7,12 +7,14 @@
 
 mod owned;
 mod plan;
+mod pq;
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 pub use owned::{
     BoundaryCaptureError, FrozenEpochBoundary, capture_continuation, retain_outcome_schedule,
     retain_schedule,
 };
 use plan::{BoundaryInputs, boundary_inputs};
+pub use pq::PqElectionV1;
 
 impl From<String> for Attempt<BoundaryCaptureError> {
     fn from(message: String) -> Self {
@@ -281,6 +283,7 @@ impl<'a> CheckedElectionView<'a> {
     /// the exact consented validator identity and real `PoP`, never future beacon-share readiness.
     pub(super) fn select(
         &self,
+        validator_algorithm: Algorithm,
         network: NetworkId,
         selection_epoch: u64,
         election_seed: [u8; 32],
@@ -305,6 +308,13 @@ impl<'a> CheckedElectionView<'a> {
         let mut selected = SelectedCommittee::empty();
         for seat in self.primary.as_slice() {
             let record = seat.record;
+            // Filter before ranking and truncation. Foreign seats must never displace a
+            // compatible seat or turn an insufficient pool into a mixed committee.
+            if !cfg!(all(test, sumeragi_core_mutation = "HC817"))
+                && record.peer_id.public_key().try_algorithm().ok() != Some(validator_algorithm)
+            {
+                continue;
+            }
             if !self.eligible_record(seat, first, last) {
                 continue;
             }
@@ -446,7 +456,7 @@ fn selection_pop<'a>(
 pub(super) struct BoundaryEntropy {
     pub(super) leader_seed: [u8; 32],
     pub(super) election_seed: [u8; 32],
-    pub(super) beacon: InstalledBeaconEpochBindingV1,
+    pub(super) beacon: BeaconEpochBindingV1,
 }
 
 /// Reverify the unique B−1 threshold pulse against its actual B−2 parent and incumbent session.
@@ -567,7 +577,7 @@ pub(super) fn authenticated_boundary_entropy(
     Ok(BoundaryEntropy {
         leader_seed,
         election_seed,
-        beacon,
+        beacon: BeaconEpochBindingV1::Installed(beacon),
     })
 }
 
@@ -585,7 +595,16 @@ pub fn freeze_boundary(
     height: u64,
     original_budget: &AllocationBudget,
 ) -> Result<Option<FrozenEpochBoundary>, Attempt<BoundaryCaptureError>> {
-    let Some(inputs) = boundary_inputs(world, hashes, current, policy, height, original_budget)?
+    let Some(inputs) = boundary_inputs(
+        world,
+        hashes,
+        current,
+        policy,
+        height,
+        original_budget,
+        world,
+        None,
+    )?
     else {
         return Ok(None);
     };

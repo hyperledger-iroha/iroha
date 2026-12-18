@@ -2205,6 +2205,8 @@
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
+    "crates/iroha_core/src/retail_fee.rs::pub(crate) fn reopen_account(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_direct(address:",
     "crates/iroha_data_model/src/smart_contract.rs::pub fn direct(deployer:",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
@@ -41237,7 +41239,7 @@
    "model": "Iroha.Isi.Runtime.Threshold.finalizeBeacon",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",
-    "crates/iroha_core/src/state.rs::pub fn verify_threshold_key_lifecycle_certificate_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn verify_lifecycle_certificate_with_target_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn threshold_key_lifecycle_frozen_roster_v1(",
     "crates/iroha_core/src/state/validator_committee.rs::pub fn validate_beacon_finalization(",
     "crates/iroha_core/src/state/validator_committee.rs::fn validate_beacon_preparation("
@@ -41314,7 +41316,7 @@
    "model": "Iroha.Isi.Runtime.Threshold.installTle",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",
-    "crates/iroha_core/src/state.rs::pub fn verify_threshold_key_lifecycle_certificate_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn verify_lifecycle_certificate_with_target_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn put_tle_key_session(",
     "crates/iroha_core/src/state.rs::pub(crate) fn activate_tle_key_session(",
     "crates/iroha_core/src/state.rs::pub(crate) fn validate_tle_key_session_roster_binding_v1(",
@@ -41405,7 +41407,7 @@
    "model": "Iroha.Isi.Runtime.Threshold.retireTle",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",
-    "crates/iroha_core/src/state.rs::pub fn verify_threshold_key_lifecycle_certificate_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn verify_lifecycle_certificate_with_target_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn retire_tle_key_session(",
     "crates/iroha_core/src/state.rs::fn tle_key_session_retention_deadline_v1("
    ],

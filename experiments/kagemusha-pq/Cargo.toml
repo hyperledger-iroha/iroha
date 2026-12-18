@@ -7,13 +7,20 @@ license = "Apache-2.0"
 description = "Isolated hash-based recursive monetary proofs for offline wallet experiments"
 [workspace]
 [dependencies]
-plonky2 = { package = "qp-plonky2", version = "=1.6.0", default-features = false, features = ["std", "parallel", "rand", "thread_rng", "chacha"] }
+plonky2 = { package = "qp-plonky2", version = "=1.6.0", default-features = false, features = ["std", "parallel", "formal-export", "rand", "thread_rng", "chacha"] }
 anyhow = "=1.0.104"
 getrandom = "=0.4.2"
 ml-dsa = { version = "=0.1.1", default-features = false, features = ["alloc", "zeroize"] }
 sha2 = "=0.11.1"
+rand = { version = "=0.10.1", default-features = false, features = ["chacha"] }
 rayon = "1.11"
 zeroize = "1.8"
 norito = { path = "../../crates/norito", default-features = false, features = ["base-codec"] }
 [profile.release]
 debug = 0
+
+[dev-dependencies.plonky2]
+package = "qp-plonky2"
+version = "=1.6.0"
+default-features = false
+features = ["gate_testing"]

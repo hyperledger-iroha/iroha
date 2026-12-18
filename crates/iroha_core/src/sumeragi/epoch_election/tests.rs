@@ -1,4 +1,4 @@
-//! Actual BLS candidate-pool, exact XOR reserve and threshold-pulse source regressions.
+//! Actual BLS and ML-DSA candidate-pool, exact XOR reserve and threshold-pulse source regressions.
 
 use super::*;
 use crate::{beacon::signed_pulses_fixture_for_roster_and_anchors, state::World};
@@ -22,6 +22,8 @@ use iroha_model_base::metadata::Metadata;
 use iroha_primitives::numeric::NumericSpec;
 use std::{collections::BTreeMap, num::NonZeroU64};
 
+mod pq_opening;
+
 fn keys(count: usize) -> Vec<KeyPair> {
     let mut keys = (1..=count)
         .map(|index| {
@@ -39,8 +41,12 @@ fn keys(count: usize) -> Vec<KeyPair> {
 // execution/finality. Every reserve, asset, real key and proof is independently checked by the
 // same production source reader. Boundary rollback/publication is exercised by its owner tests.
 fn custody_pool(count: usize) -> (World, ValidatorElectionPolicyV1, Vec<KeyPair>, AssetId) {
-    let mut world = World::new();
-    let keys = keys(count);
+    custody_pool_with_keys(keys(count))
+}
+
+fn custody_pool_with_keys(
+    keys: Vec<KeyPair>,
+) -> (World, ValidatorElectionPolicyV1, Vec<KeyPair>, AssetId) {
     let parameters = SumeragiNposParameters {
         min_self_bond: Quantity::from(10_u64),
         min_nomination_bond: Quantity::one(),
@@ -49,6 +55,16 @@ fn custody_pool(count: usize) -> (World, ValidatorElectionPolicyV1, Vec<KeyPair>
         slashing_delay_blocks: 1,
         ..SumeragiNposParameters::default()
     };
+    custody_pool_with_policy(keys, parameters, 10)
+}
+
+fn custody_pool_with_policy(
+    keys: Vec<KeyPair>,
+    parameters: SumeragiNposParameters,
+    bond: u64,
+) -> (World, ValidatorElectionPolicyV1, Vec<KeyPair>, AssetId) {
+    let mut world = World::new();
+    let count = keys.len();
     let policy = ValidatorElectionPolicyV1::from_npos_parameters(&parameters).unwrap();
     {
         let mut entry = crate::state::parameter_cell_block_for_testing(&world)
@@ -86,8 +102,8 @@ fn custody_pool(count: usize) -> (World, ValidatorElectionPolicyV1, Vec<KeyPair>
                 validator: owner.clone(),
                 peer_id: peer.clone(),
                 stake_account: owner.clone(),
-                total_stake: Quantity::from(10_u64),
-                self_stake: Quantity::from(10_u64),
+                total_stake: Quantity::from(bond),
+                self_stake: Quantity::from(bond),
                 metadata: Metadata::default(),
                 status: PublicLaneValidatorStatus::Active,
                 activation_height: 1,
@@ -101,21 +117,21 @@ fn custody_pool(count: usize) -> (World, ValidatorElectionPolicyV1, Vec<KeyPair>
                 lane_id: LaneId::SINGLE,
                 validator: owner.clone(),
                 staker: owner,
-                bonded: Quantity::from(10_u64),
+                bonded: Quantity::from(bond),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),
             },
         );
         world
             .public_lane_stake_custody
-            .insert(key, (asset.clone(), Quantity::from(10_u64)));
+            .insert(key, (asset.clone(), Quantity::from(bond)));
         let id = ConsensusKeyId::new(ConsensusKeyRole::Validator, format!("candidate-{index}"));
         world.consensus_keys.insert(
             id.clone(),
             ConsensusKeyRecord {
                 id,
                 public_key: pair.public_key().clone(),
-                pop: Some(iroha_crypto::bls_normal_pop_prove(pair.private_key()).unwrap()),
+                pop: Some(iroha_crypto::consensus_pop_prove(pair.private_key()).unwrap()),
                 activation_height: 1,
                 expiry_height: None,
                 replaces: None,
@@ -123,7 +139,7 @@ fn custody_pool(count: usize) -> (World, ValidatorElectionPolicyV1, Vec<KeyPair>
             },
         );
     }
-    let backing = Quantity::from(count as u64 * 10);
+    let backing = Quantity::from(count as u64 * bond);
     world
         .public_lane_stake_reserves
         .insert(asset.clone(), backing.clone());
@@ -145,7 +161,9 @@ fn genuine_candidate_pools_choose_largest_equal_vote_committee() {
         let view = world.view();
         let budget = AllocationBudget::new(1 << 20);
         let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
-        let picked = source.select(network(), 1, [7; 32], 21, 30).unwrap();
+        let picked = source
+            .select(Algorithm::BlsNormal, network(), 1, [7; 32], 21, 30)
+            .unwrap();
         let actual = picked
             .seats()
             .map(|seat| seat.record.peer_id.clone())
@@ -171,6 +189,79 @@ fn genuine_candidate_pools_choose_largest_equal_vote_committee() {
         expected_peers.sort();
         assert_eq!(actual, expected_peers);
         assert!(budget.reserved_bytes() > 0);
+        drop(source);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn pending_voting_order_matches_only_its_exact_preparation() {
+    use crate::state::validator_committee::check_voting_order;
+    use iroha_data_model::sumeragi::epoch::{VOTING_UPGRADE_VERSION, ValidatorVotingUpgradeV1};
+    let order = ValidatorVotingUpgradeV1 {
+        network_id: network(),
+        selection_epoch: 5,
+        source: Algorithm::BlsNormal,
+        target: Algorithm::MlDsa,
+    };
+    let other = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"foreign")));
+    let upgrade = VOTING_UPGRADE_VERSION;
+    assert!(check_voting_order(None, network(), 5, upgrade).is_err());
+    assert!(check_voting_order(Some(order), other, 5, upgrade).is_err());
+    assert!(check_voting_order(Some(order), network(), 5, 1).is_err());
+    assert!(check_voting_order(Some(order), network(), 6, upgrade).is_err());
+    check_voting_order(Some(order), network(), 5, upgrade).unwrap();
+    for epoch in [4, 6] {
+        check_voting_order(Some(order), network(), epoch, 1).unwrap();
+    }
+    check_voting_order(None, network(), 5, 1).unwrap();
+}
+
+#[test]
+fn election_ranks_only_the_incumbent_suite_before_committee_sizing() {
+    for (pq_count, eligible_count) in [(3_u8, 0), (4, 4), (8, 7)] {
+        let mut candidates = keys(4);
+        candidates.extend(
+            (1..=pq_count)
+                .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap()),
+        );
+        let (world, policy, candidates, _) = custody_pool_with_keys(candidates);
+        let view = world.view();
+        let budget = AllocationBudget::new(1 << 20);
+        let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
+        for (suite, count) in [
+            (Algorithm::MlDsa, eligible_count),
+            (Algorithm::BlsNormal, 4),
+        ] {
+            let mut expected = candidates
+                .iter()
+                .filter(|key| key.public_key().algorithm() == suite)
+                .map(|key| {
+                    let peer = PeerId::new(key.public_key().clone());
+                    (
+                        validator_seat_rank(network(), 1, 3, [7; 32], &peer).unwrap(),
+                        peer,
+                    )
+                })
+                .collect::<Vec<_>>();
+            expected.sort();
+            let mut peers = expected
+                .into_iter()
+                .take(count)
+                .map(|(_, peer)| peer)
+                .collect::<Vec<_>>();
+            peers.sort();
+            let picked = source.select(suite, network(), 1, [7; 32], 21, 30).unwrap();
+            let actual = picked
+                .seats()
+                .map(|seat| &seat.record.peer_id)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                peers.iter().collect::<Vec<_>>(),
+                "only incumbent-suite candidates count toward committee sizing"
+            );
+        }
         drop(source);
         assert_eq!(budget.reserved_bytes(), 0);
     }
@@ -219,7 +310,7 @@ fn frozen_floors_and_exit_obligations_do_not_follow_mutable_configuration() {
     );
     assert_eq!(
         source
-            .select(network(), 1, [7; 32], 21, 30)
+            .select(Algorithm::BlsNormal, network(), 1, [7; 32], 21, 30)
             .unwrap()
             .seats()
             .len(),
@@ -251,7 +342,9 @@ fn source_rejects_false_backing_bad_pops_and_unfunded_reference_index() {
     let view = world.view();
     let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
     assert!(
-        source.select(network(), 1, [7; 32], 21, 30).is_err(),
+        source
+            .select(Algorithm::BlsNormal, network(), 1, [7; 32], 21, 30)
+            .is_err(),
         "corrupt proof must not silently reroll selection"
     );
 }
@@ -392,8 +485,11 @@ fn fresh_entropy_requires_actual_threshold_pulse_and_exact_prestate_parent() {
     let (mut world, current, hashes) = pulse_fixture();
     let verified = authenticated_boundary_entropy(&world.view(), &hashes, &current, 10).unwrap();
     assert_ne!(verified.leader_seed, verified.election_seed);
+    let BeaconEpochBindingV1::Installed(binding) = verified.beacon else {
+        panic!("missing threshold binding");
+    };
     assert_eq!(
-        Some(verified.beacon.session_id),
+        Some(binding.session_id),
         world.view().active_global_beacon_key_session()
     );
     assert!(authenticated_boundary_entropy(&world.view(), &hashes[..8], &current, 10).is_err());

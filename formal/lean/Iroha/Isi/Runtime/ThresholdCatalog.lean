@@ -149,7 +149,7 @@ theorem retireTle_disjoint {c a cert} {w w' : World State} (d : Disjoint w.fam.i
 
 isi "iroha.consensus.threshold-key-lifecycle.apply.v1" / "FinalizeGlobalBeaconKey" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",
-    "crates/iroha_core/src/state.rs::pub fn verify_threshold_key_lifecycle_certificate_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn verify_lifecycle_certificate_with_target_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn threshold_key_lifecycle_frozen_roster_v1(",
     "crates/iroha_core/src/state/validator_committee.rs::pub fn validate_beacon_finalization(",
     "crates/iroha_core/src/state/validator_committee.rs::fn validate_beacon_preparation("]
@@ -161,7 +161,7 @@ isi "iroha.consensus.threshold-key-lifecycle.apply.v1" / "FinalizeGlobalBeaconKe
 
 isi "iroha.consensus.threshold-key-lifecycle.apply.v1" / "InstallParliamentTleKey" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",
-    "crates/iroha_core/src/state.rs::pub fn verify_threshold_key_lifecycle_certificate_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn verify_lifecycle_certificate_with_target_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn put_tle_key_session(",
     "crates/iroha_core/src/state.rs::pub(crate) fn activate_tle_key_session(",
     "crates/iroha_core/src/state.rs::pub(crate) fn validate_tle_key_session_roster_binding_v1(",
@@ -174,7 +174,7 @@ isi "iroha.consensus.threshold-key-lifecycle.apply.v1" / "InstallParliamentTleKe
 
 isi "iroha.consensus.threshold-key-lifecycle.apply.v1" / "RetireParliamentTleKey" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",
-    "crates/iroha_core/src/state.rs::pub fn verify_threshold_key_lifecycle_certificate_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn verify_lifecycle_certificate_with_target_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn retire_tle_key_session(",
     "crates/iroha_core/src/state.rs::fn tle_key_session_retention_deadline_v1("]
   model := retireTle

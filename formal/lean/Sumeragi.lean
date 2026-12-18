@@ -19,6 +19,7 @@ import Sumeragi.VoteOrigin
 import Sumeragi.VoteReplay
 import Sumeragi.Finality
 import Sumeragi.Pacemaker
+import Sumeragi.PqBeacon
 import Sumeragi.QuorumArithmetic
 import Sumeragi.PacemakerRefinement
 import Sumeragi.SigningRefinement

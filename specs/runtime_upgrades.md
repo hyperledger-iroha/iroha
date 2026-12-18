@@ -940,6 +940,59 @@ the activation notice. A change set becomes eligible only when both the block fl
 The type's defaults are the production values of the design (3,600 blocks; 14 days to activate,
 30 days to disable; a 24-hour cushion); a network commits its own values explicitly.
 
+## Founding a Global root with scheduled keyed State
+
+A **new** Global root may explicitly authorize the baseline-to-adoption-kernel and
+adoption-kernel-to-keyed-State changes in its original signed genesis. The founding key
+must be a single ML-DSA key distinct from all four fixed ML-DSA validators in the signed
+permissioned schedule. The ordinary crypto admission policy must allow ML-DSA. This choice
+does not grant the founding key a continuing role or change an existing network.
+
+Choose two increasing heights with room for the signed notice, committee support and real
+block production. The first must be at least 3 and the second below `u64::MAX`. Use distinct
+nonzero 32-byte digests of the release qualification evidence for kernel adoption and schema
+cutover. Include the following parameters once, in order, before signing with the genesis key.
+Here `builder` is an `iroha_genesis::GenesisBuilder` with its ordinary policies and topology.
+
+```rust
+use iroha_core::runtime::keyed_state::genesis_recipe;
+use iroha_data_model::parameter::{Parameter, RuntimeUpgradePolicyV1};
+
+let (recipe, expected_schema) = genesis_recipe(
+    [kernel_height, cutover_height],
+    [kernel_qualification, cutover_qualification],
+)?;
+let notice = RuntimeUpgradePolicyV1::default().to_custom_parameter()?;
+let builder = builder
+    .append_parameter(Parameter::Custom(notice))
+    .append_parameter(Parameter::Custom(recipe));
+```
+
+The canonical `runtime_upgrade_to_keyed_v1` JSON pins the baseline, both successors, both
+heights, both qualifications and the expected keyed schema. The final network identity hashes
+this signed input, so Core reconstructs the actual network-bound change sets during authenticated
+genesis execution. A later parameter write has no scheduling effect. Each change passes ordinary
+notice and provenance admission with an empty endorsement set. A genesis that includes a
+provenance policy must use a later endorsed proposal instead, since signatures over the eventual
+network-bound change IDs cannot be supplied inside genesis.
+
+Height one keeps the baseline and records both schedules with **zero** attestations. Check both
+IDs and their selections on `GET /v1/runtime/upgrades`. Before each effective height, obtain the
+signed instruction from each validator using `POST /v1/runtime/upgrades/attest/{id}` and submit it
+in a normal transaction through the universal lane with its Parliament governance module.
+The validator checks release support for the projected successor before signing. All four
+signatures and elapsed committed notice remain mandatory. A missed step lapses and the cutover
+cannot skip a missing predecessor. Verify both activation records and compare the active schema
+digest with `expected_schema` before relying on keyed State receipts.
+
+The [Parliament proof guide](../formal/lean/README.md#sora-parliament-and-governed-runtime-upgrades)
+describes the modeled validator support, notice, activation and lapse rules for scheduled rows.
+Its authorization proofs cover specific Parliament, bootstrap and child-root paths. They do
+not establish the authority of this new signed-genesis recipe, the binding of its transaction
+coordinates, or the derivation of its two schedules. The [genesis tests](../crates/iroha_core/src/block/genesis_keyed_state/tests.rs)
+and [recipe tests](../crates/iroha_core/src/runtime/keyed_state/genesis/tests.rs) exercise those
+boundaries in Rust.
+
 ## Provenance policy
 
 `runtime_provenance_policy_v1` is a custom parameter holding canonical JSON of

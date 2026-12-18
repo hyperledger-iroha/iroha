@@ -238,6 +238,86 @@ impl Signature {
     }
 }
 
+/// ML-DSA-65 signing refusal with the caller's original allocation retained.
+#[cfg(feature = "pqc")]
+#[derive(Debug, thiserror::Error)]
+pub enum PrepaidMlDsaSignatureError {
+    /// Only the ML-DSA-65 identity suite is supported by this producer.
+    #[error("prepaid ML-DSA-65 signing requires an ML-DSA-65 private key")]
+    Algorithm,
+    /// The caller supplied a nonempty buffer or a different capacity.
+    #[error(
+        "prepaid ML-DSA-65 output geometry is invalid: expected {expected}, capacity {capacity}, initialized {initialized}"
+    )]
+    OutputGeometry {
+        /// Required detached signature width.
+        expected: usize,
+        /// Caller-provided capacity.
+        capacity: usize,
+        /// Original initialized prefix length.
+        initialized: usize,
+    },
+    /// The original key validation, entropy or signing failure.
+    #[error(transparent)]
+    Signing(#[from] soranet_pq::MlDsaError),
+}
+
+#[cfg(feature = "pqc")]
+impl Signature {
+    /// Produce the same empty-context ML-DSA-65 identity signature as
+    /// [`Self::try_new`] directly in an empty, exact-size prepaid output.
+    /// Signing uses fresh hedged entropy and stack scratch. The returned
+    /// signature owns the supplied allocation and its original charge.
+    ///
+    /// # Errors
+    /// Returns the original output on failure. Algorithm, output geometry and
+    /// key validation failures precede entropy acquisition.
+    pub fn try_new_mldsa_prepaid(
+        private_key: &crate::PrivateKey,
+        payload: &[u8],
+        output: ChargedBuffer<u8>,
+    ) -> Result<ChargedSignature, (ChargedBuffer<u8>, PrepaidMlDsaSignatureError)> {
+        Self::try_new_mldsa_prepaid_with_rng(private_key, payload, output, &mut rand::rngs::SysRng)
+    }
+
+    fn try_new_mldsa_prepaid_with_rng<R: rand_core::TryCryptoRng + ?Sized>(
+        private_key: &crate::PrivateKey,
+        payload: &[u8],
+        mut output: ChargedBuffer<u8>,
+        rng: &mut R,
+    ) -> Result<ChargedSignature, (ChargedBuffer<u8>, PrepaidMlDsaSignatureError)> {
+        use crate::{
+            ML_DSA_65_SIGNATURE_BYTES, MlDsaSecretKey, PrivateKeyInner, secrecy::ExposeSecret,
+        };
+        let PrivateKeyInner::MlDsa(MlDsaSecretKey::Dsa65(key)) = private_key.0.expose_secret()
+        else {
+            return Err((output, PrepaidMlDsaSignatureError::Algorithm));
+        };
+        if output.capacity() != ML_DSA_65_SIGNATURE_BYTES || !output.as_slice().is_empty() {
+            let error = PrepaidMlDsaSignatureError::OutputGeometry {
+                expected: ML_DSA_65_SIGNATURE_BYTES,
+                capacity: output.capacity(),
+                initialized: output.as_slice().len(),
+            };
+            return Err((output, error));
+        }
+        output
+            .append(&[0; ML_DSA_65_SIGNATURE_BYTES])
+            .expect("preflight admitted the exact ML-DSA-65 output");
+        let bytes = output
+            .as_mut_slice()
+            .try_into()
+            .expect("the admitted ML-DSA-65 output is fully initialized");
+        if let Err(error) =
+            soranet_pq::sign_mldsa65_from_rng_into(&key.secret, &[], payload, rng, bytes)
+        {
+            output.truncate(0);
+            return Err((output, PrepaidMlDsaSignatureError::Signing(error)));
+        }
+        Ok(Self::bind_payload_allocation(output))
+    }
+}
+
 #[cfg(test)]
 #[path = "allocation/prepaid_tests.rs"]
 mod prepaid_tests;

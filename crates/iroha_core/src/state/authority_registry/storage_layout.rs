@@ -26,6 +26,15 @@ mod structure;
 
 const HEADER: &str = "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n";
 
+// Bind the comparison to the exact pre-PQ local capture (f6b3044dd2). A new genesis does
+// not grant permission to replace this file or to reuse a predecessor network's State.
+const PINNED_SHA256: &str = "a01267bdf1843c74069247ebc13b4c78d7d05b51ab34949c988b2f3b7d183168";
+const FRESH_GENESIS_DELTA: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../specs/runtime_pq_genesis_storage_layouts.tsv"
+));
+const DELTA_HEADER: &str = "# Fresh genesis only. No authority to migrate or reuse retained State.\n# namespace\tposition\tbaseline_sha256\tfresh_genesis_sha256\tchanged_rust_types\n";
+
 /// A type whose structure changed after the current local capture of `PINNED`.
 struct ChangedSincePin {
     /// The Rust path of the type, for messages.
@@ -35,12 +44,39 @@ struct ChangedSincePin {
     reached_by: fn(&iroha_schema::MetaMap) -> bool,
 }
 
-/// The types whose structure changed after `PINNED` was captured, each with the commits that
-/// changed it. Every pinned row that reaches none of them must print unchanged, which is what
-/// shows that `print_baseline_storage_layouts` reproduces the pinned rows. Listing a type here does
-/// not accept its drift: `baseline_storage_layouts_stay_frozen` still refuses it. A commit that
-/// changes a baseline layout adds its type here; a re-pin of `PINNED` empties the list.
-const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[];
+/// Attribution only. Each changed position must independently match both exact hashes
+/// and all reachable changed Rust types in the fresh-genesis evidence.
+const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
+    ChangedSincePin {
+        // Signed replay prefix added in f75448594b.
+        name: "iroha_data_model::game::SignedGameCheckpointV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::game::SignedGameCheckpointV1,
+        >,
+    },
+    ChangedSincePin {
+        // The genesis-selected PqV1 variant reaches every stored epoch authorization.
+        name: "iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1,
+        >,
+    },
+    ChangedSincePin {
+        // The transition additionally stores the target seats' PQ readiness proofs.
+        name: "iroha_data_model::nexus::ValidatorCommitteeTransitionV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::ValidatorCommitteeTransitionV1,
+        >,
+    },
+];
+
+fn changed_types(structure: &iroha_schema::MetaMap) -> Vec<&'static str> {
+    CHANGED_SINCE_PIN
+        .iter()
+        .filter(|changed| (changed.reached_by)(structure))
+        .map(|changed| changed.name)
+        .collect()
+}
 
 fn semantic_structure(identity: &str) -> iroha_schema::MetaMap {
     use super::world::{
@@ -158,32 +194,41 @@ fn reached_types(structure: &iroha_schema::MetaMap) -> BTreeSet<&str> {
 
 #[test]
 fn baseline_storage_layouts_stay_frozen() {
-    let expected =
+    use sha2::{Digest, Sha256};
+
+    let pinned =
         std::fs::read_to_string(PINNED).expect("baseline storage structural evidence fixture");
-    let actual = baseline_storage_layouts();
-    let expected_rows: BTreeMap<_, _> = expected
+    assert_eq!(
+        hex::encode(Sha256::digest(pinned.as_bytes())),
+        PINNED_SHA256,
+        "preserve the original baseline capture"
+    );
+    let mut positions = pinned
+        .strip_prefix(HEADER)
+        .expect("original baseline header")
         .lines()
-        .filter(|line| !line.starts_with('#'))
-        .map(|line| {
-            let mut columns = line.splitn(3, '\t');
-            (
-                (columns.next().unwrap(), columns.next().unwrap()),
-                columns.next().unwrap(),
+        .map(|line| line.rsplit_once('\t').expect("pinned row and digest"));
+    let mut delta = String::from(DELTA_HEADER);
+    for ((namespace, position), (codec, structure)) in baseline_storage_rows() {
+        let (label, old) = positions.next().expect("unexpected new storage position");
+        assert_eq!(label, format!("{namespace}\t{position}\t{codec}"));
+        let changes = changed_types(&structure);
+        let new = structure::digest(structure);
+        if old != new {
+            assert_eq!(position, "value", "unexpected key change at {namespace}");
+            assert!(!changes.is_empty(), "unattributed drift at {namespace}");
+            writeln!(
+                delta,
+                "{namespace}\t{position}\t{old}\t{new}\t{}",
+                changes.join(",")
             )
-        })
-        .collect();
-    let changed: Vec<_> = actual
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| {
-            let mut columns = line.splitn(3, '\t');
-            let key = (columns.next().unwrap(), columns.next().unwrap());
-            (expected_rows.get(&key).copied() != columns.next()).then_some(key)
-        })
-        .collect();
-    assert!(
-        actual == expected,
-        "baseline storage layout drift at {changed:?}; preserve its existing codec or publish a governed storage successor and migration. This fixture is independent of frozen descriptor IDs and must not be regenerated to conceal drift"
+            .unwrap();
+        }
+    }
+    assert!(positions.next().is_none(), "missing baseline position");
+    assert_eq!(
+        delta, FRESH_GENESIS_DELTA,
+        "unreviewed storage layout drift. A retained network must preserve its codec or use a governed storage successor and migration"
     );
 }
 
@@ -208,7 +253,7 @@ fn every_canonical_world_schema_has_closed_structural_evidence() {
 }
 
 #[test]
-#[ignore = "prints the layout table that specs/runtime_baseline_storage_layouts.tsv pins"]
+#[ignore = "prints current layouts for comparison with the original capture"]
 fn print_baseline_storage_layouts() {
     print!("{}", baseline_storage_layouts());
 }
@@ -249,11 +294,7 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
     let mut unchanged = 0;
     let mut reached_changes = BTreeSet::<&str>::new();
     for ((namespace, position), (codec, structure)) in rows {
-        let changes: Vec<&str> = CHANGED_SINCE_PIN
-            .iter()
-            .filter(|changed| (changed.reached_by)(&structure))
-            .map(|changed| changed.name)
-            .collect();
+        let changes = changed_types(&structure);
         if changes.is_empty() {
             let digest = structure::digest(structure);
             assert_eq!(

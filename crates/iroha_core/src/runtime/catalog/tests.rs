@@ -69,6 +69,38 @@ fn baseline_host_profile_is_the_frozen_engine_descriptor() {
     );
 }
 
+#[test]
+fn baseline_parameter_identity_is_independent_of_current_validator_key_defaults() {
+    use iroha_crypto::Algorithm;
+    use iroha_data_model::parameter::system::Parameters;
+
+    let catalog = release_catalog().expect("release catalog");
+    let initial = catalog
+        .baseline_definitions
+        .iter()
+        .find_map(|id| match &catalog.definitions[id] {
+            DefinitionDescriptorV1::Parameter(parameter)
+                if parameter.name == "iroha.parameters.v1" =>
+            {
+                Some(&parameter.initial)
+            }
+            _ => None,
+        })
+        .expect("foundation parameter definition");
+    let frozen: Parameters = norito::decode_canonical(initial).expect("canonical parameters");
+    assert_eq!(
+        frozen.sumeragi.key_allowed_algorithms,
+        [Algorithm::BlsNormal]
+    );
+    let current = Parameters::default();
+    assert!(
+        current
+            .sumeragi
+            .key_allowed_algorithms
+            .contains(&Algorithm::MlDsa)
+    );
+}
+
 /// The baseline's identities and names in kind, name and identity order, as pinned. Additions
 /// after the baseline are not pinned here: they change with each release until activated.
 fn inventory(catalog: &ReleaseCatalog) -> String {

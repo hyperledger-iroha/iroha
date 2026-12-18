@@ -58,6 +58,11 @@ pub(super) fn write_lifecycle(out_dir: &Path, request: &Request<'_>) -> Result<(
     } else {
         "`kagami docker --config-dir .` renders Docker Compose from this bundle. Every container mounts its validator's `nodes/peerN`."
     };
+    let beacon_note = if request.opts.consensus_mode == SumeragiConsensusMode::Npos {
+        "NPoS epoch selection requires a threshold BLS beacon even with ML-DSA-65 validator identities. Provision the beacon before the first pulse slot. This network is ineligible for post-quantum Stock settlement.\n\n"
+    } else {
+        ""
+    };
     let readme = format!(
         concat!(
             "# Kagami localnet\n\n",
@@ -76,7 +81,7 @@ pub(super) fn write_lifecycle(out_dir: &Path, request: &Request<'_>) -> Result<(
             "`{nodes}/peerN` as `data_dir`: the validator, SoraNet transport and streaming keys ",
             "are the owner-only files of `{nodes}/peerN/secrets/` and all node state lives ",
             "under `{nodes}/peerN/state/`. Logs go to `peerN.log`.\n\n",
-            "## Run\n\n",
+            "{beacon_note}## Run\n\n",
             "```bash\n",
             "cd {out_dir}\n",
             "bash ./start.sh\n",
@@ -87,6 +92,7 @@ pub(super) fn write_lifecycle(out_dir: &Path, request: &Request<'_>) -> Result<(
             "the `iroha3d` binary. {launch_note}\n",
         ),
         launch_note = launch_note,
+        beacon_note = beacon_note,
         peers = peers,
         consensus = consensus_mode_label(request.opts.consensus_mode),
         validator_algorithm = request.validator_algorithm,

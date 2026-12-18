@@ -117,7 +117,7 @@ pub mod isi {
                 GovernanceEvent, GovernanceParliamentAttemptCreated,
                 GovernanceParliamentLifecycleTransitionApplied, GovernanceSlashReason,
             },
-            prelude::{AccountEvent, AccountPermissionChanged, TriggerEvent},
+            prelude::{AccountCreated, AccountEvent, AccountPermissionChanged, TriggerEvent},
             smart_contract::{
                 ContractCodeRegistered, ContractCodeRemoved, ContractEmergencyHoldPlaced,
                 ContractEmergencyHoldRetrospectiveCompleted, ContractInstanceActivated,
@@ -5852,9 +5852,17 @@ pub mod isi {
                 .insert(contract_address.clone(), binding);
             subject
         };
-        if state_transaction.world.account(&contract_subject).is_err() {
-            Register::account(Account::new(contract_subject.clone()))
-                .execute(authority, state_transaction)?;
+        // Both binding paths verified address.subject_id() above. Only the
+        // lifecycle can create this controllerless protocol account after genesis.
+        if crate::smartcontracts::isi::helpers::ensure_custody_account(
+            &contract_subject,
+            state_transaction,
+        )? {
+            let account = Account::new(contract_subject.clone()).build(authority);
+            crate::retail_fee::reopen_account(state_transaction, &contract_subject)?;
+            state_transaction
+                .world
+                .emit_events(Some(AccountEvent::Created(AccountCreated::new(account))));
         }
         match state_transaction
             .world
@@ -11359,11 +11367,17 @@ pub mod isi {
                         "threshold-key lifecycle certificate authentication failed",
                     )
                 })?;
-            crate::state::verify_threshold_key_lifecycle_certificate_v1(
+            let upgrade = crate::state::FrozenLifecycleTarget::from_world(
+                &state_transaction.world,
+                current_height,
+                &certificate,
+            );
+            crate::state::verify_lifecycle_certificate_with_target_v1(
                 &certificate,
                 &state_transaction.network_id,
                 current_height,
                 &ordered_roster,
+                upgrade,
             )
             .map_err(|_| {
                 threshold_key_lifecycle_error_v1(

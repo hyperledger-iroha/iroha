@@ -8,6 +8,8 @@ mod borrowed_payload;
 mod encoding;
 #[cfg(feature = "bls")]
 pub use allocation::PrepaidBlsSignatureError;
+#[cfg(feature = "pqc")]
+pub use allocation::PrepaidMlDsaSignatureError;
 pub use allocation::{ChargedSignature, SignatureAllocationError};
 #[cfg(feature = "bls")]
 pub use bls::BlsSigningError;

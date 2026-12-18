@@ -2,7 +2,7 @@ import Foundation
 
 /// Typed consumer views of the first-release validator and staking Norito records.
 public enum ValidatorStakingNoritoV1 {
-    /// Immutable ordered BLS validator generation, independent of scheduling epochs.
+    /// Immutable, ordered single-suite validator generation, independent of scheduling epochs.
     public struct ValidatorGeneration: Sendable {
         private let record: Record
         public let networkID: NetworkId
@@ -15,8 +15,10 @@ public enum ValidatorStakingNoritoV1 {
             networkID = try NetworkId(bytes: record.fixed(0, count: 32))
             generation = try record.u64(1)
             validators = try record.vector(2, limit: 31, PeerID.init(noritoPayload:))
-            guard validators.count >= 4, (validators.count - 1) % 3 == 0,
-                  validators.allSatisfy({ $0.algorithm == .blsNormal }) else {
+            guard let suite = validators.first?.algorithm,
+                  suite == .blsNormal || suite == .mlDsa,
+                  validators.count >= 4, (validators.count - 1) % 3 == 0,
+                  validators.allSatisfy({ $0.algorithm == suite }) else {
                 throw CanonicalNoritoDecodingError.invalidField("invalid validator-generation roster")
             }
             for index in 1..<validators.count {
@@ -45,6 +47,18 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
+    /// Signed beacon policy. Only the installed threshold suite carries a transcript.
+    public enum BeaconBinding: Sendable {
+        case bootstrap
+        case installed(InstalledBeacon)
+        case pqV1
+
+        fileprivate var isPQ: Bool {
+            if case .pqV1 = self { return true }
+            return false
+        }
+    }
+
     /// One certified scheduling epoch under an explicit signing generation.
     public struct EpochAuthorization: Sendable {
         public enum Decision: UInt32, Sendable {
@@ -62,7 +76,7 @@ public enum ValidatorStakingNoritoV1 {
         public let lastHeight: UInt64
         public let authorityGeneration: UInt64
         public let authorityID: Data
-        public let beacon: InstalledBeacon?
+        public let beacon: BeaconBinding
         public let previousAuthorizationID: Data
         public let transitionID: Data
         public let decision: Decision
@@ -83,9 +97,14 @@ public enum ValidatorStakingNoritoV1 {
                 guard record.field(7).count == 4 else {
                     throw CanonicalNoritoDecodingError.invalidField("bootstrap beacon must be a unit variant")
                 }
-                beacon = nil
+                beacon = .bootstrap
             case 1:
-                beacon = try InstalledBeacon(noritoPayload: binding.value)
+                beacon = .installed(try InstalledBeacon(noritoPayload: binding.value))
+            case 2:
+                guard record.field(7).count == 4 else {
+                    throw CanonicalNoritoDecodingError.invalidField("PQ beacon must be a unit variant")
+                }
+                beacon = .pqV1
             default:
                 throw CanonicalNoritoDecodingError.invalidField("unknown beacon epoch binding")
             }
@@ -94,8 +113,18 @@ public enum ValidatorStakingNoritoV1 {
             let disposition = try record.variant(10)
             guard record.field(10).count == 4,
                   let decision = Decision(rawValue: disposition.tag),
-                  version == 1, firstHeight > 0, lastHeight >= firstHeight else {
+                  firstHeight > 0, lastHeight >= firstHeight else {
                 throw CanonicalNoritoDecodingError.invalidField("invalid epoch authorization")
+            }
+            if version != 1 {
+                guard version == 2, epoch >= 3, decision == .activate, case .installed = beacon else {
+                    throw CanonicalNoritoDecodingError.invalidField("invalid voting upgrade")
+                }
+            }
+            switch beacon {
+            case .bootstrap where decision != .genesis, .installed where decision == .genesis:
+                throw CanonicalNoritoDecodingError.invalidField("incompatible beacon decision")
+            default: break
             }
             self.decision = decision
         }
@@ -326,11 +355,12 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
-    /// Original BLS identity and possession proof. Decoding checks shape, not the pairing.
+    /// Original voting key and possession proof. The native verifier authenticates these bytes.
     public struct CommitteeMember: Sendable {
         private let record: Record
         public let validator: Data
-        public let blsPublicKey: Data
+        public let algorithm: SigningAlgorithm
+        public let publicKey: Data
         public let proofOfPossession: Data
 
         public init(noritoPayload: Data) throws {
@@ -339,17 +369,20 @@ public enum ValidatorStakingNoritoV1 {
             validator = record.field(0)
             // PeerId wraps PublicKey's sequence of algorithm byte followed by compressed key.
             let peer = try Record(validator, fields: 1)
-            let key: [UInt8] = try peer.vector(0, limit: 49) { field in
+            let key: [UInt8] = try peer.vector(0, limit: 1_953) { field in
                 guard field.count == 1 else {
                     throw CanonicalNoritoDecodingError.invalidField("non-canonical public-key byte")
                 }
                 return field.first!
             }
             proofOfPossession = try Record.byteVector(record.field(1))
-            guard key.count == 49, key.first == 2, proofOfPossession.count == 96 else {
-                throw CanonicalNoritoDecodingError.invalidField("committee member requires BLS-normal key and possession proof")
+            switch (key.first, key.count, proofOfPossession.count) {
+            case (2, 49, 96): algorithm = .blsNormal
+            case (4, 1_953, 3_309): algorithm = .mlDsa
+            default:
+                throw CanonicalNoritoDecodingError.invalidField("unsupported committee key or possession proof")
             }
-            blsPublicKey = Data(key.dropFirst())
+            publicKey = Data(key.dropFirst())
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -392,7 +425,8 @@ public enum ValidatorStakingNoritoV1 {
             let preparingFirst = selectionHeight.addingReportingOverflow(1)
             let distance = lastHeight.subtractingReportingOverflow(firstHeight)
             let length = distance.partialValue.addingReportingOverflow(1)
-            guard version == 1, record.field(1).contains(where: { $0 != 0 }),
+            let upgrade = version == 2 && selectionEpoch > 0 && committee.first?.algorithm == .mlDsa
+            guard version == 1 || upgrade, record.field(1).contains(where: { $0 != 0 }),
                   selectionAnchor.contains(where: { $0 != 0 }), selectionHeight > 0,
                   authorityGeneration > 0, !target.overflow, targetEpoch == target.partialValue,
                   !preparingFirst.overflow, firstHeight > preparingFirst.partialValue,
@@ -404,7 +438,8 @@ public enum ValidatorStakingNoritoV1 {
                 throw CanonicalNoritoDecodingError.invalidField("invalid frozen committee preparation")
             }
             for index in 1..<committee.count {
-                guard committee[index - 1].blsPublicKey.lexicographicallyPrecedes(committee[index].blsPublicKey) else {
+                guard committee[index].algorithm == committee[0].algorithm,
+                      committee[index - 1].publicKey.lexicographicallyPrecedes(committee[index].publicKey) else {
                     throw CanonicalNoritoDecodingError.invalidField("committee keys must be strictly ordered and unique")
                 }
             }
@@ -443,21 +478,77 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
+    /// ML-DSA-65 readiness envelope. Only the native verifier authenticates its signature.
+    public struct PqSeatReadiness: Sendable {
+        private let record: Record
+        public let validatorIndex: UInt32
+        public let signature: Data
+
+        public init(noritoPayload: Data) throws {
+            let record = try Record(noritoPayload, fields: 2)
+            self.record = record
+            validatorIndex = try record.u32(0)
+            guard validatorIndex < 31, record.field(1).count == 8 + 3_309 else {
+                throw CanonicalNoritoDecodingError.invalidField("invalid PQ seat or signature width")
+            }
+            signature = try Record.byteVector(record.field(1))
+            guard signature.contains(where: { $0 != 0 }) else {
+                throw CanonicalNoritoDecodingError.invalidField("empty PQ readiness signature")
+            }
+        }
+
+        public var noritoPayload: Data { record.encode() }
+    }
+
     /// Prepared credentials, seat evidence and certified terminal outcome.
     public struct CommitteeTransition: Sendable {
         private let record: Record
         public let preparation: CommitteePreparation
         public let credentials: CommitteeCredentials?
         public let readiness: [SeatReadiness]
+        public let pqReadiness: [PqSeatReadiness]
         public let outcome: EpochAuthorization?
 
         public init(noritoPayload: Data) throws {
-            let record = try Record(noritoPayload, fields: 4)
+            let record = try Record(noritoPayload, fields: 5)
             self.record = record
             preparation = try CommitteePreparation(noritoPayload: record.field(0))
             credentials = try record.option(1, CommitteeCredentials.init(noritoPayload:))
             readiness = try record.vector(2, limit: 31, SeatReadiness.init(noritoPayload:))
-            outcome = try record.option(3, EpochAuthorization.init(noritoPayload:))
+            pqReadiness = try record.vector(3, limit: 31, PqSeatReadiness.init(noritoPayload:))
+            outcome = try record.option(4, EpochAuthorization.init(noritoPayload:))
+            if !pqReadiness.isEmpty || outcome?.beacon.isPQ == true {
+                try validatePQShape()
+            }
+        }
+
+        private func validatePQShape() throws {
+            guard credentials == nil, readiness.isEmpty, preparation.version == 1,
+                  preparation.committee.first?.algorithm == .mlDsa else {
+                throw CanonicalNoritoDecodingError.invalidField("mixed PQ and threshold readiness")
+            }
+            for (index, seat) in pqReadiness.enumerated() {
+                guard Int(seat.validatorIndex) < preparation.committee.count,
+                      index == 0 || pqReadiness[index - 1].validatorIndex < seat.validatorIndex else {
+                    throw CanonicalNoritoDecodingError.invalidField("invalid PQ seat order or membership")
+                }
+            }
+            guard let outcome else { return }
+            guard outcome.beacon.isPQ, outcome.networkID == preparation.networkID,
+                  outcome.epoch == preparation.targetEpoch, outcome.firstHeight == preparation.firstHeight,
+                  outcome.lastHeight == preparation.lastHeight,
+                  outcome.previousAuthorizationID == preparation.preparingAuthorizationID else {
+                throw CanonicalNoritoDecodingError.invalidField("mismatched PQ outcome")
+            }
+            switch outcome.decision {
+            case .activate where pqReadiness.count == preparation.committee.count
+                && outcome.authorityGeneration == preparation.authorityGeneration:
+                return
+            case .retainAndCancel where outcome.authorityGeneration == preparation.authorityGeneration - 1:
+                return
+            default:
+                throw CanonicalNoritoDecodingError.invalidField("invalid PQ activation or cancellation")
+            }
         }
 
         public var noritoPayload: Data { record.encode() }

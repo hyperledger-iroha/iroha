@@ -1,12 +1,16 @@
 //! Offline, authenticated and atomic publication of current plus pending beacon custody.
 
 use super::*;
-use crate::beacon_bootstrap::{Directory, FinalityLimitsArgs, read_public_bytes_bounded};
+use crate::beacon_bootstrap::{
+    Directory, FinalityLimitsArgs, HistoryPageArgs, read_public_bytes_bounded,
+};
 use clap::Parser;
 use iroha_core::sumeragi::native_journal::NativeJournalError;
 use iroha_core::validator_committee_evidence::{
     COMMITTEE_PROVISIONING_EVIDENCE_MAX_BYTES_V1, ValidatorCommitteeProvisioningEvidenceError,
-    ValidatorCommitteeProvisioningEvidenceV1, verify_validator_committee_provisioning_evidence_v1,
+    ValidatorCommitteeProvisioningEvidenceV1,
+    verify_paged_validator_committee_provisioning_evidence_v1,
+    verify_validator_committee_provisioning_evidence_v1,
 };
 use iroha_crypto::Hash;
 use iroha_model_base::chain::ChainId;
@@ -33,9 +37,11 @@ const FILES: [&str; 3] = [
     about = "Prepare authenticated pending beacon custody; never activates a session or submits a transaction"
 )]
 struct Args {
-    /// Canonical public evidence exported by `iroha staking committee export-custody-evidence`.
+    /// Canonical public evidence exported by `iroha app staking committee export-custody-evidence`.
     #[arg(long)]
     evidence: PathBuf,
+    #[command(flatten)]
+    history: HistoryPageArgs,
     /// Independently supplied genesis-derived checked network identity.
     #[arg(long)]
     network_id: NetworkId,
@@ -78,6 +84,8 @@ struct Receipt {
     transcript_hash: [u8; 32],
     revision: u64,
     policy_digest: [u8; 32],
+    previous_credential_hash: Option<Hash>,
+    retained_incumbent_session: Option<[u8; 32]>,
     credential_hash: Hash,
     catalog_hash: Hash,
 }
@@ -156,7 +164,7 @@ fn decode_provisioning_evidence(
     limits: iroha_data_model::sumeragi::finality::NativeFinalityLimits,
 ) -> Result<ValidatorCommitteeProvisioningEvidenceV1, PreparationError> {
     let admission = limits
-        .decode_limits()
+        .journal_decode_limits()
         .map_err(|_| "invalid finality admission limits")?;
     // TODO: source bytes and the outer evidence DTO need retained caller-pool ledgers;
     // canonical counter admission and typed source errors alone do not fund that graph.
@@ -190,16 +198,33 @@ fn run(args: Args) -> Result<(), PreparationError> {
             .min(COMMITTEE_PROVISIONING_EVIDENCE_MAX_BYTES_V1),
     )
     .map_err(|_| "untrusted evidence file")?;
+    // Custody preparation runs before node startup initializes the block instruction codec.
+    iroha_genesis::init_instruction_registry();
     let evidence = decode_provisioning_evidence(&evidence_bytes, limits)?;
-    let verified = verify_validator_committee_provisioning_evidence_v1(
-        &evidence,
-        &chain_id,
-        args.network_id,
-        args.target_epoch,
-        transition_id,
-        limits,
-        &credential_budget,
-    )?;
+    drop(evidence_bytes);
+    let verified = if let Some(history) = args.history.pages(&evidence.finality_journal, limits)? {
+        verify_paged_validator_committee_provisioning_evidence_v1(
+            &evidence,
+            &chain_id,
+            args.network_id,
+            args.target_epoch,
+            transition_id,
+            limits,
+            &credential_budget,
+            history,
+        )?
+    } else {
+        verify_validator_committee_provisioning_evidence_v1(
+            &evidence,
+            &chain_id,
+            args.network_id,
+            args.target_epoch,
+            transition_id,
+            limits,
+            &credential_budget,
+        )?
+    };
+    drop(evidence);
     // No private descriptor is opened until every public authorization and target binding passes.
     let catalog = args
         .current_catalog
@@ -265,7 +290,7 @@ fn run(args: Args) -> Result<(), PreparationError> {
             read_retained_frame(file)
         })
         .transpose()?;
-    let retained_shares = retained
+    let mut retained_shares = retained
         .as_deref()
         .zip(binding)
         .map(|(bytes, binding)| {
@@ -278,8 +303,17 @@ fn run(args: Args) -> Result<(), PreparationError> {
             .map(|shares| (shares, binding))
         })
         .transpose()?;
-    if let Some((shares, _)) = retained_shares.as_ref() {
-        validate_retained_incumbent(shares, incumbent_index, verified.incumbent_beacon())?;
+    if let Some((shares, _)) = retained_shares.as_mut() {
+        // Only the verified E+1 schedule and its selecting boundary may
+        // narrow custody. Never select by local revision or session ordering.
+        retain_certified_incumbent(
+            shares,
+            &args.local_validator,
+            incumbent_index,
+            verified.incumbent_beacon(),
+            verified.incumbent_authority().generation,
+            verified.transition().preparation.selection_height,
+        )?;
     }
     // Verification retained this exact graph in the same operation pool.
     let pending_session = verified.session().clone();
@@ -328,6 +362,8 @@ fn run(args: Args) -> Result<(), PreparationError> {
         transcript_hash: verified.session().transcript_hash,
         revision: prepared.revision,
         policy_digest: prepared.policy_digest,
+        previous_credential_hash: retained.as_ref().map(|bytes| Hash::new(bytes.as_slice())),
+        retained_incumbent_session: incumbent_index.map(|_| verified.incumbent_beacon().session_id),
         credential_hash: Hash::new(prepared.credential.as_slice()),
         catalog_hash: Hash::new(&catalog),
     })
@@ -360,6 +396,43 @@ pub(super) fn validate_retained_incumbent(
     {
         return Err("retained credential omits exact incumbent session custody");
     }
+    Ok(())
+}
+
+/// The selecting boundary has already resolved every earlier attempt. Only
+/// its authenticated successor can be current while the new target prepares.
+/// The previous immutable generation stays available outside this new frame.
+pub(super) fn retain_certified_incumbent(
+    shares: &mut Vec<RuntimeGlobalBeaconShareProvisioningV1>,
+    local: &PeerId,
+    incumbent_index: Option<u16>,
+    active: iroha_data_model::sumeragi::epoch::InstalledBeaconEpochBindingV1,
+    generation: u64,
+    selection_height: u64,
+) -> Result<(), &'static str> {
+    validate_retained_incumbent(shares, incumbent_index, active)?;
+    for share in shares.iter() {
+        let public = share.public_session();
+        let index = share.signer_index();
+        let recipient = index
+            .checked_sub(1)
+            .and_then(|offset| public.adaptive_dkg.recipient_keys.get(usize::from(offset)));
+        if recipient.is_none_or(|row| row.recipient_index != index || &row.validator != local) {
+            return Err("retained credential belongs to a different validator");
+        }
+        if public.session_id == active.session_id {
+            if Some(index) != incumbent_index
+                || public.transcript_hash != active.transcript_hash
+                || public.adaptive_dkg.session.authority_generation != generation
+            {
+                return Err("retained incumbent differs from the certified generation");
+            }
+        } else if public.adaptive_dkg.finalized_at_height > selection_height {
+            // Stale evidence must never discard an outstanding or newer preparation.
+            return Err("retained credential contains an unresolved preparation");
+        }
+    }
+    shares.retain(|share| share.public_session().session_id == active.session_id);
     Ok(())
 }
 

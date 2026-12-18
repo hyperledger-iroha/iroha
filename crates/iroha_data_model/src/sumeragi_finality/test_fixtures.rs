@@ -119,6 +119,7 @@ pub struct NativeFinalityFixture {
     keys: Vec<KeyPair>,
     validators: Vec<FinalityValidator>,
     epoch: ValidatorEpochContextV1,
+    params: ChainParamsRecord,
     verifier: SumeragiFinalityVerifier,
     chain_id: String,
 }
@@ -200,6 +201,88 @@ impl NativeFinalityFixture {
         Self::start_pq_at(chain_id, 1)
     }
 
+    /// Start an NPoS genesis with ML-DSA-65 signatures and the current BLS
+    /// epoch beacon requirement. This fixture does not produce a selection pulse.
+    #[must_use]
+    pub fn start_mldsa_npos(chain_id: &str) -> Self {
+        Self::start_with_genesis_inputs(
+            chain_id,
+            SumeragiConsensusMode::Npos,
+            crate::block::consensus::SumeragiRootScope::Global,
+            None,
+            crate::parameter::system::SumeragiNposParameters::default(),
+            4,
+            None,
+            Vec::new(),
+            1,
+            Algorithm::MlDsa,
+            Algorithm::MlDsa,
+        )
+    }
+
+    /// Start a four-seat Global ML-DSA-65 NPoS fixture with H2 available for
+    /// a signed freeze marker. The four-height epoch is signed in both policies.
+    /// The fixture does not authorize a production beacon or execute World.
+    ///
+    /// # Panics
+    /// Panics for an empty chain label or invalid signed fixture parameters.
+    #[must_use]
+    pub fn start_pq_beacon(chain_id: &str) -> Self {
+        Self::start_pq_beacon_with_seats(chain_id, 4)
+    }
+
+    /// Sign the same H2 freeze fixture for any supported voting committee.
+    /// The selected seat count is also the signed NPoS election ceiling.
+    ///
+    /// # Panics
+    /// Panics for an invalid committee size, chain label or signed policy.
+    #[must_use]
+    pub fn start_pq_beacon_with_seats(chain_id: &str, seats: usize) -> Self {
+        assert!(iroha_model_base::topology::is_valid_committee_size(seats));
+        let parameters = crate::parameter::system::SumeragiNposParameters {
+            epoch_length_blocks: NonZeroU64::new(4).unwrap(),
+            max_validators: u32::try_from(seats).unwrap(),
+            finality_margin_blocks: 1,
+            evidence_horizon_blocks: 4,
+            activation_lag_blocks: 1,
+            slashing_delay_blocks: 4,
+            ..Default::default()
+        };
+        parameters.validate().unwrap();
+        let fixture = Self::start_with_genesis_inputs(
+            chain_id,
+            SumeragiConsensusMode::Npos,
+            crate::block::consensus::SumeragiRootScope::Global,
+            Some(parameters.epoch_length_blocks),
+            parameters,
+            seats,
+            None,
+            vec![
+                SetParameter::new(Parameter::Custom(super::genesis::pq_beacon_parameter_v1()))
+                    .into(),
+            ],
+            1,
+            Algorithm::MlDsa,
+            Algorithm::MlDsa,
+        );
+        assert_eq!(fixture.epoch.authorization.first_height, 1);
+        assert_eq!(fixture.epoch.authorization.last_height, 4);
+        assert_eq!(
+            fixture.verifier.initial_chain_parameters().unwrap(),
+            fixture.params
+        );
+        fixture
+    }
+
+    /// Build a beacon round for this fixture's exact native instance and incumbent.
+    ///
+    /// # Panics
+    /// Panics if the committee, voting suite or epoch is ineligible for a round.
+    #[must_use]
+    pub fn pq_beacon_round(&self) -> super::pq_beacon::RoundV1 {
+        super::pq_beacon::RoundV1::new(self.verifier.instance().0, &self.epoch).unwrap()
+    }
+
     pub(super) fn start_with_suite(
         chain_id: &str,
         genesis_time_ms: u64,
@@ -211,7 +294,7 @@ impl NativeFinalityFixture {
             chain_id,
             SumeragiConsensusMode::Permissioned,
             crate::block::consensus::SumeragiRootScope::Global,
-            false,
+            None,
             crate::parameter::system::SumeragiNposParameters::default(),
             4,
             None,
@@ -280,7 +363,7 @@ impl NativeFinalityFixture {
             chain_id,
             SumeragiConsensusMode::Permissioned,
             crate::block::consensus::SumeragiRootScope::Global,
-            false,
+            None,
             crate::parameter::system::SumeragiNposParameters::default(),
             4,
             Some(nexus_amx_context_hash),
@@ -303,7 +386,7 @@ impl NativeFinalityFixture {
             chain_id,
             mode,
             root_scope,
-            explicit_parameters,
+            explicit_parameters.then(|| SumeragiParameters::default().epoch_length_blocks),
             npos_parameters,
             committee_seats,
             None,
@@ -314,22 +397,11 @@ impl NativeFinalityFixture {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_with_genesis_inputs(
-        chain_id: &str,
-        mode: SumeragiConsensusMode,
-        root_scope: crate::block::consensus::SumeragiRootScope,
-        explicit_parameters: bool,
-        npos_parameters: crate::parameter::system::SumeragiNposParameters,
-        committee_seats: usize,
-        nexus_amx_context_hash: Option<[u8; 32]>,
-        extra: Vec<InstructionBox>,
-        genesis_time_ms: u64,
-        suite: Algorithm,
-        genesis_suite: Algorithm,
-    ) -> Self {
-        assert!(!chain_id.is_empty(), "fixture chain label must be selected");
-        assert!((4..=31).contains(&committee_seats) && (committee_seats - 1).is_multiple_of(3));
+    // Derive the same public fixture identities for genesis and signed ceremony rows.
+    pub(super) fn validator_signers(committee_seats: usize, suite: Algorithm) -> Vec<KeyPair> {
+        assert!(iroha_model_base::topology::is_valid_committee_size(
+            committee_seats
+        ));
         let mut keys: Vec<_> = (1..=committee_seats)
             .map(|seed| {
                 // Keep validator test keys disjoint from public account, execution
@@ -343,6 +415,25 @@ impl NativeFinalityFixture {
             })
             .collect();
         keys.sort_by_key(|key| key.public_key().try_to_bytes().unwrap().1.to_vec());
+        keys
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_genesis_inputs(
+        chain_id: &str,
+        mode: SumeragiConsensusMode,
+        root_scope: crate::block::consensus::SumeragiRootScope,
+        explicit_epoch_length: Option<NonZeroU64>,
+        npos_parameters: crate::parameter::system::SumeragiNposParameters,
+        committee_seats: usize,
+        nexus_amx_context_hash: Option<[u8; 32]>,
+        extra: Vec<InstructionBox>,
+        genesis_time_ms: u64,
+        suite: Algorithm,
+        genesis_suite: Algorithm,
+    ) -> Self {
+        assert!(!chain_id.is_empty(), "fixture chain label must be selected");
+        let keys = Self::validator_signers(committee_seats, suite);
         let validators: Vec<_> = keys
             .iter()
             .map(|key| FinalityValidator {
@@ -388,12 +479,12 @@ impl NativeFinalityFixture {
                     .into(),
             );
         }
-        if explicit_parameters {
-            let parameters = crate::parameter::system::SumeragiParameters::default();
-            assert_eq!(
-                ChainParamsRecord::from_parameters(&parameters),
-                ChainParamsRecord::from_core(&ChainParams::default())
-            );
+        let mut params = ChainParamsRecord::from_core(&ChainParams::default());
+        if let Some(length) = explicit_epoch_length {
+            let mut parameters = SumeragiParameters::default();
+            assert_eq!(ChainParamsRecord::from_parameters(&parameters), params);
+            parameters.epoch_length_blocks = length;
+            params = ChainParamsRecord::from_parameters(&parameters);
             instructions.extend(
                 parameters
                     .parameters()
@@ -416,8 +507,11 @@ impl NativeFinalityFixture {
             .unwrap();
         let mut block = genesis.clone();
         Self::install_network_results(&mut block, vec![Ok(Vec::new())]);
-        let result =
-            Self::certified_result(&block, Self::result(&block, &epoch), root_scope.into());
+        let result = Self::certified_result(
+            &block,
+            Self::result(&block, &epoch, params),
+            root_scope.into(),
+        );
         block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
             vec![],
             vec![],
@@ -439,6 +533,7 @@ impl NativeFinalityFixture {
             keys,
             validators,
             epoch,
+            params,
             verifier,
             chain_id: chain_id.into(),
         }
@@ -585,8 +680,29 @@ impl NativeFinalityFixture {
     /// # Panics
     /// Panics if the block does not extend the fixture's exact tip or violates native proof rules.
     pub fn certify(&mut self, block: SignedBlock) -> SumeragiFinalityProof {
-        let result = Self::result(&block, &self.epoch);
+        let result = Self::result(&block, &self.epoch, self.params);
         self.certify_result(block, &result)
+    }
+
+    /// Include the supplied B−2 marker in the native header before authoring
+    /// availability and signing the CommitQC. The beacon reader must still
+    /// verify the marker and the complete freeze against the resulting proof.
+    ///
+    /// # Panics
+    /// Panics for an ineligible round, wrong height, oversized control witness
+    /// or invalid successor of this fixture's authenticated tip.
+    pub fn certify_beacon_freeze(
+        &mut self,
+        block: SignedBlock,
+        marker: &[u8],
+    ) -> SumeragiFinalityProof {
+        assert_eq!(
+            block.header().height().get(),
+            self.pq_beacon_round().boundary() - 2
+        );
+        let witness = iroha_sumeragi::types::ControlWitness::try_from_slice(marker).unwrap();
+        let result = Self::result(&block, &self.epoch, self.params);
+        self.certify_result_with_control(block, &result, witness)
     }
 
     /// Certify an explicit synthetic ordered event stream with a genuine native QC.
@@ -602,7 +718,7 @@ impl NativeFinalityFixture {
     ) -> SumeragiFinalityProof {
         let tree: iroha_crypto::MerkleTree<crate::events::EventBox> =
             events.iter().map(HashOf::new).collect();
-        let mut result = Self::result(&block, &self.epoch);
+        let mut result = Self::result(&block, &self.epoch, self.params);
         result.execution.event_commitment = tree.commitment();
         result.validate().unwrap();
         self.certify_result(block, &result)
@@ -619,7 +735,7 @@ impl NativeFinalityFixture {
         world_root: impl Into<super::KeyedStateRoot>,
     ) -> SumeragiFinalityProof {
         let parent = self.verifier.verify_retained_decision(&self.tip).unwrap();
-        let mut result = Self::result(&block, &self.epoch);
+        let mut result = Self::result(&block, &self.epoch, self.params);
         result.execution.parent_world_state_root = parent.execution().world_state_root;
         result.execution.world_state_root = world_root.into();
         result.validate().unwrap();
@@ -645,14 +761,27 @@ impl NativeFinalityFixture {
         .unwrap();
         let root = proof.computed_root().unwrap();
         assert!(proof.verify(self.network_id(), block.header().height().get(), root));
-        let result = Self::result_with_lane_proof(&block, &self.epoch, proof, root);
+        let result = Self::result_with_lane_proof(&block, &self.epoch, self.params, proof, root);
         self.certify_result(block, &result)
     }
 
     fn certify_result(
         &mut self,
+        block: SignedBlock,
+        result: &ExecutionResultCommitment,
+    ) -> SumeragiFinalityProof {
+        self.certify_result_with_control(
+            block,
+            result,
+            iroha_sumeragi::types::ControlWitness::empty(),
+        )
+    }
+
+    fn certify_result_with_control(
+        &mut self,
         mut block: SignedBlock,
         result: &ExecutionResultCommitment,
+        control_witness: iroha_sumeragi::types::ControlWitness,
     ) -> SumeragiFinalityProof {
         assert_eq!(block.header().height().get(), self.tip.height() + 1);
         assert_eq!(
@@ -700,7 +829,7 @@ impl NativeFinalityFixture {
             payload_len: payload_len.try_into().unwrap(),
             proposer: 0,
             skipped_leaders: vec![],
-            control_witness: iroha_sumeragi::types::ControlWitness::empty(),
+            control_witness,
         };
         let authored = PayloadAuthoring::new(header, payload)
             .complete(self.verifier.instance(), &config, &budget, &crypto, &signer)
@@ -743,17 +872,22 @@ impl NativeFinalityFixture {
         proof
     }
 
-    fn result(block: &SignedBlock, epoch: &ValidatorEpochContextV1) -> ExecutionResultCommitment {
+    fn result(
+        block: &SignedBlock,
+        epoch: &ValidatorEpochContextV1,
+        params: ChainParamsRecord,
+    ) -> ExecutionResultCommitment {
         let (native_lanes, ordinary_root) = NativeLaneStateProof::empty_for_testing(
             epoch.network_id,
             block.header().height().get(),
         );
-        Self::result_with_lane_proof(block, epoch, native_lanes, ordinary_root)
+        Self::result_with_lane_proof(block, epoch, params, native_lanes, ordinary_root)
     }
 
     fn result_with_lane_proof(
         block: &SignedBlock,
         epoch: &ValidatorEpochContextV1,
+        params: ChainParamsRecord,
         native_lanes: NativeLaneStateProof,
         ordinary_root: Hash,
     ) -> ExecutionResultCommitment {
@@ -763,7 +897,7 @@ impl NativeFinalityFixture {
             ScheduledSlot::Ready(ScheduledConfig {
                 height,
                 epoch: epoch.clone(),
-                params: ChainParamsRecord::from_core(&ChainParams::default()),
+                params,
             })
         };
         ExecutionResultCommitment::new(
@@ -801,6 +935,34 @@ mod npos_capture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_beacon_freeze_signs_the_original_h2_marker_and_four_height_schedule() {
+        let mut fixture = NativeFinalityFixture::start_pq_beacon("pq-beacon-freeze-fixture");
+        let mut verifier = fixture.verifier();
+        let params = verifier.initial_chain_parameters().unwrap();
+        assert_eq!(params.epoch_length_blocks, 4);
+        let round = fixture.pq_beacon_round();
+        assert_eq!(round.boundary(), 4);
+        assert_eq!(round.keys().len(), 4);
+        assert_eq!(round.quorum(), 3);
+        let block = fixture.block_with_submitted_work(fixture.next_header());
+        let marker = &[0x53_u8; 48];
+        let proof = fixture.certify_beacon_freeze(block, marker);
+        let verified = verifier.verify(&proof).unwrap();
+        assert_eq!(verified.height(), 2);
+        let schedule = &verified.commitment().schedule;
+        assert_eq!(schedule.current.authorization.last_height, 4);
+        assert_eq!(schedule.next.params(), &params);
+        assert_eq!(schedule.after_next.params(), &params);
+        let mut header = verified.0.header.clone().unwrap();
+        assert_eq!(header.control_witness.as_slice(), marker);
+        let (crypto, _) = ProofCrypto::new(&proof.committee).unwrap();
+        assert_eq!(header.hash(&crypto), verified.core_hash());
+        header.control_witness = iroha_sumeragi::types::ControlWitness::empty();
+        assert_ne!(header.hash(&crypto), verified.core_hash());
+    }
+
     #[test]
     fn authored_availability_binds_actual_proposer_payload_header_and_schedule() {
         use iroha_sumeragi::availability::verify_availability;

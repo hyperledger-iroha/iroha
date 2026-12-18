@@ -2,7 +2,7 @@
   "schema": "iroha.taira.privacy_rollout_plan.v1",
   "schema_version": 1,
   "chain_id": "fc56984b-2be7-431d-840e-21514d1883f0",
-  "cargo_lock_sha256": "7d4bb76e1d510bcec5dc65ade97dbdc7613300b1d6ec358535fdfbb81ef67079",
+  "cargo_lock_sha256": "892c70c5c2cbb684d0e998d5deeff0b238ad5b48b46c6b18ea8eb3e4de63f730",
   "protocol_matrix_sha256": "a1f81474a4f8a70e218fe5dbd181d886f813004d0a88ce65d75c3f744a6c23e3",
   "wire_contract": {
     "catalog_size": 12,

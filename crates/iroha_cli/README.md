@@ -14,6 +14,160 @@ always includes its runtime dependencies; its optional flags control bridge
 commands, visual offline codecs and test hooks. The executable owns the `cli`
 and `dev-tools` target-selection flags.
 
+## Offline Stock operator
+
+Build `cargo build --locked -p iroha_cli --bin iroha-stock`. The separate
+binary has no wallet unlock, transaction submission or network access.
+Use `iroha-stock <command> --help` for the input contract. See the
+[PQ validator launcher](../../docs/source/sumeragi_pq_archive.md) and
+[verified publication protocol](../../docs/source/stock_replay.md#operator-publication).
+
+For a new Global ML-DSA network, prepare the keyed State transitions before
+signing genesis. Choose two increasing heights with enough time for the
+network's notice and support requirements. Supply independently reviewed,
+distinct, nonzero qualification digests as 64 lowercase hex digits each.
+
+```sh
+iroha-stock genesis-plan --kernel-height "$KERNEL_HEIGHT" --cutover-height "$CUTOVER_HEIGHT" \
+  --kernel-qualification "$KERNEL_QUALIFICATION" --cutover-qualification "$CUTOVER_QUALIFICATION" \
+  --output "$STOCK_PLAN"
+SCHEMA_HEX=$(cat "$STOCK_PLAN/schema.hex")
+```
+
+Review the heights, qualifications, release selections and schema in
+`genesis-custom.json`. Merge its `runtime_upgrade_to_keyed_v1` entry
+into `transactions[0].parameters.custom` after `runtime_upgrade_policy_v1`.
+Keep all existing entries, sorted by ID, and preserve the compact JSON
+payload. Rust genesis builders can instead decode `parameter.norito` as a
+canonical `CustomParameter` and use `append_parameter(Parameter::Custom(...))`.
+The printed `parameter_sha256` covers that file. The printed `custom_sha256`
+covers the complete `genesis-custom.json`, including its final newline.
+The output directory is owner-only. Repeating the same plan is safe and
+conflicting files are refused.
+
+For [PQ NPoS qualification](../../docs/source/sumeragi_pq_beacon.md), add
+`--pq-beacon` to both `iroha-stock genesis-plan` and `iroha-stock policy`.
+Include the extra `sumeragi_pq_beacon` entry from the JSON exactly once
+alongside the original NPoS parameters. Rust builders can add
+`iroha_data_model::sumeragi_finality::pq_beacon_parameter_v1()` separately.
+Sign an ML-DSA Global NPoS genesis with an initial epoch of at least four
+heights. The policy command checks this independent choice against the
+signed bytes. Omitting the flag selects a fixed committee. The Taira
+subcommand rejects the flag. These offline steps do not activate a live
+validator ceremony.
+
+The command produces no signatures. Sign the reviewed genesis separately.
+Both transitions still require committee support and notice. Use the verified
+`schema.hex` value for `policy --schema` and choose a Stock interval covered
+by the active keyed State profile.
+
+Run `witness-init` once per validator in a separate owner-controlled home.
+The only enrollment to transfer is `stock-witness/export/enrollment.norito`.
+The validator launcher independently exports `pq-finality/export/enrollment.norito`.
+Supply both complete sets of authenticated public assignments to `policy`.
+For a four-member committee the command takes this form.
+
+```sh
+iroha-stock witness-init --home "$WITNESS_HOME" --network-id "$NETWORK_ID" --validator "$VALIDATOR"
+iroha-stock policy --genesis "$GENESIS" --genesis-sha256 "$SIGNED_GENESIS_SHA256" \
+  --genesis-authority "$AUTHORITY" --network-id "$NETWORK_ID" --chain "$CHAIN" \
+  --schema "$SCHEMA_HEX" --first "$FIRST" --last "$LAST" --output "$PINS" \
+  --execution "$E0" --execution "$E1" --execution "$E2" --execution "$E3" \
+  --witness "$W0" --witness "$W1" --witness "$W2" --witness "$W3"
+```
+
+Install the resulting `pins.norito` on each validator under `pq-finality/`.
+Distribute the exact `policy.norito` and an independently authenticated
+`policy_sha256` to operators and wallet installers. For a local execution use
+the matching validator's `pq-finality/export` as `EXPORT`. A public publisher
+uses replicated public originals and a separate private output root.
+
+For a later PQ committee, add `--pq-beacon --handoff-export "$EXPORT"` to
+the `policy` command. Use a fresh output directory and set `--first` to the
+height immediately following the elected committee's activation boundary.
+Keep the genesis execution enrollments under `--execution`. Supply the
+new committee's independently authenticated enrollments under `--witness`,
+one per seat. The counts may differ. The command verifies every decision
+from genesis up to and including the boundary against the proposed policy
+before writing files. The export needs `genesis-proof.norito` and
+`archive/decision-H.norito` with 20-digit zero-padded heights. Preserve
+the old policy for receipts from its interval.
+
+```sh
+iroha-stock witness --policy "$POLICY" --export "$EXPORT" --height "$H" \
+  --session "$SESSION_HEX" --home "$WITNESS_HOME"
+iroha-stock publish --policy "$POLICY" --export "$EXPORT" --height "$H" \
+  --session "$SESSION_HEX" --mirror "$PUBLIC_ROOT" \
+  --responses "$R0" --responses "$R1" --responses "$R2" --responses "$R3"
+iroha-stock receipt --policy "$POLICY" --mirror "$PUBLIC_ROOT" --session "$SESSION_HEX" \
+  --height "$EXECUTED" --transaction "$TX_HEX" --prior "$REVIEWED"
+```
+
+Each response directory contains one validator's public witness frames.
+Omit `--prior` only for Open. A prior observation must previously have
+passed `publish` at the reviewed height.
+
+### Taira testnet after a certified NPoS voting upgrade
+
+Keep the existing Taira chain online while qualifying a private restore.
+The [archive checks](../../docs/source/stock_replay.md#taira-testnet-policy)
+verify historical decisions. Separately restore the signed snapshot and
+reconcile BPNG on a candidate before switching any validator.
+
+Use `taira-policy` only for the original Taira testnet. Keep its signed genesis,
+ordered BLS-normal validators and threshold BLS beacon. Independently verify
+the original pins and the certified result of the last BLS voting block H.
+Supply that result as 64 lowercase hex digits. A scheduled upgrade alone
+cannot establish H. The enrollment files must belong to the elected ML-DSA-65
+voters at H+1, with separate execution and witness keys. The selected keyed
+State interval must start after H.
+
+```sh
+iroha-stock taira-policy --genesis "$GENESIS" --genesis-proof "$TAIRA_HISTORY/1.norito" --genesis-sha256 "$SIGNED_GENESIS_SHA256" \
+  --genesis-authority "$AUTHORITY" --network-id "$NETWORK_ID" --chain "$CHAIN" \
+  --initial-validator "$B0" --initial-validator "$B1" --initial-validator "$B2" --initial-validator "$B3" \
+  --activation-height "$H" --activation-result "$ACTIVATION_RESULT" \
+  --schema "$SCHEMA_HEX" --first "$FIRST" --last "$LAST" --output "$TAIRA_PINS" \
+  --execution "$E0" --execution "$E1" --execution "$E2" --execution "$E3" \
+  --witness "$W0" --witness "$W1" --witness "$W2" --witness "$W3"
+```
+
+Supply the original signed proposal in `$GENESIS` and the complete original
+height-one proof in `$TAIRA_HISTORY/1.norito`. The reconstructed proposal
+must match the signed file byte for byte. Install `taira-pins.norito` under
+`pq-finality/` and the checked proofs in `pq-finality/taira-history/` on
+each validator. Follow the [archive procedure](../../docs/source/sumeragi_pq_archive.md#taira-npos-migration-only).
+Distribute the separately tagged `policy.norito` with its authenticated digest.
+The existing history, witness, publication, stream and receipt commands use
+this same policy. Heights 2 through H use original native proofs under
+`archive/native-{height:020}.norito`. Starting at H+1, the commands require
+the original execution decisions with ML-DSA quorums. No pre-upgrade height
+is eligible for a race observation or payment receipt.
+
+### Scoped session proofs
+
+For a public session that did not change at the latest block, collect the
+[scoped Torii proof](../../docs/source/game_session_proof_retention.md#capacity-and-gaps)
+and pass its original Norito file as `--row FILE` to both `witness` and
+`publish`. A long-running stream can instead use `--rows` to read staged
+proofs while keeping its verified decision prefix. Give each process
+read-only access to a dedicated directory outside the validator store and
+web root. Publish complete regular files atomically, at most 32 MiB each.
+For height 17 the expected filename is
+`session-${SESSION_HEX}-00000000000000000017.norito`.
+
+```sh
+iroha-stock stream --policy "$POLICY" --export "$EXPORT" --rows "$ROWS" witness --home "$WITNESS_HOME"
+iroha-stock stream --policy "$POLICY" --export "$EXPORT" --rows "$ROWS" publish \
+  --mirror "$PUBLIC_ROOT" --responses "$R0" --responses "$R1" --responses "$R2"
+```
+
+Run the roles separately. On standard input send one canonical decimal
+height, a space, the lowercase session hash and a newline. Wait for
+`published` or `refused` with that height and hash before sending the next
+selection. With `--rows` a missing or invalid file cannot fall back to
+validator retention. A refused selection can be retried at the same height.
+
 `iroha ops runtime child-admin` provides `prepare`, `sign`, and `assemble` without
 a client configuration or network access. They consume explicit JSON review files
 for the child administrator State and exact plan, and bind the complete child root,
@@ -420,6 +574,46 @@ Configured relative paths resolve from the directory containing the client TOML 
 Agent deployment and renewal use `--lease-blocks`. Lease status reports
 `lease_started_height`, `lease_expires_height`, and `lease_remaining_blocks`;
 control-plane action sequences are separate counters and do not advance leases.
+
+### Prepare an account signing policy addition offline
+
+Obtain the current `crypto_admission_policy_v1` payload from independently
+authenticated state for the target network. Save only the payload in
+`current-policy.json`. An example payload is
+`{"allowed_algorithms":["ed25519","bls_normal"]}`. Use the actual committed
+list in canonical tag order. The command never queries the network.
+
+```sh
+iroha tools crypto prepare-add-algorithms \
+  --current-policy current-policy.json --add ml-dsa --add secp256k1 \
+  > proposed-instructions.json
+```
+
+The command emits a JSON array with one unsigned `SetParameter` for review.
+Each requested algorithm must be new and appear once. The CLI checks local
+verification support for the complete result. Confirm all validators support
+the result and recheck the current payload before authorized submission.
+The instruction replaces the whole list, so regenerate it if the source has
+changed. An update committed in block H affects ordinary account signing
+from H+1 and leaves the validator voting suite unchanged.
+
+### Prepare an NPoS voting upgrade
+
+Install both voting implementations on all validators and readers first. Verify the original
+network ID and current scheduling epoch independently. Choose a future selection epoch with
+time to register and bond at least four ML-DSA-65 seats. Prepare one unsigned order offline.
+
+```sh
+iroha tools crypto prepare-voting-upgrade \
+  --network-id "$NETWORK_ID" --selection-epoch "$E" > voting-order.json
+```
+
+Review the instruction and use the network's existing parameter governance. This command
+does not sign or publish. The BLS-normal incumbents keep voting during preparation. The
+new seats vote starting at E+2 only after the certified handoff. A missed election or
+cancellation leaves the incumbent suite active and requires a new governance order to retry.
+The original genesis, account policy and threshold BLS beacon remain unchanged. See
+[the NPoS rules](../../specs/sumeragi.md#10-validator-set-changes-chain-parameters-and-epochs).
 
 ### Fixed-schedule transaction collection
 

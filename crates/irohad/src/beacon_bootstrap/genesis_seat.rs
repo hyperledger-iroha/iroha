@@ -145,7 +145,20 @@ fn read_genesis_proof(
     key_path: &Path,
 ) -> Result<GenesisProof> {
     iroha_genesis::init_instruction_registry();
-    let text = read_public_bytes_bounded(key_path, 512)?;
+    let public_key = read_genesis_public_key(key_path)?;
+    Ok(GenesisProof {
+        manifest: read_json(manifest_path)?,
+        signed_wire: read_public_bytes(wire_path)?,
+        public_key,
+    })
+}
+
+fn read_genesis_public_key(key_path: &Path) -> Result<PublicKey> {
+    // Two varints of at most two bytes, canonical hex and the required LF.
+    let text = read_public_bytes_bounded(
+        key_path,
+        2 * (4 + iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES) + 1,
+    )?;
     let literal = std::str::from_utf8(&text)
         .map_err(|_| Error::InvalidInput)?
         .strip_suffix('\n')
@@ -156,11 +169,7 @@ fn read_genesis_proof(
     if public_key.to_string() != literal {
         return Err(Error::InvalidInput);
     }
-    Ok(GenesisProof {
-        manifest: read_json(manifest_path)?,
-        signed_wire: read_public_bytes(wire_path)?,
-        public_key,
-    })
+    Ok(public_key)
 }
 
 fn first_required_pulse_height(genesis: &GenesisProof) -> Result<u64> {
@@ -581,7 +590,7 @@ pub(super) fn assemble_genesis_dkg_command(
         chain_discriminant,
         budget,
     )?;
-    write_new(output, &json_bytes(&bundle)?, false)
+    write_ceremony_json(output, &bundle)
 }
 
 /// Sign the exact genesis-roster installation draft with one native identity.
@@ -608,7 +617,7 @@ pub(super) fn sign_genesis_install_command(
         (None, Some(198)) => (198, true),
         _ => return Err(Error::InvalidInput),
     };
-    let bundle: GenesisPublicBundle = read_json(bundle_path)?;
+    let bundle: GenesisPublicBundle = read_ceremony_bundle(bundle_path)?;
     let roster = validate_genesis_bundle(
         &bundle,
         chain_id,
@@ -645,7 +654,7 @@ pub(super) fn assemble_genesis_install_command(
     let _profile =
         iroha_data_model::account::address::ChainDiscriminantGuard::enter(chain_discriminant);
     iroha_genesis::init_instruction_registry();
-    let bundle: GenesisPublicBundle = read_json(bundle_path)?;
+    let bundle: GenesisPublicBundle = read_ceremony_bundle(bundle_path)?;
     let roster = validate_genesis_bundle(
         &bundle,
         chain_id,
@@ -662,7 +671,7 @@ pub(super) fn assemble_genesis_install_command(
     let instructions = vec![InstructionBox::from(
         ApplyThresholdKeyLifecycleCertificateV1 { certificate },
     )];
-    write_new(output, &json_bytes(&instructions)?, false)
+    write_ceremony_json(output, &instructions)
 }
 
 #[cfg(test)]
@@ -674,6 +683,29 @@ mod tests {
         GlobalBeaconCeremonyPlanV1, deal_global_beacon_at_logical_clock_v1,
         global_beacon_genesis_dkg_session_v1,
     };
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn genesis_key_file_accepts_canonical_ml_dsa_and_rejects_extra_bytes() {
+        // The custody reader rejects symlinks (including macOS /var) and
+        // shared writable ancestors. Use the same private root as seat export.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().canonicalize().unwrap().join("genesis.pub");
+        let key = KeyPair::from_seed(vec![0x61; 32], Algorithm::MlDsa);
+        let public = key.public_key();
+        fs::write(&path, format!("{public}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(&read_genesis_public_key(&path).unwrap(), public);
+        for text in [
+            format!("{public}"),
+            format!("{public}\n\n"),
+            format!("{public}\r\n"),
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(read_genesis_public_key(&path).is_err());
+        }
+    }
 
     fn roster_keys(seats: usize) -> Vec<KeyPair> {
         let mut keys = (0..seats)

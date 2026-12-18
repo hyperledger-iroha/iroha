@@ -22,30 +22,36 @@ theorem lift_iff (l : Lens State σ) (p : Prog σ Unit) (r : World σ → World 
   | error _ => simp
   | ok pair => obtain ⟨⟨⟩,s⟩ := pair; simp [eq_comm]
 
-def restore (who subject : AccountId) (known : Bool) (src : Reopen.PolicySource) : Prog State Unit :=
+def fresh (w : World State) (subject : AccountId) : World State :=
+  {w with ledger := {w.ledger with account := Code.put w.ledger.account subject true}}
+
+def created (s : State) (subject : AccountId) : State :=
+  {s with registry := LifecycleAccount.insertBare s.registry subject []}
+
+/-- Only a validated address binding can reach this path. The subject is a protocol
+account, so its creation does not admit a new controller through public registration. -/
+def restore (_who subject : AccountId) (known : Bool) (src : Reopen.PolicySource) : Prog State Unit :=
   if known then pure () else do
-    (LifecycleAccount.execBare who subject []).lift registryLens
+    ledger (.account subject true)
     (Reopen.exec src subject).lift walletLens
+    modifyFam (fun s => created s subject)
 
 def Restored (subject : AccountId) (known : Bool) (src : Reopen.PolicySource) (w t : World State) : Prop :=
   if known then t = w else
-    ∃ m, Along registryLens (fun x y => LifecycleAccount.admitted x subject [] ∧
-      y = LifecycleAccount.afterBare x subject []) w m ∧
-      Along walletLens (fun x y => (Reopen.exec src subject).run x = .ok ((),y)) m t
+    ∃ m, Along walletLens (fun x y => (Reopen.exec src subject).run x = .ok ((),y)) (fresh w subject) m ∧
+      t = {m with fam := created m.fam subject}
 
 theorem restore_iff (who sub known src w t) :
     (restore who sub known src).run w = .ok ((),t) ↔ Restored sub known src w t := by
   cases known with
   | true => simp [restore,Restored,eq_comm]
   | false =>
-    have hb := lift_iff registryLens (LifecycleAccount.execBare who sub []) _ (LifecycleAccount.bare_ok who sub [])
-    have ho := lift_iff walletLens (Reopen.exec src sub) _ (fun _ _ => Iff.rfl)
-    simp only [restore,Restored,Bool.false_eq_true,↓reduceIte,bind_ok_iff]
-    constructor
-    · rintro ⟨⟨⟩,m,br,op⟩
-      exact ⟨m,(hb w m).mp br,(ho m t).mp op⟩
-    · rintro ⟨m,br,op⟩
-      exact ⟨(),m,(hb w m).mpr br,(ho m t).mpr op⟩
+    have ho (u : Unit) (x y : World State) :
+        ((Reopen.exec src sub).lift walletLens).run x = .ok (u,y) ↔
+          Along walletLens (fun a b => (Reopen.exec src sub).run a = .ok ((),b)) x y :=
+      lift_iff walletLens (Reopen.exec src sub) _ (fun _ _ => Iff.rfl) x y
+    isi_ok [restore,Restored,fresh,Bool.false_eq_true,↓reduceIte,LedgerEvent.apply,Except.ok.injEq,ho]
+    rfl
 
 def setup (w : World State) (who : AccountId) (i : Input) (p : Prepared) : Check (Contract.Binding × State) := do
   let s := w.fam
@@ -96,9 +102,8 @@ theorem fits {p : Prog σ Unit} {c : Effects} (h : p.Within c)
 
 theorem restore_within (who sub known src) : (restore who sub known src).Within bounds := by
   unfold restore
-  have hb := fits ((LifecycleAccount.bare_within who sub []).lift registryLens) rfl rfl rfl
   have ho := fits ((Reopen.exec_within src sub).lift walletLens) rfl rfl rfl
-  effects [hb,ho]
+  effects [Prog.Within.ledger (.account sub true) (by rfl),ho]
 
 theorem ensure_within (who i p) : (ensureSubject who i p).Within bounds := by
   unfold ensureSubject

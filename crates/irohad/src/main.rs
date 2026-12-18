@@ -124,7 +124,7 @@ use iroha_core::{
     },
     state::{State, StateReadOnly as _, World, WorldReadOnly as _},
     streaming::{ManifestPublisher, run_ticket_event_listener},
-    sumeragi::filter_validators_from_trusted,
+    sumeragi::{filter_validators_from_trusted, finality::pq::service::PqFinalityRuntimeV1},
 };
 #[cfg(test)]
 use iroha_core::{block::ValidBlock, sumeragi::network_topology::Topology};
@@ -982,6 +982,13 @@ pub struct StartupArgs {
     /// never reads a validator key for it, signs or publishes a block.
     #[arg(long, requires = "check_replay", conflicts_with_all = ["export_runtime_checkpoint", "rehearse_sorafs_repair", "rehearse_taira_activation", "runtime_addition_review_request", "world_payout_export_request", "ironwood_context_export_request"])]
     pub rehearse_taira_keyed_state: bool,
+    /// Recover one public Stock session proof from its exact re-executed height.
+    /// Requires a complete matched replay and an earlier starting point.
+    #[arg(long, value_name = "HEIGHT:SESSION_HEX", value_parser = replay_check::stock_row::selection, requires_all = ["check_replay", "stock_row_output"], conflicts_with_all = ["export_runtime_checkpoint", "rehearse_sorafs_repair", "rehearse_taira_activation", "rehearse_taira_keyed_state", "runtime_addition_review_request", "world_payout_export_request", "ironwood_context_export_request"])]
+    pub recover_stock_row: Option<(u64, iroha_crypto::Hash)>,
+    /// Fresh private directory for the recovered public row outside node and config stores.
+    #[arg(long, value_name = "NEW_DIRECTORY", requires_all = ["check_replay", "recover_stock_row"])]
+    pub stock_row_output: Option<PathBuf>,
     /// After matched `--check-replay`, inspect SoraFS authority upgrade inputs at the exact
     /// historical cut asserted by this closed JSON request. Inspect only: no draft or signing.
     #[arg(long, value_name = "REQUEST_JSON", requires_all = ["check_replay", "runtime_addition_review_output"], conflicts_with = "rehearse_sorafs_repair")]
@@ -2491,7 +2498,12 @@ impl Iroha {
         ),
         StartError,
     > {
-        let prepared = Box::pin(PreparedStartup::prepare(config, genesis)).await?;
+        let prepared = Box::pin(PreparedStartup::prepare(
+            config,
+            genesis,
+            runtime_deps.sumeragi_pq_finality.as_deref(),
+        ))
+        .await?;
         Box::pin(Self::activate_with_runtime_deps(
             build,
             prepared,
@@ -3008,20 +3020,34 @@ impl Iroha {
         // Every final handshake, including a restored or emergency-Fast node,
         // binds the same authenticated original genesis fee policy. Current-height
         // monetary updates must not prevent an older peer from joining the chain.
-        let handshake_genesis = effective_genesis.ok_or_else(|| {
-            Report::new(StartError::InitKura)
-                .attach("native handshake requires exact signed genesis")
-        })?;
-        let mut config_caps = if emergency_fast {
-            build_signed_genesis_consensus_config_caps(
-                &config.nexus,
-                handshake_genesis,
+        let mut config_caps = if let Some(origin) = kura.taira_origin() {
+            if emergency_fast || effective_genesis.is_some() || prepared_sumeragi.is_none() {
+                return Err(Report::new(StartError::InitKura)
+                    .attach("Taira handshake requires completed strict adoption"));
+            }
+            let fees = origin.fee_policy().map_err(|error| {
+                Report::new(StartError::StartP2p).attach(error.to_string())
+            })?;
+            build_consensus_config_caps(
+                &state.nexus_snapshot(),
+                Some(&fees),
                 compliance_policy_digest,
                 lane_manifest_policy_digest,
             )
         } else {
+            let handshake_genesis = effective_genesis.ok_or_else(|| {
+                Report::new(StartError::InitKura)
+                    .attach("native handshake requires exact signed genesis")
+            })?;
+            let restored;
+            let nexus = if emergency_fast {
+                &config.nexus
+            } else {
+                restored = state.nexus_snapshot();
+                &restored
+            };
             build_signed_genesis_consensus_config_caps(
-                &state.nexus_snapshot(),
+                nexus,
                 handshake_genesis,
                 compliance_policy_digest,
                 lane_manifest_policy_digest,
@@ -8681,6 +8707,17 @@ fn run_main_with_config_guard(
         );
     }
     if args.startup.check_replay {
+        if let Some(selection) = args.startup.recover_stock_row {
+            let output = args.startup.stock_row_output.as_deref().ok_or_else(|| {
+                Report::new(MainError::CheckReplay).attach("Stock recovery output is required")
+            })?;
+            return replay_check::stock_row::run(
+                &config,
+                selection,
+                output,
+                args.config.as_deref(),
+            );
+        }
         if let Some(height) = args.startup.export_runtime_checkpoint {
             let output = args
                 .startup
@@ -8877,7 +8914,7 @@ fn run_main_with_config_guard(
         .map_err(Report::from)
         .change_context(MainError::IrohaStart)?;
     let logger = init_startup_logger(&rt, config.logger.clone())?;
-    let result = match prepare_with_runtime_deps(&rt, config, genesis, |config| {
+    let result = match prepare_with_runtime_deps(&rt, config, genesis, pq_runtime, |config| {
         let runtime_deps = if emergency_fast {
             iroha_logger::warn!(
                 "emergency Fast startup skipped deployment runtime-provider projection and resolution"
@@ -8949,8 +8986,6 @@ fn run_main_with_config_guard(
                 }
             }
         };
-        let mut runtime_deps = runtime_deps;
-        runtime_deps.sumeragi_pq_finality = pq_runtime;
         Ok(runtime_deps.with_sumeragi_fresh_key_assertion(args.startup.sumeragi_assert_fresh_key))
     }) {
         Ok((mut prepared, runtime_deps)) => {
@@ -9021,15 +9056,23 @@ fn prepare_with_runtime_deps(
     runtime: &tokio::runtime::Runtime,
     config: Config,
     genesis: Option<GenesisBlock>,
+    pq_runtime: Option<Arc<dyn PqFinalityRuntimeV1>>,
     resolve: impl FnOnce(&Config) -> ReportResult<IrohaRuntimeDeps, MainError>,
 ) -> ReportResult<(PreparedStartup, IrohaRuntimeDeps), MainError> {
     let prepared = runtime
-        .block_on(PreparedStartup::prepare(config, genesis))
+        .block_on(PreparedStartup::prepare(
+            config,
+            genesis,
+            pq_runtime.as_deref(),
+        ))
         .change_context(MainError::IrohaStart)?;
     // Deliberately outside every runtime enter/block_on guard. This synchronous borrowed
     // deployment API may perform blocking I/O or create its own runtime.
     match resolve(prepared.config()) {
-        Ok(dependencies) => Ok((prepared, dependencies)),
+        Ok(mut dependencies) => {
+            dependencies.sumeragi_pq_finality = pq_runtime;
+            Ok((prepared, dependencies))
+        }
         Err(error) => match runtime.block_on(prepared.close()) {
             Ok(()) => Err(error),
             Err(cleanup) => {
@@ -9917,8 +9960,9 @@ fn verify_genesis_metadata(
             Ok(algorithm @ (Algorithm::BlsNormal | Algorithm::MlDsa))
                 if algorithm == config.common.key_pair.algorithm() => {}
             Ok(_) => {
-                return Err(Report::new(MainError::Config)
-                    .attach(format!("trusted peer {peer_id} must match the node consensus suite")));
+                return Err(Report::new(MainError::Config).attach(format!(
+                    "trusted peer {peer_id} must match the node consensus suite"
+                )));
             }
             Err(err) => {
                 return Err(Report::new(MainError::Config).attach(format!(
@@ -11160,7 +11204,7 @@ mod tests {
             .expect("two-phase host boundary")
             .1;
         let preparation = host_boundary
-            .find(".block_on(PreparedStartup::prepare(config,genesis))")
+            .find(".block_on(PreparedStartup::prepare(config,genesis,pq_runtime.as_deref()")
             .expect("one original native preparation");
         let provider = host_boundary
             .find("matchresolve(prepared.config())")
@@ -13389,6 +13433,8 @@ mod tests {
                     rehearse_taira_activation: None,
                     rehearse_taira_sponsor_stage: None,
                     rehearse_taira_keyed_state: false,
+                    recover_stock_row: None,
+                    stock_row_output: None,
                     repair_execution_time_ms: None,
                     runtime_addition_review_request: None,
                     runtime_addition_review_output: None,
@@ -13489,6 +13535,8 @@ mod tests {
                     rehearse_taira_activation: None,
                     rehearse_taira_sponsor_stage: None,
                     rehearse_taira_keyed_state: false,
+                    recover_stock_row: None,
+                    stock_row_output: None,
                     repair_execution_time_ms: None,
                     runtime_addition_review_request: None,
                     runtime_addition_review_output: None,

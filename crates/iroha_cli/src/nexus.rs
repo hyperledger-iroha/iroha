@@ -104,7 +104,7 @@ impl Run for PublicLaneCommitteeSubmitArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         use iroha::data_model::{isi::SetParameter, parameter::Parameter};
 
-        // Both operations bind their exact frozen transition. Core reconstructs the
+        // Each operation binds its exact frozen transition. Core reconstructs the
         // network-bound target generation and readiness challenge from that preparation.
         let operation: ValidatorCommitteeOperationV1 =
             crate::staking::load_committee_json(&self.file, "--file")?;

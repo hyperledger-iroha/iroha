@@ -926,43 +926,49 @@ struct StartupIdentity {
     config_fingerprint: iroha_crypto::Hash,
 }
 
-// A State restored from an authenticated snapshot at `height` (E56). The stored signed genesis
-// supplies the instance identity and the restored native tip the applied cut; nothing is
-// re-executed here, and replay continues from the block after the tip. An isolated replay
-// reads lane frames from the original store and publishes only into its temporary Kura.
-fn prepare_restored(
-    inputs: PrepareInputs,
+fn restored_taira_identity(
+    inputs: &PrepareInputs,
     height: u64,
-    isolated_source: Option<IsolatedSource>,
-) -> Result<Prepared, NodeError> {
-    // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
-    // configuration installed, rebuild its complete selected schema and require the parent
-    // State root that the certified successor of its tip binds, before anything is built
-    // from it or replayed onto it. Nonempty LtHash snapshots are refused by the decoder:
-    // a World-only root cannot authenticate the State-level fields.
-    inputs
-        .state
-        .authenticate_restored_keyed_state()
-        .map_err(|reason| NodeError::Replay {
-            height,
-            reason: ReplayError::StateRoot(reason),
-        })?;
-    // A local snapshot signature authenticates bytes, not consensus State. Only
-    // the verified complete claim may advance the durable history boundary.
-    // This also applies to a copied-store replay without adoption configuration.
-    if let Some(boundary) = crate::runtime::checkpoint::history_boundary(
-        &inputs.state.world_view(),
-        inputs
-            .state
-            .latest_block_creation_time_ms_fast()
-            .unwrap_or(0),
-    ) {
-        inputs
-            .state
-            .kura()
-            .record_history_boundary(&boundary)
-            .map_err(|error| NodeError::Input(error.to_string()))?;
+    origin: &iroha_data_model::sumeragi_finality::taira_history::TairaOriginV1,
+) -> Result<StartupIdentity, NodeError> {
+    use iroha_data_model::sumeragi_finality::pq::TAIRA_CHAIN_ID_V1;
+    let anchor = crate::runtime::checkpoint::committed_anchor(&inputs.state.world_view());
+    if inputs.genesis.is_some()
+        || inputs.consensus_mode != ConsensusMode::Npos
+        || inputs.genesis_account != AccountId::new(origin.authority().clone())
+        || inputs.state.network_id_ref() != &origin.initial_epoch().network_id
+        || inputs.state.chain_id_ref().as_ref() != TAIRA_CHAIN_ID_V1
+        || inputs.state.kura().upgrade_checkpoint().is_none_or(|cut| {
+            height <= cut.height
+                || anchor.as_ref().is_none_or(|anchor| {
+                    anchor.record.height != cut.height
+                        || &anchor.record.block_hash != cut.block_hash.as_ref()
+                })
+        })
+    {
+        return Err(NodeError::Input(
+            "Taira snapshot differs from signed adoption authority".into(),
+        ));
     }
+    let (block_hash, result) = origin.genesis_decision();
+    let genesis_epoch = schedule::core_epoch(origin.initial_epoch())
+        .map_err(|error| NodeError::Input(error.to_string()))?
+        .id;
+    Ok(StartupIdentity {
+        instance: origin.instance(),
+        root_scope: iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        tip: GenesisTip {
+            block_hash: Hash32(block_hash),
+            result: Hash32(result),
+        },
+        genesis_epoch,
+        config_fingerprint: origin
+            .config_fingerprint()
+            .map_err(|e| NodeError::Input(e.to_string()))?,
+    })
+}
+
+fn restored_current_identity(inputs: &PrepareInputs) -> Result<StartupIdentity, NodeError> {
     let chain_id = inputs.state.chain_id_ref().to_string();
     let Some((block, _certificate, tip)) = startup::stored_genesis(&inputs.state)? else {
         return Err(NodeError::Input(
@@ -998,23 +1004,78 @@ fn prepare_restored(
     let genesis_epoch = schedule::core_epoch(&signed_epoch)
         .map_err(|error| NodeError::Input(error.to_string()))?
         .id;
+    Ok(StartupIdentity {
+        instance,
+        root_scope,
+        tip,
+        genesis_epoch,
+        config_fingerprint,
+    })
+}
+
+// A State restored from an authenticated snapshot at `height` (E56). The stored signed genesis
+// supplies the instance identity and the restored native tip the applied cut; nothing is
+// re-executed here, and replay continues from the block after the tip. An isolated replay
+// reads lane frames from the original store and publishes only into its temporary Kura.
+fn prepare_restored(
+    inputs: PrepareInputs,
+    height: u64,
+    isolated_source: Option<IsolatedSource>,
+) -> Result<Prepared, NodeError> {
+    // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
+    // configuration installed, rebuild its complete selected schema and require the parent
+    // State root that the certified successor of its tip binds, before anything is built
+    // from it or replayed onto it. Nonempty LtHash snapshots are refused by the decoder:
+    // a World-only root cannot authenticate the State-level fields.
+    let verified_claim = inputs
+        .state
+        .authenticate_restored_keyed_state()
+        .map_err(|reason| NodeError::Replay {
+            height,
+            reason: ReplayError::StateRoot(reason),
+        })?;
+    if inputs.state.kura().taira_origin().is_some() && !verified_claim {
+        return Err(NodeError::Input(
+            "Taira adoption requires a freshly authenticated keyed snapshot".into(),
+        ));
+    }
+    // A local snapshot signature authenticates bytes, not consensus State. Only
+    // the verified complete claim may advance the durable history boundary.
+    // This also applies to a copied-store replay without adoption configuration.
+    if let Some(boundary) = crate::runtime::checkpoint::history_boundary(
+        &inputs.state.world_view(),
+        inputs
+            .state
+            .latest_block_creation_time_ms_fast()
+            .unwrap_or(0),
+    ) {
+        inputs
+            .state
+            .kura()
+            .record_history_boundary(&boundary)
+            .map_err(|error| NodeError::Input(error.to_string()))?;
+    }
+    let identity = if let Some(origin) = inputs.state.kura().taira_origin() {
+        if isolated_source.is_some() {
+            return Err(NodeError::Input(
+                "Taira adoption cannot replay from genesis".into(),
+            ));
+        }
+        restored_taira_identity(&inputs, height, origin)?
+    } else {
+        restored_current_identity(&inputs)?
+    };
     let applied = inputs
         .state
         .view()
         .native_execution_tip()
-        .filter(|native| native.height() == height && native.root_scope() == root_scope)
+        .filter(|native| native.height() == height && native.root_scope() == identity.root_scope)
         .ok_or_else(|| {
             NodeError::Input("the restored State has no native tip at its height".into())
         })?;
     assemble_prepared(
         inputs,
-        &StartupIdentity {
-            instance,
-            root_scope,
-            tip,
-            genesis_epoch,
-            config_fingerprint,
-        },
+        &identity,
         (height, applied.core_hash()),
         isolated_source,
     )

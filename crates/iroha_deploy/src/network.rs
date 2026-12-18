@@ -26,7 +26,7 @@ use crate::{
         append_localnet_service_fee_bootstrap, append_peer_pop, apply_parameter_overrides,
         generate_genesis_key_pair, generate_raw_genesis, insert_localnet_signed_nexus_settings,
         localnet_bootstrap_staking_policy, localnet_dataspace_fault_tolerance,
-        localnet_ephemeral_identity, localnet_gas_account_id, localnet_gas_custody_parameter,
+        localnet_gas_account_id, localnet_gas_custody_parameter, localnet_identity_with_algorithm,
         localnet_npos_stake_amount, localnet_root_fee_policy, localnet_staking_policy,
         parse_localnet_peer_config, resolve_localnet_chain_discriminant,
         resolve_localnet_da_proof_policies, validate_localnet_crypto_policy,
@@ -216,7 +216,7 @@ pub fn generate_network<T: Write>(opts: &NetworkOptions, writer: &mut BufWriter<
     init_instruction_registry();
     let peers = validate_network_roster(&opts.validators)?;
     let validator_algorithm = opts.validators[0].algorithm();
-    crate::localnet::validate_validator_suite(validator_algorithm, opts.consensus_mode)?;
+    crate::localnet::validate_validator_suite(validator_algorithm)?;
     let chain_id = resolve_network_chain_id(opts.chain_id.as_deref())?;
     let chain_discriminant =
         resolve_localnet_chain_discriminant(&chain_id, opts.chain_discriminant)?;
@@ -230,9 +230,18 @@ pub fn generate_network<T: Write>(opts: &NetworkOptions, writer: &mut BufWriter<
         .wrap_err("prepare the owner-only network secrets directory")?;
     // Scope every account literal of genesis, configs and the client to this chain.
     let _chain_discriminant = chain_discriminant.map(ChainDiscriminantGuard::enter);
-    let (genesis_public_key, genesis_private) = generate_genesis_key_pair(None, GENESIS_SEED)
-        .wrap_err("generate the network genesis key pair")?;
-    let operator = localnet_ephemeral_identity(None, b"operator-root")
+    let ledger_algorithm = if validator_algorithm == Algorithm::MlDsa {
+        Algorithm::MlDsa
+    } else {
+        Algorithm::default()
+    };
+    let (genesis_public_key, genesis_private) = if ledger_algorithm == Algorithm::MlDsa {
+        crate::localnet::signer_key_pair(ledger_algorithm, None, &[], GENESIS_SEED)
+    } else {
+        generate_genesis_key_pair(None, GENESIS_SEED)
+    }
+    .wrap_err("generate the network genesis key pair")?;
+    let operator = localnet_identity_with_algorithm(None, b"operator-root", ledger_algorithm)
         .wrap_err("generate the network operator key pair")?;
     let genesis = compose_network_genesis(
         &opts.validators,
@@ -328,6 +337,9 @@ pub fn generate_network<T: Write>(opts: &NetworkOptions, writer: &mut BufWriter<
     )?;
     writeln!(writer, "validators: {}", peers.get())?;
     writeln!(writer, "validator_algorithm: {validator_algorithm}")?;
+    if opts.consensus_mode == SumeragiConsensusMode::Npos {
+        writeln!(writer, "epoch_randomness: threshold BLS beacon")?;
+    }
     writeln!(writer, "network_config: {}", network_config_path.display())?;
     writeln!(writer, "genesis_signed: {}", genesis_signed_path.display())?;
     writeln!(

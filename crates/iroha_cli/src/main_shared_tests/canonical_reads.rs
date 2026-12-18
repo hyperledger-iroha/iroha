@@ -1169,6 +1169,14 @@ fn committee_operations_fixture() -> Vec<iroha::data_model::nexus::ValidatorComm
                 },
             },
         }),
+        ValidatorCommitteeOperationV1::AdmitPqSeat(AdmitPqSeatV1 {
+            transition_id: [7; 32],
+            target_epoch: 2,
+            readiness: PqSeatReadinessV1 {
+                validator_index: 30,
+                signature: vec![0x6b; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES],
+            },
+        }),
         ValidatorCommitteeOperationV1::AdmitSeat(AdmitValidatorCommitteeSeatV1 {
             transition_id: [7; 32],
             target_epoch: 2,
@@ -1243,6 +1251,23 @@ fn committee_submit_rejects_missing_and_unknown_fields_before_signing() {
     for operation in committee_operations_fixture() {
         let mut variants = Vec::new();
         let original = norito::json::to_value(&operation).unwrap();
+        if let ValidatorCommitteeOperationV1::AdmitPqSeat(admission) = &operation {
+            for mutation in 0..4 {
+                let mut malformed = admission.clone();
+                match mutation {
+                    0 => malformed.readiness.validator_index = 31,
+                    1 => malformed.readiness.signature.push(1),
+                    2 => {
+                        malformed.readiness.signature.pop().unwrap();
+                    }
+                    _ => malformed.readiness.signature.fill(0),
+                }
+                variants.push(
+                    norito::json::to_value(&ValidatorCommitteeOperationV1::AdmitPqSeat(malformed))
+                        .unwrap(),
+                );
+            }
+        }
         if let ValidatorCommitteeOperationV1::AdmitSeat(admission) = &operation {
             let proof_bytes = iroha_crypto::threshold_bls::THRESHOLD_BLS_PUBLIC_KEY_BYTES;
             assert_eq!(admission.readiness.beacon.proof.x.len(), proof_bytes);

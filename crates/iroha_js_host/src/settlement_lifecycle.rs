@@ -30,7 +30,7 @@ pub use stock_settlement::{
     fork_stock_history_v1, inspect_stock_lobby_v1, receipt_stock_history_v1,
     review_stock_history_v1, split_stock_evidence_v1, verify_stock_checkpoint_v1,
     verify_stock_claim_v1, verify_stock_finality_v1, verify_stock_open_receipt_v1,
-    verify_stock_receipt_v1, verify_stock_settlement_v1,
+    verify_stock_pq_beacon_policy_v1, verify_stock_receipt_v1, verify_stock_settlement_v1,
 };
 
 /// Upper bound for JSON accepted by these helpers.

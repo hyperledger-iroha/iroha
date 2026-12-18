@@ -142,6 +142,7 @@ pub fn prepare_public_lane_plan(
                 assumed_execution_height
                     .checked_add(lead)
                     .ok_or_else(|| invalid("candidate key activation overflow"))?,
+                Some(&intent.peer_id),
             )?;
             monetary(
                 context.staker_asset,

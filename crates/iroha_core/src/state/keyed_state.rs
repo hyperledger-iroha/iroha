@@ -8,7 +8,10 @@
 
 #[cfg(test)]
 mod carrier_transition_tests;
+mod game_session_retention;
 mod recovery;
+
+pub use game_session_retention::GameSessionProofRetentionV1;
 
 use super::*;
 use crate::{
@@ -33,6 +36,8 @@ pub(super) struct KeyedCut {
     pub execution: Option<KeyedStateTreeV1>,
     pub published: KeyedStateTreeV1,
     pub schema: SelectedSchemaHandle,
+    /// Optional local export hints only. Never used for State roots or validation.
+    public_stock: Option<Arc<game_session_retention::PublicStockTouches>>,
 }
 
 /// What a decoded snapshot claims under the keyed profile: the complete State published at
@@ -51,6 +56,8 @@ pub(super) struct RestoredKeyedClaim {
 pub(super) struct KeyedVersions {
     current: Option<KeyedCut>,
     previous: Option<KeyedCut>,
+    /// Local publication notices only. Neither the sender nor its queue owns a State root.
+    retention: std::sync::Weak<game_session_retention::Registration>,
     /// Undischarged snapshot claim. While it is present the State has no version at its tip,
     /// so no block executes on it and no row proof is served.
     restored: Option<RestoredKeyedClaim>,
@@ -61,6 +68,7 @@ impl KeyedVersions {
         *self = Self {
             current: None,
             previous: None,
+            retention: std::sync::Weak::new(),
             restored: Some(claim),
         };
     }
@@ -75,6 +83,7 @@ impl KeyedVersions {
     }
     pub(super) fn install(&mut self, current: Option<KeyedCut>) -> Self {
         let mut retired = std::mem::take(self);
+        self.retention = retired.retention.clone();
         if let Some(next) = current {
             self.previous = if retired
                 .current
@@ -180,10 +189,7 @@ impl State {
         selectors: &[(String, Vec<u8>)],
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<FundedKeyedStateRows, String> {
-        use iroha_data_model::{
-            block::consensus::SumeragiRootScope,
-            sumeragi_finality::{MAX_STATE_PROOF_KEY_BYTES_V1, MAX_STATE_PROOF_TABLE_BYTES_V1},
-        };
+        use iroha_data_model::block::consensus::SumeragiRootScope;
         if tip.height() < 2
             || tip.root_scope() != SumeragiRootScope::Global
             || selectors.is_empty()
@@ -221,10 +227,30 @@ impl State {
             .execution
             .as_ref()
             .ok_or("no original keyed execution for a State restored at this height")?;
-        if &execution.root() != tip.commitment().execution.world_state_root.as_ref()
-            || execution.schema_digest() != cut.schema.digest
-        {
+        if &execution.root() != tip.commitment().execution.world_state_root.as_ref() {
             return Err("keyed version differs from the certified execution".into());
+        }
+        cut.prove_rows(selectors, budget)
+    }
+}
+
+impl KeyedCut {
+    /// Use only the original execution. Local exports await independent
+    /// verification of this exact block and root before use by any signer.
+    fn prove_rows(
+        &self,
+        selectors: &[(String, Vec<u8>)],
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<FundedKeyedStateRows, String> {
+        use iroha_data_model::sumeragi_finality::{
+            MAX_STATE_PROOF_KEY_BYTES_V1, MAX_STATE_PROOF_TABLE_BYTES_V1,
+        };
+        let execution = self
+            .execution
+            .as_ref()
+            .ok_or("no original keyed execution")?;
+        if execution.schema_digest() != self.schema.digest {
+            return Err("keyed version differs from the selected schema".into());
         }
         let headers = budget
             .try_reserve_bytes(
@@ -244,7 +270,7 @@ impl State {
             {
                 return Err("State proof selector exceeds its bound".into());
             }
-            cut.schema
+            self.schema
                 .schema
                 .check_key(table, key)
                 .map_err(|error| error.to_string())?;
@@ -283,9 +309,9 @@ impl State {
         }
         Ok(FundedKeyedStateRows {
             rows: KeyedStateRowsV1 {
-                height: tip.height(),
-                block_hash: tip.block_hash(),
-                schema_hash: cut.schema.digest,
+                height: self.tip.height(),
+                block_hash: self.tip.iroha_hash(),
+                schema_hash: self.schema.digest,
                 rows,
             },
             _reservations: retained,
@@ -443,6 +469,7 @@ impl StateBlockFields<'_> {
             published,
             execution: Some(execution.tree.clone()),
             schema,
+            public_stock: self.public_stock_touches(tip),
         })
     }
 }

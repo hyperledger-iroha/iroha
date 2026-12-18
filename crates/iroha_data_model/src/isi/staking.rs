@@ -119,7 +119,8 @@ isi! {
         pub registration: RegisterPublicLaneValidator,
         /// Expected election boundary, signed by the peer and recomputed at admission.
         pub activation_height: u64,
-        /// BLS-normal proof of possession for the fresh peer identity.
+        /// Consensus proof of possession for the peer identity. A global
+        /// candidate must use the incumbent validator signing suite.
         pub proof_of_possession: Vec<u8>,
         /// Peer signature over the network-bound candidate authorization.
         pub peer_signature: SignatureOf<PublicLaneCandidateAuthorization>,

@@ -1,6 +1,6 @@
 //! Private balance openings, authenticated grants and cross-wallet transfer constraints.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use plonky2::{
     field::types::{Field, PrimeField64},
     hash::hash_types::{HashOut, HashOutTarget},
@@ -12,7 +12,7 @@ use plonky2::{
 };
 
 use crate::{
-    B, F,
+    B, F, authorization,
     history::{self, COUNT},
     money::{Word, checked_balance, limbs},
     suite::H,
@@ -45,6 +45,7 @@ const TRANSFER: u32 = 105;
 const CREDIT: u32 = 106;
 const EXIT: u32 = 107;
 const STEP: u32 = 108;
+const INTENT: u32 = 109;
 
 pub(crate) fn hash(domain: u32, parts: &[&[F]]) -> Digest {
     let mut input = vec![F::from_canonical_u32(domain)];
@@ -91,6 +92,14 @@ pub(crate) fn credit_tag(incoming: &Statement) -> Digest {
     hash(CREDIT, &[&incoming.head.elements, &incoming.tag.elements])
 }
 
+/// Commit to the local predecessor and the operation authorized at this step.
+pub(crate) fn event_digest(prev: Digest, op: u32, tag: Digest) -> Digest {
+    hash(
+        STEP,
+        &[&prev.elements, &[F::from_canonical_u32(op)], &tag.elements],
+    )
+}
+
 pub(crate) fn exit_tag(root: Digest, slot: u32, account: Digest, amount: u128) -> Digest {
     hash(
         EXIT,
@@ -115,7 +124,8 @@ pub(crate) struct Statement {
     pub history: [Digest; COUNT],
 }
 impl Statement {
-    // Called only after verification with the locally constructed circuit and pinned key.
+    // Decoding alone never authorizes a statement. The transport also uses
+    // this projection to check canonical re-encoding before cyclic verification.
     pub(crate) fn parse(p: &[F]) -> Result<Self> {
         let h = |start| Digest {
             elements: std::array::from_fn(|i| p[start + i]),
@@ -140,6 +150,7 @@ pub(crate) struct Opening {
     pub key_id: Digest,
     pub scope: Digest,
     pub allowance: u128,
+    pub tree: Digest,
     pub path: [Digest; 2],
 }
 
@@ -172,6 +183,8 @@ pub(crate) struct Inputs {
     slot: Target,
     peer: Target,
     secret: HT,
+    tree: HT,
+    authorization: authorization::Targets,
     key_id: HT,
     scope: HT,
     path: [HT; 2],
@@ -189,6 +202,8 @@ impl Inputs {
             slot: b.add_virtual_target(),
             peer: b.add_virtual_target(),
             secret: b.add_virtual_hash(),
+            tree: b.add_virtual_hash(),
+            authorization: authorization::Targets::new(b),
             key_id: b.add_virtual_hash(),
             scope: b.add_virtual_hash(),
             path: std::array::from_fn(|_| b.add_virtual_hash()),
@@ -205,7 +220,9 @@ impl Inputs {
         pw: &mut PartialWitness<F>,
         owner: &Opening,
         step: &Step,
+        signature: &authorization::Signature,
     ) -> Result<()> {
+        self.authorization.set(pw, signature)?;
         for (t, v) in [
             (self.slot, owner.slot),
             (self.op, step.op),
@@ -215,6 +232,7 @@ impl Inputs {
         }
         for (t, v) in [
             (self.secret, owner.secret),
+            (self.tree, owner.tree),
             (self.key_id, owner.key_id),
             (self.scope, owner.scope),
             (self.path[0], owner.path[0]),
@@ -252,6 +270,7 @@ impl Inputs {
                 &owner.elements,
                 &self.key_id.elements,
                 &self.allowance,
+                &self.tree.elements,
             ],
         );
         for (bit, other) in bits.into_iter().zip(self.path) {
@@ -378,11 +397,19 @@ impl Inputs {
             std::array::from_fn(|i| choose(b, active, read(own, HISTORY + 4 * i), empty));
         let peer_history = std::array::from_fn(|i| read(peer, HISTORY + 4 * i));
         let history = history::extend(b, own_history, peer_history, receive, self.slot, seq, head);
-        b.register_public_inputs(&root.elements);
-        b.register_public_inputs(&[self.slot, seq, self.op]);
+        // The signature is checked against the exact constrained statement,
+        // including every imported row. No message or leaf index is provided
+        // by the prover. The cyclic key is separately pinned by the grant.
+        let mut statement = Vec::with_capacity(WIDTH);
+        statement.extend_from_slice(&root.elements);
+        statement.extend_from_slice(&[self.slot, seq, self.op]);
         for value in [head, tag, event].into_iter().chain(history) {
-            b.register_public_inputs(&value.elements);
+            statement.extend_from_slice(&value.elements);
         }
+        assert_eq!(statement.len(), WIDTH);
+        let message = digest(b, INTENT, &[&statement]);
+        self.authorization.constrain(b, seq, message, self.tree);
+        b.register_public_inputs(&statement);
         assert_eq!(b.num_public_inputs(), WIDTH);
         (active, receive)
     }
@@ -400,5 +427,167 @@ fn choose(b: &mut B, yes: BoolTarget, left: HT, right: HT) -> HT {
 fn bind(b: &mut B, when: BoolTarget, a: HT, c: HT) {
     for (x, y) in a.elements.into_iter().zip(c.elements) {
         b.conditional_assert_eq(when.target, x, y);
+    }
+}
+
+/// Independently construct the exact statement to authorize before proving.
+/// The signer sees one fixed-length digest covering the grant, sequence,
+/// operation, tags, state and every history cell in the circuit's public order.
+pub(crate) struct Intent {
+    pub statement: Statement,
+    event: Digest,
+}
+
+impl Intent {
+    pub(crate) fn message(&self) -> Digest {
+        let s = &self.statement;
+        let mut input = Vec::with_capacity(WIDTH);
+        input.extend_from_slice(&s.root.elements);
+        input.extend([s.slot, s.seq, s.op].map(F::from_canonical_u32));
+        for value in [s.head, s.tag, self.event].iter().chain(&s.history) {
+            input.extend_from_slice(&value.elements);
+        }
+        assert_eq!(input.len(), WIDTH);
+        hash(INTENT, &[&input])
+    }
+
+    pub(crate) fn new(
+        root: Digest,
+        owner: &Opening,
+        step: Step,
+        prior: Option<&Statement>,
+        incoming: Option<&Statement>,
+    ) -> Result<Self> {
+        let slot = owner.slot;
+        let op = step.op;
+        ensure!(
+            prior.is_some() == (op != BOOT) && incoming.is_some() == (op == RECEIVE),
+            "wrong intent parents"
+        );
+        let (prev, seq, mut history) = if let Some(p) = prior {
+            ensure!(
+                p.root == root && p.slot == slot && p.op != REDEEM,
+                "invalid local predecessor"
+            );
+            (
+                p.head,
+                p.seq
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("sequence overflow"))?,
+                p.history,
+            )
+        } else {
+            (Digest::ZERO, 0, [Digest::ZERO; COUNT])
+        };
+        ensure!(
+            (slot as usize) < history::WALLETS
+                && (seq as usize) < history::EVENTS
+                && (op == REDEEM || (seq as usize) + 1 < history::EVENTS),
+            "invalid event position"
+        );
+        ensure!((op == BOOT) == (step.amount == 0), "invalid event amount");
+        ensure!(
+            matches!(op, SEND | RECEIVE) || step.fee == 0,
+            "unexpected fee"
+        );
+        if matches!(op, SEND | RECEIVE) {
+            ensure!(
+                (step.peer as usize) < history::WALLETS
+                    && step.peer != slot
+                    && (op != RECEIVE || step.opening == prev),
+                "invalid counterparty or opening"
+            );
+        }
+        let (tag, balance) = match op {
+            BOOT => {
+                ensure!(step.balance == 0, "nonempty initial state");
+                (Digest::ZERO, Some(0))
+            }
+            LOAD => {
+                ensure!(
+                    prior.is_some_and(|p| p.op == BOOT)
+                        && step.balance == 0
+                        && step.amount == owner.allowance,
+                    "invalid load"
+                );
+                (Digest::ZERO, Some(step.amount))
+            }
+            SEND => {
+                let tag = transfer_tag(
+                    root,
+                    slot,
+                    step.peer,
+                    step.opening,
+                    step.nonce,
+                    step.amount,
+                    step.fee,
+                );
+                (
+                    tag,
+                    step.balance
+                        .checked_sub(step.amount)
+                        .and_then(|b| b.checked_sub(step.fee)),
+                )
+            }
+            RECEIVE => {
+                let sent = incoming.ok_or_else(|| anyhow::anyhow!("missing sender"))?;
+                ensure!(
+                    sent.op == SEND
+                        && sent.root == root
+                        && sent.slot == step.peer
+                        && sent.tag
+                            == transfer_tag(
+                                root,
+                                step.peer,
+                                slot,
+                                prev,
+                                step.nonce,
+                                step.amount,
+                                step.fee
+                            ),
+                    "wrong debit intent"
+                );
+                history::merge(&mut history, &sent.history)?;
+                (credit_tag(sent), step.balance.checked_add(step.amount))
+            }
+            REDEEM => {
+                ensure!(
+                    step.amount == step.balance && step.opening == owner.key_id,
+                    "invalid exit intent"
+                );
+                (exit_tag(root, slot, owner.key_id, step.amount), Some(0))
+            }
+            _ => anyhow::bail!("invalid authorization operation"),
+        };
+        let balance = balance.ok_or_else(|| anyhow::anyhow!("invalid authorized balance"))?;
+        let event = event_digest(prev, op, tag);
+        let head = hash(
+            STATE,
+            &[
+                &root.elements,
+                &owner.secret.elements,
+                &[F::from_canonical_u32(slot), F::from_canonical_u32(seq)],
+                &limbs(balance),
+                &event.elements,
+            ],
+        );
+        let position = slot as usize * history::EVENTS + seq as usize;
+        ensure!(
+            head != Digest::ZERO && history[position] == Digest::ZERO,
+            "occupied event position"
+        );
+        history[position] = head;
+        Ok(Self {
+            statement: Statement {
+                root,
+                slot,
+                seq,
+                op,
+                head,
+                tag,
+                history,
+            },
+            event,
+        })
     }
 }

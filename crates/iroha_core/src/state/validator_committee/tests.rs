@@ -218,6 +218,7 @@ pub fn fixture_with_native_selection(
             },
         }),
         readiness: Vec::new(),
+        pq_readiness: Vec::new(),
         outcome: None,
     };
     for (index, signer) in signers.iter().enumerate() {

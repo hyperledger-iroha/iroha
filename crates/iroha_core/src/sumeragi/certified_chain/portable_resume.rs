@@ -195,7 +195,10 @@ impl PortableParent {
                 core_hash: parent.core_hash(),
                 result: parent.result(),
                 root_scope: scope,
-                beacon: parent.certified_result().commitment().beacon,
+                beacon: ParentBeacon::from_checked(
+                    parent.certified_result().commitment(),
+                    parent.core_header(),
+                ),
             },
             schedule,
             authority: PrefixAuthority::Transient(Arc::new(authority)),

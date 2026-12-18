@@ -41,7 +41,40 @@ impl State {
         // The native tip restore verified the certified prefix through this height and its
         // successor. An omitted checkpoint body stays absent: the separate portable verifier
         // supplies only its successor-authenticated header and P_H, never a native receipt.
-        let header = if self.kura.checkpoint_prefix_height() == Some(claim.tip.height()) {
+        let header = if self.kura.taira_origin().is_some() {
+            // Taira's complete archive and current suffix were already walked
+            // during restoration. Resolve this exact current receipt against
+            // the authenticated tip without opening a retired genesis body.
+            let index = usize::try_from(claim.tip.height())
+                .ok()
+                .and_then(core::num::NonZeroUsize::new)
+                .ok_or_else(|| Error::Capture("invalid Taira snapshot height".into()))?;
+            let mut tip = None;
+            view.canonical_history()
+                .visit_executed_backwards_from_checkpoints(
+                    index,
+                    index,
+                    |_, _| Ok(()),
+                    |receipt| {
+                        tip = Some(receipt);
+                        Ok(core::ops::ControlFlow::Break(()))
+                    },
+                )
+                .map_err(history_error)?;
+            let block =
+                tip.ok_or_else(|| Error::Capture("missing Taira snapshot receipt".into()))?;
+            if block.height() != claim.tip.height()
+                || block.block_hash() != claim.tip.iroha_hash()
+                || block.core_hash() != claim.tip.core_hash()
+                || block.result() != claim.tip.result()
+                || block.root_scope() != claim.tip.root_scope()
+            {
+                return Err(Error::Capture(
+                    "restored Taira keyed State differs from its certified tip".into(),
+                ));
+            }
+            block.block().header()
+        } else if self.kura.checkpoint_prefix_height() == Some(claim.tip.height()) {
             let hashes = self.committed_block_hashes_snapshot();
             let portable = self
                 .kura
@@ -103,6 +136,7 @@ impl State {
             execution: None,
             published,
             schema,
+            public_stock: None,
         })));
         Ok(true)
     }
@@ -158,6 +192,52 @@ impl State {
                 CutError::Deferred(reason) => Error::KeyedDeferred(reason),
             })?;
         Ok((schema, cold))
+    }
+
+    /// Read-only predecessor of a locally published pulse. A replacement
+    /// overlay exposes the retained original rows without block-start work.
+    /// The caller verifies both original tips, holds the generation fence
+    /// through consumption, and drops this overlay without applying it.
+    pub(crate) fn pq_predecessor_world(
+        &self,
+        previous: NativeExecutionTip,
+        current: NativeExecutionTip,
+        expected: KeyedStateRoot,
+    ) -> Result<WorldBlock<'_>, String> {
+        let world = self
+            .world
+            .try_block_and_revert(&self.ivm_execution_budget())
+            .map_err(|error| error.to_string())?;
+        if runtime::keyed_state::selected(world.runtime_selection.get()) {
+            // The publication owner installs previous only on consecutive
+            // successful commits. Snapshot decoding cannot populate it. In
+            // particular, restoration at B−1 requires a separate B−2 replay.
+            let schema = schema_for_world(&world, &self.ivm_execution_budget())
+                .map_err(|_| "unavailable pre-opening schema")?;
+            let versions = self.keyed_versions.lock();
+            let original = versions
+                .previous
+                .as_ref()
+                .filter(|cut| cut.tip == previous)
+                .ok_or("missing original pre-opening keyed publication")?;
+            if versions
+                .current
+                .as_ref()
+                .is_none_or(|cut| cut.tip != current || cut.execution.is_none())
+                || KeyedStateRoot(original.published.root()) != expected
+                || original.schema.digest != schema.digest
+            {
+                return Err("PQ election keyed publications differ from certified parent".into());
+            }
+        } else {
+            let selection = world.runtime_selection.get();
+            let captured = crate::state::world_projection::WorldStateAccumulator::capture(&world)?
+                .root(selection)?;
+            if captured != world.state_accumulator.get().root(selection)? || expected != captured {
+                return Err("PQ election predecessor World differs from certified parent".into());
+            }
+        }
+        Ok(world)
     }
 
     /// Verify the selected State commitment at the end of native replay. This is an

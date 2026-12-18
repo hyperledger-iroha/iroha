@@ -36,7 +36,7 @@ network and dataspace deployment and recovery so the client matches the worker a
 The CLI package requires no Mochi desktop;
 `cargo xtask mochi-bundle` remains the separate desktop application packager.
 
-Kagami supports BLS-normal and ML-DSA-65 validator keys for fixed Sumeragi committees.
+Kagami supports BLS-normal and ML-DSA-65 validator identities for fixed and NPoS committees.
 Optional crypto features come from `iroha_crypto`:
 
 - `--features gost` enables the TC26 GOST R 34.10-2012 parameter sets
@@ -169,8 +169,10 @@ iroha3d --config node/config.toml --sumeragi-assert-fresh-key
 `network create`, and never replaces existing keys or config.
 
 For ML-DSA-65, pass `--validator-algorithm ml-dsa` to `node init` on **every**
-validator host. The default is `bls_normal`. Keep the default permissioned mode
-in `network create`. It infers the suite from the public roster, verifies each proof
+validator host. The default is `bls_normal`. For Stock, keep the default
+permissioned mode. The `network create` command infers the suite from the public
+roster, generates independent genesis and operator keys using ML-DSA-65 for
+an ML-DSA roster, verifies each proof
 of possession, checks for an exact `3f + 1` committee of distinct keys at distinct
 addresses, and signs genesis with a fresh genesis key. `network.toml` holds the chain, roster, `[genesis]` and every
 consensus-bound section the genesis was signed with; with `genesis.signed.nrt` and
@@ -210,8 +212,17 @@ native suites. Registering a key cannot change the fixed committee. Narrowing
 `sumeragi.keys.allowed_algorithms` locally causes the daemon to reject the
 configuration after replay. Stock clients still require a separately provisioned
 finality policy, execution and witness quorums, and an evidence service.
-NPoS and the public Taira generator use a BLS threshold beacon. Generators
-reject an ML-DSA committee with `--consensus-mode npos`.
+
+For NPoS testing, both `localnet generate` and `network create` accept an
+ML-DSA roster with `--consensus-mode npos`. This selects ML-DSA for validator
+votes and ceremony messages. Epoch selection still uses the threshold BLS
+beacon. Commission that beacon before the first scheduled pulse.
+For 22 through 31 ML-DSA seats, `localnet generate` increases the signed
+transaction and decompression limits to fit the larger ceremony. The
+block size, availability limits and non-transaction reserve stay fixed.
+Existing networks keep their own committed limits. Strict Stock
+rejects this consensus mode at policy installation. The public profile
+requirements remain in [Kagami profiles](../../specs/kagami_profiles.md).
 
 Direct NPoS localnet:
 

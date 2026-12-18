@@ -19,6 +19,27 @@ pub(super) async fn sign(
     trust: &StockTrustV1,
     request: Request<'_>,
 ) -> Result<SignedTransaction> {
+    sign_from_policy(
+        network,
+        relay,
+        wallet,
+        &finality.policy,
+        Some((finality, trust)),
+        request,
+    )
+    .await
+}
+
+// The commissioned desktop case supplies public operator pages and a keyed
+// observation. A native wallet still requires its own fresh validator reads.
+pub(super) async fn sign_from_policy(
+    network: &Network,
+    relay: &Client,
+    wallet: &RelayWallet,
+    policy: &StockFinalityPolicyV1,
+    live: Option<(&TestFinality, &StockTrustV1)>,
+    request: Request<'_>,
+) -> Result<SignedTransaction> {
     let Request {
         source,
         outcome,
@@ -68,6 +89,7 @@ pub(super) async fn sign(
     let requested = TransactionBuilder::from_payload(payload)?;
     let approved = match wallet {
         RelayWallet::Native(_) => {
+            let (finality, trust) = live.ok_or_else(|| eyre!("missing native wallet reads"))?;
             // The wallet owns the approval and signature. Its test-only confirmation
             // checks the exact reviewed digest and outcome, with no ambient signing API.
             let temp = tempfile::tempdir()?;
@@ -82,6 +104,7 @@ pub(super) async fn sign(
                 store.import_key_pair("stock-relayer", &context, relay.client().key_pair())?;
             let order = StockOrderV1 {
                 wallet,
+                trust_profile: iroha_wallet::stock::StockTrustProfileV1::Strict,
                 session_id,
                 revision: source.revision,
                 xor_asset: source.asset_definition.clone(),
@@ -139,7 +162,7 @@ pub(super) async fn sign(
             });
             exchange.write_atomic(
                 "policy.norito",
-                &norito::encode_canonical(&finality.policy)?,
+                &norito::encode_canonical(policy)?,
                 PublishMode::CreateNew,
             )?;
             exchange.write_atomic("approval.norito", approval_frame, PublishMode::CreateNew)?;

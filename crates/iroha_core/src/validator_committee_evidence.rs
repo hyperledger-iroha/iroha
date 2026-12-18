@@ -14,7 +14,8 @@ use crate::{
         RetainedFinalizedGlobalThresholdBeaconSessionV1, ValidatedGlobalThresholdBeaconSessionV1,
     },
     state::{
-        World, validator_committee::verify_progress, verify_threshold_key_lifecycle_certificate_v1,
+        FrozenLifecycleTarget, ThresholdKeyLifecycleCertificateErrorV1, World,
+        validator_committee::verify_progress, verify_lifecycle_certificate_with_target_v1,
     },
 };
 use iroha_allocation::AllocationBudget;
@@ -31,6 +32,12 @@ use iroha_data_model::{
 };
 use iroha_model_base::chain::ChainId;
 use norito::{NoritoDeserialize, NoritoSerialize};
+
+mod pages;
+pub use pages::{
+    CommitteeHistoryPagesV1, verify_paged_validator_committee_provisioning_evidence_v1,
+    verify_paged_validator_committee_selection_evidence_v1,
+};
 
 /// Join an observed transition to the exact independently certified native selecting boundary.
 ///
@@ -67,12 +74,12 @@ pub fn validate_validator_committee_selection_binding_v1(
     {
         return Err("committee preparation differs from selecting native result".into());
     }
-    preparation.validate_against_preparing_authorization(&boundary.next.authorization)
+    boundary.next.validate_preparation(preparation)
 }
 
 /// Maximum encoded public evidence size, independent of caller transport limits.
 pub const COMMITTEE_PROVISIONING_EVIDENCE_MAX_BYTES_V1: usize = 64 * 1024 * 1024;
-/// Maximum contiguous finality artifacts admitted in one offline operation.
+/// Maximum contiguous finality artifacts in a single committee journal.
 pub const COMMITTEE_PROVISIONING_FINALITY_MAX_COUNT_V1: usize = 65_536;
 
 /// Finalized selection proof used before any target DKG transcript exists.
@@ -94,7 +101,8 @@ pub const COMMITTEE_PROVISIONING_FINALITY_MAX_COUNT_V1: usize = 65_536;
 pub struct ValidatorCommitteeSelectionEvidenceV1 {
     /// Selection observation whose immutable preparation must match finality.
     pub status: ValidatorCommitteeStatusV1,
-    /// Contiguous canonical finality from independently pinned signed genesis.
+    /// Original journal through the observed tip. In paged mode the caller
+    /// supplies all preceding pages from independently pinned signed genesis.
     pub finality_journal: NativeFinalityJournal,
 }
 
@@ -121,6 +129,28 @@ impl VerifiedValidatorCommitteeSelectionV1 {
     /// Latest authenticated height before the preparation cutoff.
     pub fn observed_height(&self) -> u64 {
         self.observed_height
+    }
+
+    /// Authenticate the incumbent quorum for this exact selected DKG. A draft
+    /// can target a future height. This check establishes neither inclusion nor
+    /// validity of the public transcript, which the caller must verify separately.
+    ///
+    /// # Errors
+    /// Rejects a different attempt, predecessor, preparation window or signing quorum.
+    pub fn verify_beacon_quorum(
+        &self,
+        certificate: &ThresholdKeyLifecycleCertificateV1,
+    ) -> Result<(), ThresholdKeyLifecycleCertificateErrorV1> {
+        let target = FrozenLifecycleTarget::from_selection(self)
+            .filter(|target| target.matches(certificate))
+            .ok_or(ThresholdKeyLifecycleCertificateErrorV1::ContextMismatch)?;
+        verify_lifecycle_certificate_with_target_v1(
+            certificate,
+            &self.incumbent_authority.network_id,
+            certificate.effective_height,
+            &self.incumbent_authority.validators,
+            Some(target),
+        )
     }
 }
 
@@ -161,13 +191,12 @@ pub fn verify_validator_committee_selection_evidence_v1(
     )
 }
 
-fn check_evidence_size<T: norito::core::SerializePayload>(
+fn check_evidence_size<T: NoritoSerialize>(
     evidence: &T,
     limits: NativeFinalityLimits,
 ) -> Result<(), String> {
     limits.validate()?;
-    let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-    let bytes = norito::core::encoded_payload_len(evidence).map_err(|error| error.to_string())?;
+    let bytes = norito::canonical_frame_len(evidence).map_err(|error| error.to_string())?;
     if bytes > limits.journal_bytes || bytes > COMMITTEE_PROVISIONING_EVIDENCE_MAX_BYTES_V1 {
         return Err("committee evidence exceeds its configured aggregate bound".into());
     }
@@ -182,21 +211,10 @@ fn verify_selection_observation(
     target_epoch: u64,
     transition_id: [u8; 32],
 ) -> Result<VerifiedValidatorCommitteeSelectionV1, NativeJournalError> {
-    let selected = status
-        .selected
-        .as_ref()
-        .ok_or("selection evidence lacks a frozen committee")?;
+    let selected = selection_for_attempt(status, network, target_epoch, transition_id)?;
     let preparation = &selected.transition.preparation;
-    preparation.validate()?;
-    if transition_id == [0; 32]
-        || status.network_id != network
-        || preparation.network_id != network
-        || status.target_epoch != target_epoch
-        || preparation.target_epoch != target_epoch
-        || preparation.transition_id()? != transition_id
-        || journal.blocks.len() > COMMITTEE_PROVISIONING_FINALITY_MAX_COUNT_V1
-    {
-        return Err("selection evidence differs from its exact network, attempt or bounds".into());
+    if journal.blocks.len() > COMMITTEE_PROVISIONING_FINALITY_MAX_COUNT_V1 {
+        return Err("committee history exceeds its block count".into());
     }
     let selecting_index = usize::try_from(preparation.selection_height)
         .ok()
@@ -215,12 +233,42 @@ fn verify_selection_observation(
     let selecting = reader
         .certified(preparation.selection_height)
         .map_err(NativeJournalError::History)?;
-    validate_validator_committee_selection_binding_v1(
-        &selected.transition,
-        &selecting,
-        &latest,
-        target_epoch,
-    )?;
+    verify_selected_receipts(&selected.transition, &selecting, &latest, target_epoch)
+}
+
+fn selection_for_attempt(
+    status: &ValidatorCommitteeStatusV1,
+    network: NetworkId,
+    target_epoch: u64,
+    transition_id: [u8; 32],
+) -> Result<&iroha_data_model::nexus::ValidatorCommitteeSelectionStatusV1, NativeJournalError> {
+    let selected = status
+        .selected
+        .as_ref()
+        .ok_or("selection evidence lacks a frozen committee")?;
+    let preparation = &selected.transition.preparation;
+    preparation.validate()?;
+    if transition_id == [0; 32]
+        || status.network_id != network
+        || preparation.network_id != network
+        || status.target_epoch != target_epoch
+        || preparation.target_epoch != target_epoch
+        || preparation.transition_id()? != transition_id
+    {
+        return Err("selection evidence differs from its exact network, attempt or bounds".into());
+    }
+    Ok(selected)
+}
+
+fn verify_selected_receipts(
+    transition: &ValidatorCommitteeTransitionV1,
+    selecting: &CertifiedBlock,
+    latest: &CertifiedBlock,
+    target_epoch: u64,
+) -> Result<VerifiedValidatorCommitteeSelectionV1, NativeJournalError> {
+    let latest_height = latest.height();
+    let preparation = &transition.preparation;
+    validate_validator_committee_selection_binding_v1(transition, selecting, latest, target_epoch)?;
     let current = &latest.commitment().schedule.current;
     let boundary = selecting
         .commitment()
@@ -246,7 +294,7 @@ fn verify_selection_observation(
             "selection observations differ from incumbent-certified native E+1 finality".into(),
         );
     }
-    preparation.validate_against_preparing_authorization(&current.authorization)?;
+    current.validate_preparation(preparation)?;
     let BeaconEpochBindingV1::Installed(incumbent_beacon) = current.authorization.beacon else {
         return Err("selection DKG requires an installed incumbent beacon".into());
     };
@@ -277,7 +325,7 @@ fn verify_selection_observation(
 pub struct ValidatorCommitteeProvisioningEvidenceV1 {
     /// Exact selected committee and cryptographically checkable progress observations.
     pub status: ValidatorCommitteeStatusV1,
-    /// Contiguous canonical finality from signed genesis through the observed tip.
+    /// Final page through the observed tip, or the full journal in single-page mode.
     pub finality_journal: NativeFinalityJournal,
     /// Exact incumbent quorum authorization for the pending public beacon transcript.
     pub beacon_finalization: ThresholdKeyLifecycleCertificateV1,
@@ -373,99 +421,92 @@ pub fn verify_validator_committee_provisioning_evidence_v1(
                         target_epoch,
                         transition_id,
                     )?;
-                    let status = &evidence.status;
-                    let transition = &status
-                        .selected
-                        .as_ref()
-                        .ok_or("missing selected attempt")?
-                        .transition;
-                    transition.validate()?;
-                    let preparation = &transition.preparation;
-                    if transition.outcome.is_some() || transition.credentials.is_none() {
-                        return Err("custody evidence is not a complete pending attempt".into());
-                    }
-                    let certificate = &evidence.beacon_finalization;
-                    let incumbent_beacon = selected.incumbent_beacon;
-                    if certificate.action != ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey
-                        || certificate.expected_active_session_id
-                            != Some(incumbent_beacon.session_id)
-                        || certificate.effective_height <= preparation.selection_height
-                        || certificate.effective_height >= preparation.first_height - 1
-                        || certificate.effective_height > selected.observed_height
-                    {
-                        return Err(
-                            "pending beacon certificate differs from its preparing authority"
-                                .into(),
-                        );
-                    }
-                    let finalizing = reader
-                        .certified(certificate.effective_height)
-                        .map_err(NativeJournalError::History)?;
-                    let latest = reader
-                        .certified(selected.observed_height)
-                        .map_err(NativeJournalError::History)?;
-                    let current = &latest.commitment().schedule.current;
-                    if finalizing.commitment().schedule.current != *current {
-                        return Err(
-                            "pending beacon certificate names a different native epoch".into()
-                        );
-                    }
-                    let peers = current
-                        .committee
-                        .iter()
-                        .map(|seat| seat.validator.clone())
-                        .collect::<Vec<_>>();
-                    verify_threshold_key_lifecycle_certificate_v1(
-                        certificate,
-                        &network,
-                        certificate.effective_height,
-                        &peers,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    let record: FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
-                        norito::decode_canonical_for_admission(
-                            &certificate.public_state,
-                            norito::canonical_decode_limits(certificate.public_state.len()),
-                        )
-                        .map_err(
-                            iroha_data_model::sumeragi::finality::NativeFinalityDecodeError::from,
-                        )
-                        .map_err(NativeJournalError::Decode)?;
-                    let retained = RetainedFinalizedGlobalThresholdBeaconSessionV1::admit(
-                        &record,
+                    verify_provisioning_receipts(
+                        evidence,
+                        network,
+                        selected,
                         session_budget,
-                    )?;
-                    if record.activated_at_height.is_some()
-                        || record.retired_at_height.is_some()
-                        || record.session.network_id != network
-                        || record.session.session_id != certificate.session_id
-                        || record.session.transcript_hash != certificate.transcript_hash
-                        || status.pending_beacon_session.as_ref() != Some(&record.session)
-                        || record.session.adaptive_dkg.finalized_at_height
-                            > certificate.effective_height
-                    {
-                        return Err(
-                            "pending beacon transcript differs from its exact certificate".into(),
-                        );
-                    }
-                    let mut world = World::new();
-                    let session = retained.session.clone();
-                    world
-                        .global_beacon_key_sessions
-                        .insert(session.session_id, retained);
-                    verify_progress(&world.view(), transition)?;
-                    Ok(VerifiedValidatorCommitteeProvisioningV1 {
-                        transition: transition.clone(),
-                        session,
-                        incumbent_authority: selected.incumbent_authority,
-                        incumbent_beacon,
-                        observed_height: selected.observed_height,
-                    })
+                        |height| {
+                            reader
+                                .certified(height)
+                                .map_err(NativeJournalError::History)
+                        },
+                    )
                 })(),
             )
         },
     )
     .map_err(ValidatorCommitteeProvisioningEvidenceError::Journal)?
+}
+
+fn verify_provisioning_receipts(
+    evidence: &ValidatorCommitteeProvisioningEvidenceV1,
+    network: NetworkId,
+    selected: VerifiedValidatorCommitteeSelectionV1,
+    session_budget: &AllocationBudget,
+    mut certified: impl FnMut(u64) -> Result<CertifiedBlock, NativeJournalError>,
+) -> Result<VerifiedValidatorCommitteeProvisioningV1, ValidatorCommitteeProvisioningEvidenceError> {
+    let status = &evidence.status;
+    let transition = &status
+        .selected
+        .as_ref()
+        .ok_or("missing selected attempt")?
+        .transition;
+    transition.validate()?;
+    let preparation = &transition.preparation;
+    if transition.outcome.is_some() || transition.credentials.is_none() {
+        return Err("custody evidence is not a complete pending attempt".into());
+    }
+    let certificate = &evidence.beacon_finalization;
+    let incumbent_beacon = selected.incumbent_beacon;
+    if certificate.action != ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey
+        || certificate.expected_active_session_id != Some(incumbent_beacon.session_id)
+        || certificate.effective_height <= preparation.selection_height
+        || certificate.effective_height >= preparation.first_height - 1
+        || certificate.effective_height > selected.observed_height
+    {
+        return Err("pending beacon certificate differs from its preparing authority".into());
+    }
+    let finalizing = certified(certificate.effective_height)?;
+    let latest = certified(selected.observed_height)?;
+    let current = &latest.commitment().schedule.current;
+    if finalizing.commitment().schedule.current != *current {
+        return Err("pending beacon certificate names a different native epoch".into());
+    }
+    selected
+        .verify_beacon_quorum(certificate)
+        .map_err(|error| error.to_string())?;
+    let record: FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
+        norito::decode_canonical_for_admission(
+            &certificate.public_state,
+            norito::canonical_decode_limits(certificate.public_state.len()),
+        )
+        .map_err(iroha_data_model::sumeragi::finality::NativeFinalityDecodeError::from)
+        .map_err(NativeJournalError::Decode)?;
+    let retained = RetainedFinalizedGlobalThresholdBeaconSessionV1::admit(&record, session_budget)?;
+    if record.activated_at_height.is_some()
+        || record.retired_at_height.is_some()
+        || record.session.network_id != network
+        || record.session.session_id != certificate.session_id
+        || record.session.transcript_hash != certificate.transcript_hash
+        || status.pending_beacon_session.as_ref() != Some(&record.session)
+        || record.session.adaptive_dkg.finalized_at_height > certificate.effective_height
+    {
+        return Err("pending beacon transcript differs from its exact certificate".into());
+    }
+    let mut world = World::new();
+    let session = retained.session.clone();
+    world
+        .global_beacon_key_sessions
+        .insert(session.session_id, retained);
+    verify_progress(&world.view(), transition)?;
+    Ok(VerifiedValidatorCommitteeProvisioningV1 {
+        transition: transition.clone(),
+        session,
+        incumbent_authority: selected.incumbent_authority,
+        incumbent_beacon,
+        observed_height: selected.observed_height,
+    })
 }
 
 #[cfg(test)]

@@ -106,6 +106,25 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         height: NonZeroUsize,
         before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
     ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+        self.read_execution_pair::<false>(height, before_read)
+    }
+
+    /// Off-chain publication may start at a previously authenticated execution
+    /// checkpoint in this journal. Re-read both original receipts and verify the
+    /// same native successor. Never use this path to determine on-chain costs.
+    pub(in crate::sumeragi) fn certified_from_execution_checkpoints(
+        &self,
+        height: NonZeroUsize,
+        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+    ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+        self.read_execution_pair::<true>(height, before_read)
+    }
+
+    fn read_execution_pair<const USE_CHECKPOINTS: bool>(
+        &self,
+        height: NonZeroUsize,
+        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+    ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
         let invalid = |message: String| {
             ExecutionAttemptError::Rejected(QueryExecutionFail::Conversion(message))
         };
@@ -121,19 +140,25 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
             .ok_or_else(|| invalid("genesis alone has no native CommitQC".into()))?;
         let mut parent = None;
         let mut current = None;
-        view.canonical_history().visit_executed_backwards(
-            parent_height,
-            height,
-            before_read,
-            |receipt| {
-                if receipt.height() == height.get() as u64 {
-                    current = Some(receipt);
-                } else {
-                    parent = Some(receipt);
-                }
-                Ok(())
-            },
-        )?;
+        let history = view.canonical_history();
+        let retain = |receipt: CommittedBlock| {
+            if receipt.height() == height.get() as u64 {
+                current = Some(receipt);
+            } else {
+                parent = Some(receipt);
+            }
+            Ok(core::ops::ControlFlow::Continue(()))
+        };
+        if USE_CHECKPOINTS {
+            history.visit_executed_backwards_from_checkpoints(
+                parent_height,
+                height,
+                before_read,
+                retain,
+            )?;
+        } else {
+            history.visit_executed_backwards_until(parent_height, height, before_read, retain)?;
+        }
         let parent = parent.ok_or_else(|| invalid("authenticated parent is absent".into()))?;
         let current = current.ok_or_else(|| invalid("authenticated target is absent".into()))?;
         self.verify_executed_successor(&parent, current)

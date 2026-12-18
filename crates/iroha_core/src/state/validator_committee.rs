@@ -27,6 +27,50 @@ use mv::storage::StorageReadOnly;
 #[path = "validator_committee/tests.rs"]
 pub mod tests;
 
+/// Read only the order actually present in this State cut. Never treat an unfinished
+/// local decode as an absent upgrade or a deterministic consensus rejection.
+pub(crate) fn voting_upgrade(
+    world: &impl WorldReadOnly,
+) -> Result<Option<iroha_data_model::sumeragi::epoch::ValidatorVotingUpgradeV1>, Attempt<String>> {
+    use iroha_data_model::sumeragi::epoch::ValidatorVotingUpgradeV1;
+    let Some(custom) = world
+        .parameters()
+        .custom()
+        .get(&ValidatorVotingUpgradeV1::parameter_id())
+    else {
+        return Ok(None);
+    };
+    norito::core::classify_decode_attempt(|| {
+        ValidatorVotingUpgradeV1::from_custom_parameter(custom)
+    })
+    .map(Some)
+    .map_err(|error| {
+        crate::execution_attempt::canonical_decode_attempt_error(error, |error| {
+            error.into_error().to_string()
+        })
+    })
+}
+
+/// An outstanding cross-suite preparation must still have its exact governance order.
+/// Check only live attempts. After activation or cancellation a new order may supersede
+/// the old one and history remains authenticated by its original boundary certificates.
+pub(crate) fn check_voting_order(
+    order: Option<iroha_data_model::sumeragi::epoch::ValidatorVotingUpgradeV1>,
+    network: iroha_data_model::NetworkId,
+    selection_epoch: u64,
+    version: u16,
+) -> Result<(), String> {
+    use iroha_data_model::sumeragi::epoch::VOTING_UPGRADE_VERSION;
+    if order.is_some_and(|plan| plan.network_id != network) {
+        return Err("voting order belongs to another network".into());
+    }
+    let scheduled = order.is_some_and(|plan| plan.selection_epoch == selection_epoch);
+    if version != if scheduled { VOTING_UPGRADE_VERSION } else { 1 } {
+        return Err("pending committee differs from the governed voting election".into());
+    }
+    Ok(())
+}
+
 /// A requested exit cannot release either a current seat or an immutable future seat.
 pub fn peer_has_committee_obligation<'a>(
     world: &impl WorldReadOnly,
@@ -230,6 +274,19 @@ fn validate_current_beacon(
         .map_err(|error| error.to_string())?;
     let active = world.active_global_beacon_key_session();
     let (session_id, transcript_hash, latest_activation) = match authorization.beacon {
+        BeaconEpochBindingV1::PqV1 => {
+            if active.is_some()
+                || world.global_beacon_key_sessions().iter().next().is_some()
+                || world.global_beacon_pulses().iter().next().is_some()
+                || world.global_beacon_latest_pulse().iter().next().is_some()
+                || authority.validators.iter().any(|peer| {
+                    peer.public_key().try_algorithm().ok() != Some(iroha_crypto::Algorithm::MlDsa)
+                })
+            {
+                return Err("PQ authority mixes threshold state or voting suites".into());
+            }
+            return Ok(());
+        }
         BeaconEpochBindingV1::Installed(binding) => {
             if active != Some(binding.session_id) {
                 return Err(
@@ -406,6 +463,13 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
         )
     }
 
+    pub(in crate::state) fn observe_taira(
+        &mut self,
+        block: &super::native_execution_tip::TairaCertifiedBlock<'_>,
+    ) -> Result<(), Attempt<String>> {
+        self.observe_commitment(block.header(), block.commitment())
+    }
+
     fn observe_commitment(
         &mut self,
         header: &iroha_data_model::block::BlockHeader,
@@ -478,7 +542,7 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
                     "committee snapshot changes or duplicates a certified preparation".into(),
                 );
             }
-            preparation.validate_against_preparing_authorization(outcome)?;
+            boundary.next.validate_preparation(preparation)?;
             add_obligations(
                 &mut self.historical_obligations,
                 preparation
@@ -598,6 +662,10 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
         )?;
         let mut live_obligations = std::collections::BTreeMap::new();
         if next.epoch.mode == ConsensusMode::Npos {
+            let order = voting_upgrade(world)?;
+            if order.is_some_and(|plan| plan.network_id != next.epoch.network_id) {
+                return Err("restored voting order belongs to another network".into());
+            }
             add_obligations(
                 &mut live_obligations,
                 next.epoch
@@ -611,6 +679,15 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
                 .iter()
                 .filter(|(_, transition)| transition.outcome.is_none())
             {
+                let frozen = &transition.preparation;
+                next.epoch.validate_preparation(frozen)?;
+                validate_readiness_policy(next.epoch.authorization.beacon, transition)?;
+                check_voting_order(
+                    order,
+                    frozen.network_id,
+                    frozen.selection_epoch,
+                    frozen.version,
+                )?;
                 add_obligations(
                     &mut live_obligations,
                     transition
@@ -718,6 +795,9 @@ fn validate_beacon_preparation(
     authorization
         .validate_against_generation(authority)
         .map_err(|error| error.to_string())?;
+    if authorization.beacon == BeaconEpochBindingV1::PqV1 {
+        return Err("PQ epochs cannot install threshold transcripts".into());
+    }
     record.validate().map_err(|error| error.to_string())?;
     if !(authorization.first_height..=authorization.last_height).contains(&height)
         || record.session.network_id != authority.network_id
@@ -842,61 +922,65 @@ impl StateBlock<'_> {
                 if transition.outcome.is_some() {
                     return Err(("committee attempt is already terminal".to_owned()).into());
                 }
-                transition
-                    .preparation
-                    .validate_against_preparing_authorization(&context.authorization)?;
+                context.validate_preparation(&transition.preparation)?;
+                validate_readiness_policy(context.authorization.beacon, &transition)?;
                 verify_progress(&self.world, &transition)?;
                 transition.outcome = Some(*outcome);
                 transition.validate()?;
                 if outcome.decision == ValidatorEpochDecisionV1::Activate {
-                    let credentials = transition
-                        .credentials
-                        .as_ref()
-                        .ok_or("activated committee lacks prepared credentials")?;
                     if transition.preparation.committee != snapshot.committee {
                         return Err((
                             "activation substitutes the frozen committee or its exact credentials"
                                 .to_owned()
                         ).into());
                     }
-                    let BeaconEpochBindingV1::Installed(previous) = context.authorization.beacon
-                    else {
-                        return Err(
-                            ("committee activation requires an installed incumbent beacon"
+                    if context.authorization.beacon != BeaconEpochBindingV1::PqV1 {
+                        let credentials = transition
+                            .credentials
+                            .as_ref()
+                            .ok_or("activated committee lacks prepared credentials")?;
+                        let BeaconEpochBindingV1::Installed(previous) =
+                            context.authorization.beacon
+                        else {
+                            return Err(
+                                ("committee activation requires an installed incumbent beacon"
+                                    .to_owned())
+                                .into(),
+                            );
+                        };
+                        if self.world.active_global_beacon_key_session()
+                            != Some(previous.session_id)
+                        {
+                            return Err(("committee activation lost the exact incumbent beacon"
                                 .to_owned())
-                            .into(),
-                        );
-                    };
-                    if self.world.active_global_beacon_key_session() != Some(previous.session_id) {
-                        return Err(("committee activation lost the exact incumbent beacon"
-                            .to_owned())
-                        .into());
+                            .into());
+                        }
+                        let mut old = self
+                            .world
+                            .global_beacon_key_sessions
+                            .get(&previous.session_id)
+                            .cloned()
+                            .ok_or("incumbent beacon session is absent")?;
+                        let mut next = self
+                            .world
+                            .global_beacon_key_sessions
+                            .get(&credentials.beacon.session_id)
+                            .cloned()
+                            .ok_or("target beacon session is absent")?;
+                        if old.session.transcript_hash != previous.transcript_hash
+                            || next.activated_at_height.is_some()
+                            || next.retired_at_height.is_some()
+                        {
+                            return Err(("committee activation beacon credentials have changed"
+                                .to_owned())
+                            .into());
+                        }
+                        old.retire(outcome.first_height)
+                            .map_err(|error| error.to_string())?;
+                        next.activate(outcome.first_height)
+                            .map_err(|error| error.to_string())?;
+                        beacon_rotation = Some((old, next));
                     }
-                    let mut old = self
-                        .world
-                        .global_beacon_key_sessions
-                        .get(&previous.session_id)
-                        .cloned()
-                        .ok_or("incumbent beacon session is absent")?;
-                    let mut next = self
-                        .world
-                        .global_beacon_key_sessions
-                        .get(&credentials.beacon.session_id)
-                        .cloned()
-                        .ok_or("target beacon session is absent")?;
-                    if old.session.transcript_hash != previous.transcript_hash
-                        || next.activated_at_height.is_some()
-                        || next.retired_at_height.is_some()
-                    {
-                        return Err(("committee activation beacon credentials have changed"
-                            .to_owned())
-                        .into());
-                    }
-                    old.retire(outcome.first_height)
-                        .map_err(|error| error.to_string())?;
-                    next.activate(outcome.first_height)
-                        .map_err(|error| error.to_string())?;
-                    beacon_rotation = Some((old, next));
                 }
                 completed = Some(transition);
             }
@@ -943,6 +1027,7 @@ impl StateBlock<'_> {
                         preparation: preparation.clone(),
                         credentials: None,
                         readiness: Vec::new(),
+                        pq_readiness: Vec::new(),
                         outcome: None,
                     };
                     verify_progress(&self.world, &transition)?;
@@ -991,6 +1076,23 @@ fn owns_validator(world: &impl WorldReadOnly, owner: &AccountId, peer: &PeerId) 
             && &record.peer_id == peer
             && !record.total_stake.is_zero()
     })
+}
+
+/// Credentials and seat proofs must belong to the authenticated preparing epoch.
+/// A pending transition alone carries no authority to select the beacon scheme.
+pub(crate) fn validate_readiness_policy(
+    beacon: BeaconEpochBindingV1,
+    transition: &ValidatorCommitteeTransitionV1,
+) -> Result<(), String> {
+    let mismatch = if beacon == BeaconEpochBindingV1::PqV1 {
+        transition.credentials.is_some() || !transition.readiness.is_empty()
+    } else {
+        !transition.pq_readiness.is_empty()
+    };
+    if mismatch {
+        return Err("committee readiness differs from its signed beacon policy".into());
+    }
+    Ok(())
 }
 
 /// Reverify the prepared transcript and every recorded actual-custody proof from public state.
@@ -1056,6 +1158,13 @@ impl StateTransaction<'_, '_> {
         operation: ValidatorCommitteeOperationV1,
     ) -> Result<(), Attempt<String>> {
         let (_, authorization) = current_authority(self)?;
+        if matches!(&operation, ValidatorCommitteeOperationV1::AdmitPqSeat(_))
+            != (authorization.beacon == BeaconEpochBindingV1::PqV1)
+        {
+            return Err("committee command differs from the signed beacon protocol"
+                .to_owned()
+                .into());
+        }
         match operation {
             ValidatorCommitteeOperationV1::PrepareCredentials(command) => {
                 let mut transition = self.pending_committee_transition(
@@ -1093,6 +1202,45 @@ impl StateTransaction<'_, '_> {
                         .into());
                 }
                 transition.credentials = Some(command.credentials);
+                verify_progress(&self.world, &transition)?;
+                self.world
+                    .validator_committee_transitions
+                    .insert(command.target_epoch, transition);
+            }
+            ValidatorCommitteeOperationV1::AdmitPqSeat(command) => {
+                let mut transition = self.pending_committee_transition(
+                    command.target_epoch,
+                    command.transition_id,
+                    &authorization,
+                )?;
+                let index = usize::try_from(command.readiness.validator_index)
+                    .map_err(|_| "invalid target seat")?;
+                let seat = transition
+                    .preparation
+                    .committee
+                    .get(index)
+                    .ok_or("invalid target seat")?;
+                if !owns_validator(&self.world, owner, &seat.validator) {
+                    return Err("seat readiness requires that exact target validator owner"
+                        .to_owned()
+                        .into());
+                }
+                // Freeze target readiness before any honest opening.
+                if self
+                    .block_height()
+                    .checked_add(2)
+                    .is_none_or(|height| height > authorization.last_height)
+                {
+                    return Err("PQ readiness arrived after the freeze".to_owned().into());
+                }
+                let insertion = transition
+                    .pq_readiness
+                    .binary_search_by_key(&command.readiness.validator_index, |ready| {
+                        ready.validator_index
+                    })
+                    .err()
+                    .ok_or("target seat readiness is already recorded")?;
+                transition.pq_readiness.insert(insertion, command.readiness);
                 verify_progress(&self.world, &transition)?;
                 self.world
                     .validator_committee_transitions
@@ -1147,6 +1295,7 @@ impl StateTransaction<'_, '_> {
         transition
             .preparation
             .validate_against_preparing_authorization(authorization)?;
+        validate_readiness_policy(authorization.beacon, transition)?;
         if transition.preparation.transition_id()? != transition_id
             || transition.outcome.is_some()
             || self.block_height() >= authorization.last_height

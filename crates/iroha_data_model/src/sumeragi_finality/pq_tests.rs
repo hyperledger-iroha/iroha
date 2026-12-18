@@ -63,6 +63,35 @@ fn native_pq_finality_requires_an_ml_dsa_signed_genesis() {
 }
 
 #[test]
+fn native_votes_and_epoch_beacon_are_independent_genesis_properties() {
+    let keys = signers(11, 4);
+    let chain = "native-epoch-beacon";
+    let fixed = NativeFinalityFixture::start_pq(chain);
+    let mixed = NativeFinalityFixture::start_mldsa_npos(chain);
+    assert_eq!(
+        fixed.genesis_proof().committee,
+        mixed.genesis_proof().committee
+    );
+    let verifier = selected(&fixed, &keys).unwrap();
+    assert!(!verifier.requires_bls_epoch_beacon());
+    verifier.require_native_mldsa_without_bls_beacon().unwrap();
+
+    // The generic verifier still authenticates a mixed deployment. The signed
+    // mode alone distinguishes these identical validator rosters at installation.
+    let mut verifier = selected(&mixed, &keys).unwrap();
+    assert!(verifier.native_is_mldsa());
+    assert!(verifier.requires_bls_epoch_beacon());
+    assert!(verifier.require_native_mldsa_without_bls_beacon().is_err());
+    verifier.verify_genesis(mixed.genesis_proof()).unwrap();
+    assert_eq!(verifier.authenticated_height(), Some(1));
+
+    let classical = NativeFinalityFixture::start(chain);
+    let verifier = selected(&classical, &keys).unwrap();
+    assert!(!verifier.requires_bls_epoch_beacon());
+    assert!(verifier.require_native_mldsa_without_bls_beacon().is_err());
+}
+
+#[test]
 fn selected_global_genesis_and_exact_initial_assignment_are_mandatory() {
     let fixture = NativeFinalityFixture::new();
     let keys = signers(11, 4);
@@ -254,14 +283,15 @@ fn incumbent_quorums_ratify_two_exact_native_epoch_transitions() {
     for proof in &proofs[1..] {
         let height = proof.height();
         let incumbent = match height {
-            2 | 3 => &first,
-            4..=6 => &middle,
-            7 => &last,
+            2..=6 => &first,
+            7..=9 => &middle,
+            10 => &last,
             _ => unreachable!(),
         };
         let transition = match height {
-            3 => Some(public(&middle)),
-            6 => Some(public(&last)),
+            3 => Some(public(&first)),
+            6 => Some(public(&middle)),
+            9 => Some(public(&last)),
             _ => None,
         };
         let next = transition.as_deref();
@@ -282,7 +312,7 @@ fn incumbent_quorums_ratify_two_exact_native_epoch_transitions() {
         } else {
             assert!(verifier.challenge(proof, Some(challenge.keys())).is_err());
         }
-        if height == 4 || height == 7 {
+        if height == 7 || height == 10 {
             let wrong = sign(
                 &signers(90, u8::try_from(incumbent.len()).unwrap()),
                 challenge.message(),
@@ -298,5 +328,232 @@ fn incumbent_quorums_ratify_two_exact_native_epoch_transitions() {
         let prior = &proofs[usize::try_from(height - 2).unwrap()];
         assert!(verifier.verify_retained_tip(prior).is_err());
     }
-    assert_eq!(verifier.authenticated_height(), Some(7));
+    assert_eq!(verifier.authenticated_height(), Some(10));
+}
+
+#[test]
+fn voting_upgrade_authenticates_both_sides_without_relabelling_the_root() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_voting_upgrade_chain();
+    let incumbents = signers(141, 4);
+    let successors = signers(151, 4);
+    let mut verifier = selected(&fixture, &incumbents).unwrap();
+    verifier.verify_genesis(&proofs[0]).unwrap();
+    assert_eq!(proofs.len(), 10);
+    for proof in &proofs[1..] {
+        let height = proof.height();
+        let next = match height {
+            3 | 6 => Some(public(&incumbents)),
+            9 => Some(public(&successors)),
+            _ => None,
+        };
+        let challenge = verifier.challenge(proof, next.as_deref()).unwrap();
+        if next.is_some() {
+            let successor = &proofs[height as usize].committee;
+            assert!(
+                challenge
+                    .successor_validators()
+                    .unwrap()
+                    .iter()
+                    .eq(successor.iter().map(|member| &member.public_key))
+            );
+        } else {
+            assert!(challenge.successor_validators().is_none());
+        }
+        let (correct, wrong) = if height <= 9 {
+            (&incumbents, &successors)
+        } else {
+            (&successors, &incumbents)
+        };
+        assert!(
+            verifier
+                .verify(proof, next.as_deref(), &sign(wrong, challenge.message()))
+                .is_err()
+        );
+        assert_eq!(verifier.authenticated_height(), Some(height - 1));
+        verifier
+            .verify(proof, next.as_deref(), &sign(correct, challenge.message()))
+            .unwrap();
+        verifier.verify_retained_tip(proof).unwrap();
+        let tip = verifier.tip.as_ref().unwrap();
+        assert_eq!(tip.voting == Algorithm::MlDsa, height >= 10);
+        assert_eq!(tip.next_voting == Algorithm::MlDsa, height >= 9);
+        assert!(!verifier.native_is_mldsa());
+        assert!(verifier.requires_bls_epoch_beacon());
+        assert!(verifier.require_native_mldsa_without_bls_beacon().is_err());
+    }
+}
+
+// Use the private root-validation path so the exported constructor always
+// requires the exact public Taira genesis, including in test builds.
+fn fixture_migration(
+    fixture: &NativeFinalityFixture,
+    height: u64,
+    result: [u8; 32],
+    keys: Vec<PublicKey>,
+) -> Result<SumeragiPqVerifierV1, FinalityReadError> {
+    SumeragiPqVerifierV1::from_root(
+        fixture.genesis(),
+        fixture.network_id(),
+        fixture.chain_id(),
+        fixture.genesis_proof().committee.clone(),
+        keys,
+        Some((height, result)),
+    )
+}
+
+#[test]
+fn taira_migration_rejects_foreign_roots_and_ineligible_consensus() {
+    let network: NetworkId =
+        "hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774"
+            .parse()
+            .unwrap();
+    assert_eq!(network.as_bytes(), &TAIRA_NETWORK_ID_V1);
+    let fixture = NativeFinalityFixture::start_with_mode(
+        TAIRA_CHAIN_ID_V1,
+        crate::parameter::system::SumeragiConsensusMode::Npos,
+    );
+    let keys = public(&signers(151, 4));
+    let make = |network, chain| {
+        SumeragiPqVerifierV1::new_taira_migration(
+            fixture.genesis(),
+            network,
+            chain,
+            fixture.genesis_proof().committee.clone(),
+            20_000,
+            [1; 32],
+            keys.clone(),
+        )
+    };
+    assert!(make(fixture.network_id(), TAIRA_CHAIN_ID_V1).is_err());
+    assert!(make(network, "foreign").is_err());
+    assert!(make(network, TAIRA_CHAIN_ID_V1).is_err());
+    assert!(fixture_migration(&fixture, 2, [1; 32], keys.clone()).is_err());
+    assert!(fixture_migration(&fixture, 20_000, [0; 32], keys.clone()).is_err());
+    assert!(fixture_migration(&fixture, u64::MAX, [1; 32], keys.clone()).is_err());
+    for other in [
+        NativeFinalityFixture::start(TAIRA_CHAIN_ID_V1),
+        NativeFinalityFixture::start_mldsa_npos(TAIRA_CHAIN_ID_V1),
+    ] {
+        assert!(fixture_migration(&other, 20_000, [1; 32], keys.clone()).is_err());
+    }
+    let ordinary = selected(&fixture, &signers(151, 4)).unwrap();
+    assert!(ordinary.require_taira_mldsa_execution().is_err());
+    assert!(ordinary.taira_activation_height().is_none());
+    assert!(ordinary.taira_activation_result().is_none());
+    assert!(ordinary.taira_initial_execution_keys().is_none());
+}
+
+#[test]
+fn taira_migration_bootstraps_only_at_the_cut_and_requires_the_first_execution_quorum() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_voting_upgrade_chain();
+    let result = fixture
+        .verifier()
+        .verify_retained_decision(&proofs[8])
+        .unwrap()
+        .result()
+        .0;
+    let execution = signers(151, 4);
+    let pins = public(&execution);
+    let mut reader = fixture_migration(&fixture, 9, result, pins.clone()).unwrap();
+    assert_eq!(reader.taira_activation_height(), Some(9));
+    assert_eq!(reader.taira_activation_result(), Some(result));
+    assert_eq!(reader.taira_initial_execution_keys(), Some(pins.as_slice()));
+    assert!(reader.verify(&proofs[0], None, &[]).is_err());
+    assert!(reader.verify(&proofs[1], None, &[]).is_err());
+    reader.verify_genesis(&proofs[0]).unwrap();
+    assert!(reader.verify_genesis(&proofs[0]).is_err());
+    assert!(reader.verify(&proofs[2], None, &[]).is_err());
+    let fake = sign(&execution, &[0; 48]);
+    for proof in &proofs[1..9] {
+        assert!(reader.keys().is_empty());
+        assert!(reader.tip_digest().is_none());
+        assert!(reader.challenge(proof, None).is_err());
+        assert!(reader.verify(proof, Some(&pins), &[]).is_err());
+        assert!(reader.verify(proof, None, &fake).is_err());
+        assert_eq!(reader.authenticated_height(), Some(proof.height() - 1));
+        let native = reader.verify(proof, None, &[]).unwrap();
+        assert_eq!(native.height(), proof.height());
+        assert!(reader.verify_retained_tip(proof).is_err());
+        assert!(reader.require_taira_mldsa_execution().is_err());
+        assert!(reader.require_native_mldsa_without_bls_beacon().is_err());
+    }
+    let cut = *reader.tip_digest().unwrap();
+    assert_eq!(reader.keys(), pins.as_slice());
+    assert!(reader.challenge(&proofs[8], None).is_err());
+    assert!(reader.verify(&proofs[8], None, &[]).is_err());
+    let first = &proofs[9];
+    let challenge = reader.challenge(first, None).unwrap();
+    assert_eq!(challenge.keys(), pins.as_slice());
+    assert_eq!(challenge.committee(), first.committee);
+    let votes = sign(&execution, challenge.message());
+    assert!(reader.verify(first, None, &[]).is_err());
+    assert!(reader.verify(first, None, &votes[..2]).is_err());
+    assert!(reader.verify(first, None, &fake).is_err());
+    assert!(reader.verify(first, Some(&pins), &votes).is_err());
+    let mut gap = first.clone();
+    gap.block_header.height = std::num::NonZeroU64::new(11).unwrap();
+    assert!(reader.verify(&gap, None, &votes).is_err());
+    assert_eq!(reader.authenticated_height(), Some(9));
+    assert_eq!(reader.tip_digest(), Some(&cut));
+    reader.verify(first, None, &votes).unwrap();
+    assert_eq!(reader.tip_digest(), Some(challenge.message()));
+    assert_eq!(reader.taira_initial_execution_keys(), Some(pins.as_slice()));
+    reader.verify_retained_tip(first).unwrap();
+    reader.require_taira_mldsa_execution().unwrap();
+    assert!(reader.requires_bls_epoch_beacon());
+    assert!(!reader.native_is_mldsa());
+    assert!(reader.require_native_mldsa_without_bls_beacon().is_err());
+    assert!(reader.verify_retained_tip(&proofs[8]).is_err());
+}
+
+#[test]
+fn taira_migration_rejects_wrong_cut_or_pairing_without_advancing() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_voting_upgrade_chain();
+    let result = fixture
+        .verifier()
+        .verify_retained_decision(&proofs[8])
+        .unwrap()
+        .result()
+        .0;
+    let execution = signers(151, 4);
+    let pins = public(&execution);
+    let before_cut = |height, result, keys| {
+        let mut reader = fixture_migration(&fixture, height, result, keys).unwrap();
+        reader.verify_genesis(&proofs[0]).unwrap();
+        for proof in &proofs[1..8] {
+            reader.verify(proof, None, &[]).unwrap();
+        }
+        reader
+    };
+    let mut overlap = pins.clone();
+    overlap[0] = proofs[9].committee[3].public_key.clone();
+    let mut changed = result;
+    changed[0] ^= 1;
+    for mut reader in [
+        before_cut(10, result, pins.clone()),
+        before_cut(9, changed, pins.clone()),
+        before_cut(9, result, overlap),
+        before_cut(9, result, public(&signers(151, 7))),
+    ] {
+        assert!(reader.verify(&proofs[8], None, &[]).is_err());
+        assert_eq!(reader.authenticated_height(), Some(8));
+        assert!(reader.tip_digest().is_none());
+        assert!(reader.keys().is_empty());
+        assert!(reader.require_taira_mldsa_execution().is_err());
+    }
+    let mut swapped = pins.clone();
+    swapped.swap(0, 1);
+    let mut selected = before_cut(9, result, pins);
+    let mut reordered = before_cut(9, result, swapped);
+    for reader in [&mut selected, &mut reordered] {
+        reader.verify(&proofs[8], None, &[]).unwrap();
+    }
+    assert_ne!(selected.tip_digest(), reordered.tip_digest());
+    let challenge = selected.challenge(&proofs[9], None).unwrap();
+    assert!(
+        reordered
+            .verify(&proofs[9], None, &sign(&execution, challenge.message()))
+            .is_err()
+    );
+    assert_eq!(reordered.authenticated_height(), Some(9));
 }

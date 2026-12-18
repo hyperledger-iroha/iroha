@@ -76,6 +76,8 @@ isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
+    "crates/iroha_core/src/retail_fee.rs::pub(crate) fn reopen_account(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_direct(address:",
     "crates/iroha_data_model/src/smart_contract.rs::pub fn direct(deployer:",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",

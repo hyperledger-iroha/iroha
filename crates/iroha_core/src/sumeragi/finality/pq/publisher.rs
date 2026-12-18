@@ -1,7 +1,9 @@
 //! Stateful validator publication for one locally provisioned Global root.
 //!
 //! Drive one height at a time. Supply the original signed genesis and replay
-//! archived public votes from height two on every restart. Heights below the
+//! archived public votes from height two on every restart. A separately pinned
+//! Taira migration replays original native executions through the cut instead,
+//! and starts execution voting at its immediate successor. Heights below the
 //! durable signing intent are strictly read-only. The intent itself permits an
 //! exact retry, including a crash between reservation and delivery. The caller
 //! must retain and retry an emitted frame until its publication succeeds.
@@ -17,11 +19,19 @@ use iroha_crypto::{Algorithm, ML_DSA_65_PUBLIC_KEY_BYTES, PublicKey, Signature};
 use iroha_data_model::{NetworkId, sumeragi_finality::VerifiedSumeragiBlock};
 use iroha_model_base::topology::is_valid_committee_size;
 
+use crate::state::NativeExecutionTip;
+
 use super::{
-    LocalCandidate, NodeIdentity, PqFinalitySignerV1, PqSigningErrorV1, PqVoteErrorV1,
-    StateReadOnly, SumeragiFinalityProof, SumeragiPqVerifierV1, original_proof, require_durable,
-    transport::PendingVotesV1,
+    LocalCandidate, NodeIdentity, PqChallengeV1, PqFinalitySignerV1, PqSigningErrorV1,
+    PqVoteErrorV1, StateReadOnly, SumeragiFinalityProof, SumeragiPqVerifierV1, current_proof,
+    require_durable, transport::PendingVotesV1,
 };
+
+mod taira;
+use taira::TairaSeats;
+
+#[cfg(test)]
+mod retention_tests;
 
 /// Local publication refusal. Invalid remote votes are counted separately.
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +66,8 @@ pub struct PqPublishedDecisionV1 {
     pub next_keys: Option<Vec<PublicKey>>,
     /// Exact sorted ML-DSA-65 quorum over the selected execution and lineage.
     pub votes: Vec<(u8, Signature)>,
+    /// Original authenticated public freeze or opening evidence for this height.
+    pub beacon: Option<Vec<u8>>,
     /// Execution receipt released only after the hybrid verifier advances.
     pub block: VerifiedSumeragiBlock,
 }
@@ -74,20 +86,82 @@ pub struct PqPublisherStepV1 {
     pub remaining: Option<usize>,
     /// Present only after successful verification of the complete quorum.
     pub finalized: Option<PqPublishedDecisionV1>,
+    /// Taira's historical native proof through H. Mutually exclusive with an
+    /// execution vote or decision, and never an authorization for settlement.
+    pub native_history: Option<Box<SumeragiFinalityProof>>,
+}
+
+impl PqPublisherStepV1 {
+    pub(super) fn advances(&self) -> bool {
+        self.finalized.is_some() || self.native_history.is_some()
+    }
 }
 
 struct Round {
     votes: PendingVotesV1,
+    beacon: Option<Vec<u8>>,
     unpublished: Option<Vec<u8>>,
 }
 
+// A candidate assignment for one height only. Reconstruct it by verifying
+// B−1 from the original genesis on every restart. No archive, peer vote or
+// mutable State roster can provide these keys.
+struct RetainedKeys {
+    boundary: u64,
+    keys: Vec<PublicKey>,
+}
+
+impl RetainedKeys {
+    fn after_draw(
+        block: &VerifiedSumeragiBlock,
+        verifier: &SumeragiPqVerifierV1,
+        transitions: &BTreeMap<u64, Vec<PublicKey>>,
+    ) -> Option<Self> {
+        // Only the PqV1 B−1 control carries these seeds. The independent
+        // execution verifier has also checked the original freeze and rows.
+        let seeds = block.pq_beacon_seeds()?;
+        let draw = verifier.last_beacon_draw()?;
+        let boundary = block.height().checked_add(1)?;
+        if verifier.authenticated_height() != Some(block.height())
+            || verifier.taira_activation_height().is_some()
+            || verifier.require_native_mldsa_without_bls_beacon().is_err()
+            || seeds != [draw.leader_seed(), draw.election_seed()]
+            || transitions.contains_key(&boundary)
+        {
+            return None;
+        }
+        Some(Self {
+            boundary,
+            keys: verifier.keys().to_vec(),
+        })
+    }
+
+    // The challenge has verified the exact successor under its native QC
+    // and bound both assignments into the message. Reject even a single
+    // changed seat before reserving a local intent or admitting remote votes.
+    fn check(&self, challenge: &PqChallengeV1) -> Result<(), PqPublisherErrorV1> {
+        if self.boundary != challenge.height()
+            || self.keys.as_slice() != challenge.keys()
+            || !challenge.successor_validators().is_some_and(|next| {
+                next.iter()
+                    .eq(challenge.committee().iter().map(|seat| &seat.public_key))
+            })
+        {
+            return Err(PqPublisherErrorV1::Transition);
+        }
+        Ok(())
+    }
+}
+
 /// Drives local execution signing, untrusted vote ingestion and contiguous
-/// publication. Only the immutable provisioned plan can select successor keys.
+/// publication. Changes of assignment require an immutable provisioned plan.
 pub struct PqFinalityPublisherV1 {
     signer: PqFinalitySignerV1,
     network: NetworkId,
     verifier: SumeragiPqVerifierV1,
     transitions: BTreeMap<u64, Vec<PublicKey>>,
+    retained: Option<RetainedKeys>,
+    taira: Option<TairaSeats>,
     pending: Option<Round>,
 }
 
@@ -102,8 +176,10 @@ impl PqFinalityPublisherV1 {
     }
 
     /// Provision the original verified genesis and the keys for each known
-    /// boundary, indexed by the last height of the incumbent epoch. An absent
-    /// assignment at a boundary or an assignment elsewhere fails closed.
+    /// boundary, indexed by the last height of the incumbent epoch. A signed
+    /// PqV1 epoch may carry the current assignment through a boundary with
+    /// exactly the same ordered voters. Explicit plans take precedence. All
+    /// other missing or misplaced assignments fail closed.
     ///
     /// # Errors
     /// Missing or advanced genesis, invalid plan, unknown signer or lost custody.
@@ -112,7 +188,37 @@ impl PqFinalityPublisherV1 {
         verifier: SumeragiPqVerifierV1,
         transitions: BTreeMap<u64, Vec<PublicKey>>,
     ) -> Result<Self, PqPublisherErrorV1> {
-        if verifier.authenticated_height() != Some(1) || verifier.tip_digest().is_none() {
+        if verifier.taira_activation_height().is_some() || verifier.tip_digest().is_none() {
+            return Err(PqPublisherErrorV1::Genesis);
+        }
+        Self::commission(signer, verifier, transitions, None)
+    }
+
+    /// Commission a pinned Taira migration from its original signed NPoS genesis.
+    /// Each pair is a native validator and independent witness in H+1 seat order.
+    /// No private execution signature is issued over the historical prefix.
+    ///
+    /// # Errors
+    /// Rejects any other network, unverified genesis, reused role, ambiguous
+    /// signing history, or incorrectly assigned validator and execution key.
+    pub fn new_taira(
+        signer: PqFinalitySignerV1,
+        verifier: SumeragiPqVerifierV1,
+        transitions: BTreeMap<u64, Vec<PublicKey>>,
+        authority: &PublicKey,
+        seats: Vec<(PublicKey, PublicKey)>,
+    ) -> Result<Self, PqPublisherErrorV1> {
+        let pins = TairaSeats::new(&verifier, &transitions, authority, seats)?;
+        Self::commission(signer, verifier, transitions, Some(pins))
+    }
+
+    fn commission(
+        signer: PqFinalitySignerV1,
+        verifier: SumeragiPqVerifierV1,
+        transitions: BTreeMap<u64, Vec<PublicKey>>,
+        taira: Option<TairaSeats>,
+    ) -> Result<Self, PqPublisherErrorV1> {
+        if verifier.authenticated_height() != Some(1) {
             return Err(PqPublisherErrorV1::Genesis);
         }
         if transitions.len() > Self::MAX_TRANSITIONS
@@ -131,7 +237,9 @@ impl PqFinalityPublisherV1 {
         let network = {
             let record = signer.record.lock().map_err(|_| PqSigningErrorV1::Record)?;
             signer.recheck(&record)?;
-            if !verifier.keys().contains(&record.signing_key)
+            if let Some(pins) = &taira {
+                pins.check_signer(&record, &verifier, &transitions)?;
+            } else if !verifier.keys().contains(&record.signing_key)
                 && !transitions
                     .values()
                     .any(|keys| keys.contains(&record.signing_key))
@@ -145,8 +253,77 @@ impl PqFinalityPublisherV1 {
             network,
             verifier,
             transitions,
+            retained: None,
+            taira,
             pending: None,
         })
+    }
+
+    pub(super) fn taira_binding(&self) -> Option<iroha_crypto::Hash> {
+        self.taira.as_ref().map(|pins| pins.binding)
+    }
+
+    pub(super) fn native_history(&self, height: u64) -> bool {
+        self.taira.as_ref().is_some_and(|pins| height <= pins.cut)
+    }
+
+    pub(super) fn uses_taira_archive(&self, height: u64) -> bool {
+        self.verifier.uses_taira_archive(height)
+    }
+
+    pub(super) fn required_beacon_height(&self) -> Option<u64> {
+        self.verifier.required_beacon_height()
+    }
+
+    // The State and durable block indexes independently authenticate each header.
+    // When the retained native tip covers this height, match its exact decision
+    // too. Older archived decisions are chained by their successors and the cut.
+    pub(super) fn require_archive_tip(
+        verifier: &SumeragiPqVerifierV1,
+        proof: &SumeragiFinalityProof,
+        tip: NativeExecutionTip,
+    ) -> Result<(), PqSigningErrorV1> {
+        let (core_hash, result) = verifier
+            .taira_archive_decision()
+            .ok_or(PqSigningErrorV1::Source)?;
+        if verifier.authenticated_height() != Some(proof.height())
+            || tip.root_scope() != iroha_data_model::block::consensus::SumeragiRootScope::Global
+            || tip.height() < proof.height()
+            || (tip.height() == proof.height()
+                && (tip.iroha_hash() != proof.block_header.hash()
+                    || tip.core_hash().0 != core_hash
+                    || tip.result().0 != result))
+        {
+            return Err(PqSigningErrorV1::Source);
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_archive_origin(
+        &self,
+        proof: &SumeragiFinalityProof,
+        tip: NativeExecutionTip,
+    ) -> Result<(), PqSigningErrorV1> {
+        Self::require_archive_tip(&self.verifier, proof, tip)
+    }
+
+    /// Minimum independent vote inputs needed without an existing archive.
+    /// A replacement signer must recover older epochs without its own vote.
+    /// Count a local contribution only where the plan assigns this key.
+    #[must_use]
+    pub fn minimum_vote_replicas(&self) -> usize {
+        std::iter::once(
+            self.verifier
+                .taira_initial_execution_keys()
+                .unwrap_or_else(|| self.verifier.keys()),
+        )
+        .chain(self.transitions.values().map(Vec::as_slice))
+        .map(|keys| {
+            let local = usize::from(keys.contains(self.signer.key_pair.public_key()));
+            iroha_sumeragi::types::quorum(keys.len()).saturating_sub(local)
+        })
+        .max()
+        .unwrap_or_default()
     }
 
     /// Check the locked durable signing identity against the running node.
@@ -180,6 +357,31 @@ impl PqFinalityPublisherV1 {
         view: &impl StateReadOnly,
         incoming: &[&[u8]],
     ) -> Result<PqPublisherStepV1, PqPublisherErrorV1> {
+        self.step_with_beacon(view, incoming, None)
+    }
+
+    /// Collect votes for this local execution and its exact beacon evidence.
+    /// Every polling call for a pending decision must use identical evidence.
+    ///
+    /// # Errors
+    /// Rejects changed evidence, a missed or extraneous slot, or any [`Self::step`] failure.
+    pub fn step_with_beacon(
+        &mut self,
+        view: &impl StateReadOnly,
+        incoming: &[&[u8]],
+        beacon: Option<Vec<u8>>,
+    ) -> Result<PqPublisherStepV1, PqPublisherErrorV1> {
+        self.step_while(view, incoming, None, beacon, &|| true)
+    }
+
+    pub(super) fn step_while(
+        &mut self,
+        view: &impl StateReadOnly,
+        incoming: &[&[u8]],
+        staged: Option<SumeragiFinalityProof>,
+        beacon: Option<Vec<u8>>,
+        ready: &dyn Fn() -> bool,
+    ) -> Result<PqPublisherStepV1, PqPublisherErrorV1> {
         if incoming.len() > Self::MAX_FRAMES_PER_STEP {
             return Err(PqPublisherErrorV1::Batch);
         }
@@ -187,6 +389,15 @@ impl PqFinalityPublisherV1 {
             return Err(PqSigningErrorV1::Source.into());
         }
         let height = self.next_height().ok_or(PqPublisherErrorV1::Height)?;
+        if staged.is_some() != self.uses_taira_archive(height)
+            || (self.taira.is_some() && beacon.is_some())
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|round| round.beacon != beacon)
+        {
+            return Err(PqSigningErrorV1::Source.into());
+        }
         let target = usize::try_from(height)
             .ok()
             .and_then(NonZeroUsize::new)
@@ -197,6 +408,7 @@ impl PqFinalityPublisherV1 {
             rejected: 0,
             remaining: None,
             finalized: None,
+            native_history: None,
         };
         if target.get() > view.block_hashes().len()
             || target.get()
@@ -208,11 +420,75 @@ impl PqFinalityPublisherV1 {
             return Ok(result);
         }
 
-        let next_keys = self.transitions.get(&height).map(Vec::as_slice);
+        let next_keys = self
+            .transitions
+            .get(&height)
+            .map(Vec::as_slice)
+            .or_else(|| self.retained.as_ref().map(|entry| entry.keys.as_slice()));
+        if let Some(pins) = &self.taira
+            && height <= pins.cut
+        {
+            if self.pending.is_some() || next_keys.is_some() {
+                return Err(PqPublisherErrorV1::Transition);
+            }
+            let mut next = self.verifier.clone();
+            let proof = if let Some(proof) = staged {
+                if height >= pins.cut || proof.height() != height {
+                    return Err(PqPublisherErrorV1::Transition);
+                }
+                require_durable(view, target, &proof)?;
+                next.verify_taira_archive_step(&proof)
+                    .map_err(PqSigningErrorV1::from)?;
+                Self::require_archive_tip(
+                    &next,
+                    &proof,
+                    view.native_execution_tip()
+                        .ok_or(PqSigningErrorV1::Source)?,
+                )?;
+                pins.check_voters(height, proof.committee.iter().map(|m| &m.public_key))?;
+                proof
+            } else {
+                let proof = current_proof(view, &self.verifier, target, height, ready)?;
+                require_durable(view, target, &proof)?;
+                let block = next
+                    .verify(&proof, None, &[])
+                    .map_err(PqSigningErrorV1::from)?;
+                pins.check_history(&block)?;
+                proof
+            };
+            self.verifier = next;
+            result.rejected = incoming.len();
+            result.native_history = Some(Box::new(proof));
+            return Ok(result);
+        }
         let mut original = None;
         if self.pending.is_none() {
-            let candidate = LocalCandidate::read(view, &self.verifier, next_keys)?;
+            let candidate = LocalCandidate::read_while(
+                view,
+                &self.verifier,
+                next_keys,
+                beacon.as_deref(),
+                ready,
+            )?;
             let challenge = &candidate.challenge;
+            if let Some(retained) = &self.retained {
+                retained.check(challenge)?;
+            }
+            if let Some(pins) = &self.taira {
+                pins.check_voters(
+                    height,
+                    challenge
+                        .committee()
+                        .iter()
+                        .map(|member| &member.public_key),
+                )?;
+                if let Some(next) = challenge.successor_validators() {
+                    pins.check_voters(
+                        height.checked_add(1).ok_or(PqPublisherErrorV1::Height)?,
+                        next.iter(),
+                    )?;
+                }
+            }
             let sign = {
                 let record = self
                     .signer
@@ -247,6 +523,9 @@ impl PqFinalityPublisherV1 {
                 }
             };
             let unpublished = if sign {
+                super::require_ready(ready)
+                    .map_err(super::native_read_error)
+                    .map_err(PqSigningErrorV1::from)?;
                 Some(self.signer.sign_candidate_frame(view, &candidate)?)
             } else {
                 require_durable(view, target, &candidate.proof)?;
@@ -256,7 +535,11 @@ impl PqFinalityPublisherV1 {
             if let Some(frame) = &unpublished {
                 votes.accept(frame)?;
             }
-            self.pending = Some(Round { votes, unpublished });
+            self.pending = Some(Round {
+                votes,
+                unpublished,
+                beacon,
+            });
             original = Some(candidate.proof);
         }
         let round = self.pending.as_mut().ok_or(PqSigningErrorV1::Source)?;
@@ -269,7 +552,7 @@ impl PqFinalityPublisherV1 {
         if round.votes.remaining() == 0 {
             let proof = match original {
                 Some(proof) => proof,
-                None => original_proof(view, target, height)?,
+                None => current_proof(view, &self.verifier, target, height, ready)?,
             };
             require_durable(view, target, &proof)?;
             {
@@ -280,10 +563,21 @@ impl PqFinalityPublisherV1 {
                     .map_err(|_| PqSigningErrorV1::Record)?;
                 self.signer.recheck(&record)?;
             }
-            let (block, votes) = round.votes.verify(&mut self.verifier, &proof, next_keys)?;
+            let (block, votes) = round.votes.verify(
+                &mut self.verifier,
+                &proof,
+                next_keys,
+                round.beacon.as_deref(),
+            )?;
+            let next_keys = self
+                .transitions
+                .remove(&height)
+                .or_else(|| self.retained.take().map(|entry| entry.keys));
+            self.retained = RetainedKeys::after_draw(&block, &self.verifier, &self.transitions);
             result.finalized = Some(PqPublishedDecisionV1 {
                 proof,
-                next_keys: self.transitions.remove(&height),
+                next_keys,
+                beacon: round.beacon.take(),
                 votes,
                 block,
             });
@@ -303,6 +597,17 @@ mod tests {
 
     #[test]
     fn publishes_once_then_recovers_archived_heights_and_retries_only_the_last_intent() {
+        // The unoptimized test holds several independent nodes, readers and
+        // complete certificates concurrently through recovery.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(rehearse_publisher_recovery)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn rehearse_publisher_recovery() {
         let root = tempfile::tempdir().unwrap();
         let mut chain = fixture();
         let keys = roster();
@@ -315,6 +620,7 @@ mod tests {
         let mut worker =
             PqFinalityPublisherV1::new(signer, genesis.clone(), BTreeMap::new()).unwrap();
         assert!(worker.matches(network, &identity0));
+        assert_eq!(worker.minimum_vote_replicas(), 2);
         assert!(!worker.matches(network, &identity(&chain, 1)));
         let waiting = worker.step(&chain.state().view(), &[]).unwrap();
         assert_eq!(waiting.height, 2);
@@ -341,11 +647,19 @@ mod tests {
             worker.step(&view, &oversized),
             Err(PqPublisherErrorV1::Batch)
         ));
+        // A permissioned height cannot carry an unverified sideframe.
+        assert!(worker.step_with_beacon(&view, &[], Some(vec![1])).is_err());
+        assert_eq!(worker.next_height(), Some(2));
         let first = worker.step(&view, &[b"invalid", &a2, &a2]).unwrap();
         assert_eq!(first.remaining, Some(1));
         assert_eq!(first.rejected, 2);
         assert!(first.finalized.is_none());
         let local2 = first.local_frame.unwrap();
+        assert!(
+            worker
+                .step_with_beacon(&view, &[&b2], Some(vec![1]))
+                .is_err()
+        );
         let still_waiting = worker.step(&view, &[&local2]).unwrap();
         assert!(still_waiting.local_frame.is_none() && still_waiting.finalized.is_none());
         assert_eq!(still_waiting.remaining, Some(1));
@@ -354,6 +668,7 @@ mod tests {
         assert_eq!(complete.remaining, Some(0));
         let decision = complete.finalized.unwrap();
         assert_eq!(decision.block.height(), 2);
+        assert!(decision.beacon.is_none());
         assert!(decision.votes.iter().map(|v| v.0).eq([0, 1, 2]));
         let mut independent = genesis.clone();
         independent
@@ -376,6 +691,7 @@ mod tests {
         let mut replacement_worker =
             PqFinalityPublisherV1::new(new_signer, genesis.clone(), BTreeMap::from([(100, next)]))
                 .unwrap();
+        assert_eq!(replacement_worker.minimum_vote_replicas(), 3);
         let historical = replacement_worker
             .step(&view, &[&a2, &b2, &local2])
             .unwrap();

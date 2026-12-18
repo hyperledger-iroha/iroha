@@ -873,7 +873,14 @@ authenticated State image skips its existing prefix and replays the missing
 strict Kura suffix. A second restart recovers the same logical prefix and a
 stale application notice is rejected at the recovered watermark. The proof
 assumes a consistent image, confirmed stable marker and faithful historical
-reads. `CrashFeedback.beforeMarker`, `acrossDurable` and `visiblePending`
+reads. The restart source checks cover both the signed-genesis identity
+and the original Taira testnet adoption identity in `node.rs`. For Taira,
+`anchorOk` assumes that the historical and current decisions, adoption
+checkpoint, snapshot root and original tip have already been authenticated.
+That restore path needs a certified successor to the snapshot. The replay
+theorem establishes neither this prerequisite nor its availability.
+
+`CrashFeedback.beforeMarker`, `acrossDurable` and `visiblePending`
 tie the cuts to the actual worker append or archive refusal. `notified` ties
 stale refusal to the specific event the driver selected. Replay may repeat
 physical execution or notifications.

@@ -79,7 +79,8 @@ pub struct Args {
     /// Number of peers to generate (minimum four).
     #[arg(long, short, value_name = "COUNT", default_value_t = NonZeroU16::new(4).unwrap())]
     peers: NonZeroU16,
-    /// Native Sumeragi suite. ML-DSA-65 selects a fixed permissioned committee and separate ML-DSA genesis and client keys.
+    /// Native Sumeragi suite. ML-DSA-65 also selects separate ML-DSA genesis and client keys.
+    /// NPoS still requires a threshold BLS beacon for epoch selection.
     #[arg(long, value_enum, default_value = "bls_normal")]
     validator_algorithm: ValidatorAlgorithmArg,
     /// Optional UTF-8 seed for deterministic development keys.

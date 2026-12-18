@@ -473,8 +473,11 @@ async fn assert_finalized_state_at(
     height: u64,
     approved_settlement: Option<&SignedTransaction>,
 ) -> Result<()> {
+    // Reconstructing the proof after a cold restart can take longer than
+    // an ordinary GET. The outer deadline bounds the *entire* comparison
+    // across all peers, including prefix reads and response bodies.
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(network.sync_timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     Box::pin(timeout(network.sync_timeout(), async {

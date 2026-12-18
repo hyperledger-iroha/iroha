@@ -21,15 +21,23 @@ pub(super) const PRIZE: u32 = 2 * STAKE;
 pub(super) fn builder(
     accounts: &[AccountId; 3],
     operator: Option<&AccountId>,
+    bystander: Option<&AccountId>,
 ) -> Result<NetworkBuilder> {
+    let mut funded = accounts.to_vec();
+    if let Some(id) = bystander {
+        ensure!(
+            !funded.contains(id),
+            "expected an independent Stock bystander"
+        );
+        funded.push(id.clone());
+    }
     let Some(operator) = operator else {
-        return game_network_builder(accounts);
+        return game_network_builder(&funded);
     };
     ensure!(
-        !accounts.contains(operator),
+        !funded.contains(operator),
         "Stock operator must be independent"
     );
-    let mut funded = accounts.to_vec();
     funded.push(operator.clone());
     let asset: AssetDefinitionId =
         iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
@@ -70,18 +78,32 @@ pub(super) fn enable(session: &GameSessionRecordV1) -> SetAssetTransferAvailabil
 pub(super) struct Balances {
     accounts: [AccountId; 3],
     operator: Option<AccountId>,
-    after_fees: [Quantity; 4],
-    charges: [usize; 4],
+    bystander: Option<AccountId>,
+    after_fees: [Quantity; 5],
+    charges: [usize; 5],
 }
 
 impl Balances {
-    pub(super) fn new(accounts: [AccountId; 3], operator: Option<AccountId>) -> Self {
+    pub(super) fn new(
+        accounts: [AccountId; 3],
+        operator: Option<AccountId>,
+        bystander: Option<AccountId>,
+    ) -> Self {
         Self {
             accounts,
             operator,
+            bystander,
             after_fees: std::array::from_fn(|_| Quantity::from(1_000_000_u32)),
-            charges: [0; 4],
+            charges: [0; 5],
         }
+    }
+
+    fn payers(&self) -> impl Iterator<Item = (usize, &AccountId)> {
+        self.accounts
+            .iter()
+            .enumerate()
+            .chain(self.operator.iter().map(|owner| (3, owner)))
+            .chain(self.bystander.iter().map(|owner| (4, owner)))
     }
 
     /// Apply fees only from blocks which have passed both finality checks.
@@ -92,10 +114,8 @@ impl Balances {
                 return Err(eyre!("unexpected fixture transaction at height {height}"));
             };
             let payer = self
-                .accounts
-                .iter()
-                .chain(&self.operator)
-                .position(|id| id == input.authority())
+                .payers()
+                .find_map(|(slot, id)| (id == input.authority()).then_some(slot))
                 .ok_or_else(|| eyre!("unexpected Stock payer at height {height}"))?;
             assert_paid_game_transaction(block, input)?;
             let (_, output) = block
@@ -125,23 +145,28 @@ impl Balances {
         // Slot zero pays to open, join, start and checkpoint. Slot one only
         // joins. The relayer pays for settlement and any subsequent claim.
         // Restoring delivery alone must leave the award in custody.
-        let (paid, expected_charges) =
-            match (&session.phase, self.operator.is_some(), proof.height()) {
+        // Only the desktop restart case includes one separately paid,
+        // unrelated block after the terminal checkpoint and before review.
+        let activity = usize::from(self.bystander.is_some());
+        let race_height = proof
+            .height()
+            .checked_sub(u64::try_from(activity)?)
+            .ok_or_else(|| eyre!("invalid Stock audit height"))?;
+        let (paid, [host, guest, relay, operator]) =
+            match (&session.phase, self.operator.is_some(), race_height) {
                 (GamePhaseV1::Lobby, false, 2) => (false, [1, 0, 0, 0]),
                 (GamePhaseV1::Lobby, false, 3) => (false, [2, 0, 0, 0]),
                 (GamePhaseV1::Lobby, false, 4) => (false, [2, 1, 0, 0]),
                 (GamePhaseV1::Playing, false, 5) => (false, [3, 1, 0, 0]),
-                (GamePhaseV1::AwaitingProof, false, _) | (GamePhaseV1::AwaitingProof, true, 6) => {
-                    (false, [4, 1, 0, 0])
-                }
-                (GamePhaseV1::Settled, false, _) => (true, [4, 1, 1, 0]),
+                (GamePhaseV1::AwaitingProof, _, 6) => (false, [4, 1, 0, 0]),
+                (GamePhaseV1::Settled, false, 7) => (true, [4, 1, 1, 0]),
                 (GamePhaseV1::Settled, true, 7) => (false, [4, 1, 1, 0]),
                 (GamePhaseV1::Settled, true, 8) => (false, [4, 1, 1, 1]),
                 (GamePhaseV1::Settled, true, 9) => (true, [4, 1, 2, 1]),
                 _ => return Err(eyre!("unexpected Stock audit at height {}", proof.height())),
             };
         ensure!(
-            self.charges == expected_charges,
+            self.charges == [host, guest, relay, operator, activity],
             "unexpected Stock fee counts {:?}",
             self.charges
         );
@@ -159,7 +184,8 @@ impl Balances {
                     .enumerate()
                     .all(|(i, p)| p.account == self.accounts[i])
                 && !self.accounts.contains(&session.custody)
-                && self.operator.as_ref() != Some(&session.custody),
+                && self.operator.as_ref() != Some(&session.custody)
+                && self.bystander.as_ref() != Some(&session.custody),
             "Stock stake or account selection changed"
         );
         if session.phase == GamePhaseV1::Settled {
@@ -182,7 +208,7 @@ impl Balances {
         let world = WorldStateSnapshotV1::decode_bounded_canonical(frame)?.authenticate(&block)?;
         let asset =
             |account: &AccountId| AssetId::new(session.asset_definition.clone(), account.clone());
-        for (slot, owner) in self.accounts.iter().chain(&self.operator).enumerate() {
+        for (slot, owner) in self.payers() {
             let mut amount = self.after_fees[slot].clone();
             if slot < session.participants.len() {
                 amount = amount.checked_sub(&Quantity::from(STAKE))?;

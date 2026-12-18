@@ -16,6 +16,8 @@ mod claim;
 mod custody;
 #[path = "stock/entry.rs"]
 mod entry;
+#[path = "stock/operator.rs"]
+mod operator;
 #[path = "stock/quote.rs"]
 mod quote;
 #[path = "../../examples/stock_pq_validator/genesis.rs"]
@@ -57,8 +59,9 @@ use iroha_version::codec::EncodeVersioned;
 use iroha_wallet::{
     WalletNetwork, WalletStore,
     stock::{
-        StockActionV1, StockEvidenceV1, StockFinalityPolicyV1, StockMembershipV1, StockOrderV1,
-        StockPositionV1, StockStatePolicyV1, StockSuccessorV1, StockTrustV1, VerifiedStockReadV1,
+        StockActionV1, StockEvidenceV1, StockFinalityPolicyV1, StockHistoryPageV1,
+        StockMembershipV1, StockObservationV1, StockOrderV1, StockPositionV1, StockStatePolicyV1,
+        StockSuccessorV1, StockTrustV1, VerifiedStockReadV1,
     },
 };
 
@@ -126,6 +129,31 @@ fn desktop_wallet_enters_four_validators() -> Result<()> {
     })
 }
 
+// The disposable genesis uses the Taira test XOR definition. Bind its
+// display prefix on the validators, clients and this gate's block_on thread
+// so the real release wallet can enforce the exact profile/asset pair.
+// Keep the local chain ID and genesis hash independent of the public network.
+fn wallet_profile(
+    desktop: bool,
+    build: impl FnOnce() -> Result<NetworkBuilder>,
+) -> Result<(
+    NetworkBuilder,
+    Option<iroha_data_model::account::address::ChainDiscriminantGuard>,
+)> {
+    use iroha_data_model::account::address::ChainDiscriminantGuard;
+    const TEST_PREFIX: u16 = 369;
+    if !desktop {
+        return Ok((build()?, None));
+    }
+    // Permission grants encode I105 literals when constructed. Enter the
+    // profile before creating any genesis instruction, including a payout hold.
+    let guard = ChainDiscriminantGuard::enter(TEST_PREFIX);
+    let builder = build()?.with_config_layer(|layer| {
+        layer.write("chain_discriminant", i64::from(TEST_PREFIX));
+    });
+    Ok((builder, Some(guard)))
+}
+
 fn desktop_wallet() -> Result<RelayWallet> {
     let path = std::env::var_os("STOCK_TEST_EXCHANGE")
         .ok_or_else(|| eyre!("Start this gate from the desktop wallet native reader test"))?;
@@ -147,6 +175,13 @@ enum RelayWallet {
 }
 
 impl RelayWallet {
+    fn exchange(&self) -> Option<&PrivateDirectory> {
+        match self {
+            Self::Desktop { exchange, .. } => Some(exchange),
+            Self::Native(_) => None,
+        }
+    }
+
     fn account(&self) -> AccountId {
         match self {
             Self::Native(key) => account(key),
@@ -357,6 +392,7 @@ impl TestFinality {
         network: &Network,
         accounts: [AccountId; 3],
         operator: Option<AccountId>,
+        bystander: Option<AccountId>,
     ) -> Result<Self> {
         let genesis = network.genesis().0;
         let (epoch, _) = authenticated_genesis(&genesis)?.into_parts();
@@ -437,7 +473,7 @@ impl TestFinality {
         };
         Ok(Self {
             verifier,
-            balances: custody::Balances::new(accounts, operator),
+            balances: custody::Balances::new(accounts, operator, bystander),
             policy,
             voters,
             exchange,
@@ -474,6 +510,7 @@ impl TestFinality {
             decision.verify(&mut replay)?;
             ensure!(
                 replay.tip_digest() == Some(challenge.message())
+                    && decision.beacon.is_none()
                     && decision
                         .votes
                         .iter()
@@ -585,14 +622,76 @@ impl TestFinality {
         })
     }
 
-    /// Assemble both real wallet frames and independently replay the whole prefix
-    /// before and after settlement. The complete hash inventory stays in memory.
+    /// The desktop consumes the original decision frames, never an archive
+    /// partition. Only this isolated fixture may publish a synthetic World cut.
+    /// Write the height after the observation and all missing decisions.
+    fn publish_pages(
+        &self,
+        exchange: &PrivateDirectory,
+        from: u64,
+        session: &GameSessionRecordV1,
+        membership: &StockMembershipV1,
+        responses: &[Vec<u8>],
+        stage: &str,
+    ) -> Result<()> {
+        let through = self
+            .verifier
+            .authenticated_height()
+            .ok_or_else(|| eyre!("missing verified tip"))?;
+        ensure!(
+            from > 0 && from <= through,
+            "invalid Stock publication range"
+        );
+        for height in from..=through {
+            let page = if height == 1 {
+                StockHistoryPageV1 {
+                    genesis: self.genesis.clone(),
+                    successors: Vec::new(),
+                }
+            } else {
+                let step = self
+                    .successors
+                    .get(usize::try_from(height - 2)?)
+                    .ok_or_else(|| eyre!("missing verified decision"))?;
+                ensure!(step.proof.height() == height, "noncontiguous Stock history");
+                StockHistoryPageV1 {
+                    genesis: None,
+                    successors: vec![step.clone()],
+                }
+            };
+            exchange.write_atomic(
+                &format!("history-{height}.norito"),
+                &page.encode_frame()?,
+                PublishMode::CreateNew,
+            )?;
+        }
+        let observation = StockObservationV1 {
+            session: session.clone(),
+            membership: membership.clone(),
+            responses: responses.to_vec(),
+        };
+        exchange.write_atomic(
+            &format!("{stage}-observation.norito"),
+            &observation.encode_frame()?,
+            PublishMode::CreateNew,
+        )?;
+        exchange.write_atomic(
+            &format!("{stage}-height.txt"),
+            through.to_string().as_bytes(),
+            PublishMode::CreateNew,
+        )?;
+        Ok(())
+    }
+
+    /// The small archive remains a separate oracle for the desktop page stream.
     async fn wallet_read<'a>(
         &self,
         network: &Network,
         trust: &'a StockTrustV1,
         session: &'a GameSessionRecordV1,
         previous: Option<StockPositionV1>,
+        exchange: Option<&PrivateDirectory>,
+        execution: bool,
     ) -> Result<(StockPositionV1, VerifiedStockReadV1<'a>, Vec<u8>)> {
         let WitnessedCut {
             checked,
@@ -605,6 +704,18 @@ impl TestFinality {
             .ok_or_else(|| eyre!("missing terminal execution"))?;
         self.balances
             .verify(&self.verifier, &tip.proof, &membership, session)?;
+        if let Some(dir) = exchange {
+            let (stage, from) = if execution {
+                let prior = previous.map_or(0, |position| position.height);
+                (
+                    "execution",
+                    prior.checked_add(1).ok_or_else(|| eyre!("invalid prior"))?,
+                )
+            } else {
+                ("approval", 1)
+            };
+            self.publish_pages(dir, from, session, &membership, &responses, stage)?;
+        }
         let evidence = StockEvidenceV1 {
             genesis: self
                 .genesis
@@ -731,6 +842,7 @@ impl TestFinality {
             self.successors.push(StockSuccessorV1 {
                 proof,
                 next_keys: None,
+                beacon: None,
                 votes,
             });
             let block = receipt.block();
@@ -781,7 +893,15 @@ async fn run(wallet: RelayWallet, operator: Option<KeyPair>, gate: &'static str)
     let accounts = [account(&drivers[0]), account(&drivers[1]), wallet.account()];
     let observer = account(&test_key(84)?);
     let control = operator.as_ref().map(account);
-    let builder = custody::builder(&accounts, control.as_ref())?
+    let activity = wallet
+        .exchange()
+        .map(|_| KeyPair::try_random_with_algorithm(Algorithm::MlDsa))
+        .transpose()?;
+    let bystander = activity.as_ref().map(account);
+    let (builder, _profile) = wallet_profile(wallet.exchange().is_some(), || {
+        custody::builder(&accounts, control.as_ref(), bystander.as_ref())
+    })?;
+    let builder = builder
         .with_ml_dsa_validators()
         .with_genesis_keypair(stock_genesis::authority())
         .with_genesis_instruction(Register::account(Account::new(observer.clone())))
@@ -797,7 +917,8 @@ async fn run(wallet: RelayWallet, operator: Option<KeyPair>, gate: &'static str)
             network.peers().len() == 4,
             "expected exactly four validators"
         );
-        let mut finality = Box::pin(TestFinality::new(&network, accounts, control)).await?;
+        let mut finality =
+            Box::pin(TestFinality::new(&network, accounts, control, bystander)).await?;
         let trust = StockTrustV1::from_pinned_roster(
             finality.policy.network,
             finality.policy.chain.clone(),
@@ -826,6 +947,35 @@ async fn run(wallet: RelayWallet, operator: Option<KeyPair>, gate: &'static str)
         ensure!(!peer.is_running(), "fourth validator did not stop");
         peer.start_checked(layers.iter(), None).await?;
         Box::pin(assert_replicas(&network, &source, 4)).await?;
+        if let Some(key) = &activity {
+            // The tip on a quiet test chain may now be minutes old. Exercise
+            // a real intervening block, without relying on the drivers, the
+            // wallet or the snapshot observer to sign a refresh. This account
+            // has no grant. The fee and the unchanged race are both audited.
+            let other = client(peer, key)?;
+            let signed = prepare_instruction(
+                &other,
+                Log::new(Level::INFO, "Stock test network resumed".to_owned()),
+                fees(),
+            )
+            .await?;
+            ensure!(
+                other
+                    .account_client()
+                    .submit_transaction_and_wait(&signed)
+                    .await?
+                    == signed.hash(),
+                "wrong intervening transaction"
+            );
+            let at = height(&other).await?;
+            let (executed, _) = Box::pin(finality.prove_through(&network, at, &signed)).await?;
+            ensure!(
+                at == through + 1
+                    && executed == at
+                    && record(&other, source.session_id).await? == source,
+                "intervening block changed the terminal Stock session"
+            );
+        }
         // A separate client may transport the externally signed transaction.
         // It cannot sign the fee quote or the transaction for the wallet.
         let relay_client = match &wallet {
@@ -1021,7 +1171,8 @@ async fn settle(
         "restarted validator returned a different source"
     );
     let (position, authenticated, approval_frame) =
-        Box::pin(finality.wallet_read(network, trust, &source, None)).await?;
+        Box::pin(finality.wallet_read(network, trust, &source, None, wallet.exchange(), false))
+            .await?;
     ensure!(
         authenticated.settlement_source()? == source.encode(),
         "wallet selected a different Stock source"
@@ -1112,9 +1263,20 @@ async fn settle(
         executed == at,
         "PQ decision differs from the reported Stock settlement height"
     );
-    let (executed_position, after, execution_frame) =
-        Box::pin(finality.wallet_read(network, trust, &settled, Some(position))).await?;
+    let (executed_position, after, execution_frame) = Box::pin(finality.wallet_read(
+        network,
+        trust,
+        &settled,
+        Some(position),
+        wallet.exchange(),
+        true,
+    ))
+    .await?;
     after.verify_settlement(&authenticated, approved.hash_as_entrypoint(), &committed)?;
+    ensure!(
+        after.claim_source().is_ok() == defer,
+        "wallet claim availability disagrees with the reconciled reserve"
+    );
     // Run the portable verifier used by the desktop bridge on the same actual
     // executed entrypoint. Only the isolated test wallet can read the frames.
     let confirmed = StockFinalityPolicyV1::verify_receipt(

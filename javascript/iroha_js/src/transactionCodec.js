@@ -3026,6 +3026,23 @@ export function browserTransactionPayloadHashHex(payloadBytes, networkPrefix, op
   return withBrowserWireOptions(options, false, () => transactionPayloadHashHexWithLayout(payloadBytes, networkPrefix));
 }
 
+/**
+ * Compute the external entrypoint ID directly from an unsigned transaction
+ * payload. Callers must separately validate the payload and prove execution.
+ * This is never the digest to present for a controller signature.
+ * @param {ArrayBufferView | ArrayBuffer | Buffer} payloadBytes
+ * @param {number} networkPrefix
+ * @param {{layout?: "current" | "dense"}} [options]
+ * @returns {string}
+ */
+export function browserTransactionIntentHashHex(payloadBytes, networkPrefix, options = {}) {
+  return withBrowserWireOptions(options, false, () => {
+    const payload = bytes(payloadBytes, "payloadBytes", { maxBytes: MAX_EXECUTION_PAYLOAD_BYTES });
+    assertTransactionPayloadByteBound(payload, networkPrefix);
+    return transactionHashFromPayload(payload).toString(HEX_ENCODING);
+  });
+}
+
 function transactionPayloadHashHexWithLayout(payloadBytes, networkPrefix) {
   const payload = bytes(payloadBytes, "payloadBytes", {
     maxBytes: MAX_EXECUTION_PAYLOAD_BYTES,

@@ -1,7 +1,7 @@
 //! A certified test chain (test support): a real signed genesis applied by
 //! [`startup::apply_genesis`], blocks built by the leader's payload builder, executed, prepared,
 //! stored and applied through the node's executor and block store, and every block certified by a
-//! `CommitQC` of the exact authenticated four-validator committee with real BLS-normal signatures. The
+//! `CommitQC` of the exact authenticated four-validator committee with real validator signatures. The
 //! [`certified_chain`](super::certified_chain) reader accepts its blocks as it accepts a running
 //! node's.
 //!
@@ -162,7 +162,7 @@ pub struct TestChainConfig {
     pub world: World,
     /// The genesis key: its account authorizes every genesis transaction.
     pub genesis_key: KeyPair,
-    /// Optional original BLS-normal committee custody, ordered canonically before signing genesis.
+    /// Optional original committee custody, ordered canonically before signing genesis.
     /// The signed genesis validator rules still reject invalid committee sizes or keys.
     pub validator_keys: Option<Vec<KeyPair>>,
     /// Register the fixture clock through its signed genesis instead of initial World.
@@ -297,7 +297,7 @@ pub struct PreparedTestChainConfig {
     pub state: Arc<State>,
     /// The same empty Kura retained by `state`.
     pub kura: Arc<Kura>,
-    /// Exact BLS private keys, in signed genesis committee order.
+    /// Exact validator private keys, in signed genesis committee order.
     pub validator_keys: Vec<KeyPair>,
     /// Signing key of an account present after original genesis executes.
     pub clock: KeyPair,
@@ -439,6 +439,19 @@ impl CertifiedTestChain {
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     pub fn prepare(config: TestChainConfig) -> Result<PreparedTestChainConfig, StartFailure> {
+        Self::prepare_with_crypto_policy(config, crypto_fixture_policy())
+    }
+
+    /// Author an explicit ordinary signing policy before signing the fixture genesis.
+    /// Use `commit_entrypoints` to admit work under that authenticated policy.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Preserve the original State on failed fixture preparation."
+    )]
+    pub(crate) fn prepare_with_crypto_policy(
+        config: TestChainConfig,
+        signing_policy: iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+    ) -> Result<PreparedTestChainConfig, StartFailure> {
         iroha_genesis::init_instruction_registry();
         let TestChainConfig {
             chain_id,
@@ -492,8 +505,8 @@ impl CertifiedTestChain {
             .map(|key| {
                 (
                     PeerId::new(key.public_key().clone()),
-                    bls_normal_pop_prove(key.private_key())
-                        .expect("fixture committee has checked BLS custody"),
+                    iroha_crypto::consensus_pop_prove(key.private_key())
+                        .expect("fixture committee has checked signing custody"),
                 )
             })
             .collect::<Vec<_>>();
@@ -535,13 +548,13 @@ impl CertifiedTestChain {
                     .expect("fixture authors the complete root fee policy"),
             ));
         }
-        let (genesis, manifest) = match build_genesis(
+        let (genesis, manifest) = match build_genesis_with_policy(
             &chain_id,
             &genesis_key,
             &validators,
             genesis_instructions,
             genesis_parameters,
-            (consensus_mode, root_scope),
+            (consensus_mode, root_scope, signing_policy),
             (genesis_time_ms, genesis_block_cadence_ms),
         ) {
             Ok(genesis) => genesis,
@@ -795,7 +808,7 @@ impl CertifiedTestChain {
         .expect("executor thread");
         let signers = keys
             .iter()
-            .map(|key| KeyPairSigner::new(key).expect("BLS-normal fixture key"))
+            .map(|key| KeyPairSigner::new(key).expect("supported fixture validator key"))
             .collect::<Vec<_>>();
         Ok(Self {
             state,
@@ -1992,7 +2005,7 @@ impl CertifiedTestChain {
                 };
                 vote.sig = self
                     .signer_for_member(&context.committee[signer as usize].validator)
-                    .expect("provisioned exact scheduled BLS custody")
+                    .expect("provisioned exact scheduled validator custody")
                     .sign(&vote.preimage())
                     .unwrap();
                 vote
@@ -2003,7 +2016,7 @@ impl CertifiedTestChain {
             Ok(qc) => qc,
             // Only explicitly malformed controls may bypass QC construction: wrong quorum
             // cardinality.
-            // These retain genuine BLS signatures and are never admitted by publication.
+            // These retain genuine signatures and are never admitted by publication.
             Err(error) => {
                 assert!(
                     matches!(signers, Signers::BelowQuorum | Signers::All),
@@ -2708,6 +2721,7 @@ pub(crate) fn signed_genesis_fixture(
 }
 
 /// The signed genesis of the fixed committee with `instructions` in its ordinary transaction.
+#[cfg(test)]
 fn build_genesis(
     chain_id: &ChainId,
     genesis_key: &KeyPair,
@@ -2720,7 +2734,31 @@ fn build_genesis(
     ),
     timing: (u64, NonZeroU64),
 ) -> Result<(SignedBlock, iroha_genesis::RawGenesisTransaction), String> {
-    let (consensus_mode, root_scope) = consensus;
+    build_genesis_with_policy(
+        chain_id,
+        genesis_key,
+        validators,
+        instructions,
+        parameters,
+        (consensus.0, consensus.1, crypto_fixture_policy()),
+        timing,
+    )
+}
+
+fn build_genesis_with_policy(
+    chain_id: &ChainId,
+    genesis_key: &KeyPair,
+    validators: &[(PeerId, Vec<u8>)],
+    instructions: Vec<InstructionBox>,
+    parameters: Vec<Parameter>,
+    consensus: (
+        SumeragiConsensusMode,
+        iroha_data_model::block::consensus::SumeragiRootScope,
+        iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+    ),
+    timing: (u64, NonZeroU64),
+) -> Result<(SignedBlock, iroha_genesis::RawGenesisTransaction), String> {
+    let (consensus_mode, root_scope, signing_policy) = consensus;
     let (genesis_time_ms, genesis_block_cadence_ms) = timing;
     let entries = validators
         .iter()
@@ -2728,11 +2766,10 @@ fn build_genesis(
         .collect::<Vec<_>>();
     let mut context = SumeragiGenesisContextParameters::recommended();
     context.root_scope = root_scope;
-    let builder =
-        GenesisBuilder::new_without_executor(chain_id.clone(), ".", crypto_fixture_policy())
-            .with_block_cadence_ms(genesis_block_cadence_ms)
-            .set_topology(entries)
-            .with_sumeragi_context_parameters(context);
+    let builder = GenesisBuilder::new_without_executor(chain_id.clone(), ".", signing_policy)
+        .with_block_cadence_ms(genesis_block_cadence_ms)
+        .set_topology(entries)
+        .with_sumeragi_context_parameters(context);
     let builder = parameters
         .into_iter()
         .fold(builder, GenesisBuilder::append_parameter);

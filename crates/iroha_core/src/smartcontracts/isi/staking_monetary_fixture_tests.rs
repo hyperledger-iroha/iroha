@@ -100,8 +100,13 @@ pub fn fixture_registration_plan(
         context.escrow_asset,
         amount.borrow().clone(),
         PublicLaneMonetaryPreconditionV1::Registration(PublicLaneMonetaryRegistrationV1 {
-            activation_height: scheduled_validator_eligibility_height(stx, lane)
-                .expect("fixture election height"),
+            activation_height: scheduled_validator_eligibility_height(
+                stx,
+                lane,
+                stx.block_height(),
+                None,
+            )
+            .expect("fixture election height"),
         }),
     )
 }

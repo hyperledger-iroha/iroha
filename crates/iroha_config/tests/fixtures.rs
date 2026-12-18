@@ -2774,8 +2774,7 @@ fn nexus_evidence_preparation_pool_covers_all_offenders_and_local_observations()
 
     let prune_plan = defaults::nexus::storage::CONSENSUS_EVIDENCE_PRUNE_PLAN_BYTES;
     let pending_plan = defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES;
-    let pending_peer_keys =
-        defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_PEER_KEYS_MAX_BYTES;
+    let pending_max = defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_MAX_BYTES;
     let one_plan = defaults::nexus::storage::CONSENSUS_EVIDENCE_ONE_PLAN_BYTES;
     assert_eq!(prune_plan, 3_968);
     assert_eq!(
@@ -2785,16 +2784,18 @@ fn nexus_evidence_preparation_pool_covers_all_offenders_and_local_observations()
             * std::mem::size_of::<defaults::nexus::storage::ConsensusPenaltyPendingEntry>()
     );
     assert_eq!(
-        defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES,
+        defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES,
         49
     );
     assert_eq!(
-        pending_peer_keys,
-        4 * 31
-            * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS
-            * defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES
+        defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES,
+        1_953
     );
-    assert_eq!(one_plan, prune_plan + pending_plan + pending_peer_keys);
+    let row = std::mem::size_of::<defaults::nexus::storage::ConsensusPenaltyPendingEntry>();
+    let bls = 1_024 * (row + 49);
+    let ml_dsa = 31 * (row + 1_953);
+    assert_eq!(pending_max, 4 * 31 * bls.max(ml_dsa));
+    assert_eq!(one_plan, prune_plan + pending_max);
     assert_eq!(
         NexusStorage::default().consensus_evidence_preparation_bytes,
         8 * one_plan + 9 * 1024 * 1024
@@ -2832,7 +2833,7 @@ fn nexus_evidence_preparation_pool_covers_all_offenders_and_local_observations()
 }
 
 #[test]
-fn nexus_stake_index_pool_is_finite_and_admits_one_share_group_and_account_keys() {
+fn nexus_stake_index_pool_is_finite_and_admits_one_share_group_with_inline_accounts() {
     use iroha_config::parameters::{
         defaults,
         user::{Nexus, NexusStorage},
@@ -2858,7 +2859,7 @@ fn nexus_stake_index_pool_is_finite_and_admits_one_share_group_and_account_keys(
         };
         let actual = nexus
             .parse(&mut emitter)
-            .expect("one share, group and three Ed25519 key copies fit");
+            .expect("one share, group and exact quantity charges fit");
         emitter.into_result().expect("valid finite index pool");
         assert_eq!(actual.storage.consensus_stake_index_bytes, bytes);
     }

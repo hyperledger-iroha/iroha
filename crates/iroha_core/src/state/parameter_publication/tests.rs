@@ -24,6 +24,23 @@ fn change(value: u64) -> Parameter {
 }
 
 #[test]
+fn pq_beacon_policy_is_genesis_only() {
+    let state = state();
+    let mut block = state.block(header());
+    let tx = block.transaction();
+    let before = tx.world.parameters.get().clone();
+    let parameter = iroha_data_model::sumeragi_finality::pq_beacon_parameter_v1();
+    assert!(matches!(
+        tx.prepare_parameter_change(&Parameter::Custom(parameter), None, None),
+        Err(ParameterChangeError::Invalid(
+            "the PQ epoch beacon can only be selected by signed genesis"
+        ))
+    ));
+    assert!(before.same_version(tx.world.parameters.get()));
+    assert!(tx.world.external_event_buf.is_empty() && tx.world.internal_event_buf.is_empty());
+}
+
+#[test]
 fn installation_moves_exact_graph_and_both_events_without_allocation() {
     let state = state();
     let mut block = state.block(header());

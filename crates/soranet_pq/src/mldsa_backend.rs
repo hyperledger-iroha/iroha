@@ -37,13 +37,27 @@ pub(super) fn sign(
     message: &[u8],
     coins: &[u8; RNDBYTES],
 ) -> Result<Vec<u8>, MlDsaError> {
+    let mut signature = vec![0_u8; suite.signature_len()];
+    sign_into(suite, secret_key, context, message, coins, &mut signature)?;
+    Ok(signature)
+}
+#[inline]
+pub(super) fn sign_into(
+    suite: MlDsaSuite,
+    secret_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+    coins: &[u8; RNDBYTES],
+    signature: &mut [u8],
+) -> Result<(), MlDsaError> {
     if context.len() > ML_DSA_CONTEXT_MAX_LEN {
         return Err(MlDsaError::ContextTooLong { len: context.len() });
     }
+    super::validate_mldsa_signature_len(suite, signature)?;
     match suite {
-        MlDsaSuite::MlDsa44 => mldsa44::sign(secret_key, context, message, coins),
-        MlDsaSuite::MlDsa65 => mldsa65::sign(secret_key, context, message, coins),
-        MlDsaSuite::MlDsa87 => mldsa87::sign(secret_key, context, message, coins),
+        MlDsaSuite::MlDsa44 => mldsa44::sign_into(secret_key, context, message, coins, signature),
+        MlDsaSuite::MlDsa65 => mldsa65::sign_into(secret_key, context, message, coins, signature),
+        MlDsaSuite::MlDsa87 => mldsa87::sign_into(secret_key, context, message, coins, signature),
     }
 }
 #[expect(
@@ -53,9 +67,9 @@ pub(super) fn sign(
 #[inline(always)]
 pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Result<(), MlDsaError> {
     match suite {
-        MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key).map(drop),
-        MlDsaSuite::MlDsa65 => mldsa65::validate_secret_key(secret_key).map(drop),
-        MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(drop),
+        MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key).map(|_| ()),
+        MlDsaSuite::MlDsa65 => mldsa65::validate_secret_key(secret_key).map(|_| ()),
+        MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(|_| ()),
     }
 }
 #[expect(
@@ -68,9 +82,9 @@ pub(super) fn public_key_from_secret_key(
     secret_key: &[u8],
 ) -> Result<Vec<u8>, MlDsaError> {
     match suite {
-        MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key),
-        MlDsaSuite::MlDsa65 => mldsa65::validate_secret_key(secret_key),
-        MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key),
+        MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key).map(Vec::from),
+        MlDsaSuite::MlDsa65 => mldsa65::validate_secret_key(secret_key).map(Vec::from),
+        MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(Vec::from),
     }
 }
 pub(super) fn shake256_into(out: &mut [u8], inputs: &[&[u8]]) {
@@ -151,12 +165,14 @@ macro_rules! mldsa_suite {
                 let mut secret_key = Zeroizing::new(vec![0_u8; SECRET_KEY_BYTES]);
                 pack_sk(secret_key.as_mut(), ETA, &rho, &*tr, &key, &t0, &s1, &s2);
                 Ok(MlDsaKeyPair {
-                    public_key,
+                    public_key: public_key.to_vec(),
                     secret_key,
                 })
             }
             #[inline(never)]
-            pub(super) fn validate_secret_key(secret_key: &[u8]) -> Result<Vec<u8>, MlDsaError> {
+            pub(in crate::mldsa) fn validate_secret_key(
+                secret_key: &[u8],
+            ) -> Result<[u8; PUBLIC_KEY_BYTES], MlDsaError> {
                 validate_mldsa_secret_key_len($suite, secret_key)?;
                 let mut rho = Zeroizing::new([0_u8; SEEDBYTES]);
                 let mut tr = Zeroizing::new([0_u8; TRBYTES]);
@@ -187,7 +203,7 @@ macro_rules! mldsa_suite {
                         kind: "tr does not match reconstructed public key",
                     });
                 }
-                let mut canonical = Zeroizing::new(vec![0_u8; SECRET_KEY_BYTES]);
+                let mut canonical = Zeroizing::new([0_u8; SECRET_KEY_BYTES]);
                 pack_sk(canonical.as_mut(), ETA, &*rho, &*tr, &*key, &t0, &s1, &s2);
                 if canonical.as_slice() != secret_key {
                     return Err(MlDsaError::SecretKeyMismatch {
@@ -201,7 +217,7 @@ macro_rules! mldsa_suite {
                 rho: &[u8; SEEDBYTES],
                 s1: &Polyvecl,
                 s2: &Polyveck,
-            ) -> (Vec<u8>, Polyveck) {
+            ) -> ([u8; PUBLIC_KEY_BYTES], Polyveck) {
                 let mut s1hat = s1.clone();
                 vec_ntt(&mut s1hat);
                 let mut t = matrix_pointwise_from_seed::<K, L>(rho, &s1hat);
@@ -210,18 +226,19 @@ macro_rules! mldsa_suite {
                 t = vec_add(&t, s2);
                 vec_caddq(&mut t);
                 let (t1, t0) = vec_power2round(&t);
-                let mut public_key = vec![0_u8; PUBLIC_KEY_BYTES];
+                let mut public_key = [0_u8; PUBLIC_KEY_BYTES];
                 pack_pk(&mut public_key, rho, &t1);
                 (public_key, t0)
             }
             #[allow(clippy::too_many_lines)]
             #[inline(never)]
-            pub(super) fn sign(
+            pub(super) fn sign_into(
                 secret_key: &[u8],
                 context: &[u8],
                 message: &[u8],
                 coins: &[u8; RNDBYTES],
-            ) -> Result<Vec<u8>, MlDsaError> {
+                signature: &mut [u8],
+            ) -> Result<(), MlDsaError> {
                 validate_mldsa_secret_key_len($suite, secret_key)?;
                 let mut rho = Zeroizing::new([0_u8; SEEDBYTES]);
                 let mut tr = Zeroizing::new([0_u8; TRBYTES]);
@@ -292,11 +309,10 @@ macro_rules! mldsa_suite {
                     if hint_weight(GAMMA2, &w0, &w1) > OMEGA {
                         continue;
                     }
-                    let mut signature = vec![0_u8; SIGNATURE_BYTES];
                     let (response, hint) = signature.split_at_mut(SIGNATURE_BYTES - OMEGA - K);
                     pack_sig_response(response, c_tilde.as_ref(), GAMMA1, &z);
                     pack_hint(hint, GAMMA2, &w0, &w1);
-                    return Ok(signature);
+                    return Ok(());
                 }
             }
         }

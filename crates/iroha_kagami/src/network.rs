@@ -37,7 +37,7 @@ pub struct CreateArgs {
     /// Repeat once per validator. The roster must be an exact Sumeragi `3f + 1` committee
     /// (4, 7, 10, ...) of distinct keys, all bls_normal or all ml-dsa. Each must have a
     /// valid proof of possession and a distinct `HOST:PORT` that other validators dial.
-    /// ML-DSA-65 requires the default permissioned mode. NPoS uses a BLS threshold beacon.
+    /// NPoS uses threshold BLS randomness with either validator signature suite.
     #[arg(
         long = "validator",
         value_name = "PUBLIC_KEY@HOST:PORT=POP_HEX",

@@ -106,6 +106,8 @@ fn prepared_custody_cli_requires_external_pins_and_exposes_no_secret_argument() 
     let help = Args::command().render_long_help().to_string();
     assert!(help.contains("--chain-id"));
     assert!(help.contains("--finality-allocated-bytes"));
+    assert!(help.contains("--history-page"));
+    assert!(help.contains("--history-max-bytes"));
     assert!(!help.contains("--trusted-context-id"));
     assert!(!help.contains("--anchor-height"));
     assert!(help.contains("--transition-id"));
