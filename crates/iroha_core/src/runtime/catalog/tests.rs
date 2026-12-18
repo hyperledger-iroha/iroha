@@ -11,10 +11,10 @@ use super::*;
 /// Test-only selection IDs derived from the account-commitment release catalog.
 /// The certified Taira read-scope predecessor and successor are different authorities.
 pub(crate) const CANDIDATE_KEYED: &str =
-    "17e1b8a87b04f00302fbbfc9178cf17c5a03cda19df8a42c3c037bc47c99fa13";
+    "f5ceb0e7c62a9bead6942023f5d9aedd7d65fff44159e251513398c945e0e223";
 /// Keyed selection after activating only the scoped-read permission.
 pub(crate) const CANDIDATE_SCOPED: &str =
-    "bfc1fdc017bfb6cc08b16ea6aeb4fc4b3662ddcc33b4d04711e4a59eb79c8ee5";
+    "069c3420aa665c4f0b474376b7fa31f2bb7a61388b69de4b2e25a49558b4d2eb";
 
 const PINNED: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -73,7 +73,7 @@ fn baseline_host_profile_is_the_frozen_engine_descriptor() {
     assert!(catalog.baseline_definitions.contains(&id));
     assert_eq!(
         hex::encode(catalog.baseline_id.0),
-        "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
+        "084aad8dd3c009bec91a92de7e9b4863bf479ea920dc87ed67f8dae1d4c35bd5"
     );
 }
 

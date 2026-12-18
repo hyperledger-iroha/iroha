@@ -713,9 +713,9 @@ fn only_the_taira_activation_unbinds_a_wire() {
 /// publishes only what its successor relies on, so a dormant addition the release also compiles
 /// moves none of them.
 const PINNED_CHANGE_SET_IDS: [&str; 3] = [
-    "5bdf8d3d06b5a17d8ec5e67168133a4c9f7bc16d22b0b536efcb68fda31dd259",
-    "673893568fec6f0934a8b52f66916e15b071b8877823263fe4215b252b1a208f",
-    "60902182aade81d5f10c83b0130758cb1cf437cbd2053dcbf6d3081aabae7811",
+    "9656c5d7374ba11c0e5d8c77494aeb8793140737c3ccbf0bb3bb3668e2ddd999",
+    "333f145de23458ef5d73087667a3118b2acededd16b2aadbbc0ab12195474b99",
+    "987322b94aa55e71f1e3dc3ae8aeb38f1626f524f810d8c8c78f57fb30970285",
 ];
 
 #[test]

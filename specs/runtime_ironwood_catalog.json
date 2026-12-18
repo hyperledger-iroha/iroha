@@ -1,8 +1,8 @@
 {
   "note": "Ironwood successor only; predecessor identities remain in runtime_baseline_catalog.json. See ironwood_runtime_transition.md.",
-  "predecessor": "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf",
-  "selection": "7bff39705ef67404289dd80b4e44dd774dcd8b52ba3a56b4fd851c030d20d2ad",
+  "predecessor": "084aad8dd3c009bec91a92de7e9b4863bf479ea920dc87ed67f8dae1d4c35bd5",
+  "selection": "074971ce10b0a96fd496865e218e35f5ac456d67772f794f6321c5840f2f940b",
   "migration": "214d5243f645b6ddfbba27f23d84235d79f94eb21d0c9d8f26f4168a4f17fed1",
   "definitions": 429,
-  "canonical_definitions_hash": "a05d8c662fc22e4455cb496c0ee5859adbccddf2302cbc92bef15a99eb4cc197"
+  "canonical_definitions_hash": "34fade820836062e02c60eaa38eaba73b2b89f76e09767fae6b498ab5e2dacf3"
 }

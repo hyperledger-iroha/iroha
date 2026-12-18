@@ -1,6 +1,6 @@
 {
   "note": "Baseline definitions of the live-upgrade foundation (specs/live_runtime_upgrades.md §3.1). Frozen once a running network installs them; regenerate only before that with `cargo test -p iroha_core --lib regenerate_runtime_baseline_catalog -- --ignored`.",
-  "selection": "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf",
+  "selection": "084aad8dd3c009bec91a92de7e9b4863bf479ea920dc87ed67f8dae1d4c35bd5",
   "definitions": [
     {"kind": "Interface", "name": "consensus::DisableConsensusKey", "id": "02b17a32ea043d02049ad37083f06c4fdd419fc32dceb82dcf964224259e99f1"},
     {"kind": "Interface", "name": "consensus::RegisterConsensusKey", "id": "11a24316a3e10f5ece346b988bb3e9b4ab5c159131d588739537a870cc48dc67"},
@@ -412,7 +412,7 @@
     {"kind": "Interface", "name": "soracloud::WithdrawSoracloudInrouHost", "id": "d6bdfd232a41c66785d50cbb012992dd817811aa1e7443db1eb7bd861d4161df"},
     {"kind": "Interface", "name": "zk::CancelConfidentialPolicyTransition", "id": "a8b106f0edb0aae7d9d7d614215303d5ebf3ed1f0c5361ffc9dc85de9c3ae11b"},
     {"kind": "Interface", "name": "zk::ScheduleConfidentialPolicyTransition", "id": "ee69e1cb6a10c9077a21cbbf4b3469660ca321fefd35ebf9b6a35dd238f21b07"},
-    {"kind": "Implementation", "name": "iroha.baseline", "id": "0626be0b2c5b186b2a58d7ec114efb88c4882fa00659a0b7d472ca31fc633e37"},
+    {"kind": "Implementation", "name": "iroha.baseline", "id": "3f1e804379df8b48c1312dc3e12e1026eb324f674242ed4d2257c447249a2de1"},
     {"kind": "Storage", "name": "triggers.by_call", "id": "86b98387a804d036664a9699bfcfa65727592224adfd898b7a1082a9423ed91f"},
     {"kind": "Storage", "name": "triggers.contracts", "id": "c8fa1c8b680f852449c792891fc1646e582baae76eeaaf38d08e29a8394ec5d1"},
     {"kind": "Storage", "name": "triggers.data", "id": "d9fc4d88f2c36a9036905b14193323d3950f84dc7d75646f814a62d54f271c81"},
@@ -769,7 +769,7 @@
     {"kind": "Permission", "name": "CanUpsertSorafsProviderCredit", "id": "513d50a1824074fdbdb774ec2ed6231c56532a3b6e3dd1a18dc9d44b5d314dd1"},
     {"kind": "Permission", "name": "CanUseContractPermission", "id": "38ef307f0a7af614b74f1cb0ca1e2327de6c5103e8f778f9e9896911fbdc7843"},
     {"kind": "Permission", "name": "CanVoteOracleChangeStage", "id": "458bac5b11856f8bdf236248078f1c0a6c23355c8ac666a68e5f50582cb59c07"},
-    {"kind": "Parameter", "name": "iroha.parameters.v1", "id": "5799e910327dea79fc74719e5a193d4aa5ca223ccbe534fb149c0a730d789fbf"},
+    {"kind": "Parameter", "name": "iroha.parameters.v1", "id": "15a17ecf8151b9c57e7233559ec74542fbeb123039cc2b53032cc4997e71cc9d"},
     {"kind": "HostProfile", "name": "abi.v1", "id": "2bbf19c2da8be6ff3ccc8ef7a275dc35b5be40684abd5efa03f5fee5e693ad05"},
     {"kind": "ServicesProfile", "name": "services", "id": "df9320c3d3c3f67939cda3b4789c9714121daa8d8c7e1950ba8d098d4d1c5d63"},
     {"kind": "CommitmentProfile", "name": "iroha.world.lthash16.v1", "id": "e72462a84469a7f415d7bfe309709e33b0db46a511470b81168c1e80c2a729af"},

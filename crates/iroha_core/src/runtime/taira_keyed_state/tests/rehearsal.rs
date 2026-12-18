@@ -31,7 +31,12 @@ fn the_lapse_reason_names_the_rule_activation_applies() {
     };
     let (unattested, other_height, unknown) = reasons(&mut fixture);
     assert!(unattested.unwrap().contains("attested"));
-    assert!(other_height.unwrap().contains("effective height"));
+    let other_height = other_height.unwrap();
+    // A one-block support window admits only the effective height.
+    assert!(
+        other_height.contains("outside its support window"),
+        "{other_height}"
+    );
     assert!(unknown.unwrap().contains("not recorded"));
     attest_all(&mut fixture, &change);
     let (attested, _, _) = reasons(&mut fixture);

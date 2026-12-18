@@ -613,16 +613,16 @@ pub(crate) mod tests {
         // The merged lifecycle verifier independently checks the second owner.
         assert_eq!(
             hex::encode(catalog.baseline.id().unwrap().0),
-            "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
+            "084aad8dd3c009bec91a92de7e9b4863bf479ea920dc87ed67f8dae1d4c35bd5"
         );
         for (selection, pinned) in [
             (
                 &catalog.baseline,
-                "0626be0b2c5b186b2a58d7ec114efb88c4882fa00659a0b7d472ca31fc633e37",
+                "3f1e804379df8b48c1312dc3e12e1026eb324f674242ed4d2257c447249a2de1",
             ),
             (
                 &scoped,
-                "195ebc2c41c7fa9f9bf38d4e7c9bad8a39ac3e6f435e35ea0e16ea5885cf22f7",
+                "410101395684cbc95fb8060951eb14c6d3a2cff0eceb3345c784291097ae5925",
             ),
         ] {
             let owner = selection

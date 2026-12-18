@@ -42,7 +42,7 @@ mod rehearsal;
 /// The test chain composes the current Time and Ironwood definitions over the
 /// repair kernel. The deployed H12794 selection remains historical evidence.
 const CANDIDATE_TIME_IRONWOOD: &str =
-    "4af02819c4e2e62b759b8bc4db58eb7c0d7a1169ecbefcc70773e97268125149";
+    "a322e93d2a26267be0aa66ec8a4e9c5ff6892ad14afdaf10f1b7a35576328e49";
 
 fn network() -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x25; 32])))
@@ -114,7 +114,7 @@ fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() 
     // Pin the intermediate kernel adoption separately from the keyed profile cutover.
     assert_eq!(
         hex::encode(adoption.successor.0),
-        "e3e30b2133813c6245dca63fb967ca2d8958d2e9aa8973cdb5fb8245522fca4d",
+        "c5e1e5474779eea626f703cac35f7492554d2c42f730a756051369777878d779",
     );
     let applied = adoption.apply(&selection, &published).expect("applies");
     keyed_state::validate_transition(&selection, &applied.selection).expect("supported");

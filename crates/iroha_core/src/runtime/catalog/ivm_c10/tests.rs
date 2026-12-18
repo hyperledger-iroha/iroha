@@ -42,7 +42,7 @@ fn governed_c10_draft_activates_only_at_its_certified_boundary() {
     let host = ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1);
     assert_eq!(
         hex::encode(catalog.baseline_id.0),
-        "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
+        "084aad8dd3c009bec91a92de7e9b4863bf479ea920dc87ed67f8dae1d4c35bd5"
     );
     let change = draft(&chain);
     let published = catalog

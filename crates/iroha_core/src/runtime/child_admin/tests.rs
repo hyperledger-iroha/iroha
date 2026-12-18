@@ -233,7 +233,7 @@ fn policy_size_and_signed_rotation_envelope_have_independent_bounds() {
     let original = &before.as_ref().unwrap().policy;
     // SM2 authenticates the complete distinguishing identifier with each public key.
     // One compact identifier byte occupies two encoded bytes below. A short Ed25519
-    // key gives the second roster the opposite frame-length parity.
+    // key gives one of the two rosters the opposite frame-length parity.
     let points: Vec<_> = (1..=10)
         .map(|seed| {
             Sm2PrivateKey::new("fixture", [seed; 32])
@@ -259,8 +259,8 @@ fn policy_size_and_signed_rotation_envelope_have_independent_bounds() {
         policy.admins.sort();
         policy
     };
-    let exact = candidate(31_977, None);
-    let oversized = candidate(31_940, Some(keys[0].public_key()));
+    let exact = candidate(31_935, Some(keys[0].public_key()));
+    let oversized = candidate(31_973, None);
     assert_eq!(norito::encode_canonical(&exact).unwrap().len(), 65_536);
     assert_eq!(norito::encode_canonical(&oversized).unwrap().len(), 65_537);
     exact.id().unwrap();

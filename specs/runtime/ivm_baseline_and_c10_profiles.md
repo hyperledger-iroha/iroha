@@ -18,7 +18,7 @@ checks the release wire identity alongside the baseline ABI.
 
 | Candidate identity | Digest |
 | --- | --- |
-| Baseline selection | `618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf` |
+| Baseline selection | `084aad8dd3c009bec91a92de7e9b4863bf479ea920dc87ed67f8dae1d4c35bd5` |
 | Baseline host profile `abi.v1` | `2bbf19c2da8be6ff3ccc8ef7a275dc35b5be40684abd5efa03f5fee5e693ad05` |
 | Baseline ABI V1 | `9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623` |
 | Baseline gas schedule | `af5a27f5fc57ebfb9eae3c4f8a25091ce78d97ff7797dbc3b304a0091069731f` |

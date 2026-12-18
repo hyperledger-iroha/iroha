@@ -25,7 +25,7 @@ fn network(seed: u8) -> NetworkId {
 
 /// Expected successor after the candidate's permission-only transition.
 pub(crate) const CANDIDATE_SCOPED: &str =
-    "bfc1fdc017bfb6cc08b16ea6aeb4fc4b3662ddcc33b4d04711e4a59eb79c8ee5";
+    "069c3420aa665c4f0b474376b7fa31f2bb7a61388b69de4b2e25a49558b4d2eb";
 
 /// Derive the candidate from published definitions, independently of the
 /// deployment-specific read-scope authority. The Parliament tests share this root.
@@ -56,7 +56,7 @@ pub(crate) fn candidate_keyed(
     }
     assert_eq!(
         selection.id().unwrap().to_string(),
-        "17e1b8a87b04f00302fbbfc9178cf17c5a03cda19df8a42c3c037bc47c99fa13",
+        "f5ceb0e7c62a9bead6942023f5d9aedd7d65fff44159e251513398c945e0e223",
     );
     (selection, published)
 }
