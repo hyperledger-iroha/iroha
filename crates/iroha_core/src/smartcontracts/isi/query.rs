@@ -4247,7 +4247,7 @@ mod tests {
             2,
         );
         let multisig = AccountId::new_multisig(policy.clone());
-        let world = World::with(
+        let mut world = World::with(
             [],
             [
                 Account::new(ALICE_ID.clone()).build(&ALICE_ID),
@@ -4255,6 +4255,11 @@ mod tests {
             ],
             [],
         );
+        // Constructor-supplied accounts have no controller record of their own.
+        world.record_account_controllers_for_tests([
+            AccountController::Single(ALICE_KEYPAIR.public_key().clone()),
+            AccountController::Multisig(policy.clone()),
+        ]);
         let state = State::new_for_testing(
             world,
             Kura::blank_kura_for_testing(),
@@ -4355,8 +4360,9 @@ mod tests {
             record_len < cap,
             "{record_len} bytes under the transaction cap {cap}"
         );
-        let multisig = AccountId::new_multisig(policy);
-        let world = World::with([], [Account::new(multisig.clone()).build(&ALICE_ID)], []);
+        let multisig = AccountId::new_multisig(policy.clone());
+        let mut world = World::with([], [Account::new(multisig.clone()).build(&ALICE_ID)], []);
+        world.record_account_controllers_for_tests([AccountController::Multisig(policy)]);
         let state = State::new_for_testing(
             world,
             Kura::blank_kura_for_testing(),
