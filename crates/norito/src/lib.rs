@@ -293,14 +293,7 @@ pub mod codec {
             let _flags = core::DecodeFlagsGuard::enter(layout.code());
             core::compare_payload(value, expected)
         };
-        if exact.mismatched() {
-            return Err(Error::NonCanonicalEncoding);
-        }
-        result?;
-        if !exact.is_complete() {
-            return Err(Error::NonCanonicalEncoding);
-        }
-        Ok(())
+        exact.finish_exact(result)
     }
     #[cfg(test)]
     #[allow(clippy::items_after_test_module)]
@@ -5755,16 +5748,7 @@ pub fn verify_exact_frame<T>(value: &T, expected: &[u8]) -> Result<(), Error>
 where
     T: NoritoSerialize,
 {
-    let base_flags = core::effective_decode_flags().unwrap_or_else(core::default_encode_flags);
-    let (encode_result, exact) = core::compare_typed_frame::<T, T>(value, expected, base_flags);
-    if exact.mismatched() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    encode_result?;
-    if !exact.is_complete() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    Ok(())
+    verify_exact_frame_with_layout_code(value, expected, core::effective_layout_flags())
 }
 /// Verify that `value` encodes to the supplied exact canonical V1 frame.
 ///
@@ -5804,14 +5788,7 @@ where
     T: NoritoSerialize,
 {
     let (encode_result, exact) = core::compare_typed_frame::<T, T>(value, expected, layout_code);
-    if exact.mismatched() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    encode_result?;
-    if !exact.is_complete() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    Ok(())
+    exact.finish_exact(encode_result)
 }
 
 /// Decode one exact canonical V1 frame while retaining the original admission refusal.

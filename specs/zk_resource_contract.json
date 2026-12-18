@@ -24855,6 +24855,66 @@
         ]
       },
       {
+        "reason": "Local scratch for the bare executed result after exact proposal comparison. The per-row allocation unit and separate process-wide pool only choose whether the immutable wire traversal replays the typed result's complete encoding. Lack of room or credit repeats the ordinary traversal with identical output, archive and wire limits.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/block/mod.rs",
+            "symbols": [
+              "RESULT_ENCODING_BUDGET",
+              "RESULT_CHUNK_BYTES"
+            ],
+            "exprs": {
+              "RESULT_ENCODING_BUDGET": "LazyLock::new(|| AllocationBudget::new(32 * 1024 * 1024))",
+              "RESULT_CHUNK_BYTES": "1024"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Optional source projections in the existing bounded payment plan. Exhausting the row or path storage uses the ordinary exact authority digest and multisig path. Live State checks are independent.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/fastpq/transfer_digest_plan/accounts.rs",
+            "symbols": [
+              "MAX_ACCOUNTS",
+              "PATH_CAPACITY"
+            ],
+            "exprs": {
+              "MAX_ACCOUNTS": "256",
+              "PATH_CAPACITY": "128"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Local dispatch threshold for independent immutable tape checks. Ordered verification handles smaller sets and replays any worker refusal. Both verify the same prepaid entries.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs",
+            "symbols": [
+              "PARALLEL_ARCHIVE_ROWS"
+            ],
+            "exprs": {
+              "PARALLEL_ARCHIVE_ROWS": "8_192"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Fixed local service history for packing optional queue inputs. It stores only counts and durations and cannot affect received block validity.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
+            "symbols": [
+              "HISTORY"
+            ],
+            "exprs": {
+              "HISTORY": "8"
+            }
+          }
+        ]
+      },
+      {
         "reason": "The dense FASTPQ statement threshold selects local workers for leaf preparation and verification. Both paths fill the same prepaid slots in input order and check the original commitments. A worker refusal repeats the ordered pass. No capacity or acceptance decision uses the threshold.",
         "files": [
           {
@@ -32948,8 +33008,58 @@
             {
               "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
               "sites": {
-                "estimate.clamp(current.saturating_add(1), current.saturating_mul(2))": 1,
                 "seen.slowest.1 >= budget * 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The signed width selects an exact first-occurrence size memo. Wider quantities and tight limits repeat the original sizing traversal. The same statement and transcript bounds always apply.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/fastpq/source_prefix_lengths/entry.rs",
+              "sites": {
+                "width > 9": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Minimum useful input count for optional account projection. Smaller blocks compute the same immutable values on demand.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/fastpq/transfer_digest_plan/accounts.rs",
+              "sites": {
+                "count < 8": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Each already checked leaf contributes four fixed width digests to the optional archive. This lower bound avoids counting an impossible transport record. It cannot admit a record, change verification or raise the transport limit.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/query/native_context_archive/fastpq_source.rs",
+              "sites": {
+                "leaves > maximum / (4 * 32)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The local proposer bounds cold demand, limits service probes and projects slowdowns from comparable timings. The robust fixed-cost fit requires five batches. These decisions only pack optional queue inputs and never affect committed limits or validity.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
+              "sites": {
+                "(budget_ms / 2).clamp(1, 256)": 1,
+                "n > newer.saturating_add(newer / 4)": 1,
+                "elapsed.abs_diff(budget) > budget / 8": 1,
+                "(prior - latest).min(latest / 8)": 1,
+                "used < 5": 1,
+                "cold.max(seen.largest.0.saturating_mul(2))": 1,
+                "seen.blocks >= 2": 1,
+                ".max(fitted) .min(largest.saturating_mul(2))": 1
               }
             }
           ]

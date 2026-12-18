@@ -647,6 +647,16 @@ impl SignedBlock {
             .filter_map(|(i, result)| result.as_ref().err().map(|err| (i as u64, err)))
     }
 }
+/// Repeatable scratch traversal without arbitrary trigger instructions.
+/// A fee receipt, if present, is always encoded in full.
+pub(crate) fn simple_network_success(output: &ExecutionOutputV1) -> bool {
+    matches!(output, ExecutionOutputV1::Network(row)
+        if matches!(&*row.result, Ok(steps) if steps.is_empty())
+            && row.result.batch_transfer_outcomes().is_empty()
+            && row.result.contract_events().is_empty()
+            && row.completions.is_empty())
+}
+
 /// Typed output-tree leaf, equal to [`HashOf::new`] of the same row.
 ///
 /// A simple network success can stage its complete fixed-V1 bare encoding on
@@ -658,14 +668,7 @@ pub(super) fn output_leaf_hash(output: &ExecutionOutputV1) -> HashOf<ExecutionOu
     if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
         return HashOf::new(output);
     }
-    if let ExecutionOutputV1::Network(row) = output
-        && matches!(&*row.result, Ok(steps) if steps.is_empty())
-        && row.result.batch_transfer_outcomes().is_empty()
-        && row.result.contract_events().is_empty()
-        && row.completions.is_empty()
-    {
-        // Keep arbitrary trigger instructions out of the repeatable scratch
-        // traversal. Encode the entire row, including any actual fee receipt.
+    if simple_network_success(output) {
         let mut bytes = [0; 512];
         if let Ok(Some(len)) = norito::codec::encode_adaptive_into_scratch(output, &mut bytes) {
             return HashOf::from_untyped_unchecked(Hash::new(&bytes[..len]));

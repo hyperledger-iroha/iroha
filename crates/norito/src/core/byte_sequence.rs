@@ -66,10 +66,10 @@ pub(super) fn read_byte_value(bytes: &[u8]) -> Result<u8, Error> {
 }
 
 /// Little-endian fixed-width length one; its first byte is also the compact varint `1`.
-const LENGTH_ONE: [u8; 8] = 1_u64.to_le_bytes();
+pub(super) const LENGTH_ONE: [u8; 8] = 1_u64.to_le_bytes();
 
 /// Per-element stride of canonical `[len = 1][byte]` framing under `flags`.
-fn byte_element_stride(flags: u8) -> usize {
+pub(super) fn byte_element_stride(flags: u8) -> usize {
     if compact_len_enabled_for_flags(flags) {
         2
     } else {

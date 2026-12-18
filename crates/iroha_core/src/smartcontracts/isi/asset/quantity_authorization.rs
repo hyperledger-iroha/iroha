@@ -912,6 +912,82 @@ mod tests {
     }
 
     #[test]
+    fn direct_payment_digest_reuses_only_the_exact_authorization_frames() {
+        use iroha_data_model::{
+            NetworkId,
+            asset::instructions::TransferAsset,
+            transaction::{FeePaymentIntent, TransactionBuilder},
+        };
+        let (_, destination, wide) = inputs();
+        let source = AssetId::of(destination.definition().clone(), ALICE_ID.clone());
+        let transfer =
+            TransferAsset::asset_quantity(source.clone(), Quantity::one(), BOB_ID.clone());
+        let signed = TransactionBuilder::new(
+            NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(
+                b"test genesis",
+            ))),
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(vec![], None),
+        )
+        .with_instructions([transfer])
+        .sign(ALICE_KEYPAIR.private_key());
+        let plan = crate::fastpq::PreparedTransferDigests::from_signed(
+            (0..8_u8).map(|n| (Hash::new([n]), &signed)),
+            None,
+        );
+        let direct =
+            NumericAssetMovementAuthorization::transaction_user(&ALICE_ID, "asset transfer");
+        let different =
+            NumericAssetMovementAuthorization::transaction_user(&ALICE_ID, "other purpose");
+        for (index, amount) in [
+            Quantity::one(),
+            Quantity::one(),
+            Quantity::from(2_u32),
+            "0.1".parse().unwrap(),
+            wide,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut legs = [(
+                source.clone(),
+                destination.clone(),
+                TransferDeltaTranscript {
+                    from_account: ALICE_ID.clone(),
+                    to_account: BOB_ID.clone(),
+                    asset_definition: source.definition().clone(),
+                    amount,
+                    from_balance_before: Quantity::from(100_u32),
+                    from_balance_after: Quantity::from(99_u32),
+                    to_balance_before: Quantity::from(index as u64),
+                    to_balance_after: Quantity::from(index as u64 + 1),
+                    from_smt_witness: TransferSmtWitness::default(),
+                    to_smt_witness: TransferSmtWitness::default(),
+                },
+            )];
+            for scope in [
+                AssetBalanceScope::Global,
+                AssetBalanceScope::Dataspace(DataSpaceId::new(23)),
+            ] {
+                legs[0].1 =
+                    AssetId::with_scope(destination.definition().clone(), BOB_ID.clone(), scope);
+                for auth in [&direct, &different] {
+                    let owned = [(
+                        legs[0].0.clone(),
+                        legs[0].1.clone(),
+                        legs[0].2.amount.clone(),
+                    )];
+                    assert_eq!(
+                        auth.transfer_authorization_digest(&plan, &legs),
+                        auth.quantity_authorization_context_owned_reference(&owned, u64::MAX)
+                    );
+                }
+            }
+        }
+        assert!(plan.direct_frame(&ALICE_ID).unwrap().get().is_some());
+    }
+
+    #[test]
     fn mandatory_movement_context_uses_stream_representability_independently_of_small_proof_quotas()
     {
         let (source, destination, amount) = inputs();

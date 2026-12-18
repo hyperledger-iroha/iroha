@@ -818,11 +818,30 @@ mod tests {
                 && settlement.meter.authority_controller_record.is_none()
         }));
 
+        let quote =
+            |tx: &crate::state::StateTransaction<'_, '_>,
+             signed: &iroha_data_model::transaction::SignedTransaction| {
+                let run = || {
+                    super::super::controller_record::quoted_controller_record_gas(
+                        &tx.world,
+                        super::super::FeeQuoteSubject::Signed(signed),
+                        0,
+                    )
+                    .unwrap()
+                };
+                let gas = run();
+                let _meter = norito::core::EncodeValueDepthGuard::enter().unwrap();
+                assert_eq!(gas, run());
+                gas
+            };
+        assert!(quote(&tx, &single_signed) > 0);
+        assert_eq!(quote(&tx, &multisig_signed), 0);
         // A record that differs from the witness, as only a fixture can insert one.
         let other = AccountController::single(keys[1].public_key().clone());
         tx.world
             .account_controllers
             .insert(single.clone(), other.clone());
+        assert_eq!(quote(&tx, &single_signed), 0);
         tx.begin_execution_fee_meter(&single_signed, 1, ExecutionFeeExemption::Charged)
             .expect("meter");
         assert_eq!(
@@ -853,6 +872,7 @@ mod tests {
             tx.world.record_account_controller(&recorded_id, &other),
             Ok(true)
         );
+        assert_eq!(quote(&tx, &recorded_signed), 0);
         tx.begin_execution_fee_meter(&recorded_signed, 1, ExecutionFeeExemption::Charged)
             .expect("meter");
         super::super::controller_record::ensure_authority_controller_record(

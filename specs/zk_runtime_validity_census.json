@@ -933,7 +933,7 @@
    "path": "crates/iroha_core/src/state.rs",
    "symbol": "pub const fn installed_zk",
    "gates": "Any writer of the State-owned ZK or pipeline settings other than the installers: a mutable borrow, `mem::replace`, `mem::swap`, `clone_from` or an assignment from another module or crate.",
-   "decided_by": "The fields `State::zk` and `State::pipeline` are private. Code outside the State modules reads local resources through `State::installed_zk` and `State::installed_pipeline` and validity values through `zk_snapshot`, `pipeline_snapshot`, a view or a block; it cannot name the fields, so the installers (`install_node_zk`, `install_node_pipeline`) are the only production writers by construction. Test builds add `edit_zk_for_testing` and `edit_pipeline_for_testing`, which install the edited value through `set_zk` and `set_pipeline`. The one mutable borrow the scan finds, `block_zk: &mut fields.zk` in state.rs, hands the frozen settings copy of a block to its transaction; it is a field of `StateBlock`, not the State-owned value. Making the fields private exposed one reader of the installed value where the committed policy was meant: Torii's proof-retention status now reads `zk_snapshot()`.",
+   "decided_by": "The fields `State::zk` and `State::pipeline` are private. Only `install_node_zk` and `install_node_pipeline` write them in production. Other modules read local resources through `State::installed_zk` and `State::installed_pipeline` and validity values through `zk_snapshot`, `pipeline_snapshot`, a view or a block. Torii's proof-retention status reads `zk_snapshot()`. Test builds add `edit_zk_for_testing` and `edit_pipeline_for_testing`, which install edited values through `set_zk` and `set_pipeline`. Both mutable borrows in state.rs give `TransactionConfig` access to the block's frozen settings. Pipeline edits stay local to the transaction. Applying the transaction publishes its ZK edits to the block.",
    "attribution": "read",
    "anchors": [
     {
@@ -964,6 +964,7 @@
     }
    ],
    "sites": [
+    ["crates/iroha_core/src/state.rs", "settings_mut_borrow", "pipeline", 1],
     ["crates/iroha_core/src/state.rs", "settings_mut_borrow", "zk", 1]
    ]
   },
@@ -3070,7 +3071,7 @@
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "local_resource", 3],
-    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "unavailable", "local_resource", 4]
+    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "unavailable", "local_resource", 3]
    ],
    "note": "The autonomous producer classifies original typed capacity, allocator, Interrupted/WouldBlock and missing optional transport causes; fixed bounds, malformed proofs, identity mismatches and invariants remain terminal. Retrying retains the exact source, statement index and original error. Neither retry nor terminal local proof-production failure rejects or credits a ledger payment. Missing source transport invokes the isolated original-seed executor; no live State or settlement status is published. Exact-root transform preparation/publication and its payload accessor retain the same typed DeviceUnavailable result for missing required GPU execution; Auto/CPU dispatch keeps its deterministic CPU behavior. These are local execution-resource outcomes, not proof-profile or acceptance selectors.",
    "tests": [
@@ -4505,6 +4506,7 @@
     ["crates/irohad/src/sccp_keeper/l5.rs", "activation", "activation", 5],
     ["crates/iroha_cli/src/sccp/monitor.rs", "activation", "activation", 1],
     ["crates/iroha_cli/src/sccp/reconcile/prepare.rs", "activation", "activation", 3],
+    ["crates/iroha_core/src/runtime.rs", "activation", "activation", 1],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "activation", 6],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients/recovery.rs", "activation", "activation", 2],
@@ -4512,6 +4514,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs", "activation", "activation", 8],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs", "activation", "activation", 6],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs", "activation", "activation", 3],
+    ["crates/iroha_core/src/state/sccp_snapshot_state/destinations.rs", "activation", "activation", 5],
     ["crates/iroha_core/src/state/sccp_snapshot_state/transfers.rs", "activation", "activation", 10],
     ["crates/irohad/src/sccp_keeper/watch.rs", "activation", "activation", 1]
    ]
@@ -6000,6 +6003,7 @@
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/consensus/ValidatorStakingNoritoV1.kt", "sdk_availability", "qualification", 3],
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/consensus/ValidatorStakingNoritoV1.kt", "sdk_availability", "readiness", 10],
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/petal/PetalDecoder.kt", "sdk_availability", "qualification", 1],
+    ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/petal/PetalKana.kt", "sdk_availability", "qualification", 1],
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/ZkX509SigningPreparationV1.kt", "sdk_availability", "readiness", 1],
     ["kotlin/kagemusha-wallet-android/src/main/java/org/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletEnrollmentV1.kt", "sdk_availability", "qualification", 2],
     ["kotlin/kagemusha-wallet-android/src/main/java/org/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletFoldProgressV1.kt", "sdk_availability", "readiness", 1],
@@ -6977,8 +6981,7 @@
     ["crates/iroha_core/src/runtime/lifecycle_preflight.rs", "activation", "lifecycle", 4],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs", "activation", "lifecycle", 18],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/runtime_upgrade.rs", "activation", "lifecycle", 1],
-    ["crates/iroha_data_model/src/sumeragi_finality/lifecycle_runtime.rs", "activation", "lifecycle", 17],
-    ["crates/iroha_core/src/runtime.rs", "activation", "activation", 1]
+    ["crates/iroha_data_model/src/sumeragi_finality/lifecycle_runtime.rs", "activation", "lifecycle", 17]
    ]
   },
   {
@@ -7698,7 +7701,7 @@
  },
  "summary": {
   "entries": 252,
-  "sites": 1635,
+  "sites": 1638,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 131, "open": 39, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 152, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

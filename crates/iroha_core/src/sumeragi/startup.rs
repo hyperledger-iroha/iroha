@@ -402,6 +402,7 @@ fn finish_genesis(
             valid.as_ref(),
             &retained_result,
             &witness,
+            None,
         )
         .map_err(archive_error)?;
     let shell = iroha_data_model::block::SharedSignedBlock::reserve(&budget)

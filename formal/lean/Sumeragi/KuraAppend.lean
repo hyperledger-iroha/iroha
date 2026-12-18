@@ -408,9 +408,8 @@ theorem stored_iff (r : Attempt Evidence) : result r = .stored ↔ ∃ e, r = .o
   | ok evidence => simp [result]
   | error err => cases err <;> simp [result]
 
-/-- Only a fresh, successful store yields the original frame's checked length and
-hash. Restaging the identical shared graph retains it. Replacing the graph or
-reading back a committed block cannot grant that measurement. -/
+/-- Only a fresh, successful store creates the original frame's checked length and
+hash. An exact restage can preserve it. Readback alone cannot create it. -/
 def appendedIdentity (slot : Option Frame) : Evidence → Option (Nat × Nat)
   | .alreadyStored => none
   | .appended f => if slot = some f then f.wireIdentity else none
@@ -428,6 +427,58 @@ theorem appendedIdentity_sound (env : Env) (b : Body) (qc : QC) (e : Evidence)
       exact ⟨f,rfl,same,checked.2.2.2.2.2,checked.2.2.2.2.1,
         by simpa [appendedIdentity,same] using observed⟩
     · simp [appendedIdentity,same] at observed
+
+/-- An eligible repeat prepare tests the prior receipt under the slot lock.
+Equality of frames includes the allocation id. A plain stage, an active
+meter or a different owner supplies no prepared measurement. -/
+def restageIdentity (old : Option (Nat × Frame)) (prior : Option (Nat × Nat))
+    (hash : Nat) (f : Frame) (p : Option PreparedIdentity) (eligible : Bool) :=
+  let measured := p.bind fun x => if usePrepared f x eligible then some x.measured else none
+  if old = some (hash, f) ∧ measured = prior then prior else none
+
+/-- A successful lookup implies the same slot, its original receipt and an
+agreeing eligible prepare. Conversely those three conditions preserve it. -/
+theorem restageIdentity_iff (old : Option (Nat × Frame)) (prior : Option (Nat × Nat))
+    (hash : Nat) (f : Frame) (p : Option PreparedIdentity) (eligible : Bool) (wire : Nat × Nat) :
+    restageIdentity old prior hash f p eligible = some wire ↔
+      old = some (hash, f) ∧ prior = some wire ∧
+      (p.bind fun x => if usePrepared f x eligible then some x.measured else none) = some wire := by
+  unfold restageIdentity
+  dsimp only
+  split
+  · rename_i h
+    exact ⟨fun e => ⟨h.1, e, h.2.trans e⟩, fun h' => h'.2.1⟩
+  · rename_i h
+    exact ⟨by simp, fun e => False.elim (h ⟨e.1, e.2.2.trans e.2.1.symm⟩)⟩
+
+/-- The slot must still hold the key looked up for this QC when the store
+records its successful write. A busy slot can always drop the hint. -/
+def recordedIdentity (slot : Option (Nat × Frame)) (qc : QC) (e : Evidence) :=
+  if slot.map Prod.fst = some qc.fields.value.blockHash then
+    appendedIdentity (slot.map Prod.snd) e
+  else none
+
+/-- Restaging cannot turn readback or a different append into evidence for
+this graph. The authorization still traces to the original successful write. -/
+theorem restageIdentity_sound (env : Env) (b : Body) (qc : QC) (e : Evidence)
+    (old : Option (Nat × Frame)) (hash : Nat) (f : Frame)
+    (p : Option PreparedIdentity) (eligible : Bool) (wire : Nat × Nat)
+    (success : write env b qc = .ok e)
+    (hit : restageIdentity old (recordedIdentity old qc e)
+      hash f p eligible = some wire) :
+    hash = qc.fields.value.blockHash ∧ e = .appended f ∧
+      env.store f = true ∧ checkFrame env b qc f = .ok () ∧
+      f.wireIdentity = some wire := by
+  obtain ⟨same, prior, _⟩ := (restageIdentity_iff ..).mp hit
+  unfold recordedIdentity at prior
+  split at prior
+  case isFalse => contradiction
+  rename_i key
+  obtain ⟨g, event, owner, stored, checked, exactWire⟩ :=
+    appendedIdentity_sound env b qc e _ wire success prior
+  have eq : f = g := by simpa [same] using owner
+  subst g
+  exact ⟨by simpa [same] using key, event, stored, checked, exactWire⟩
 
 /-- Equality of the restored value and full QC is sufficient on every later
 retry even if staging has since been cleared and fresh Kura I/O would fail. -/
@@ -1252,16 +1303,21 @@ def rustRules : List (String × String) := [
         self.replace(block, Some(prepared.clone()));
     }"#),
   ("kuraReplaceStaged", r#"fn replace(&self, block: StagedBlock, prepared: Option<PreparedWireIdentity>) {
-        let mut slot = self.slot.lock();
-        // A retry can prepare the same immutable owner after append, before publication.
-        // Never transfer the receipt to a replacement, even if its bytes compare equal.
-        let appended = slot
+        // Prepare can repeat after durable append. Carry the store's existing
+        // measurement across that retry only for the same certified allocation
+        // and an agreeing, witness-checked prepare. A prepare never creates an
+        // append receipt, even if another allocation has identical wire bytes.
+        let measured = prepared
             .as_ref()
-            .filter(|original| {
-                original.staged.block_hash == block.block_hash
-                    && SharedSignedBlock::ptr_eq(&original.staged.executed, &block.executed)
+            .and_then(|wire| wire.for_block(&block.executed));
+        let mut slot = self.slot.lock();
+        let appended = slot.as_ref().and_then(|old| {
+            old.appended.filter(|identity| {
+                Some(*identity) == measured
+                    && old.staged.block_hash == block.block_hash
+                    && SharedSignedBlock::ptr_eq(&old.staged.executed, &block.executed)
             })
-            .and_then(|original| original.appended);
+        });
         let retired = slot.replace(StagingSlot {
             staged: block,
             prepared,

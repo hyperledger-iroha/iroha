@@ -554,12 +554,17 @@ pub(crate) static SEQUENCE_TABLES: TablePair<
 > = TablePair {
     source: "world.tx_sequences",
     successor: "world.viral_bonus_paid",
-    transaction: |world| (&world.tx_sequences, &mut world.viral_bonus_paid),
+    transaction: |world| {
+        (
+            world.tx_sequences.journal_mut(),
+            world.viral_bonus_paid.journal_mut(),
+        )
+    },
     block: |world| {
         let fields = &mut **world;
         (&fields.tx_sequences, &mut fields.viral_bonus_paid)
     },
-    drain: |world| &mut world.tx_sequences,
+    drain: |world| world.tx_sequences.journal_mut(),
     changes: |world| &world.tx_sequences,
 };
 

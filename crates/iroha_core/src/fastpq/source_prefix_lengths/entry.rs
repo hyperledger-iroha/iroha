@@ -6,6 +6,8 @@
 //! the existing quantity-statement shape; it proves neither that a statement can
 //! be materialized nor that the supplied facts describe authorized execution.
 
+use std::sync::OnceLock;
+
 use super::*;
 use crate::fastpq::{FastpqSourceStatementBuildLimits, FastpqSourceTranscriptUsage};
 
@@ -41,6 +43,72 @@ pub struct SourceEntryFrameSizer {
     rows_bytes: usize,
     transcripts_bytes: usize,
     usage: FastpqSourceTranscriptUsage,
+}
+
+// In compact V1 all five quantities are siblings in both delta records.
+// For a mantissa of up to nine signed bytes, each inner and outer quantity
+// length fits in a single byte. The scale is a fixed u32. Thus only the SUM
+// of these widths matters, even when a containing length crosses a varint
+// boundary. Account and definition IDs, hashes and public rows are fixed
+// width. Private paths must be empty. Retain counts only, never a transcript.
+struct FirstOccurrence {
+    usage: FastpqSourceTranscriptUsage,
+    rows_bytes: usize,
+    transcripts_bytes: usize,
+}
+
+fn first_occurrence_slot(
+    deltas: &[TransferDeltaTranscript],
+) -> Option<&'static OnceLock<FirstOccurrence>> {
+    use iroha_data_model::fastpq::TransferSmtWitness;
+
+    let [
+        TransferDeltaTranscript {
+            from_account: _,
+            to_account: _,
+            asset_definition: _,
+            amount,
+            from_balance_before,
+            from_balance_after,
+            to_balance_before,
+            to_balance_after,
+            from_smt_witness,
+            to_smt_witness,
+        },
+    ] = deltas
+    else {
+        return None;
+    };
+    if !norito::core::unmetered_encode_root() {
+        return None;
+    }
+    for TransferSmtWitness {
+        root_before: _,
+        root_after: _,
+        path_bits,
+        siblings,
+    } in [from_smt_witness, to_smt_witness]
+    {
+        if !path_bits.is_empty() || !siblings.is_empty() {
+            return None;
+        }
+    }
+    let mut total = 0;
+    for quantity in [
+        amount,
+        from_balance_before,
+        from_balance_after,
+        to_balance_before,
+        to_balance_after,
+    ] {
+        let width = quantity.mantissa().twos_byte_len();
+        if width > 9 {
+            return None;
+        }
+        total += width;
+    }
+    static LENGTHS: [OnceLock<FirstOccurrence>; 46] = [const { OnceLock::new() }; 46];
+    LENGTHS.get(total)
 }
 
 impl SourceEntryFrameSizer {
@@ -90,6 +158,24 @@ impl SourceEntryFrameSizer {
         }
         if transcript.poseidon_preimage_digest.is_some() != (transcript.deltas.len() == 1) {
             return Err(PrefixLengthError::DigestShape.into());
+        }
+        // Reuse only the exact empty-prefix transition. Keep the original
+        // pass on a limit miss to report the same first bound and variant.
+        let slot = if self.usage == FastpqSourceTranscriptUsage::default()
+            && self.rows_bytes == self.empty_sequence_bytes
+            && self.transcripts_bytes == self.empty_sequence_bytes
+        {
+            first_occurrence_slot(&transcript.deltas)
+        } else {
+            None
+        };
+        if let Some(lengths) = slot.and_then(OnceLock::get)
+            && lengths.usage.check_limits(1, self.limits).is_ok()
+        {
+            self.rows_bytes = lengths.rows_bytes;
+            self.transcripts_bytes = lengths.transcripts_bytes;
+            self.usage = lengths.usage;
+            return Ok(self.usage);
         }
         let mut usage = self.usage;
         usage.transcripts = add(usage.transcripts, 1)?;
@@ -148,6 +234,13 @@ impl SourceEntryFrameSizer {
         usage
             .check_limits(1, self.limits)
             .map_err(EntryFrameLengthError::Bound)?;
+        if let Some(slot) = slot {
+            let _ = slot.set(FirstOccurrence {
+                usage,
+                rows_bytes,
+                transcripts_bytes,
+            });
+        }
         self.rows_bytes = rows_bytes;
         self.transcripts_bytes = transcripts_bytes;
         self.usage = usage;

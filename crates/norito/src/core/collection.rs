@@ -5,8 +5,8 @@ use super::*;
 /// The caller admits the count and checks the minimum extent before reserving.
 /// Each wire entry must add exactly one item, including for sets and maps.
 pub(crate) trait DecodeCollection<Item>: Sized {
-    /// Only vectors omit per-byte lengths outside dense layouts.
-    const RAW_BYTES_IN_MINOR_ZERO: bool = false;
+    /// Sequence streams follow the same byte framing as the writer.
+    const SHAPE: SequenceShape = SequenceShape::Elements;
 
     fn reserve_output(count: usize) -> Result<Self, Error>;
     fn push_decoded(&mut self, item: Item) -> Result<(), Error>;
@@ -34,7 +34,7 @@ fn require_new(inserted: bool) -> Result<(), Error> {
 }
 
 impl<T> DecodeCollection<T> for Vec<T> {
-    const RAW_BYTES_IN_MINOR_ZERO: bool = true;
+    const SHAPE: SequenceShape = SequenceShape::Vector;
 
     fn reserve_output(count: usize) -> Result<Self, Error> {
         let bytes = reserve_decode_sequence_storage::<T>(count)?;

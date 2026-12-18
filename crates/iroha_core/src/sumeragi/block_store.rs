@@ -117,16 +117,21 @@ impl Staging {
     }
 
     fn replace(&self, block: StagedBlock, prepared: Option<PreparedWireIdentity>) {
-        let mut slot = self.slot.lock();
-        // A retry can prepare the same immutable owner after append, before publication.
-        // Never transfer the receipt to a replacement, even if its bytes compare equal.
-        let appended = slot
+        // Prepare can repeat after durable append. Carry the store's existing
+        // measurement across that retry only for the same certified allocation
+        // and an agreeing, witness-checked prepare. A prepare never creates an
+        // append receipt, even if another allocation has identical wire bytes.
+        let measured = prepared
             .as_ref()
-            .filter(|original| {
-                original.staged.block_hash == block.block_hash
-                    && SharedSignedBlock::ptr_eq(&original.staged.executed, &block.executed)
+            .and_then(|wire| wire.for_block(&block.executed));
+        let mut slot = self.slot.lock();
+        let appended = slot.as_ref().and_then(|old| {
+            old.appended.filter(|identity| {
+                Some(*identity) == measured
+                    && old.staged.block_hash == block.block_hash
+                    && SharedSignedBlock::ptr_eq(&old.staged.executed, &block.executed)
             })
-            .and_then(|original| original.appended);
+        });
         let retired = slot.replace(StagingSlot {
             staged: block,
             prepared,

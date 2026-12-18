@@ -376,7 +376,7 @@ rule("prepared", """#[allow(clippy::too_many_lines)] fn apply_prepared(self) {
     let Self {$($fields:tt)*} = self;
     if let Some(pending) = pending_lane_lifecycle {$($lane:tt)*}
     canonical_runtime.apply();
-    *block_zk = zk; *block_privacy_budget = privacy_budget_after_block;
+    zk.apply(); *block_privacy_budget = privacy_budget_after_block;
     *block_sccp_verifier_work = sccp_verifier_work_after_block;
     if let Some(lane_id) = current_lane_id {$($touch:tt)*}
     if let Some(event) = pending_nexus_fee_event {$($fees:tt)*}

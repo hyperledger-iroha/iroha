@@ -13,7 +13,7 @@ impl SerializePayload for Map<'_> {
 fn borrowed_ordered_map_matches_canonical_btree_layout() {
     let entries = [(1_u16, 3_u32), (256, 65537), (u16::MAX, u32::MAX)];
     let expected: BTreeMap<_, _> = entries.into_iter().collect();
-    for flags in [0, header_flags::COMPACT_LEN] {
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
         let _guard = DecodeFlagsGuard::enter(flags);
         for count in [0, entries.len()] {
             let map = Map(&entries[..count], count);
@@ -43,23 +43,30 @@ fn borrowed_ordered_map_rejects_duplicate_order_and_cardinality_in_both_destinat
     let ascending = [(1, 2), (3, 4)];
     let duplicate = [(1, 2), (1, 3)];
     let descending = [(2, 3), (1, 4)];
-    for flags in [0, header_flags::COMPACT_LEN] {
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
         let _guard = DecodeFlagsGuard::enter(flags);
-        for (entries, count) in [
-            (&ascending[..], 1),
-            (&ascending[..], 3),
-            (&duplicate[..], 2),
-            (&descending[..], 2),
+        for (entries, count, written) in [
+            (&ascending[..], 1, 1),
+            (&ascending[..], 3, 2),
+            (&duplicate[..], 2, 1),
+            (&descending[..], 2, 1),
         ] {
             let map = Map(entries, count);
             assert!(matches!(
                 encoded_payload_len(&map),
                 Err(Error::LengthMismatch)
             ));
+            let mut out = Vec::new();
             assert!(matches!(
-                serialize_to_buffer(&map, &mut Vec::new()),
+                serialize_to_buffer(&map, &mut out),
                 Err(Error::LengthMismatch)
             ));
+            let mut expected = Vec::new();
+            write_seq_len(&mut expected, count as u64).unwrap();
+            for entry in &entries[..written] {
+                serialize_to_buffer(entry, &mut expected).unwrap();
+            }
+            assert_eq!(out, expected);
         }
     }
 }
@@ -98,7 +105,14 @@ fn borrowed_ordered_map_preserves_measurement_and_destination_errors() {
             Ok(())
         }
     }
-    let mut sink = RejectOutput;
-    let result = Map(&[(1, 2)], 1).serialize(&mut Encoder::new(&mut sink));
-    assert!(result.is_err());
+    struct Unopened;
+    impl IntoIterator for Unopened {
+        type Item = (&'static u16, &'static u32);
+        type IntoIter = std::iter::Empty<Self::Item>;
+        fn into_iter(self) -> Self::IntoIter {
+            panic!("refusing the map count must leave the entries untouched")
+        }
+    }
+    let result = write_ordered_map_entries(&mut Encoder::new(&mut RejectOutput), 1, Unopened);
+    assert!(matches!(result, Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::WriteZero));
 }

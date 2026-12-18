@@ -134,13 +134,24 @@ only after resolving the cause.
 Next use the same-revision OVH `iroha taira public-reset source-manifest` and
 native public-input/configuration, supervisor-plan and inventory assembly
 commands documented in [Taira release](taira_release.md). Native assembly derives
-its own pins from the actual imported files. The transfer receipts can later be
+its own pins from the actual imported files. The native source manifest has
+a 16 MiB limit including the final newline. Other reset JSON inputs retain
+their existing bounds. The transfer receipts can later be
 consumed by the unchanged-artifact retry controller once a matching native
 inventory exists; transfer does not construct that inventory or authorize a reset.
 
 ## Invoke an imported native tool
 
-Use the same maintained controller with an explicit, mutually exclusive mode:
+The native invocation mode runs through `guest_ssh` as the validator
+administrator. It validates both routes, then opens only the root-owned
+import. Complete [edge preparation](../../crates/iroha_cli/DISPATCHER_TRANSITION.md)
+under the independently admitted nginx owner. That account needs access to
+the signed source and an owner-held copy of the same-revision Linux CLI at
+`/home/<service>/.local/share/iroha/taira/edge/releases/<commit>/bin/iroha`.
+Keep the root import private. On an occupied network, capture the predecessor
+and its publication records before preparing the replacement.
+
+Invoke the controller with a dedicated native plan.
 
 ```sh
 python3 -B scripts/taira_release_transfer.py \

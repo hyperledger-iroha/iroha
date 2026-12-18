@@ -22,7 +22,7 @@ fn pin_public(path: &Path, label: &str) -> Result<PinnedInput> {
 
 fn derive_revision(intent: &ResetRevisionIntentV1) -> Result<(RevisionV1, PinnedInput)> {
     let input = pin_public(Path::new(&intent.source_manifest_path), "source manifest")?;
-    let bytes = pinned_bytes(&input, MAX_JSON_BYTES)?;
+    let bytes = pinned_bytes(&input, SOURCE_MANIFEST_MAX_BYTES)?;
     let source: SourceManifestV1 = json::from_slice(&bytes)
         .map_err(|_| eyre!("source manifest is not exact native V1 JSON"))?;
     let revision = RevisionV1 {

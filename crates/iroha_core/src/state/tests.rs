@@ -7985,7 +7985,7 @@ state_test! { sync signed_lane_lifecycle_rejects_physical_replacement_without_mu
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
     let mut transaction = block.transaction();
     transaction.stage_consensus_lane_lifecycle(&payload).expect_err("physical lane replacement is prohibited");
-    assert_eq!(transaction.lane_incarnations, incarnations);
+    assert_eq!(*transaction.lane_incarnations, incarnations);
     drop(transaction);
     drop(block);
     assert_eq!(state.nexus_snapshot().lane_catalog, catalog);
@@ -32062,7 +32062,7 @@ fn sccp_derived_indexes_bind_inserted_keys_and_deletions_in_merge_write_sets() {
 fn pair_index_members_write_only_when_membership_changes() {
     let storage: Storage<(u32, u32), ()> = [((1, 10), ())].into_iter().collect();
     let mut block = storage.block();
-    let mut transaction = block.transaction();
+    let mut transaction = block.deferred_transaction();
     assert!(!insert_index_member(&mut transaction, &1, &10));
     assert!(!remove_index_member(&mut transaction, &1, &11));
     assert!(!remove_index_member(&mut transaction, &2, &10));

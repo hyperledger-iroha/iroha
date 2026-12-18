@@ -886,6 +886,12 @@ retry, successful primitive operations and delivery to a receptive Core.
   projection as measuring during append. The proof assumes attachment
   preserves that projection and a shared pointer identifies one immutable
   frame. Metered, ineligible and unrelated frames use the original projection.
+  `KuraAppend.restageIdentity_iff` characterizes when repeating prepare can
+  keep a successful append measurement. The slot must retain the same key
+  and allocation, and the eligible prepare must agree with its receipt.
+  `restageIdentity_sound` traces that receipt to a fresh successful write
+  of the same frame under the original QC's block hash. An already stored
+  answer cannot create a receipt. Publication still checks durable custody.
   `KuraAppend.appendOutputMerkle_exact` proves that append may reuse the output
   Merkle check from the eligible receipt. Witness verification establishes
   validity of every cached leaf and internal node (`PreparedIdentity.nodes`),

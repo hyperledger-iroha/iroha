@@ -135,6 +135,7 @@ pub struct CanonicalHistorySource<'a> {
     block_hashes: &'a dyn super::BlockHashRead,
     tip: Option<super::NativeExecutionTip>,
     budget: AllocationBudget,
+    parent_service: bool,
 }
 
 /// Where a descending walk starts: the original tip or a verified checkpoint.
@@ -264,7 +265,15 @@ impl<'a> CanonicalHistorySource<'a> {
             block_hashes,
             tip,
             budget,
+            parent_service: false,
         }
+    }
+
+    /// Only the native parent-service walk may lend a matching, already
+    /// funded graph. Off-chain requests retain their own decode and custody.
+    pub(crate) fn for_parent_service(mut self) -> Self {
+        self.parent_service = true;
+        self
     }
 
     /// Return the committed height captured by this immutable source.
@@ -418,8 +427,9 @@ impl<'a> CanonicalHistorySource<'a> {
                 .read_original(wire_len, &self.budget)
                 .map_err(storage_error)?
                 .ok_or_else(missing)?;
-            // Both consumers decode the original bytes into the prepaid shell.
-            // Release the backing before admitting any receipt verification slot.
+            // The parent reader may release this prepaid shell in favor of
+            // an identical paid graph. Retire the source before admission of
+            // any receipt verification slot.
             let frame = decode(shell, &bytes).map_err(canonical_source_error)?;
             authenticate_canonical_block(height, expected, Some(frame.block().clone())).map_err(
                 |error| {
@@ -824,7 +834,18 @@ impl<'a> CanonicalHistorySource<'a> {
                     index,
                     original,
                     &mut before_read,
-                    MeasuredBlockWire::decode,
+                    |shell, wire| {
+                        if self.parent_service {
+                            self.kura.parent_frames.decode(
+                                shell,
+                                wire,
+                                &self.budget,
+                                self.kura.resident_parent(index),
+                            )
+                        } else {
+                            MeasuredBlockWire::decode(shell, wire)
+                        }
+                    },
                 )?;
                 let receipt = crate::sumeragi::certified_chain::AdmittedCommittedBlock::read(
                     block,

@@ -261,8 +261,7 @@ impl<R: Read> SequenceStream<R> {
     ) -> Result<Self, Error> {
         let (mut reader, flags) = open::<C, _>(reader, require_match)?;
         let _layout = DecodeFlagsGuard::enter(flags);
-        let raw = (C::RAW_BYTES_IN_MINOR_ZERO || super::is_dense_layout_code(flags))
-            && T::__norito_byte_elements(&[]).is_some();
+        let raw = C::SHAPE.raw_bytes(flags) && T::__norito_byte_elements(&[]).is_some();
         let minimum = if raw {
             1
         } else {

@@ -130,10 +130,45 @@ fn byte_element_slices_match_the_sequence_writer_in_every_destination() {
 }
 
 #[test]
+fn dense_slices_write_each_run_from_the_source() {
+    struct Runs<'a> {
+        count: Option<&'a [u8]>,
+        bytes: &'a [u8],
+    }
+    impl Write for Runs<'_> {
+        fn write(&mut self, run: &[u8]) -> std::io::Result<usize> {
+            if let Some(count) = self.count.take() {
+                assert_eq!(run, count);
+            } else {
+                let (expected, tail) = self.bytes.split_at(self.bytes.len().min(BYTE_ELEMENT_RUN));
+                assert!(std::ptr::eq(run, expected));
+                self.bytes = tail;
+            }
+            Ok(run.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+    let bytes = sample(2 * BYTE_ELEMENT_RUN + 1);
+    let mut prefix = Vec::new();
+    write_seq_len(&mut prefix, bytes.len() as u64).unwrap();
+    let mut runs = Runs {
+        count: Some(&prefix),
+        bytes: &bytes,
+    };
+    serialize_to_writer(&ElementSlice(&bytes), &mut runs).unwrap();
+    assert!(runs.count.is_none() && runs.bytes.is_empty());
+}
+
+#[test]
 fn byte_element_slices_keep_every_charge_and_refusal_of_the_sequence_writer() {
-    for flags in layouts() {
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
         let _flags = DecodeFlagsGuard::enter(flags);
-        for len in [0, 1, 2, 7, 40, 41, 300, 600] {
+        for len in [0, 1, 2, 7, 40, 41, 255, 256, 257, 300, 600] {
             let bytes = sample(len);
             let exact = encoded_payload_len(&ElementSlice(&bytes)).unwrap();
             assert_eq!(
@@ -257,6 +292,7 @@ fn byte_element_count_allowance_matches_generic_measurement() {
 
 #[test]
 fn byte_element_sequence_iterator_cardinality_errors_are_preserved() {
+    #[derive(Clone)]
     struct Lying<'a>(&'a [u8], usize);
     impl Iterator for Lying<'_> {
         type Item = u8;
@@ -271,14 +307,45 @@ fn byte_element_sequence_iterator_cardinality_errors_are_preserved() {
             self.1
         }
     }
-    let bytes = sample(5);
-    for reported in [4, 6] {
-        let mut out = Vec::new();
-        let result = write_element_sequence::<u8, _>(
-            &mut Encoder::for_buffer(&mut out),
-            Lying(&bytes, reported),
-        );
-        assert!(matches!(result, Err(Error::LengthMismatch)), "{reported}");
+    let bytes = sample(258);
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let dense = is_dense_layout_code(flags);
+        // A short iterator flushes its tail. An extra item fails before flushing.
+        // Dense runs flush at byte 256, framed runs on the next accepted byte.
+        for (actual, reported, written) in [
+            (5, 4, 0),
+            (5, 6, 5),
+            (256, 255, 0),
+            (257, 256, if dense { 256 } else { 0 }),
+            (258, 257, 256),
+            (255, 256, 255),
+            (256, 257, 256),
+            (257, 258, 257),
+        ] {
+            let iter = Lying(&bytes[..actual], reported);
+            let mut counter = LengthCountingWriter::default();
+            let mut out = Vec::new();
+            for mut writer in [
+                Encoder::for_buffer(&mut out),
+                Encoder::for_counting(&mut counter),
+            ] {
+                assert!(matches!(
+                    write_element_sequence::<u8, _>(&mut writer, iter.clone()),
+                    Err(Error::LengthMismatch)
+                ));
+            }
+            let mut expected = Vec::new();
+            write_seq_len(&mut expected, reported as u64).unwrap();
+            for &byte in &bytes[..written] {
+                if !dense {
+                    write_len_with_flags(&mut expected, 1, flags).unwrap();
+                }
+                expected.push(byte);
+            }
+            assert_eq!(out, expected, "flags {flags:#x}, {actual} of {reported}");
+            assert_eq!(counter.finish().unwrap(), expected.len());
+        }
     }
 }
 

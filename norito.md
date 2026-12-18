@@ -147,13 +147,12 @@ and supplies the schema hash and checksum needed for deterministic decoding.
 Total header size: 40 bytes.
 
 Alignment padding:
-- For uncompressed payloads, encoders must insert zero padding between the
-  header and payload when the archived type's alignment would otherwise be
-  violated.
-- Padding length must be the exact alignment padding required for the type and
-  padding bytes must be zero. Decoders without a concrete type alignment must
-  accept any zero padding up to 64 bytes and treat the remaining bytes as the
-  payload. Extra non-zero bytes are rejected.
+- In uncompressed minor-0 frames, typed writers, readers and exact comparisons
+  use the precise number of zero bytes required between the header and payload.
+  A type with 128-byte alignment requires 88 bytes after the 40-byte header.
+- An untyped archive view accepts at most 64 zero bytes of padding. Decoding
+  through that view checks the exact padding once the type is known.
+- Dense frames and compressed payloads have no alignment padding.
 
 In-memory archived handles:
 - `Archived<T>` is a zero-sized, byte-aligned address marker. It never contains
@@ -394,6 +393,8 @@ The advertised layout determines every length prefix.
   Borrowed slices stream without copying their backing bytes.
 - Other sequences use `[len][payload]` for each element, except for the
   [dense byte sequences](#dense-layout-header-minor-1) described above.
+  In dense layout, `write_element_slice` writes byte runs directly from the
+  source slice with the same write boundaries and charges as the iterator.
   `SmallVec` always frames its elements, with fixed-width prefixes in both
   minor-0 layouts and varints in dense.
 

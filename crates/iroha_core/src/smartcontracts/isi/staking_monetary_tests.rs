@@ -213,7 +213,7 @@ fn staking_registration_rejects_wrong_xor_shape_with_transaction_rollback() {
         };
         {
             let mut rejected = block.transaction_for_callback_testing();
-            rejected.nexus = nexus.clone();
+            *rejected.nexus = nexus.clone();
             let currency = rejected
                 .world
                 .asset_definitions
@@ -251,7 +251,7 @@ fn staking_registration_rejects_wrong_xor_shape_with_transaction_rollback() {
             // Dropping the actual transaction also removes the malformed definition.
         }
         let mut accepted = block.transaction_for_callback_testing();
-        accepted.nexus = nexus;
+        *accepted.nexus = nexus;
         assert_eq!(
             accepted
                 .world
@@ -370,7 +370,7 @@ fn final_unbond_rejects_changed_signed_request_without_releasing_custody() {
         new_block_with_height_and_time(request.liability_release_height, request.release_at_ms);
     let mut state_block = state.block(block.as_ref().header());
     let mut stx = state_block.transaction_for_fastpq_testing(Hash::prehashed([0xE3; Hash::LENGTH]));
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     let good = fixture_unbond_plan(&stx, lane, &validator, &validator, request_id);
     let reserve_before = stx
         .world
@@ -482,7 +482,7 @@ fn final_unbond_rejects_mismatched_share_identity_and_rolls_back_transaction() {
     let validator_key = validator_storage_key(lane, &validator);
     let (plan, share_before, validator_before, custody_before, reserve_before, balances_before) = {
         let mut stx = state_block.transaction_for_callback_testing();
-        stx.nexus = nexus.clone();
+        *stx.nexus = nexus.clone();
         let plan = fixture_unbond_plan(&stx, lane, &validator, &validator, request_id);
         let balances = (
             stx.world.assets.get(&plan.source_asset).cloned(),
@@ -513,7 +513,7 @@ fn final_unbond_rejects_mismatched_share_identity_and_rolls_back_transaction() {
     for changed_identity in 0..3 {
         let mut stx =
             state_block.transaction_for_fastpq_testing(Hash::prehashed([0xE4; Hash::LENGTH]));
-        stx.nexus = nexus.clone();
+        *stx.nexus = nexus.clone();
         let mut malformed = share_before.clone();
         match changed_identity {
             0 => malformed.lane_id = LaneId::new(43),
@@ -589,7 +589,7 @@ fn final_unbond_rejects_mismatched_share_identity_and_rolls_back_transaction() {
     }
 
     let mut stx = state_block.transaction_for_fastpq_testing(Hash::prehashed([0xE5; Hash::LENGTH]));
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     FinalizePublicLaneUnbond {
         lane_id: lane,
         validator: validator.clone(),
@@ -664,7 +664,7 @@ fn every_changed_bond_plan_rolls_back_an_earlier_successful_bond() {
     let destination = AssetId::new(definition.clone(), escrow);
     let (bond, validator_before, custody_before, reserve_before, balances_before) = {
         let mut stx = block.transaction_for_callback_testing();
-        stx.nexus = nexus.clone();
+        *stx.nexus = nexus.clone();
         let amount = Quantity::from(100_u64);
         let bond = BondPublicLaneStake {
             lane_id: lane,
@@ -697,7 +697,7 @@ fn every_changed_bond_plan_rolls_back_an_earlier_successful_bond() {
     };
     for changed_binding in 0..11 {
         let mut stx = block.transaction_for_callback_testing();
-        stx.nexus = nexus.clone();
+        *stx.nexus = nexus.clone();
         // The first instruction really changes all five affected stores. The
         // later rejection must discard this successful prefix as well.
         BondPublicLaneStake {
@@ -845,7 +845,7 @@ fn every_changed_bond_plan_rolls_back_an_earlier_successful_bond() {
         );
     }
     let mut accepted = block.transaction_for_callback_testing();
-    accepted.nexus = nexus;
+    *accepted.nexus = nexus;
     bond.execute(&delegator, &mut accepted)
         .expect("the unchanged original monetary plan remains executable after every rejection");
     assert_eq!(

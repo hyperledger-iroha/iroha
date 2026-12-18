@@ -378,7 +378,7 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             let share_key = stake_key(lane, &validator, &validator);
             let instruction = {
                 let mut stx = state_block.transaction_for_callback_testing();
-                stx.nexus = nexus.clone();
+                *stx.nexus = nexus.clone();
                 let monetary_plan =
                     fixture_bond_plan(&stx, lane, &validator, &validator, Quantity::one());
                 BondPublicLaneStake {
@@ -393,7 +393,7 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             {
                 let mut stx = state_block
                     .transaction_for_fastpq_testing(Hash::prehashed([0xC5; Hash::LENGTH]));
-                stx.nexus = nexus.clone();
+                *stx.nexus = nexus.clone();
                 let error = crate::executor::Executor::Initial
                     .execute_instruction(&mut stx, &validator, &instruction.clone().into())
                     .unwrap_err();
@@ -417,7 +417,7 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             assert!(state_block.drain_transfer_transcripts().is_empty());
             let mut stx =
                 state_block.transaction_for_fastpq_testing(Hash::prehashed([0xC6; Hash::LENGTH]));
-            stx.nexus = nexus;
+            *stx.nexus = nexus;
             assert_eq!(stx.world.public_lane_validators.get(&key), Some(&before));
             assert_eq!(
                 stx.world.public_lane_stake_shares.get(&share_key),
@@ -544,7 +544,7 @@ fn staking_failed_slash_restores_exact_custody_preimages() {
     stx.apply();
     state_block.drain_transfer_transcripts();
     let mut stx = state_block.transaction_for_fastpq_testing(Hash::new(b"rejected-custody-slash"));
-    stx.nexus = nexus.clone();
+    *stx.nexus = nexus.clone();
     stx.world.assets.remove(asset.clone());
     let instruction = SlashPublicLaneValidator {
         monetary_plan: fixture_slash_plan(&stx, lane, &(validator), 1, Quantity::from(100_u64)),
@@ -564,7 +564,7 @@ fn staking_failed_slash_restores_exact_custody_preimages() {
     drop(stx);
     assert!(state_block.drain_transfer_transcripts().is_empty());
     let mut stx = state_block.transaction_for_fastpq_testing(Hash::new(b"retried-custody-slash"));
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     assert_eq!(stx.world.assets.get(&asset), Some(&funding));
     assert_eq!(
         stx.world.public_lane_stake_custody.get(&key).cloned(),
@@ -640,7 +640,7 @@ fn staking_failed_mature_unbond_restores_exact_custody_preimages() {
         let mut state_block = state.block(block.as_ref().header());
         let mut stx =
             state_block.transaction_for_fastpq_testing(Hash::prehashed([0xC2; Hash::LENGTH]));
-        stx.nexus = nexus.clone();
+        *stx.nexus = nexus.clone();
         let key = (lane, validator.clone());
         let share_key = stake_key(lane, &validator, &validator);
         let share_before = stx
@@ -668,7 +668,7 @@ fn staking_failed_mature_unbond_restores_exact_custody_preimages() {
         assert!(state_block.drain_transfer_transcripts().is_empty());
         let mut stx =
             state_block.transaction_for_fastpq_testing(Hash::new(b"retried-custody-unbond"));
-        stx.nexus = nexus;
+        *stx.nexus = nexus;
         assert_eq!(stx.world.assets.get(&asset), Some(&funding));
         assert_eq!(
             stx.world.public_lane_stake_custody.get(&key).cloned(),
@@ -761,7 +761,7 @@ fn staking_unbond_uses_original_custody_after_committed_and_pending_policy_chang
         let mut state_block = state.block(block.as_ref().header());
         let mut stx =
             state_block.transaction_for_fastpq_testing(Hash::prehashed([0xC3; Hash::LENGTH]));
-        stx.nexus = nexus;
+        *stx.nexus = nexus;
         let key = (lane, validator.clone());
         let custody_before = stx.world.public_lane_stake_custody.get(&key).cloned();
         let error = BondPublicLaneStake {
@@ -902,7 +902,7 @@ fn staking_mode_owner_change_rejects_pending_custody_without_blocking_withdrawal
     let block = new_block_with_height_and_time(release_height, release_at_ms);
     let mut state_block = state.block(block.as_ref().header());
     let mut stx = state_block.transaction_for_fastpq_testing(Hash::prehashed([0xC7; Hash::LENGTH]));
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     let key = (lane, validator.clone());
     let share_key = stake_key(lane, &validator, &validator);
     let destination = AssetId::new(asset.definition().clone(), validator.clone());

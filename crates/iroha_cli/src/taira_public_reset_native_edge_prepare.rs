@@ -530,7 +530,7 @@ fn prepare_native(args: &PrepareNativeEdge, writer: &mut impl Write) -> Result<(
         &mut pins,
         &request.source_manifest,
         native.owner_uid,
-        MAX_JSON_BYTES,
+        SOURCE_MANIFEST_MAX_BYTES,
     )?;
     let revision = derive_revision(&request, &source)?;
     let trusted: TrustedKeyV1 = json::from_slice(&retain_public(

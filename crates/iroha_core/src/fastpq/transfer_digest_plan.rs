@@ -1,8 +1,10 @@
 //! Block-local CPU preparation for the state-independent portion of native transfers.
 
+mod accounts;
 use super::{
     Hash, PoseidonDigestScratch, TransferDeltaTranscript, append_transfer_fields, halo2_poseidon,
 };
+use accounts::Accounts;
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_data_model::{
     asset::instructions::TransferAsset,
@@ -100,7 +102,7 @@ fn hash_payments(rows: &mut [PaymentDigest], pool: Option<&ThreadPool>) {
 
 /// Locally computed hashes, retained only through validation of the original block.
 #[derive(Default)]
-pub(crate) struct PreparedTransferDigests(Option<ChargedBuffer<PaymentDigest>>);
+pub(crate) struct PreparedTransferDigests(Option<ChargedBuffer<PaymentDigest>>, Accounts);
 
 impl PreparedTransferDigests {
     /// Pack admitted signed payments on the caller's thread, then hash independent
@@ -109,6 +111,7 @@ impl PreparedTransferDigests {
         sources: impl Iterator<Item = (Hash, &'a SignedTransaction)>,
         pool: Option<&ThreadPool>,
     ) -> Self {
+        let mut accounts = Accounts::new(sources.size_hint().1.unwrap_or(0), &PREPARATION_BUDGET);
         let payments = sources.filter_map(|(call, signed)| {
             let Executable::Instructions(instructions) = signed.instructions() else {
                 return None;
@@ -134,7 +137,10 @@ impl PreparedTransferDigests {
                 && !payment.object.is_zero())
             .then_some((call, payment))
         });
-        Self::prepare(payments, pool, &PREPARATION_BUDGET)
+        let payments = payments.inspect(|(_, payment)| accounts.observe(payment.source.account()));
+        let mut plan = Self::prepare(payments, pool, &PREPARATION_BUDGET);
+        plan.1 = accounts;
+        plan
     }
 
     fn prepare<'a>(
@@ -193,7 +199,7 @@ impl PreparedTransferDigests {
         }
         hash_payments(rows.as_mut_slice(), pool);
         rows.as_mut_slice().sort_unstable_by_key(|row| row.call);
-        Self(Some(rows))
+        Self(Some(rows), Accounts::default())
     }
 
     /// Check every packed word of the actual occurrence, including the call and

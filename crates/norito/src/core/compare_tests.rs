@@ -33,12 +33,11 @@ enum Choice {
 /// Every layout code: fixed and compact minor-0 lengths, and dense.
 const LAYOUTS: [u8; 3] = [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE];
 
-/// A leaf carried as a nested frame behind a fixed `u64` length, the way
-/// instructions are carried.
+/// A nested frame behind a sequence length.
 #[derive(Clone)]
-struct Embedded(Leaf);
+struct Embedded<T = Leaf>(T);
 
-impl SerializePayload for Embedded {
+impl<T: NoritoSerialize> SerializePayload for Embedded<T> {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
         write_frame_with_prefix(&self.0, writer, |writer, length| {
             write_seq_len(
@@ -47,6 +46,73 @@ impl SerializePayload for Embedded {
             )?;
             Ok(())
         })
+    }
+}
+
+/// Minor 0 needs 88 padding bytes after the 40-byte header.
+#[repr(align(128))]
+#[derive(
+    Debug, PartialEq, crate::NoritoSerialize, crate::NoritoDeserialize, crate::NoritoSchema,
+)]
+#[norito(decode_from_slice)]
+#[norito_schema(name = "norito.test.core.compare.Aligned")]
+struct Aligned {
+    byte: u8,
+}
+
+#[test]
+fn over_aligned_frame_matches_fixed_and_seekable_writers() {
+    let value = Aligned { byte: 37 };
+    for flags in LAYOUTS {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let mut frame = to_bytes(&value).unwrap();
+        let mut seekable = std::io::Cursor::new(Vec::new());
+        to_writer_seek(&mut seekable, &value).unwrap();
+        assert_eq!(seekable.into_inner(), frame);
+
+        let mut payload = Vec::new();
+        serialize_to_buffer(&value, &mut payload).unwrap();
+        let header = Header::read(frame.as_slice()).unwrap();
+        let layout = FixedFrameLayout::<Aligned>::new(payload.len(), header.layout_code()).unwrap();
+        let mut fixed = Vec::new();
+        layout.write(&mut fixed, &payload).unwrap();
+        assert_eq!(fixed, frame);
+        assert_eq!(layout.payload(&frame).unwrap(), payload);
+        crate::verify_exact_frame(&value, &frame).unwrap();
+        assert_eq!(decode_from_bytes::<Aligned>(&frame).unwrap(), value);
+        if !is_dense_layout_code(flags) {
+            // An untyped view cannot infer the writer's larger alignment.
+            assert!(matches!(
+                from_bytes_view(&frame),
+                Err(Error::LengthMismatch)
+            ));
+            frame[127] = 1;
+            assert!(matches!(
+                decode_from_bytes::<Aligned>(&frame),
+                Err(Error::LengthMismatch)
+            ));
+            assert!(matches!(
+                crate::verify_exact_frame(&value, &frame),
+                Err(Error::NonCanonicalEncoding)
+            ));
+        }
+    }
+}
+
+#[test]
+fn over_aligned_embedded_frame_compares_all_padding() {
+    let value = Embedded(Aligned { byte: 37 });
+    for flags in LAYOUTS {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let mut bytes = Vec::new();
+        serialize_to_writer(&value, &mut bytes).unwrap();
+        let (result, exact) = compare_payload(&value, &bytes);
+        assert_eq!(verdict(result, &exact), "match");
+        if !is_dense_layout_code(flags) {
+            bytes[8 + 127] = 1;
+            let (result, exact) = compare_payload(&value, &bytes);
+            assert_eq!(verdict(result, &exact), "mismatch");
+        }
     }
 }
 

@@ -1292,11 +1292,27 @@ mod block {
         pub fn touched_entries(
             &self,
         ) -> impl DoubleEndedIterator<Item = TouchedEntry<'_, K, V>> + ExactSizeIterator {
-            self.assert_operable();
-            self.changes.untracked_iter().map(|key| TouchedEntry {
-                key,
-                before: self.current().get_before(key),
-                after: self.current().get(key),
+            Self::ordinary_touches(Some(self))
+        }
+
+        pub(super) fn ordinary_touches(
+            child: Option<&Self>,
+        ) -> impl DoubleEndedIterator<Item = TouchedEntry<'_, K, V>> + ExactSizeIterator {
+            let touches = child
+                .map(|journal| {
+                    journal.assert_operable();
+                    journal.changes.untracked_iter()
+                })
+                .unwrap_or_default();
+            touches.map(move |key| {
+                let current = child
+                    .expect("only materialized children have touches")
+                    .current();
+                TouchedEntry {
+                    key,
+                    before: current.get_before(key),
+                    after: current.get(key),
+                }
             })
         }
 

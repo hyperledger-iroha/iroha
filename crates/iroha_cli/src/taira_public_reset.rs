@@ -79,6 +79,9 @@ const OCCUPIED_VALIDATOR_ARTIFACT_ROLES: [&str; 5] = [
     "validator_unit",
 ];
 const EDGE_ARTIFACT_ROLES: [&str; 2] = ["iroha_cli", "edge_config"];
+// One entry per tracked file puts the signed workspace closure above 8 MiB.
+// Keep the same bounded manifest allowance across export and all consumers.
+const SOURCE_MANIFEST_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SOURCE_FILES: usize = 100_000;
 const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_GIT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
@@ -2192,7 +2195,7 @@ fn assert_compiled_admission_error(error: &eyre::Report, release_message: &str) 
 
 fn validate_source_closure(revision: &RevisionV1) -> Result<()> {
     let manifest_path = Path::new(&revision.source_manifest_path);
-    let (manifest, bytes) = read_json::<SourceManifestV1>(manifest_path, "signed source manifest")?;
+    let (manifest, bytes) = source::read_manifest(manifest_path)?;
     if sha256_hex(&bytes) != revision.source_manifest_sha256 {
         return Err(eyre!("signed source manifest SHA-256 mismatch"));
     }

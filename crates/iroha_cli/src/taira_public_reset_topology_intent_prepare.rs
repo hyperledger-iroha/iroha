@@ -404,7 +404,7 @@ pub(super) fn source_revision(
     candidate_commit: &str,
     observed: &mut Observed,
 ) -> Result<RevisionV1> {
-    let manifest_pin = observed.pin(source_manifest, None, MAX_PROOF)?;
+    let manifest_pin = observed.pin(source_manifest, None, reset::SOURCE_MANIFEST_MAX_BYTES)?;
     let bytes = admission::read(&manifest_pin)?;
     let source: SourceManifestV1 = json::from_slice(&bytes)?;
     let revision = RevisionV1 {

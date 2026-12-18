@@ -812,13 +812,14 @@ def test_mutable_borrow_or_overwrite_of_settings_is_detected(tmp_path: Path) -> 
     assert not [key for key in found if key[1] == "zk_settings_write"]
     assert_unlisted(tmp_path, path, "settings_mut_borrow", "pipeline")
     assert_unlisted(tmp_path, path, "pipeline_settings_write", "amx_group_budget_ms")
-    # The tracked tree has one mutable borrow: the frozen settings copy of a
-    # block handed to its transaction, a field of `StateBlock`.
-    assert [row[:3] for row in CENSUS_SITES if row[1] == "settings_mut_borrow"] == [
-        ["crates/iroha_core/src/state.rs", "settings_mut_borrow", "zk"],
+    # Each transaction borrows both settings from its block's frozen snapshot.
+    assert [row for row in CENSUS_SITES if row[1] == "settings_mut_borrow"] == [
+        ["crates/iroha_core/src/state.rs", "settings_mut_borrow", "pipeline", 1],
+        ["crates/iroha_core/src/state.rs", "settings_mut_borrow", "zk", 1],
     ]
     state = (ROOT / "crates/iroha_core/src/state.rs").read_text(encoding="utf-8")
-    assert "block_zk: &mut fields.zk," in state
+    assert "pipeline: TransactionConfig::new(&mut fields.pipeline)," in state
+    assert "zk: TransactionConfig::new(&mut fields.zk)," in state
     # The State-owned fields are private and have read accessors.
     assert "\n    zk: iroha_config::parameters::actual::Zk,\n    /// Governance configuration" in state
     assert "\n    pipeline: iroha_config::parameters::actual::Pipeline,\n    /// Shared pipeline" in state

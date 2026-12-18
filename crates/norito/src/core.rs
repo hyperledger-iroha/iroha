@@ -51,7 +51,6 @@ mod fixed_frame;
 mod heap_payload;
 mod nominal_text;
 pub(crate) use encode_frames::compare_typed_frame;
-use encode_frames::write_frame_to_writer_with_flags;
 #[doc(hidden)]
 pub use encode_frames::{
     write_canonical_payload_with_identity, write_canonical_with_checked_prefix,
@@ -545,15 +544,17 @@ fn len_prefixed_payload_len(payload_len: usize) -> Option<usize> {
 pub fn add_framed_field_len(total: usize, field_len: Option<usize>) -> Option<usize> {
     total.checked_add(len_prefixed_payload_len(field_len?)?)
 }
+/// A hint may use an exact child size. The converse is never true.
 #[inline]
-fn tagged_len_prefixed_payload_len_with_flags(payload_len: usize, flags: u8) -> Option<usize> {
-    1usize
-        .checked_add(len_prefix_len_with_flags(payload_len, flags))?
-        .checked_add(payload_len)
+fn exact_or_hint<T: SerializePayload>(value: &T) -> Option<usize> {
+    value
+        .encoded_len_exact()
+        .or_else(|| value.encoded_len_hint())
 }
+
 #[inline]
 fn tagged_len_prefixed_payload_len(payload_len: usize) -> Option<usize> {
-    tagged_len_prefixed_payload_len_with_flags(payload_len, effective_layout_flags())
+    len_prefixed_payload_len(payload_len)?.checked_add(1)
 }
 /// Number of bytes used to encode a sequence length prefix for `value`.
 ///
@@ -2275,9 +2276,7 @@ pub fn write_len_with_flags<W: Write>(
     flags: u8,
 ) -> std::io::Result<()> {
     if compact_len_enabled_for_flags(flags) {
-        let mut buf = [0u8; MAX_VARINT_BYTES];
-        let used = encode_varint(value, &mut buf);
-        writer.write_all(&buf[..used])?;
+        write_varint_len(writer, value)?;
         note_compact_len_emitted();
         Ok(())
     } else {
@@ -2291,9 +2290,7 @@ pub fn write_len_with_flags<W: Write>(
 /// Returns the destination's write error.
 pub fn write_enum_tag(writer: &mut Encoder<'_>, tag: u32) -> Result<(), Error> {
     if dense_layout_active() {
-        let mut buf = [0u8; MAX_VARINT_BYTES];
-        let used = encode_varint(u64::from(tag), &mut buf);
-        writer.write_all(&buf[..used])?;
+        write_varint_len(writer, u64::from(tag))?;
         return Ok(());
     }
     tag.serialize(writer)
@@ -2351,9 +2348,7 @@ fn invalid_enum_tag() -> Error {
 /// dense layout.
 pub fn write_seq_len<W: Write>(writer: &mut W, value: u64) -> std::io::Result<()> {
     if dense_layout_active() {
-        let mut buf = [0u8; MAX_VARINT_BYTES];
-        let used = encode_varint(value, &mut buf);
-        return writer.write_all(&buf[..used]);
+        return write_varint_len(writer, value);
     }
     writer.write_all(&value.to_le_bytes())
 }
@@ -2452,6 +2447,7 @@ pub fn write_fixed_len_prefixed(
     write_framed_payload(writer, value, LengthPrefix::Fixed)
 }
 /// Write a compact varint length prefix regardless of layout flags.
+#[inline]
 pub fn write_varint_len<W: Write>(writer: &mut W, value: u64) -> std::io::Result<()> {
     let mut buf = [0u8; MAX_VARINT_BYTES];
     let used = encode_varint(value, &mut buf);
@@ -2468,83 +2464,48 @@ pub fn write_varint_len_to_vec(out: &mut Vec<u8>, value: u64) {
     let used = encode_varint(value, &mut buf);
     out.extend_from_slice(&buf[..used]);
 }
-fn write_sequence_payload(
-    writer: &mut Encoder<'_>,
-    value: &dyn SerializePayload,
-    flags: u8,
-) -> Result<(), Error> {
-    write_framed_payload(writer, value, LengthPrefix::Layout(flags))
+
+fn write_entry_count(writer: &mut Encoder<'_>, len: usize) -> Result<(), Error> {
+    let len = u64::try_from(len).map_err(|_| Error::LengthMismatch)?;
+    write_seq_len(writer, len)?;
+    Ok(())
 }
 
-fn encode_seq_payloads<T, I>(writer: &mut Encoder<'_>, items: I) -> Result<(), Error>
-where
-    T: SerializePayload,
-    I: IntoIterator,
-    I::IntoIter: ExactSizeIterator,
-    I::Item: std::borrow::Borrow<T>,
-{
-    if T::__norito_byte_elements(&[]).is_some() {
-        return encode_byte_element_payloads::<T, I>(writer, items);
-    }
-    encode_seq_payloads_with(writer, items, |item, writer, flags| {
-        let value: &T = std::borrow::Borrow::borrow(&item);
-        write_sequence_payload(writer, value, flags)
-    })
+/// Reject an extra item before encoding it. Check for missing items only
+/// after the writer has flushed any buffered bytes.
+struct EntryCount {
+    remaining: usize,
 }
 
-/// Encode an element sequence whose elements are one-byte payloads.
-///
-/// The count header, iterator-cardinality checks and `[len = 1][byte]` framing are those of
-/// [`encode_seq_payloads`]; only the per-element measurement pass is replaced by block framing.
-#[inline(never)]
-fn encode_byte_element_payloads<T, I>(writer: &mut Encoder<'_>, items: I) -> Result<(), Error>
-where
-    T: SerializePayload,
-    I: IntoIterator,
-    I::IntoIter: ExactSizeIterator,
-    I::Item: std::borrow::Borrow<T>,
-{
-    let iter = items.into_iter();
-    let len = iter.len();
-    write_seq_len(
-        writer,
-        u64::try_from(len).map_err(|_| Error::LengthMismatch)?,
-    )?;
-    let flags = effective_layout_flags();
-    if is_dense_layout_code(flags) {
-        return write_dense_byte_elements::<T, _>(writer, iter, len);
+impl EntryCount {
+    fn write(writer: &mut Encoder<'_>, len: usize) -> Result<Self, Error> {
+        write_entry_count(writer, len)?;
+        Ok(Self { remaining: len })
     }
-    let mut framer = ByteElementFramer::new(flags)?;
-    let mut count = 0usize;
-    for item in iter {
-        if count == len {
+
+    #[inline]
+    fn accept(&mut self) -> Result<(), Error> {
+        if self.remaining == 0 {
             return Err(Error::LengthMismatch);
         }
-        let value: &T = std::borrow::Borrow::borrow(&item);
-        match T::__norito_byte_elements(core::slice::from_ref(value)) {
-            Some(&[byte]) => framer.push(writer, byte)?,
-            _ => {
-                framer.flush(writer)?;
-                write_sequence_payload(writer, value, flags)?;
-            }
-        }
-        count += 1;
+        self.remaining -= 1;
+        Ok(())
     }
-    framer.flush(writer)?;
-    (count == len)
-        .then_some(())
-        .ok_or_else(|| Error::LengthMismatch)
+
+    fn finish(self) -> Result<(), Error> {
+        if self.remaining != 0 {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(())
+    }
 }
 
-/// Write the raw bytes of a dense one-byte element sequence after its count.
-///
-/// The iterator's reported length was already written as the count; its
-/// actual yields must match it.
+/// Batch dense byte iterators that cannot supply a contiguous slice.
 #[inline(never)]
-fn write_dense_byte_elements<T, I>(
+fn write_dense_byte_entries<T, I>(
     writer: &mut Encoder<'_>,
-    iter: I,
-    len: usize,
+    mut count: EntryCount,
+    items: I,
 ) -> Result<(), Error>
 where
     T: SerializePayload,
@@ -2552,29 +2513,24 @@ where
     I::Item: std::borrow::Borrow<T>,
 {
     let mut block = [0_u8; BYTE_ELEMENT_RUN];
-    let mut pending = 0usize;
-    let mut count = 0usize;
-    for item in iter {
-        if count == len {
-            return Err(Error::LengthMismatch);
-        }
+    let mut pending = 0;
+    for item in items {
+        count.accept()?;
         let value: &T = std::borrow::Borrow::borrow(&item);
         let Some(&[byte]) = T::__norito_byte_elements(core::slice::from_ref(value)) else {
             return Err(Error::LengthMismatch);
         };
         block[pending] = byte;
         pending += 1;
-        if pending == BYTE_ELEMENT_RUN {
+        if pending == block.len() {
             writer.write_all(&block)?;
             pending = 0;
         }
-        count += 1;
     }
     writer.write_all(&block[..pending])?;
-    (count == len)
-        .then_some(())
-        .ok_or_else(|| Error::LengthMismatch)
+    count.finish()
 }
+
 /// One-byte elements collected before [`ByteElementFramer`] frames them in one write.
 const BYTE_ELEMENT_RUN: usize = 256;
 
@@ -2591,8 +2547,7 @@ struct ByteElementFramer {
     validated: bool,
 }
 impl ByteElementFramer {
-    const FIXED_PREFIX: [u8; 8] = 1_u64.to_le_bytes();
-    const FIXED_STRIDE: usize = Self::FIXED_PREFIX.len() + 1;
+    const FIXED_STRIDE: usize = byte_sequence::LENGTH_ONE.len() + 1;
 
     fn new(flags: u8) -> Result<Self, Error> {
         encode_work::charge(BYTE_ELEMENT_RUN)?;
@@ -2703,26 +2658,45 @@ fn frame_byte_run<const BLOCK: usize>(
             .iter_mut()
             .zip(run)
         {
-            element[..ByteElementFramer::FIXED_PREFIX.len()]
-                .copy_from_slice(&ByteElementFramer::FIXED_PREFIX);
-            element[ByteElementFramer::FIXED_PREFIX.len()] = byte;
+            element[..byte_sequence::LENGTH_ONE.len()].copy_from_slice(&byte_sequence::LENGTH_ONE);
+            element[byte_sequence::LENGTH_ONE.len()] = byte;
         }
     }
     writer.write_all(framed)
 }
 
-/// Frame one-byte elements held in one slice, for a thread no bounded work or count scope
-/// charges.
-///
-/// [`ByteElementFramer`] then charges nothing, so copying each byte into its pending run only
-/// to frame it is skipped: the layout is validated before the first element, every run of
-/// [`BYTE_ELEMENT_RUN`] bytes is one destination write, and compact-length use is recorded
-/// after each run, exactly as the framer does.
-fn write_byte_element_slice(
+/// Emit contiguous bytes directly while retaining the iterator's write
+/// boundaries and, for framed elements, its bounded measurement charges.
+#[inline]
+fn write_byte_slice(
     writer: &mut Encoder<'_>,
     bytes: &[u8],
-    flags: u8,
+    shape: SequenceShape,
 ) -> Result<(), Error> {
+    if shape.has_count() {
+        write_entry_count(writer, bytes.len())?;
+    }
+    let flags = effective_layout_flags();
+    if shape.raw_bytes(flags) {
+        if matches!(shape, SequenceShape::Elements) {
+            // Like write_dense_byte_entries, emit a final write even for an empty tail.
+            let mut runs = bytes.chunks_exact(BYTE_ELEMENT_RUN);
+            for run in &mut runs {
+                writer.write_all(run)?;
+            }
+            writer.write_all(runs.remainder())?;
+        } else {
+            writer.write_all(bytes)?;
+        }
+        return Ok(());
+    }
+    if encode_work::thread_accounting_active() {
+        let mut framer = ByteElementFramer::new(flags)?;
+        for &byte in bytes {
+            framer.push(writer, byte)?;
+        }
+        return framer.flush(writer);
+    }
     if bytes.is_empty() {
         return Ok(());
     }
@@ -2737,59 +2711,6 @@ fn write_byte_element_slice(
     Ok(())
 }
 
-/// Frame a fixed array of one-byte payloads (see [`ByteElementFramer`]).
-#[inline(never)]
-fn write_byte_element_array(
-    writer: &mut Encoder<'_>,
-    bytes: &[u8],
-    flags: u8,
-) -> Result<(), Error> {
-    if is_dense_layout_code(flags) {
-        // A dense `[u8; N]` is its raw bytes.
-        writer.write_all(bytes)?;
-        return Ok(());
-    }
-    if !encode_work::thread_accounting_active() {
-        return write_byte_element_slice(writer, bytes, flags);
-    }
-    let mut framer = ByteElementFramer::new(flags)?;
-    for &byte in bytes {
-        framer.push(writer, byte)?;
-    }
-    framer.flush(writer)
-}
-
-// All sequence producers share the same count, active-prefix flags and actual
-// iterator-cardinality checks, including codec-owned measured heap tie payloads.
-fn encode_seq_payloads_with<'writer, I, F>(
-    writer: &mut Encoder<'writer>,
-    items: I,
-    mut write_payload: F,
-) -> Result<(), Error>
-where
-    I: IntoIterator,
-    I::IntoIter: ExactSizeIterator,
-    F: FnMut(I::Item, &mut Encoder<'writer>, u8) -> Result<(), Error>,
-{
-    let iter = items.into_iter();
-    let len = iter.len();
-    write_seq_len(
-        writer,
-        u64::try_from(len).map_err(|_| Error::LengthMismatch)?,
-    )?;
-    let flags = effective_layout_flags();
-    let mut count = 0usize;
-    for item in iter {
-        if count == len {
-            return Err(Error::LengthMismatch);
-        }
-        write_payload(item, writer, flags)?;
-        count += 1;
-    }
-    (count == len)
-        .then_some(())
-        .ok_or_else(|| Error::LengthMismatch)
-}
 /// Write an element sequence in the active layout.
 ///
 /// Minor 0 uses a fixed-width count and a length prefix on every element.
@@ -2810,13 +2731,42 @@ where
     I::IntoIter: ExactSizeIterator,
     I::Item: std::borrow::Borrow<T>,
 {
-    encode_seq_payloads::<T, I>(writer, items)
+    let bytes = T::__norito_byte_elements(&[]).is_some();
+    let iter = items.into_iter();
+    let mut count = EntryCount::write(writer, iter.len())?;
+    let flags = effective_layout_flags();
+    if !bytes {
+        for item in iter {
+            count.accept()?;
+            let value: &T = std::borrow::Borrow::borrow(&item);
+            write_framed_payload(writer, value, LengthPrefix::Layout(flags))?;
+        }
+        return count.finish();
+    }
+    if is_dense_layout_code(flags) {
+        return write_dense_byte_entries::<T, _>(writer, count, iter);
+    }
+
+    let mut framer = ByteElementFramer::new(flags)?;
+    for item in iter {
+        count.accept()?;
+        let value: &T = std::borrow::Borrow::borrow(&item);
+        match T::__norito_byte_elements(core::slice::from_ref(value)) {
+            Some(&[byte]) => framer.push(writer, byte),
+            _ => {
+                framer.flush(writer)?;
+                write_framed_payload(writer, value, LengthPrefix::Layout(flags))
+            }
+        }?;
+    }
+    framer.flush(writer)?;
+    count.finish()
 }
 /// Write an element sequence held in one slice.
 ///
 /// The bytes, errors and charges are those of [`write_element_sequence`] over
-/// `items.iter()`. One-byte elements are framed from the slice itself when the layout frames
-/// each element and no bounded work or count scope charges this thread.
+/// `items.iter()`. Dense byte elements are written directly from the slice. Other layouts
+/// frame each byte and preserve bounded work and count charges.
 ///
 /// # Errors
 /// Returns serialization errors or a changed second-pass length. Discard the incomplete
@@ -2826,38 +2776,61 @@ pub fn write_element_slice<T>(writer: &mut Encoder<'_>, items: &[T]) -> Result<(
 where
     T: SerializePayload,
 {
-    if let Some(bytes) = T::__norito_byte_elements(items)
-        && !dense_layout_active()
-        && !encode_work::thread_accounting_active()
-    {
-        write_seq_len(
-            writer,
-            u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?,
-        )?;
-        return write_byte_element_slice(writer, bytes, effective_layout_flags());
+    if let Some(bytes) = T::__norito_byte_elements(items) {
+        return write_byte_slice(writer, bytes, SequenceShape::Elements);
     }
-    encode_seq_payloads::<T, _>(writer, items.iter())
+    write_element_sequence::<T, _>(writer, items.iter())
 }
+
+/// Only arrays omit the count. Only vectors store raw bytes in minor 0.
+#[derive(Clone, Copy)]
+pub(crate) enum SequenceShape {
+    Array,
+    Vector,
+    Elements,
+}
+
+impl SequenceShape {
+    fn has_count(self) -> bool {
+        !matches!(self, Self::Array)
+    }
+
+    fn raw_bytes(self, flags: u8) -> bool {
+        matches!(self, Self::Vector) || is_dense_layout_code(flags)
+    }
+}
+
 fn sequence_encoded_len<'a, T: SerializePayload + 'a>(
     items: impl IntoIterator<Item = &'a T>,
+    shape: SequenceShape,
     element_len: impl Fn(&T) -> Option<usize>,
 ) -> Option<usize> {
     let flags = effective_layout_flags();
-    // Match encode_byte_element_payloads, including the count boundary at 128.
-    if is_dense_layout_code(flags) && T::__norito_byte_elements(&[]).is_some() {
+    let (count, body) = if T::__norito_byte_elements(&[]).is_some() {
         let count = items.into_iter().count();
-        return count.checked_add(seq_len_prefix_len_with_flags(count, flags));
+        let stride = if shape.raw_bytes(flags) {
+            1
+        } else {
+            byte_sequence::byte_element_stride(flags)
+        };
+        (count, count.checked_mul(stride)?)
+    } else {
+        let mut count = 0usize;
+        let mut total = 0usize;
+        for item in items {
+            total = total.checked_add(len_prefixed_payload_len_with_flags(
+                element_len(item)?,
+                flags,
+            )?)?;
+            count = count.checked_add(1)?;
+        }
+        (count, total)
+    };
+    if shape.has_count() {
+        body.checked_add(seq_len_prefix_len_with_flags(count, flags))
+    } else {
+        Some(body)
     }
-    let mut total = 0usize;
-    let mut count = 0usize;
-    for item in items {
-        total = total.checked_add(len_prefixed_payload_len_with_flags(
-            element_len(item)?,
-            flags,
-        )?)?;
-        count = count.checked_add(1)?;
-    }
-    total.checked_add(seq_len_prefix_len_with_flags(count, flags))
 }
 
 /// Canonical element-sequence sizing shared by immutable collection owners.
@@ -2868,9 +2841,7 @@ where
     T: SerializePayload + 'a,
     I: IntoIterator<Item = &'a T>,
 {
-    sequence_encoded_len(items, |item| {
-        item.encoded_len_exact().or_else(|| item.encoded_len_hint())
-    })
+    sequence_encoded_len(items, SequenceShape::Elements, exact_or_hint)
 }
 /// Exact canonical element-sequence sizing without staging a temporary byte Vec.
 /// Returns `None` when any original leaf has no representable exact length.
@@ -2880,7 +2851,7 @@ where
     T: SerializePayload + 'a,
     I: IntoIterator<Item = &'a T>,
 {
-    sequence_encoded_len(items, T::encoded_len_exact)
+    sequence_encoded_len(items, SequenceShape::Elements, T::encoded_len_exact)
 }
 
 fn map_encoded_len<'a, K: 'a, V: 'a>(
@@ -2908,12 +2879,7 @@ where
     I: IntoIterator<Item = (&'a K, &'a V)>,
 {
     map_encoded_len(entries, |key, value| {
-        Some((
-            key.encoded_len_exact().or_else(|| key.encoded_len_hint())?,
-            value
-                .encoded_len_exact()
-                .or_else(|| value.encoded_len_hint())?,
-        ))
+        Some((exact_or_hint(key)?, exact_or_hint(value)?))
     })
 }
 /// Exact canonical map sizing without an owned staging collection.
@@ -2948,26 +2914,19 @@ where
     V: SerializePayload + 'a,
     I: IntoIterator<Item = (&'a K, &'a V)>,
 {
-    write_seq_len(
-        writer,
-        u64::try_from(len).map_err(|_| Error::LengthMismatch)?,
-    )?;
-    let flags = effective_layout_flags();
-    let mut count = 0usize;
+    let mut count = EntryCount::write(writer, len)?;
+    let prefix = LengthPrefix::Layout(effective_layout_flags());
     let mut previous: Option<&K> = None;
     for (key, value) in entries {
-        if count == len || previous.is_some_and(|previous| previous >= key) {
+        count.accept()?;
+        if previous.is_some_and(|previous| previous >= key) {
             return Err(Error::LengthMismatch);
         }
-        for item in [key as &dyn SerializePayload, value as &dyn SerializePayload] {
-            write_framed_payload(writer, item, LengthPrefix::Layout(flags))?;
-        }
+        write_framed_payload(writer, key, prefix)?;
+        write_framed_payload(writer, value, prefix)?;
         previous = Some(key);
-        count += 1;
     }
-    (count == len)
-        .then_some(())
-        .ok_or_else(|| Error::LengthMismatch)
+    count.finish()
 }
 /// Emit a length prefix honoring the `COMPACT_LEN` layout flag.
 ///
@@ -3592,7 +3551,7 @@ where
     T: SerializePayload + Ord,
 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        encode_seq_payloads::<T, _>(writer, self.iter())
+        write_element_sequence::<T, _>(writer, self.iter())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         sequence_encoded_len_hint(self.iter())
@@ -3616,7 +3575,7 @@ where
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
         let mut items = collect_for_sort(self.iter())?;
         items.sort_unstable();
-        encode_seq_payloads::<T, _>(writer, items.iter().copied())
+        write_element_sequence::<T, _>(writer, items.iter().copied())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         sequence_encoded_len_hint(self.iter())
@@ -4278,11 +4237,7 @@ impl Header {
         compact_len_used: bool,
     ) -> Self {
         let mut header = Self::new(schema, length, checksum);
-        if is_dense_layout_code(code) {
-            header.minor = VERSION_MINOR_DENSE;
-        } else {
-            header.flags = finalized_encode_flags(code, compact_len_used);
-        }
+        header.set_layout_code(finalized_encode_flags(code, compact_len_used));
         header
     }
     /// Apply an already finalized context layout code: the dense code selects
@@ -4325,6 +4280,11 @@ impl Header {
         w.write_all(&self.checksum.to_le_bytes())?;
         w.write_all(&[self.flags])?; // flags in padding byte
         Ok(())
+    }
+    /// Emit the finalized header and the exact padding of its typed payload.
+    fn write_padded<W: Write + ?Sized>(&self, writer: &mut W, padding: usize) -> Result<(), Error> {
+        self.write(&mut *writer)?;
+        write_padding(writer, padding)
     }
     /// Read and validate one fixed-size Norito archive header.
     ///
@@ -5422,11 +5382,7 @@ macro_rules! impl_owned_pointer {
             }
 
             fn encoded_len_hint(&self) -> Option<usize> {
-                let value = self.as_ref();
-                value
-                    .encoded_len_exact()
-                    .or_else(|| value.encoded_len_hint())
-                    .and_then(len_prefixed_payload_len)
+                exact_or_hint(self.as_ref()).and_then(len_prefixed_payload_len)
             }
 
             fn encoded_len_exact(&self) -> Option<usize> {
@@ -5506,10 +5462,7 @@ impl<T: SerializePayload> SerializePayload for Option<T> {
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         match self {
-            Some(v) => v
-                .encoded_len_exact()
-                .or_else(|| v.encoded_len_hint())
-                .and_then(tagged_len_prefixed_payload_len),
+            Some(v) => exact_or_hint(v).and_then(tagged_len_prefixed_payload_len),
             None => Some(1),
         }
     }
@@ -5558,14 +5511,8 @@ impl<T: SerializePayload, E: SerializePayload> SerializePayload for Result<T, E>
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         match self {
-            Ok(v) => v
-                .encoded_len_exact()
-                .or_else(|| v.encoded_len_hint())
-                .and_then(tagged_len_prefixed_payload_len),
-            Err(e) => e
-                .encoded_len_exact()
-                .or_else(|| e.encoded_len_hint())
-                .and_then(tagged_len_prefixed_payload_len),
+            Ok(v) => exact_or_hint(v).and_then(tagged_len_prefixed_payload_len),
+            Err(e) => exact_or_hint(e).and_then(tagged_len_prefixed_payload_len),
         }
     }
     fn encoded_len_exact(&self) -> Option<usize> {
@@ -5611,44 +5558,20 @@ where
 
 impl<T: SerializePayload, const N: usize> SerializePayload for [T; N] {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        let flags = effective_layout_flags();
         if let Some(bytes) = T::__norito_byte_elements(self) {
-            return write_byte_element_array(writer, bytes, flags);
+            return write_byte_slice(writer, bytes, SequenceShape::Array);
         }
+        let flags = effective_layout_flags();
         for item in self {
             write_framed_payload(writer, item, LengthPrefix::Layout(flags))?;
         }
         Ok(())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
-        let flags = effective_layout_flags();
-        if is_dense_layout_code(flags) && T::__norito_byte_elements(&[]).is_some() {
-            return Some(N);
-        }
-        let mut total = 0usize;
-        for item in self {
-            let elem_len = item
-                .encoded_len_exact()
-                .or_else(|| item.encoded_len_hint())?;
-            total = total
-                .checked_add(len_prefix_len_with_flags(elem_len, flags))?
-                .checked_add(elem_len)?;
-        }
-        Some(total)
+        sequence_encoded_len(self, SequenceShape::Array, exact_or_hint)
     }
     fn encoded_len_exact(&self) -> Option<usize> {
-        let flags = effective_layout_flags();
-        if is_dense_layout_code(flags) && T::__norito_byte_elements(&[]).is_some() {
-            return Some(N);
-        }
-        let mut total = 0usize;
-        for item in self {
-            let elem_len = item.encoded_len_exact()?;
-            total = total
-                .checked_add(len_prefix_len_with_flags(elem_len, flags))?
-                .checked_add(elem_len)?;
-        }
-        Some(total)
+        sequence_encoded_len(self, SequenceShape::Array, T::encoded_len_exact)
     }
 }
 
@@ -5710,7 +5633,7 @@ pub mod stream;
 
 impl<T: SerializePayload> SerializePayload for VecDeque<T> {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        encode_seq_payloads::<T, _>(writer, self.iter())
+        write_element_sequence::<T, _>(writer, self.iter())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         sequence_encoded_len_hint(self.iter())
@@ -5729,7 +5652,7 @@ where
 
 impl<T: SerializePayload> SerializePayload for LinkedList<T> {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        encode_seq_payloads::<T, _>(writer, self.iter())
+        write_element_sequence::<T, _>(writer, self.iter())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         sequence_encoded_len_hint(self.iter())
@@ -5796,14 +5719,11 @@ where
 // private preimages into an additional owned allocation.
 impl SerializePayload for &[u8] {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        let len = u64::try_from(self.len()).map_err(|_| Error::LengthMismatch)?;
-        write_seq_len(writer, len)?;
-        writer.write_all(self)?;
-        Ok(())
+        write_byte_slice(writer, self, SequenceShape::Vector)
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        self.len().checked_add(seq_len_prefix_len(self.len()))
+        self.encoded_len_exact()
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
@@ -5818,19 +5738,13 @@ impl<T: SerializePayload> SerializePayload for Vec<T> {
         if let Some(bytes) = T::__norito_byte_elements(self) {
             return bytes.serialize(writer);
         }
-        encode_seq_payloads::<T, _>(writer, self.iter())
+        write_element_sequence::<T, _>(writer, self.iter())
     }
     fn encoded_len_hint(&self) -> Option<usize> {
-        if T::__norito_byte_elements(&[]).is_some() {
-            return self.len().checked_add(seq_len_prefix_len(self.len()));
-        }
-        sequence_encoded_len_hint(self.iter())
+        sequence_encoded_len(self, SequenceShape::Vector, exact_or_hint)
     }
     fn encoded_len_exact(&self) -> Option<usize> {
-        if T::__norito_byte_elements(&[]).is_some() {
-            return self.len().checked_add(seq_len_prefix_len(self.len()));
-        }
-        sequence_encoded_len_exact(self.iter())
+        sequence_encoded_len(self, SequenceShape::Vector, T::encoded_len_exact)
     }
 }
 
@@ -5883,9 +5797,7 @@ macro_rules! impl_tuple {
                 let flags = effective_layout_flags();
                 let _guard = DecodeFlagsGuard::enter(flags);
                 $(
-                    let elem_len = self.$idx
-                        .encoded_len_exact()
-                        .or_else(|| self.$idx.encoded_len_hint())?;
+                    let elem_len = exact_or_hint(&self.$idx)?;
                     total = total.checked_add(len_prefixed_payload_len_with_flags(elem_len, flags)?)?;
                 )+
                 Some(total)
@@ -6364,6 +6276,17 @@ pub fn to_bytes_in_with_prefix<T: NoritoSerialize>(
     *out = sink.into_inner();
     Ok(())
 }
+/// The block size bounds scratch space, not the alignment of a typed frame.
+fn write_padding<W: Write + ?Sized>(writer: &mut W, mut padding: usize) -> Result<(), Error> {
+    const ZEROS: [u8; 64] = [0; 64];
+    while padding != 0 {
+        let chunk = padding.min(ZEROS.len());
+        writer.write_all(&ZEROS[..chunk])?;
+        padding -= chunk;
+    }
+    Ok(())
+}
+
 /// Serialize an object with a Norito header directly into a seekable writer.
 ///
 /// This is the file-backed equivalent of [`to_bytes`]. It writes a placeholder
@@ -6376,20 +6299,10 @@ where
 {
     let start = writer.stream_position()?;
     let encode_guard = EncodeContextGuard::enter();
-    let base_flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
-    validate_layout_code(base_flags)?;
-    let flags = base_flags;
-    let zero_header = [0u8; Header::SIZE];
-    writer.write_all(&zero_header)?;
-    let mut padding = payload_padding_for::<T>(flags);
-    if padding != 0 {
-        const ZEROS: [u8; 64] = [0; 64];
-        while padding != 0 {
-            let chunk = padding.min(ZEROS.len());
-            writer.write_all(&ZEROS[..chunk])?;
-            padding -= chunk;
-        }
-    }
+    let flags = effective_layout_flags();
+    validate_layout_code(flags)?;
+    writer.write_all(&[0u8; Header::SIZE])?;
+    write_padding(writer, payload_padding_for::<T>(flags))?;
     let mut payload_writer = FramedPayloadWriter::new(writer);
     {
         let _guard = DecodeFlagsGuard::enter(flags);
@@ -6436,7 +6349,7 @@ where
     T: NoritoSerialize,
     W: Write + ?Sized,
 {
-    write_frame_to_writer_with_flags(value, writer, default_encode_flags())
+    encode_frames::write_typed_payload_frame::<T, T, _>(value, writer, default_encode_flags())
 }
 /// Serialize one Norito frame directly using the active layout flags.
 ///
@@ -6455,8 +6368,7 @@ where
     T: NoritoSerialize,
     W: Write + ?Sized,
 {
-    let base_flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
-    write_frame_to_writer_with_flags(value, writer, base_flags)
+    encode_frames::write_typed_payload_frame::<T, T, _>(value, writer, effective_layout_flags())
 }
 
 #[cfg(test)]
@@ -7190,11 +7102,11 @@ impl<'a> ArchiveView<'a> {
         self.schema
     }
 
-    fn check_type<T: crate::NoritoSchema>(&self) -> Result<(), Error> {
+    fn check_type<T: crate::NoritoSchema>(&self, layout: u8) -> Result<(), Error> {
         if self.schema != crate::schema::identity::frame_hash::<T>() {
             return Err(Error::SchemaMismatch);
         }
-        if self.padding_len != payload_padding_for::<T>(self.flags) {
+        if self.padding_len != payload_padding_for::<T>(layout) {
             return Err(Error::LengthMismatch);
         }
         Ok(())
@@ -7248,7 +7160,7 @@ impl<'a> ArchiveView<'a> {
         T: NoritoDeserialize<'a>,
         F: FnOnce(&'a [u8]) -> Result<(R, usize), Error>,
     {
-        self.check_type::<T>()?;
+        self.check_type::<T>(self.flags)?;
         self.decode_with(decode)
     }
     /// Decode the complete payload under payload-derived resource limits,
@@ -7265,12 +7177,25 @@ fn validate_decode_consumption(bytes: &[u8], used: usize) -> Result<(), Error> {
 }
 /// Validate bytes and return an archive view over the payload slice.
 pub fn from_bytes_view<'a>(bytes: &'a [u8]) -> Result<ArchiveView<'a>, Error> {
-    let view = validate_archive_view(bytes)?;
+    let view = validate_archive_view(bytes, MAX_HEADER_PADDING)?;
     check_validated_archive_limit(view.bytes.len() as u64, max_archive_len())?;
     Ok(view)
 }
 
-fn validate_archive_view(bytes: &[u8]) -> Result<ArchiveView<'_>, Error> {
+// A typed reader knows the exact alignment even when the required padding
+// exceeds the untyped ceiling. Preserve checksum, schema, then padding checks.
+// Canonical readers require their own layout's padding before decoding fields.
+fn validate_typed_archive_view<T: crate::NoritoSchema>(
+    bytes: &[u8],
+    required_layout: Option<u8>,
+) -> Result<ArchiveView<'_>, Error> {
+    let limit = MAX_HEADER_PADDING.max(payload_alignment_padding_for::<T>());
+    let view = validate_archive_view(bytes, limit)?;
+    view.check_type::<T>(required_layout.unwrap_or(view.flags))?;
+    Ok(view)
+}
+
+fn validate_archive_view(bytes: &[u8], minor_zero_limit: usize) -> Result<ArchiveView<'_>, Error> {
     let mut cursor = std::io::Cursor::new(bytes);
     let header = Header::read(&mut cursor)?;
     if header.compression != Compression::None {
@@ -7282,11 +7207,9 @@ fn validate_archive_view(bytes: &[u8]) -> Result<ArchiveView<'_>, Error> {
     let pos = cursor.position() as usize;
     let slice = &bytes[pos..];
     let payload_len = len_u64_to_usize(header.length)?;
-    // A dense frame has no padding; a minor-0 frame read without its type may
-    // carry up to `MAX_HEADER_PADDING` zero bytes, checked by typed decoders.
     let max_padding = match header.layout() {
         WireLayout::Dense => 0,
-        WireLayout::Fixed | WireLayout::Compact => MAX_HEADER_PADDING,
+        WireLayout::Fixed | WireLayout::Compact => minor_zero_limit,
     };
     let payload = payload_without_leading_padding(slice, payload_len, max_padding)?;
     let padding_len = slice.len() - payload.len();
@@ -7315,8 +7238,7 @@ where
     T: crate::NoritoDeserialize<'a> + DecodeFromSlice<'a> + 'a,
 {
     let _state_guard = IsolatedDecodeGuard::enter();
-    let view = validate_archive_view(bytes)?;
-    view.check_type::<T>()?;
+    let view = validate_typed_archive_view::<T>(bytes, None)?;
     check_validated_archive_limit(view.bytes.len() as u64, max_archive_len())?;
     let payload_src = view.as_bytes();
     let flags = view.flags;

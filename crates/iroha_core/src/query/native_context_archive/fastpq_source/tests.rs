@@ -139,6 +139,32 @@ fn rewrite_source(chain: &CertifiedTestChain, height: u64, bytes: &[u8]) {
 }
 
 #[test]
+fn transport_lower_bound_only_rejects_provably_oversized_tapes() {
+    let (mut chain, asset) = fixture();
+    transfer(&mut chain, &asset, 2_000);
+    let mut bytes = Vec::new();
+    source_file(&chain, 2).read_to_end(&mut bytes).unwrap();
+    let record: SourceRecord = norito::decode_canonical(&bytes).unwrap();
+    let [leaf] = record.leaves.as_slice() else {
+        panic!("payment should produce exactly one statement")
+    };
+    let minimum = leaf.entry_hash.as_ref().len()
+        + leaf.effects_digest.len()
+        + leaf.perm_root.len()
+        + leaf.tx_set_hash.len();
+    assert!(leaves_exceed_transport(1, minimum - 1));
+    assert!(!leaves_exceed_transport(1, minimum));
+    assert!(!leaves_exceed_transport(0, 0));
+    assert!(leaves_exceed_transport(usize::MAX, usize::MAX));
+    for count in [1, 127, 128, 20_000] {
+        let leaves = vec![*leaf; count];
+        let length = norito::canonical_frame_len(&leaves).unwrap();
+        assert!(length > norito::core::Header::SIZE + minimum * count);
+        assert!(!leaves_exceed_transport(count, length));
+    }
+}
+
+#[test]
 fn actual_worker_persists_complete_tape_and_recovers_historical_source_after_next_payment() {
     let (mut chain, asset) = fixture();
     transfer(&mut chain, &asset, 2_000);

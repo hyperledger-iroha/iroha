@@ -4990,10 +4990,23 @@ impl StateBlock<'_> {
         #[cfg(not(feature = "telemetry"))]
         let telemetry_handle: Option<&StateTelemetry> = None;
         if state_transaction.world.account(&authority).is_ok() {
+            let local_key;
+            let key = match state_transaction
+                .prepared_transfer_digests
+                .multisig_path(&authority)
+            {
+                Some(path) => path,
+                None => {
+                    local_key = crate::smartcontracts::isi::multisig::multisig_account_state_key(
+                        &authority,
+                    );
+                    local_key.as_ref()
+                }
+            };
             let has_multisig_state = state_transaction
                 .world
                 .smart_contract_state
-                .get(&crate::smartcontracts::isi::multisig::multisig_account_state_key(&authority))
+                .get(key)
                 .is_some();
             // The policy lives only in the controller record (`specs/account_id_commitment.md`
             // section 7.3); no metadata marks an account multisig.

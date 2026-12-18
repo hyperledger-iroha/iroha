@@ -382,10 +382,13 @@ lifecycle-witness and release qualification remain open.
 
 Taira is live on chain `fc56984b-2be7-431d-840e-21514d1883f0`, network
 `hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774`, with four
-validators and the nginx edge on one OVH Linux x86_64 host. On 2026-12-15
+validators and the nginx edge on one OVH Linux x86_64 host. On 2026-12-17
 the public `/status` reported build `bda9ddc0cd`, wire schema `2af8e6be…` and
-22,075 blocks. The [reset tooling](specs/runbooks/sumeragi_taira_reset.md)
-targets this single-host layout. Live cutover and release qualification remain open.
+22,323 blocks. Readiness and MCP discovery passed. The candidate's basic
+doctor rejected the live faucet policy's 52-character authority. The
+[account format](specs/account_id_commitment.md#24-text-forms) requires 69 or
+70 characters for the `test` prefix. The [single-host reset](specs/runbooks/sumeragi_taira_reset.md)
+and release qualification remain open.
 When last read (2026-11-09, height 12565) its selection was `f4f73c12…`, the repaired
 SoraFS selection; the binary each unit runs awaits the deployment owner's confirmation.
 Units 1-3 keep SoraFS data on `/data`. Stopping one unit takes the others' network time

@@ -2525,23 +2525,50 @@ fn collection_and_map_encoded_lengths_match_payloads() {
         assert_eq!(value.encoded_len_hint(), Some(bytes.len()));
         assert_eq!(value.encoded_len_exact(), Some(bytes.len()));
     }
-    reset_decode_state();
-    assert_lengths(&VecDeque::from([1_u16, 2, 3]));
-    assert_lengths(&LinkedList::from([4_u16, 5, 6]));
-    assert_lengths(&BinaryHeap::from([7_u16, 8, 9]));
-    assert_lengths(&BTreeSet::from([10_u16, 11, 12]));
-    assert_lengths(&HashSet::from([13_u16, 14, 15]));
-    assert_lengths(&BTreeMap::from([(1_u16, 2_u32), (3, 4)]));
-    assert_lengths(&HashMap::from([(5_u16, 6_u32), (7, 8)]));
-    let _guard = DecodeFlagsGuard::enter(0);
-    assert_lengths(&VecDeque::from([1_u16, 2, 3]));
-    assert_lengths(&LinkedList::from([4_u16, 5, 6]));
-    assert_lengths(&BinaryHeap::from([7_u16, 8, 9]));
-    assert_lengths(&BTreeSet::from([10_u16, 11, 12]));
-    assert_lengths(&HashSet::from([13_u16, 14, 15]));
-    assert_lengths(&BTreeMap::from([(1_u16, 2_u32), (3, 4)]));
-    assert_lengths(&HashMap::from([(5_u16, 6_u32), (7, 8)]));
-    reset_decode_state();
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        assert_lengths(&VecDeque::from([1_u16, 2, 3]));
+        assert_lengths(&LinkedList::from([4_u16, 5, 6]));
+        assert_lengths(&BinaryHeap::from([7_u16, 8, 9]));
+        assert_lengths(&BTreeSet::from([10_u16, 11, 12]));
+        assert_lengths(&HashSet::from([13_u16, 14, 15]));
+        assert_lengths(&BTreeMap::from([(1_u16, 2_u32), (3, 4)]));
+        assert_lengths(&HashMap::from([(5_u16, 6_u32), (7, 8)]));
+        assert_lengths(&[1_u8; 128]);
+        assert_lengths(&[1_u16; 128]);
+        for len in [0, 127, 128, 256] {
+            let bytes = vec![7_u8; len];
+            assert_lengths(&bytes);
+            assert_lengths(&VecDeque::from(bytes));
+        }
+    }
+}
+
+#[test]
+fn a_child_hint_never_becomes_an_exact_collection_size() {
+    struct HintOnly;
+    impl SerializePayload for HintOnly {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            7u8.serialize(writer)
+        }
+        fn encoded_len_hint(&self) -> Option<usize> {
+            Some(1)
+        }
+    }
+    fn check(value: &dyn SerializePayload) {
+        assert_eq!(
+            value.encoded_len_hint(),
+            Some(encoded_payload_len(value).unwrap())
+        );
+        assert_eq!(value.encoded_len_exact(), None);
+    }
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        check(&[HintOnly]);
+        check(&vec![HintOnly]);
+        check(&BTreeMap::from([(4u8, HintOnly)]));
+        check(&(Some(Box::new(HintOnly)), Result::<u8, _>::Err(HintOnly)));
+    }
 }
 #[test]
 fn array_and_tuple_serialization_use_compact_element_lengths() {
@@ -3334,13 +3361,13 @@ fn vec_u8_decode_rejects_len_prefixed_elements() {
     reset_decode_state();
 }
 #[test]
-fn encode_seq_payloads_counts_and_keeps_layout() {
+fn element_sequence_counts_and_keeps_layout() {
     let items: Vec<Vec<u8>> = vec![vec![1, 2], vec![3], vec![4, 5, 6]];
     for flags in [0, header_flags::COMPACT_LEN] {
         let _guard = DecodeFlagsGuard::enter(flags);
         let mut out = Vec::new();
         let mut encoder = Encoder::for_buffer(&mut out);
-        encode_seq_payloads::<Vec<u8>, _>(&mut encoder, items.iter())
+        write_element_sequence::<Vec<u8>, _>(&mut encoder, items.iter())
             .expect("encode length-prefixed seq");
         let mut expected = (items.len() as u64).to_le_bytes().to_vec();
         for item in &items {

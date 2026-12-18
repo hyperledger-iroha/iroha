@@ -43650,7 +43650,7 @@ ingress,
                 name: "webhook_delivery",
                 task: crate::webhook::start_delivery_worker(shutdown_signal.clone()),
             });
-            let mut rx = self.events.subscribe();
+            let mut rx = crate::webhook::EventIngest::subscribe(&self.events);
             let worker_shutdown = shutdown_signal.clone();
             critical_workers.push(ToriiCriticalWorker {
                 name: "webhook_event_ingest",
@@ -43663,7 +43663,8 @@ ingress,
                             event_result = rx.recv() => event_result,
                         };
                         match event_result {
-                            Ok(event) => {
+                            Ok(None) => continue,
+                            Ok(Some(event)) => {
                                 crate::webhook::enqueue_event_for_matching_webhooks(
                                     &event,
                                     "application/json",
