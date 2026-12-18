@@ -267,7 +267,7 @@ impl PayloadDissemination {
             .shape();
         shape
             .next_interleaved_chunk(index)
-            .unwrap_or(shape.chunk_count())
+            .unwrap_or_else(|| shape.chunk_count())
     }
 
     /// Materialize an indexed original signed row from the single retained funded codeword.

@@ -765,11 +765,11 @@ fn sealed_commitment_checks_before_decode(
                 }
                 _ => TransactionSignatureError::UnsupportedMultisigAuthority,
             };
-            return Err(AcceptTransactionFail::TransactionLimit(
+            Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
                     reason: format!("sealed commitment carrier refuses its authority: {error}"),
                 },
-            ));
+            ))
         }
         Err(error @ iroha_data_model::account::SignerKeyError::MalformedKey) => {
             Err(malformed(&error))

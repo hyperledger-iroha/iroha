@@ -209,8 +209,7 @@ impl PqFinalityPublisherV1 {
         }
 
         let next_keys = self.transitions.get(&height).map(Vec::as_slice);
-        let mut original = None;
-        if self.pending.is_none() {
+        let original = if self.pending.is_none() {
             let candidate = LocalCandidate::read(view, &self.verifier, next_keys)?;
             let challenge = &candidate.challenge;
             let sign = {
@@ -257,8 +256,10 @@ impl PqFinalityPublisherV1 {
                 votes.accept(frame)?;
             }
             self.pending = Some(Round { votes, unpublished });
-            original = Some(candidate.proof);
-        }
+            Some(candidate.proof)
+        } else {
+            None
+        };
         let round = self.pending.as_mut().ok_or(PqSigningErrorV1::Source)?;
         for frame in incoming {
             if round.votes.accept(frame).is_err() {
