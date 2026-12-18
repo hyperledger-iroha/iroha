@@ -81,7 +81,11 @@ streams current rows and undo preimages into private admitted writers. It
 publishes neither map if a key, value or reservation fails. Native restart
 checks the predecessor capacity, exact pending preimage of a newly applied
 penalty and the original certified carriers of terminal rows removed at this
-height. Evidence refunds notify waiters after queue and cache unlock. Semantic proof
+height. A terminal record cannot survive its first mandatory prune. The prune
+plan reserves only the hashes due on the original cut. A carrier with no
+evidence can retire stale acquisitions without waiting for the cache. A stale
+caller cannot discard newer work. Evidence refunds notify waiters after queue
+and cache unlock. Semantic proof
 and nested header decoding and mutable State graphs remain open.
 
 ### Current validation contract (2026-10-12)

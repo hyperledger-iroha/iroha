@@ -26,7 +26,8 @@ class FeeQuoteDeadlineTest {
     private val budget = Duration.ofSeconds(10)
     private var now = 0L
     private val signed = TransportRequest.builder().setMethod("POST").build()
-    private val ok = TransportResponse.builder().setStatusCode(200).build()
+    private val ok = TransportResponse.builder().setStatusCode(200)
+        .setNetworkProvenance(signed.uri, redirected = false).build()
     private val requests = mutableListOf<TransportRequest>()
 
     @AfterEach fun close() {
@@ -186,6 +187,38 @@ class FeeQuoteDeadlineTest {
         assertEquals(200, operation.start().get(3, TimeUnit.SECONDS))
         assertEquals(2, signedCount)
         assertEquals(2, requests.size)
+    }
+
+    @Test fun `a redirected quote cannot supply a price or trigger a new signature`() {
+        for (status in listOf(200, 429)) {
+            val reply = TransportResponse.builder().setStatusCode(status)
+                .setNetworkProvenance(signed.uri, redirected = true).build()
+            val operation = operation(
+                execute = { CompletableFuture.completedFuture(if (requests.size == 1) reply else ok) },
+                consume = { if (it.statusCode == 429) throw ToriiApiException(429, null, "capacity", null, null) },
+            )
+            assertIs<IllegalStateException>(failure(operation))
+            assertEquals(1, requests.size)
+            requests.clear()
+        }
+    }
+
+    @Test fun `capacity at a different URI does not trigger another signed fee request`() {
+        val reply = TransportResponse.builder().setStatusCode(429)
+            .setNetworkProvenance(signed.uri.resolve("/other"), redirected = false).build()
+        val operation = operation(
+            execute = { CompletableFuture.completedFuture(if (requests.size == 1) reply else ok) },
+            consume = { if (it.statusCode == 429) throw ToriiApiException(429, null, "capacity", null, null) },
+        )
+        assertIs<IllegalStateException>(failure(operation))
+        assertEquals(1, requests.size)
+    }
+
+    @Test fun `an explicit rejection cannot be accepted as a successful quote`() {
+        val reply = TransportResponse.builder().setStatusCode(200)
+            .addHeader("X-Iroha-Reject-Code", "queue_full").build()
+        assertIs<IllegalStateException>(failure(operation(execute = { CompletableFuture.completedFuture(reply) })))
+        assertEquals(1, requests.size)
     }
 
     @Test fun `explicit freshness disables retries on capacity responses`() {

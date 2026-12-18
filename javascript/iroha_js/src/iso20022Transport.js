@@ -112,6 +112,7 @@ export function normalizeIsoProfile(value, path) {
 /** One-shot ISO 20022 submission transport shared by the public pacs methods. */
 export async function submitIsoTransport(client, kind, body, options) {
   const response = await client._request("POST", `/v1/iso20022/${kind}`, {
+    paymentResponseLabel: `ISO ${kind} submission`,
     headers: {
       "Content-Type": options.contentType ?? "application/xml",
       Accept: "application/json",
@@ -136,6 +137,7 @@ export async function getIsoStatusTransport(client, messageId, options) {
     "GET",
     `/v1/iso20022/messages/${encodeURIComponent(messageId)}`,
     {
+      paymentResponseLabel: "ISO status response",
       headers: { Accept: "application/json" },
       signal: options.signal,
       retryProfile: options.retryProfile,

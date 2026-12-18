@@ -34,6 +34,7 @@ pub(super) struct SpecContext<'a> {
     /// Facts about reads, one frame per open quantifier.
     facts: Vec<Vec<FormulaId>>,
     depth: usize,
+    assume_outer: bool,
 }
 
 impl<'a> SpecContext<'a> {
@@ -46,7 +47,20 @@ impl<'a> SpecContext<'a> {
             scopes: Vec::new(),
             facts: vec![Vec::new()],
             depth: 0,
+            assume_outer: false,
         }
+    }
+
+    /// Only the outermost universal in a positive assumption can carry
+    /// its own admitted-read facts. Goals and nested binders keep their guards.
+    pub(super) fn assuming(&mut self, expr: &TypedExpr) {
+        self.assume_outer = matches!(
+            expr.kind(),
+            ExprKind::Quantified {
+                universal: true,
+                ..
+            }
+        );
     }
 
     /// Facts about the reads outside every quantifier.
@@ -423,7 +437,21 @@ impl Machine<'_> {
         let facts = cx.facts.pop().unwrap_or_default();
         cx.scopes.pop();
         let body = value?.boolean()?;
-        // Facts about reads hold for every admitted state, so they may be assumed under the binder.
+        // Just as in Machine::clause, admitted reads hold in the state to
+        // which an assumed clause refers. Keep them below the typed binder.
+        // A guard alone would lose them for the intermediate state of two
+        // calls: a later goal generally mentions only the endpoints.
+        let assumed_reads =
+            universal && cx.assume_outer && cx.facts.len() == 1 && !facts.is_empty();
+        self.has_quantified_reads |= assumed_reads;
+        if self.project_reads && assumed_reads {
+            let mut terms = facts;
+            terms.push(body);
+            let admitted = self.arena.and(terms);
+            let domain = self.arena.and(domain);
+            let body = self.arena.implies(domain, admitted);
+            return Ok(Value::Bool(self.arena.forall(bound, body)));
+        }
         domain.extend(facts);
         let domain = self.arena.and(domain);
         Ok(Value::Bool(if universal {
@@ -617,6 +645,37 @@ impl Machine<'_> {
                 }))
             }
             CallTarget::Intrinsic(intrinsic @ (I::UnwrapOr | I::UnwrapErrOr)) => {
+                // SymMap stores zero in the numeric leaf of an absent row.
+                // Under a binder, read that same leaf directly for a literal
+                // zero default. This avoids a presence split at every key
+                // and uses the same representation as a sum of this map.
+                if self.project_reads
+                    && cx.facts.len() > 1
+                    && matches!(intrinsic, I::UnwrapOr)
+                    && matches!(expr.ty, Type::Int | Type::Quantity | Type::Decimal)
+                    && let ExprKind::Call {
+                        target,
+                        args: inner,
+                    }
+                    | ExprKind::NamedCall {
+                        target,
+                        args: inner,
+                        ..
+                    } = args[0].kind()
+                    && matches!(target, CallTarget::Intrinsic(I::StateMapGet))
+                    && let Some(name) = typed_state_handle_name(&inner[0])
+                    && let [leaf] = cx.state().map(&name)?.leaves.as_slice()
+                    && matches!(
+                        args[1].kind(),
+                        ExprKind::IntLiteral(_) | ExprKind::DecimalLiteral { .. }
+                    )
+                    && let Value::Scalar(zero) = builtins::literal(&mut self.arena, &args[1])?
+                    && zero == Poly::zero()
+                {
+                    let mut parts = Vec::new();
+                    self.spec(&inner[1], cx)?.key(&mut self.arena, &mut parts)?;
+                    return Ok(Value::Scalar(self.arena.select(*leaf, parts)));
+                }
                 let value = self.spec(&args[0], cx)?;
                 let fallback = self.spec(&args[1], cx)?;
                 let (cond, payload) = match (value, intrinsic) {

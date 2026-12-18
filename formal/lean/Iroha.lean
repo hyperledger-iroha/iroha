@@ -710,6 +710,7 @@ import Iroha.Isi.Runtime.ParameterNative
 import Iroha.Isi.Runtime.ParameterReach
 import Iroha.Isi.Runtime.Parameters
 import Iroha.Isi.Runtime.ParliamentBootstrap
+import Iroha.Isi.Runtime.ParliamentCandidate
 import Iroha.Isi.Runtime.Retirement
 import Iroha.Isi.Runtime.RetirementHalt
 import Iroha.Isi.Runtime.RetirementReach

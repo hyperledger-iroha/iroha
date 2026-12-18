@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 464,
-  "covered": 464
+  "registered": 465,
+  "covered": 465
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3759,
+  "proved": 3778,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -18245,6 +18245,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for CreateAnonymousParliamentAttemptV1",
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
+    "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn try_new(",
+    "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn require_parliament_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available()",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::fn validate_bindings(",
@@ -18315,6 +18319,45 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Governance.Anonymous.CreateAttempt.initial_capacity",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {r : Iroha.Isi.Governance.Anonymous.Request}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.CreateAttempt.exec env who r seq).run w = Except.ok ((), w') →\n    have a := Iroha.Isi.Governance.Anonymous.newAttempt env r seq w.fam;\n    env.initialFrameBytes a ≤ Iroha.Isi.Governance.Anonymous.Capacity.maxBytes ∧\n      ∃ b, a.reservation = some b ∧ b.room = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.CreateAttempt.retry_inherits",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {r : Iroha.Isi.Governance.Anonymous.Request}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  seq ≠ 0 →\n    (Iroha.Isi.Governance.Anonymous.CreateAttempt.exec env who r seq).run w = Except.ok ((), w') →\n      Iroha.Isi.Governance.Anonymous.RetryBudget env r seq w.fam w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.CreateAttempt.no_redraw_left",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {r : Iroha.Isi.Governance.Anonymous.Request}\n  {seq : Nat} {w : Iroha.World Iroha.Isi.Governance.Anonymous.State} {prior : Iroha.Isi.Governance.Anonymous.Attempt}\n  {current : Iroha.Isi.Governance.Anonymous.Policy},\n  seq ≠ 0 →\n    Iroha.Isi.Governance.Anonymous.previous env w.fam r.content seq = some prior →\n      w.fam.freeze r.pipeline = some current →\n        prior.policy.maxRedraws ≤ prior.redraws ∨ current.maxRedraws ≤ prior.redraws →\n          ∀ (w' : Iroha.World Iroha.Isi.Governance.Anonymous.State),\n            (Iroha.Isi.Governance.Anonymous.CreateAttempt.exec env who r seq).run w ≠ Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Governance.Anonymous.CreateAttempt.starved_counterexample",
      "kind": "property",
      "status": "proved",
@@ -18364,7 +18407,12 @@
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
     "crates/iroha_core/src/state/parliament_runtime.rs::pub(crate) fn consume_direct_parliament_runtime(",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(crate) fn certified_runtime_proposer(",
-    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated("
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated(",
+    "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn try_new(",
+    "crates/iroha_core/src/governance/parliament_anonymous.rs::fn validate_bindings(",
+    "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room("
    ],
    "obligations": [
     {
@@ -18419,6 +18467,32 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.initial_capacity",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {tag : Nat} {small : Bool}\n  {i : Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.Input}\n  {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.exec env who tag small i).run w = Except.ok ((), w') →\n    have a :=\n      Iroha.Isi.Governance.Anonymous.newAttempt env\n        (Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.target w.fam i).fst\n        (Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.target w.fam i).snd w.fam;\n    env.initialFrameBytes a ≤ Iroha.Isi.Governance.Anonymous.Capacity.maxBytes ∧\n      ∃ b, a.reservation = some b ∧ b.room = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.retry_inherits",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {tag : Nat} {small : Bool} {predecessor : Nat}\n  {r : Iroha.Isi.Governance.Anonymous.Request} {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.exec env who tag small\n            (Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.Input.retry predecessor r)).run\n        w =\n      Except.ok ((), w') →\n    Iroha.Isi.Governance.Anonymous.RetryBudget env r\n      (Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.target w.fam\n          (Iroha.Isi.Governance.Anonymous.CreateRuntimeUpgradeAttempt.Input.retry predecessor r)).snd\n      w.fam w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Anon.runtime_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -18446,7 +18520,20 @@
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn register_initial_sortition(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn register_sortition_retry(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn register_generation(",
-    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn record_invitation_response("
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn record_invitation_response(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn redraws_with(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(super) fn exhaustion_sequence(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(super) fn pending_exhaustion(",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room(",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const ATTEMPT_BYTES:",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const BODY_BYTES:",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const BINDING_SEAT_BYTES:",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const PUBLIC_SEAT_BYTES:",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const GENERATION_BYTES:",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const CANDIDATE_BYTES:",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::const INVITATION_BYTES:",
+    "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_CITIZENS_V1:",
+    "crates/iroha_data_model/src/governance/types.rs::pub const MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_V1:"
    ],
    "obligations": [
     {
@@ -18518,6 +18605,45 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {id : Nat}\n  {t : Iroha.Isi.Governance.Anonymous.Transition} {valid : Bool}\n  {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.Submit.exec env who id t valid).run w = Except.ok ((), w') →\n    ∃ a,\n      w.fam.attempts id = some a ∧\n        w'.fam.attempts id = some (Iroha.Isi.Governance.Anonymous.dispatch env w.fam who id a t).snd ∧\n          ∀ (g : Bool × Iroha.Err),\n            g ∈ (Iroha.Isi.Governance.Anonymous.dispatch env w.fam who id a t).fst → g.fst = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.Submit.sortition_capacity",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {id : Nat}\n  {t : Iroha.Isi.Governance.Anonymous.Transition} {valid : Bool}\n  {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  t = Iroha.Isi.Governance.Anonymous.Transition.registerInitialSortition ∨\n      t = Iroha.Isi.Governance.Anonymous.Transition.registerSortitionRetry →\n    (Iroha.Isi.Governance.Anonymous.Submit.exec env who id t valid).run w = Except.ok ((), w') →\n      ∃ a b, w.fam.attempts id = some a ∧ w'.fam.attempts id = some b ∧ Iroha.Isi.Governance.Anonymous.Reserved a b",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.Submit.no_capacity_retry",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {w : Iroha.World Iroha.Isi.Governance.Anonymous.State} {id : Nat} {a : Iroha.Isi.Governance.Anonymous.Attempt}\n  {g : Iroha.Isi.Governance.Anonymous.Generation} {gs : List Iroha.Isi.Governance.Anonymous.Generation}\n  {e : Iroha.Isi.Governance.Anonymous.Election} {es : List Iroha.Isi.Governance.Anonymous.Election} {now : Nat}\n  {budget : Iroha.Isi.Governance.Anonymous.Capacity.Budget},\n  w.fam.attempts id = some a →\n    a.status = Iroha.Isi.Governance.Parliament.Status.active →\n      a.generations = g :: gs →\n        g.status = Iroha.Isi.Governance.Anonymous.GStatus.evidence now →\n          g.elections = e :: es →\n            a.reservation = some budget →\n              a.redraws ≤ Iroha.Isi.Governance.u32Max →\n                budget.room = false →\n                  ∀ (env : Iroha.Isi.Governance.Anonymous.Env) (who : Iroha.AccountId) (valid : Bool)\n                    (w' : Iroha.World Iroha.Isi.Governance.Anonymous.State),\n                    (Iroha.Isi.Governance.Anonymous.Submit.exec env who id\n                            Iroha.Isi.Governance.Anonymous.Transition.registerSortitionRetry valid).run\n                        w ≠\n                      Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.Submit.no_exhausted_retry",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {w : Iroha.World Iroha.Isi.Governance.Anonymous.State} {id : Nat} {a : Iroha.Isi.Governance.Anonymous.Attempt},\n  w.fam.attempts id = some a →\n    a.exhausted = true →\n      ∀ (env : Iroha.Isi.Governance.Anonymous.Env) (who : Iroha.AccountId) (valid : Bool)\n        (w' : Iroha.World Iroha.Isi.Governance.Anonymous.State),\n        (Iroha.Isi.Governance.Anonymous.Submit.exec env who id\n                Iroha.Isi.Governance.Anonymous.Transition.registerSortitionRetry valid).run\n            w ≠\n          Except.ok ((), w')",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -18604,7 +18730,7 @@
      "id": "Iroha.Isi.Witness.Anon.closePhase_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.ClosePhaseEarly.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 500 0 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.rulesBody)] })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.ClosePhaseEarly.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 500 0 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.rulesBody)],\n        proposalBytes := __src.proposalBytes })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -18678,7 +18804,7 @@
      "id": "Iroha.Isi.Witness.Anon.closeQualification_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.CloseQualificationEarly.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := 0,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := __src.bodies })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.CloseQualificationEarly.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := 0,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := __src.bodies, proposalBytes := __src.proposalBytes })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -18752,7 +18878,7 @@
      "id": "Iroha.Isi.Witness.Anon.endorse_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.EndorsePublicFinding.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 12)\n        Iroha.Isi.Witness.Anon.aid 500 42 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.findingBody)] })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.EndorsePublicFinding.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 12)\n        Iroha.Isi.Witness.Anon.aid 500 42 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.findingBody)],\n        proposalBytes := __src.proposalBytes })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -18900,7 +19026,7 @@
      "id": "Iroha.Isi.Witness.Anon.absence_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.RecordAttemptAbsence.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 13)\n        Iroha.Isi.Witness.Anon.aid 500 13 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.findingBody)] })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.RecordAttemptAbsence.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 13)\n        Iroha.Isi.Witness.Anon.aid 500 13 true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early, generations := __src.generations,\n        bodies := [(Iroha.Isi.Governance.Parliament.Body.rules, Iroha.Isi.Witness.Anon.findingBody)],\n        proposalBytes := __src.proposalBytes })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -18974,7 +19100,7 @@
      "id": "Iroha.Isi.Witness.Anon.respond_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.RecordInvitationResponse.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 7001 Iroha.Isi.Governance.Parliament.Body.rules true true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early,\n        generations := [Iroha.Isi.Witness.Anon.drawn], bodies := __src.bodies })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.RecordInvitationResponse.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 7001 Iroha.Isi.Governance.Parliament.Body.rules true true).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early,\n        generations := [Iroha.Isi.Witness.Anon.drawn], bodies := __src.bodies,\n        proposalBytes := __src.proposalBytes })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -19123,7 +19249,7 @@
      "id": "Iroha.Isi.Witness.Anon.retry_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "∀ (b : Iroha.AccountId),\n  (Iroha.Isi.Governance.Anonymous.RegisterSortitionRetry.exec Iroha.Isi.Witness.Anon.env b Iroha.Isi.Witness.Anon.aid\n          true).succeeds\n      (Iroha.Isi.Witness.Anon.mk\n        (have __src := Iroha.Isi.Witness.Anon.a0;\n        { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n          isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n          status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n          createdAt := __src.createdAt, started := __src.started, early := __src.early,\n          generations := [Iroha.Isi.Witness.Anon.failedGen], bodies := __src.bodies })) =\n    true",
+     "title": "∀ (b : Iroha.AccountId),\n  (Iroha.Isi.Governance.Anonymous.RegisterSortitionRetry.exec Iroha.Isi.Witness.Anon.env b Iroha.Isi.Witness.Anon.aid\n          true).succeeds\n      (Iroha.Isi.Witness.Anon.mk\n        (have __src := Iroha.Isi.Witness.Anon.a0;\n        { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n          isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n          status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n          createdAt := __src.createdAt, started := __src.started, early := __src.early,\n          generations := [Iroha.Isi.Witness.Anon.failedGen], bodies := __src.bodies,\n          proposalBytes := __src.proposalBytes })) =\n    true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -19292,7 +19418,7 @@
      "id": "Iroha.Isi.Witness.Anon.credential_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Anonymous.RegisterCredential.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 7002 99).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early,\n        generations := [Iroha.Isi.Witness.Anon.drawn], bodies := __src.bodies })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Anonymous.RegisterCredential.exec Iroha.Isi.Witness.Anon.env (Iroha.Isi.Witness.Anon.m 11)\n        Iroha.Isi.Witness.Anon.aid 7002 99).succeeds\n    (Iroha.Isi.Witness.Anon.mk\n      (have __src := Iroha.Isi.Witness.Anon.a0;\n      { id := __src.id, content := __src.content, sequence := __src.sequence, operator := __src.operator,\n        isRuntime := __src.isRuntime, risk := __src.risk, riskLocked := __src.riskLocked, stage := __src.stage,\n        status := __src.status, policy := __src.policy, redrawsBefore := __src.redrawsBefore,\n        createdAt := __src.createdAt, started := __src.started, early := __src.early,\n        generations := [Iroha.Isi.Witness.Anon.drawn], bodies := __src.bodies,\n        proposalBytes := __src.proposalBytes })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -44076,6 +44202,166 @@
    ]
   },
   {
+   "name": "iroha.runtime.parliament_candidate_activation.schedule.v1",
+   "kind": "Runtime",
+   "model": "Iroha.Isi.Runtime.ChangeSets.Candidate.schedule",
+   "rust": [
+    "crates/iroha_core/src/runtime/parliament_candidate_activation.rs::impl Execute for ScheduleParliamentCandidateActivationV1",
+    "crates/iroha_core/src/runtime/parliament_candidate_activation.rs::pub(super) fn validate_context(",
+    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
+    "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
+    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn admitted_by_boundary(",
+    "crates/iroha_core/src/state/parliament_candidate_testing.rs::pub(crate) fn candidate_grant_path(",
+    "crates/iroha_core/src/state/parliament_candidate_testing.rs::pub(crate) fn arm_direct_parliament_candidate_testing(",
+    "crates/iroha_core/src/state/parliament_candidate_testing.rs::pub(crate) fn consume_parliament_candidate_testing_parameter(",
+    "crates/iroha_core/src/state/parliament_candidate_testing.rs::pub fn validate_genesis_output(",
+    "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs::pub fn verify(",
+    "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs::pub fn validate(",
+    "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs::pub fn signing_bytes(",
+    "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(super) fn draft_parliament_anonymous(",
+    "crates/iroha_core/src/runtime/catalog/service_addition.rs::pub(super) fn draft_service_addition(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn needs_disable_notice(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn notice_for(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.schedule_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks) (who : Iroha.AccountId)\n  (a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent)\n  (w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables),\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Runtime.ChangeSets.Candidate.arm c who a w.fam = some a.plan ∧\n      w.fam.provenanceAllowsEmpty = true ∧\n        c.projects w.fam.host a.plan.changeSet = true ∧\n          Iroha.Isi.Runtime.ChangeSets.validWindow a.plan.changeSet.effective w.fam.window = true ∧\n            a.plan.notice = w.fam.requiredNotice a.plan ∧\n              w' =\n                { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Runtime.ChangeSets.Candidate.recorded w.fam a }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.schedule_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks) (who : Iroha.AccountId)\n  (a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.schedule_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks} {who : Iroha.AccountId}\n  {a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables},\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run w = Except.ok ((), w') →\n    c.soleSigned who a = true ∧\n      Iroha.Isi.Runtime.ChangeSets.Candidate.foundation w.fam = true ∧\n        c.framed a = true ∧\n          Iroha.Isi.Runtime.ChangeSets.Candidate.unanimous c a w.fam.host.roster = true ∧\n            Iroha.Isi.Runtime.ChangeSets.Candidate.matchesDraft c a.plan w.fam = true ∧\n              Iroha.Isi.Runtime.ChangeSets.Candidate.timely a.plan w.fam.host = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.original_and_fresh",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks} {who : Iroha.AccountId}\n  {a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables},\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run w = Except.ok ((), w') →\n    w.fam.host.globalScope = true ∧\n      w.fam.host.taira = false ∧\n        w.fam.qualified = false ∧\n          w.fam.original.grantReceipt = some w.fam.host.network ∧\n            w.fam.original.testing = true ∧\n              w.fam.host.selection = w.fam.original.baseline ∧\n                w.fam.receipt = none ∧ ∀ (i : Nat), w.fam.host.records i = none",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.original_grant",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks} {who : Iroha.AccountId}\n  {a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables} (value : Option Nat),\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run\n        { ledger := w.ledger, authz := w.authz,\n          fam :=\n            have __src := w.fam;\n            { host := __src.host, index := __src.index, covers := ⋯, original := __src.original,\n              qualified := __src.qualified, activationNotice := __src.activationNotice,\n              disableNotice := __src.disableNotice, window := __src.window,\n              provenanceAllowsEmpty := __src.provenanceAllowsEmpty, marker := __src.marker, receipt := __src.receipt,\n              opaqueGrant := value } } =\n      Except.ok ((), w') →\n    ∃ source,\n      w.fam.original.grant = some source ∧\n        source.network = w.fam.host.network ∧\n          source.signedGlobalGenesis = true ∧\n            source.directFrame = true ∧ source.canonical = true ∧ source.uniqueAndVacant = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.ordered_signatures",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks} {who : Iroha.AccountId}\n  {a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables},\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run w = Except.ok ((), w') →\n    a.plan.committee = w.fam.host.roster ∧\n      w.fam.host.roster.length = 4 ∧\n        w.fam.host.roster.Nodup ∧\n          a.signatures.length = 4 ∧\n            ∀ (pair : Nat × Nat), pair ∈ w.fam.host.roster.zip a.signatures → c.verifies pair.fst a.plan pair.snd = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.exact_addition",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks} {who : Iroha.AccountId}\n  {a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables},\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run w = Except.ok ((), w') →\n    a.plan.chain = w.fam.host.chain ∧\n      a.plan.network = w.fam.host.network ∧\n        a.plan.changeSet.network = a.plan.network ∧\n          a.plan.changeSet.root = Iroha.Isi.Runtime.ChangeSets.Root.universal ∧\n            a.plan.changeSet.predecessor = w.fam.host.selection ∧\n              a.plan.changeSet.predecessor ≠ a.plan.changeSet.successor ∧\n                a.plan.changeSet.spartan = false ∧\n                  a.plan.evidence ≠ 0 ∧\n                    c.draft w.fam.host a.plan.changeSet.effective a.plan.evidence = some a.plan.changeSet ∧\n                      0 < w.fam.host.nowMs ∧\n                        w.fam.host.nowMs ≤ a.plan.expiresMs ∧\n                          0 < a.plan.notice.blocks ∧\n                            w.fam.host.height + a.plan.notice.blocks ≤ a.plan.changeSet.effective",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.full_support",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks} {who : Iroha.AccountId}\n  {a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables},\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run w = Except.ok ((), w') →\n    a.plan.notice = w.fam.requiredNotice a.plan ∧\n      Iroha.Isi.Runtime.ChangeSets.validWindow a.plan.changeSet.effective w.fam.window = true ∧\n        w'.fam.host.records a.plan.changeSet.id = some (Iroha.Isi.Runtime.ChangeSets.Candidate.row w.fam a.plan) ∧\n          (Iroha.Isi.Runtime.ChangeSets.Candidate.row w.fam a.plan).window = w.fam.window ∧\n            w'.fam.marker = none ∧ w'.fam.receipt = some a",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.no_other_authority",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks} {who : Iroha.AccountId}\n  {a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables},\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run w = Except.ok ((), w') →\n    w'.fam.original = w.fam.original ∧\n      w'.fam.qualified = false ∧\n        w'.fam.host.selection = w.fam.host.selection ∧\n          w'.fam.host.receipts = w.fam.host.receipts ∧\n            w'.authz = w.authz ∧\n              (∀ (d : Iroha.Isi.Runtime.ChangeSets.Crypto),\n                  Iroha.Isi.Runtime.ChangeSets.activeBootstrap d w'.fam.host = none) ∧\n                ∀ (d : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks) (next : Iroha.AccountId)\n                  (b : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent),\n                  Iroha.Isi.Runtime.ChangeSets.Candidate.arm d next b w'.fam = none",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.RuntimeChangeSet.candidate_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Runtime.ChangeSets.Candidate.schedule Iroha.Isi.Witness.RuntimeChangeSet.candidateChecks { id := 1 }\n        Iroha.Isi.Witness.RuntimeChangeSet.consent).succeeds\n    Iroha.Isi.Witness.RuntimeChangeSet.candidateWorld =\n  true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
    "name": "iroha.runtime.retirement.finalize.v1",
    "kind": "Runtime",
    "model": "Iroha.Isi.Runtime.Obligation.retire",
@@ -44929,6 +45215,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {p : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  (Iroha.Isi.Runtime.Parameters.setCustom e a Iroha.Isi.Runtime.Parameters.operatorId p).run w = Except.ok ((), w') →\n    Iroha.Isi.Runtime.Parameters.initialGenesis w.fam = true ∧\n      w.fam.authenticatedGlobalInput = true ∧\n        w.fam.custom Iroha.Isi.Runtime.Parameters.operatorId = none ∧ ∃ account, e.operatorAccount p = some account",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Parameters.setCustom_fees_preserve_identity",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {p : Nat} {old : Iroha.Isi.Runtime.Parameters.FeePolicy}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  w.fam.noHistory = false →\n    (w.fam.custom Iroha.Isi.Runtime.Parameters.feesId).bind e.fee = some old →\n      (Iroha.Isi.Runtime.Parameters.setCustom e a Iroha.Isi.Runtime.Parameters.feesId p).run w = Except.ok ((), w') →\n        e.fee p = some old",
      "location": null,
      "axioms": [
       "Classical.choice",

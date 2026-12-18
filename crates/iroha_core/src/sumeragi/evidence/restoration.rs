@@ -241,8 +241,11 @@ impl RestorationRead {
             sccp,
         })
     }
+    pub(super) fn belongs_to_generation(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
     fn matches(&self, state: &State, view: &StateView<'_>, generation: u64) -> bool {
-        if self.generation != generation || self.tip != view.native_execution_tip() {
+        if !self.belongs_to_generation(generation) || self.tip != view.native_execution_tip() {
             return false;
         }
         let records = state.world.consensus_evidence.snapshot();
@@ -310,6 +313,7 @@ pub(super) fn validate(state: &State) -> Result<(), EvidenceAdmissionError> {
         return Err(EvidencePreparationError::OriginalHistoryPending.into());
     };
     let view = state.view();
+    cache.retain_generation(state, generation)?;
     if cache
         .restore
         .as_ref()

@@ -1877,6 +1877,7 @@ class HttpClientTransport private constructor(
             "fee sponsor program lookup",
             200,
             exactJsonMediaType = true,
+            requireDirectTransactionRead = true,
         ).thenApply { program ->
             require(program.id == programId) {
                 "fee sponsor program response id does not match the requested program"
@@ -2260,11 +2261,7 @@ class HttpClientTransport private constructor(
             response!!
             val configuredMaxAttempts = options.maxAttempts
             val statusCode = response.statusCode
-            if (statusCode == 200 || statusCode == 404) {
-                check(response.matchesTransactionRequestUri(request.uri)) {
-                    "Pipeline status response must come from the requested URI without redirects"
-                }
-            }
+            response.requireTransactionRead(request.uri, "Pipeline status")
             val body = response.body
             if (statusCode == 404) {
                 val contentType = response.headers["content-type"]?.singleOrNull()
@@ -2671,8 +2668,10 @@ class HttpClientTransport private constructor(
         acceptedStatus: Int? = null,
         responseValidator: ((T, Int) -> T)? = null,
         exactJsonMediaType: Boolean = false,
+        requireDirectTransactionRead: Boolean = false,
     ): CompletableFuture<T> {
         return executeResponse(request, errorContext) { response ->
+            if (requireDirectTransactionRead) response.requireTransactionRead(request.uri, errorContext)
             val maximumResponseBytes = request.maximumResponseBytes
             if (maximumResponseBytes != null && response.body.size.toLong() > maximumResponseBytes) {
                 val error = IllegalArgumentException(
@@ -3889,6 +3888,16 @@ private fun TransportResponse.matchesTransactionRequestUri(requestUri: URI): Boo
     if (redirected) return false
     // OkHttp reports the URL it sent, which omits explicit default ports such as HTTPS :443.
     return finalUri == null || finalUri == requestUri || finalUri == requestUri.toHttpUrlOrNull()?.toUri()
+}
+
+/** Check the destination even on errors. Only a successful read conflicts with a rejection header. */
+internal fun TransportResponse.requireTransactionRead(requestUri: URI, context: String) {
+    check(matchesTransactionRequestUri(requestUri)) {
+        "$context response must come from the requested URI without redirects"
+    }
+    check(statusCode != 200 || !headers.containsKey("x-iroha-reject-code")) {
+        "$context successful response carried x-iroha-reject-code"
+    }
 }
 
 /** Classify the reply to a single signed dispatch before publishing an admission outcome. */

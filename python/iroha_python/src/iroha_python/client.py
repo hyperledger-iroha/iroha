@@ -91,6 +91,7 @@ from iroha_torii_client.client import (
     VpnSession,
     VpnSessionCreateRequest,
     _read_bounded_response_body,
+    _read_header_value,
     _validate_explorer_account_qr,
     build_canonical_request_headers,
     canonical_network_request_signature_message,
@@ -16195,6 +16196,9 @@ class ToriiClient(
                     "transaction status absence must match the requested hash and scope"
                 )
             return None
+        if _read_header_value(response.headers, "x-iroha-reject-code") is not None:
+            response.close()
+            raise RuntimeError("transaction status HTTP 200 must not include x-iroha-reject-code")
         payload = self._bounded_strict_json_object_response(
             response, _PIPELINE_STATUS_MAX_BYTES, "transaction status response",
             check_deadline=remaining,

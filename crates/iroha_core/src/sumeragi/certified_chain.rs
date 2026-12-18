@@ -123,7 +123,7 @@ pub(crate) use retained_query_authority::{
 };
 mod query_reader;
 pub(crate) use query_reader::{
-    QueryCertifiedChain, native_finality_authority_bytes, native_finality_source_control_bytes,
+    QueryCertifiedChain, native_finality_metadata_bytes, native_finality_source_control_bytes,
 };
 mod current_cut;
 mod portable_resume;

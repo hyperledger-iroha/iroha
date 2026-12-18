@@ -3,6 +3,11 @@
 //! needed for this call cross stdin. A resumed spender gets no previous note keys,
 //! openings, paths, input secrets or dummy. The prover reopens the encrypted store.
 use super::*;
+
+#[path = "pool_reuse/overlap.rs"]
+mod overlap;
+#[path = "pool_reuse/paired.rs"]
+mod paired;
 use iroha_data_model::{
     nexus::{
         PrivateSettlementContextRequestV1, PrivateSettlementPoolKeyV1, PrivateSettlementReceiptV1,
@@ -23,7 +28,12 @@ enum Payment {
     Advance,
     Reuse,
     AdvanceAgain,
+    Drain,
     Restored,
+}
+
+fn reimbursement(ordinal: usize) -> u128 {
+    if ordinal == 0 { 5 } else { 0 }
 }
 
 impl Payment {
@@ -34,6 +44,7 @@ impl Payment {
             Self::Advance => Some((0, 1)),
             Self::Reuse => Some((0, 0)),
             Self::AdvanceAgain => Some((2, 1)),
+            Self::Drain => Some((3, 1)),
             Self::Restored => Some((2, 0)),
         }
     }
@@ -55,6 +66,13 @@ impl Payment {
                 data.recipient = signing_key(0xc1 + i as u8);
                 data.amount = 1;
             }
+            Self::Drain => {
+                // Spend the remaining change from AdvanceAgain. This payment
+                // and Restored both authorize at the same post-backup cut.
+                data.payer = data.recipient;
+                data.recipient = signing_key(0xe1 + i as u8);
+                data.amount = self.input_value(i) - reimbursement(i);
+            }
             Self::Restored => {
                 data.recipient = signing_key(0xd1 + i as u8);
                 data.amount = 15;
@@ -63,13 +81,26 @@ impl Payment {
         data
     }
 
+    fn input_value(self, i: usize) -> u128 {
+        let received = default_private_settlement_leg_data(i).amount;
+        let reuse_change = received - 25 - reimbursement(i);
+        match self {
+            Self::Advance => 7,
+            Self::Reuse => received,
+            Self::AdvanceAgain => reuse_change,
+            Self::Drain => reuse_change - 1 - reimbursement(i),
+            Self::Restored => 25,
+            Self::Fund => unreachable!("funding has no received input"),
+        }
+    }
+
     fn terms(self, i: usize, asset: AssetDefinitionId) -> PrivateSettlementBusinessTerms {
         let data = self.data(i);
         PrivateSettlementBusinessTerms {
             payer: AccountId::new(data.payer.public_key().clone()),
             recipient: AccountId::new(data.recipient.public_key().clone()),
             amount: data.amount,
-            reimbursement: if i == 0 { 5 } else { 0 },
+            reimbursement: reimbursement(i),
             asset,
             memo: data.memo,
         }
@@ -124,6 +155,29 @@ enum Action {
     Reopen,
 }
 
+impl Action {
+    // Each child receives only the exact public prefix for its role. Only the
+    // last two calls in the disjoint case can carry the sixth receipt.
+    fn accepts_history(self, concurrent: bool, receipts: usize) -> bool {
+        use Payment::*;
+        let last = if concurrent { 6 } else { 5 };
+        let expected = match self {
+            Self::Receive => return matches!(receipts, 1 | 3) || receipts == last,
+            Self::Pay(Fund) => 0,
+            Self::Sponsor | Self::Reopen | Self::Reconcile(Fund) | Self::Pay(Advance) => 1,
+            Self::Pay(Reuse) if concurrent => 1,
+            Self::Reconcile(Advance) | Self::Pay(Reuse) => 2,
+            Self::RejectRollback | Self::Reconcile(Reuse) | Self::Pay(AdvanceAgain) => 3,
+            Self::Reconcile(AdvanceAgain) | Self::Pay(Restored) => 4,
+            Self::Pay(Drain) if concurrent => 4,
+            Self::Reconcile(Drain) if concurrent => 5,
+            Self::Pay(Drain) | Self::Reconcile(Drain) => return false,
+            Self::Reconcile(Restored) => last,
+        };
+        receipts == expected
+    }
+}
+
 #[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "integration_tests::private_onecall::WalletActionInput")]
 struct Input {
@@ -137,6 +191,7 @@ struct Input {
     deadline_unix_ms: u64,
     wallet_key: [u8; 32],
     action: Action,
+    concurrent: bool,
     funding: Vec<[PrivacyCommitmentV1; 2]>,
     history: Vec<PrivateSettlementReceiptV1>,
     keys: Vec<Keys>,
@@ -208,7 +263,9 @@ fn execute(input: &Input, phase: &mut &'static str) -> Result<()> {
             && input.funding.len() == legs
             && input.destinations.len() == if stages { legs } else { 0 }
             && input.keys.len() == if stages || receives { legs } else { 0 }
-            && input.history.len() <= 5
+            && input
+                .action
+                .accepts_history(input.concurrent, input.history.len())
             && input
                 .history
                 .iter()
@@ -287,6 +344,17 @@ fn execute(input: &Input, phase: &mut &'static str) -> Result<()> {
             }
         };
         ensure!(start <= input.history.len());
+        if input.action == Action::Pay(Payment::Restored) {
+            ensure!(
+                start == 3
+                    && input.history.len() == 4
+                    && previous
+                        .as_ref()
+                        .is_some_and(|p| p.height == input.history[2].finalized_height)
+                    && height == input.history[3].finalized_height,
+                "restore must advance from the closed backup before authorization"
+            );
+        }
         let original = &input.original_openings[i];
         let opening = || PrivateSettlementRestrictedOpening {
             governance: original.governance.clone(),
@@ -310,7 +378,7 @@ fn execute(input: &Input, phase: &mut &'static str) -> Result<()> {
             )
         };
         if input.action == Action::RejectRollback {
-            ensure!(start == 1 && input.history.len() >= 3);
+            ensure!(start == 1 && input.history.len() == 3);
             ensure!(matches!(
                 reject(source(0, 0)),
                 Err(PrivateSettlementWalletStorageError::IncompleteHistory)
@@ -343,7 +411,10 @@ fn execute(input: &Input, phase: &mut &'static str) -> Result<()> {
         match input.action {
             Action::Receive | Action::Reopen => ensure!(cursor.spendable == 1),
             Action::Reconcile(payment) => {
-                ensure!(cursor.spendable == usize::from(payment != Payment::Advance));
+                ensure!(
+                    cursor.spendable
+                        == usize::from(!matches!(payment, Payment::Advance | Payment::Drain))
+                );
             }
             Action::Sponsor => {
                 ensure!(cursor.spendable == usize::from(i == 0));
@@ -386,15 +457,7 @@ fn execute(input: &Input, phase: &mut &'static str) -> Result<()> {
                                     && inputs[0].commitment == commitment
                             );
                             ensure!(!inputs[1].active && inputs[1].value == 0);
-                            let expected = match payment {
-                                Payment::Advance => 7,
-                                Payment::Reuse => Payment::Fund.data(i).amount,
-                                Payment::AdvanceAgain => {
-                                    Payment::Fund.data(i).amount - 25 - terms.reimbursement
-                                }
-                                Payment::Restored => Payment::Reuse.data(i).amount,
-                                Payment::Fund => unreachable!(),
-                            };
+                            let expected = payment.input_value(i);
                             ensure!(inputs[0].value == expected);
                             let signed = wallet_input::sign_wallet_leg(
                                 intent,
@@ -642,6 +705,13 @@ fn pool_reuse_requires_every_validator_at_the_selected_height() {
     assert!(require_reuse_cut(&peers, 7).is_err());
 }
 
+struct Staged {
+    manifest: AtomicPrivateSettlementV1,
+    terms: Vec<PrivateSettlementBusinessTerms>,
+    recipient: Vec<Keys>,
+    sponsor: Vec<Keys>,
+}
+
 struct Journey<'a> {
     network: &'a Network,
     runtime: &'a tokio::runtime::Runtime,
@@ -650,6 +720,7 @@ struct Journey<'a> {
     committees: Vec<CommitteeEndpoints>,
     funded_height: u64,
     expiry: u64,
+    concurrent: bool,
     funding: Vec<[PrivacyCommitmentV1; 2]>,
     history: Vec<PrivateSettlementReceiptV1>,
     pids: BTreeSet<u32>,
@@ -675,7 +746,7 @@ impl Journey<'_> {
                 .ok_or_else(|| eyre!("durable pool cursor absent"))?;
             let expected = match action {
                 Action::Sponsor => usize::from(i == 0),
-                Action::Reconcile(Payment::Advance) | Action::RejectRollback => 0,
+                Action::Reconcile(Payment::Advance | Payment::Drain) | Action::RejectRollback => 0,
                 _ => 1,
             };
             ensure!(
@@ -695,6 +766,7 @@ impl Journey<'_> {
             Action::Reconcile(Payment::Advance) => "change",
             Action::Reconcile(Payment::Reuse) => "received",
             Action::Reconcile(Payment::AdvanceAgain) => "change_again",
+            Action::Reconcile(Payment::Drain) => "drain",
             Action::Reconcile(Payment::Restored) => "restored",
             Action::Sponsor => "reimbursement_and_cover",
             Action::Receive => "received_scan",
@@ -731,7 +803,15 @@ impl Journey<'_> {
         let manifest = proof_manifest(
             self.network.network_id(),
             height,
-            self.expiry,
+            // The intent has no nonce. Give disjoint same-cut business
+            // authorizations distinct signed expiries inside the policy.
+            if self.concurrent && matches!(action, Action::Pay(Payment::Advance | Payment::Drain)) {
+                self.expiry
+                    .checked_sub(1)
+                    .ok_or_else(|| eyre!("invalid expiry"))?
+            } else {
+                self.expiry
+            },
             &self.governed,
         )?;
         let original_genesis = self.network.genesis().0.encode_wire()?;
@@ -750,6 +830,7 @@ impl Journey<'_> {
             deadline_unix_ms: self.deadline_ms,
             wallet_key: *store.key,
             action,
+            concurrent: self.concurrent,
             funding: self.funding.clone(),
             history: self.history.clone(),
             keys,
@@ -778,7 +859,7 @@ impl Journey<'_> {
         Ok(manifest)
     }
 
-    fn pay(&mut self, store: &Store, payment: Payment) -> Result<(Vec<Keys>, Vec<Keys>)> {
+    fn stage(&mut self, store: &Store, payment: Payment) -> Result<Staged> {
         let mut recipient = Vec::new();
         let mut change = Vec::new();
         let mut sponsor = Vec::new();
@@ -803,10 +884,20 @@ impl Journey<'_> {
             .enumerate()
             .map(|(i, leg)| payment.terms(i, leg.governance.body.asset_definition_id.clone()))
             .collect();
-        let before = wait_for_converged_fault_state_snapshot(self.network, "reuse-before")?;
-        require_reuse_cut(&before.validators, manifest.authority_context_height)?;
-        let started = Instant::now();
-        let deadline = step_deadline(started, self.deadline.saturating_duration_since(started))?;
+        Ok(Staged {
+            manifest,
+            terms,
+            recipient,
+            sponsor,
+        })
+    }
+
+    fn owner(
+        &self,
+        store: &Store,
+        staged: &Staged,
+        deadline: Instant,
+    ) -> Result<(Client, benchmark_one_call::Case)> {
         // Each proof owner runs on a new runtime. Don't inherit idle committee
         // connections from a dropped runtime or share the peer's status pool.
         // Keep the endpoint, signer, peer policy and original deadline fixed.
@@ -828,13 +919,24 @@ impl Journey<'_> {
             self.network,
             &client,
             &self.committees,
-            &manifest,
+            &staged.manifest,
             None,
             store.reopen()?,
-            terms,
+            staged.terms.clone(),
             tempfile::tempdir_in(self.network.env_dir())?,
         )?
         .require_same_promotion_height();
+        Ok((client, proof_owner))
+    }
+
+    fn pay(&mut self, store: &Store, payment: Payment) -> Result<(Vec<Keys>, Vec<Keys>)> {
+        let staged = self.stage(store, payment)?;
+        let manifest = &staged.manifest;
+        let before = wait_for_converged_fault_state_snapshot(self.network, "reuse-before")?;
+        require_reuse_cut(&before.validators, manifest.authority_context_height)?;
+        let started = Instant::now();
+        let deadline = step_deadline(started, self.deadline.saturating_duration_since(started))?;
+        let (client, proof_owner) = self.owner(store, &staged, deadline)?;
         let applied = proof_owner.measure(
             self.network,
             &client,
@@ -860,9 +962,26 @@ impl Journey<'_> {
             &sponsor_nexus_fee_balance(self.sponsor)?,
             "reuse Finalize",
         )?;
-        for (i, leg) in applied.receipt.legs.iter().enumerate() {
-            // This serial journey always prepares against the latest cut.
-            ensure!(leg.delta.anchor_epoch == 1 + u64::try_from(self.history.len())?);
+        let anchor = 1 + u64::try_from(self.history.len())?;
+        let height = self.reconcile(store, payment, &applied.receipt, anchor)?;
+        println!(
+            "APS_N16_FINALIZED_V1 height={height} validators={} proof_bytes={} exactly_once=true",
+            after.validators.len(),
+            applied.proof_bytes,
+        );
+        Ok((staged.recipient, staged.sponsor))
+    }
+
+    fn reconcile(
+        &mut self,
+        store: &Store,
+        payment: Payment,
+        receipt: &PrivateSettlementReceiptV1,
+        anchor: u64,
+    ) -> Result<u64> {
+        ensure!(receipt.legs.len() == PARTICIPANT_COUNT);
+        for (i, leg) in receipt.legs.iter().enumerate() {
+            ensure!(leg.delta.anchor_epoch == anchor);
             ensure!(!self.history.iter().any(|r| {
                 r.legs[i]
                     .delta
@@ -871,23 +990,22 @@ impl Journey<'_> {
                     .any(|nullifier| leg.delta.nullifiers.contains(nullifier))
             }));
         }
-        let height = applied.receipt.finalized_height;
-        self.history.push(applied.receipt);
+        let height = receipt.finalized_height;
+        self.history.push(receipt.clone());
         // Reopen in a fresh process and authenticate where the outputs
         // entered the tree after the original Finalize.
         let scanned = self.invoke(store, Action::Reconcile(payment), vec![], vec![])?;
         ensure!(scanned.authority_context_height == height);
-        println!(
-            "APS_N16_FINALIZED_V1 height={height} validators={} proof_bytes={} exactly_once=true",
-            after.validators.len(),
-            applied.proof_bytes,
-        );
-        Ok((recipient, sponsor))
+        Ok(height)
     }
 }
 
-pub(in super::super) fn run() -> Result<()> {
-    let context = "atomic_private_settlement_n3_wallet_pool_reuse";
+pub(in super::super) fn run(concurrent: bool) -> Result<()> {
+    let context = if concurrent {
+        "atomic_private_settlement_n3_disjoint_wallet_recovery"
+    } else {
+        "atomic_private_settlement_n3_wallet_pool_reuse"
+    };
     let shape = TopologyShape::new(PARTICIPANT_COUNT);
     shape.validate()?;
     let builder = n3_smoke_builder(shape).with_base_seed(format!(
@@ -951,6 +1069,7 @@ pub(in super::super) fn run() -> Result<()> {
             committees,
             funded_height,
             expiry,
+            concurrent,
             funding,
             history: Vec::new(),
             pids: BTreeSet::new(),
@@ -973,9 +1092,12 @@ pub(in super::super) fn run() -> Result<()> {
         journey.invoke(&reimbursement, Action::Sponsor, sponsor_keys, vec![])?;
         let stale = b.copy_to(directory.path().join("stale-backup"))?;
         journey.invoke(&b, Action::Reopen, vec![], vec![])?;
-        // A's positive change advances all three pools before B signs its spend.
-        journey.pay(&a, Payment::Advance)?;
-        let (received, _) = journey.pay(&b, Payment::Reuse)?;
+        let received = if concurrent {
+            journey.pair(&a, Payment::Advance, &b, Payment::Reuse)?
+        } else {
+            journey.pay(&a, Payment::Advance)?;
+            journey.pay(&b, Payment::Reuse)?.0
+        };
         journey.invoke(&a, Action::Receive, received, vec![])?;
         let backup = a.copy_to(directory.path().join("backup"))?;
         journey.invoke(&stale, Action::RejectRollback, vec![], vec![])?;
@@ -983,12 +1105,17 @@ pub(in super::super) fn run() -> Result<()> {
         // Restore the older encrypted envelope into an empty directory. Its cursor
         // must catch up using the fourth receipt before the final authorization.
         let restored = backup.copy_to(directory.path().join("restored"))?;
-        let (received, _) = journey.pay(&restored, Payment::Restored)?;
+        let received = if concurrent {
+            journey.pair(&b, Payment::Drain, &restored, Payment::Restored)?
+        } else {
+            journey.pay(&restored, Payment::Restored)?.0
+        };
         // A new recipient starts at the sorted activation commitments and verifies
         // the complete history, including the restored wallet's final transaction.
         let destination = Store::new(directory.path().join("destination"));
         journey.invoke(&destination, Action::Receive, received, vec![])?;
-        ensure!(journey.history.len() == 5 && journey.pids.len() == 16);
+        let (payments, processes) = if concurrent { (6, 18) } else { (5, 16) };
+        ensure!(journey.history.len() == payments && journey.pids.len() == processes);
         ensure!(Instant::now() < journey.deadline);
         Ok(())
     })();
@@ -1108,4 +1235,42 @@ fn pool_reuse_authorizations_bind_distinct_roles_and_conserve_inputs() -> Result
         );
     }
     Ok(())
+}
+
+#[test]
+fn pool_reuse_history_binds_each_payment_to_its_exact_public_prefix() {
+    use Payment::*;
+    for concurrent in [false, true] {
+        let last = if concurrent { 6 } else { 5 };
+        for length in 0..=7 {
+            for (payment, staged, reconciled) in [
+                (Fund, 0, 1),
+                (Advance, 1, 2),
+                (Reuse, if concurrent { 1 } else { 2 }, 3),
+                (AdvanceAgain, 3, 4),
+                (Restored, 4, last),
+            ] {
+                assert_eq!(
+                    Action::Pay(payment).accepts_history(concurrent, length),
+                    length == staged
+                );
+                assert_eq!(
+                    Action::Reconcile(payment).accepts_history(concurrent, length),
+                    length == reconciled
+                );
+            }
+            assert_eq!(
+                Action::Receive.accepts_history(concurrent, length),
+                [1, 3, last].contains(&length)
+            );
+            assert_eq!(
+                Action::Pay(Drain).accepts_history(concurrent, length),
+                concurrent && length == 4
+            );
+            assert_eq!(
+                Action::Reconcile(Drain).accepts_history(concurrent, length),
+                concurrent && length == 5
+            );
+        }
+    }
 }

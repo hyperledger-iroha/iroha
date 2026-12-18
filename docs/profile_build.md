@@ -62,6 +62,14 @@ across unchanged commands. Discovery probes and compiled artifacts are counted
 separately. Keep `CARGO_CACHE_RUSTC_INFO` and Cargo configuration identical
 across comparisons.
 
+Both local modes check the selected manifest against the source inventory
+and enforce target ownership. This includes Cargo's `-m PATH`, `-m=PATH`,
+`-mPATH` and clustered forms such as `-qmPATH`. The isolated profiler maps
+the selected manifest into its private snapshot and owns both the artifact
+and intermediate build directories. Specify one manifest at most. If the
+manifest is a symlink, Cargo still finds sources relative to the directory
+containing the link. The profiler preserves that directory.
+
 Local reports have the separate
 `iroha-local-build-diagnostic-v1` schema and do not establish release resource or
 authenticated artifact qualification. The wrapper's `CARGO_FAST_TIMINGS=1`
@@ -103,6 +111,13 @@ On macOS, select Xcode's actual Git binary on PATH (locate it with
 `xcrun --find git`). The `/usr/bin/git` system launcher may be terminated by
 macOS when copied for private execution. The selected Git path and bytes must
 match between baseline and candidate.
+
+The macOS system shell can clear Cargo's dynamic loader paths. When the
+fallback path is empty, the measurement helper supplies the pinned Rust
+toolchain's library directory to the compiler child if it contains
+`libLLVM.dylib`. This lets `rust-objcopy` apply the requested stripping
+options. Check the compiler diagnostics as well as the exit code. A failed
+strip can leave a runnable executable and only a warning.
 
 Before measuring, the profiler creates an inode-independent source snapshot
 from Git's tracked and non-ignored untracked path list. This preserves dirty

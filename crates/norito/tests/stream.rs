@@ -72,22 +72,34 @@ fn stream_large_payload_zstd() {
     assert_eq!(data, decoded);
 }
 
-#[cfg(feature = "compression")]
 #[test]
-fn stream_vector_requires_one_zstd_member_of_exact_length() {
+fn complete_input_requires_eof_while_collection_reads_stop_at_one_frame() {
     use std::io::Read as _;
 
     let data = vec![7_u8, 8, 9];
-    let frame = stream_frames(&data).last().unwrap();
-    // The next frame is available immediately, without EOF between frames.
-    let mut reader = frame.as_slice().chain(frame.as_slice());
-    for _ in 0..2 {
-        assert_eq!(
-            stream_vec_collect_from_reader::<_, u8>(&mut reader).unwrap(),
-            data
-        );
-    }
+    for frame in stream_frames(&data) {
+        let joined = [frame.as_slice(), frame.as_slice()].concat();
+        assert!(matches!(
+            deserialize_stream::<_, Vec<u8>>(joined.as_slice()),
+            Err(Error::LengthMismatch)
+        ));
 
+        // Deliver the next frame in a separate read, without an intervening EOF.
+        let mut reader = frame.as_slice().chain(frame.as_slice());
+        for _ in 0..2 {
+            assert_eq!(
+                stream_vec_collect_from_reader::<_, u8>(&mut reader).unwrap(),
+                data
+            );
+        }
+    }
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn stream_vector_requires_one_zstd_member_of_exact_length() {
+    let data = vec![7_u8, 8, 9];
+    let frame = stream_frames(&data).last().unwrap();
     // Keep the original length and CRC for both malformed bodies.
     let (header, member) = frame.split_at(Header::SIZE);
     let mut payload = zstd::decode_all(member).unwrap();

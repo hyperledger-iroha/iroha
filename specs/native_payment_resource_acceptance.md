@@ -68,13 +68,24 @@ resultless payload, equal certified decision contexts, and existing local RS16 l
 showing original signed row custody/reconstruction before application. These logs are
 source-bound process observations, not remote Byzantine transport proofs.
 
+The native verifier prepays the deep storage that can survive a decoding stage.
+It covers signed genesis, two result schedules, two three-slot prefixes and
+two verifier authorities. Each result schedule can retain five committees,
+including the boundary successor and preparation, and two bounded bond quantities.
+Genesis and the projected schedules check actual committee and proof vector
+capacities before retention. The original result, transaction and inherited
+Norito limits still apply to every decode. The smaller 33,312,848-byte graph
+budget must refuse both maximum outcomes while serving ordinary intervals.
+
 After all peers stop, the existing read-only Kura owner loads both original canonical
 frames. A fresh independent verifier rechecks their certificates, original transaction
 identities, decision contexts and opposite execution outcomes. It compares the
 decoded header of each stored frame with the independently authenticated live
 header. The RS16 check compares the signed payload length with the exact
 resultless length already measured on that verified block. All four processes then
-restart from the same stores. Each restarted validator must sign a fresh
+restart from the same stores. All public payment restart cases require each
+stopped validator's retained signed genesis and reuse its original configuration.
+Each restarted validator must sign a fresh
 challenge over its current tip. The fixture verifies that decision against
 the validator's previously authenticated prefix and checks the exact signed
 payment and fee again. New SDK/journal/inbox instances recover the original
@@ -91,7 +102,9 @@ a fresh isolated Strict copy from the original genesis. It checks the entire
 receipt and allowance inventories, the exact original carrier, 250,000
 remaining units, account balances and both supplies. The pre- and post-restart
 checks bind to the same H3 decision and receipt authenticated on every peer.
-Both replays share the original 120-second deadline.
+Submission and SDK recovery each finish and release their call frames before
+the corresponding Strict replay starts. The replay returns before the fixture
+opens the resulting State view. Both replays share the original 120-second deadline.
 
 Successful `native_payment_audit` lines distinguish signed World reads
 (`source=world`) from the maximum case (`source=finality_cold_replay`).
@@ -111,6 +124,15 @@ compares its only receipt with the authenticated SDK receipt. Both it and
 the maximum case finish parsing configuration before constructing World,
 then release construction temporaries before replaying signed genesis.
 These checks use the default test stack.
+
+In the controller-rotation case the recipient has permission to replace the
+original payer's controller. The recipient spends its one fee unit for the
+replacement at height two. The SDK refuses the old payer's request under the
+new key. A separately authorized payment moves 250,000 units at height three.
+Each validator must authenticate both executions, the two distinct fee payers,
+the absence of both balances under the old identity and the new owner's only
+receipt and allowance. The bank reopens its inbox after restart and refuses
+a second credit.
 
 A connection failure or timeout during a snapshot read permits one fresh challenge
 to that same validator within the original 60-second read deadline. The

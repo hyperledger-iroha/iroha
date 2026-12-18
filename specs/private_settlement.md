@@ -333,6 +333,14 @@ must catch up before staging a received output. Software storage alone cannot
 detect simultaneous rollback of the wallet and its external finality source
 or reconstruct a local reservation never backed up or observed on chain.
 
+The [N=3 disjoint recovery test](../integration_tests/README.md) exercises two
+wallets whose original proofs name the same three pool anchors. The spending
+wallet that registers first finalizes second. Its receipt therefore appends
+after the other wallet's change payment, even though both proofs name the
+earlier frontier. Each wallet replays receipts in finalization order. The
+test requires the first registration to survive the intervening append
+unchanged and checks the same sequence after restoring an older wallet.
+
 `prepare_atomic_private_settlement_funding_note_v1` derives a positive funding
 commitment before a bundle exists. The release harness funds each pool with
 that input and an unspent reserve note, waits for state-resolved Applied

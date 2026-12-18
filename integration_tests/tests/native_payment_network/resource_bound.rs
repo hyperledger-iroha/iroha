@@ -99,16 +99,24 @@ fn request(
     // all signed settlement terms, contribute to intent_hash, and return in the
     // verified receipt; their aggregate exercises the complete transaction limit.
     let chunk_capacity = iroha_primitives::json::MAX_JSON_BYTES - 2; // JSON string quotes.
-    let mut remaining = text_bytes;
-    let mut index = 0;
-    while remaining != 0 {
-        let length = remaining.min(chunk_capacity);
+    let full_chunks = text_bytes / chunk_capacity;
+    if full_chunks != 0 {
+        // Share immutable authoring text only. Each ordered field still contributes
+        // all its bytes to the signature, transport, decoder and receipt.
+        let value = Json::try_new("r".repeat(chunk_capacity))?;
+        for index in 0..full_chunks {
+            metadata.insert(
+                format!("reconciliation_text_{index:02}").parse()?,
+                value.clone(),
+            );
+        }
+    }
+    let tail = text_bytes % chunk_capacity;
+    if tail != 0 {
         metadata.insert(
-            format!("reconciliation_text_{index:02}").parse()?,
-            Json::try_new("r".repeat(length))?,
+            format!("reconciliation_text_{full_chunks:02}").parse()?,
+            Json::try_new("r".repeat(tail))?,
         );
-        remaining -= length;
-        index += 1;
     }
     NativePaymentRequest::new(
         SettleAtomic::new(
@@ -205,6 +213,32 @@ fn require_fixed_parameters(parameters: &Parameters) -> Result<()> {
             == SIGNED_FRAME_CAP as u64
     );
     ensure!(SIGNED_FRAME_CAP + 65_536 <= BLOCK_PAYLOAD_CAP);
+    Ok(())
+}
+
+#[test]
+fn native_payment_metadata_preserves_full_chunks_and_exact_tail() -> Result<()> {
+    let payer = AccountId::new(key(0x76).public_key().clone());
+    let recipient = AccountId::new(key(0x77).public_key().clone());
+    let network = builder(&payer, &recipient).build();
+    let chunk = iroha_primitives::json::MAX_JSON_BYTES - 2;
+    for size in [0, 1, 2 * chunk, 2 * chunk + 1] {
+        let request = request(
+            network.network_id(),
+            &payer,
+            &recipient,
+            "metadata-chunks",
+            250_000,
+            size,
+        )?;
+        let metadata = &request.intent().metadata;
+        assert_eq!(metadata.iter().count(), size.div_ceil(chunk));
+        for (index, (name, value)) in metadata.iter().enumerate() {
+            assert_eq!(name.to_string(), format!("reconciliation_text_{index:02}"));
+            let expected = (size - index * chunk).min(chunk);
+            assert_eq!(value.get(), &format!("\"{}\"", "r".repeat(expected)));
+        }
+    }
     Ok(())
 }
 
@@ -450,6 +484,321 @@ fn check_balances(
     Ok(())
 }
 
+// Keep the large submission and recovery futures out of the Strict replay
+// call stack. Retain only the evidence needed to check the same two carriers.
+struct MaximumPayments {
+    wire: Vec<u8>,
+    selected: SignedGenesisPinsV1,
+    original_pids: Vec<u32>,
+    histories: Vec<SumeragiFinalityVerifier>,
+    options: NativePaymentRunOptions,
+    rejected: NativePaymentRequest,
+    identity: iroha::workflow::TransactionIdentityV1,
+    request: NativePaymentRequest,
+    success_hash: HashOf<SignedTransaction>,
+    success_context: iroha_crypto::Hash,
+    receipt_hash: HashOf<iroha_data_model::isi::SettlementReceipt>,
+    customer: Name,
+    destination: AssetId,
+}
+
+#[inline(never)]
+fn submit_maximum_payments(
+    network: &Network,
+    rt: &tokio::runtime::Runtime,
+    payer: &AccountId,
+    recipient: &AccountId,
+    deadline: Instant,
+) -> Result<MaximumPayments> {
+    ensure!(network.validators().len() == 4);
+    let (wire, selected) = pins(network)?;
+    let gateway = network.validators()[0]
+        .client_for(payer, key(0x76).private_key().clone())
+        .with_request_deadline(deadline)?;
+    require_fixed_parameters(&gateway.client().get_parameters()?)?;
+    ensure!(bounded(rt, deadline, gateway.client().status().get())??.blocks == 1);
+    let original_pids = transport::processes(network, rt, deadline)?;
+    ensure!(
+        original_pids
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == 4
+    );
+    let (_, over) = sized_request(
+        gateway.account_client(),
+        network.network_id(),
+        payer,
+        recipient,
+        "maximum-overrun",
+        250_000,
+        SIGNED_FRAME_CAP + 1,
+    )?;
+    // sized_request already verified the exact signed frame and signature.
+    // Exercise all four ingress paths with the very same V1 bytes.
+    let over_wire = over.encode_wire_v1()?;
+    drop(over);
+    for peer in network.validators() {
+        bounded(
+            rt,
+            deadline,
+            refuse_one_over_http(peer, &over_wire, deadline),
+        )??;
+    }
+    drop(over_wire);
+    for peer in network.validators() {
+        ensure!(bounded(rt, deadline, peer.status())??.blocks == 1);
+    }
+    check_balances(network, payer, recipient, 0, 0, deadline)?;
+    let stores = network.env_dir().join("maximum-payment-workflows");
+    let options = NativePaymentRunOptions {
+        workflow: WorkflowRunOptions {
+            observation_timeout: CASE_TIMEOUT,
+            poll_interval: Duration::from_millis(200),
+            retry_rejected_step: false,
+            ..WorkflowRunOptions::default()
+        },
+        ..NativePaymentRunOptions::default()
+    };
+    let (rejected, _) = sized_request(
+        gateway.account_client(),
+        network.network_id(),
+        payer,
+        recipient,
+        "maximum-rejected",
+        1_000_001,
+        SIGNED_FRAME_CAP,
+    )?;
+    let rejected_operation = gateway.account_client().native_payment(
+        rejected.clone(),
+        Arc::new(FileWorkflowStorage::open_or_create(
+            stores.join("rejected"),
+        )?),
+        payment_finality(stores.join("rejected-finality"))?,
+        verifier(&wire, &selected)?,
+    )?;
+    let failed = bounded(
+        rt,
+        deadline,
+        rejected_payment::paid_rejection(&rejected_operation, &options),
+    )??;
+    let identity = rejected_payment::rejected_identity(&failed)?;
+    // The proof reader can be a different validator from the submitter.
+    bounded(rt, deadline, network.ensure_blocks(2))??;
+    bounded(rt, deadline, wait_for_applied_height(network, 2))??;
+    let rejected_hash = bounded(
+        rt,
+        deadline,
+        rejected_payment::authenticate_rejection(network, &wire, &selected, &rejected, identity, 2),
+    )??;
+    check_balances(network, payer, recipient, 1, 0, deadline)?;
+    let (request, _) = sized_request(
+        gateway.account_client(),
+        network.network_id(),
+        payer,
+        recipient,
+        "maximum-payment",
+        250_000,
+        SIGNED_FRAME_CAP,
+    )?;
+    let operation = gateway.account_client().native_payment(
+        request.clone(),
+        Arc::new(FileWorkflowStorage::open_or_create(stores.join("success"))?),
+        payment_finality(stores.join("success-finality"))?,
+        verifier(&wire, &selected)?,
+    )?;
+    let completed = bounded(rt, deadline, operation.submit(&options))??;
+    ensure!(completed.receipt.settlement().block_height == 3);
+    ensure!(completed.receipt.settlement().metadata == request.intent().metadata);
+    ensure!(
+        completed
+            .receipt
+            .nexus_fee_receipt()
+            .is_some_and(|fee| fee.fee_amount == Quantity::one()
+                && fee.fee_asset_id == fee_asset()
+                && fee.debit_source == FeeDebitSource::Account(payer.clone())
+                && fee.block_height == 3
+                && fee.settlement == NexusFeeSettlementV1::Burn)
+    );
+    let success_hash = completed.receipt.transaction_hash();
+    let success_context = completed.receipt.context_id();
+    let receipt_hash = HashOf::try_new(completed.receipt.settlement())?;
+    let destination = AssetId::of(principal(), recipient.clone());
+    let customer = "maximum-customer".parse()?;
+    let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
+        stores.join("bank"),
+    )?))?;
+    ensure!(
+        inbox.credit(&completed.receipt, &customer, &destination)? == PaymentCreditStatus::Recorded
+    );
+    bounded(rt, deadline, network.ensure_blocks(3))??;
+    bounded(rt, deadline, wait_for_applied_height(network, 3))??;
+    let mut decisions = [None; 2];
+    let mut histories = Vec::with_capacity(network.validators().len());
+    for (index, peer) in network.validators().iter().enumerate() {
+        let client = peer.client().with_request_deadline(deadline)?;
+        let mut trusted = verifier(&wire, &selected)?;
+        // A fresh verifier admits only the height after its prefix: this peer's
+        // genesis decision is authenticated before either payment.
+        for (height, hash) in [(1, None), (2, Some(rejected_hash)), (3, Some(success_hash))] {
+            let (_, verified) = client
+                .client()
+                .read_sumeragi_finality_proof_response(
+                    NonZeroU64::new(height).unwrap(),
+                    SumeragiRootScope::Global,
+                )?
+                .verify_next(&mut trusted)?;
+            let Some(hash) = hash else {
+                continue;
+            };
+            let payload_len = exact_payment(&verified, hash)?;
+            let decision = (verified.context_id(), verified.header());
+            let expected = &mut decisions[usize::try_from(height - 2)?];
+            ensure!(
+                expected.is_none_or(|previous| previous == decision),
+                "validators disagree on certified decision"
+            );
+            *expected = Some(decision);
+            if height == 3 {
+                ensure!(verified.context_id() == success_context);
+            }
+            transport::verify_rows(
+                network,
+                peer,
+                original_pids[index],
+                &verified,
+                payload_len,
+                deadline,
+            )?;
+        }
+        histories.push(trusted);
+    }
+    check_balances(network, payer, recipient, 2, 250_000, deadline)?;
+    drop(inbox);
+    drop(completed);
+    drop(operation);
+    drop(rejected_operation);
+    drop(gateway);
+    bounded(rt, deadline, network.shutdown())?;
+    transport::verify_cold_stores(
+        network,
+        &wire,
+        &selected,
+        [rejected_hash, success_hash],
+        decisions.map(|value| value.expect("each independently verified maximum block")),
+        deadline,
+    )?;
+    Ok(MaximumPayments {
+        wire,
+        selected,
+        original_pids,
+        histories,
+        options,
+        rejected,
+        identity,
+        request,
+        success_hash,
+        success_context,
+        receipt_hash,
+        customer,
+        destination,
+    })
+}
+
+#[inline(never)]
+fn recover_maximum_payments(
+    network: &Network,
+    rt: &tokio::runtime::Runtime,
+    payer: &AccountId,
+    recipient: &AccountId,
+    case: &MaximumPayments,
+    deadline: Instant,
+) -> Result<()> {
+    let stores = network.env_dir().join("maximum-payment-workflows");
+    bounded(
+        rt,
+        deadline,
+        network.restart_with_first_validator_layer(&Default::default()),
+    )??;
+    bounded(rt, deadline, network.ensure_blocks(3))??;
+    bounded(rt, deadline, wait_for_applied_height(network, 3))??;
+    let restarted_pids = transport::processes(network, rt, deadline)?;
+    ensure!(
+        restarted_pids
+            .iter()
+            .zip(&case.original_pids)
+            .all(|(now, old)| now != old)
+    );
+    for (peer, history) in network.validators().iter().zip(&case.histories) {
+        let resumed = peer
+            .client_for(payer, key(0x76).private_key().clone())
+            .with_request_deadline(deadline)?;
+        // SDK recovery may be satisfied from its durable finality store.
+        // Challenge each restarted validator independently and authenticate
+        // its current decision against the original verified history.
+        {
+            let signed = resumed
+                .client()
+                .get_latest_sumeragi_finality_attestation(
+                    rand::random(),
+                    &peer.id(),
+                    SumeragiRootScope::Global,
+                )?
+                .into_attestation();
+            let tip = history.verify_retained_decision(&signed.body.finality_proof)?;
+            ensure!(tip.height() == 3 && tip.context_id() == case.success_context);
+            exact_payment(&tip, case.success_hash)?;
+        }
+        let success = resumed.account_client().native_payment(
+            case.request.clone(),
+            Arc::new(FileWorkflowStorage::open_or_create(stores.join("success"))?),
+            payment_finality(stores.join("success-finality"))?,
+            verifier(&case.wire, &case.selected)?,
+        )?;
+        let receipt = bounded(rt, deadline, success.recover(&case.options))??
+            .receipt
+            .ok_or_else(|| eyre!("maximum receipt absent after restart"))?;
+        ensure!(
+            receipt.transaction_hash() == case.success_hash
+                && receipt.context_id() == case.success_context
+                && HashOf::try_new(receipt.settlement())? == case.receipt_hash
+                && receipt.settlement().metadata == case.request.intent().metadata
+        );
+        let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
+            stores.join("bank"),
+        )?))?;
+        ensure!(
+            inbox.credit(&receipt, &case.customer, &case.destination)?
+                == PaymentCreditStatus::AlreadyRecorded {
+                    notification_pending: true
+                }
+        );
+        let failure = resumed.account_client().native_payment(
+            case.rejected.clone(),
+            Arc::new(FileWorkflowStorage::open_or_create(
+                stores.join("rejected"),
+            )?),
+            payment_finality(stores.join("rejected-finality"))?,
+            verifier(&case.wire, &case.selected)?,
+        )?;
+        let recovery = bounded(rt, deadline, failure.recover(&case.options))??;
+        ensure!(recovery.receipt.is_none());
+        let recovered_carrier = recovery
+            .carrier
+            .as_ref()
+            .ok_or_else(|| eyre!("rejected carrier missing"))?;
+        let recovered_identity = rejected_payment::rejected_identity(recovered_carrier)?;
+        ensure!(recovered_identity == case.identity);
+        ensure!(bounded(rt, deadline, resumed.client().status().get())??.blocks == 3);
+    }
+    check_balances(network, payer, recipient, 2, 250_000, deadline)?;
+    // Reopen the post-restart store independently. The original successful
+    // receipt alone cannot establish the current remaining allowance.
+    bounded(rt, deadline, network.shutdown())?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "four validators, actual 10 MiB payments, signed RS16 and all-node restart; same-source daemon required"]
 fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recovery() -> Result<()> {
@@ -465,276 +814,22 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
     .ok_or_else(|| eyre!("required fixed-cap network must not skip"))?;
     let deadline = Instant::now() + CASE_TIMEOUT;
     let result = (|| -> Result<()> {
-        ensure!(network.validators().len() == 4);
-        let (wire, selected) = pins(&network)?;
-        let gateway = network.validators()[0]
-            .client_for(&payer, key(0x76).private_key().clone())
-            .with_request_deadline(deadline)?;
-        require_fixed_parameters(&gateway.client().get_parameters()?)?;
-        ensure!(bounded(&rt, deadline, gateway.client().status().get())??.blocks == 1);
-        let original_pids = transport::processes(&network, &rt, deadline)?;
-        ensure!(
-            original_pids
-                .iter()
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                == 4
-        );
-        let (_, over) = sized_request(
-            gateway.account_client(),
-            network.network_id(),
-            &payer,
-            &recipient,
-            "maximum-overrun",
-            250_000,
-            SIGNED_FRAME_CAP + 1,
-        )?;
-        // sized_request already verified the exact signed frame and signature.
-        // Exercise all four ingress paths with the very same V1 bytes.
-        let over_wire = over.encode_wire_v1()?;
-        drop(over);
-        for peer in network.validators() {
-            bounded(
-                &rt,
-                deadline,
-                refuse_one_over_http(peer, &over_wire, deadline),
-            )??;
-        }
-        drop(over_wire);
-        for peer in network.validators() {
-            ensure!(bounded(&rt, deadline, peer.status())??.blocks == 1);
-        }
-        check_balances(&network, &payer, &recipient, 0, 0, deadline)?;
-        let stores = network.env_dir().join("maximum-payment-workflows");
-        let options = NativePaymentRunOptions {
-            workflow: WorkflowRunOptions {
-                observation_timeout: CASE_TIMEOUT,
-                poll_interval: Duration::from_millis(200),
-                retry_rejected_step: false,
-                ..WorkflowRunOptions::default()
-            },
-            ..NativePaymentRunOptions::default()
-        };
-        let (rejected, _) = sized_request(
-            gateway.account_client(),
-            network.network_id(),
-            &payer,
-            &recipient,
-            "maximum-rejected",
-            1_000_001,
-            SIGNED_FRAME_CAP,
-        )?;
-        let rejected_operation = gateway.account_client().native_payment(
-            rejected.clone(),
-            Arc::new(FileWorkflowStorage::open_or_create(
-                stores.join("rejected"),
-            )?),
-            payment_finality(stores.join("rejected-finality"))?,
-            verifier(&wire, &selected)?,
-        )?;
-        let failed = bounded(
-            &rt,
-            deadline,
-            rejected_payment::paid_rejection(&rejected_operation, &options),
-        )??;
-        let identity = rejected_payment::rejected_identity(&failed)?;
-        // The proof reader can be a different validator from the submitter.
-        bounded(&rt, deadline, network.ensure_blocks(2))??;
-        bounded(&rt, deadline, wait_for_applied_height(&network, 2))??;
-        let rejected_hash = bounded(
-            &rt,
-            deadline,
-            rejected_payment::authenticate_rejection(
-                &network, &wire, &selected, &rejected, identity, 2,
-            ),
-        )??;
-        check_balances(&network, &payer, &recipient, 1, 0, deadline)?;
-        let (request, _) = sized_request(
-            gateway.account_client(),
-            network.network_id(),
-            &payer,
-            &recipient,
-            "maximum-payment",
-            250_000,
-            SIGNED_FRAME_CAP,
-        )?;
-        let operation = gateway.account_client().native_payment(
-            request.clone(),
-            Arc::new(FileWorkflowStorage::open_or_create(stores.join("success"))?),
-            payment_finality(stores.join("success-finality"))?,
-            verifier(&wire, &selected)?,
-        )?;
-        let completed = bounded(&rt, deadline, operation.submit(&options))??;
-        ensure!(completed.receipt.settlement().block_height == 3);
-        ensure!(completed.receipt.settlement().metadata == request.intent().metadata);
-        ensure!(
-            completed
-                .receipt
-                .nexus_fee_receipt()
-                .is_some_and(|fee| fee.fee_amount == Quantity::one()
-                    && fee.fee_asset_id == fee_asset()
-                    && fee.debit_source == FeeDebitSource::Account(payer.clone())
-                    && fee.block_height == 3
-                    && fee.settlement == NexusFeeSettlementV1::Burn)
-        );
-        let success_hash = completed.receipt.transaction_hash();
-        let success_context = completed.receipt.context_id();
-        let receipt_hash = HashOf::try_new(completed.receipt.settlement())?;
-        let destination = AssetId::of(principal(), recipient.clone());
-        let customer = "maximum-customer".parse()?;
-        let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
-            stores.join("bank"),
-        )?))?;
-        ensure!(
-            inbox.credit(&completed.receipt, &customer, &destination)?
-                == PaymentCreditStatus::Recorded
-        );
-        bounded(&rt, deadline, network.ensure_blocks(3))??;
-        bounded(&rt, deadline, wait_for_applied_height(&network, 3))??;
-        let mut decisions = [None; 2];
-        let mut histories = Vec::with_capacity(network.validators().len());
-        for (index, peer) in network.validators().iter().enumerate() {
-            let client = peer.client().with_request_deadline(deadline)?;
-            let mut trusted = verifier(&wire, &selected)?;
-            // A fresh verifier admits only the height after its prefix: this peer's
-            // genesis decision is authenticated before either payment.
-            for (height, hash) in [(1, None), (2, Some(rejected_hash)), (3, Some(success_hash))] {
-                let (_, verified) = client
-                    .client()
-                    .read_sumeragi_finality_proof_response(
-                        NonZeroU64::new(height).unwrap(),
-                        SumeragiRootScope::Global,
-                    )?
-                    .verify_next(&mut trusted)?;
-                let Some(hash) = hash else {
-                    continue;
-                };
-                let payload_len = exact_payment(&verified, hash)?;
-                let decision = (verified.context_id(), verified.header());
-                let expected = &mut decisions[usize::try_from(height - 2)?];
-                ensure!(
-                    expected.is_none_or(|previous| previous == decision),
-                    "validators disagree on certified decision"
-                );
-                *expected = Some(decision);
-                if height == 3 {
-                    ensure!(verified.context_id() == success_context);
-                }
-                transport::verify_rows(
-                    &network,
-                    peer,
-                    original_pids[index],
-                    &verified,
-                    payload_len,
-                    deadline,
-                )?;
-            }
-            histories.push(trusted);
-        }
-        check_balances(&network, &payer, &recipient, 2, 250_000, deadline)?;
-        drop(inbox);
-        drop(completed);
-        drop(operation);
-        drop(rejected_operation);
-        drop(gateway);
-        bounded(&rt, deadline, network.shutdown())?;
-        transport::verify_cold_stores(
-            &network,
-            &wire,
-            &selected,
-            [rejected_hash, success_hash],
-            decisions.map(|value| value.expect("each independently verified maximum block")),
-            deadline,
-        )?;
+        let case = submit_maximum_payments(&network, &rt, &payer, &recipient, deadline)?;
         let replay = || {
+            ensure!(Instant::now() < deadline);
+            let state = replay_stopped(&network, 3)?;
             transport::verify_replayed_world(
-                &network,
-                request.intent(),
-                success_hash,
-                success_context,
-                receipt_hash,
+                &state,
+                case.request.intent(),
+                case.success_hash,
+                case.success_context,
+                case.receipt_hash,
                 deadline,
             )
         };
         let checked = replay()?;
         checked.report(allowance::Phase::BeforeRestart, &network);
-        bounded(&rt, deadline, network.start_all())??;
-        bounded(&rt, deadline, network.ensure_blocks(3))??;
-        bounded(&rt, deadline, wait_for_applied_height(&network, 3))??;
-        let restarted_pids = transport::processes(&network, &rt, deadline)?;
-        ensure!(
-            restarted_pids
-                .iter()
-                .zip(&original_pids)
-                .all(|(now, old)| now != old)
-        );
-        for (peer, history) in network.validators().iter().zip(histories) {
-            let resumed = peer
-                .client_for(&payer, key(0x76).private_key().clone())
-                .with_request_deadline(deadline)?;
-            // SDK recovery may be satisfied from its durable finality store.
-            // Challenge each restarted validator independently and authenticate
-            // its current decision against the original verified history.
-            {
-                let signed = resumed
-                    .client()
-                    .get_latest_sumeragi_finality_attestation(
-                        rand::random(),
-                        &peer.id(),
-                        SumeragiRootScope::Global,
-                    )?
-                    .into_attestation();
-                let tip = history.verify_retained_decision(&signed.body.finality_proof)?;
-                ensure!(tip.height() == 3 && tip.context_id() == success_context);
-                exact_payment(&tip, success_hash)?;
-            }
-            let success = resumed.account_client().native_payment(
-                request.clone(),
-                Arc::new(FileWorkflowStorage::open_or_create(stores.join("success"))?),
-                payment_finality(stores.join("success-finality"))?,
-                verifier(&wire, &selected)?,
-            )?;
-            let receipt = bounded(&rt, deadline, success.recover(&options))??
-                .receipt
-                .ok_or_else(|| eyre!("maximum receipt absent after restart"))?;
-            ensure!(
-                receipt.transaction_hash() == success_hash
-                    && receipt.context_id() == success_context
-                    && HashOf::try_new(receipt.settlement())? == receipt_hash
-                    && receipt.settlement().metadata == request.intent().metadata
-            );
-            let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
-                stores.join("bank"),
-            )?))?;
-            ensure!(
-                inbox.credit(&receipt, &customer, &destination)?
-                    == PaymentCreditStatus::AlreadyRecorded {
-                        notification_pending: true
-                    }
-            );
-            let failure = resumed.account_client().native_payment(
-                rejected.clone(),
-                Arc::new(FileWorkflowStorage::open_or_create(
-                    stores.join("rejected"),
-                )?),
-                payment_finality(stores.join("rejected-finality"))?,
-                verifier(&wire, &selected)?,
-            )?;
-            let recovery = bounded(&rt, deadline, failure.recover(&options))??;
-            ensure!(recovery.receipt.is_none());
-            let recovered_carrier = recovery
-                .carrier
-                .as_ref()
-                .ok_or_else(|| eyre!("rejected carrier missing"))?;
-            let recovered_identity = rejected_payment::rejected_identity(recovered_carrier)?;
-            ensure!(recovered_identity == identity);
-            ensure!(bounded(&rt, deadline, resumed.client().status().get())??.blocks == 3);
-        }
-        check_balances(&network, &payer, &recipient, 2, 250_000, deadline)?;
-        // Reopen the post-restart store independently. The original successful
-        // receipt alone cannot establish the current remaining allowance.
-        bounded(&rt, deadline, network.shutdown())?;
+        recover_maximum_payments(&network, &rt, &payer, &recipient, &case, deadline)?;
         let restored = replay()?;
         ensure!(
             restored == checked,

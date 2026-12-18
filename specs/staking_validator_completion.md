@@ -336,6 +336,10 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   copy only lifecycle fields. Refusal while pruning, admitting a report or
   marking it applied survives child rollback. Snapshot recovery streams both
   ordered maps, including absent preimages, before publishing either one.
+  Recovery rejects a native terminal record still present after the first
+  mandatory prune. The prune plan reserves backing only for keys due on
+  that cut. An evidence-free successor can release obsolete lane reads
+  after publication without waiting for the cache or cancelling a current read.
   Staking and asset storage, semantic proof decoding,
   nested history, share contents and remaining slash arithmetic still need
   original-pool coverage.
@@ -374,6 +378,14 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   the same selection attachment and verifies actual XOR receipts at both
   the preparation and activation successors. SCCP and AMX check the activated
   roster and beacon against the frozen target and actual DKG transcript.
+  SCCP checks both generation records against the certified handoff, each
+  ordered seat's staking registration and the liability clock replayed from
+  genesis. AMX binds the pending dispatch to both ledger identity hashes
+  and checks the route's signed fee asset and maximum before funding.
+  A missing dispatch may become ready. An invalid journal ends the read.
+  AMX checks the ordered handoffs on both banks and the rejected replay
+  through final proof verification within the original deadlines. Final
+  idle observations include all eight Global processes and both banks.
   AMX debit-approval and fee-audit reads present the relay's and auditor's
   respective signing keys alongside the canonical account signatures. The
   listener credential remains separate. Authentication failures are terminal.

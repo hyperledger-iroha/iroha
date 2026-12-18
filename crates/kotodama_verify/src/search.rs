@@ -88,6 +88,60 @@ struct Search<'a> {
 
 /// Search for a certificate of the obligation.
 pub fn search(arena: &mut Arena, obligation: &Obligation, limits: Limits) -> Outcome {
+    search_with(arena, obligation, limits, Vec::new())
+}
+
+/// Retry a universally quantified goal by instantiating equal-arity universal
+/// premises at the goal's own witnesses before splitting on any cases.
+/// This keeps a shared map key available across branches. Only a certificate
+/// checked against the original obligation is returned.
+#[must_use]
+pub fn prove_at_witnesses(
+    arena: &mut Arena,
+    obligation: &Obligation,
+    limits: Limits,
+) -> Option<Certificate> {
+    let goal = obligation.goal;
+    let FormulaNode::Forall { bound, .. } = arena.formula(goal).clone() else {
+        return None;
+    };
+    let matching = obligation
+        .assumptions
+        .iter()
+        .copied()
+        .filter(|id| {
+            matches!(arena.formula(*id), FormulaNode::Forall { bound: other, .. }
+            if other.len() == bound.len() && other.iter().zip(&bound)
+                .all(|(left, right)| arena.sort(*left) == arena.sort(*right)))
+        })
+        .take(limits.instances)
+        .collect::<Vec<_>>();
+    if matching.is_empty() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(bound.len());
+    for (position, term) in bound.into_iter().enumerate() {
+        let witness = arena.witness(goal, u32::try_from(position).ok()?, arena.sort(term));
+        values.push(LemmaPoly::from(&Poly::term(witness)));
+    }
+    let mut lemmas = vec![Lemma::Witness { forall: goal }];
+    lemmas.extend(matching.into_iter().map(|forall| Lemma::Instance {
+        forall,
+        with: values.clone(),
+    }));
+    let Outcome::Proved(proof) = search_with(arena, obligation, limits, lemmas) else {
+        return None;
+    };
+    crate::kernel::check(arena, obligation, &proof).ok()?;
+    Some(proof)
+}
+
+fn search_with(
+    arena: &mut Arena,
+    obligation: &Obligation,
+    limits: Limits,
+    lemmas: Vec<Lemma>,
+) -> Outcome {
     let mut scope = Vec::new();
     let mut in_scope = HashSet::new();
     let negated = arena.not(obligation.goal);
@@ -114,7 +168,12 @@ pub fn search(arena: &mut Arena, obligation: &Obligation, limits: Limits) -> Out
         lemmas: 0,
         depth: 0,
     };
-    match search.refute() {
+    let result = match search.with_lemmas(lemmas) {
+        Ok(None) => search.refute(),
+        Ok(Some(proof)) => Ok(proof),
+        Err(reason) => Err(reason),
+    };
+    match result {
         Ok(proof) => Outcome::Proved(proof.certificate),
         Err(Stop::Candidate(model)) => Outcome::Candidate(model),
         Err(Stop::Unknown(reason)) => Outcome::Unknown(reason),

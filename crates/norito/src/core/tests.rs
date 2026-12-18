@@ -335,7 +335,7 @@ fn payload_stream_reads_zstd_payload() {
     let compressed = zstd::encode_all(Cursor::new(payload.clone()), 0).expect("compress payload");
     let cursor = Cursor::new(compressed);
     let mut stream =
-        stream::PayloadStream::new(cursor, Compression::Zstd).expect("create zstd stream");
+        stream::PayloadStream::new(cursor, Compression::Zstd, 0, None).expect("create zstd stream");
     let mut decoded = Vec::new();
     Read::read_to_end(&mut stream, &mut decoded).expect("read zstd payload");
     assert_eq!(decoded, payload);
@@ -2097,20 +2097,20 @@ fn option_roundtrip_respects_compact_flags() {
 fn payload_without_padding_preserves_aligned_slice() {
     let payload = vec![0xAA, 0xBB, 0xCC, 0xDD];
     let view =
-        payload_without_leading_padding(payload.as_slice(), payload.len(), 0).expect("aligned");
+        payload_without_leading_padding(payload.as_slice(), payload.len(), 0..=0).expect("aligned");
     assert_eq!(view, payload.as_slice());
 }
 #[test]
 fn payload_without_padding_trims_alignment_prefix() {
     let padded = vec![0, 0, 0, 1, 2, 3, 4];
     let view =
-        payload_without_leading_padding(&padded, 4, 3).expect("padding trimmed successfully");
+        payload_without_leading_padding(&padded, 4, 0..=3).expect("padding trimmed successfully");
     assert_eq!(view, &padded[3..]);
 }
 #[test]
 fn payload_without_padding_rejects_nonzero_prefix() {
     let padded = vec![1, 0, 0, 1, 2, 3, 4];
-    let err = payload_without_leading_padding(&padded, 4, 3)
+    let err = payload_without_leading_padding(&padded, 4, 0..=3)
         .expect_err("nonzero padding should be rejected");
     assert!(matches!(err, Error::LengthMismatch));
 }
@@ -2118,21 +2118,27 @@ fn payload_without_padding_rejects_nonzero_prefix() {
 fn payload_without_padding_exact_accepts_expected_padding() {
     let padded = vec![0, 0, 0xAA, 0xBB];
     let view =
-        payload_without_leading_padding_exact(&padded, 2, 2).expect("exact padding should trim");
+        payload_without_leading_padding(&padded, 2, 2..=2).expect("exact padding should trim");
     assert_eq!(view, &padded[2..]);
+    for expected in [1, 3] {
+        assert!(matches!(
+            payload_without_leading_padding(&padded, 2, expected..=expected),
+            Err(Error::LengthMismatch)
+        ));
+    }
 }
 #[test]
 fn payload_without_padding_exact_rejects_nonzero_padding() {
     let padded = vec![1, 0, 0xAA, 0xBB];
-    let err = payload_without_leading_padding_exact(&padded, 2, 2)
+    let err = payload_without_leading_padding(&padded, 2, 2..=2)
         .expect_err("nonzero padding should be rejected");
     assert!(matches!(err, Error::LengthMismatch));
 }
 #[test]
 fn payload_without_padding_rejects_short_slice() {
     let data = vec![1, 2];
-    let err = payload_without_leading_padding(&data, 3, 0).expect_err("length mismatch");
-    matches!(err, Error::LengthMismatch);
+    let err = payload_without_leading_padding(&data, 3, 0..=0).expect_err("length mismatch");
+    assert!(matches!(err, Error::LengthMismatch));
 }
 #[test]
 fn payload_without_padding_rejects_excess_prefix() {
@@ -2141,7 +2147,7 @@ fn payload_without_padding_rejects_excess_prefix() {
     let mut with_prefix = Vec::new();
     with_prefix.extend_from_slice(&padded);
     with_prefix.extend_from_slice(&payload);
-    let err = payload_without_leading_padding(&with_prefix, payload.len(), 4)
+    let err = payload_without_leading_padding(&with_prefix, payload.len(), 0..=4)
         .expect_err("excess padding should be rejected");
     assert!(matches!(err, Error::LengthMismatch));
 }
@@ -2190,6 +2196,52 @@ fn from_bytes_rejects_reserved_layout_flag() {
     ));
     reset_decode_state();
 }
+#[test]
+fn owned_plain_frame_charges_only_the_validated_payload_once() {
+    let frame = crate::encode_canonical(&37_u64).unwrap();
+    let mut corrupt = frame.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    with_decode_limits_scope(DecodeLimits::new(64, 64, 64, 8, 4), || {
+        assert!(matches!(
+            from_compressed_bytes::<u64>(&corrupt),
+            Err(Error::ChecksumMismatch)
+        ));
+        let owned = from_compressed_bytes::<u64>(&frame).unwrap();
+        assert_eq!(owned.try_deserialize().unwrap(), 37);
+        assert_eq!(
+            from_bytes::<u64>(&frame)
+                .unwrap()
+                .try_deserialize()
+                .unwrap(),
+            37
+        );
+        assert!(matches!(
+            reserve_decode_allocation(1),
+            Err(Error::TotalAllocationExceeded {
+                attempted: 9,
+                limit: 8
+            })
+        ));
+    });
+}
+
+#[test]
+fn owned_plain_frame_refuses_before_copy_under_a_short_enclosing_budget() {
+    let frame = crate::encode_canonical(&37_u64).unwrap();
+    with_decode_limits_scope(DecodeLimits::new(64, 64, 64, 7, 4), || {
+        let refusal = classify_decode_attempt(|| from_compressed_bytes::<u64>(&frame).map(drop))
+            .expect_err("the owned payload needs eight bytes");
+        assert_eq!(refusal.kind(), DecodeAttemptErrorKind::EnclosingLimit);
+        assert_eq!(
+            refusal.error().decode_resource_error(),
+            Some(DecodeResourceError::TotalAllocationExceeded {
+                attempted: 8,
+                limit: 7
+            })
+        );
+    });
+}
+
 #[test]
 fn from_compressed_bytes_rejects_trailing_bytes() {
     let value: u64 = 0x1111_2222_3333_4444;

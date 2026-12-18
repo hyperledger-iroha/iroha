@@ -353,6 +353,7 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1 => "iroha.runtime.taira_keyed_state.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::taira_read_scope::ScheduleTairaReadScopeV1 => "iroha.runtime.taira_read_scope.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1 => "iroha.runtime.taira_parliament_bootstrap.schedule.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1 => "iroha.runtime.parliament_candidate_activation.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1 => "iroha.runtime.child_admin.authorize.v1", register, tolerant),
     built_in_wire_id!(crate::isi::child_runtime::AttestChildRuntimeSupportV1 => "iroha.runtime.child_admin.attest.v1", register, tolerant),
     built_in_wire_id!(crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1 => "iroha.runtime.generic_carrier.stage_artifact.v1", register, tolerant),

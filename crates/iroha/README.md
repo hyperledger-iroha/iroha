@@ -605,8 +605,12 @@ retains exact carrier identities and a bounded completion locator, whose evidenc
 is reverified from authenticated custody or the network after restart. Separate bounded finality custody retains
 the original payment's authenticated prefix and pinned outcome evidence, so a
 cold restart can continue beyond one proof-read allowance. It remains bound to
-the original genesis, payment and exact carrier; its encrypted bytes alone grant
-no outcome authority. A rejected duplicate carrier remains
+the original genesis, payment and exact carrier. Encrypted bytes alone grant
+no outcome authority. Within a single read, identical
+complete checkpoints may share one verified block. Each carrier and business
+pin still has its identity and outcome checked independently. An enclosing
+decoder budget retains every original verification charge. A rejected duplicate
+carrier remains
 rejected even when original business success is recovered. Status-only expiry,
 local read limits and failed reads never authorize a new payment identity.
 Before signing or dispatching restored bytes, the operation checks their exact

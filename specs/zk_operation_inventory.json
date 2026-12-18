@@ -991,6 +991,10 @@
     "scope": "out",
     "reason": "ScheduleTairaReadScopeV1 verifies four validator signatures over the scoped-read permission change set. Its admission and activation use the runtime certificate and support attestations (crates/iroha_core/src/runtime/taira_read_scope.rs, specs/runtime/taira_read_scope_v1.md)."
    },
+   "parliament_candidate_activation": {
+    "scope": "out",
+    "reason": "ScheduleParliamentCandidateActivationV1 authenticates four validator signatures over the exact change set on a test network with an explicit signed-genesis grant. Scheduling verifies no ballot proof and grants no production authority (crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs)."
+   },
    "taira_parliament_bootstrap": {
     "scope": "out",
     "reason": "ScheduleTairaParliamentBootstrapV1 verifies four validator signatures over the one anonymous Parliament activation change set. Its admission and activation use the runtime certificate and support attestations (crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs, specs/runtime/taira_parliament_bootstrap_v1.md)."
@@ -14112,7 +14116,9 @@
      "post_anonymous_parliament_transition_draft",
      "post_parliament_credential_draft",
      "public_ballot_request",
-     "submit_anonymous_ballot"
+     "send_public_ballot_request",
+     "submit_anonymous_ballot",
+     "validate_anonymous_ballot_endpoint"
     ]
    },
    {
@@ -14266,6 +14272,7 @@
     ]
    },
    {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver.rs", "product": "voting", "symbols": ["ballot_board"]},
+   {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs", "product": "voting", "symbols": ["ballot_peer"]},
    {"family": "rust", "path": "crates/iroha_cli/src/gov/parliament/member.rs", "product": "voting", "symbols": ["parse_election_attempt_id"]},
    {"family": "rust", "path": "crates/iroha_cli/src/main_shared.rs", "product": "generic_proof", "symbols": ["parse_data_verifying_key_id"]},
    {

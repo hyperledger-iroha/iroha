@@ -431,6 +431,7 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::taira_activation::ScheduleTairaTimeIronwoodV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::child_runtime::AuthorizeChildRuntimeActionV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::child_runtime::AttestChildRuntimeSupportV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],

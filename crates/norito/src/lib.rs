@@ -17,15 +17,13 @@
 //! [`crc64_fallback`] forces the portable table implementation.
 //!
 //! V1 layout selection
-//! - Header-framed decoders (`deserialize_stream`, `decode_from_bytes`,
-//!   `decode_from_reader`) validate the Norito header, require the fixed v1
-//!   minor (`VERSION_MINOR = 0x00`), and apply the header flag byte as the
-//!   authoritative layout selection (unknown bits are rejected). Bare,
-//!   headerless decoders (`codec::Decode`) are internal-only for hashing/bench
-//!   scenarios and use the fixed v1 default flags.
-//! - V1 has exactly two layouts: `COMPACT_LEN` (`0x02`, default) and
-//!   fixed-width per-value prefixes (`0x00`). Every other header bit is
-//!   rejected. Sequence count headers are always fixed `u64`.
+//! - Framed decoders select the layout from the header's minor version and
+//!   flags together. Minor 0 admits fixed-width (`0x00`) or compact (`0x02`,
+//!   default) length prefixes and always uses `u64` sequence counts. Minor 1
+//!   declares the dense layout with zero flags, varint lengths and counts,
+//!   and no alignment padding. Other combinations are rejected.
+//! - Use [`core::WireLayout::code`] to select a layout in a decoder. Fixed and
+//!   dense frames share the same flags byte.
 //!
 //! Helpers
 //! - [`SerializePayload`] owns object-safe bare serialization and size hints.
@@ -5104,123 +5102,24 @@ where
     T: NoritoSerialize,
     for<'de> T: NoritoDeserialize<'de>,
 {
-    use core::Header;
-    let header = Header::read(&mut reader)?;
-    core::prepare_header_decode(header.layout_code(), false)?;
-    if header.schema != norito::schema::identity::frame_hash::<T>() {
-        return Err(Error::SchemaMismatch);
-    }
+    let header = core::Header::read(&mut reader)?;
+    core::prepare_header_decode();
+    header.check_schema::<T>()?;
+    // An unverified stream declaration must pass the process ceiling before allocation.
     let payload_len = core::payload_len_to_usize(header.length)?;
-    // Set decode flags for this stream
     let _guard = core::DecodeFlagsGuard::enter(header.layout_code());
     core::reserve_decode_allocation(payload_len)?;
-    if header.compression == Compression::Zstd {
-        // The reader already checked its unverified declaration before the allocation charge.
-        #[cfg(feature = "compression")]
-        return core::decode_canonical_value(&core::read_zstd_payload(
-            reader,
-            &header,
-            None,
-            u64::MAX,
-        )?);
-        #[cfg(not(feature = "compression"))]
-        return Err(std::io::Error::other("compression support disabled").into());
-    }
-    let mut payload = Vec::new();
-    payload
-        .try_reserve_exact(payload_len)
-        .map_err(|_| Error::AllocationFailed {
-            bytes: header.length,
-        })?;
-    let mut buf = [0u8; 64 * 1024];
     let padding = core::payload_padding_for::<T>(header.layout_code());
-    if padding != 0 {
-        core::stream::skip_padding(&mut reader, padding)?;
-    }
-    let mut remaining = payload_len;
-    while remaining > 0 {
-        let chunk = remaining.min(buf.len());
-        let read = reader.read(&mut buf[..chunk])?;
-        if read == 0 {
-            return Err(Error::LengthMismatch);
-        }
-        payload.extend_from_slice(&buf[..read]);
-        remaining -= read;
-    }
-    if reader.read(&mut [0u8; 1])? != 0 {
-        return Err(Error::LengthMismatch);
-    }
-    let crc = core::hardware_crc64(&payload);
-    if crc != header.checksum {
-        return Err(Error::ChecksumMismatch);
-    }
+    let payload = core::stream::read_payload(reader, &header, padding, None, u64::MAX)?;
     core::decode_canonical_value(&payload)
 }
-fn decode_from_uncompressed_bytes<T>(bytes: &[u8], header: core::Header) -> Result<T, Error>
-where
-    T: NoritoSerialize,
-    for<'de> T: NoritoDeserialize<'de>,
-{
-    let payload = checked_uncompressed_payload::<T>(bytes, &header)?;
-    let _flags = core::DecodeFlagsGuard::enter(header.layout_code());
-    core::decode_canonical_value(payload)
-}
+
 fn checked_uncompressed_payload<'a, T: NoritoSerialize>(
     bytes: &'a [u8],
     header: &core::Header,
 ) -> Result<&'a [u8], Error> {
-    core::prepare_header_decode(header.layout_code(), false)?;
-    checked_frame_payload::<T>(bytes, header)
-}
-
-fn checked_frame_payload<'a, T: NoritoSerialize>(
-    bytes: &'a [u8],
-    header: &core::Header,
-) -> Result<&'a [u8], Error> {
-    let payload = validate_frame_payload::<T>(bytes, header)?;
-    core::check_validated_archive_limit(header.length, core::max_archive_len())?;
-    Ok(payload)
-}
-
-fn checked_frame_payload_with_archive_limit<'a, T: NoritoSerialize>(
-    bytes: &'a [u8],
-    header: &core::Header,
-    archive_limit: u64,
-) -> Result<&'a [u8], Error> {
-    let payload = validate_frame_payload::<T>(bytes, header)?;
-    let limit = archive_limit.min(usize::MAX as u64);
-    if header.length > limit {
-        return Err(Error::ArchiveLengthExceeded {
-            length: header.length,
-            limit,
-        });
-    }
-    Ok(payload)
-}
-
-fn validate_frame_payload<'a, T: NoritoSerialize>(
-    bytes: &'a [u8],
-    header: &core::Header,
-) -> Result<&'a [u8], Error> {
-    if header.compression != Compression::None {
-        return Err(Error::unsupported_compression_with(
-            header.compression as u8,
-            &[Compression::None],
-        ));
-    }
-    if header.schema != norito::schema::identity::frame_hash::<T>() {
-        return Err(Error::SchemaMismatch);
-    }
-    let payload_len = core::len_u64_to_usize(header.length)?;
-    let padding = core::payload_padding_for::<T>(header.layout_code());
-    let slice = bytes
-        .get(core::Header::SIZE..)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let payload = core::payload_without_leading_padding_exact(slice, payload_len, padding)?;
-    if core::hardware_crc64(payload) != header.checksum {
-        return Err(Error::ChecksumMismatch);
-    }
-    Ok(payload)
+    core::prepare_header_decode();
+    header.plain_payload::<T>(bytes, core::ArchiveLimit::Configured)
 }
 
 /// Prelude with commonly used items.
@@ -5332,32 +5231,6 @@ pub const fn canonical_decode_limits(payload_len: usize) -> DecodeLimits {
 }
 
 include!("framed_decode.rs");
-fn decode_from_bytes_inner<T>(bytes: &[u8]) -> Result<T, Error>
-where
-    T: NoritoSerialize,
-    for<'de> T: NoritoDeserialize<'de>,
-{
-    let header = core::Header::read(bytes)?;
-    match header.compression {
-        Compression::None => decode_from_uncompressed_bytes::<T>(bytes, header),
-        Compression::Zstd => decode_from_zstd_slice::<T>(bytes, header, None),
-    }
-}
-/// Decode a Norito archive with explicit per-value and cumulative resource limits.
-///
-/// This enters the private decoder directly rather than recursively invoking [`decode_from_bytes`],
-/// so a caller can provide a larger, still-finite budget for trusted high-compression data. Nested
-/// bounded decodes continue to inherit the stricter of the inner and outer limits.
-///
-/// # Errors
-/// Returns an archive-validation, deserialization, or resource-budget error.
-pub fn decode_from_bytes_with_limits<T>(bytes: &[u8], limits: DecodeLimits) -> Result<T, Error>
-where
-    T: NoritoSerialize,
-    for<'de> T: NoritoDeserialize<'de>,
-{
-    with_decode_limits(limits, || decode_from_bytes_inner(bytes))
-}
 /// Decode one exact canonical V1 frame under payload-derived resource limits.
 ///
 /// In addition to ordinary validation, this rejects compression, alternate layout flags, and any
@@ -5531,7 +5404,7 @@ fn finish_canonical_admission<T, Output>(
 }
 
 fn checked_canonical_header(bytes: &[u8]) -> Result<core::Header, Error> {
-    let header = core::Header::read(std::io::Cursor::new(bytes))?;
+    let header = core::Header::read(bytes)?;
     if header.compression != Compression::None || core::validate_header_flags(header.flags).is_err()
     {
         return Err(Error::NonCanonicalEncoding);
@@ -5600,7 +5473,8 @@ mod canonical_header_policy_tests {
 
 /// Borrow the payload of one uncompressed canonical-layout frame without decoding its graph.
 ///
-/// This authenticates only the version, flags, schema, exact padding, length and checksum.
+/// Pass [`core::WireLayout::code`] as `expected_flags` to distinguish fixed and dense frames.
+/// This authenticates only the version, layout, schema, exact padding, length and checksum.
 /// The caller must validate every payload field and canonical encoding before interpreting it.
 /// No decoder budget controls or payload storage are allocated.
 ///
@@ -5610,16 +5484,13 @@ pub fn canonical_frame_payload<T: NoritoSerialize>(
     bytes: &[u8],
     expected_flags: u8,
 ) -> Result<&[u8], Error> {
-    let header = checked_canonical_header(bytes)?;
-    if header.layout_code() != expected_flags {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    checked_frame_payload::<T>(bytes, &header)
+    canonical_payload::<T>(bytes, expected_flags, core::ArchiveLimit::Configured)
 }
 
 /// Borrow one exact canonical frame using an explicit per-call archive bound.
 ///
-/// This is the same envelope validation as [`canonical_frame_payload`], but
+/// Pass [`core::WireLayout::code`] as `expected_flags`, as in [`canonical_frame_payload`].
+/// The envelope checks are identical except that `archive_limit`
 /// replaces the process-default archive ceiling for this call only. The bound
 /// covers the uncompressed payload and cannot exceed the platform pointer width.
 /// It neither changes the global ceiling nor installs or relaxes decode budgets.
@@ -5635,16 +5506,59 @@ pub fn canonical_frame_payload_with_archive_limit<T: NoritoSerialize>(
     expected_flags: u8,
     archive_limit: u64,
 ) -> Result<&[u8], Error> {
+    canonical_payload::<T>(
+        bytes,
+        expected_flags,
+        core::ArchiveLimit::Explicit(archive_limit),
+    )
+}
+
+fn canonical_payload<T: NoritoSerialize>(
+    bytes: &[u8],
+    expected_layout: u8,
+    limit: core::ArchiveLimit,
+) -> Result<&[u8], Error> {
     let header = checked_canonical_header(bytes)?;
-    if header.flags != expected_flags {
+    if header.layout_code() != expected_layout {
         return Err(Error::NonCanonicalEncoding);
     }
-    checked_frame_payload_with_archive_limit::<T>(bytes, &header, archive_limit)
+    header.plain_payload::<T>(bytes, limit)
 }
 
 #[cfg(test)]
 mod canonical_frame_payload_tests {
     use super::*;
+
+    #[test]
+    fn explicit_archive_bound_matches_the_full_declared_layout() {
+        use crate::core::WireLayout::{Compact, Dense, Fixed};
+        let value = vec![17_u64, 23];
+        for layout in [Fixed, Compact, Dense] {
+            let bytes = encode_canonical_with_layout(&value, layout).unwrap();
+            let payload = canonical_frame_payload::<Vec<u64>>(&bytes, layout.code()).unwrap();
+            let len = payload.len() as u64;
+            let bounded = |expected: core::WireLayout, limit| {
+                canonical_frame_payload_with_archive_limit::<Vec<u64>>(
+                    &bytes,
+                    expected.code(),
+                    limit,
+                )
+            };
+            assert_eq!(bounded(layout, len).unwrap(), payload);
+            assert!(matches!(
+                bounded(layout, len - 1),
+                Err(Error::ArchiveLengthExceeded { .. })
+            ));
+            for other in [Fixed, Compact, Dense] {
+                if other != layout {
+                    assert!(matches!(
+                        bounded(other, 0),
+                        Err(Error::NonCanonicalEncoding)
+                    ));
+                }
+            }
+        }
+    }
 
     #[test]
     fn explicit_archive_bound_is_local_and_preserves_exact_envelope_checks() {

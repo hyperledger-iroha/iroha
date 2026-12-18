@@ -30,6 +30,7 @@ pub(crate) mod native_amx_capture;
 pub(crate) mod native_escrow_capture;
 pub(crate) mod native_game_capture;
 pub(crate) mod obligations;
+mod parliament_candidate_activation;
 pub(crate) mod restricted_dataspace_read;
 pub(crate) mod retirement;
 pub mod soracloud_service_permission;

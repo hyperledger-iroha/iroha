@@ -592,11 +592,11 @@ impl PreparedDecodeWorkspace {
             let archive = match root {
                 PreparedRecordRoot::CanonicalField => None,
                 PreparedRecordRoot::ArchiveView => {
-                    let view =
-                        validate_typed_archive_view::<T>(bytes, Some(default_encode_flags()))
-                            .map_err(|error| {
-                                PreparedDecodeError::Codec(decode_attempt::capture(error))
-                            })?;
+                    let view = header
+                        .typed_archive_view::<T>(bytes, default_encode_flags())
+                        .map_err(|error| {
+                            PreparedDecodeError::Codec(decode_attempt::capture(error))
+                        })?;
                     check_validated_archive_limit(header.length, max_archive_len()).map_err(
                         |error| PreparedDecodeError::Codec(decode_attempt::capture(error)),
                     )?;
@@ -640,7 +640,7 @@ impl PreparedDecodeWorkspace {
                         PreparedRecordRoot::CanonicalField => FieldDecodeBoundary::Canonical,
                         PreparedRecordRoot::ArchiveView => FieldDecodeBoundary::Prefix,
                     });
-                    // Both validate_typed_archive_view and checked_uncompressed_payload
+                    // Both typed_archive_view and checked_uncompressed_payload
                     // verified this exact immutable slice against the header.
                     decode(CheckedPayload {
                         bytes: payload,

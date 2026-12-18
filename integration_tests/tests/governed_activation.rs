@@ -1,16 +1,12 @@
 //! Governed activation of release additions on four real validators (roadmap N14).
 //!
-//! The harness (`support/governed_activation.rs`) drives the public path of
-//! `specs/runtime_upgrades.md`: every validator drafts the change set, a proposer submits the
-//! baseline proposal the node drafts, a Parliament manager opens the baseline attempt, Parliament
-//! enacts it, every validator's node attests, and block start activates it.
+//! The baseline controls prove that neither an unapproved Parliament attempt nor a
+//! candidate-testing policy alone can schedule or activate a runtime addition.
 //!
-//! `governed_activation_reaches_parliament_and_schedules_nothing_without_it` runs every step
-//! this release offers on an `NPoS` network and checks that nothing schedules without Parliament:
-//! each node refuses to attest and the selection never moves. The complete path,
-//! `four_validators_activate_the_anonymous_ballot_family_through_parliament`, stays ignored
-//! because this baseline has no binding ballot that can approve its own replacement.
-//! A deployment with an activated, authenticated Parliament bootstrap has separate authority.
+//! A separate disposable network grants its original four validators one unanimous
+//! candidate activation in signed genesis. Each node drafts and attests the exact
+//! addition before activation at block start. The subsequent anonymous vote and its
+//! independent replay exercise candidate testing only. Production remains unavailable.
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -32,8 +28,7 @@ pub(crate) mod harness;
 #[path = "support/anonymous_ballot_corridor.rs"]
 mod anonymous_ballot;
 
-/// Blocks between the tip at drafting and the effective height: room for the proposal and the
-/// attempt, which each take one carrier block.
+/// Room after drafting for scheduling and relaying the four individual attestations.
 const LEAD_BLOCKS: u64 = 24;
 
 /// Four `NPoS` validators with the governed-activation genesis. `NPoS` gives the native cadence a
@@ -280,23 +275,154 @@ fn governed_activation_reaches_parliament_and_schedules_nothing_without_it() -> 
     Ok(())
 }
 
+/// The change set binds the exact executable exercised by the disposable validators.
+/// This digest has no role in the production ballot qualification record.
+fn candidate_daemon_digest(mut source: impl std::io::Read) -> Result<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 128 * 1024];
+    let first = source.read(&mut buffer)?;
+    ensure!(first > 0, "the candidate daemon is empty");
+    digest.update(&buffer[..first]);
+    loop {
+        let bytes = source.read(&mut buffer)?;
+        if bytes == 0 {
+            return Ok(digest.finalize().into());
+        }
+        digest.update(&buffer[..bytes]);
+    }
+}
+
 #[test]
-#[ignore = "the baseline Policy Jury ballot is retired and this fixture lacks authority to bootstrap the anonymous ballot family"]
-fn four_validators_activate_the_anonymous_ballot_family_through_parliament() -> Result<()> {
-    let context = "governed_activation_anonymous_family";
-    let (network, runtime) = sandbox::start_network_blocking_or_skip(
-        anonymous_ballot::genesis(builder(context)?)?,
-        context,
-    )?
-    .ok_or_else(|| eyre!("governed activation requires real localhost sockets"))?;
-    runtime.block_on(network.ensure_blocks(1))?;
-    let activated = harness::activate_addition(
-        &network,
+fn candidate_digest_covers_the_whole_executable() -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+
+    let bytes = vec![0x58; 256 * 1024 + 1];
+    let expected: [u8; 32] = Sha256::digest(&bytes).into();
+    assert_eq!(candidate_daemon_digest(bytes.as_slice())?, expected);
+    assert!(candidate_daemon_digest(std::io::empty()).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires four disposable validators, native DKG workers and the three ballot examples"]
+fn four_validators_activate_the_anonymous_ballot_candidate_and_replay() -> Result<()> {
+    use iroha_crypto::Signature;
+    use iroha_data_model::{
+        governance::anonymous_ballot::parliament_ballot_qualified_v1,
+        isi::{
+            SetParameter, parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
+        },
+        parameter::Parameter,
+        runtime::{
+            lifecycle::ChangeSetStatusV1,
+            parliament_candidate_activation::{
+                ParliamentCandidateActivationCertificateV1, ParliamentCandidateActivationPlanV1,
+                parliament_candidate_activation_grant_v1,
+            },
+        },
+    };
+
+    ensure!(
+        !parliament_ballot_qualified_v1(),
+        "requires an unqualified candidate"
+    );
+    let context = "governed_activation_anonymous_candidate";
+    let builder = builder(context)?.with_genesis_instruction(SetParameter::new(Parameter::Custom(
+        parliament_candidate_activation_grant_v1(),
+    )));
+    // The network drops before its runtime and beacon owners on every error path.
+    let provisioned = anonymous_ballot::start_provisioned(builder, context)?;
+    let (network, runtime, _) = &provisioned;
+    let daemon = std::env::var_os("TEST_NETWORK_BIN_IROHAD")
+        .ok_or_else(|| eyre!("the matching daemon is required"))?;
+    let digest = candidate_daemon_digest(std::fs::File::open(daemon)?)?;
+    let client = network.client();
+    let tip = harness::tip(&client)?;
+    let effective_height = tip
+        .checked_add(LEAD_BLOCKS)
+        .ok_or_else(|| eyre!("height overflow"))?;
+    let draft = harness::draft_on_every_validator(
+        network,
         harness::PARLIAMENT_ANONYMOUS,
-        LEAD_BLOCKS,
-        [0x53; 32],
+        effective_height,
+        digest,
     )?;
-    anonymous_ballot::exercise(&network, &runtime)?;
+    let founded = harness::runtime_view(&network.peers()[0])?;
+    for peer in network.validators() {
+        let view = harness::runtime_view(peer)?;
+        ensure!(
+            view.records.is_empty()
+                && view.selection_id_hex == founded.selection_id_hex
+                && view.committee == founded.committee,
+            "the four validators must agree on their fresh foundation and ordered committee"
+        );
+    }
+    let plan = ParliamentCandidateActivationPlanV1 {
+        chain_id: network.chain_id(),
+        network_id: network.network_id(),
+        change_set: draft.change_set.clone(),
+        notice: harness::NOTICE,
+        committee: founded
+            .committee
+            .try_into()
+            .map_err(|_| eyre!("expected four validators"))?,
+        expires_at_unix_ms: harness::block_time_ms(network, &client, tip)?
+            .checked_add(300_000)
+            .ok_or_else(|| eyre!("consent expiry overflow"))?,
+    };
+    let bytes = plan.signing_bytes()?;
+    let signatures = plan
+        .committee
+        .iter()
+        .map(|key| {
+            let signer = network
+                .peers()
+                .iter()
+                .filter_map(|peer| peer.bls_key_pair())
+                .find(|pair| pair.public_key() == key)
+                .ok_or_else(|| eyre!("committee member is not a disposable validator"))?;
+            Ok(Signature::try_new(signer.private_key(), &bytes)?)
+        })
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| eyre!("expected four signatures"))?;
+    let certificate = ParliamentCandidateActivationCertificateV1 { plan, signatures };
+    certificate.verify()?;
+    eprintln!("BALLOT_STAGE stage=activation_consent signatures=4");
+    let height = harness::submit_applied(
+        &client,
+        ScheduleParliamentCandidateActivationV1 { certificate }.into(),
+    )?;
+    harness::await_height_on_every_peer(network, height)?;
+    for peer in network.validators() {
+        let view = harness::runtime_view(peer)?;
+        ensure!(
+            view.selection_id_hex == founded.selection_id_hex
+                && view.records.len() == 1
+                && view.record(draft.id).is_some_and(|record| {
+                    record.status == ChangeSetStatusV1::Scheduled
+                        && record.change_set == draft.change_set
+                        && record.notice == harness::NOTICE
+                        && record.approved_height == height
+                        && record.attestations.is_empty()
+                }),
+            "a validator failed to schedule exactly the authorized un-attested candidate"
+        );
+    }
+    eprintln!("BALLOT_STAGE stage=candidate_scheduled height={height}");
+    let scheduled = harness::ScheduledChangeSet {
+        id: draft.id,
+        change_set: draft.change_set,
+    };
+    harness::attest_on_every_validator(network, &client, &scheduled)?;
+    eprintln!("BALLOT_STAGE stage=candidate_attested validators=4");
+    let activated = harness::await_activation(network, &client, scheduled)?;
+    eprintln!("BALLOT_STAGE stage=candidate_activated height={effective_height}");
+    anonymous_ballot::exercise(network, runtime, digest)?;
+    let (network, runtime, _beacon) = provisioned;
+    runtime.block_on(network.shutdown_and_release());
     eprintln!(
         "GOVERNED_ACTIVATION_COMPLETE validators=4 addition={} change_set={} height={}",
         harness::PARLIAMENT_ANONYMOUS,

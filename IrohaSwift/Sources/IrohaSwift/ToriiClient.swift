@@ -22535,7 +22535,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let (data, response) = try await sendBoundedResponse(
             request,
             context: "fee quote",
-            maximumBytes: Self.feeQuoteResponseMaximumBytes
+            maximumBytes: Self.feeQuoteResponseMaximumBytes,
+            requireDirectTransactionResponse: true
         )
         try ensureStatus(response, equals: 200, responseBody: data)
         try ensureResponseMediaType(response, equals: "application/json")
@@ -22596,7 +22597,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let (data, response) = try await sendBoundedResponse(
             request,
             context: "fee sponsor program",
-            maximumBytes: Self.feeSponsorProgramResponseMaximumBytes
+            maximumBytes: Self.feeSponsorProgramResponseMaximumBytes,
+            requireDirectTransactionResponse: true
         )
         try ensureStatus(response, equals: 200, responseBody: data)
         try ensureResponseMediaType(response, equals: "application/json")
@@ -23926,7 +23928,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     private func sendBoundedResponse(
         _ request: URLRequest,
         context: String,
-        maximumBytes: Int
+        maximumBytes: Int,
+        requireDirectTransactionResponse: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
         precondition(maximumBytes > 0)
         if let url = request.url,
@@ -23951,10 +23954,20 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 bytes.task.cancel()
                 throw ToriiClientError.invalidResponse
             }
-            recordObservedServerClock(from: http, observedAtLocalMs: observedAtLocalMs)
-
             let declaredLength: Int?
             do {
+                // A custom session can report a different destination even
+                // when the URLSession delegate refused every redirect.
+                if requireDirectTransactionResponse {
+                    guard let expected = request.url, http.url?.absoluteString == expected.absoluteString else {
+                        throw ToriiClientError.invalidPayload("\(context) response URL does not match the request")
+                    }
+                    if (200..<300).contains(http.statusCode),
+                       http.value(forHTTPHeaderField: "x-iroha-reject-code") != nil {
+                        throw ToriiClientError.invalidPayload("\(context) success carries a rejection header")
+                    }
+                }
+                recordObservedServerClock(from: http, observedAtLocalMs: observedAtLocalMs)
                 declaredLength = try Self.validatedContentLength(
                     http,
                     context: context,
@@ -24063,7 +24076,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                       body: data,
                                       headers: headers)
         let (responseData, response) = try await sendBoundedResponse(
-            request, context: "transaction submission", maximumBytes: 1_048_576
+            request, context: "transaction submission", maximumBytes: 1_048_576,
+            requireDirectTransactionResponse: true
         )
         try ensureStatus(response, equals: 202, responseBody: responseData)
         let entrypoint = try ToriiRequestValidation.exactTransactionHashHex(
@@ -24074,8 +24088,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             try ToriiRequestValidation.exactTransactionHashHex($0, field: "x-iroha-signed-transaction-hash")
         }
         // Sealed entrypoints may carry a different signed identity or none at all.
-        guard response.value(forHTTPHeaderField: "x-iroha-reject-code") == nil,
-              path != "/v1/pipeline/transactions" || signed == entrypoint,
+        guard path != "/v1/pipeline/transactions" || signed == entrypoint,
               expectedHash == nil || expectedHash == entrypoint else {
             throw ToriiClientError.invalidPayload("transaction acknowledgement contradicts the submission")
         }
@@ -24124,7 +24137,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         request.cachePolicy = .reloadIgnoringLocalCacheData
         // Match iroha_torii_shared::PIPELINE_TRANSACTION_STATUS_NOT_FOUND_MAX_BYTES.
         let (data, response) = try await sendBoundedResponse(
-            request, context: "pipeline transaction status", maximumBytes: 4096
+            request, context: "pipeline transaction status", maximumBytes: 4096,
+            requireDirectTransactionResponse: true
         )
         if response.statusCode == 404 {
             try ensureResponseMediaType(response, equals: "application/json")

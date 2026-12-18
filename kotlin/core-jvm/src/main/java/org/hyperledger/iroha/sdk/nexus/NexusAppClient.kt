@@ -18,6 +18,7 @@ import org.hyperledger.iroha.sdk.client.ClientResponse
 import org.hyperledger.iroha.sdk.client.IrohaClient
 import org.hyperledger.iroha.sdk.client.PipelineStatusOptions
 import org.hyperledger.iroha.sdk.client.TransactionFinality
+import org.hyperledger.iroha.sdk.core.model.DEFAULT_TRANSACTION_TTL_MS
 import org.hyperledger.iroha.sdk.core.model.Executable
 import org.hyperledger.iroha.sdk.core.model.JsonValue
 import org.hyperledger.iroha.sdk.core.model.TransactionPayload
@@ -150,13 +151,15 @@ class NexusAppClient @JvmOverloads constructor(
             "transfer input signingPublicKey" to input.signingPublicKey,
             "config.signingPublicKey" to config.signingPublicKey,
         )
+        // Keep the draft reproducible when the caller omitted either signed time field.
+        val creationTimeMs = input.creationTimeMs ?: System.currentTimeMillis()
         val normalized = NexusTransferInput(
             sourceAssetId = input.sourceAssetId,
             quantity = input.quantity,
             destinationAccountId = input.destinationAccountId,
             feePayment = input.feePayment,
-            creationTimeMs = input.creationTimeMs,
-            ttlMs = input.ttlMs,
+            creationTimeMs = creationTimeMs,
+            ttlMs = input.ttlMs ?: DEFAULT_TRANSACTION_TTL_MS,
             nonce = input.nonce,
             metadata = input.metadata,
             authority = authority,
@@ -170,12 +173,11 @@ class NexusAppClient @JvmOverloads constructor(
         val payload = TransactionPayload(
             networkId = config.networkId,
             authority = authority,
-            creationTimeMs = normalized.creationTimeMs ?: System.currentTimeMillis(),
+            creationTimeMs = creationTimeMs,
             executable = Executable.instructions(listOf(instruction)),
             timeToLiveMs = normalized.ttlMs,
             nonce = normalized.nonce,
             feePayment = normalized.feePayment,
-
             metadata = normalized.metadata.mapValues { JsonValue.string(it.value) },
         )
         val payloadBytes = codecAdapter.encodeTransaction(payload)

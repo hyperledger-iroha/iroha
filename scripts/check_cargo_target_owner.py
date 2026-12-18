@@ -72,9 +72,19 @@ def cargo_selection(arguments: list[str]) -> tuple[list[str], Path | None, Path 
         if argument == "-C" or argument.startswith("-C"):
             raise ValueError("cargo-fast does not accept Cargo -C; invoke the selected source tree's wrapper")
         key, separator, value = argument.partition("=")
+        if command is not None and argument.startswith("-") and not argument.startswith("--"):
+            # Cargo accepts -m PATH, -m=PATH and -mPATH, including after
+            # clustered switches. Stop at the first option taking a value:
+            # the m in -pmodel or -Fmemory belongs to that option's value.
+            short = argument[1:].lstrip("vqrn")
+            if short.startswith("m"):
+                suffix = short[1:]
+                key = "--manifest-path"
+                separator = "=" if suffix else ""
+                value = suffix.removeprefix("=")
         if key in {"--config", "--manifest-path", "--target-dir", "--build-dir", "-Z", "--color"}:
             if not separator:
-                if index == len(arguments):
+                if index == len(arguments) or (key == "--manifest-path" and arguments[index].startswith("-")):
                     raise ValueError(f"missing argument for {key}")
                 value = arguments[index]
                 index += 1
@@ -83,6 +93,8 @@ def cargo_selection(arguments: list[str]) -> tuple[list[str], Path | None, Path 
             if key in {"--config", "-Z"}:
                 prefix.extend((key, value))
             elif key == "--manifest-path":
+                if manifest is not None:
+                    raise ValueError("Cargo accepts only one --manifest-path or -m")
                 manifest = Path(value)
             elif key == "--target-dir":
                 target = Path(value)

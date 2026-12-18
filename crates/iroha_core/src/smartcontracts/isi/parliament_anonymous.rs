@@ -338,11 +338,9 @@ fn create_attempt(
     if attempts.get(&id).is_some() {
         return Err(refused("the anonymous Parliament attempt already exists"));
     }
-    // A retry continues its terminal, non-enacted predecessor and inherits the redraw
-    // units the proposal has consumed (design §8.1), and its purpose.
-    let mut inherited = None;
-    let randomness_redraws_before_attempt = match previous_id {
-        None => 0,
+    // Both the spent units and the ceiling belong to the proposal lineage (§8.1).
+    let (inherited, randomness_redraws_before_attempt) = match previous_id {
+        None => (None, 0),
         Some(previous) => {
             let predecessor = attempts.get(&previous).ok_or_else(|| {
                 refused("an anonymous Parliament retry requires its exact predecessor")
@@ -357,15 +355,16 @@ fn create_attempt(
                     "an anonymous Parliament retry requires a terminal non-enacted predecessor",
                 ));
             }
-            inherited = Some(*predecessor.purpose());
-            predecessor
+            let ceiling = predecessor.policy().sortition_policy.max_randomness_redraws;
+            let used = predecessor
                 .randomness_redraws_used()
-                .map_err(|error| refused(format!("predecessor redraw count: {error}")))?
+                .map_err(|error| refused(format!("predecessor redraw count: {error}")))?;
+            (Some((*predecessor.purpose(), ceiling)), used)
         }
     };
-    let purpose = if let Some(inherited) = inherited {
-        require_recorded_purpose(&inherited, &request.proposal, state)?;
-        inherited
+    let purpose = if let Some((purpose, _)) = inherited {
+        require_recorded_purpose(&purpose, &request.proposal, state)?;
+        purpose
     } else {
         committed_purpose(&request.proposal, state)?
     };
@@ -405,7 +404,11 @@ fn create_attempt(
         )));
     }
     let (risk_tier, pipeline) = anonymous_pipeline_v1(&request.proposal);
-    let policy = frozen_policy(&pipeline, state)?;
+    let mut policy = frozen_policy(&pipeline, state)?;
+    if let Some((_, ceiling)) = inherited {
+        let limit = &mut policy.sortition_policy.max_randomness_redraws;
+        *limit = (*limit).min(ceiling);
+    }
     let expected_head = match &request.proposal {
         ProposalKind::RuntimeUpgrade(proposal) => {
             crate::runtime::change_set::anonymous::expected_head(proposal, state)

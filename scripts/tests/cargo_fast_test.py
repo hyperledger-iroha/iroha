@@ -479,13 +479,17 @@ def test_target_slot_root_can_be_persisted_outside_the_checkout(tmp_path: Path) 
     assert environment["CARGO_TARGET_DIR"] == str(target_root / "routine")
 
 
-@pytest.mark.parametrize("equal_form", (False, True))
-def test_foreign_manifest_cannot_reuse_wrapper_target(tmp_path: Path, equal_form: bool) -> None:
+@pytest.mark.parametrize("selector", (
+    ("--manifest-path", "{}"), ("--manifest-path={}",),
+    ("-m", "{}"), ("-m={}",), ("-m{}",),
+    ("-vvm", "{}"), ("-qrm={}",), ("-vrm{}",),
+))
+def test_foreign_manifest_cannot_reuse_wrapper_target(tmp_path: Path, selector: tuple[str, ...]) -> None:
     frozen = tmp_path / "frozen"
     frozen.mkdir()
     manifest = frozen / "Cargo.toml"
     manifest.write_text("[workspace]\nmembers = []\n", encoding="utf-8")
-    flags = [f"--manifest-path={manifest}"] if equal_form else ["--manifest-path", str(manifest)]
+    flags = [arg.format(manifest) for arg in selector]
     result, captured, _ = _run_wrapper(
         tmp_path, "--no-sccache", "--print-env", "--", "check", *flags,
         "--target-dir", "target",
@@ -493,6 +497,41 @@ def test_foreign_manifest_cannot_reuse_wrapper_target(tmp_path: Path, equal_form
     assert result.returncode != 0
     assert "belongs to another source tree" in result.stderr
     assert not captured
+
+
+def test_short_manifest_preserves_prefix_values_and_forwarded_arguments(tmp_path: Path) -> None:
+    capture = tmp_path / "resolution.json"
+    manifest = REPO_ROOT / "member=one" / "Cargo.toml"
+    manifest.parent.mkdir()
+    manifest.write_text("[workspace]\n", encoding="utf-8")
+    arguments = ["+1.99.1", "--config", "net.offline=true", "test",
+                 "-pmodel", "-Fmemory", "-qm" + str(manifest), "--", "-m", "ignored"]
+    result, _, forwarded = _run_wrapper(
+        tmp_path, "--no-sccache", "--", *arguments,
+        extra_env={"CARGO_FAST_RESOLUTION_CAPTURE": str(capture)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert forwarded == arguments
+    query = json.loads(capture.read_text(encoding="utf-8"))
+    assert query[:3] == arguments[:3]
+    assert query[-2:] == ["--manifest-path", str(manifest)]
+
+
+@pytest.mark.parametrize("selectors", (
+    ("-m",), ("-vm=",), ("-qrm", "--offline"),
+    ("--manifest-path=Cargo.toml", "-m", "other/Cargo.toml"),
+    ("-vmother/Cargo.toml", "--manifest-path", "Cargo.toml"),
+    ("-mCargo.toml", "-m=Cargo.toml"),
+))
+def test_invalid_manifest_selector_stops_before_metadata(tmp_path: Path, selectors: tuple[str, ...]) -> None:
+    capture = tmp_path / "resolution.json"
+    result, captured, _ = _run_wrapper(
+        tmp_path, "--no-sccache", "--", "check", *selectors,
+        extra_env={"CARGO_FAST_RESOLUTION_CAPTURE": str(capture)},
+    )
+    assert result.returncode != 0
+    assert "manifest" in result.stderr
+    assert not captured and not capture.exists()
 
 
 @pytest.mark.parametrize("flags", (("-C", "elsewhere"), ("-Celsewhere",)))

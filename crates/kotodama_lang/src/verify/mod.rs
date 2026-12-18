@@ -36,25 +36,61 @@ use kotodama_verify::{
     search::Limits,
     term::{Arena, FormulaId, FormulaNode, MapNode, TermNode},
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use value::Unsupported;
 
 /// The proved specification of a seiyaku this one calls, bound to the code hash of the artifact
-/// its source compiles to.
+/// its source compiles to. Keep the original specifications (or their clones) of its
+/// dependencies in order when reusing this proof.
 #[derive(Clone)]
 pub struct CalleeSpecification {
     /// Name of the callee seiyaku.
-    pub name: String,
+    pub(crate) name: String,
     /// Code hash of the artifact its source compiles to. A call uses its clauses only when the
     /// imported artifact has this hash, which the host checks before it enters the callee.
-    pub code_hash: iroha_crypto::Hash,
-    /// Its typed source.
-    pub program: std::sync::Arc<TypedProgram>,
+    pub(crate) code_hash: iroha_crypto::Hash,
+    /// Each verification owns a fresh typed program. Clones share this proof identity.
+    pub(crate) program: Arc<TypedProgram>,
+    /// The exact ordered proof inputs, including transitive dependencies. Different
+    /// specifications can compile to the same artifact, so hashes alone cannot bind them.
+    pub(crate) dependencies: Arc<[Arc<TypedProgram>]>,
     /// Whether every obligation of its source was proved. Clauses of a callee that is not proved
     /// are never used.
-    pub proved: bool,
+    pub(crate) proved: bool,
+    /// Whether public methods were proved for arbitrary projected balances and totals.
+    pub(crate) queued_ledger: bool,
     /// Whether its bytecode was compared and every public function implements its source.
-    pub bytecode: bool,
+    pub(crate) bytecode: bool,
+}
+
+impl CalleeSpecification {
+    /// Code hash checked by the host when entering this seiyaku.
+    #[must_use]
+    pub fn code_hash(&self) -> iroha_crypto::Hash {
+        self.code_hash
+    }
+
+    /// Whether every obligation was proved with the recorded dependencies.
+    #[must_use]
+    pub fn is_proved(&self) -> bool {
+        self.proved
+    }
+
+    fn matches_dependencies(&self, earlier: &[Self]) -> bool {
+        // Apply the same reachability filter as when constructing the proof. An
+        // unrelated sibling can occur anywhere in the prefix.
+        let called = called_artifacts(&self.program, earlier);
+        let mut expected = self.dependencies.iter();
+        earlier
+            .iter()
+            .filter(|other| called.contains(&other.code_hash))
+            .all(|other| {
+                expected
+                    .next()
+                    .is_some_and(|program| Arc::ptr_eq(program, &other.program))
+            })
+            && expected.next().is_none()
+    }
 }
 
 impl core::fmt::Debug for CalleeSpecification {
@@ -63,6 +99,7 @@ impl core::fmt::Debug for CalleeSpecification {
             .field("name", &self.name)
             .field("code_hash", &self.code_hash)
             .field("proved", &self.proved)
+            .field("queued_ledger", &self.queued_ledger)
             .field("bytecode", &self.bytecode)
             .finish_non_exhaustive()
     }
@@ -77,7 +114,10 @@ pub struct VerificationOptions {
     pub emit_lean: bool,
     /// Also compile the program and compare the emitted bytecode with it (Level 3).
     pub bytecode: bool,
-    /// Proved specifications of seiyaku this one imports, used at the calls to them.
+    /// Prove public method contracts from any queued ledger prefix. The separate
+    /// snapshot used for executable ledger reads is still nonnegative.
+    pub queued_ledger: bool,
+    /// Proved specifications of seiyaku this one imports, in dependency order.
     pub callees: Vec<CalleeSpecification>,
 }
 
@@ -94,6 +134,7 @@ impl Default for VerificationOptions {
             },
             emit_lean: false,
             bytecode: false,
+            queued_ledger: false,
             callees: Vec::new(),
         }
     }
@@ -253,6 +294,27 @@ fn needs_verification(
 #[must_use]
 pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> VerificationReport {
     let mut report = VerificationReport::new(program);
+    // Library callers can rearrange or replace proofs after verifying a callee.
+    // Check the entire chain before any machine can assume an imported clause.
+    for (index, callee) in options.callees.iter().enumerate() {
+        if !callee.proved {
+            continue;
+        }
+        let problem = if callee.queued_ledger != options.queued_ledger {
+            "was proved with a different ledger entry rule"
+        } else if !callee.matches_dependencies(&options.callees[..index]) {
+            "requires its original proof dependencies in order"
+        } else {
+            continue;
+        };
+        let mut unit = UnitReport::new(&callee.name, "callee");
+        unit.push(report::unsupported(&Unsupported::new(format!(
+            "callee `{}` {problem}",
+            callee.name
+        ))));
+        report.push(unit);
+        return report;
+    }
     let effectful = effectful_functions(program);
     // Only the source summary rule can use this frame. The bytecode
     // comparison still checks the emitted instructions independently.
@@ -291,23 +353,78 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
         if function.modifiers.is_test || !needs_verification(program, &callers, function) {
             continue;
         }
-        let mut machine = Machine::new(program, effectful.clone());
-        machine.storage_only.clone_from(&storage_only);
-        machine.callees.clone_from(&options.callees);
-        let outcome = machine.verify(function);
-        let unit = discharge(
-            program,
-            &mut machine,
-            &function.name,
-            report::kind_name(function.modifiers.kind),
-            outcome,
-            options,
-        );
+        let check = |project_reads| {
+            let mut machine = Machine::new(program, effectful.clone());
+            machine.storage_only.clone_from(&storage_only);
+            machine.callees.clone_from(&options.callees);
+            machine.queued_ledger = options.queued_ledger;
+            machine.project_reads = project_reads;
+            let outcome = machine.verify(function);
+            let unit = discharge(
+                program,
+                &mut machine,
+                &function.name,
+                report::kind_name(function.modifiers.kind),
+                outcome,
+                options,
+            );
+            (unit, machine.has_quantified_reads)
+        };
+        let (mut unit, reads) = check(false);
+        // The ordinary encoding is more precise for presence and range queries.
+        // Only fill unknowns, never replace a proof, refutation or diagnostic
+        // with a verdict from the coarser zero-default projection.
+        if reads
+            && unit
+                .obligations
+                .iter()
+                .any(|o| o.status == ObligationStatus::Unknown)
+        {
+            let (retry, _) = check(true);
+            for (item, alternative) in unit.obligations.iter_mut().zip(retry.obligations) {
+                if item.status == ObligationStatus::Unknown
+                    && alternative.status == ObligationStatus::Proved
+                    && item.id == alternative.id
+                    && item.kind == alternative.kind
+                    && item.title == alternative.title
+                    && item.location == alternative.location
+                {
+                    *item = alternative;
+                }
+            }
+        }
         report.push(unit);
     }
     report.note_assumptions(program);
     note_callees(program, options, &mut report);
     report
+}
+
+/// Reachable proof dependencies. The driver verifies sources in dependency order,
+/// so every proof can depend only on earlier entries. Walk that order backwards,
+/// following actual calls by artifact hash, including imports of proved callees.
+pub(crate) fn called_artifacts(
+    program: &TypedProgram,
+    callees: &[CalleeSpecification],
+) -> BTreeSet<iroha_crypto::Hash> {
+    fn extend(program: &TypedProgram, imported: &mut BTreeSet<iroha_crypto::Hash>) {
+        for TypedItem::Function(function) in &program.items {
+            builtins::visit_calls(&function.body, &mut |target, _| {
+                if let CallTarget::Contract(method) = target {
+                    imported.insert(method.contract.code_hash);
+                }
+            });
+        }
+    }
+
+    let mut imported = BTreeSet::new();
+    extend(program, &mut imported);
+    for callee in callees.iter().rev() {
+        if callee.proved && imported.contains(&callee.code_hash) {
+            extend(&callee.program, &mut imported);
+        }
+    }
+    imported
 }
 
 /// What the use of each callee rests on, and the callees that cannot be used.
@@ -316,13 +433,11 @@ fn note_callees(
     options: &VerificationOptions,
     report: &mut VerificationReport,
 ) {
-    let mut imported = BTreeSet::new();
-    for TypedItem::Function(function) in &program.items {
-        builtins::visit_calls(&function.body, &mut |target, _| {
-            if let CallTarget::Contract(method) = target {
-                imported.insert(method.contract.code_hash);
-            }
-        });
+    let imported = called_artifacts(program, &options.callees);
+    if options.queued_ledger {
+        report.assumptions.push(
+            "public method proofs allow arbitrary queued balances and totals at entry; executable reads use the nonnegative invocation snapshot".to_owned(),
+        );
     }
     if options.bytecode && !imported.is_empty() {
         report.assumptions.push(
@@ -501,6 +616,20 @@ fn discharge(
                 None => Verdict::Refuted(model),
             },
             verdict => verdict,
+        };
+        // A caller and a nested contract can quantify over the same ledger row.
+        // Try that row before branching if on-demand instantiation was inconclusive.
+        let verdict = if options.queued_ledger
+            && !options.callees.is_empty()
+            && matches!(verdict, Verdict::Unknown(_))
+            && let Some(proof) = kotodama_verify::search::prove_at_witnesses(
+                &mut machine.arena,
+                &obligation,
+                options.limits,
+            ) {
+            Verdict::Proved(proof)
+        } else {
+            verdict
         };
         let lean = match (&verdict, options.emit_lean) {
             (Verdict::Proved(certificate), true) => Some((

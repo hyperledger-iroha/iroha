@@ -2039,10 +2039,23 @@ public final class IrohaSDK: @unchecked Sendable {
 
     private func submitTransactionOnce(envelope: SignedTransactionEnvelope,
                                        options: PipelineSubmitOptions) async throws -> ToriiSubmitTransactionResponse? {
+        try Task.checkCancellation()
         try envelope.validateSubmissionHash()
         let idempotencyKey = options.idempotencyKeyFactory?(envelope)
-        return try await toriiClient.submitTransaction(data: envelope.norito,
-                                                       idempotencyKey: idempotencyKey)
+        try Task.checkCancellation()
+        let receipt = try await toriiClient.submitTransaction(data: envelope.norito,
+                                                              idempotencyKey: idempotencyKey)
+        // Custom submitters can acknowledge with no body. A receipt must bind
+        // both identities to the one external transaction we dispatched.
+        if let receipt {
+            let hash = envelope.hashHex
+            guard receipt.hash == hash, receipt.payload.signedTransactionHash == hash else {
+                throw ToriiClientError.invalidPayload(
+                    "Submission outcome unknown. Both receipt hashes must match transaction \(hash)."
+                )
+            }
+        }
+        return receipt
     }
 
     public func submit(mint request: MintRequest, keypair: Keypair, completion: @Sendable @escaping (Error?) -> Void) throws {

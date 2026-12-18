@@ -125,7 +125,8 @@ export interface NexusSignableTransaction {
 }
 
 export interface NexusTransferDraft {
-  input: Record<string, unknown>;
+  /** Reusable transfer input with the creation time and lifetime used for encoding. */
+  input: NexusTransferInput & { creationTimeMs: number; ttlMs: number };
   signable: NexusSignableTransaction;
 }
 

@@ -55,6 +55,44 @@ fn world_views_keep_the_callers_catalog_on_the_default_stack() {
 }
 
 #[test]
+fn world_view_refusal_defers_only_the_acquired_readers() {
+    on_default_stack("world-view-refusal", || {
+        let world = World::new();
+        // Sample the prefix, the single exposed privacy field, the start of
+        // the suffix and its last table. A foreign slot refuses before pinning.
+        let observe = || {
+            [
+                world.accounts.observe_reader_release(),
+                world.privacy_commitments.observe_reader_release(),
+                world.proofs.observe_reader_release(),
+                world.sccp_light_client_profiles.observe_reader_release(),
+            ]
+        };
+        for refused in 0..4 {
+            let mut releases = view_acquisition::WorldReadReleases::new(&world);
+            let slots = [
+                &mut releases.accounts,
+                &mut releases.privacy_commitments,
+                &mut releases.proofs,
+                &mut releases.sccp_light_client_profiles,
+            ];
+            *slots[refused] = world.domains.reader_releases();
+            let before = observe();
+            assert!(matches!(
+                world.try_view_retaining(&mut releases, DataSpaceCatalog::default()),
+                Err(StateViewError::Changed)
+            ));
+            assert_eq!(observe(), before, "the caller still holds the releases");
+            drop(releases);
+            for (index, after) in observe().iter().enumerate() {
+                assert_eq!(after != &before[index], index < refused);
+            }
+        }
+        assert_eq!(world.view().dataspace_catalog, DataSpaceCatalog::default());
+    });
+}
+
+#[test]
 fn world_json_uses_canonical_fields_and_checked_writer() {
     let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
     let fields = <World as json::FastJsonWrite>::json_object_field_order()

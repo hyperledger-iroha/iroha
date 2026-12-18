@@ -4724,7 +4724,19 @@ fn atomic_private_settlement_n3_wallet_pool_reuse() -> Result<()> {
     thread::Builder::new()
         .name("atomic-private-settlement-pool-reuse".to_owned())
         .stack_size(TEST_STACK_BYTES)
-        .spawn(atomic_private_settlement_onecall::pool_reuse::run)?
+        .spawn(|| atomic_private_settlement_onecall::pool_reuse::run(false))?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+#[test]
+#[ignore = "sixteen real validators, two pairs of disjoint spends across three live pools"]
+fn atomic_private_settlement_n3_disjoint_wallet_recovery() -> Result<()> {
+    thread::Builder::new()
+        .name("atomic-private-settlement-disjoint".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(|| atomic_private_settlement_onecall::pool_reuse::run(true))?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }

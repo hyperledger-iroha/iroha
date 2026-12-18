@@ -138,8 +138,11 @@ public struct NexusTransferInput: Sendable {
     public let feePayment: FeePaymentIntent
     public let authority: String?
     public let signingPublicKey: Data?
+    /// The draft records the current Unix time in milliseconds when omitted.
     public let creationTimeMs: UInt64?
+    /// A missing lifetime selects the transaction builder default of 100 seconds.
     public let ttlMs: UInt64?
+    /// Optional nonce. A supplied value must be positive.
     public let nonce: UInt32?
     public let metadata: [String: String]
 
@@ -176,6 +179,19 @@ public struct NexusTransferInput: Sendable {
                            ttlMs: ttlMs,
                            nonce: nonce,
                            metadata: metadata)
+    }
+
+    /// Resolve the clock once per draft and match the Rust builder's lifetime.
+    fileprivate func resolvedTiming() throws -> (creationTimeMs: UInt64, ttlMs: UInt64, nonce: UInt32?) {
+        let lifetime = ttlMs ?? 100_000
+        guard lifetime > 0 else {
+            throw NexusAppError(code: "invalid_ttl", message: "Transfer ttlMs must be positive.")
+        }
+        guard nonce != 0 else {
+            throw NexusAppError(code: "invalid_nonce", message: "Transfer nonce must be positive when supplied.")
+        }
+        let timestamp = creationTimeMs ?? UInt64((Date().timeIntervalSince1970 * 1_000).rounded())
+        return (timestamp, lifetime, nonce)
     }
 }
 
@@ -537,6 +553,7 @@ public final class NexusAppClient {
         )
         let quantity = try KotodamaNumericV1Codec
             .decodeQuantityJSON(input.quantity).canonicalString
+        let timing = try input.resolvedTiming()
         let normalized = NexusTransferInput(
             sourceAssetID: input.sourceAssetID,
             quantity: quantity,
@@ -544,9 +561,9 @@ public final class NexusAppClient {
             feePayment: input.feePayment,
             authority: authority,
             signingPublicKey: controller.publicKey,
-            creationTimeMs: input.creationTimeMs,
-            ttlMs: input.ttlMs,
-            nonce: input.nonce,
+            creationTimeMs: timing.creationTimeMs,
+            ttlMs: timing.ttlMs,
+            nonce: timing.nonce,
             metadata: input.metadata
         )
         let payloadBytes = try transactionCodec.buildTransferPayload(input: normalized,
@@ -857,6 +874,7 @@ private enum SwiftNexusTransferPayloadEncoder {
                        accountChainDiscriminant: UInt16,
                        authority: String) throws -> Data {
         let quantity = try KotodamaNumericV1Codec.decodeQuantityJSON(input.quantity).canonicalString
+        let timing = try input.resolvedTiming()
         let instruction = TransferInstructionInput(
             sourceAssetID: input.sourceAssetID,
             quantity: quantity,
@@ -867,9 +885,9 @@ private enum SwiftNexusTransferPayloadEncoder {
             networkId: networkId,
             accountChainDiscriminant: accountChainDiscriminant,
             authority: authority,
-            creationTimeMs: input.creationTimeMs ?? currentTimeMillis(),
-            ttlMs: input.ttlMs,
-            nonce: input.nonce,
+            creationTimeMs: timing.creationTimeMs,
+            ttlMs: timing.ttlMs,
+            nonce: timing.nonce,
             feePayment: input.feePayment,
             metadata: input.metadata.mapValues { .string($0) }
         )
@@ -880,7 +898,7 @@ private enum SwiftNexusTransferPayloadEncoder {
                                       accountChainDiscriminant: UInt16,
                                       authority: String,
                                       creationTimeMs: UInt64,
-                                      ttlMs: UInt64?,
+                                      ttlMs: UInt64,
                                       nonce: UInt32?,
                                       feePayment: FeePaymentIntent,
                                       metadata: [String: ToriiJSONValue]) throws -> Data {
@@ -1052,11 +1070,6 @@ private enum SwiftNexusTransferPayloadEncoder {
         entry.writeField(jsonField.data)
         return entry.data
     }
-
-    private static func currentTimeMillis() -> UInt64 {
-        UInt64((Date().timeIntervalSince1970 * 1_000).rounded())
-    }
-
 }
 
 /// A signing key supplied for a single-key account and bound to it by its commitment.

@@ -52,9 +52,13 @@ pub struct VerifyArgs {
     /// Include the complete compared image and compiled imports as hex in the JSON report.
     #[arg(long, requires = "bytecode")]
     include_artifacts: bool,
+    /// Prove public methods also for arbitrary queued balances and totals at entry.
+    /// Applies to the main source and every supplied callee.
+    #[arg(long)]
+    queued_ledger: bool,
     /// Source of a seiyaku this one imports. It is verified first; when it compiles to the
     /// imported artifact, calls to that artifact may rely on its proved `ensures` about the
-    /// parameters and the result. Repeat for several callees.
+    /// parameters, result and ledger. Supply dependencies before their callers.
     #[arg(long, value_name = "SOURCE")]
     callee: Vec<PathBuf>,
     #[command(flatten)]
@@ -75,6 +79,7 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
         lean,
         bytecode,
         include_artifacts,
+        queued_ledger,
         callee,
         capabilities,
         selection,
@@ -94,10 +99,14 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
     let mut options = VerificationOptions {
         emit_lean: emit_lean.is_some() || lean.is_some(),
         bytecode,
+        queued_ledger,
         ..VerificationOptions::default()
     };
     for callee in &callee {
-        let root = source_root_for_input(callee, None).map_err(KotoError::Io)?;
+        // A project-level source root also constrains the supplied dependencies.
+        // A nested caller may import an artifact elsewhere in the same project.
+        let root = source_root_for_input(callee, selection.source_root.as_deref())
+            .map_err(KotoError::Io)?;
         let graph = discover_source_link_request(callee, &root, Vec::new(), Vec::new())
             .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
         let specification = driver
@@ -729,13 +738,20 @@ mod tests {
     const POOL: &str = "seiyaku Pool { error enum PoolError { Bad = 1 } view fn double(int amount) authorize(anyone) -> int requires(amount >= 0 && amount <= 1000, PoolError::Bad) ensures(result == amount * 2) { amount * 2 } }";
 
     fn verify_with_callees(caller: &Path, callees: &[&Path]) -> VerificationReport {
+        verify_calls(caller, callees, false)
+    }
+
+    fn verify_calls(caller: &Path, callees: &[&Path], queued_ledger: bool) -> VerificationReport {
         let driver = BuildDriver::new(CompilerSession::default(), "koto-verify-test");
         let graph = |source: &Path| {
             let root = source_root_for_input(source, None).expect("a source root");
             discover_source_link_request(source, &root, Vec::new(), Vec::new())
                 .expect("the sources link")
         };
-        let mut options = VerificationOptions::default();
+        let mut options = VerificationOptions {
+            queued_ledger,
+            ..VerificationOptions::default()
+        };
         for callee in callees {
             let specification = driver
                 .verify_callee(graph(callee), &options)
@@ -745,6 +761,166 @@ mod tests {
         driver
             .verify_project(graph(caller), &options)
             .expect("the caller checks")
+    }
+
+    #[test]
+    fn queued_method_proof_cannot_assume_entry_balances_are_nonnegative() {
+        let source = r"seiyaku Opening {
+    kotoage fn check(AccountId who, AssetDefinitionId asset) authorize(anyone)
+        ensures(ledger::asset::balance(account: who, asset_definition: asset) >= 0)
+        ensures(ledger::asset::total_supply(asset_definition: asset) >= 0)
+    {}
+}";
+        let (directory, _, caller) = callee_project_with(POOL, source);
+        assert!(verify_with_callees(&caller, &[]).is_proved());
+        let report = verify_calls(&caller, &[], true);
+        assert!(!report.is_proved(), "{}", table(&report, "caller.ko"));
+        assert_eq!(report.obligations().count(), 2);
+        assert_eq!(report.count(ObligationStatus::Proved), 0);
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+    }
+
+    fn nested_ledger_project() -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let pool = r"seiyaku Pool {
+    kotoage fn pay(AccountId src, AccountId dst, AssetDefinitionId asset) authorize(anyone)
+        ensures(ledger::asset::total_supply(asset_definition: asset) == old(ledger::asset::total_supply(asset_definition: asset)))
+    {
+        ledger::asset::transfer(source: src, destination: dst, asset_definition: asset, amount: 1);
+    }
+}";
+        let middle = r#"seiyaku Middle {
+    import seiyaku "./pool.to" as Pool;
+    kotoage fn relay(bytes target, AccountId src, AccountId dst, AssetDefinitionId asset) authorize(anyone)
+        ensures(ledger::asset::total_supply(asset_definition: asset) == old(ledger::asset::total_supply(asset_definition: asset)))
+    {
+        ledger::asset::transfer(source: src, destination: dst, asset_definition: asset, amount: 1);
+        Pool::at(address: target).pay(src: src, dst: dst, asset: asset);
+    }
+}"#;
+        let outer = r#"seiyaku Outer {
+    import seiyaku "./middle.to" as Middle;
+    kotoage fn send(bytes venue, bytes target, AccountId src, AccountId dst, AssetDefinitionId asset) authorize(anyone)
+        ensures(ledger::asset::total_supply(asset_definition: asset) == old(ledger::asset::total_supply(asset_definition: asset)))
+    {
+        Middle::at(address: venue).relay(target: target, src: src, dst: dst, asset: asset);
+    }
+}"#;
+        let (directory, leaf, caller) = callee_project_with(pool, outer);
+        let relay = directory.join("middle.ko");
+        // The artifact is compiled without the dependency-specific contract.
+        let plain = middle
+            .lines()
+            .filter(|line| !line.contains("ensures("))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&relay, plain).expect("write the middle source");
+        let graph = discover_source_link_request(&relay, &directory, Vec::new(), Vec::new())
+            .expect("the middle source links");
+        let driver = BuildDriver::new(CompilerSession::default(), "koto-verify-test");
+        let image = driver
+            .compile_project(graph, "middle.ko")
+            .expect("the middle source builds");
+        std::fs::write(directory.join("middle.to"), image.artifact).expect("write middle artifact");
+        std::fs::write(&relay, middle).expect("restore the specification");
+        (directory, leaf, relay, caller)
+    }
+
+    #[test]
+    fn nested_ledger_clauses_need_the_complete_proved_chain() {
+        let (directory, leaf, relay, caller) = nested_ledger_project();
+        let full = verify_calls(&caller, &[&leaf, &relay], true);
+        let text = table(&full, "caller.ko");
+        assert!(full.is_proved(), "{text}");
+        for name in ["Pool", "Middle"] {
+            assert!(
+                text.contains(&format!("calls enter `{name}` only as the artifact")),
+                "{text}"
+            );
+        }
+        // An ordinary callee has an entry premise the queued debit cannot establish.
+        assert!(!verify_with_callees(&caller, &[&leaf, &relay]).is_proved());
+        assert!(!verify_calls(&caller, &[&relay], true).is_proved());
+        assert!(!verify_calls(&caller, &[&relay, &leaf], true).is_proved());
+        let pool = std::fs::read_to_string(&leaf).expect("read the leaf");
+        std::fs::write(&leaf, pool.replace("amount: 1", "amount: 2")).expect("replace leaf");
+        assert!(!verify_calls(&caller, &[&leaf, &relay], true).is_proved());
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+    }
+
+    #[test]
+    fn reused_middle_proof_requires_its_exact_ledger_dependencies() {
+        let (directory, leaf, relay, caller) = nested_ledger_project();
+        let driver = BuildDriver::new(CompilerSession::default(), "koto-verify-test");
+        let graph = |source: &Path| {
+            discover_source_link_request(source, &directory, Vec::new(), Vec::new())
+                .expect("the sources link")
+        };
+        let prove = |source: &Path, options: &VerificationOptions| {
+            driver
+                .verify_callee(graph(source), options)
+                .expect("the callee checks")
+        };
+        let check = |options: &VerificationOptions| {
+            driver
+                .verify_project(graph(&caller), options)
+                .expect("the caller checks")
+        };
+        let queued = VerificationOptions {
+            queued_ledger: true,
+            ..VerificationOptions::default()
+        };
+        let pool = prove(&leaf, &queued);
+        let mut chain = queued.clone();
+        chain.callees.push(pool.clone());
+        let middle = prove(&relay, &chain);
+        assert!(middle.is_proved());
+        chain.callees.push(middle.clone());
+        assert!(check(&chain.clone()).is_proved());
+
+        let mut detached = queued.clone();
+        detached.callees.push(middle.clone());
+        assert!(!check(&detached).is_proved());
+        assert!(!prove(&caller, &detached).is_proved());
+        detached.callees.push(pool.clone());
+        assert!(!check(&detached).is_proved());
+
+        let mut ordinary = chain.clone();
+        ordinary.queued_ledger = false;
+        let report = check(&ordinary);
+        assert!(!report.is_proved());
+        assert!(table(&report, "caller.ko").contains("different ledger entry rule"));
+
+        // Re-proving the pair makes another valid chain. Its middle proof must
+        // remain paired with the leaf that justified it.
+        let mut fresh = queued.clone();
+        fresh.callees.push(prove(&leaf, &queued));
+        let replacement = prove(&relay, &fresh);
+        assert_eq!(replacement.code_hash(), middle.code_hash());
+        fresh.callees.push(replacement.clone());
+        assert!(check(&fresh).is_proved());
+        chain.callees[1] = replacement;
+        assert!(!check(&chain).is_proved());
+
+        // Removing the supply clause leaves an identical executable and a
+        // proved source. The old middle proof still needs the original clause.
+        let source = std::fs::read_to_string(&leaf).expect("read the leaf");
+        let plain = source
+            .lines()
+            .filter(|line| !line.contains("ensures("))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&leaf, plain).expect("remove the supply clause");
+        let weaker = prove(&leaf, &queued);
+        assert!(weaker.is_proved());
+        assert_eq!(weaker.code_hash(), pool.code_hash());
+        let mut substituted = queued;
+        substituted.callees.push(weaker);
+        assert!(!prove(&relay, &substituted).is_proved());
+        substituted.callees.push(middle);
+        let report = check(&substituted);
+        assert!(!report.is_proved());
+        assert!(table(&report, "caller.ko").contains("original proof dependencies in order"));
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
     }
 
     #[test]

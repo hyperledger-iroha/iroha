@@ -100,6 +100,9 @@ internal class FeeQuoteRetryV1<T>(
                 if (ended()) return@whenComplete
                 try {
                     if (failure != null) throw unwrap(failure)
+                    // Check the destination before consuming either a price or a
+                    // capacity response that would authorize another signature.
+                    response.requireTransactionRead(signed.uri, "Fee quote")
                     val quote = consume(signed, response)
                     if (!ended()) result.complete(quote)
                 } catch (error: Throwable) {

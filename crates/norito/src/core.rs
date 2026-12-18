@@ -257,48 +257,23 @@ pub(crate) fn len_u64_to_usize(length: u64) -> Result<usize, Error> {
 /// Maximum padding (bytes) allowed between a Norito header and the payload when
 /// the target type's alignment is unknown.
 const MAX_HEADER_PADDING: usize = 64;
-/// Strip alignment padding that was inserted between the header and the payload.
-///
-/// Rejects inputs whose leading bytes exceed `max_padding` to prevent accepting
-/// arbitrarily padded archives.
-pub(crate) fn payload_without_leading_padding(
-    slice: &[u8],
+/// A typed frame requires exactly its layout's padding. An untyped view
+/// allows a bounded range until the caller supplies the type.
+fn payload_without_leading_padding(
+    body: &[u8],
     payload_len: usize,
-    max_padding: usize,
+    allowed: std::ops::RangeInclusive<usize>,
 ) -> Result<&[u8], Error> {
-    if slice.len() < payload_len {
+    let padding = body
+        .len()
+        .checked_sub(payload_len)
+        .ok_or(Error::LengthMismatch)?;
+    if !allowed.contains(&padding) || body[..padding].iter().any(|&b| b != 0) {
         return Err(Error::LengthMismatch);
     }
-    let padding = slice.len() - payload_len;
-    if padding > max_padding {
-        return Err(Error::LengthMismatch);
-    }
-    if padding != 0 && slice[..padding].iter().any(|&b| b != 0) {
-        return Err(Error::LengthMismatch);
-    }
-    Ok(match padding {
-        0 => slice,
-        _ => &slice[padding..],
-    })
+    Ok(&body[padding..])
 }
-/// Strip alignment padding between the header and payload, requiring an exact
-/// padding length and zero-filled padding bytes.
-pub(crate) fn payload_without_leading_padding_exact(
-    slice: &[u8],
-    payload_len: usize,
-    padding: usize,
-) -> Result<&[u8], Error> {
-    let expected = padding
-        .checked_add(payload_len)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    if slice.len() != expected {
-        return Err(Error::LengthMismatch);
-    }
-    if padding != 0 && slice[..padding].iter().any(|&b| b != 0) {
-        return Err(Error::LengthMismatch);
-    }
-    Ok(&slice[padding..])
-}
+
 const TYPE_NAME_SCHEMA_HASH_DOMAIN: &[u8] = b"norito:v1:type-name\0";
 #[cfg(feature = "schema-structural")]
 const STRUCTURAL_SCHEMA_HASH_DOMAIN: &[u8] = b"norito:v1:structural-schema\0";
@@ -2095,16 +2070,13 @@ fn check_active_header_flags(flags: u8) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(crate) fn prepare_header_decode(flags: u8, require_match: bool) -> Result<(), Error> {
+/// Start a value decode with a fresh payload context, preserving any enclosing layout.
+pub(crate) fn prepare_header_decode() {
     if decode_flags_active() {
-        if require_match {
-            check_active_header_flags(flags)?;
-        }
         clear_payload_ctx();
-        return Ok(());
+    } else {
+        reset_decode_state();
     }
-    reset_decode_state();
-    Ok(())
 }
 #[inline]
 fn current_decode_flags_effective() -> Option<u8> {
@@ -4167,8 +4139,8 @@ pub struct Header {
 impl Header {
     /// Size of the serialized header in bytes.
     ///
-    /// All fields add up to 40 bytes. We include a single padding byte at the end so that future
-    /// extensions can reuse it without shifting the payload layout.
+    /// The 40 bytes include the final layout flags byte. Type alignment padding
+    /// follows the header and is excluded from this size.
     pub const SIZE: usize = 4 + 1 + 1 + 16 + 1 + 8 + 8 + 1;
 }
 #[inline]
@@ -6921,59 +6893,100 @@ fn decode_zstd_exact(compressed: &[u8], payload_len: usize) -> Result<Vec<u8>, E
     }
     Ok(payload)
 }
-/// Validate one complete compressed frame after charging its expansion budget. Above the
-/// configured ceiling, consume the same decoder into a fixed buffer and hash incrementally.
-/// Only a complete expansion of the right length and checksum may report a local refusal.
-#[cfg(feature = "compression")]
-pub(crate) fn read_zstd_payload<R: Read>(
-    reader: R,
-    header: &Header,
-    window_log_max: Option<u32>,
-    limit: u64,
-) -> Result<Vec<u8>, Error> {
-    let payload_len = len_u64_to_usize(header.length)?;
+/// Allocate an exact buffer for a payload already charged to the decode budget.
+fn payload_buffer(len: usize) -> Result<Vec<u8>, Error> {
     let mut payload = Vec::new();
-    let mut digest = Crc64Digest::new();
-    let retain = header.length <= limit;
-    if retain {
-        payload
-            .try_reserve_exact(payload_len)
-            .map_err(|_| Error::AllocationFailed {
-                bytes: header.length,
-            })?;
-    }
-    let mut decoder = zstd::Decoder::new(reader)?.single_frame();
-    if let Some(log) = window_log_max {
-        decoder.window_log_max(log)?;
-    }
-    let mut buf = [0u8; 64 * 1024];
-    let mut remaining = payload_len;
-    while remaining > 0 {
-        let chunk = remaining.min(buf.len());
-        let read = decoder.read(&mut buf[..chunk])?;
-        if read == 0 {
-            return Err(Error::LengthMismatch);
-        }
-        if retain {
-            payload.extend_from_slice(&buf[..read]);
-        } else {
-            digest.write(&buf[..read]);
-        }
-        remaining -= read;
-    }
-    if decoder.read(&mut [0u8; 1])? != 0 || decoder.finish().read(&mut [0u8; 1])? != 0 {
-        return Err(Error::LengthMismatch);
-    }
-    let checksum = if retain {
-        crc64(&payload)
-    } else {
-        digest.sum64()
-    };
-    if checksum != header.checksum {
-        return Err(Error::ChecksumMismatch);
-    }
-    check_validated_archive_limit(header.length, limit)?;
+    payload
+        .try_reserve_exact(len)
+        .map_err(|_| Error::AllocationFailed {
+            bytes: limit_to_u64(len),
+        })?;
     Ok(payload)
+}
+
+/// Only the process ceiling can signal a local refusal. An explicit bound replaces it.
+pub(crate) enum ArchiveLimit {
+    Configured,
+    Explicit(u64),
+}
+
+impl Header {
+    pub(crate) fn check_schema<T: crate::NoritoSchema>(&self) -> Result<(), Error> {
+        if self.schema != crate::schema::identity::frame_hash::<T>() {
+            return Err(Error::SchemaMismatch);
+        }
+        Ok(())
+    }
+
+    fn require_uncompressed(&self) -> Result<(), Error> {
+        if self.compression != Compression::None {
+            return Err(Error::unsupported_compression_with(
+                self.compression as u8,
+                &[Compression::None],
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plain_payload<'a, T: crate::NoritoSchema>(
+        &self,
+        frame: &'a [u8],
+        limit: ArchiveLimit,
+    ) -> Result<&'a [u8], Error> {
+        self.require_uncompressed()?;
+        self.check_schema::<T>()?;
+        self.exact_payload(frame, payload_padding_for::<T>(self.layout_code()), limit)
+    }
+
+    /// Expand a zstd slice after budget admission, enforcing the configured ceiling
+    /// only once the compressed body and its checksum have been verified.
+    pub(crate) fn expand_payload(
+        &self,
+        frame: &[u8],
+        window_log_max: Option<u32>,
+    ) -> Result<Vec<u8>, Error> {
+        let body = frame.get(Self::SIZE..).ok_or(Error::LengthMismatch)?;
+        stream::read_payload(body, self, 0, window_log_max, max_archive_len())
+    }
+
+    fn verified_payload<'a>(
+        &self,
+        frame: &'a [u8],
+        padding: std::ops::RangeInclusive<usize>,
+    ) -> Result<&'a [u8], Error> {
+        let body = frame.get(Self::SIZE..).ok_or(Error::LengthMismatch)?;
+        let payload =
+            payload_without_leading_padding(body, len_u64_to_usize(self.length)?, padding)?;
+        if crc64(payload) != self.checksum {
+            return Err(Error::ChecksumMismatch);
+        }
+        Ok(payload)
+    }
+
+    /// The caller has checked compression and schema and knows the exact typed padding.
+    /// Verify the entire envelope before an archive ceiling may reject it.
+    pub(crate) fn exact_payload<'a>(
+        &self,
+        frame: &'a [u8],
+        padding: usize,
+        limit: ArchiveLimit,
+    ) -> Result<&'a [u8], Error> {
+        let payload = self.verified_payload(frame, padding..=padding)?;
+        match limit {
+            ArchiveLimit::Configured => {
+                check_validated_archive_limit(self.length, max_archive_len())?
+            }
+            // The verified payload length already fits usize.
+            ArchiveLimit::Explicit(limit) if self.length > limit => {
+                return Err(Error::ArchiveLengthExceeded {
+                    length: self.length,
+                    limit,
+                });
+            }
+            ArchiveLimit::Explicit(_) => {}
+        }
+        Ok(payload)
+    }
 }
 
 /// Decompress bytes produced by [`to_compressed_bytes`].
@@ -6983,45 +6996,29 @@ pub(crate) fn read_zstd_payload<R: Read>(
 ///
 /// Returns an owning archive wrapper whose [`ArchivedBox::try_deserialize`]
 /// decodes the payload under the frame's schema and layout flags. No payload
-/// context is installed until then.
+/// context is installed until then. For an uncompressed frame the owned copy
+/// is charged to any enclosing allocation budget after envelope validation.
 pub fn from_compressed_bytes<T: for<'de> NoritoDeserialize<'de>>(
     bytes: &[u8],
 ) -> Result<ArchivedBox<T>, Error> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let header = Header::read(&mut cursor)?;
+    let header = Header::read(bytes)?;
     check_active_header_flags(header.layout_code())?;
-    if header.schema != crate::schema::identity::frame_hash::<T>() {
-        return Err(Error::SchemaMismatch);
-    }
-    let payload_len = len_u64_to_usize(header.length)?;
-    let compressed = &bytes[Header::SIZE..];
+    header.check_schema::<T>()?;
     let payload = match header.compression {
         Compression::None => {
             let padding = payload_padding_for::<T>(header.layout_code());
-            let trimmed = payload_without_leading_padding_exact(compressed, payload_len, padding)?;
-            if crc64(trimmed) != header.checksum {
-                return Err(Error::ChecksumMismatch);
-            }
-            check_validated_archive_limit(header.length, max_archive_len())?;
-            let mut owned = Vec::new();
-            owned
-                .try_reserve_exact(payload_len)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: header.length,
-                })?;
-            owned.extend_from_slice(trimmed);
+            let bytes = header.exact_payload(bytes, padding, ArchiveLimit::Configured)?;
+            reserve_decode_allocation(bytes.len())?;
+            let mut owned = payload_buffer(bytes.len())?;
+            owned.extend_from_slice(bytes);
             owned
         }
-        #[cfg(feature = "compression")]
         Compression::Zstd => {
+            #[cfg(feature = "compression")]
             with_decode_limits(crate::canonical_decode_limits(bytes.len()), || {
-                reserve_decode_allocation(payload_len)
+                reserve_decode_allocation(len_u64_to_usize(header.length)?)
             })?;
-            read_zstd_payload(compressed, &header, None, max_archive_len())?
-        }
-        #[cfg(not(feature = "compression"))]
-        Compression::Zstd => {
-            return Err(std::io::Error::other("compression support disabled").into());
+            header.expand_payload(bytes, None)?
         }
     };
     Ok(ArchivedBox::from_payload(
@@ -7047,27 +7044,9 @@ pub fn from_compressed_bytes<T: for<'de> NoritoDeserialize<'de>>(
 pub fn from_bytes<'a, T: NoritoDeserialize<'a>>(
     bytes: &'a [u8],
 ) -> Result<ArchivedFrame<'a, T>, Error> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let header = Header::read(&mut cursor)?;
+    let header = Header::read(bytes)?;
     check_active_header_flags(header.layout_code())?;
-    if header.compression != Compression::None {
-        return Err(Error::unsupported_compression_with(
-            header.compression as u8,
-            &[Compression::None],
-        ));
-    }
-    if header.schema != crate::schema::identity::frame_hash::<T>() {
-        return Err(Error::SchemaMismatch);
-    }
-    let pos = cursor.position() as usize;
-    let slice = &bytes[pos..];
-    let payload_len = len_u64_to_usize(header.length)?;
-    let padding = payload_padding_for::<T>(header.layout_code());
-    let payload = payload_without_leading_padding_exact(slice, payload_len, padding)?;
-    if crc64(payload) != header.checksum {
-        return Err(Error::ChecksumMismatch);
-    }
-    check_validated_archive_limit(header.length, max_archive_len())?;
+    let payload = header.plain_payload::<T>(bytes, ArchiveLimit::Configured)?;
     Ok(ArchivedFrame {
         payload,
         schema: header.schema,
@@ -7177,51 +7156,45 @@ fn validate_decode_consumption(bytes: &[u8], used: usize) -> Result<(), Error> {
 }
 /// Validate bytes and return an archive view over the payload slice.
 pub fn from_bytes_view<'a>(bytes: &'a [u8]) -> Result<ArchiveView<'a>, Error> {
-    let view = validate_archive_view(bytes, MAX_HEADER_PADDING)?;
-    check_validated_archive_limit(view.bytes.len() as u64, max_archive_len())?;
+    let header = Header::read(bytes)?;
+    let view = header.archive_view(bytes, MAX_HEADER_PADDING)?;
+    check_validated_archive_limit(header.length, max_archive_len())?;
     Ok(view)
 }
 
-// A typed reader knows the exact alignment even when the required padding
-// exceeds the untyped ceiling. Preserve checksum, schema, then padding checks.
-// Canonical readers require their own layout's padding before decoding fields.
-fn validate_typed_archive_view<T: crate::NoritoSchema>(
-    bytes: &[u8],
-    required_layout: Option<u8>,
-) -> Result<ArchiveView<'_>, Error> {
-    let limit = MAX_HEADER_PADDING.max(payload_alignment_padding_for::<T>());
-    let view = validate_archive_view(bytes, limit)?;
-    view.check_type::<T>(required_layout.unwrap_or(view.flags))?;
-    Ok(view)
-}
+impl Header {
+    // A typed reader knows the exact alignment even when the required padding
+    // exceeds the untyped ceiling. Preserve checksum, schema, then padding checks.
+    fn typed_archive_view<'a, T: crate::NoritoSchema>(
+        &self,
+        bytes: &'a [u8],
+        required_layout: u8,
+    ) -> Result<ArchiveView<'a>, Error> {
+        let limit = MAX_HEADER_PADDING.max(payload_alignment_padding_for::<T>());
+        let view = self.archive_view(bytes, limit)?;
+        view.check_type::<T>(required_layout)?;
+        // Nominal text must also authenticate its field before applying the ceiling.
+        Ok(view)
+    }
 
-fn validate_archive_view(bytes: &[u8], minor_zero_limit: usize) -> Result<ArchiveView<'_>, Error> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let header = Header::read(&mut cursor)?;
-    if header.compression != Compression::None {
-        return Err(Error::unsupported_compression_with(
-            header.compression as u8,
-            &[Compression::None],
-        ));
+    fn archive_view<'a>(
+        &self,
+        bytes: &'a [u8],
+        minor_zero_limit: usize,
+    ) -> Result<ArchiveView<'a>, Error> {
+        self.require_uncompressed()?;
+        let max_padding = match self.layout() {
+            WireLayout::Dense => 0,
+            WireLayout::Fixed | WireLayout::Compact => minor_zero_limit,
+        };
+        let payload = self.verified_payload(bytes, 0..=max_padding)?;
+        Ok(ArchiveView {
+            bytes: payload,
+            padding_len: bytes.len() - Self::SIZE - payload.len(),
+            flags: self.layout_code(),
+            schema: self.schema,
+        })
     }
-    let pos = cursor.position() as usize;
-    let slice = &bytes[pos..];
-    let payload_len = len_u64_to_usize(header.length)?;
-    let max_padding = match header.layout() {
-        WireLayout::Dense => 0,
-        WireLayout::Fixed | WireLayout::Compact => minor_zero_limit,
-    };
-    let payload = payload_without_leading_padding(slice, payload_len, max_padding)?;
-    let padding_len = slice.len() - payload.len();
-    if crc64(payload) != header.checksum {
-        return Err(Error::ChecksumMismatch);
-    }
-    Ok(ArchiveView {
-        bytes: payload,
-        padding_len,
-        flags: header.layout_code(),
-        schema: header.schema,
-    })
 }
 /// Decode a value of `T` directly from bytes via an archive view under a
 /// payload-derived resource budget.
@@ -7238,8 +7211,9 @@ where
     T: crate::NoritoDeserialize<'a> + DecodeFromSlice<'a> + 'a,
 {
     let _state_guard = IsolatedDecodeGuard::enter();
-    let view = validate_typed_archive_view::<T>(bytes, None)?;
-    check_validated_archive_limit(view.bytes.len() as u64, max_archive_len())?;
+    let header = Header::read(bytes)?;
+    let view = header.typed_archive_view::<T>(bytes, header.layout_code())?;
+    check_validated_archive_limit(header.length, max_archive_len())?;
     let payload_src = view.as_bytes();
     let flags = view.flags;
     crate::guarded_try_deserialize(|| {

@@ -7,6 +7,8 @@ import {
   type BuildPacs009Options,
   type IsoBridgeStatus,
   type IsoMessageStatusResponse,
+  type IsoNativePayment,
+  type IsoReportedReturn,
   type IsoNexusSettlement,
   type ToriiClient,
 } from "../../../index.js";
@@ -23,6 +25,17 @@ declare const terms: IsoNexusSettlement;
 declare const customer: BuildPacs008Options;
 declare const bank: BuildPacs009Options;
 declare const client: ToriiClient;
+declare const observation: IsoMessageStatusResponse;
+const payment: IsoNativePayment | null = observation.native_payment;
+const height: number | bigint | undefined = payment?.carrier?.height;
+const receipt: string | undefined = payment?.business_settlement?.receipt_frame;
+const report: IsoReportedReturn | null = observation.reported_return;
+if (report) {
+  // @ts-expect-error A reported quantity preserves its exact decimal text.
+  const rounded: number = report.amount;
+  void rounded;
+}
+void [height, receipt];
 const bindings = {
   settlementDate: "2026-02-02",
   debtorAccount: { iban: "GB82WEST12345698765432" },

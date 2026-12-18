@@ -113,6 +113,47 @@ fn admission_owner_cannot_capture_an_identical_foreign_state_view_or_odd_generat
 }
 
 #[test]
+fn stale_caller_cannot_retire_newer_admission_or_restore_work() {
+    let mut chain = super::super::tests::chain();
+    let old = chain.state().state_view_generation();
+    chain.commit(Vec::new());
+    let state = chain.state();
+    let generation = state.state_view_generation();
+    assert_ne!(old, generation);
+    let proof = Evidence::from_native(&super::super::tests::conflict(&chain, 2)).unwrap();
+    let mut cache = AdmissionCache {
+        pending: Some(
+            AdmissionRead::capture(state, &state.view(), generation, 3, &[proof]).unwrap(),
+        ),
+        restore: Some(
+            super::super::restoration::RestorationRead::prepare_for_testing(state).unwrap(),
+        ),
+    };
+    assert!(matches!(
+        cache.retain_generation(state, old),
+        Err(EvidenceAdmissionError::Preparation(
+            EvidencePreparationError::OriginalHistoryPending
+        ))
+    ));
+    cache.retain_generation(state, generation).unwrap();
+    assert_eq!(cache.pending.as_ref().unwrap().generation, generation);
+    assert!(
+        cache
+            .restore
+            .as_ref()
+            .unwrap()
+            .belongs_to_generation(generation)
+    );
+
+    chain.commit(Vec::new());
+    let state = chain.state();
+    cache
+        .retain_generation(state, state.state_view_generation())
+        .unwrap();
+    assert!(cache.pending.is_none() && cache.restore.is_none());
+}
+
+#[test]
 fn state_admission_cache_refuses_contention_without_blocking_empty_carriers() {
     let mut chain = super::super::tests::chain();
     chain.commit(Vec::new());

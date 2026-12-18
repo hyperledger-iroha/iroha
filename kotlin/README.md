@@ -578,7 +578,9 @@ sequence advances. Encode the encrypted record for the Android radio transport a
 before calling `open`. Temporary plaintext buffers are wiped, and closing the session destroys
 its owned keys. Radio/device lifecycle qualification is separate from the host protocol tests.
 
-Nexus app requests and results are immutable values. Constructors snapshot keys, payloads,
+Nexus app requests and results are immutable values. `buildTransferDraft` resolves an omitted
+`ttlMs` to 100,000 ms. The returned draft input records the exact creation time and lifetime
+used for signing, including automatic defaults. Constructors snapshot keys, payloads,
 metadata and scopes; byte accessors return owned copies and collections reject mutation.
 `NexusSignableTransaction(payloadBytes, authority, signingPublicKey)` derives `payloadHashHex`
 from its exact owned payload. SORA Nexus uses only the canonical `ed25519` algorithm. Create a new
@@ -635,7 +637,8 @@ kinds, and noncanonical metadata. Status scope is exactly `local` or `global`. T
 `auto`, and `waitForTransactionStatus(...)` always requests `global`. Transaction-hash request values,
 status responses, and Torii receipt headers are never trimmed, case-folded, prefix-stripped, or
 decoded from byte-shaped values. Status reads reject redirects and conflicting response URIs.
-Polling accepts HTTP `200` status observations. An HTTP `404` counts as a pending observation
+Polling rejects HTTP `200` status observations carrying `x-iroha-reject-code`.
+An HTTP `404` counts as a pending observation
 only for an `application/json` error envelope of at most 4,096 bytes with code
 `pipeline_transaction_status_not_found` and matching `hash` and `global` scope in
 `details.pipeline_transaction_status_not_found`. Other responses fail the wait.
@@ -1248,7 +1251,10 @@ capacity retries. The budget is the configured request timeout capped at 15
 seconds, with 15 seconds for a zero timeout. A signer or observer can block
 its own thread. The transport receives only the time left after signing and
 request observers. The client checks the deadline again before accepting the
-quote. Only HTTP 429 permits a retry, with fresh authentication and at most
+quote. The client checks for redirects and conflicting response URIs on fee
+quotes and sponsor program lookups, including errors, before considering any
+retry. Successful responses on either route cannot carry `x-iroha-reject-code`.
+Only HTTP 429 permits a retry, with fresh authentication and at most
 four attempts. A blocked retry leaves both quote and transaction status deadlines active.
 When the quote expires during a retry, the client reports the last HTTP 429.
 Explicit timestamp and nonce pairs allow one attempt.

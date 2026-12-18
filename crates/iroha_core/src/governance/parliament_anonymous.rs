@@ -24,8 +24,8 @@
 //!   policies derive from the snapshot and the locked tier.
 //! - **Elections** ([`election`]). Sortition generations are registered by transactions,
 //!   drawn by the pass from the exact-slot pulse, answered by the invited accounts and
-//!   closed by the pass into a sealed body or `NoRoster`; retries and the proposal-wide
-//!   redraw budget bound them.
+//!   closed by the pass into a sealed body or `NoRoster`. Retries are bounded by the
+//!   proposal-wide redraw budget and the retained attempt's framed size (`capacity`).
 //! - **Deliberation** ([`deliberation`]). Qualification and every phase have one
 //!   millisecond deadline each; authorized intents only shorten them. A public body is
 //!   decided by its endorsements and absences and concluded by the pass.
@@ -99,6 +99,7 @@ use norito::{
 
 pub(crate) mod ballot_input;
 pub mod ballot_lifecycle;
+mod capacity;
 mod codec_refusal;
 pub mod credentials;
 pub mod deliberation;
@@ -254,6 +255,9 @@ pub enum AnonymousParliamentErrorV1 {
     /// The candidate snapshot is unordered, over its bounds, or empty where it must not be.
     #[error("the candidate snapshot is not canonical or exceeds its bounds")]
     CandidateSnapshot,
+    /// The complete attempt, including room for mandatory transitions, exceeds its bound.
+    #[error("the anonymous Parliament attempt exceeds its framed capacity")]
+    AttemptCapacity,
     /// A height, slot or deadline overflows or is inert.
     #[error("the lifecycle schedule cannot be expressed")]
     Schedule,
@@ -790,6 +794,7 @@ impl AnonymousParliamentAttemptStateV1 {
             execution: None,
         };
         state.validate_bindings()?;
+        state.validate_attempt_capacity()?;
         if attempt.status != GovernanceAttemptStatusV1::Active
             || attempt.stage != GovernanceStageV1::Qualification
         {

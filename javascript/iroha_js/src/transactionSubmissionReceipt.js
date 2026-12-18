@@ -22,11 +22,16 @@ export function submissionHashLiteral(hashHex) {
   return `hash:${body}#${computeHashLiteralCrc("hash", body)}`;
 }
 
+/** A transport rejection cannot simultaneously acknowledge a successful payment request. */
+export function requireNoRejectionCode(getHeader, context) {
+  if (getHeader("x-iroha-reject-code") != null) {
+    throw new Error(`${context} contains a rejection code`);
+  }
+}
+
 /** External submissions carry the same transaction identity in both headers. */
 export function requireSubmissionReceiptHeaders(getHeader, expectedHash) {
-  if (getHeader("x-iroha-reject-code") != null) {
-    throw new Error("HTTP 202 transaction acknowledgement contains a rejection code");
-  }
+  requireNoRejectionCode(getHeader, "HTTP 202 transaction acknowledgement");
   for (const name of HASH_HEADERS) {
     const value = getHeader(name);
     if (typeof value !== "string" || !HASH_HEX.test(value)) {

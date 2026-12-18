@@ -404,6 +404,24 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   SDK's per-roster transport categories. Distinguish that failure from an
   auditor waiting for the quorum view or for a particular member's view.
   A transport error cannot establish whether a signed upload took effect.
+- For concurrent wallet recovery use the same daemon, network settings and
+  one-attempt rule. Run `cargo test --locked --release -p integration_tests --test nexus_and_streaming --features atomic-private-settlement-smoke nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_disjoint_wallet_recovery -- --ignored --exact --nocapture --test-threads=1`.
+  Two wallet operations prove disjoint spends at the same cut on all three
+  pools. The journal observer holds each operation after durable Prepare and
+  Register. The received-note spend registers first. The change spend finalizes
+  first. All 16 validators must report both registrations together, then the
+  exact surviving registration, then empty locks. Each Commit must still be
+  pending on every validator before submission of its Finalize. Both original
+  signed Finalize carriers are retransmitted after the pair settles.
+  The first pair uses a reopened recipient. A separate change payment advances
+  all pools after backup and before restore. The second pair uses the restored
+  recipient after catch-up. Require 18 separate wallet children, 12
+  `APS_N16_V1` positions, two `APS_N16_OVERLAP_V1` and two
+  `APS_N16_SURVIVOR_V1` observations, six `APS_N16_FINALIZED_V1` records and
+  a successful terminal result after the destination scans all six receipts.
+  Each pair shares the existing payment deadline. This exercise uses separate
+  registration blocks. The four-validator pool-head test covers registration
+  in a single block.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon

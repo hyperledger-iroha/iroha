@@ -6,7 +6,7 @@ use iroha_data_model::governance::{
     anonymous_ballot::{AnonymousClosePhaseEarlyV1, ParliamentLifecycleParametersV1},
     types::{
         AssignmentId, BeaconSessionId, BodyElectionAttemptId, BodyInstanceId,
-        parliament_quorum_seats_v1,
+        checked_parliament_candidate_root_v1, parliament_quorum_seats_v1,
     },
 };
 
@@ -1317,6 +1317,116 @@ fn every_new_deadline_is_checked_before_anything_changes() {
         Err(Error::Schedule)
     );
     assert_eq!(late_draw.state, before);
+}
+
+#[test]
+fn restored_registration_requires_qualification_to_have_ended_by_its_block() {
+    let mut driver = bounded(16, 16, 40);
+    driver.qualify();
+    driver.register_initial();
+    // The transaction can be in the block whose pass ended qualification.
+    driver.assert_restores();
+    let mut qualifying = driver.state.clone();
+    qualifying.attempt.stage = GovernanceStageV1::Qualification;
+    qualifying.qualification.ended = None;
+    assert_eq!(
+        qualifying.validate(&network()),
+        Err(Error::Restore {
+            field: "generations"
+        })
+    );
+    let mut after_registration = driver.state;
+    after_registration
+        .qualification
+        .ended
+        .as_mut()
+        .unwrap()
+        .height += 1;
+    assert_eq!(
+        after_registration.validate(&network()),
+        Err(Error::Restore {
+            field: "generations"
+        })
+    );
+}
+
+#[test]
+fn restore_checks_capacity_evidence_against_the_block_clock() {
+    let mut driver = bounded(16, 16, 2);
+    driver.qualify();
+    driver.register_initial();
+    let first_time = driver.now_ms;
+    let mut inconsistent = driver.state.clone();
+    inconsistent.generations[0].status = AnonymousGenerationStatusV1::CapacityEvidence {
+        recorded_at_ms: first_time + 1,
+    };
+    assert_eq!(
+        inconsistent.validate(&network()),
+        Err(Error::Restore { field: "anchors" })
+    );
+    driver.block(1_000);
+    driver.register_retry().unwrap();
+    driver.assert_restores();
+    let mut reversed = driver.state.clone();
+    reversed.generations[1].status = AnonymousGenerationStatusV1::CapacityEvidence {
+        recorded_at_ms: first_time - 1,
+    };
+    assert_eq!(
+        reversed.validate(&network()),
+        Err(Error::Restore { field: "anchors" })
+    );
+
+    // Recording evidence sets no pass deadline. Restore must accept exactly the time
+    // the transaction accepted, even at the endpoint of the reducer's u64 time domain.
+    driver.block(u64::MAX - driver.now_ms);
+    driver.register_retry().unwrap();
+    driver.assert_restores();
+}
+
+#[test]
+fn only_a_confirmation_retry_can_record_insufficient_electorate_evidence() {
+    let mut driver = Driver::at_policy_reflection(RiskTierV1::Standard);
+    assert_eq!(
+        driver.close_ballot(ParliamentBody::PolicyJury, (13, 12, 0)),
+        Ok(AnonymousBallotDecisionV1::ConfirmationRequired)
+    );
+    // Rebind the complete request to two disjoint candidates. This would have ended
+    // the attempt at Policy closure, never entered the Confirmation stage.
+    let mut invalid = driver.state.clone();
+    let generation = invalid.generations.last_mut().unwrap();
+    generation.candidates.truncate(2);
+    generation.status = AnonymousGenerationStatusV1::CapacityEvidence {
+        recorded_at_ms: driver.now_ms,
+    };
+    let request = &mut generation.elections[0].request;
+    request.candidate_count = 2;
+    request.candidate_root = checked_parliament_candidate_root_v1(
+        driver.id(),
+        ParliamentBody::ConfirmationJury,
+        &generation.candidates,
+    )
+    .unwrap();
+    request.id = request.canonical_id_checked_v1().unwrap();
+    assert_eq!(
+        invalid.validate(&network()),
+        Err(Error::Restore {
+            field: "generations"
+        })
+    );
+
+    // The real first generation drew but nobody answered. A smaller later snapshot
+    // is evidence and must remain restorable.
+    driver.advance_to_slot();
+    driver.step();
+    driver.citizens.truncate(2);
+    assert!(matches!(
+        driver.register_retry(),
+        Ok(AnonymousRegistrationV1::CapacityEvidence {
+            exhausted: false,
+            ..
+        })
+    ));
+    driver.assert_restores();
 }
 
 #[test]

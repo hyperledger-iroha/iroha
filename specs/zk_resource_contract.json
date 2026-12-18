@@ -28911,7 +28911,7 @@
         }
       },
       {
-        "reason": "Shapes of the runtime governance records of the live-upgrade foundation (specs/live_runtime_upgrades.md): the JSON ceiling of the committed notice policy (runtime_upgrade_policy_v1), provenance policy (runtime_provenance_policy_v1) and emergency panel (runtime_emergency_panel_v1) parameters, checked before decoding; the text length, reference count, carrier-schema nodes, depth, members and declared length bound, and initial storage bytes a runtime definition descriptor may hold; and the lifetime of an emergency containment endorsement. Change-set admission and containment check them on governance records, and a proposal carries at most one endorsement per trusted release signer the committed provenance policy lists; an instruction or proof is judged by the definitions a selection activates, so they bound no transaction, block or proof. The one exception is the wire-ID length of an instruction envelope (\u00a75.2): it is the definition text limit by construction, so every wire ID an interface can declare fits, and it is a structural decode rule of an envelope that travels inside transaction.max_tx_bytes, not a separate resource bound. The later runtime records are of the same kind: the terminal effects, nested bindings and live time of one runtime obligation; the complete retirement proof and the permanent definition-history capacity of definition retirement; the JSON ceiling of the runtime checkpoint policy; and the canonical plan or certificate (8 MiB, below transaction.max_tx_bytes) of the owner-authorized SoraFS repair, Taira activation, Taira keyed State change sets and Taira Parliament bootstrap. Each bounds its own record, which travels inside transaction.max_tx_bytes when submitted; none enlarges a transaction, block or proof bound.",
+        "reason": "Shapes of the runtime governance records of the live-upgrade foundation (specs/live_runtime_upgrades.md): the JSON ceiling of the committed notice policy (runtime_upgrade_policy_v1), provenance policy (runtime_provenance_policy_v1) and emergency panel (runtime_emergency_panel_v1) parameters, checked before decoding; the text length, reference count, carrier-schema nodes, depth, members and declared length bound, and initial storage bytes a runtime definition descriptor may hold; and the lifetime of an emergency containment endorsement. Change-set admission and containment check them on governance records, and a proposal carries at most one endorsement per trusted release signer the committed provenance policy lists; an instruction or proof is judged by the definitions a selection activates, so they bound no transaction, block or proof. The one exception is the wire-ID length of an instruction envelope (\u00a75.2): it is the definition text limit by construction, so every wire ID an interface can declare fits, and it is a structural decode rule of an envelope that travels inside transaction.max_tx_bytes, not a separate resource bound. The later runtime records are of the same kind: the terminal effects, nested bindings and live time of one runtime obligation; the complete retirement proof and the permanent definition-history capacity of definition retirement; the JSON ceiling of the runtime checkpoint policy; and the canonical plan or certificate (8 MiB, below transaction.max_tx_bytes) of the owner-authorized SoraFS repair, Taira activation, Taira keyed State change sets, Taira Parliament bootstrap and the separate test-network Parliament candidate activation. Each bounds its own record, which travels inside transaction.max_tx_bytes when submitted; none enlarges a transaction, block or proof bound.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/parameter/runtime_upgrade_policy.rs",
@@ -29046,6 +29046,15 @@
             ],
             "exprs": {
               "TAIRA_KEYED_STATE_MAX_CERTIFICATE_BYTES_V1": "8 * 1024 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs",
+            "symbols": [
+              "PARLIAMENT_CANDIDATE_ACTIVATION_MAX_CERTIFICATE_BYTES_V1"
+            ],
+            "exprs": {
+              "PARLIAMENT_CANDIDATE_ACTIVATION_MAX_CERTIFICATE_BYTES_V1": "8 * 1024 * 1024"
             }
           },
           {

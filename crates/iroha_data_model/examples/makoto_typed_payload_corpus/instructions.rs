@@ -226,6 +226,7 @@ macro_rules! makoto_typed_payload_instructions {
     $cb!(iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1, "iroha.runtime.taira_keyed_state.schedule.v1", true, "crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1");
     $cb!(iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1, "iroha.runtime.taira_read_scope.schedule.v1", true, "crate::isi::taira_read_scope::ScheduleTairaReadScopeV1");
     $cb!(iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1, "iroha.runtime.taira_parliament_bootstrap.schedule.v1", true, "crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1");
+    $cb!(iroha_data_model::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1, "iroha.runtime.parliament_candidate_activation.schedule.v1", true, "crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1");
     $cb!(iroha_data_model::isi::child_runtime::AuthorizeChildRuntimeActionV1, "iroha.runtime.child_admin.authorize.v1", true, "crate::isi::child_runtime::AuthorizeChildRuntimeActionV1");
     $cb!(iroha_data_model::isi::child_runtime::AttestChildRuntimeSupportV1, "iroha.runtime.child_admin.attest.v1", true, "crate::isi::child_runtime::AttestChildRuntimeSupportV1");
     $cb!(iroha_data_model::isi::runtime_carrier::StageRuntimeCarrierArtifactV1, "iroha.runtime.generic_carrier.stage_artifact.v1", true, "crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1");

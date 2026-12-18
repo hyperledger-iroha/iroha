@@ -276,13 +276,50 @@ fn native_payment_genesis_authenticates_exact_preexecuted_signed_root() -> Resul
 
 #[test]
 fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip() -> Result<()> {
+    paid_payment_at_final_tip(
+        stringify!(paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip),
+        None,
+    )
+}
+
+#[test]
+fn controller_rotation_preserves_one_paid_effect_at_restart() -> Result<()> {
+    paid_payment_at_final_tip(
+        stringify!(controller_rotation_preserves_one_paid_effect_at_restart),
+        Some(key(0x79)),
+    )
+}
+
+fn paid_payment_at_final_tip(label: &str, previous_controller: Option<KeyPair>) -> Result<()> {
+    use iroha::client::NativePaymentError;
+    use iroha_data_model::{
+        account::AccountController,
+        isi::{Grant, ReplaceAccountController},
+    };
+    use iroha_executor_data_model::permission::account::CanReplaceAccountController;
+
     let payer = AccountId::new(key(0x76).public_key().clone());
     let recipient = AccountId::new(key(0x77).public_key().clone());
-    let (network, rt) = sandbox::start_network_blocking_or_skip(
-        builder(&payer, &recipient),
-        stringify!(paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip),
-    )?
-    .ok_or_else(|| eyre!("required four-process native payment acceptance cannot skip startup"))?;
+    let genesis = if let Some(controller) = &previous_controller {
+        // The recipient may replace only this controller. Their single fee unit
+        // covers the rekey, keeping the payer's full balance available at H2.
+        let account = AccountId::new(controller.public_key().clone());
+        builder(&account, &recipient)
+            .with_genesis_instruction(Grant::account_permission(
+                CanReplaceAccountController { account },
+                recipient.clone(),
+            ))
+            .with_genesis_instruction(Mint::asset_quantity(
+                1_u32,
+                AssetId::of(fee_asset(), recipient.clone()),
+            ))
+    } else {
+        builder(&payer, &recipient)
+    };
+    let (network, rt) =
+        sandbox::start_network_blocking_or_skip(genesis, label)?.ok_or_else(|| {
+            eyre!("required four-process native payment acceptance cannot skip startup")
+        })?;
     let result = (|| -> Result<()> {
         ensure!(network.validators().len() == 4 && network.topology_entries().len() == 4);
         let original_pids = rt.block_on(async {
@@ -298,32 +335,84 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         })?;
         let (genesis_wire, selected_pins) = pins(&network)?;
         let gateway = network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
-        let initial_height = rt.block_on(gateway.client().status().get())?.blocks;
-        let request = NativePaymentRequest::new(
-            SettleAtomic::new(
-                network.network_id(),
-                SettlementId::new(payer.clone(), "invoice-250000".parse()?),
-                AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
-                    source: AssetId::of(principal(), payer.clone()),
-                    recipient: recipient.clone(),
-                    quantity: 250_000_u32.into(),
-                }])
-                .map_err(|error| eyre!(error))?,
-                AtomicSettlementEscrows::empty(),
-                NonZeroU64::new(initial_height + 100).unwrap(),
-                Metadata::default(),
-            ),
-            FeePaymentIntent::authority(
-                vec![FeeChargeLimit::new(
-                    FeeChargeKind::Nexus,
-                    fee_asset(),
-                    Quantity::one(),
-                )],
-                None,
-            ),
-        )?;
+        let genesis_height = rt.block_on(gateway.client().status().get())?.blocks;
+        ensure!(genesis_height == 1);
+        let fee_intent = FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                fee_asset(),
+                Quantity::one(),
+            )],
+            None,
+        );
+        let invoice = |owner: &AccountId| -> Result<NativePaymentRequest> {
+            Ok(NativePaymentRequest::new(
+                SettleAtomic::new(
+                    network.network_id(),
+                    SettlementId::new(owner.clone(), "invoice-250000".parse()?),
+                    AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
+                        source: AssetId::of(principal(), owner.clone()),
+                        recipient: recipient.clone(),
+                        quantity: 250_000_u32.into(),
+                    }])
+                    .map_err(|error| eyre!(error))?,
+                    AtomicSettlementEscrows::empty(),
+                    NonZeroU64::new(genesis_height + 100).unwrap(),
+                    Metadata::default(),
+                ),
+                fee_intent.clone(),
+            )?)
+        };
         // Keep application custody with peer stores when KEEP_DIRS preserves this network.
         let root = tempfile::tempdir_in(network.env_dir())?.keep();
+        let request = invoice(&payer)?;
+        let rotation = if let Some(controller) = previous_controller {
+            let previous = AccountId::new(controller.public_key().clone());
+            let stale = invoice(&previous)?;
+            let former =
+                network.validators()[0].client_for(&previous, controller.private_key().clone());
+            let original_id = former.account_client().native_payment_workflow_id(&stale)?;
+            let manager =
+                network.validators()[2].client_for(&recipient, key(0x77).private_key().clone());
+            let transaction = manager.submit(
+                ReplaceAccountController {
+                    account: previous.clone(),
+                    new_controller: AccountController::single(key(0x76).public_key().clone()),
+                },
+                fee_intent.clone(),
+            )?;
+            rt.block_on(wait_for_applied_height(&network, 2))?;
+            // A new controller must authorize a fresh payer-scoped intent. The
+            // old request stays bound to its original account and journal ID.
+            ensure!(matches!(
+                gateway.account_client().native_payment(
+                    stale,
+                    Arc::new(FileWorkflowStorage::open_or_create(root.join("payer"))?),
+                    payment_finality(root.join("payer-finality"))?,
+                    verifier(&genesis_wire, &selected_pins)?,
+                ),
+                Err(NativePaymentError::InvalidRequest(_))
+            ));
+            ensure!(
+                gateway
+                    .account_client()
+                    .native_payment_workflow_id(&request)?
+                    != original_id
+            );
+            Some(allowance::Rotation {
+                previous,
+                transaction,
+            })
+        } else {
+            None
+        };
+        let initial_height = if rotation.is_some() {
+            let height = rt.block_on(gateway.client().status().get())?.blocks;
+            ensure!(height == 2);
+            height
+        } else {
+            genesis_height
+        };
         let options = NativePaymentRunOptions {
             workflow: WorkflowRunOptions {
                 observation_timeout: Duration::from_secs(120),
@@ -357,7 +446,10 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         let live_context = rt.block_on(allowance::audit(
             &network,
             allowance::Phase::BeforeRestart,
-            allowance::Expected::Payment(&settled.receipt),
+            allowance::Expected::Payment {
+                original: &settled.receipt,
+                rotation: rotation.as_ref(),
+            },
         ))?;
         ensure!(live_context == settled.receipt.context_id());
         let original_hash = settled.receipt.transaction_hash();
@@ -391,6 +483,10 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
 
             let state = replay_stopped(&network, final_height)?;
             let view = state.try_view_once()?;
+            if let Some(rotation) = &rotation {
+                ensure!(view.world().accounts().get(&rotation.previous).is_none());
+                ensure!(view.world().accounts().get(&payer).is_some());
+            }
             let receipts = view.world().settlement_receipts();
             ensure!(receipts.iter().count() == 1);
             ensure!(
@@ -398,7 +494,7 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
                 "cold replay changed the authenticated payment receipt"
             );
         }
-        rt.block_on(network.start_all())?;
+        rt.block_on(network.restart_with_first_validator_layer(&Default::default()))?;
         rt.block_on(network.ensure_blocks(final_height))?;
         rt.block_on(wait_for_applied_height(&network, final_height))?;
         rt.block_on(async {
@@ -433,7 +529,10 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
                 == rt.block_on(allowance::audit(
                     &network,
                     allowance::Phase::AfterRestart,
-                    allowance::Expected::Payment(&recovered)
+                    allowance::Expected::Payment {
+                        original: &recovered,
+                        rotation: rotation.as_ref(),
+                    }
                 ))?
         );
         let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
@@ -505,7 +604,7 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
                 .query_single(FindAssetDefinitionById::new(fee_asset()))?;
             ensure!(
                 fee_definition.total_quantity() == &Quantity::from(199_u32),
-                "exactly one Nexus fee must burn supply from genesis 200, got {}",
+                "the payment's one Nexus fee must burn supply from 200, got {}",
                 fee_definition.total_quantity()
             );
         }

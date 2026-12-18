@@ -305,6 +305,19 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
+        reason: "Dedicated scheduling wire for the test-network Parliament candidate grant.",
+        literals: &[r"iroha.runtime.parliament_candidate_activation.schedule.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Identity and signature domains of a Parliament candidate activation plan signed by the four validators.",
+        literals: &[
+            r"iroha:runtime:parliament-candidate-activation:plan:v1\0",
+            r"iroha:runtime:parliament-candidate-activation:signature:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "Wire identity of Taira's one certified anonymous Parliament activation; no selection binds it.",
         literals: &[r"iroha.runtime.taira_parliament_bootstrap.schedule.v1"],
     },

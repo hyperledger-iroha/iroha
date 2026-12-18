@@ -400,6 +400,7 @@ impl CheckedFrameProjection {
         // The common successor/signature predicates need none of these full-body fields.
         // Their source-bound C1-C5 relations already ran before this private conversion.
         drop((block, execution, native_lanes));
+        query_reader::check_schedule_backing(&schedule)?;
         Ok(Self {
             source_header,
             iroha_hash,

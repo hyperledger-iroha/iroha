@@ -291,7 +291,7 @@ fn native_payment_two_concurrent_gateways_recover_one_paid_effect_without_later_
         // Stop all validators and both local operations. A loser may have an authenticated
         // rejected block or remain unresolved; neither is allowed to become another payment.
         rt.block_on(network.shutdown());
-        rt.block_on(network.start_all())?;
+        rt.block_on(network.restart_with_first_validator_layer(&Default::default()))?;
         let last_height = original_height + u64::from(live_context != original_context);
         rt.block_on(network.ensure_blocks(last_height))?;
         rt.block_on(wait_for_applied_height(&network, last_height))?;

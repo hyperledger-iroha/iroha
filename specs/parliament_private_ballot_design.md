@@ -1441,8 +1441,10 @@ body together. Unseated candidates are released (section 10).
 **Redraw budget.** The first generation of a sequence-zero attempt is the
 baseline. Every later generation, capacity evidence included, consumes one
 unit: retries, the Confirmation generation and every generation of a successor
-attempt, which starts from its predecessor's count. There is no ballot retry,
-so no ballot consumes a unit.
+attempt, which starts from its predecessor's count. A successor freezes the
+lower of its predecessor's ceiling and the currently committed ceiling.
+It needs at least one redraw left under that limit. A later policy increase
+cannot replenish this proposal's budget. No ballot consumes a redraw unit.
 
 **Restore.** A restored attempt is one these rules produce. In particular its
 generations take strictly increasing slots derived from their request heights;
@@ -1465,8 +1467,12 @@ attempt is exactly one whose `RejectExhausted` awaits; and its redraw count
 stays within the frozen ceiling. At each restored cut a nonzero attempt
 sequence also needs the exact preceding attempt under the same proposal and
 purpose. That attempt must already have ended before its successor began,
-and the successor inherits its final redraw count. A local failure to encode
-the Confirmation snapshot defers the operation. Only a verified capacity
+and the successor inherits its final redraw count without increasing the
+ceiling. An initial request cannot precede the end of qualification. Capacity
+evidence must agree with its block's time. The first Confirmation request
+must have at least three disjoint candidates. A smaller electorate can produce
+evidence on a later retry. A local failure to encode the Confirmation snapshot
+defers the operation. Only a verified capacity
 shortfall can conclude the attempt on capacity grounds.
 
 ## 9. Sortition waits belong to governance
@@ -1967,6 +1973,33 @@ as release additions and activated by a governed change set:
   names the owner authorization digest the release compiles, decides runtime
   upgrades only, and is not a qualification: it leaves
   `PARLIAMENT_BALLOT_QUALIFICATION_V1` unset and SCCP's gate closed.
+- **One testing-only activation (owner decision of 2026-12-18).** A fresh
+  Global testing network may schedule just this family. Its original signed
+  genesis must directly set both `parliament_candidate_testing_v1` and
+  `parliament_candidate_activation_v1`. The latter's exact canonical payload
+  is `{"module":"iroha.governance.parliament.anonymous.v1","version":1}`.
+  The direct native genesis frame records the grant in a protected runtime
+  receipt bound to the genesis-derived network. The genesis seal checks that
+  receipt and the testing policy against the original signed instructions.
+  Later writes to the opaque custom slot cannot grant, replace or withdraw
+  that authority. A testing policy alone grants no scheduling authority.
+  The testing rule is unavailable on Taira or with production qualification.
+  It requires the founded selection, no prior schedule and no earlier receipt.
+  - The sole instruction of an ordinary signed transaction is
+    `iroha.runtime.parliament_candidate_activation.schedule.v1`. It stays
+    outside the frozen baseline bindings. All four scheduled validators in
+    order sign the domain-separated canonical Norito plan containing the
+    chain, genesis-derived network, complete change set, notice, ordered keys
+    and expiry in committed milliseconds. Core recomputes the exact release
+    addition against State. It checks the committed notice, provenance,
+    projection and support window before recording the schedule and certificate
+    together. A committed schedule consumes the grant even if activation lapses.
+  - The signatures replace only the initial approval of this testing addition.
+    Validators must independently attest support. The ordinary block-start
+    pass applies the supported change after notice. The receipt grants no
+    proposal permission, production purpose, enactment, SCCP authority or
+    qualification. Subsequent candidate voting keeps its public choices and
+    ordinary proof, clock, deadline and evidence rules.
 - **Inactive means absent.** Until a change set activates the family, its
   instructions resolve as inactive, its tables stay empty and out of snapshots,
   no block-start item exists, and a block that carries an anonymous-ballot
@@ -2070,8 +2103,9 @@ activatable only after the fourth.
 **Slice 3: the positioned pass.** Implemented and dispatched: the pass runs
 once at the start of every block of the global chain, and Parliament's items
 run on a root whose selection installs the family and on no other. Its outputs
-are committed as the leading rows of the block result. The real-peer test is
-still open (last bullet).
+are committed as the leading rows of the block result. The four-validator
+candidate exercise in slice 4 checks the seal, opening, successor clock and
+closure against certified execution.
 
 - **Cursor.** One cursor per block holds the remaining budget and the next
   position for G1 to G3. It is bound to the block's header and to the World
@@ -2215,8 +2249,8 @@ still open (last bullet).
     creation. A production purpose also requires the selected G3 result owner.
     The identifier is the family's own derivation. A retry needs its exact
     predecessor, terminal and not enacted (`Rejected`, `Superseded` or
-    `ExecutionFailed`), inherits the redraw units it used, and keeps its
-    purpose while that authority still holds.
+    `ExecutionFailed`), inherits spent redraws and the tighter ceiling described
+    in §8.1, and keeps its purpose while that authority still holds.
   - The pipeline is the proposal kind's baseline bodies followed by the
     conditional Confirmation Jury, with the kind's risk tier. The policy is
     frozen from the committed `gov.parliament_lifecycle` and
@@ -2266,14 +2300,10 @@ still open (last bullet).
   - The keeper staggers it by `rank · 1 000 ms`, like other governance work.
     With no such time it waits for a pulse or a transaction; an unavailable
     Parliament observation is never a deadline.
-- **Open.**
-  - A real-peer test of the pass (seal, opening, successor-block clock and
-    closure with identical committed rows on every peer and across a restart):
-    it belongs with the slice 4 corridor below.
-  - The public attempt read includes the reducer's schedule. Selective ballot
-    execution evidence is described under slice 5.
-  - Real-peer qualification of G3 runtime-upgrade enactment under the activated
-    Taira bootstrap plan (section 12.3).
+- **Evidence.** The public attempt read includes the reducer's schedule.
+  Selective ballot execution evidence is described under slice 5.
+- **Open.** Real-peer qualification of G3 runtime-upgrade enactment under the
+  activated Taira bootstrap plan (section 12.3) remains separate.
 
 **Slice 4: signerless execution.** Implemented in Core. Its component tests
 run genuine fixture ballots through the ballot input owner on World rows,
@@ -2284,8 +2314,8 @@ block (`state/output_network_ballot_tests.rs`: accepted, `DuplicateNullifier`,
 invalidating the block, and a local deferral). That carrier is a component
 fixture: the governance pass is run on it directly, because fixture proofs
 and stamps bind the fixture's network id and a block-start pass needs an
-authenticated native schedule. No real-peer run exists (see "Open"). No
-network has activated the family, and binding production use stays disabled
+authenticated native schedule. The separate disposable network below activates
+the candidate on its own signed schedule. Binding production use stays disabled
 (section 12.2). The rules have mutation controls HC812 to HC815
 (`specs/sumeragi.md` section 13.4).
 
@@ -2357,17 +2387,33 @@ network has activated the family, and binding production use stays disabled
   seal, the anchors, the recorded closure and exactly the inputs the blocks
   carried, every stamp and proof verifies again and the rebuilt corpus,
   counts and closure record are the ones World recorded.
+- **Four-validator exercise.** The disposable fixture provisions a native
+  beacon before the first eight-block epoch boundary. It exercises separate
+  original-genesis consent, scheduling, support, activation, a stored proposal,
+  mined ballots, refusals, restart and independent replay. The candidate-only
+  control keeps the baseline epoch and omits the activation grant.
+  `governed_activation::four_validators_activate_the_anonymous_ballot_candidate_and_replay`
+  in the `core_api` integration target checks the original signed proposal on
+  all four validators and requires two exact committed registration refusals
+  with unchanged attempt State. It accepts three credentials and six public
+  findings. Two freshly stamped votes reach the corpus. A third submission
+  with the first nullifier after restart leaves it unchanged. The public tally
+  is one Aye and one Nay, below the absolute turnout floor of three. The
+  verifier checks the certified interval before and after a second restart.
+  A refusal before inclusion contributes no rejected ballot to that interval.
+  The test requires the matching native executables and a private disposable
+  directory. Run it explicitly with `--ignored --exact` and require real sockets.
+- **Retained generation capacity.** Core reserves the complete 16 MiB attempt
+  budget before creation and each registration. The V1 prices in
+  `parliament_anonymous/capacity.rs` include the actual framed proposal, all
+  frozen roles, seats, findings, responses, seals, closures and the certificate.
+  A generation retains its candidate and invitation charges even after failure.
+  Each ordinary request needs room for a maximum electorate and a separate
+  maximum Confirmation. Confirmation spends its own reservation. If another
+  full draw would not fit after failure, the positioned pass takes the existing
+  exhaustion path. Restore checks every prefix and the actual canonical frame.
+  The individual 8 MiB snapshot and 65,536 citizen limits still apply.
 - **Open.**
-  - The real-peer corridor needs a governed change set to activate the
-    family. The candidate policy in signed genesis authorizes testing only.
-    The disposable four-validator harness must obtain a genuine approval
-    before testing the stored runtime proposal, mined ballots, rejection
-    controls, finality, restart and replay. It cannot borrow a deployment's
-    bootstrap certificate. The positive fixture's eight-block native epoch
-    also requires a real beacon session and provisioned signers before the
-    first boundary. With no active session, publication stops at height seven.
-    The candidate-only admission control keeps the baseline epoch and changes
-    only the signed testing policy.
   - Node-local bounds (section 3.10): the partition's own budget is
     configured in `[queue.anonymous_ballots]` (resident ballots and their
     retained bytes, verifier concurrency, verification rate and burst over
@@ -2384,11 +2430,6 @@ network has activated the family, and binding production use stays disabled
     not subtracted from the block's ordinary input-count and wire limits, and
     an update of `gov.parliament_ballot` is not validated against
     outstanding capacity commitments.
-  - Each generation retains its candidate vector. The 8 MiB per-snapshot
-    limit alone cannot bound the complete Torii attempt projection to 16 MiB.
-    TODO: account for retained generations and reserve room for mandatory
-    transitions, including Confirmation, before admitting work. Enforcing a
-    new aggregate limit only at restore could make committed State unreadable.
   - A root whose family a change set retires while ballots are pending: the
     route follows the parent's selection, the pass the block's.
 

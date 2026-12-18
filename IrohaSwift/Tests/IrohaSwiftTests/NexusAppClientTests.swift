@@ -249,8 +249,69 @@ final class NexusAppClientTests: XCTestCase {
 
         let draft = try client.buildTransferDraft(input: fixture.input)
 
+        XCTAssertEqual(draft.input.creationTimeMs, fixture.input.creationTimeMs)
         XCTAssertEqual(draft.signable.payloadHashHex, fixture.payloadHashHex)
         XCTAssertEqual(draft.signable.payloadBytes, fixture.payloadBytes)
+    }
+
+    func testNexusTransferResolvesCreationTimeOnceForDraftAndPayload() throws {
+        let client = NexusAppClient(
+            config: NexusAppConfig(networkId: TestNetworkIds.canonical,
+                                   accountChainDiscriminant: Self.accountChainDiscriminant,
+                                   authority: Self.accountID, signingPublicKey: Self.publicKey)
+        )
+        let sample = sampleInput()
+        let draft = try client.buildTransferDraft(input: NexusTransferInput(
+            sourceAssetID: sample.sourceAssetID,
+            quantity: sample.quantity,
+            destinationAccountID: sample.destinationAccountID,
+            feePayment: sample.feePayment
+        ))
+        let creationTimeMs = try XCTUnwrap(draft.input.creationTimeMs)
+        XCTAssertGreaterThan(creationTimeMs, 0)
+        var reader = CanonicalNoritoReader(data: draft.signable.payloadBytes)
+        _ = try reader.readCompactField() // network
+        _ = try reader.readCompactField() // authority
+        XCTAssertEqual(try reader.readCompactField(), CompactNorito.encodeUInt64(creationTimeMs))
+
+        let rebuilt = try client.buildTransferDraft(input: draft.input)
+        XCTAssertEqual(rebuilt.input.creationTimeMs, creationTimeMs)
+        XCTAssertEqual(rebuilt.signable.payloadBytes, draft.signable.payloadBytes)
+        XCTAssertEqual(rebuilt.signable.payloadHashHex, draft.signable.payloadHashHex)
+    }
+
+    func testNexusTransferDefaultsLifetimeAndRejectsZeroLifetimeOrNonce() throws {
+        let config = NexusAppConfig(networkId: TestNetworkIds.canonical,
+                                    accountChainDiscriminant: Self.accountChainDiscriminant,
+                                    authority: Self.accountID, signingPublicKey: Self.publicKey)
+        let client = NexusAppClient(config: config)
+        let codec = SwiftNexusTransactionCodec()
+        let sample = sampleInput()
+        func input(ttlMs: UInt64? = nil, nonce: UInt32? = nil) -> NexusTransferInput {
+            NexusTransferInput(sourceAssetID: sample.sourceAssetID,
+                               quantity: sample.quantity,
+                               destinationAccountID: sample.destinationAccountID,
+                               feePayment: sample.feePayment,
+                               creationTimeMs: sample.creationTimeMs,
+                               ttlMs: ttlMs, nonce: nonce)
+        }
+        func encode(_ value: NexusTransferInput) throws -> Data {
+            try codec.buildTransferPayload(input: value, config: config, authority: Self.accountID)
+        }
+        let draft = try client.buildTransferDraft(input: input())
+        XCTAssertEqual(draft.input.ttlMs, 100_000)
+        XCTAssertEqual(draft.signable.payloadBytes, try encode(input(ttlMs: 100_000)))
+        XCTAssertEqual(draft.signable.payloadBytes, try encode(input()))
+        var reader = CanonicalNoritoReader(data: draft.signable.payloadBytes)
+        for _ in 0..<4 { _ = try reader.readCompactField() }
+        XCTAssertEqual(try reader.readCompactField(),
+                       try CompactNorito.encodeOption(UInt64(100_000), encode: CompactNorito.encodeUInt64))
+        XCTAssertEqual(try reader.readCompactField(), Data([0]))
+        XCTAssertNotEqual(try encode(input(ttlMs: 1)), draft.signable.payloadBytes)
+        for invalid in [input(ttlMs: 0), input(nonce: 0)] {
+            XCTAssertThrowsError(try client.buildTransferDraft(input: invalid))
+            XCTAssertThrowsError(try encode(invalid))
+        }
     }
 
     func testNexusFacadeRejectsWrongChainTransferAndApprovalAccounts() async throws {

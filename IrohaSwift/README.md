@@ -1791,6 +1791,16 @@ network access. Its HTTP `202` acknowledgment must include both `x-iroha-entrypo
 signed payload. Before submitting a saved `SignedTransactionEnvelope`, the SDK verifies
 that its polling hash matches the signed bytes. The JSON submission method checks
 agreement between the headers and any receipt.
+Fee quotes, sponsor program lookups, submissions and pipeline status reads
+require the response URL to match the request and reject a successful HTTP status carrying
+`x-iroha-reject-code`. This also applies to sessions using a custom URL protocol.
+
+When using a custom `ToriiTransactionSubmitting`, `IrohaSDK.submit` accepts
+a minimal acknowledgement or a receipt with both hashes matching the signed
+envelope. If either hash is missing or mismatched, reconcile the envelope
+hash before deciding how to proceed. Cancellation before or during generation
+of the idempotency key prevents dispatch.
+
 Status polling treats HTTP `404` as pending only when Torii returns
 `pipeline_transaction_status_not_found` and the requested hash and global scope in
 `details.pipeline_transaction_status_not_found`. Other `404` responses throw and
@@ -1823,7 +1833,7 @@ if #available(iOS 15.0, macOS 12.0, *) {
     Task {
         let envelope = try sdk.buildSignedTransfer(transfer: transfer, keypair: kp)
         let status = try await sdk.submitAndWait(envelope: envelope) // POSTS + polls
-        print("final state:", status.content.status.state)
+        print("final state", status.state)
     }
 }
 ```
@@ -1854,15 +1864,14 @@ if #available(iOS 15, macOS 12, *) {
         let balances = try await torii.accountAssets(of: accountId).page()
         print("balances:", balances.items)
 
-        try await sdk.submit(transfer: transfer, keypair: kp)
-
         let status = try await sdk.submitAndWait(transfer: transfer, keypair: kp)
-        print("final status:", status.content.status.kind)
+        print("final status", status.status.kind)
 
         let timeSnapshot = try await sdk.getTimeNow()
         print("network time", timeSnapshot.now)
     }
 }
+```
 
 ### Pipeline status polling
 
@@ -1911,7 +1920,7 @@ Need to monitor a transaction initiated elsewhere? Use the dedicated helper:
 if #available(iOS 15, macOS 12, *) {
     do {
         let status = try await sdk.pollPipelineStatus(hashHex: String(repeating: "b", count: 64))
-        print(status.content.status.kind)
+        print(status.status.kind)
     } catch {
         print("pipeline error:", error)
     }
@@ -1919,6 +1928,12 @@ if #available(iOS 15, macOS 12, *) {
 ```
 
 ### Recovering a Nexus transfer
+
+Nexus transfer drafts use the current Unix time in milliseconds when
+`creationTimeMs` is omitted and a 100,000 ms lifetime when `ttlMs` is omitted.
+Both values appear in `draft.input` and the signing payload. Rebuilding from
+`draft.input` preserves the timestamp and reproduces the signing bytes.
+An explicit lifetime or nonce must be positive. The nonce may be absent.
 
 After a failed `NexusAppClient.transferWithWallet` or `finalizeAndSubmit` call,
 inspect `NexusAppError.submissionState`. A `.notSubmitted` failure precedes

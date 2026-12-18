@@ -103,6 +103,8 @@ impl AnonymousParliamentAttemptStateV1 {
         if previous.attempt.id != id
             || previous.purpose != self.purpose
             || previous.proposal != self.proposal
+            || self.policy.sortition_policy.max_randomness_redraws
+                > previous.policy.sortition_policy.max_randomness_redraws
             || previous.randomness_redraws_used()? != self.randomness_redraws_before_attempt
             || self.qualification.created_at_ms < ended.timestamp_ms
             || self
@@ -196,6 +198,7 @@ impl AnonymousParliamentAttemptStateV1 {
 
     /// Check the lifecycle records against each other and the frozen policy.
     pub(super) fn validate_lifecycle(&self, network_id: &NetworkId) -> Result<(), Error> {
+        self.validate_attempt_capacity()?;
         self.validate_restored_anchors()?;
         self.validate_restored_qualification()?;
         self.validate_restored_generations(network_id)?;
@@ -211,12 +214,10 @@ impl AnonymousParliamentAttemptStateV1 {
         // An active attempt is exhausted only while `RejectExhausted` awaits its pass.
         if self.attempt.status == GovernanceAttemptStatusV1::Active
             && self.pending_exhaustion()?.is_none()
+            && let Some(sequence) = self.no_roster_bodies().into_values().max()
+            && sequence >= self.exhaustion_sequence(None)?
         {
-            for sequence in self.no_roster_bodies().into_values() {
-                if self.exhausted_after(sequence)? {
-                    return Err(restore("generations"));
-                }
-            }
+            return Err(restore("generations"));
         }
         Ok(())
     }
@@ -277,12 +278,19 @@ impl AnonymousParliamentAttemptStateV1 {
         {
             return Err(restore("anchors"));
         }
-        // The opening, the casting clock and the execution set no deadline the reducer
-        // checks; their block times still lie on the chain.
+        // Capacity evidence is recorded by a transaction, which sets no pass deadline.
+        // Its time must still agree with its block, as must the opening, clock and execution.
         let mut times: Vec<(u64, u64)> = checked
             .iter()
             .map(|anchor| (anchor.height, anchor.timestamp_ms))
             .collect();
+        for generation in &self.generations {
+            if let AnonymousGenerationStatusV1::CapacityEvidence { recorded_at_ms } =
+                generation.status
+            {
+                times.push((generation.request_height, recorded_at_ms));
+            }
+        }
         for closure in &closures {
             times.push((
                 closure.opening_anchor.height,
@@ -358,7 +366,12 @@ impl AnonymousParliamentAttemptStateV1 {
                 Some(previous) => delayed.max(previous.checked_add(1).ok_or(Error::Schedule)?),
                 None => delayed,
             };
+            // The registration transaction can follow EndQualification in the same block.
             if generation.request_height == 0
+                || self
+                    .qualification
+                    .ended
+                    .is_none_or(|ended| generation.request_height < ended.height)
                 || aligned_sortition_pulse_height_v1(earliest, sortition.pulse_cadence_blocks)
                     != Some(generation.slot)
             {
@@ -552,8 +565,11 @@ impl AnonymousParliamentAttemptStateV1 {
             .get(&ParliamentBody::PolicyJury)
             .filter(|_| self.confirmation_required())
             .ok_or(Error::ConfirmationNotRequired)?;
-        let in_time = if sequence == 0 {
+        // A first request below the anonymity floor was never registered. The Policy
+        // closure would have rejected the attempt. Only a retry may record that evidence.
+        let admissible = if sequence == 0 {
             generation.request_height == policy.result_height
+                && generation.candidates.len() >= usize::from(MIN_SEALED_SEATS_V1)
         } else {
             generation.request_height > policy.result_height
         };
@@ -565,7 +581,7 @@ impl AnonymousParliamentAttemptStateV1 {
             .iter()
             .map(|seat| &seat.member)
             .collect();
-        if !in_time
+        if !admissible
             || generation
                 .candidates
                 .iter()
@@ -967,8 +983,9 @@ impl AnonymousParliamentAttemptStateV1 {
             return Err(restore("rejection"));
         }
         let mut exhausted_bodies = Vec::new();
+        let limit = self.exhaustion_sequence(None)?;
         for entry in &generation.elections {
-            if self.exhausted_after(entry.sequence)? {
+            if entry.sequence >= limit {
                 exhausted_bodies.push(entry.body());
             }
         }

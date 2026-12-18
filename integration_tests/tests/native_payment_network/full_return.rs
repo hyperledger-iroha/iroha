@@ -312,7 +312,7 @@ fn run_return(amount: u32, label: &'static str) -> Result<()> {
         // No opaque verified receipt survives this boundary. Both are reconstructed
         // from independent signed-genesis trust and freshly fetched original proofs.
         rt.block_on(network.shutdown());
-        rt.block_on(network.start_all())?;
+        rt.block_on(network.restart_with_first_validator_layer(&Default::default()))?;
         rt.block_on(network.ensure_blocks(3))?;
         rt.block_on(wait_for_applied_height(&network, 3))?;
         rt.block_on(async {

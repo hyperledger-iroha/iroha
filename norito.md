@@ -636,6 +636,11 @@ decoded graph with `native_resource_names_state_decode_limits`, preserves strict
 enclosing budgets, and requires the decoded value to re-encode to the exact frame.
 The default archive ceiling for other readers remains 64 MiB.
 
+Both `canonical_frame_payload` and `canonical_frame_payload_with_archive_limit`
+take a `WireLayout::code()` value. They compare it with the layout declared by
+the minor version and flags together. Fixed and dense frames both carry zero
+flags. The explicit bound changes only the archive ceiling for that call.
+
 Slice decoders validate the envelope before refusing the configured ceiling.
 They check the schema and layout available to the reader, the payload's exact
 extent, allowed alignment padding and checksum. Compressed slices charge their
@@ -645,6 +650,11 @@ the entire compressed body and match the checksum. Above the configured
 ceiling the decoder hashes chunks in a fixed buffer without retaining the
 expanded payload. A missing payload, damaged frame or excessive expansion
 therefore has the same error at different configured ceilings.
+
+`core::from_bytes` borrows the validated payload without an allocation charge.
+For uncompressed input, `core::from_compressed_bytes` charges the payload length
+to enclosing budgets after envelope validation and before copying the bytes
+into its owned archive. Header and padding bytes are excluded.
 
 Only a verified envelope can produce `ConfiguredArchiveLimit`. This local
 refusal survives nested binary and JSON decoding and defers execution.

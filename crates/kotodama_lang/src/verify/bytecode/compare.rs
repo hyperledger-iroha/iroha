@@ -97,13 +97,14 @@ impl Aspect {
         &mut self,
         machine: &mut Machine<'_>,
         path: &[FormulaId],
-        indexed: Option<&clauses::Failures<'_>>,
-        (i, check): (usize, &Check),
+        // The failure index and the position of this check in it.
+        indexed: Option<(&clauses::Failures<'_>, usize)>,
+        check: &Check,
         goal: FormulaId,
         note: String,
     ) {
         let failed = machine.arena.not(check.condition);
-        if let Some(index) = indexed {
+        if let Some((index, i)) = indexed {
             if goal == machine.arena.truth() {
                 self.push(Vec::new(), goal, note);
                 return;
@@ -614,8 +615,8 @@ fn conditional_fault(
             aspects.rejections.failure(
                 machine,
                 &faulted,
-                index.as_ref(),
-                (i, expected),
+                index.as_ref().map(|index| (index, i)),
+                expected,
                 goal,
                 format!("{}, source: {}", describe(check), describe(expected)),
             );
@@ -672,8 +673,8 @@ fn faults_are_faults(
             aspects.rejections.failure(
                 machine,
                 path,
-                indexed.as_ref(),
-                (i, check),
+                indexed.as_ref().map(|index| (index, i)),
+                check,
                 falsity,
                 format!("{note}, source: {}", describe(check)),
             );
@@ -712,8 +713,8 @@ fn rejected(
         aspects.rejections.failure(
             machine,
             path,
-            indexed.as_ref(),
-            (i, check),
+            indexed.as_ref().map(|index| (index, i)),
+            check,
             goal,
             format!("instruction {at}, source: {}", describe(check)),
         );
@@ -1274,15 +1275,20 @@ mod tests {
         aspect.failure(
             &mut machine,
             &path,
-            Some(&indexed),
-            (1, &check),
+            Some((&indexed, 1)),
+            &check,
             goal,
             describe(&check),
         );
         let query = aspect.goals.pop().expect("failure obligation");
         assert_eq!(query.assumptions, vec![condition, failed]);
-        let full = query.full.expect("fallback");
-        assert_eq!(full.expand(), vec![condition, guard, failed]);
+        let full = query.full.expect("fallback").expand();
+        assert_eq!(full, vec![condition, guard, failed]);
+
+        aspect.failure(&mut machine, &path, None, &check, goal, describe(&check));
+        let direct = aspect.goals.pop().expect("unindexed failure obligation");
+        assert!(direct.full.is_none());
+        assert_eq!(direct.assumptions, full);
     }
 
     #[test]

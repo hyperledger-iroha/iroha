@@ -207,8 +207,9 @@ pub(super) fn verify_cold_stores(
 /// working set per source block. Use the four peers' already authenticated common
 /// decision and re-execute one exact cold copy instead of raising that bound.
 /// The same context and receipt must also be freshly verified on every restart.
+#[inline(never)]
 pub(super) fn verify_replayed_world(
-    network: &Network,
+    state: &iroha_core::state::State,
     request: &SettleAtomic,
     transaction: HashOf<SignedTransaction>,
     context: iroha_crypto::Hash,
@@ -221,8 +222,6 @@ pub(super) fn verify_replayed_world(
     };
     use iroha_data_model::isi::NativePaymentReturnLink;
 
-    ensure!(Instant::now() < deadline);
-    let state = replay_stopped(network, 3)?;
     ensure!(Instant::now() < deadline);
     let view = state.try_view_once()?;
     let tip = CertifiedChain::new(&view)?.certified(3)?.into_committed();

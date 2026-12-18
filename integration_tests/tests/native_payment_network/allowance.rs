@@ -176,6 +176,7 @@ pub(super) enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Case {
     Payment,
+    Rotated,
     Racing,
     Rejected,
     FullReturn,
@@ -306,7 +307,18 @@ fn audit_lines_distinguish_absent_and_exhausted_limits_without_freeform_text() {
         original.receipt
     )));
     assert!(maximum.ends_with("allowances=1 remaining=250000"));
-    for line in [no_receipt, exhausted, maximum] {
+    let rotated = CheckedCut {
+        case: Case::Rotated,
+        height: 3,
+        original: Some(original),
+        remaining: 250_000,
+        ..rejected
+    }
+    .line(Phase::BeforeRestart, 2);
+    assert!(rotated.contains("case=Rotated phase=BeforeRestart peer=2 source=world height=3"));
+    assert!(rotated.contains("payer_fee=99 receiver_fee=0 sink_fee=100 fee_supply=199 receipts=1"));
+    assert!(rotated.ends_with("allowances=1 remaining=250000"));
+    for line in [no_receipt, exhausted, maximum, rotated] {
         assert!(line.starts_with("native_payment_audit "));
         assert!(
             line.bytes()
@@ -315,10 +327,19 @@ fn audit_lines_distinguish_absent_and_exhausted_limits_without_freeform_text() {
     }
 }
 
+/// The exact controller replacement that preceded the original payment.
+pub(super) struct Rotation {
+    pub previous: AccountId,
+    pub transaction: HashOf<SignedTransaction>,
+}
+
 /// The independently reviewed payment effects at the cut, including the authorized carriers.
 #[derive(Clone, Copy)]
 pub(super) enum Expected<'a> {
-    Payment(&'a VerifiedPaymentReceipt),
+    Payment {
+        original: &'a VerifiedPaymentReceipt,
+        rotation: Option<&'a Rotation>,
+    },
     BeforeReturn {
         original: &'a VerifiedPaymentReceipt,
         amount: u32,
@@ -335,6 +356,45 @@ pub(super) enum Expected<'a> {
         request: &'a NativePaymentRequest,
         attempts: &'a [HashOf<SignedTransaction>],
     },
+}
+
+/// The recipient's authorized replacement consumed one fee at H2. The old
+/// account must retain neither principal nor fees at the H3 payment cut.
+fn check_rotation(
+    first: &VerifiedSumeragiBlock,
+    world: &VerifiedWorldStateSnapshotV1,
+    rotation: &Rotation,
+    original: &VerifiedPaymentReceipt,
+) -> Result<()> {
+    let manager = AccountId::new(key(0x77).public_key().clone());
+    let payer = AccountId::new(key(0x76).public_key().clone());
+    ensure!(first.height() == 2 && first.block().network_entrypoint_count() == 1);
+    ensure!(matches!(
+        first.block().network_entrypoint_at(0),
+        Some(TransactionEntrypoint::External(signed))
+            if signed.hash() == rotation.transaction && signed.authority() == &manager
+    ));
+    let replacement = rejected_payment::evidence(first.block(), 0)?;
+    first.verify_committed_transaction(&original.network(), &replacement)?;
+    ensure!(replacement.result().is_ok());
+    let fee = replacement
+        .result()
+        .nexus_fee_receipt()
+        .ok_or_else(|| eyre!("missing authenticated controller rotation fee"))?;
+    ensure!(
+        fee.block_height == 2
+            && fee.fee_amount == Quantity::one()
+            && fee.fee_asset_id == fee_asset()
+            && fee.debit_source == FeeDebitSource::Account(manager)
+            && fee.settlement == NexusFeeSettlementV1::Burn
+            && fee.dataspace_id == iroha_model_base::topology::DataSpaceId::UNIVERSAL
+    );
+    ensure!(original.settlement_id().owner() == &payer && original.settlement().authority == payer);
+    world.verify_account_key_present(&payer)?;
+    for definition in [principal(), fee_asset()] {
+        world.verify_asset_absent(&AssetId::of(definition, rotation.previous.clone()))?;
+    }
+    Ok(())
 }
 
 /// A gateway may still have an unresolved carrier. If included, it must be the actual
@@ -392,7 +452,7 @@ fn check_receipts(
     cut: &mut CheckedCut,
 ) -> Result<()> {
     const RECEIPTS: &str = "world.settlement_receipts";
-    let original = match expected {
+    let (original, payment) = match expected {
         Expected::Rejected { request, attempts } => {
             // These are the hashes authenticated independently by authenticate_rejection.
             for (block, hash) in [first, tip].into_iter().zip(attempts) {
@@ -411,18 +471,30 @@ fn check_receipts(
         }
         Expected::Racing { original, other } => {
             check_race(first, tip, original, other)?;
-            original
+            (original, first)
         }
-        Expected::Returned { linked, .. } => linked.original(),
-        Expected::Payment(original) | Expected::BeforeReturn { original, .. } => original,
+        Expected::Payment {
+            original,
+            rotation: Some(rotation),
+        } => {
+            check_rotation(first, world, rotation, original)?;
+            ensure!(tip.height() == 3 && tip.block().network_entrypoint_count() == 1);
+            (original, tip)
+        }
+        Expected::Returned { linked, .. } => (linked.original(), first),
+        Expected::Payment {
+            original,
+            rotation: None,
+        }
+        | Expected::BeforeReturn { original, .. } => (original, first),
     };
     let mut ids = vec![original.settlement_id().clone()];
     ensure!(
-        original.network() == first.commitment().schedule.current.network_id
-            && original.settlement().block_height == 2
-            && first.context_id() == original.context_id()
+        original.network() == payment.commitment().schedule.current.network_id
+            && original.settlement().block_height == payment.height()
+            && payment.context_id() == original.context_id()
     );
-    first.verify_committed_transaction(&original.network(), original.evidence())?;
+    payment.verify_committed_transaction(&original.network(), original.evidence())?;
     world.verify_table_value(RECEIPTS, original.settlement_id(), original.settlement())?;
     let SettlementDetails::Atomic(details) = &original.settlement().details else {
         return Err(eyre!("original payment must be atomic"));
@@ -479,7 +551,10 @@ pub(super) async fn audit(network: &Network, phase: Phase, expected: Expected<'_
         }
     };
     let (case, mut height, payer_fees, receiver_fees) = match expected {
-        Expected::Payment(_) => (Case::Payment, 2, 99_u32, 0_u32),
+        Expected::Payment { rotation: None, .. } => (Case::Payment, 2, 99_u32, 0_u32),
+        Expected::Payment {
+            rotation: Some(_), ..
+        } => (Case::Rotated, 3, 99, 0),
         Expected::Racing { .. } => (Case::Racing, 2, 99, 0),
         Expected::BeforeReturn { amount, .. } => (return_case(amount), 2, 99, 100),
         Expected::Returned { amount, .. } if (1..=250_000).contains(&amount) => {
@@ -520,7 +595,7 @@ pub(super) async fn audit(network: &Network, phase: Phase, expected: Expected<'_
             let mut trusted = verifier(&wire, &trust)?;
             trusted.verify(&body.genesis_finality_proof)?;
             let client = peer.client();
-            let payment = if height == 2 {
+            let first = if height == 2 {
                 trusted.verify(&body.finality_proof)?
             } else {
                 let proof = client
@@ -535,7 +610,8 @@ pub(super) async fn audit(network: &Network, phase: Phase, expected: Expected<'_
             let successor = (height == 3)
                 .then(|| trusted.verify(&body.finality_proof))
                 .transpose()?;
-            let tip = successor.as_ref().unwrap_or(&payment);
+            ensure!(first.height() == 2);
+            let tip = successor.as_ref().unwrap_or(&first);
             let world = cut.world_snapshot.authenticate(tip)?;
             ensure!(
                 world.schema_hash()
@@ -552,7 +628,7 @@ pub(super) async fn audit(network: &Network, phase: Phase, expected: Expected<'_
                 reverse: None,
                 remaining: 0,
             };
-            check_receipts(expected, &payment, tip, &world, &mut checked)?;
+            check_receipts(expected, &first, tip, &world, &mut checked)?;
             let remaining = checked.remaining;
             world.verify_smart_contract_state_keys_complete(&cut.smart_contract_keys)?;
             let allowances = cut
@@ -564,8 +640,8 @@ pub(super) async fn audit(network: &Network, phase: Phase, expected: Expected<'_
                 })
                 .count();
             ensure!(allowances == usize::from(!matches!(expected, Expected::Rejected { .. })));
-            // The payer and sink start with 100 each. Only return fixtures fund
-            // the receiver. The payer also funds each explicitly authorized rejection.
+            // The payer and sink start with 100 each. The receiver pays any
+            // rotation or return fee. The payer funds each authorized rejection.
             for (definition, units) in [
                 (fee_asset(), payer_fees + 100 + receiver_fees),
                 (principal(), 1_000_000),

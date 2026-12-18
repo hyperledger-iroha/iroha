@@ -469,6 +469,70 @@ test("browser Nexus snapshots config descriptors without invoking getters", () =
   assert.equal(accessorGets, 0);
 });
 
+test("browser Nexus preserves the encoded creation time and lifetime when rebuilding drafts", (t) => {
+  const input = fixture.transfer_input;
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    networkId: fixtureNetworkId,
+    authority: input.authority,
+    signingPublicKey: hexBytes(fixture.connect.approval_frame.signing_public_key_hex),
+  });
+  let now = input.creation_time_ms;
+  t.mock.method(Date, "now", () => now);
+  const transfer = {
+    sourceAssetHoldingId: input.source_asset_id,
+    quantity: input.quantity,
+    destinationAccountId: input.destination_account_id,
+    feePayment: fixtureFeePayment(),
+  };
+  const draft = client.buildTransferDraft(transfer);
+  assert.equal(draft.input.creationTimeMs, now);
+  assert.equal(draft.input.ttlMs, 100_000);
+  assert.equal(draft.signable.networkPrefix, fixtureChainDiscriminant);
+  now += 5_000;
+  const rebuilt = client.buildTransferDraft(draft.input);
+  const explicit = client.buildTransferDraft({ ...transfer, creationTimeMs: input.creation_time_ms, ttlMs: 100_000 });
+  assert.deepEqual(rebuilt.signable.payloadBytes, explicit.signable.payloadBytes);
+  assert.equal(rebuilt.signable.payloadHashHex, draft.signable.payloadHashHex);
+  assert.notEqual(client.buildTransferDraft(transfer).signable.payloadHashHex, draft.signable.payloadHashHex);
+});
+
+test("browser Nexus observes the same timing rules with a custom codec", (t) => {
+  const calls = [];
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    networkId: fixtureNetworkId,
+    authority: fixture.transfer_input.authority,
+    signingPublicKey: hexBytes(fixture.connect.approval_frame.signing_public_key_hex),
+    transactionCodec: {
+      buildTransferPayload(input) {
+        calls.push({ ...input });
+        input.creationTimeMs = 1;
+        return Uint8Array.of(1);
+      },
+    },
+  });
+  const transfer = {
+    sourceAssetHoldingId: fixture.transfer_input.source_asset_id,
+    quantity: "1",
+    destinationAccountId: fixture.transfer_input.destination_account_id,
+    feePayment: fixtureFeePayment(),
+  };
+  t.mock.method(Date, "now", () => 1234);
+  const draft = client.buildTransferDraft({ ...transfer, ttlMs: null });
+  assert.equal(calls[0].creationTimeMs, 1234);
+  assert.equal(calls[0].ttlMs, 100_000);
+  assert.equal(calls[0].networkPrefix, fixtureChainDiscriminant);
+  assert.equal(draft.input.creationTimeMs, 1234);
+  const rebuilt = client.buildTransferDraft({ ...draft.input, creationTimeMs: 0, ttlMs: 5, nonce: 1 });
+  assert.equal(rebuilt.input.creationTimeMs, 0);
+  assert.equal(calls[1].ttlMs, 5);
+  for (const timing of [{ ttlMs: 0 }, { nonce: 0 }, { nonce: 2 ** 32 }, { creationTimeMs: -1 }]) {
+    assert.throws(() => client.buildTransferDraft({ ...transfer, ...timing }), { code: "invalid_payload" });
+  }
+  assert.equal(calls.length, 2);
+});
+
 test("browser Nexus snapshots transfers and rejects retired chain aliases", () => {
   const client = new NexusAppClient({
     chainDiscriminant: fixtureChainDiscriminant,

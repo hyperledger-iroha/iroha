@@ -222,6 +222,7 @@ import {
 } from "./pipelineTransactionStatus.js";
 import {
   nativeSubmissionReceiptReader,
+  requireNoRejectionCode,
   requireSubmissionReceiptHeaders,
   submissionHashLiteral,
 } from "./transactionSubmissionReceipt.js";
@@ -2329,6 +2330,7 @@ export class ToriiClient {
       "findFeeSponsorProgramById",
     );
     const response = await this._request("POST", "/v1/fee-sponsor-programs/by-id", {
+      paymentResponseLabel: "fee sponsor program",
       headers: JSON_REQUEST_HEADERS,
       body: JSON.stringify({ program_id: normalizedProgramId.literal }),
       signal,
@@ -2455,6 +2457,7 @@ export class ToriiClient {
       rejectType("quoteFees canonicalAuth.accountId must identify the payload authority");
     }
     const response = await this._request("POST", "/v1/fees/quote", {
+      paymentResponseLabel: "fee quote",
       headers: JSON_REQUEST_HEADERS,
       body: encodeFeeQuoteRequest(payload, payloadOrDraft?.payloadJson, authorityWitness),
       signal,
@@ -5499,8 +5502,11 @@ export class ToriiClient {
       const expectedUrl = resolveBaseRelativeUrl(this._baseUrl, path);
       expectedUrl.search = new URLSearchParams(params).toString();
       requireDirectResponse(response, expectedUrl, "transaction status");
+      if (response.status === 200) {
+        requireNoRejectionCode((name) => this.#getHeader(response, name), "transaction status");
+      }
     } catch (error) {
-      cancelResponseBodyBestEffort(response, "misrouted transaction status");
+      cancelResponseBodyBestEffort(response, "invalid transaction status response");
       throw error;
     }
     if (response.status === 404) {
@@ -9284,11 +9290,7 @@ export class ToriiClient {
     if (payload == null) {
       return null;
     }
-    const status = normalizeIsoStatusResponse(payload, "ISO status response");
-    if (status.message_id !== normalizedId) {
-      throw new TypeError("ISO status response.message_id must match the requested messageId");
-    }
-    return status;
+    return requireIsoStatusForMessage(normalizeIsoStatusResponse(payload, "ISO status response"), normalizedId);
   }
 
   /**
@@ -9423,10 +9425,18 @@ export class ToriiClient {
     let lastStatus = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       throwIfAborted(signal);
-      const status = await runStep(
+      const observed = await runStep(
         () => this.getIsoMessageStatus(normalizedId, { signal, retryProfile }),
       );
       throwIfAborted(signal);
+      // A delegated reader can reuse a cached record while an observer awaits.
+      const status = observed == null ? null : requireIsoStatusForMessage(structuredClone(observed), normalizedId);
+      if (status) {
+        Object.assign(status, normalizeIsoLifecycle(status, "ISO status response", { optionalCode: true }));
+        if (status.native_payment != null || status.reported_return != null) {
+          Object.assign(status, normalizeIsoEvidence(status, "ISO status response"));
+        }
+      }
       // A message ID can be reused after retention. The payload stays fixed
       // even when a later transaction carries the same payment.
       if (status && (hashReported || status.payload_hash != null)) {
@@ -9436,7 +9446,7 @@ export class ToriiClient {
         }
         hashReported = true;
       }
-      lastStatus = status ?? null;
+      lastStatus = status;
       if (onPoll) {
         // Observers may annotate their copy without changing the outcome or its history.
         // eslint-disable-next-line no-await-in-loop
@@ -9779,10 +9789,19 @@ export class ToriiClient {
         let responseStatus;
         try {
           responseStatus = responseStatusWithoutUserGetter(response);
+          // Compare with the final signed URL, including the ISO profile query.
+          // A delegated Fetch may report a different destination even on errors.
+          const label = options.paymentResponseLabel;
+          if (label !== undefined) {
+            requireDirectResponse(response, url, label);
+            if (responseStatus >= 200 && responseStatus < 300) {
+              requireNoRejectionCode((name) => this.#getHeader(response, name), label);
+            }
+          }
         } catch (error) {
           cancelResponseBodyBestEffort(
             response,
-            "discarding Torii response with an invalid status field",
+            "discarding Torii response with invalid response metadata",
           );
           throw error;
         }
@@ -11909,6 +11928,123 @@ function normalizeGovernanceUint64Integer(value, name, options = {}) {
   return integer <= MAX_SAFE_INTEGER_BIGINT ? Number(integer) : integer;
 }
 
+function requireIsoStatusForMessage(status, messageId) {
+  if (status.message_id !== messageId) {
+    throw new TypeError("ISO status response.message_id must match the requested messageId");
+  }
+  return status;
+}
+
+function requireIsoRecordText(value, context) {
+  const text = requireExactNonEmptyString(value, context);
+  if (/\p{Cc}/u.test(text)) rejectType(`${context} must not contain control characters`);
+  return text;
+}
+
+// Torii bounds each retained frame's padded base64 text to 1 MiB. The frame
+// is recovery material. Its contents and finality are not verified here.
+function requireIsoFrame(value, context) {
+  if (typeof value !== "string" || value.length > 1_048_576 || !hasExactStandardBase64Shape(value)) {
+    rejectType(`${context} must be bounded canonical base64`);
+  }
+  return value;
+}
+
+function normalizeIsoNativePayment(value, transactionHash, context) {
+  if (value == null) return null;
+  const payment = exactEnumerableDataRecord(value, [
+    "intent_frame", "carrier", "business_settlement", "conflicting_intent", "verified",
+  ], context);
+  requireIsoFrame(payment.intent_frame, `${context}.intent_frame`);
+  requireExactBoolean(payment.verified, `${context}.verified`);
+  requireExactBoolean(payment.conflicting_intent, `${context}.conflicting_intent`);
+  if (transactionHash != null || payment.carrier !== null) {
+    requireCanonicalTransactionHashString(transactionHash, `${context} transaction_hash`);
+  }
+  if (payment.carrier !== null) {
+    const path = `${context}.carrier`;
+    const carrier = exactEnumerableDataRecord(payment.carrier, ["height", "applied", "rejection"], path);
+    carrier.height = normalizeGovernanceUint64Integer(carrier.height, `${path}.height`);
+    if (carrier.height < 2) rejectType(`${path}.height must be at least 2`);
+    requireExactBoolean(carrier.applied, `${path}.applied`);
+    if (carrier.applied !== (carrier.rejection === null)) rejectType(`${path}.rejection conflicts with applied`);
+    if (!carrier.applied) requireIsoRecordText(carrier.rejection, `${path}.rejection`);
+    payment.carrier = carrier;
+  }
+  if (payment.business_settlement !== null) {
+    const path = `${context}.business_settlement`;
+    const settlement = exactEnumerableDataRecord(payment.business_settlement, [
+      "transaction_hash", "receipt_frame", "nexus_fee_frame",
+    ], path);
+    if (payment.conflicting_intent) rejectType(`${path} conflicts with conflicting_intent`);
+    // The successful transaction may differ from this gateway's rejected attempt.
+    requireCanonicalTransactionHashString(settlement.transaction_hash, `${path}.transaction_hash`);
+    requireIsoFrame(settlement.receipt_frame, `${path}.receipt_frame`);
+    if (settlement.nexus_fee_frame !== null) requireIsoFrame(settlement.nexus_fee_frame, `${path}.nexus_fee_frame`);
+    payment.business_settlement = settlement;
+  }
+  return payment;
+}
+
+// Check the current projection, not the last historical event. A restarted
+// bridge retains its evidence while authenticating the original source again.
+function normalizeIsoEvidence(observation, context, raw = observation) {
+  const { status, pacs002_code: code } = observation;
+  const payment = normalizeIsoNativePayment(raw.native_payment, raw.transaction_hash, `${context}.native_payment`);
+  const report = normalizeIsoReportedReturn(raw.reported_return, `${context}.reported_return`);
+  const evidence = { native_payment: payment, reported_return: report };
+  if (report !== null) {
+    const expected = report.disposition === "pending_original" ? "Pending"
+      : report.disposition === "external_report" ? "Accepted" : "Rejected";
+    if (payment !== null || raw.transaction_hash != null || code === "ACSC" || status !== expected
+        || (observation.message_type != null && observation.message_type !== "pacs.004")
+        || report.original_message_id === observation.message_id) {
+      rejectType(`${context}.reported_return conflicts with the pacs.004 lifecycle`);
+    }
+  }
+  if (payment === null) return evidence;
+  const path = `${context}.native_payment`;
+  const { carrier, business_settlement: settlement, conflicting_intent: conflict, verified } = payment;
+  if (carrier && carrier.applied !== (settlement != null && observation.transaction_hash === settlement.transaction_hash)) {
+    rejectType(`${path}.carrier outcome conflicts with the business settlement`);
+  }
+  if (!verified && (carrier || settlement || conflict)) {
+    if (status !== "Pending" || code !== "PDNG") rejectType(`${path} must remain pending during recovery`);
+  } else if (settlement) {
+    if (status !== "Accepted" || code !== "ACSC") rejectType(`${path} settlement must be Accepted with ACSC`);
+  } else if (code === "ACSC" || ((conflict || carrier) && status !== "Rejected")) {
+    rejectType(`${path} status conflicts with the absence of a business settlement`);
+  }
+  return evidence;
+}
+
+function normalizeIsoReportedReturn(value, context) {
+  if (value == null) return null;
+  const report = exactEnumerableDataRecord(value, [
+    "disposition", "original_message_id", "original_payload_hash", "original_transaction_hash",
+    "amount", "currency", "reason_code",
+  ], context);
+  const { disposition, original_payload_hash: payload, original_transaction_hash: transaction } = report;
+  if (!["pending_original", "external_report", "original_rejected", "original_not_submitted", "invalid_terms"].includes(disposition)) {
+    rejectType(`${context}.disposition is unknown`);
+  }
+  requireIsoRecordText(report.original_message_id, `${context}.original_message_id`);
+  if (payload !== null) requireExactLowerHex32String(payload, `${context}.original_payload_hash`);
+  if (transaction !== null) requireCanonicalTransactionHashString(transaction, `${context}.original_transaction_hash`);
+  if ((transaction === null && (payload === null || disposition === "external_report" || disposition === "original_rejected"))
+      || (transaction !== null && disposition === "original_not_submitted")) {
+    rejectType(`${context} original hashes do not match the reported disposition`);
+  }
+  if (requireCanonicalQuantity(report.amount, `${context}.amount`) === "0") {
+    rejectType(`${context}.amount must be positive`);
+  }
+  if (typeof report.currency !== "string" || !/^[A-Z]{3}$/u.test(report.currency)) {
+    rejectType(`${context}.currency must be a three-letter uppercase currency`);
+  }
+  if (report.reason_code !== null) requireIsoRecordText(report.reason_code, `${context}.reason_code`);
+  return report;
+}
+
 function normalizeIsoSubmissionResponse(payload, context, options = {}) {
   const record = ToriiClient._requirePlainObject(payload, context);
   const rawMessageId = record.message_id;
@@ -12085,6 +12221,7 @@ function normalizeIsoSubmissionResponse(payload, context, options = {}) {
       `${context}.plan_atomicity`,
     ),
   };
+  Object.assign(base, normalizeIsoEvidence(base, context, record));
 
   if (options.includeStatusFields) {
     base.detail = normalizeIsoOptionalString(record.detail, `${context}.detail`, {

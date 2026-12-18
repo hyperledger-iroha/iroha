@@ -567,6 +567,37 @@ pub struct AdmissionCache {
     pub(super) restore: Option<super::restoration::RestorationRead>,
 }
 
+impl AdmissionCache {
+    // Check after acquiring the cache. An old caller may have lost the race to
+    // a publication and a new reader since observing its original generation.
+    // Both callers defer refund notifications until after unlocking the cache.
+    pub(super) fn retain_generation(
+        &mut self,
+        state: &State,
+        generation: u64,
+    ) -> Result<(), EvidenceAdmissionError> {
+        if !crate::state::is_stable_state_view_generation(generation, state.state_view_generation())
+        {
+            return Err(EvidencePreparationError::OriginalHistoryPending.into());
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|read| read.generation != generation)
+        {
+            self.pending = None;
+        }
+        if self
+            .restore
+            .as_ref()
+            .is_some_and(|read| !read.belongs_to_generation(generation))
+        {
+            self.restore = None;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn retryable(error: &EvidenceAdmissionError) -> bool {
     use iroha_allocation::AllocationRefusal;
     use iroha_data_model::query::error::{CanonicalHistoryError, QueryExecutionFail};
@@ -621,8 +652,8 @@ pub(super) fn retryable(error: &EvidenceAdmissionError) -> bool {
 }
 
 /// Capture World once, drop its view before native I/O, and retain local refusal in the State.
-/// Empty carriers do not wait behind an unrelated pending report: the next publication
-/// explicitly cancels that old cut. No empty block or observation publication is introduced.
+/// Even a carrier with no evidence can retire obsolete custody after publication.
+/// It never waits for the cache or cancels a same-generation acquisition.
 pub(in crate::sumeragi) fn prepare_admissions(
     state: &State,
     generation: u64,
@@ -660,23 +691,21 @@ fn prepare_guarded(
     if !crate::state::is_stable_state_view_generation(generation, state.state_view_generation()) {
         return Err(EvidencePreparationError::OriginalHistoryPending.into());
     }
+    let mut cache = state.native_evidence_admission.try_lock();
+    if let Some(cache) = cache.as_mut()
+        && !(cfg!(all(test, sumeragi_core_mutation = "HC999")) && proofs.is_empty())
+    {
+        cache.retain_generation(state, generation)?;
+    }
     if proofs.is_empty() {
+        drop(cache);
         let mut read = AdmissionRead::capture(state, &state.view(), generation, carrier, proofs)?;
         read.complete()?;
         return read.finish();
     }
-    let Some(mut cache) = state.native_evidence_admission.try_lock() else {
+    let Some(mut cache) = cache else {
         return Err(EvidencePreparationError::OriginalHistoryPending.into());
     };
-    if cache
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.generation != generation)
-    {
-        // Publication makes this exact old acquisition irrelevant. Cancellation drops every
-        // original owner; it never silently rebinds an old reader to a later source.
-        cache.pending = None;
-    }
     if let Some(pending) = cache.pending.as_mut()
         && !pending.matches(generation, carrier, proofs)
     {

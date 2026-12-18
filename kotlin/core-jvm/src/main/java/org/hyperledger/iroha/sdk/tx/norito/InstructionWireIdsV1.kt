@@ -372,6 +372,7 @@ internal object InstructionWireIdsV1 {
         "iroha.runtime.obligation.complete.v1",
         "iroha.runtime.obligation.contract.register.v1",
         "iroha.runtime.obligation.register.v1",
+        "iroha.runtime.parliament_candidate_activation.schedule.v1",
         "iroha.runtime.retirement.finalize.v1",
         "iroha.runtime.support.attest.v1",
         "iroha.runtime.taira_keyed_state.schedule.v1",

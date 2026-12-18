@@ -114,6 +114,7 @@ class ClientRuntimeSafetyTest {
             contentTypes: List<String> = listOf("application/json"),
             redirected: Boolean = false,
             changeScope: Boolean = false,
+            rejectCode: String? = null,
         ): Map<String, Any> {
             val executor = object : HttpTransportExecutor {
                 override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
@@ -124,6 +125,7 @@ class ClientRuntimeSafetyTest {
                         .setBody(body.toByteArray())
                         .setHeaders(mapOf("content-type" to contentTypes))
                         .setNetworkProvenance(uri, redirected)
+                        .apply { if (rejectCode != null) addHeader("X-Iroha-Reject-Code", rejectCode) }
                         .build()
                     return CompletableFuture.completedFuture(response)
                 }
@@ -137,6 +139,14 @@ class ClientRuntimeSafetyTest {
         }
         assertEquals(1, assertIs<TransactionTimeoutException>(absent.cause).attempts)
         TransactionFinality.requireApplied(read(200, applied), hash)
+        for (code in listOf("capacity", "")) {
+            val conflict = assertFailsWith<CompletionException> { read(200, applied, rejectCode = code) }
+            assertIs<IllegalStateException>(conflict.cause)
+        }
+        val taggedMiss = assertFailsWith<CompletionException> {
+            read(404, miss, rejectCode = "pipeline_transaction_status_not_found")
+        }
+        assertEquals(1, assertIs<TransactionTimeoutException>(taggedMiss.cause).attempts)
         for (invalid in listOf(
             "", "{}", miss.padEnd(4097), statusMiss("cd".repeat(32)),
             miss.replace("global", "local"), miss.replaceFirst("pipeline_transaction_status_not_found", "not_found"),
@@ -160,6 +170,27 @@ class ClientRuntimeSafetyTest {
 
     private fun statusMiss(hash: String): String =
         """{"code":"pipeline_transaction_status_not_found","message":"No transaction status is available for the exact requested hash and scope.","details":{"pipeline_transaction_status_not_found":{"hash":"$hash","scope":"global"}}}"""
+
+    @Test
+    fun sponsorProgramReadChecksBothSuccessAndNotFoundDestinations() {
+        val uri = URI("https://torii.example:443/api/v1/fee-sponsor-programs/by-id")
+        fun checkRead(status: Int, destination: URI, redirected: Boolean = false, rejection: String? = null) {
+            TransportResponse.builder()
+                .setStatusCode(status)
+                .setNetworkProvenance(destination, redirected)
+                .apply { if (rejection != null) addHeader("X-Iroha-Reject-Code", rejection) }
+                .build()
+                .requireTransactionRead(uri, "fee sponsor program lookup")
+        }
+        for (status in listOf(200, 404)) {
+            checkRead(status, uri)
+            checkRead(status, URI("https://torii.example${uri.path}"))
+            assertFailsWith<IllegalStateException> { checkRead(status, uri, redirected = true) }
+            assertFailsWith<IllegalStateException> { checkRead(status, uri.resolve("/other")) }
+        }
+        checkRead(404, uri, rejection = "fee_sponsor_program_not_found")
+        assertFailsWith<IllegalStateException> { checkRead(200, uri, rejection = "capacity") }
+    }
 
     @Test
     fun statusPollingWithZeroIntervalReleasesCallerAndCompletionThreadForCancellation() {

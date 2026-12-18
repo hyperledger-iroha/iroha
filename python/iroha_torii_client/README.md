@@ -437,6 +437,11 @@ in its JSON form (`{"kind": "Single", "payload": "<key multihash>"}` or
 requires it to bind the draft authority, even when a separate off-chain key
 authenticates the request.
 
+Both fee endpoints require HTTPS. The client rejects redirects, a reported
+response URL that differs from the prepared request URL, and an HTTP 200
+carrying `x-iroha-reject-code`. Quote validation uses the authority and fee
+selection sent to Torii even if a signing callback edits the caller's draft.
+
 For sponsorship, `unsigned_payload["fee_payment"]` must name the exact program
 and non-zero immutable revision. Verify that `quote["intent"]` preserves the
 payer, program/revision, and gas bound, replace only that field, then sign and

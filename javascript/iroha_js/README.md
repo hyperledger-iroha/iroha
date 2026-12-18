@@ -1065,7 +1065,9 @@ Node and `ToriiBrowserClient` limit single-transaction receipts and successful
 status responses to 1 MiB. The built-in Nexus browser transport limits each
 to 64 KiB. All three reject redirected acknowledgements and status responses,
 check the final URL when Fetch provides one, and require `application/json`
-for HTTP 200 status responses. Cancelling a request stops the local wait.
+for HTTP 200 status responses. A successful status response carrying
+`x-iroha-reject-code` is inconsistent and fails the read.
+Cancelling a request stops the local wait.
 The transaction may already have reached Torii.
 
 For BLS receipt signer keys, `ToriiClient` uses the authenticated native
@@ -1493,6 +1495,10 @@ also runs for injected client implementations before the helper replaces only
 headroom. The default 10000 preserves exact quoted limits. Only actual charges
 are debited.
 
+Fee quotes and sponsor program lookups reject redirects and check the final
+URL when Fetch supplies one, including for a missing program. A success
+response carrying `x-iroha-reject-code` fails before the SDK reads the result.
+
 Pass the complete draft to `quoteFees` to retain the native `payloadJson`
 integer tokens, including values outside JavaScript's safe integer range.
 A conflicting `payload` view fails before dispatch. Both guided signing
@@ -1608,6 +1614,12 @@ positive block height on both direct reads and waits. A state-resolved
 `Rejected` or `Expired` fails the wait. Queue and cache observations remain
 pending and can omit the height. Any supplied height must be a positive safe
 integer.
+
+`NexusAppClient.buildTransferDraft` resolves an omitted creation time once
+and defaults an omitted lifetime to 100,000 ms. Pass `draft.input` back to
+the same client to rebuild the transfer with the original timing. The
+network prefix belongs to `draft.signable` and the codec input. An explicit
+lifetime and nonce must each be positive, including with custom codecs.
 
 When supplying a custom `transactionCodec` to `NexusAppClient`, payload hash
 aliases must be exact lowercase 64-character hex and must match the returned
@@ -4078,8 +4090,9 @@ console.log(status.message_id, status.status, status.transaction_hash);
 Every ISO submission and status poll requires this immutable exact-network
 operator context. The SDK generates a fresh timestamp and nonce, signs the
 exact method, path, sorted query, and body hash, and dispatches once with
-redirect following disabled. Profile selection is the signed `profile` query
-parameter. Bearer/API tokens, application-account auth headers, the retired
+redirect following disabled. The SDK checks the final URL when available,
+including the signed `profile` query parameter, and rejects success responses
+carrying `x-iroha-reject-code`. Bearer/API tokens, application-account auth headers, the retired
 `X-Iroha-Iso-Profile` header, and caller-supplied operator headers are rejected
 before dispatch.
 
@@ -4098,14 +4111,26 @@ can precede execution. Polling continues through `Pending` and `Accepted` with
 return on any `Accepted` observation. These observations alone do not verify
 monetary settlement.
 
+For native ISO payments, `native_payment.carrier` describes the attempted
+transaction identified by the top-level `transaction_hash`. A rejected retry
+can coexist with an earlier successful `native_payment.business_settlement`.
+Use the latter's transaction hash and retained receipt frame to locate the
+original effect. A restarted node can retain those frames and historical
+`ACSC` entries while its current observation is `Pending`. The `verified`
+flag reports the node's own checks. Independently verify settlement before
+crediting a customer. A `reported_return` links a pacs.004 report to the
+original payment and does not establish a native refund. Both fields are
+nullable.
+
 If you already have a message identifier, call
 `waitForIsoMessageStatus(messageId, waitOptions)` directly or use
 `getIsoMessageStatus(id, { signal })` for a single fetch. Both reject a response
 for another message. The SDK rejects duplicate JSON fields and contradictory
 status and pacs.002 code pairs before notifying observers. Once a submission
 or poll reports a `payload_hash`, every subsequent status must carry that
-same hash. Each `onPoll` call receives a copy
-so that the observer cannot change the outcome. Polls inherit the submission's
+same hash. The SDK snapshots each status before calling `onPoll` and gives
+the observer a separate copy. Changes to a cached record or to the observer's
+copy cannot alter the result. Polls inherit the submission's
 `signal` and `retryProfile`
 unless overridden inside `wait`. An `AbortSignal` stops the wait during a
 status read, an asynchronous `onPoll` callback or a delay. A late response

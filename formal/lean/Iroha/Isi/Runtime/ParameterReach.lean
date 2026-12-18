@@ -174,6 +174,7 @@ isi "iroha.set_parameter" / "Custom" where
   characterization := [setCustom_ok]
   effects := [setCustom_within]
   authority := [setCustom_authority]
-  invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once]
+  invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once,
+    setCustom_fees_preserve_identity]
 
 end Iroha.Isi.Runtime.Parameters

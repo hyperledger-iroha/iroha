@@ -18573,8 +18573,8 @@ pub mod isi {
                         }
                     }
                 }
-                let is_genesis = state_transaction._curr_block.is_genesis();
                 if next.id() == &iroha_data_model::block::consensus::RootFeePolicy::parameter_id() {
+                    let is_genesis = crate::executor::is_initial_genesis_context(state_transaction);
                     Some(
                         crate::sumeragi::lanes::routing::read_routing_root_scope(
                             &*state_transaction.world,

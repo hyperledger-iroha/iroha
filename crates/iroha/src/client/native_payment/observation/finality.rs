@@ -5,6 +5,7 @@ use super::super::finality_custody::{
     PendingFinalityPrefix,
 };
 use super::*;
+use crate::client::verify_and_checkpoint;
 use iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint;
 
 type Error = NativePaymentObservationError;
@@ -39,6 +40,71 @@ fn import(
         return Err(Error::CandidateMismatch);
     }
     Ok((verifier, tip))
+}
+
+// A successful payment often pins the very same checkpoint as the prefix,
+// carrier and business result. Keep one imported graph within this single
+// authenticated record read. Equality includes the full proof wire, genesis,
+// committee and retained decisions. Each pin still checks its own effect.
+fn pin_tip<'read, 'record>(
+    last: &'read mut Option<(&'record SumeragiFinalityCheckpoint, VerifiedSumeragiBlock)>,
+    checkpoint: &'record SumeragiFinalityCheckpoint,
+    selected: &SumeragiFinalityVerifier,
+) -> Result<&'read VerifiedSumeragiBlock, Error> {
+    if norito::core::decode_limits_active()
+        || last
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous != checkpoint)
+    {
+        // Release the previous graph before importing another. An enclosing
+        // decoder must observe all original charges, even for equal pins.
+        *last = None;
+    }
+    match last {
+        Some((_, block)) => Ok(block),
+        None => Ok(&last.insert((checkpoint, import(checkpoint, selected)?.1)).1),
+    }
+}
+
+#[test]
+fn equal_payment_pins_share_one_import_only_outside_enclosing_decoder_limits() {
+    use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+    use norito::core::DecodeBudgetContext;
+
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let native = NativeFinalityFixture::new();
+    let selected = native.verifier();
+    let prefix = native.checkpoint();
+    let pin = prefix.clone();
+    let mut last = Some((&prefix, import(&prefix, &selected).unwrap().1));
+    pin_tip(&mut last, &pin, &selected).unwrap();
+    assert!(std::ptr::eq(last.as_ref().unwrap().0, &prefix));
+
+    let run = |budget, reuse| {
+        let mut cached = Some((&prefix, import(&prefix, &selected).unwrap().1));
+        let limits =
+            DecodeBudgetContext::new(norito::DecodeLimits::new(LIMIT, LIMIT, LIMIT, budget, 64));
+        let result = limits.with(|| {
+            if reuse {
+                pin_tip(&mut cached, &pin, &selected).map(|tip| tip.context_id())
+            } else {
+                import(&pin, &selected).map(|(_, tip)| tip.context_id())
+            }
+        });
+        (
+            result.map_err(|error| error.to_string()),
+            limits.consumed_allocated_bytes(),
+        )
+    };
+    let (baseline, bytes) = run(LIMIT, false);
+    assert!(baseline.is_ok());
+    let charge = usize::try_from(bytes).unwrap();
+    assert!(charge > 0);
+    for budget in [charge, charge - 1] {
+        let expected = run(budget, false);
+        assert_eq!(expected.0.is_ok(), budget == charge);
+        assert_eq!(run(budget, true), expected);
+    }
 }
 
 fn transaction_identity(transaction: &SignedTransaction) -> TransactionIdentityV1 {
@@ -183,9 +249,12 @@ impl Walk {
         request: &NativePaymentRequest,
     ) -> Result<Box<Self>, Error> {
         let saved = custody.load()?;
-        let cursor = match &saved.record.prefix {
-            Some(prefix) => import(&prefix.checkpoint, selected)?.0,
-            None => selected.clone(),
+        let (cursor, mut last) = match &saved.record.prefix {
+            Some(prefix) => {
+                let (cursor, tip) = import(&prefix.checkpoint, selected)?;
+                (cursor, Some((&prefix.checkpoint, tip)))
+            }
+            None => (selected.clone(), None),
         };
         // Authenticate every saved slot before using any answer. Even a valid successful
         // payment cannot hide a corrupt or substituted current-carrier checkpoint.
@@ -194,8 +263,8 @@ impl Walk {
             .carrier
             .as_ref()
             .map(|pin| {
-                let (_, block) = import(&pin.checkpoint, selected)?;
-                let (outcome, receipt, replay) = carrier(request, &pin.identity, &block)?;
+                let block = pin_tip(&mut last, &pin.checkpoint, selected)?;
+                let (outcome, receipt, replay) = carrier(request, &pin.identity, block)?;
                 if replay != pin.replay {
                     return Err(Error::CandidateMismatch);
                 }
@@ -207,8 +276,8 @@ impl Walk {
             .business
             .as_ref()
             .map(|pin| {
-                let (_, block) = import(&pin.checkpoint, selected)?;
-                let receipt = business(request, &block)?;
+                let block = pin_tip(&mut last, &pin.checkpoint, selected)?;
+                let receipt = business(request, block)?;
                 let TransactionEntrypoint::External(transaction) = receipt.evidence().entrypoint()
                 else {
                     return Err(Error::CandidateMismatch);
@@ -467,12 +536,7 @@ impl NativePaymentLedger {
                         return Err(Error::CandidateMismatch);
                     }
                     let mut candidate = walk.cursor.clone();
-                    let block = if candidate.authenticated_height() == Some(next) {
-                        candidate.verify_retained_decision(&proof)?
-                    } else {
-                        candidate.verify(&proof)?
-                    };
-                    let checkpoint = candidate.export_checkpoint(&proof)?;
+                    let (block, checkpoint) = verify_and_checkpoint(&mut candidate, proof)?;
                     candidate.retain_recent_decisions(session.owner.retained_decisions);
                     let answer =
                         (next == target).then(|| walk.pin(&request, &lookup, &checkpoint, &block));

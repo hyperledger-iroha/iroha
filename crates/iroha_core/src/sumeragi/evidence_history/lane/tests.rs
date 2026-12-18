@@ -770,6 +770,53 @@ fn state_admission_cache_retains_lane_jobs_until_retry_and_refunds_original_pool
     );
 }
 
+#[test]
+fn empty_successor_releases_obsolete_lane_admission_after_publication() {
+    use crate::sumeragi::evidence::{EvidenceAdmissionError, admission::prepare_admissions};
+
+    let (mut chain, _guard) = anchored_chain(7);
+    let mut reader =
+        LaneProofRead::new(capture(&chain), 7).unwrap_or_else(|_| panic!("covered native subject"));
+    reader.poll().unwrap();
+    let proof =
+        iroha_data_model::block::consensus::Evidence::from_native(&vote_pair(&reader, 7)).unwrap();
+    drop(reader);
+    let state = chain.state();
+    let generation = state.state_view_generation();
+    let carrier = state.view().native_execution_tip().unwrap().height() + 1;
+    let baseline = state.evidence_preparation_budget().reserved_bytes();
+    let history = state.ivm_execution_budget();
+    let limit = history.limit_bytes();
+    history.set_limit_bytes(history.reserved_bytes());
+    assert!(matches!(
+        prepare_admissions(state, generation, carrier, &[proof]),
+        Err(EvidenceAdmissionError::Source(
+            crate::execution_attempt::ExecutionAttemptError::Deferred(_)
+        ))
+    ));
+    history.set_limit_bytes(limit);
+    let retained = state.evidence_preparation_budget().reserved_bytes();
+    assert!(retained > baseline);
+    drop(prepare_admissions(state, generation, carrier, &[]).unwrap());
+    assert_eq!(
+        state.evidence_preparation_budget().reserved_bytes(),
+        retained
+    );
+
+    chain.commit(Vec::new());
+    let state = chain.state();
+    let published = state.state_view_generation();
+    assert_ne!(generation, published);
+    assert!(prepare_admissions(state, generation, carrier, &[]).is_err());
+    let next = prepare_admissions(state, published, carrier + 1, &[]).unwrap();
+    assert!(next.as_slice().is_empty());
+    assert_eq!(
+        state.evidence_preparation_budget().reserved_bytes(),
+        baseline,
+        "HC999 empty successor must refund obsolete evidence custody"
+    );
+}
+
 // Keep complete StateView temporaries and the typed original refusal off the enclosing
 // lifecycle test frame, preserving its default-stack execution boundary.
 #[inline(never)]

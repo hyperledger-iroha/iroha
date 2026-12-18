@@ -61,6 +61,38 @@ class NexusAppClientTest {
     }
 
     @Test
+    fun `minimal transfer drafts bind their default lifetime and exact creation time`() {
+        val config = NexusAppConfig(
+            networkId = TEST_NETWORK_ID,
+            chainId = "test-chain",
+            chainDiscriminant = AccountAddress.DEFAULT_I105_DISCRIMINANT,
+            authority = ACCOUNT_ID,
+            signingPublicKey = PUBLIC_KEY,
+        )
+        val client = NexusAppClient(config)
+        val codec = NoritoJavaCodecAdapter(config.chainDiscriminant)
+        val source = "$ASSET_DEFINITION_ID#$ACCOUNT_ID"
+        for (input in listOf(
+            NexusTransferInput(source, "1.25", DESTINATION_ACCOUNT_ID, TEST_FEE_PAYMENT),
+            NexusTransferInput(source, KotodamaQuantity.parseCanonical("1.25"), DESTINATION_ACCOUNT_ID, TEST_FEE_PAYMENT),
+        )) {
+            val draft = client.buildTransferDraft(input)
+            val payload = codec.decodeTransaction(draft.signable.payloadBytes)
+            assertEquals(100_000L, payload.timeToLiveMs)
+            assertEquals(payload.timeToLiveMs, draft.input.ttlMs)
+            assertEquals(payload.creationTimeMs, draft.input.creationTimeMs)
+            assertContentEquals(draft.signable.payloadBytes, client.buildTransferDraft(draft.input).signable.payloadBytes)
+        }
+        for (ttl in listOf(0L, -1L)) {
+            assertFailsWith<IllegalArgumentException> {
+                client.buildTransferDraft(
+                    NexusTransferInput(source, "1.25", DESTINATION_ACCOUNT_ID, TEST_FEE_PAYMENT, ttlMs = ttl),
+                )
+            }
+        }
+    }
+
+    @Test
     fun `transferWithWallet builds signs submits and waits`() {
         val connect = FakeConnect()
         val torii = FakeToriiClient()

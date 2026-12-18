@@ -311,17 +311,26 @@ pub fn committed_evidence_prune_keys_from_state(
     state: &State,
     height: u64,
 ) -> Result<ChargedBuffer<Hash>, EvidenceAdmissionError> {
-    let mut keys = ChargedBuffer::new(
-        MAX_COMMITTED_EVIDENCE_RECORDS,
-        state.evidence_preparation_budget(),
-    )
-    .map_err(EvidencePreparationError::from)?;
-    let view = state.view();
-    for (key, record) in view.world().consensus_evidence().iter() {
-        if committed_evidence_record_is_prunable(view.world(), record, height)? {
-            keys.try_push(*key)
-                .map_err(|_| EvidencePreparationError::Invariant)?;
+    // Collect at most four rosters of inline hashes from one immutable cut.
+    // No policy read is repeated, and no retained backing is needed for an
+    // empty plan. Release the view before allocator refusal can wake a waiter.
+    let mut due = [Hash::prehashed([0; 32]); MAX_COMMITTED_EVIDENCE_RECORDS];
+    let count = with_deferred_evidence_refunds(state, || {
+        let view = state.view();
+        let mut count = 0;
+        for (key, record) in view.world().consensus_evidence().iter() {
+            if committed_evidence_record_is_prunable(view.world(), record, height)? {
+                *due.get_mut(count)
+                    .ok_or(EvidencePreparationError::Invariant)? = *key;
+                count += 1;
+            }
         }
+        Ok::<_, EvidenceAdmissionError>(count)
+    })?;
+    let mut keys = ChargedBuffer::new(count, state.evidence_preparation_budget())
+        .map_err(EvidencePreparationError::from)?;
+    for key in &due[..count] {
+        keys.push_reserved(*key);
     }
     keys.as_mut_slice().sort_unstable();
     Ok(keys)
@@ -676,17 +685,23 @@ fn validate_persisted_records_inner(
         if !lifecycle_valid {
             return Err(invalid("restored penalty lifecycle is impossible"));
         }
+        // The parent must already be terminal and the inclusive horizon closed.
+        // A live lane or an unrepresentable successor has no removal height.
+        let first_prune = deadline.and_then(|last| last.max(due).checked_add(1));
         if removed {
-            // Only the first block after both the inclusive admission horizon and
-            // terminal application may prune the authenticated parent record.
-            if !record.penalty_status.is_terminal()
-                || deadline.and_then(|last| last.max(due).checked_add(1)) != Some(committed_height)
-            {
+            if !record.penalty_status.is_terminal() || first_prune != Some(committed_height) {
                 return Err(invalid(
                     "restored evidence removal is not the original terminal prune",
                 ));
             }
             continue;
+        }
+        if !cfg!(all(test, sumeragi_core_mutation = "HC998"))
+            && first_prune.is_some_and(|height| height <= committed_height)
+        {
+            return Err(invalid(
+                "restored evidence survived its mandatory terminal prune",
+            ));
         }
         if !cfg!(all(test, sumeragi_core_mutation = "HC994")) {
             restoration::validate_native_preimage(

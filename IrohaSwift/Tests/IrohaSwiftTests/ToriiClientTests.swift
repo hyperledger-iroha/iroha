@@ -5069,6 +5069,27 @@ final class ToriiClientTests: XCTestCase {
         }
     }
 
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitTransactionRejectsMisroutedAcknowledgementOrRefusal() async throws {
+        let envelope = try tcMakePipelineEnvelope(marker: 0x11)
+        let headers = Self.transactionHeaders(envelope.hashHex)
+        for status in [202, 400] {
+            StubURLProtocol.handler = { request in
+                if request.url?.path == "/v1/node/capabilities" {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                                   headerFields: ["Content-Type": "application/json"])!
+                    return (response, self.nodeCapabilitiesBody())
+                }
+                let other = URL(string: "https://other.example/v1/pipeline/transactions")!
+                return (HTTPURLResponse(url: other, statusCode: status, httpVersion: nil,
+                                        headerFields: headers)!, Data())
+            }
+            await assertToriiInvalidPayload(contains: "response URL") {
+                _ = try await self.makeClient().submitTransaction(data: envelope.norito)
+            }
+        }
+    }
+
     func testSubmitTransactionResponseDecodesCanonicalJsonReceiptFields() throws {
         let body = """
         {
@@ -11408,10 +11429,8 @@ final class ToriiClientHeaderTests: XCTestCase {
         }
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testFeeQuoteResponseBodyLimitAppliesBeforeSuccessAndErrorHandling() async throws {
-        let maximumBytes = 65_536
-        let validQuote = Data(
+    private var acceptedAuthorityQuote: Data {
+        Data(
             """
             {
               "intent":{"payer":"authority","value":{"charge_limits":[],"gas_limit":null}},
@@ -11422,6 +11441,32 @@ final class ToriiClientHeaderTests: XCTestCase {
             }
             """.utf8
         )
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeQuoteRejectsMisroutedAndContradictorySuccess() async throws {
+        for misrouted in [false, true] {
+            StubURLProtocol.handler = { request in
+                let url = misrouted ? URL(string: "https://other.example/v1/fees/quote")! : request.url!
+                var headers = ["Content-Type": "application/json"]
+                if !misrouted { headers["X-Iroha-Reject-Code"] = "capacity" }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                        headerFields: headers)!, self.acceptedAuthorityQuote)
+            }
+            await assertToriiInvalidPayload(contains: misrouted ? "response URL" : "rejection header") {
+                _ = try await self.makeClient().quoteFees(
+                    unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                    authorityWitness: self.feeWitness,
+                    canonicalAuth: self.canonicalReadAuth
+                )
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeQuoteResponseBodyLimitAppliesBeforeSuccessAndErrorHandling() async throws {
+        let maximumBytes = 65_536
+        let validQuote = acceptedAuthorityQuote
         XCTAssertLessThan(validQuote.count, maximumBytes)
 
         func body(padding validPrefix: Data, to count: Int) -> Data {
@@ -11563,11 +11608,8 @@ final class ToriiClientHeaderTests: XCTestCase {
         }
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testFeeSponsorProgramLookupResponseBodyLimitAppliesBeforeStatusAndDecode() async throws {
-        let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
-        let maximumBytes = 65_536
-        let validProgram = Data(
+    private func activeSponsorProgram(_ requested: FeeSponsorProgramId) -> Data {
+        Data(
             """
             {
               "id":{"sponsor":"\(authority)","name":"\(requested.name)"},
@@ -11576,6 +11618,43 @@ final class ToriiClientHeaderTests: XCTestCase {
             }
             """.utf8
         )
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeSponsorProgramRequiresDirectUnambiguousResponse() async throws {
+        let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
+        let validProgram = activeSponsorProgram(requested)
+        func install(status: Int, misrouted: Bool) {
+            StubURLProtocol.handler = { request in
+                let other = URL(string: "https://other.example/v1/fee-sponsor-programs/by-id")!
+                var headers = ["Content-Type": "application/json"]
+                if !misrouted { headers["X-Iroha-Reject-Code"] = "program_not_found" }
+                let response = HTTPURLResponse(url: misrouted ? other : request.url!,
+                                               statusCode: status, httpVersion: nil, headerFields: headers)!
+                return (response, status == 200 ? validProgram : Data())
+            }
+        }
+        for (status, misrouted) in [(200, true), (404, true), (200, false)] {
+            install(status: status, misrouted: misrouted)
+            await assertToriiInvalidPayload(contains: misrouted ? "response URL" : "rejection header") {
+                _ = try await self.makeClient().getFeeSponsorProgram(id: requested, canonicalAuth: self.canonicalReadAuth)
+            }
+        }
+        install(status: 404, misrouted: false)
+        do {
+            _ = try await makeClient().getFeeSponsorProgram(id: requested, canonicalAuth: canonicalReadAuth)
+            XCTFail("A direct 404 must reach API error handling")
+        } catch ToriiClientError.api(let error) {
+            XCTAssertEqual(error.status, 404)
+            XCTAssertEqual(error.rejectCode, "program_not_found")
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeSponsorProgramLookupResponseBodyLimitAppliesBeforeStatusAndDecode() async throws {
+        let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
+        let maximumBytes = 65_536
+        let validProgram = activeSponsorProgram(requested)
         XCTAssertLessThan(validProgram.count, maximumBytes)
 
         func body(padding validPrefix: Data, to count: Int) -> Data {
@@ -11636,15 +11715,7 @@ final class ToriiClientHeaderTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testFeeSponsorProgramLookupRequiresOneJsonResponseMediaType() async throws {
         let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
-        let validProgram = Data(
-            """
-            {
-              "id":{"sponsor":"\(authority)","name":"\(requested.name)"},
-              "payout_account":"\(authority)",
-              "lifecycle":{"state":"active","value":null}
-            }
-            """.utf8
-        )
+        let validProgram = activeSponsorProgram(requested)
         let invalidContentTypes: [String?] = [
             nil,
             "text/plain",
@@ -17359,6 +17430,29 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             expectation.fulfill()
         }
         waitForExpectations(timeout: 1)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsContradictorySuccessAndMisroutedAbsence() async throws {
+        StubURLProtocol.handler = { request in
+            let headers = ["Content-Type": "application/json", "x-iroha-reject-code": "rejected"]
+            let body = Data("""
+                {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied","block_height":12},"scope":"global","resolved_from":"state"}
+                """.utf8)
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                    headerFields: headers)!, body)
+        }
+        await assertToriiInvalidPayload(contains: "rejection header") {
+            _ = try await self.makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+        }
+        StubURLProtocol.handler = { request in
+            var other = request
+            other.url = URL(string: "https://other.example/v1/pipeline/transactions/status")!
+            return pipelineStatusAbsenceResponse(for: other, hash: Self.pipelineHash)
+        }
+        await assertToriiInvalidPayload(contains: "response URL") {
+            _ = try await self.makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+        }
     }
 
     func testGetTransactionStatusReturnsNilForExactScoped404() {

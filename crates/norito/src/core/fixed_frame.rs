@@ -3,8 +3,8 @@
 use std::{io::Write, marker::PhantomData};
 
 use super::{
-    Compression, Error, Header, NoritoSerialize, crc64, payload_len_to_usize, payload_padding_for,
-    payload_without_leading_padding_exact, validate_layout_code,
+    ArchiveLimit, Error, Header, NoritoSerialize, crc64, payload_len_to_usize, payload_padding_for,
+    validate_layout_code,
 };
 
 /// One typed fixed-payload frame layout retained by its original resource owner.
@@ -23,7 +23,6 @@ use super::{
 pub struct FixedFrameLayout<T: NoritoSerialize> {
     schema: [u8; 16],
     payload_len: usize,
-    payload_len_u64: u64,
     padding: usize,
     frame_len: usize,
     flags: u8,
@@ -68,7 +67,6 @@ impl<T: NoritoSerialize> FixedFrameLayout<T> {
         Ok(Self {
             schema: crate::schema::identity::frame_hash::<T>(),
             payload_len,
-            payload_len_u64,
             padding,
             frame_len,
             flags,
@@ -108,32 +106,16 @@ impl<T: NoritoSerialize> FixedFrameLayout<T> {
         if frame.len() != self.frame_len {
             return Err(Error::LengthMismatch);
         }
-        let header = Header::read(std::io::Cursor::new(frame))?;
+        let header = Header::read(frame)?;
         if header.schema != self.schema {
             return Err(Error::SchemaMismatch);
         }
-        if header.compression != Compression::None {
-            return Err(Error::unsupported_compression_with(
-                header.compression as u8,
-                &[Compression::None],
-            ));
-        }
+        header.require_uncompressed()?;
         if header.layout_code() != self.flags {
             return Err(Error::NonCanonicalEncoding);
         }
-        if header.length != self.payload_len_u64 {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = payload_without_leading_padding_exact(
-            &frame[Header::SIZE..],
-            self.payload_len,
-            self.padding,
-        )?;
-        if crc64(payload) != header.checksum {
-            return Err(Error::ChecksumMismatch);
-        }
-        super::check_validated_archive_limit(header.length, super::max_archive_len())?;
-        Ok(payload)
+        // With the frame length fixed above, exact padding also fixes the payload length.
+        header.exact_payload(frame, self.padding, ArchiveLimit::Configured)
     }
 }
 

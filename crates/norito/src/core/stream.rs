@@ -1,4 +1,4 @@
-//! Bounded frame and element reads for collection streams.
+//! Bounded reads of complete frames and streamed collection elements.
 
 use super::{
     Compression, DecodeCollection, DecodeFlagsGuard, DeserializePayload, Error, Header,
@@ -23,19 +23,15 @@ pub(crate) fn open<C: NoritoSchema, R: Read>(
     if require_match {
         super::check_active_header_flags(flags)?;
     }
-    if header.schema != crate::schema::identity::frame_hash::<C>() {
-        return Err(Error::SchemaMismatch);
-    }
+    header.check_schema::<C>()?;
     let len = super::payload_len_to_usize(header.length)?;
-    if header.compression == Compression::None {
-        skip_padding(&mut reader, super::payload_padding_for::<C>(flags))?;
-    }
-    let payload = PayloadStream::new(reader, header.compression)?;
+    let padding = super::payload_padding_for::<C>(flags);
+    let payload = PayloadStream::new(reader, header.compression, padding, None)?;
     Ok((DigestingReader::new(payload, len, header.checksum), flags))
 }
 
 #[inline]
-pub(crate) fn skip_padding<R: Read>(reader: &mut R, mut padding: usize) -> Result<(), Error> {
+fn skip_padding<R: Read>(reader: &mut R, mut padding: usize) -> Result<(), Error> {
     if padding == 0 {
         return Ok(());
     }
@@ -53,6 +49,58 @@ pub(crate) fn skip_padding<R: Read>(reader: &mut R, mut padding: usize) -> Resul
     }
     Ok(())
 }
+/// Read one complete frame body after charging its declared expansion. Unlike a live
+/// collection stream, this requires EOF on both the payload and the underlying input.
+/// Above the configured slice ceiling, hash the expansion without retaining it. Only
+/// a complete frame with a valid checksum can report a local refusal.
+pub(crate) fn read_payload<R: Read>(
+    reader: R,
+    header: &Header,
+    padding: usize,
+    window_log_max: Option<u32>,
+    limit: u64,
+) -> Result<Vec<u8>, Error> {
+    let len = super::len_u64_to_usize(header.length)?;
+    #[cfg(not(feature = "compression"))]
+    if header.compression == Compression::Zstd {
+        return Err(io::Error::other("compression support disabled").into());
+    }
+    let retain = header.length <= limit;
+    let mut payload = if retain {
+        super::payload_buffer(len)?
+    } else {
+        Vec::new()
+    };
+    let mut stream = PayloadStream::new(reader, header.compression, padding, window_log_max)?;
+    let mut digest = super::Crc64Digest::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len());
+        let read = stream.read(&mut buf[..chunk])?;
+        if read == 0 {
+            return Err(Error::LengthMismatch);
+        }
+        if retain {
+            payload.extend_from_slice(&buf[..read]);
+        } else {
+            digest.write(&buf[..read]);
+        }
+        remaining -= read;
+    }
+    stream.finish_exact()?;
+    let checksum = if retain {
+        super::crc64(&payload)
+    } else {
+        digest.sum64()
+    };
+    if checksum != header.checksum {
+        return Err(Error::ChecksumMismatch);
+    }
+    super::check_validated_archive_limit(header.length, limit)?;
+    Ok(payload)
+}
+
 /// Reusable initialized storage for a single streamed sequence element.
 #[derive(Default)]
 pub(crate) struct AlignedScratch {
@@ -108,21 +156,45 @@ pub(crate) enum PayloadStream<R: Read> {
     Zstd(zstd::Decoder<'static, BufReader<R>>),
 }
 impl<R: Read> PayloadStream<R> {
-    pub(super) fn new(reader: R, compression: Compression) -> Result<Self, Error> {
+    pub(super) fn new(
+        mut reader: R,
+        compression: Compression,
+        padding: usize,
+        window_log_max: Option<u32>,
+    ) -> Result<Self, Error> {
         match compression {
-            Compression::None => Ok(Self::Plain(reader)),
+            Compression::None => {
+                skip_padding(&mut reader, padding)?;
+                Ok(Self::Plain(reader))
+            }
+            #[cfg(feature = "compression")]
             Compression::Zstd => {
-                #[cfg(feature = "compression")]
-                {
-                    Ok(Self::Zstd(zstd::Decoder::new(reader)?.single_frame()))
+                let mut decoder = zstd::Decoder::new(reader)?.single_frame();
+                if let Some(log) = window_log_max {
+                    decoder.window_log_max(log)?;
                 }
-                #[cfg(not(feature = "compression"))]
-                {
-                    let _ = reader;
-                    Err(io::Error::other("compression support disabled").into())
-                }
+                Ok(Self::Zstd(decoder))
+            }
+            #[cfg(not(feature = "compression"))]
+            Compression::Zstd => {
+                let _ = window_log_max;
+                Err(io::Error::other("compression support disabled").into())
             }
         }
+    }
+
+    /// A complete input must end after the declared bytes and the first zstd member.
+    fn finish_exact(mut self) -> Result<(), Error> {
+        if self.read(&mut [0; 1])? != 0 {
+            return Err(Error::LengthMismatch);
+        }
+        #[cfg(feature = "compression")]
+        if let Self::Zstd(decoder) = self
+            && decoder.finish().read(&mut [0; 1])? != 0
+        {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(())
     }
 }
 impl<R: Read> Read for PayloadStream<R> {

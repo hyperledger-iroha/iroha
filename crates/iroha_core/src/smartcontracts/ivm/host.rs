@@ -53,6 +53,8 @@ mod native_events;
 #[cfg(test)]
 #[path = "host/native_fi_waterfall_tests.rs"]
 mod native_fi_waterfall_tests;
+mod point_state;
+pub use point_state::ExpectedPointState;
 mod prepared_verifying_key_memo;
 mod same_uid;
 mod tlv_transport;
@@ -974,6 +976,8 @@ pub struct CoreHostImpl<'run, 'tx, QS> {
         BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,
     // Access log for durable-state reads/writes (prepass).
     state_access_log: ivm::host::AccessLog,
+    // Installed only by the consuming, local verification entrypoint.
+    point_state: Option<Box<point_state::Comparison>>,
     // Per-call undo records. Each journal stores only keys first touched while
     // it is active, so nesting does not clone the complete durable overlay.
     nested_contract_call_journals: Vec<NestedContractCallJournal>,
@@ -3883,6 +3887,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_overlay: BTreeMap::new(),
             durable_state_authorizations: BTreeMap::new(),
             state_access_log: ivm::host::AccessLog::default(),
+            point_state: None,
             nested_contract_call_journals: Vec::new(),
             axt_state: None,
             completed_axt: Vec::new(),
@@ -4026,6 +4031,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_overlay: BTreeMap::new(),
             durable_state_authorizations: BTreeMap::new(),
             state_access_log: ivm::host::AccessLog::default(),
+            point_state: None,
             nested_contract_call_journals: Vec::new(),
             axt_state: None,
             completed_axt: Vec::new(),
@@ -4115,6 +4121,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_overlay: BTreeMap::new(),
             durable_state_authorizations: BTreeMap::new(),
             state_access_log: ivm::host::AccessLog::default(),
+            point_state: None,
             nested_contract_call_journals: Vec::new(),
             axt_state: None,
             completed_axt: Vec::new(),
@@ -6496,31 +6503,16 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 .strip_prefix(prefix)
                 .is_some_and(|suffix| suffix.starts_with('/'))
     }
-    fn durable_state_key_present(&self, key: &StatePath) -> Result<bool, ivm::VMError> {
-        if let Some(scoped_path) = self.scoped_durable_state_path(key)? {
-            if let Some(entry) = self.durable_state_overlay.get(&scoped_path) {
-                return Ok(entry.is_some());
-            }
-            return Ok(self.durable_state_base_or_live_contains(&scoped_path));
-        }
+    fn durable_state_key_present(&self, key: &StatePath) -> bool {
         if let Some(entry) = self.durable_state_overlay.get(key) {
-            return Ok(entry.is_some());
+            return entry.is_some();
         }
-        Ok(self.durable_state_base_or_live_contains(key))
+        self.durable_state_base_or_live_contains(key)
     }
     fn durable_state_value_payload_len(stored: &[u8]) -> Result<usize, ivm::VMError> {
         durable_state_payload_len(stored)
     }
     fn durable_state_value_len(&self, key: &StatePath) -> Result<Option<usize>, ivm::VMError> {
-        if let Some(scoped_path) = self.scoped_durable_state_path(key)? {
-            if let Some(entry) = self.durable_state_overlay.get(&scoped_path) {
-                return entry
-                    .as_deref()
-                    .map(Self::durable_state_value_payload_len)
-                    .transpose();
-            }
-            return self.durable_state_base_or_live_value_len(&scoped_path);
-        }
         if let Some(entry) = self.durable_state_overlay.get(key) {
             return entry
                 .as_deref()
@@ -7853,6 +7845,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 )));
             }
             return Ok(());
+        }
+        if let Some(check) = &mut self.point_state {
+            check.invalidate();
         }
         if !self.default.rollback_forwarded_call(default) {
             return Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
@@ -9646,6 +9641,11 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         {
             if is_definition_change {
                 self.asset_definition_queue_end = self.queued.len() + 1;
+            }
+            if let Some(check) = &mut self.point_state
+                && let Some(instruction) = queued.instruction()
+            {
+                check.instruction(instruction);
             }
             self.queued.push(queued);
         }
@@ -12152,12 +12152,18 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                             let stored = stored.clone();
                             self.log_state_read_key(path.as_ref());
                             Self::load_state_value(vm, &stored)?;
+                            if let Some(check) = &mut self.point_state {
+                                check.get(&key, Some(&stored));
+                            }
                             return Ok(gas);
                         }
                         let gas = ivm::host::state_path_gas(path_len);
                         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
                         self.log_state_read_key(path.as_ref());
                         vm.write_register(10, 0)?;
+                        if let Some(check) = &mut self.point_state {
+                            check.get(&key, None);
+                        }
                         return Ok(gas);
                     }
                     if let Some(len) = self.durable_state_base_or_live_value_len(&key)? {
@@ -12174,12 +12180,18 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         let stored = stored.into_owned();
                         self.log_state_read_key(path.as_ref());
                         Self::load_state_value(vm, &stored)?;
+                        if let Some(check) = &mut self.point_state {
+                            check.get(&key, Some(&stored));
+                        }
                         Ok(gas)
                     } else {
                         let gas = ivm::host::state_path_gas(path_len);
                         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
                         self.log_state_read_key(path.as_ref());
                         vm.write_register(10, 0)?;
+                        if let Some(check) = &mut self.point_state {
+                            check.get(&key, None);
+                        }
                         Ok(gas)
                     }
                 }
@@ -12205,6 +12217,9 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         return Ok(gas);
                     }
                     let stored = val_tlv.payload.to_vec();
+                    if let Some(check) = &mut self.point_state {
+                        check.set(&key, &stored);
+                    }
                     self.stage_durable_state_update(key, Some(stored));
                     self.log_state_write_key(path.as_ref());
                     Ok(gas)
@@ -12226,6 +12241,9 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     if !self.try_reserve_durable_state_update(&key, 0) {
                         return Ok(gas);
                     }
+                    if let Some(check) = &mut self.point_state {
+                        check.delete(&key);
+                    }
                     self.stage_durable_state_update(key, None);
                     self.log_state_write_key(path.as_ref());
                     Ok(gas)
@@ -12235,9 +12253,14 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     let (path, path_len) =
                         self.decode_durable_state_path(vm, vm.public_register(10)?)?;
                     Self::ensure_contract_state_read_allowed(&path)?;
-                    let present = self.durable_state_key_present(&path)?;
+                    let scoped = self.scoped_durable_state_path(&path)?;
+                    let key = scoped.as_ref().unwrap_or(&path);
+                    let present = self.durable_state_key_present(key);
                     self.log_state_read_key(path.as_ref());
                     vm.write_register(10, u64::from(present))?;
+                    if let Some(check) = &mut self.point_state {
+                        check.has(key, present);
+                    }
                     Ok(ivm::host::state_path_gas(path_len))
                 }
                 ivm::syscalls::SYSCALL_STATE_LEN => {
@@ -12245,19 +12268,17 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         self.decode_durable_state_path(vm, vm.public_register(10)?)?;
                     Self::ensure_contract_state_read_allowed(&path)?;
                     let gas = ivm::host::state_path_gas(path_len);
-                    if let Some(len) = self.durable_state_value_len(&path)? {
-                        ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
-                        self.log_state_read_key(path.as_ref());
-                        vm.write_register(10, u64::try_from(len).unwrap_or(u64::MAX))?;
-                        vm.write_register(11, 1)?;
-                        Ok(gas)
-                    } else {
-                        ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
-                        self.log_state_read_key(path.as_ref());
-                        vm.write_register(10, 0)?;
-                        vm.write_register(11, 0)?;
-                        Ok(gas)
+                    let scoped = self.scoped_durable_state_path(&path)?;
+                    let key = scoped.as_ref().unwrap_or(&path);
+                    let length = self.durable_state_value_len(key)?;
+                    ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
+                    self.log_state_read_key(path.as_ref());
+                    vm.write_register(10, u64::try_from(length.unwrap_or(0)).unwrap_or(u64::MAX))?;
+                    vm.write_register(11, u64::from(length.is_some()))?;
+                    if let Some(check) = &mut self.point_state {
+                        check.len(key, length);
                     }
+                    Ok(gas)
                 }
                 ivm::syscalls::SYSCALL_STATE_COUNT => {
                     let (prefix, path_len) =
@@ -12450,6 +12471,20 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                 )),
             }
         })();
+        if let Some(check) = &mut self.point_state
+            && (result.is_err()
+                || matches!(
+                    number,
+                    ivm::syscalls::SYSCALL_STATE_SCAN
+                        | ivm::syscalls::SYSCALL_STATE_COUNT
+                        | ivm::syscalls::SYSCALL_TRANSFER_V1_BATCH_BEGIN
+                        | ivm::syscalls::SYSCALL_TRANSFER_V1_BATCH_END
+                        | ivm::syscalls::SYSCALL_TRANSFER_V1_BATCH_APPLY
+                        | ivm::syscalls::SYSCALL_TRANSFER_V1
+                ))
+        {
+            check.invalidate();
+        }
         self.ensure_output_budget()?;
         result
     }

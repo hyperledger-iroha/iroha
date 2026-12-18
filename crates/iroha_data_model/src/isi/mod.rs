@@ -103,6 +103,7 @@ pub mod endorsement;
 pub mod governance;
 /// Ministry agenda intake instructions.
 pub mod ministry;
+pub mod parliament_candidate_activation;
 pub mod runtime_carrier;
 /// Typed one-time SoraFS successor repair instruction.
 pub mod sorafs_repair;
@@ -465,6 +466,9 @@ impl_direct_instruction_box!(crate::isi::taira_keyed_state::ScheduleTairaKeyedSt
 impl_direct_instruction_box!(crate::isi::taira_read_scope::ScheduleTairaReadScopeV1);
 impl_direct_instruction_box!(
     crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1
+);
+impl_direct_instruction_box!(
+    crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1
 );
 impl_direct_instruction_box!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1);
 impl_direct_instruction_box!(crate::isi::child_runtime::AttestChildRuntimeSupportV1);

@@ -19,9 +19,9 @@
     "table_catalog_readers": 247,
     "commitments": 40,
     "application_accumulators": 6,
-    "classified_domain_literals": 1392,
+    "classified_domain_literals": 1395,
     "construction_users": 57,
-    "state_hash_functions": 283,
+    "state_hash_functions": 284,
     "protocol_carriers": 12,
     "witness_families": 11,
     "open_defects": 11
@@ -194,6 +194,7 @@
       {"path":"crates/iroha_core/src/runtime/taira_activation.rs","function":"validate_context","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/runtime/taira_keyed_state.rs","function":"validate_boundary","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/runtime/taira_keyed_state.rs","function":"validate_context","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
+      {"path":"crates/iroha_core/src/runtime/parliament_candidate_activation.rs","function":"validate_context","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs","function":"validate_context","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/runtime/taira_read_scope.rs","function":"validate_context","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/smartcontracts/code.rs","function":"fetch_bound_contract_program","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
@@ -967,6 +968,7 @@
       {"literal":"iroha.runtime.obligation.complete.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_obligation.rs":1}},
       {"literal":"iroha.runtime.obligation.contract.register.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_obligation.rs":1}},
       {"literal":"iroha.runtime.obligation.register.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_obligation.rs":1}},
+      {"literal":"iroha.runtime.parliament_candidate_activation.schedule.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/parliament_candidate_activation.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.runtime.retirement.finalize.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_retirement.rs":1}},
       {"literal":"iroha.runtime.retirement.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.runtime.support.attest.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1,"crates/iroha_data_model/src/isi/runtime_upgrade.rs":1}},
@@ -1446,6 +1448,8 @@
       {"literal":"iroha:runtime:native-escrow-opening:v1\\0","owner":"use:record","sources":{"crates/iroha_core/src/runtime/native_escrow_capture.rs":1}},
       {"literal":"iroha:runtime:native-game-capture:v1:source-intent-destination-reservation-export-import-ack-preexport-certified-cancel","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/native_game.rs":1}},
       {"literal":"iroha:runtime:obligation:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/obligation.rs":1}},
+      {"literal":"iroha:runtime:parliament-candidate-activation:plan:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs":1}},
+      {"literal":"iroha:runtime:parliament-candidate-activation:signature:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs":1}},
       {"literal":"iroha:runtime:release:v1\\0","owner":"use:record","sources":{"crates/iroha_core/src/runtime/attestation.rs":1}},
       {"literal":"iroha:runtime:retirement-coverage:v1\\0","owner":"root:runtime_retirement_root_coverage","sources":{"crates/iroha_core/src/runtime/retirement.rs":1}},
       {"literal":"iroha:runtime:retirement:v1:published-history-code-needed-highwater-permanent-exclusion-effective-floor-empty-live-closure-retained-readers","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/retirement.rs":1}},
@@ -1976,6 +1980,13 @@
       {"use":"record","reason":"Identity and signature domains of the four-seat scoped-read activation plan.","literals":[
         "iroha:runtime:taira-read-scope:plan:v1\\0",
         "iroha:runtime:taira-read-scope:signature:v1\\0"
+      ]},
+      {"use":"name","reason":"Dedicated scheduling wire for the test-network Parliament candidate grant.","literals":[
+        "iroha.runtime.parliament_candidate_activation.schedule.v1"
+      ]},
+      {"use":"record","reason":"Identity and signature domains of a Parliament candidate activation plan signed by the four validators.","literals":[
+        "iroha:runtime:parliament-candidate-activation:plan:v1\\0",
+        "iroha:runtime:parliament-candidate-activation:signature:v1\\0"
       ]},
       {"use":"name","reason":"Wire identity of Taira's one certified anonymous Parliament activation; no selection binds it.","literals":[
         "iroha.runtime.taira_parliament_bootstrap.schedule.v1"

@@ -55,6 +55,7 @@ import {
 import { browserSignedTransactionHashHex } from "./transactionCodec.js";
 import {
   parseSubmissionReceiptJson,
+  requireNoRejectionCode,
   requireSubmissionReceiptHeaders,
 } from "./transactionSubmissionReceipt.js";
 import { buildCanonicalJsonRequest } from "./canonicalRequest.js";
@@ -2345,7 +2346,9 @@ export class ToriiBrowserClient {
       maximumBodyBytes: PIPELINE_RESPONSE_MAX_BYTES,
       expectedEndpoint: "transaction status",
       responseObserver: (response) => {
-        if (response.status === 200 && !isExactJsonMediaType(response.headers?.get?.("content-type"))) {
+        if (response.status !== 200) return;
+        requireNoRejectionCode((name) => response.headers?.get?.(name), context);
+        if (!isExactJsonMediaType(response.headers?.get?.("content-type"))) {
           rejectType(`${context} must use application/json`);
         }
       },

@@ -6,15 +6,17 @@ import math
 import re
 from typing import Any, Mapping, Optional
 
-from iroha_torii_client._public_key_multihash import decode_canonical_public_key_multihash
-from iroha_torii_client.canonical_request_v1 import CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1
-from iroha_torii_client.client import _offline_hash_literal
-
 _TRANSACTION_STATUS_SCOPES = frozenset({"local", "global"})
 
 
 def _transaction_receipt_hash_hex(receipt: Any) -> str:
     """Validate an external transaction receipt and extract its single intent hash."""
+
+    # Nexus imports the wait helpers at SDK startup. Load Torii only when a
+    # submission actually returns a receipt to validate.
+    from iroha_torii_client._public_key_multihash import decode_canonical_public_key_multihash
+    from iroha_torii_client.canonical_request_v1 import CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1
+    from iroha_torii_client.client import _offline_hash_literal
 
     if not isinstance(receipt, Mapping) or set(receipt) != {"payload", "signature"}:
         raise ValueError("transaction receipt must contain exactly payload and signature")

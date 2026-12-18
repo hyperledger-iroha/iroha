@@ -264,6 +264,7 @@ impl AdditionDefinitions {
 /// Whether a wire ID belongs to the immutable foundation roster.
 pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     use iroha_data_model::isi::{
+        parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
         privacy::{
             BootstrapPrivacyIronwoodPoolV1, SchedulePrivacyIronwoodLimitsUpdateV1,
             SubmitPrivacyIronwoodProofV1,
@@ -281,6 +282,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             | ScheduleTairaTimeIronwoodV1::WIRE_ID
             | ScheduleTairaKeyedStateV1::WIRE_ID
             | ScheduleTairaReadScopeV1::WIRE_ID
+            | ScheduleParliamentCandidateActivationV1::WIRE_ID
             | ScheduleTairaParliamentBootstrapV1::WIRE_ID
     )
 }

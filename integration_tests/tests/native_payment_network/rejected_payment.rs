@@ -383,7 +383,7 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
         drop(operation);
         drop(gateway);
         rt.block_on(network.shutdown());
-        rt.block_on(network.start_all())?;
+        rt.block_on(network.restart_with_first_validator_layer(&Default::default()))?;
         rt.block_on(wait_for_applied_height(&network, 2))?;
         rt.block_on(async {
             for (peer, old) in network.validators().iter().zip(&pids) {

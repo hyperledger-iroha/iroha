@@ -53,6 +53,9 @@ structure Env where
   verifies : (election assignment commitment : Nat) → Bool
   /-- `current head` readable for the proposal content. -/
   head : Nat → Bool
+  /-- Canonical frame lengths observed in the native executor, never supplied by the signer. -/
+  proposalBytes : Nat → Nat
+  initialFrameBytes : Attempt → Nat
 
 /-- The proposal of a creation request. -/
 structure Request where
@@ -81,28 +84,83 @@ def store (s : State) (id : Nat) (a : Attempt) : State :=
 def previous (env : Env) (s : State) (content seq : Nat) : Option Attempt :=
   if seq = 0 then none else s.attempts (env.attemptId content (seq - 1))
 
+/-- The current freeze supplies every policy field. A retry cannot reopen
+proposal-wide redraws that the previous freeze withheld. -/
+def lineagePolicy (current : Policy) : Option Attempt → Policy
+  | none => current
+  | some prior => { current with maxRedraws := min prior.policy.maxRedraws current.maxRedraws }
+
+def newAttempt (env : Env) (r : Request) (seq : Nat) (s : State) : Attempt :=
+  let prior := previous env s r.content seq
+  let current := (s.freeze r.pipeline).getD ⟨[], 0, 0, 0, 0, 0, 0, 0, 0, fun _ => false,
+    fun _ => 0, fun _ => 0⟩
+  { id := env.attemptId r.content seq, content := r.content, sequence := seq, operator := r.operator,
+    isRuntime := r.isRuntime, risk := r.risk, riskLocked := false, stage := 0, status := .active,
+    policy := lineagePolicy current prior,
+    redrawsBefore := (prior.map Attempt.redraws).getD 0, createdAt := s.now,
+    started := none, early := none, generations := [], bodies := [],
+    proposalBytes := env.proposalBytes r.content }
+
 /-- `create_attempt`. -/
 def createChecks (env : Env) (r : Request) (seq : Nat) (s : State) : List (Bool × Err) :=
   let id := env.attemptId r.content seq
   let p := previous env s r.content seq
   let f := s.freeze r.pipeline
+  let a := newAttempt env r seq s
   -- The qualified binding ballot is unavailable, including for retries.
   [(!r.isSccp, .policy), (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
    (seq == 0 || p.isSome, .notFound), (p.all (fun a => retryable a.status), .policy),
    (s.limit.isSome, .policy), (s.limit.all (fun k => decide (s.due.length < k)), .policy),
    (f.isSome, .policy), (env.head r.content, .policy), (id != 0 && r.content != 0, .malformed),
    (f.all (fun f => decide (seq ≤ f.maxAttempts)), .policy),
-   (seq == 0 || f.all (fun f => decide ((p.map Attempt.redraws).getD 0 < f.maxRedraws)), .policy)]
-
-def newAttempt (env : Env) (r : Request) (seq : Nat) (s : State) : Attempt :=
-  { id := env.attemptId r.content seq, content := r.content, sequence := seq, operator := r.operator,
-    isRuntime := r.isRuntime, risk := r.risk, riskLocked := false, stage := 0, status := .active,
-    policy := (s.freeze r.pipeline).getD ⟨[], 0, 0, 0, 0, 0, 0, 0, 0, fun _ => false, fun _ => 0⟩,
-    redrawsBefore := ((previous env s r.content seq).map Attempt.redraws).getD 0, createdAt := s.now,
-    started := none, early := none, generations := [], bodies := [] }
+   (seq == 0 || decide (a.redrawsBefore < a.policy.maxRedraws), .policy),
+   (decide (env.initialFrameBytes a ≤ Capacity.maxBytes), .policy),
+   (a.reservation.isSome, .policy)]
 
 def created (env : Env) (r : Request) (seq : Nat) (s : State) : State :=
   store s (env.attemptId r.content seq) (newAttempt env r seq s)
+
+/-- The redraw component of `validate_bindings` and `validate_restored_retry_v1`.
+Restore checks both adjacent rows without reconstructing historical parameters. -/
+def restoredRedrawLink (prior next : Attempt) : Bool :=
+  next.redrawsBefore == prior.redraws &&
+    decide (next.redrawsBefore < next.policy.maxRedraws ∧
+      next.policy.maxRedraws ≤ prior.policy.maxRedraws)
+
+/-- The exact retry row inherits all spent units, tightens to both ceilings and
+still has at least one generation left under that same frozen limit. -/
+def RetryBudget (env : Env) (r : Request) (seq : Nat) (s s' : State) : Prop :=
+  ∃ prior current next, previous env s r.content seq = some prior ∧ retryable prior.status = true ∧
+    s.freeze r.pipeline = some current ∧ s'.attempts (env.attemptId r.content seq) = some next ∧
+    next.policy = { current with maxRedraws := min prior.policy.maxRedraws current.maxRedraws } ∧
+    next.redrawsBefore = prior.redraws ∧ prior.redraws < next.policy.maxRedraws ∧
+    restoredRedrawLink prior next = true
+
+theorem retry_budget {env r seq s s'} (retry : seq ≠ 0)
+    (hc : ∀ g ∈ createChecks env r seq s, g.1 = true)
+    (stored : s'.attempts (env.attemptId r.content seq) = some (newAttempt env r seq s)) :
+    RetryBudget env r seq s s' := by
+  let next := newAttempt env r seq s
+  have existsPrior := hc (seq == 0 || (previous env s r.content seq).isSome, .notFound)
+    (by simp [createChecks])
+  have terminal := hc ((previous env s r.content seq).all (fun a => retryable a.status), .policy)
+    (by simp [createChecks])
+  have frozen := hc ((s.freeze r.pipeline).isSome, .policy) (by simp [createChecks])
+  have room := hc (seq == 0 || decide (next.redrawsBefore < next.policy.maxRedraws), .policy)
+    (by simp [createChecks, next])
+  simp [retry] at existsPrior room
+  obtain ⟨prior, old⟩ := Option.isSome_iff_exists.mp existsPrior
+  obtain ⟨current, now⟩ := Option.isSome_iff_exists.mp frozen
+  have paid : next.redrawsBefore = prior.redraws := by simp [next, newAttempt, old]
+  have policy : next.policy = { current with
+      maxRedraws := min prior.policy.maxRedraws current.maxRedraws } := by
+    simp [next, newAttempt, old, now, lineagePolicy]
+  refine ⟨prior, current, next, old, by simpa [old] using terminal, now, stored,
+    policy, paid, paid ▸ room, ?_⟩
+  have bound : next.policy.maxRedraws ≤ prior.policy.maxRedraws := by
+    rw [policy]; exact Nat.min_le_left _ _
+  simp only [restoredRedrawLink, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
+  exact ⟨paid, room, bound⟩
 
 namespace CreateAttempt
 
@@ -131,6 +189,45 @@ theorem no_sccp_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .
   have hc := ((ok_iff ..).1 h).1
   have guard := hc (!r.isSccp, .policy) (by simp [checks, createChecks])
   simpa using guard
+
+/-- Both the stored initial frame and the two complete draw reservations fit. -/
+theorem reserved_creation {env r seq s} (hc : ∀ g ∈ createChecks env r seq s, g.1 = true) :
+    let a := newAttempt env r seq s
+    env.initialFrameBytes a ≤ Capacity.maxBytes ∧ ∃ b, a.reservation = some b ∧ b.room = true := by
+  let a := newAttempt env r seq s
+  have frame := hc (decide (env.initialFrameBytes a ≤ Capacity.maxBytes), .policy)
+    (by simp [createChecks, a])
+  have room := hc (a.reservation.isSome, .policy) (by simp [createChecks, a])
+  obtain ⟨b, hb⟩ := Option.isSome_iff_exists.mp room
+  refine ⟨of_decide_eq_true frame, b, hb, ?_⟩
+  change Capacity.initial a.policy a.proposalBytes = some b at hb
+  simp only [Capacity.initial] at hb
+  split at hb
+  · cases hb; assumption
+  · contradiction
+
+theorem initial_capacity {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
+    let a := newAttempt env r seq w.fam
+    env.initialFrameBytes a ≤ Capacity.maxBytes ∧ ∃ b, a.reservation = some b ∧ b.room = true :=
+  reserved_creation fun g hg => ((ok_iff ..).1 h).1 g (List.mem_cons_of_mem _ hg)
+
+theorem retry_inherits {env who r seq w w'} (retry : seq ≠ 0)
+    (h : (exec env who r seq).run w = .ok ((), w')) :
+    RetryBudget env r seq w.fam w'.fam := by
+  obtain ⟨hc, rfl⟩ := (ok_iff ..).1 h
+  exact retry_budget retry (fun g hg => hc g (List.mem_cons_of_mem _ hg)) (by simp [created, store])
+
+theorem no_redraw_left {env who r seq w prior current} (retry : seq ≠ 0)
+    (old : previous env w.fam r.content seq = some prior) (now : w.fam.freeze r.pipeline = some current)
+    (spent : prior.policy.maxRedraws ≤ prior.redraws ∨ current.maxRedraws ≤ prior.redraws) :
+    ∀ w', (exec env who r seq).run w ≠ .ok ((), w') := by
+  intro w' h
+  obtain ⟨a, p, next, ha, _, hp, _, frozen, _, left, _⟩ := retry_inherits retry h
+  rw [old] at ha; cases ha
+  rw [now] at hp; cases hp
+  rw [frozen] at left
+  change prior.redraws < min prior.policy.maxRedraws current.maxRedraws at left
+  omega
 
 /-- The attempt is fresh, retries a terminal non-enacted predecessor, and respects the cap. -/
 theorem fresh {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
@@ -165,13 +262,17 @@ theorem operator_unbound_counterexample {env : Env} {a b : AccountId} {r seq} {w
 
 isi "iroha.governance.parliament.anonymous.attempt.create.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for CreateAnonymousParliamentAttemptV1", "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
+    "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn try_new(",
+    "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
+    "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn require_parliament_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available()", "crates/iroha_core/src/governance/parliament_anonymous.rs::fn validate_bindings(", "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [create_permissionless, no_sccp_attempt]
-  invariant := [fresh]
+  invariant := [fresh, initial_capacity, retry_inherits, no_redraw_left]
   property := [starved_counterexample, operator_unbound_counterexample]
 
 end CreateAttempt

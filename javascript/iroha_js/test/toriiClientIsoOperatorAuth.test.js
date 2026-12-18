@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { canonicalRequestMessage } from "../src/canonicalRequest.js";
@@ -36,6 +37,171 @@ function jsonResponse(status, payload) {
     headers: { "Content-Type": "application/json" },
   });
 }
+
+// Torii exposes these retained fields verbatim and adds a process-local
+// verification result to the native payment projection after recovery.
+function retainedEvidence(name) {
+  const file = new URL(`../../../fixtures/iso20022/persisted_records/${name}.json`, import.meta.url);
+  return JSON.parse(readFileSync(file, "utf8")).context[name];
+}
+
+test("ISO polling keeps an unsuccessful retry distinct from a settled business payment", async () => {
+  const payment = { ...retainedEvidence("native_payment"), verified: true };
+  payment.carrier = { height: 23, applied: false, rejection: "duplicate attempt" };
+  const record = {
+    message_id: "retry", transaction_hash: "ab".repeat(32), native_payment: payment,
+    status: "Accepted", pacs002_code: "ACSC",
+  };
+  const restored = structuredClone(record);
+  restored.native_payment.verified = false;
+  restored.status = "Pending";
+  restored.pacs002_code = "PDNG";
+  restored.status_history = [{ status: "Accepted", pacs002_code: "ACSC" }];
+  const replies = [restored, record];
+  const client = new ToriiClient(BASE_URL, {
+    operatorSigningContext: signingContext(),
+    fetchImpl: async () => jsonResponse(200, replies.shift()),
+  });
+  const observations = [];
+  const result = await client.waitForIsoMessageStatus("retry", {
+    maxAttempts: 2, pollIntervalMs: 0,
+    onPoll({ status }) {
+      observations.push(status.native_payment?.verified);
+      if (status.native_payment) status.native_payment.business_settlement.receipt_frame = "";
+    },
+  });
+  assert.deepEqual(observations, [false, true]);
+  assert.equal(result.transaction_hash, record.transaction_hash);
+  assert.deepEqual(result.native_payment, payment);
+  assert.notEqual(result.native_payment.business_settlement.transaction_hash, result.transaction_hash);
+  assert.equal(result.reported_return, null);
+});
+
+test("ISO preserves linked external returns and exact native carrier heights", async () => {
+  const report = retainedEvidence("reported_return");
+  const payment = { ...retainedEvidence("native_payment"), verified: true };
+  const record = {
+    message_id: "payment", status: "Accepted", pacs002_code: "ACSC",
+    transaction_hash: payment.business_settlement.transaction_hash, native_payment: payment,
+  };
+  const client = new ToriiClient(BASE_URL, {
+    operatorSigningContext: signingContext(),
+    fetchImpl: async (_url, { method }) => method === "POST"
+      ? new Response(JSON.stringify(record).replace('"height":2', '"height":18446744073709551615'), {
+        status: 202, headers: { "Content-Type": "application/json" },
+      })
+      : jsonResponse(200, {
+        message_id: "return", status: "Accepted", pacs002_code: "ACSP", reported_return: report,
+      }),
+  });
+  const submission = await client.submitIsoPacs008("<Document/>");
+  assert.equal(submission.native_payment.carrier.height, 18446744073709551615n);
+  const status = await client.getIsoMessageStatus("return");
+  assert.deepEqual(status.reported_return, report);
+  assert.equal(status.native_payment, null);
+});
+
+test("ISO keeps native conflicts and linked return dispositions distinct from settlement", async () => {
+  const report = retainedEvidence("reported_return");
+  const native = {
+    ...retainedEvidence("native_payment"), verified: true, carrier: null, business_settlement: null,
+  };
+  const cases = [
+    { status: "Accepted", pacs002_code: "ACSC",
+      native_payment: { ...retainedEvidence("native_payment"), verified: true, carrier: null } },
+    { status: "Rejected", pacs002_code: "RJCT", native_payment: { ...native, conflicting_intent: true } },
+    { status: "Rejected", pacs002_code: "RJCT", transaction_hash: "ab".repeat(32),
+      native_payment: { ...native, carrier: { height: 2, applied: false, rejection: "declined" } } },
+    { status: "Pending", pacs002_code: "ACTC", message_type: "pacs.004",
+      reported_return: { ...report, disposition: "pending_original" } },
+    { status: "Rejected", pacs002_code: "RJCT", message_type: "pacs.004",
+      reported_return: { ...report, disposition: "original_not_submitted", original_transaction_hash: null } },
+    { status: "Rejected", pacs002_code: "RJCT", message_type: "pacs.004",
+      reported_return: { ...report, disposition: "original_rejected" } },
+    { status: "Rejected", pacs002_code: "RJCT", message_type: "pacs.004",
+      reported_return: { ...report, disposition: "invalid_terms" } },
+  ];
+  for (const record of cases) {
+    const client = new ToriiClient(BASE_URL, {
+      operatorSigningContext: signingContext(),
+      fetchImpl: async () => jsonResponse(200, { message_id: "observation", ...record }),
+    });
+    const status = await client.getIsoMessageStatus("observation");
+    assert.deepEqual(status.reported_return, record.reported_return ?? null);
+    assert.deepEqual(status.native_payment, record.native_payment ?? null);
+  }
+});
+
+test("delegated ISO reads validate recovery evidence before reporting success", async () => {
+  const payment = { ...retainedEvidence("native_payment"), verified: "false" };
+  const client = new ToriiClient(BASE_URL, { operatorSigningContext: signingContext() });
+  client.getIsoMessageStatus = async () => ({
+    message_id: "payment", status: "Accepted", pacs002_code: "ACSC",
+    transaction_hash: payment.business_settlement.transaction_hash, native_payment: payment,
+  });
+  await assert.rejects(client.waitForIsoMessageStatus("payment", {
+    maxAttempts: 1, onPoll: () => assert.fail("published an invalid verification flag"),
+  }), /native_payment\.verified/u);
+});
+
+test("ISO rejects conflicting recovery records before publishing a terminal result", async () => {
+  const payment = { ...retainedEvidence("native_payment"), verified: true };
+  const report = retainedEvidence("reported_return");
+  const native = {
+    status: "Accepted", pacs002_code: "ACSC", transaction_hash: payment.business_settlement.transaction_hash,
+  };
+  const external = {
+    status: "Accepted", pacs002_code: "ACSP", message_type: "pacs.004", reported_return: report,
+  };
+  const responses = [
+    { native_payment: { ...payment, verified: false } },
+    { native_payment: { ...payment, verified: "true" } },
+    { native_payment: { ...payment, conflicting_intent: true } },
+    { native_payment: { ...payment, business_settlement: null } },
+    { native_payment: { ...payment, intent_frame: "not base64" } },
+    { native_payment: { ...payment, carrier: { ...payment.carrier, height: 1 } } },
+    { native_payment: { ...payment, carrier: { ...payment.carrier, applied: false } } },
+    { native_payment: payment, transaction_hash: "ab".repeat(32) },
+    { native_payment: payment, transaction_hash: ` ${native.transaction_hash}` },
+    { native_payment: { ...payment, carrier: { height: 2, applied: false, rejection: "duplicate" } } },
+    { native_payment: { ...payment, carrier: null, extra: true } },
+    { native_payment: { ...payment, business_settlement: {
+      ...payment.business_settlement, transaction_hash: "bad",
+    } } },
+    { status: "Pending", pacs002_code: "ACTC", native_payment: { ...payment, verified: false } },
+    { status: "Rejected", pacs002_code: "RJCT", native_payment: payment },
+    { pacs002_code: "ACSP", native_payment: { ...payment, business_settlement: null } },
+    { pacs002_code: "ACSP", native_payment: {
+      ...payment, carrier: null, business_settlement: null, conflicting_intent: true,
+    } },
+  ].map((change) => ({ ...native, ...change }));
+  responses.push(
+    { ...external, reported_return: { ...report, original_transaction_hash: null } },
+    { ...external, reported_return: { ...report, disposition: "original_not_submitted" } },
+    { ...external, reported_return: { ...report, amount: "0" } },
+    { ...external, reported_return: { ...report, currency: "usd" } },
+    { ...external, pacs002_code: "ACSC" },
+    { ...external, transaction_hash: native.transaction_hash },
+    { ...external, message_type: "pacs.008" },
+    { ...external, reported_return: { ...report, original_message_id: "payment" } },
+    { ...external, reported_return: { ...report, disposition: "pending_original" } },
+    { ...external, reported_return: { ...report, disposition: "invalid_terms" } },
+    { ...external, native_payment: { ...payment, business_settlement: null, carrier: null } },
+  );
+  let observations = 0;
+  for (const evidence of responses) {
+    const client = new ToriiClient(BASE_URL, {
+      operatorSigningContext: signingContext(),
+      fetchImpl: async () => jsonResponse(200, {
+        message_id: "payment", ...evidence,
+      }),
+    });
+    await assert.rejects(client.waitForIsoMessageStatus("payment", {
+      maxAttempts: 1, onPoll: () => { observations++; },
+    }), /native_payment|reported_return/u);
+  }
+  assert.equal(observations, 0);
+});
 
 function header(headers, name) {
   const entry = Object.entries(headers).find(
@@ -106,6 +272,44 @@ test("ISO submission rejects empty or concurrently writable byte windows before 
     await assert.rejects(client.submitIsoPacs009(bytes), /bytes|ArrayBuffer/u);
   }
   assert.equal(signed, 0);
+});
+
+test("ISO submission and polling discard redirected, misrouted and contradictory success replies", async () => {
+  for (const post of [false, true]) {
+    for (const fault of ["redirect", "destination", "reject"]) {
+      let requests = 0;
+      let cancelled = 0;
+      const client = new ToriiClient(BASE_URL, {
+        operatorSigningContext: signingContext(),
+        fetchImpl: async (url) => {
+          requests++;
+          const payload = JSON.stringify({
+            message_id: "payment", status: "Accepted", pacs002_code: "ACSC",
+          });
+          const headers = new Headers({ "content-type": "application/json" });
+          if (fault === "reject") headers.set("x-iroha-reject-code", "queue_full");
+          return {
+            status: post ? 202 : 200,
+            url: fault === "destination" ? `${url}?extra=1` : url,
+            redirected: fault === "redirect",
+            headers,
+            body: new ReadableStream({
+              start(controller) { controller.enqueue(Buffer.from(payload)); },
+              pull(controller) { controller.close(); },
+              cancel() { cancelled++; },
+            }),
+          };
+        },
+      });
+      await assert.rejects(
+        post ? client.submitIsoPacs009("<Document/>", { profile: "generic" })
+          : client.waitForIsoMessageStatus("payment", { maxAttempts: 1 }),
+        /redirected|URL differs|rejection code/u,
+      );
+      assert.equal(requests, 1);
+      assert.equal(cancelled, 1);
+    }
+  }
 });
 
 test("ISO status and submission reject ambiguous fields before exposing a payment", async () => {

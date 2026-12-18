@@ -13,10 +13,10 @@ function createClientWithStatusSequence(statusSequence) {
       throw new Error("fetch should not be invoked in ISO wait helpers tests");
     },
   });
-  client.getIsoMessageStatus = async () => {
+  client.getIsoMessageStatus = async (messageId) => {
     const next = queue.length > 0 ? queue.shift() ?? null : null;
     pollLog.push(next);
-    return next;
+    return next === null || Object.hasOwn(next, "message_id") ? next : { message_id: messageId, ...next };
   };
   return { client, pollLog };
 }
@@ -160,7 +160,7 @@ test("waitForIsoMessageStatus forwards each poll to onPoll observers", async () 
   );
   assert.deepEqual(
     attempts.map((entry) => entry.status),
-    [null, isoStatus("Accepted", "0xfeed")],
+    [null, { message_id: "iso-onpol", ...isoStatus("Accepted", "0xfeed") }],
   );
 });
 
@@ -195,6 +195,38 @@ test("onPoll cannot turn a pending settlement into a successful one or rewrite i
   assert.deepEqual(result.change_reason_codes, ["CANCELLATION_REQUESTED"]);
 });
 
+test("ISO waits snapshot a reusable status object before calling an asynchronous observer", async () => {
+  const pending = { message_id: "payment", ...isoStatus("Pending", "tx", "ACSP") };
+  const rejected = { message_id: "payment", ...isoStatus("Rejected", "tx", "RJCT") };
+  const { client, pollLog } = createClientWithStatusSequence([pending, rejected]);
+  const result = await client.waitForIsoMessageStatus("payment", {
+    maxAttempts: 2,
+    pollIntervalMs: 0,
+    async onPoll() {
+      // The client can reuse a cache entry while an observer yields.
+      await Promise.resolve();
+      Object.assign(pending, isoStatus("Accepted", "tx", "ACSC"));
+    },
+  });
+  assert.equal(pollLog.length, 2);
+  assert.deepEqual(result, rejected);
+});
+
+test("ISO waits validate message identity and lifecycle even for delegated status reads", async () => {
+  const { client } = createClientWithStatusSequence([]);
+  for (const [record, pattern] of [
+    [isoStatus("Accepted", "tx", "ACSC"), /message_id.*match/u],
+    [{ message_id: "other", ...isoStatus("Accepted", "tx", "ACSC") }, /message_id.*match/u],
+    [{ message_id: "payment", ...isoStatus("Accepted", "tx", "RJCT") }, /conflicts with status/u],
+  ]) {
+    client.getIsoMessageStatus = async () => record;
+    await assert.rejects(client.waitForIsoMessageStatus("payment", {
+      maxAttempts: 1,
+      onPoll: () => assert.fail("published an inconsistent message"),
+    }), pattern);
+  }
+});
+
 test("onPoll cannot change the last status retained on ISO timeout", async () => {
   const { client } = createClientWithStatusSequence([isoStatus("Accepted", "tx", "ACSP")]);
   await assert.rejects(
@@ -206,7 +238,7 @@ test("onPoll cannot change the last status retained on ISO timeout", async () =>
     }),
     (error) => {
       assert.ok(error instanceof IsoMessageTimeoutError);
-      assert.deepEqual(error.lastStatus, isoStatus("Accepted", "tx", "ACSP"));
+      assert.deepEqual(error.lastStatus, { message_id: "payment", ...isoStatus("Accepted", "tx", "ACSP") });
       return true;
     },
   );
@@ -223,9 +255,9 @@ test("waitForIsoMessageStatus forwards retry profile and signal to status polls"
   client.getIsoMessageStatus = async (messageId, options) => {
     calls.push({ messageId, options });
     if (calls.length === 1) {
-      return isoStatus("Pending");
+      return { message_id: messageId, ...isoStatus("Pending") };
     }
-    return isoStatus("Accepted", "0xabc", "ACSC");
+    return { message_id: messageId, ...isoStatus("Accepted", "0xabc", "ACSC") };
   };
   const status = await client.waitForIsoMessageStatus("iso-retry", {
     pollIntervalMs: 0,
@@ -249,7 +281,7 @@ for (const stage of ["read", "observer"]) {
     const reason = new Error("stop the status wait");
     const started = Promise.withResolvers();
     const held = Promise.withResolvers();
-    const terminal = isoStatus("Accepted", "tx", "ACSC");
+    const terminal = { message_id: "iso-cancel", ...isoStatus("Accepted", "tx", "ACSC") };
     let reads = 0;
     let observations = 0;
     const stall = () => {

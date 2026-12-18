@@ -1903,14 +1903,24 @@ macro_rules! build_world_view_from_fields {
         [$($prefix:ident,)*]
         [$($_privacy:ident,)*]
         [$($suffix:ident,)*]
-    ) => {
+    ) => {{
+        // Binding readers in acquisition order lets rustc share cleanup paths
+        // across the fallible reads. On refusal, only acquired readers drop,
+        // in reverse order. The caller still owns all deferred notifications.
+        let dataspace_catalog = $catalog;
+        $(let $prefix = view_acquisition::StateFieldReader::try_read_field(&$state.$prefix, &mut $releases.$prefix)?;)*
+        let privacy_commitments = view_acquisition::StateFieldReader::try_read_field(
+            &$state.privacy_commitments,
+            &mut $releases.privacy_commitments,
+        )?;
+        $(let $suffix = view_acquisition::StateFieldReader::try_read_field(&$state.$suffix, &mut $releases.$suffix)?;)*
         Ok(WorldView {
-            dataspace_catalog: $catalog,
-            $($prefix: view_acquisition::StateFieldReader::try_read_field(&$state.$prefix, &mut $releases.$prefix)?,)*
-            privacy_commitments: view_acquisition::StateFieldReader::try_read_field(&$state.privacy_commitments, &mut $releases.privacy_commitments)?,
-            $($suffix: view_acquisition::StateFieldReader::try_read_field(&$state.$suffix, &mut $releases.$suffix)?,)*
+            dataspace_catalog,
+            $($prefix,)*
+            privacy_commitments,
+            $($suffix,)*
         })
-    };
+    }};
 }
 /// Shared immutable generations of the canonical block-hash journal.
 /// Opening a view retains its original tree; appending or replacing a tip copies

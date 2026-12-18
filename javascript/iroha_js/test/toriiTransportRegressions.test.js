@@ -954,6 +954,21 @@ for (const [name, makeClient, timeoutName] of [
   ["ToriiBrowserClient", (fetchImpl = unexpectedFetch) => new ToriiBrowserClient(statusBaseUrl, { fetchImpl }), "ToriiBrowserTransactionTimeoutError"],
   ["NexusAppClient", nexusStatusClient, "BrowserTransactionStatusTimeoutError"],
 ]) {
+  test(`${name} refuses an Applied response carrying a rejection header`, async () => {
+    let reads = 0;
+    const client = makeClient(async () => {
+      reads++;
+      return Response.json({
+        hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
+        status: { kind: "Applied", block_height: 7 },
+      }, { headers: { "x-iroha-reject-code": "queue_full" } });
+    });
+    await assert.rejects(client.waitForTransactionStatus(TRANSACTION_HASH, {
+      maxAttempts: 1,
+    }), /rejection code/u);
+    assert.equal(reads, 1);
+  });
+
   test(`${name} bounds compressed and decoded status responses independently`, async () => {
     const code = "pipeline_transaction_status_not_found";
     const miss = JSON.stringify({

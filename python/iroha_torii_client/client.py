@@ -463,6 +463,15 @@ def _canonical_numeric(value: Any, context: str) -> str:
     return value
 
 
+def _snapshot_fee_quote_value(value: Any) -> Any:
+    """Detach delegated JSON values without coercing non-array types into lists."""
+    if isinstance(value, Mapping):
+        return {key: _snapshot_fee_quote_value(value[key]) for key in value}
+    if type(value) is list:
+        return [_snapshot_fee_quote_value(item) for item in value]
+    return value
+
+
 def _fee_quote_quantity_parts(value: str) -> Tuple[int, int]:
     """Return one already-canonical Quantity as an exact mantissa/scale pair."""
 
@@ -5489,7 +5498,7 @@ class ToriiClient(
         try:
             return cls._validate_fee_quote_response_for_draft_inner(
                 unsigned_payload,
-                response,
+                _snapshot_fee_quote_value(response),
             )
         except RuntimeError:
             raise
@@ -5522,8 +5531,11 @@ class ToriiClient(
         witness_json = normalize_authority_witness_json(
             authority_witness, "quote_fees.authority_witness"
         )
+        # A signing callback may edit the caller's request. Use the same
+        # authority and detached fee selection for dispatch and validation.
+        draft = dict(unsigned_payload)
         authority = self._require_exact_i105_account_id(
-            unsigned_payload.get("authority"),
+            draft.get("authority"),
             "quote_fees.unsigned_payload.authority",
         )
         canonical_auth = self._require_canonical_auth(
@@ -5541,16 +5553,16 @@ class ToriiClient(
             raise ValueError(
                 "quote_fees.canonical_auth.account_id must identify the payload authority"
             )
-        self._normalize_fee_payment_intent(
-            unsigned_payload.get("fee_payment"),
+        draft["fee_payment"] = self._normalize_fee_payment_intent(
+            draft.get("fee_payment"),
             context="quote_fees.unsigned_payload.fee_payment",
         )
         if urlsplit(self._base_url).scheme.lower() != "https":
-            raise RuntimeError("Sora VPN requests require an HTTPS Torii base URL")
+            raise RuntimeError("quote_fees requires an HTTPS Torii base URL")
         data = self._encode_json_body(
             {
                 "payload": self._clone_json_value(
-                    unsigned_payload,
+                    draft,
                     context="quote_fees.unsigned_payload",
                 ),
                 "authority_witness": witness_json,
@@ -5573,17 +5585,13 @@ class ToriiClient(
             allow_retry=False,
             allow_redirects=False,
         )
-        self._expect_status(
-            response,
-            (200,),
-            maximum_body_bytes=_FEE_QUOTE_RESPONSE_MAX_BYTES,
-            context="fee quote response",
+        payload = self._fee_json_response(
+            response, _FEE_QUOTE_RESPONSE_MAX_BYTES, "fee quote response"
         )
-        payload = self._fee_quote_json_response(response)
         if payload is None:
             raise RuntimeError("fee quote endpoint returned no payload")
         response_payload = dict(self._ensure_mapping(payload, "fee quote response"))
-        return self._validate_fee_quote_response_for_draft(unsigned_payload, response_payload)
+        return self._validate_fee_quote_response_for_draft(draft, response_payload)
 
     def get_fee_sponsor_program(
         self,
@@ -5620,7 +5628,7 @@ class ToriiClient(
         sponsor = requested_id["sponsor"]
         name = requested_id["name"]
         if urlsplit(self._base_url).scheme.lower() != "https":
-            raise RuntimeError("Sora VPN requests require an HTTPS Torii base URL")
+            raise RuntimeError("get_fee_sponsor_program requires an HTTPS Torii base URL")
         path = "/v1/fee-sponsor-programs/by-id"
         data = self._encode_json_body({"program_id": literal})
         headers = self._canonical_request_headers(
@@ -5643,13 +5651,7 @@ class ToriiClient(
             allow_retry=False,
             allow_redirects=False,
         )
-        self._expect_status(
-            raw_response,
-            (200,),
-            maximum_body_bytes=_FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES,
-            context="fee sponsor program response",
-        )
-        payload = self._bounded_strict_json_object_response(
+        payload = self._fee_json_response(
             raw_response,
             _FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES,
             "fee sponsor program response",
@@ -8563,15 +8565,16 @@ class ToriiClient(
                 f"{context} must use Content-Type application/json"
             )
 
-    @staticmethod
-    def _fee_quote_json_response(
-        response: requests.Response,
+    def _fee_json_response(
+        self, response: requests.Response, maximum_body_bytes: int, context: str,
     ) -> Optional[Mapping[str, Any]]:
-        return ToriiClient._bounded_strict_json_object_response(
-            response,
-            _FEE_QUOTE_RESPONSE_MAX_BYTES,
-            "fee quote response",
+        self._expect_status(
+            response, (200,), maximum_body_bytes=maximum_body_bytes, context=context,
         )
+        if _read_header_value(response.headers, "x-iroha-reject-code") is not None:
+            response.close()
+            raise RuntimeError(f"{context} HTTP 200 must not include x-iroha-reject-code")
+        return self._bounded_strict_json_object_response(response, maximum_body_bytes, context)
 
     @staticmethod
     def _bounded_strict_json_object_response(

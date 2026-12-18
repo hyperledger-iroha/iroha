@@ -7092,6 +7092,37 @@ export type Pacs002StatusCode =
   | "PDNG"
   | "RJCT";
 
+/** Node-reported recovery data for one native intent. Frames are padded base64. */
+export interface IsoNativePayment {
+  intent_frame: string;
+  /** Outcome of the attempted transaction, which may differ from the business outcome. */
+  carrier: {
+    height: number | bigint;
+    applied: boolean;
+    rejection: string | null;
+  } | null;
+  /** The original successful transaction and retained receipt, even after a rejected retry. */
+  business_settlement: {
+    transaction_hash: string;
+    receipt_frame: string;
+    nexus_fee_frame: string | null;
+  } | null;
+  conflicting_intent: boolean;
+  /** Reports this Torii process's reauthentication. Independent verification is still required. */
+  verified: boolean;
+}
+
+/** An inbound pacs.004 report linked to an original payment. It does not establish a refund. */
+export interface IsoReportedReturn {
+  disposition: "pending_original" | "external_report" | "original_rejected" | "original_not_submitted" | "invalid_terms";
+  original_message_id: string;
+  original_payload_hash: string | null;
+  original_transaction_hash: string | null;
+  amount: string;
+  currency: string;
+  reason_code: string | null;
+}
+
 export interface IsoMessageSubmissionResponseBase {
   message_id: string;
   status: IsoBridgeStatus;
@@ -7114,6 +7145,8 @@ export interface IsoMessageSubmissionResponseBase {
   pinned_profile_id: string | null;
   pinned_signature_policy: string | null;
   status_history: ReadonlyArray<IsoStatusHistoryEntry>;
+  native_payment: IsoNativePayment | null;
+  reported_return: IsoReportedReturn | null;
   hold_reason_code: string | null;
   change_reason_codes: ReadonlyArray<string>;
   rejection_reason_code: string | null;

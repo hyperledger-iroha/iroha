@@ -456,6 +456,56 @@ seiyaku Accounts {
 }
 
 #[test]
+fn universal_map_summaries_compose_at_an_intermediate_state() {
+    let source = r"
+seiyaku Book {
+    permission Operator;
+    state StateMap<Name, quantity> units;
+    fn add(Name id, quantity amount)
+        ensures(forall(Name key: units.get(key).unwrap_or(0) ==
+            old(units.get(key).unwrap_or(0)) + (key == id ? amount : 0)))
+    {
+        units[id] = units.get(id).unwrap_or(0) + amount;
+    }
+    kotoage fn twice(Name id, quantity q) authorize(Operator)
+        ensures(forall(Name key: units.get(key).unwrap_or(0) ==
+            old(units.get(key).unwrap_or(0)) + (key == id ? q + q : 0)))
+    {
+        add(id, q);
+        add(id, q);
+    }
+}
+";
+    for default in ["0", "7"] {
+        let book = source.replace("unwrap_or(0)", &format!("unwrap_or({default})"));
+        proved(&book);
+        // Both a lost credit and a second credit on the wrong row must fail.
+        assert!(!verify(&book.replace("q + q", "q")).is_proved());
+        let reversed = book.replace("key == id ? q + q : 0", "key == id ? q : q");
+        assert!(!verify(&reversed).is_proved());
+    }
+}
+
+#[test]
+fn a_nonzero_default_is_distinct_from_an_absent_numeric_leaf() {
+    let source = r"
+seiyaku Fallback {
+    permission Operator;
+    state StateMap<Name, int> units;
+    kotoage fn observe() authorize(Operator)
+        ensures(forall(Name key: units.contains(key) || units.get(key).unwrap_or(0) == 0))
+        ensures(forall(Name key: units.get(key).unwrap_or(0) <= LIMIT))
+        ensures(forall(Name key: units.get(key).unwrap_or(7) ==
+                (units.contains(key) ? units.get(key).unwrap_or(0) : 7)))
+    {}
+}
+";
+    let source = source.replace("LIMIT", &super::value::max_int().to_string());
+    proved(&source);
+    assert!(!verify(&source.replace(" : 7)", " : 0)")).is_proved());
+}
+
+#[test]
 fn quantified_invariants_cover_every_key() {
     let source = r"
 seiyaku Positive {

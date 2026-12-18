@@ -187,13 +187,26 @@ of it. Nothing says that a source held enough: the transfer itself establishes t
 balance the projection does not contain. A governed callback whose artifacts are discarded applies
 neither state nor effects, and no statement is made about it.
 
-Balances and definition totals start nonnegative at public invocation entry. Earlier queued
+By default, balances and definition totals start nonnegative at public invocation entry. Earlier queued
 movements can leave either value negative in the principal projection. A private function must
 prove its clauses for an arbitrary such prefix, so its entry projection has no implicit sign
 bound. At a call, `old` in those clauses refers to the projection just before entering the helper.
 A storage-only helper preserves that projection even when it contains a deficit. When a loop
 invariant replaces the effects of earlier iterations, the verifier likewise gives any fresh
 effect ledger no sign bound. Executable reads continue to use the observed invocation snapshot.
+
+`koto verify --queued-ledger` also quantifies over arbitrary starting balances and totals
+for public methods in the root and all supplied callees. This strengthens their source
+obligations so a proof can be reused after any queued prefix. The option applies only
+to source verification. Level 3 bytecode comparison retains its ordinary entry rule,
+even when both options are supplied. The executable snapshot and the ledger's admission
+rules stay the same. An actual transfer still needs authorization and funds. The report
+records the source entry rule.
+
+For linked proofs in this mode, if ordinary proof search is inconclusive, it can
+retry by instantiating universal premises at the goal's witnesses before splitting
+branches. This requires matching binder counts and sorts. The kernel still checks
+a certificate for the original obligation, including the witness and instance steps.
 
 `balance` is the global-scope balance. A transfer, mint or burn of a definition that keeps one
 partition per data space does not change it.
@@ -209,18 +222,48 @@ variables, literals and pure operations on them. They are commit facts of the ca
 
 - A list parameter is the callee's copy, which it may change; it is used only under `old`, where it
   is the caller's argument. A returned list is the caller's decoded copy.
-- A clause that reads the ledger reads, under `old`, the caller's ledger before the call. It holds
-  when that ledger had no negative balance or total, as the callee's proof assumed of its entry
-  ledger; the fact is that implication. At an outer `Err` the callee's specification already sees
-  the ledger its rollback restores (section 2). Code never reads a balance, so no callee proof
-  ties a run-time read to its entry ledger.
+- A clause that reads the ledger reads, under `old`, the caller's ledger before the call.
+  For an ordinary proof the fact is guarded by nonnegativity of every balance and total
+  before the call. A callee proved with `--queued-ledger` needed no such premise. At an
+  outer `Err` the callee's specification already sees the ledger its rollback restores
+  (section 2). Executable balance reads use the separate invocation snapshot.
 
 The callee's public `requires` are not used, because evaluating a check's error argument can return
-before the check, and neither are clauses about its durable state. A callee that compiles to no
-artifact this seiyaku calls, or whose specification is not proved, is reported as `unsupported`.
+before the check, and neither are clauses about its durable state.
+
+For a chain of contracts, pass repeated `--callee` sources in dependency order, leaves
+first. Each can use only the earlier proved contracts it calls by artifact hash. A source
+that is unproved or unreachable from the root through these calls yields `unsupported`.
+A sibling cannot supply a fact about a different artifact. An explicit `--source-root`
+applies to the supplied sources as well as the root. For example, when the factory calls
+the executor and the executor calls the pool, use
+`koto verify factory.ko --source-root . --queued-ledger --callee pool.ko --callee executor.ko`.
+The report lists each code binding the proof depends on. `--lean` replays the
+certificates in the root report. The command checks callees with the native verifier.
+To replay the whole chain in Lean, run `--lean` with each dependency as the root,
+using the same sources, entry rule and its own dependencies.
+
+Library callers must retain the `CalleeSpecification` values returned by
+`BuildDriver::verify_callee` or their clones. Each proof records its ordered, reachable
+proof inputs. Reuse requires those exact inputs earlier in `VerificationOptions::callees`
+and the same ledger entry rule throughout the chain. An independently verified replacement
+requires re-verifying its dependents, even when the code hash matches. Different source
+contracts can yield identical bytecode.
 
 A quantifier over an opaque type ranges over the codes of that type's values, and one over a numeric
 type over that type's domain.
+
+If a function has an unknown obligation and assumes a top-level `forall` with local read facts,
+the verifier retries with a projection for summary chains. The retry can supply proofs for
+matching unknown obligations only. The ordinary encoding retains full presence and range facts.
+
+When assuming a top-level `forall` clause (for example, after a private call), this retry
+keeps the facts about admitted reads alongside the body, under the typed binder. This keeps the
+intermediate map reads available when composing two universal summaries. When proving a goal or
+evaluating a nested quantifier, read facts still guard the body. Within a quantifier a numeric
+`StateMap.get(key).unwrap_or(0)` with literal zero can read the same leaf used by `sum`.
+The representation stores zero at an absent key. Presence tests and other defaults still
+distinguish absence from a stored zero.
 
 A `List` is a handle to a list, as in the engine: a binding, a field, a payload, an element and an
 argument or result of exact capacity copy the handle, so `set`, `push`, `pop` and their `try_`
@@ -388,10 +431,11 @@ use the ordinary concrete export.
 | --- | --- |
 | `koto verify <source>` | prove every obligation, print the table, exit nonzero unless all are proved |
 | `koto verify --report <file.json>` | also write the `iroha.proof_report.v1` report |
-| `koto verify --emit-lean <dir>` | write every proved obligation with its certificate as Lean theorems |
-| `koto verify --lean <project>` | check every certificate with the pinned Lean of the `formal/lean` project and record it as a checker |
+| `koto verify --emit-lean <dir>` | write every proved obligation in the root report with its certificate as Lean theorems |
+| `koto verify --lean <project>` | check every certificate in the root report with the pinned Lean of the `formal/lean` project and record it as a checker |
 | `koto verify --bytecode` | also compile the unit with the ordinary pipeline and compare every public function with its bytecode (section 9); exit nonzero unless all are proved |
 | `koto verify --bytecode --include-artifacts` | include the entire compared image and captured binary dependencies in the JSON report |
+| `koto verify --queued-ledger` | prove public method contracts at source level after an arbitrary queued prefix, including all supplied callees |
 | `koto verify --callee <source>` | verify the source of an imported seiyaku first and use its clauses at the calls to the artifact it compiles to (section 3); repeatable; with `--bytecode` the callee's bytecode is compared too |
 | `koto build` | proves a specified unit first; see section 1. It does not compare bytecode |
 | `koto check` | type-checks specifications without proving them |

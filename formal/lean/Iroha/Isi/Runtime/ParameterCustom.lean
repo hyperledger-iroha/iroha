@@ -55,7 +55,7 @@ def handshakeGuards (e : Env) (p : Nat) (s : State) : Guards :=
 
 def feeGuards (e : Env) (p : Nat) (s : State) : Guards :=
   [(s.feeScope.isSome, .policy), ((e.fee p).isSome, .malformed), (s.feeScope.any (fun sc => e.feeScopeOk p sc), .policy),
-   (s.height == 1 || ((s.custom feesId).bind e.fee).all (fun old => e.fee p == some old), .policy)]
+   (initialGenesis s || ((s.custom feesId).bind e.fee).all (fun old => e.fee p == some old), .policy)]
 
 def classGuards (e : Env) (a : AccountId) (id : String) (p : Nat) (s : State) : Guards :=
   [(!reservedIds.contains id, .closed), (!commandIds.contains id, .malformed),
@@ -122,6 +122,18 @@ theorem setCustom_operator_once {e a p} {w w' : World State}
   obtain ⟨auth, empty⟩ := Bool.and_eq_true_iff.mp slot
   obtain ⟨gen, source⟩ := Bool.and_eq_true_iff.mp auth
   exact ⟨gen, source, by simpa using empty, Option.isSome_iff_exists.mp payload⟩
+
+/-- Once a block is committed, even a height-one header preserves the fee asset and sponsor custody. -/
+theorem setCustom_fees_preserve_identity {e : Env} {a p old} {w w' : World State}
+    (history : w.fam.noHistory = false)
+    (original : (w.fam.custom feesId).bind e.fee = some old)
+    (h : (setCustom e a feesId p).run w = .ok ((), w')) :
+    e.fee p = some old := by
+  have g := ((setCustom_ok ..).1 h).2.1
+  have identity := g (initialGenesis w.fam ||
+      ((w.fam.custom feesId).bind e.fee).all (fun prior => e.fee p == some prior), .policy)
+    (by simp [classGuards, feeGuards])
+  simpa [initialGenesis, history, original] using identity
 
 /-- The signed handshake metadata and the cadence it fixes are immutable after genesis. -/
 theorem setCustom_handshake {e a id p} {w w' : World State} (hg : w.fam.height ≠ 1)

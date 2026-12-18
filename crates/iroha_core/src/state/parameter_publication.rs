@@ -216,7 +216,7 @@ impl StateTransaction<'_, '_> {
                             "root fee successor is absent",
                         ))?;
                 proposed.validate_for_scope(&scope)?;
-                if !self._curr_block.is_genesis()
+                if !crate::executor::is_initial_genesis_context(self)
                     && !cfg!(all(test, sumeragi_core_mutation = "HC399"))
                     && let Some(original) = current.root_fees()
                     && (original.fee_asset_id != proposed.fee_asset_id

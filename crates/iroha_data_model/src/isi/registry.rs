@@ -675,6 +675,7 @@ mod tests {
                 crate::isi::runtime_obligation::CompleteRuntimeObligationV1::WIRE_ID,
                 crate::isi::runtime_obligation::RegisterContractRuntimeObligationV1::WIRE_ID,
                 crate::isi::runtime_obligation::RegisterRuntimeObligationV1::WIRE_ID,
+                crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1::WIRE_ID,
                 crate::isi::runtime_retirement::RetireRuntimeDefinitionV1::WIRE_ID,
                 "iroha.runtime.taira_keyed_state.schedule.v1",
                 "iroha.runtime.taira_parliament_bootstrap.schedule.v1",

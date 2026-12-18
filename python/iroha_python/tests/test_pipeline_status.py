@@ -88,6 +88,7 @@ def test_transaction_submission_rejects_retrying_adapter(monkeypatch: pytest.Mon
 @pytest.mark.parametrize("scope", ["global", "local"])
 def test_get_transaction_status_returns_none_on_exact_scoped_404(scope: str) -> None:
     response = StubResponse(status_code=404, payload=_absence(scope))
+    response.headers["x-iroha-reject-code"] = ABSENCE_CODE
     session = RecordingSession(response)
     client = ToriiClient("http://localhost:8080", session=session, chain_discriminant=753)
 
@@ -96,6 +97,24 @@ def test_get_transaction_status_returns_none_on_exact_scoped_404(scope: str) -> 
     assert result is None
     assert session.calls[0]["params"] == {"hash": TRANSACTION_HASH, "scope": scope}
     assert session.calls[0]["headers"]["Accept"] == "application/json"
+
+
+@pytest.mark.parametrize("code", ["", "route_unavailable"])
+def test_wait_rejects_contradictory_applied_before_reading_or_observing(code: str) -> None:
+    response = StubResponse(payload=APPLIED_STATUS)
+    response.headers = {"Content-Type": "application/json", "X-Iroha-Reject-Code": code}
+    response.close = Mock()
+    response.iter_content = Mock(wraps=response.iter_content)
+    session = RecordingSession(response)
+    client = ToriiClient("https://torii.example", session=session, chain_discriminant=753)
+    observer = Mock()
+
+    with pytest.raises(RuntimeError, match="x-iroha-reject-code"):
+        client.wait_for_transaction_status(TRANSACTION_HASH, max_attempts=1, on_status=observer)
+    response.close.assert_called_once()
+    response.iter_content.assert_not_called()
+    observer.assert_not_called()
+    assert len(session.calls) == 1
 
 
 @pytest.mark.parametrize("status_code", [200, 404])

@@ -816,7 +816,9 @@ impl Exchange {
                     let mut heights = [0; 3];
                     let mut aligned = true;
                     for (index, root) in self.roots.iter().enumerate() {
-                        for (peer_index, peer) in root.network.validators().iter().enumerate() {
+                        // A Global candidate can now vote, and a genesis voter
+                        // can have rotated out. Observe both sets at the same cut.
+                        for (peer_index, peer) in root.network.all_peers().enumerate() {
                             let height = status_poll::read_until(deadline, || peer.status())
                                 .await?
                                 .blocks;
@@ -849,7 +851,7 @@ impl Exchange {
                             // is being audited. Status remains only a locator: any
                             // change schedules another fully authenticated audit.
                             for (index, root) in self.roots.iter().enumerate() {
-                                for peer in root.network.validators() {
+                                for peer in root.network.all_peers() {
                                     advanced |= status_poll::read_until(deadline, || peer.status())
                                         .await?
                                         .blocks != heights[index];
@@ -894,7 +896,7 @@ impl Exchange {
                 loop {
                     let mut ready = true;
                     for (index, root) in self.roots.iter().enumerate() {
-                        for peer in root.network.validators() {
+                        for peer in root.network.all_peers() {
                             let status =
                                 status_poll::read_until(deadline, || peer.status()).await?;
                             ready &= status.blocks >= heights[index];
@@ -914,7 +916,7 @@ impl Exchange {
                 Duration::from_secs(3),
                 |read_deadline| async move {
                     for (index, root) in self.roots.iter().enumerate() {
-                        for peer in root.network.validators() {
+                        for peer in root.network.all_peers() {
                             ensure!(
                                 status_poll::read_until(read_deadline, || peer.status())
                                     .await?

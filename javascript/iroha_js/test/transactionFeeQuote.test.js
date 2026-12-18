@@ -4,7 +4,7 @@ import test from "node:test";
 import { AccountAddress } from "../src/address.js";
 import { createNativeRuntime } from "../src/nativeRuntime.js";
 import { NetworkId } from "../src/networkId.js";
-import { ToriiClient } from "../src/toriiClient.js";
+import { LocalSigningContext, ToriiClient } from "../src/toriiClient.js";
 import { _createTransactionApi } from "../src/transaction.js";
 
 const fixture = JSON.parse(readFileSync(
@@ -203,6 +203,57 @@ for (const changedQuote of [false, true]) {
     else assert.equal((await result).intent.value.gas_limit, null);
   });
 }
+
+test("Torii refuses a redirected, mismatched or rejected fee quote before reading prices", async (t) => {
+  const { api, input, options } = setup(t);
+  const draft = api.buildTransactionPayload(input);
+  const canonicalAuth = { ...options.canonicalAuth, accountId: "merchant@paynet" };
+  for (const fault of ["redirect", "destination", "reject"]) {
+    let cancelled = 0;
+    const client = new ToriiClient("https://torii.example", {
+      localSigningContext: new LocalSigningContext(input.networkId, prefix),
+      fetchImpl: async (url) => ({
+        status: 200,
+        url: fault === "destination" ? "https://torii.example/v1/fees/other" : url,
+        redirected: fault === "redirect",
+        headers: new Headers({
+          "content-type": "application/json",
+          ...(fault === "reject" ? { "x-iroha-reject-code": "queue_full" } : {}),
+        }),
+        body: new ReadableStream({
+          start(controller) { controller.enqueue(Buffer.from(JSON.stringify(accepted(draft.payload)))); },
+          pull(controller) { controller.close(); },
+          cancel() { cancelled++; },
+        }),
+      }),
+    });
+    await assert.rejects(client.quoteFees(draft, { ...options, canonicalAuth }),
+      /redirected|URL differs|rejection code/u);
+    assert.equal(cancelled, 1);
+  }
+});
+
+test("a misrouted 404 cannot hide a fee sponsor program", async (t) => {
+  const { input, privateKey } = setup(t);
+  const canonicalAuth = { accountId: "merchant@paynet", privateKey };
+  let reads = 0;
+  const client = new ToriiClient("https://torii.example", {
+    localSigningContext: new LocalSigningContext(input.networkId, prefix),
+    fetchImpl: async (url) => {
+      reads++;
+      return {
+        status: 404,
+        url: reads === 1 ? "https://torii.example/v1/other" : url,
+        headers: new Headers({ "content-type": "application/json" }),
+        body: Response.json({}).body,
+      };
+    },
+  });
+  const read = () => client.findFeeSponsorProgramById(`${authority}/wallet_fx`, { canonicalAuth });
+  await assert.rejects(read(), /URL differs/u);
+  assert.equal(await read(), null);
+  assert.equal(reads, 2);
+});
 
 test("Torii quotes the native integer tokens and rejects a conflicting JSON projection", async (t) => {
   const { api, input, options } = setup(t);

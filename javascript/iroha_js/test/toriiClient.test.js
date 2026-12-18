@@ -1263,6 +1263,8 @@ function createIsoSubmissionPayload(overrides = {}) {
     pinned_profile_id: "generic-iso20022",
     pinned_signature_policy: "record_only",
     status_history: [],
+    native_payment: null,
+    reported_return: null,
     hold_reason_code: null,
     change_reason_codes: [],
     rejection_reason_code: null,

@@ -17,7 +17,7 @@ use iroha::{
     data_model::prelude::*,
 };
 use iroha_core::governance::parliament_anonymous::{
-    AnonymousAttemptRejectionV1, AnonymousParliamentAttemptStateV1,
+    AnonymousAttemptRejectionV1, AnonymousGenerationStatusV1, AnonymousParliamentAttemptStateV1,
 };
 use iroha_data_model::{
     block::{consensus::SumeragiRootScope, execution_output::ExecutionOutputV1},
@@ -47,16 +47,63 @@ use iroha_test_samples::ALICE_ID;
 
 use super::harness;
 
+#[cfg(all(test, unix))]
+use iroha_core::smartcontracts::isi::sorafs_provider_admission::test_fixture::key;
+#[cfg(unix)]
+use iroha_model_base::peer::PeerId;
+#[cfg(unix)]
+use iroha_test_network::read_on_dedicated_thread;
+#[cfg(unix)]
+#[path = "../sora_parliament_finality.rs"]
+mod finality;
+#[cfg(unix)]
+#[path = "../kagemusha_network_setup/provisioning.rs"]
+mod provisioning;
+
+#[cfg(unix)]
+const VALIDATOR_COUNT: usize = 4;
+#[cfg(unix)]
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(240);
+const EPOCH_BLOCKS: u64 = 8;
 const CITIZENS: usize = 24;
 const POLICY: ParliamentBody = ParliamentBody::PolicyJury;
-const CASTING_WINDOW_MS: u64 = 3_600_000;
-const INVITATION_MS: u64 = 600_000;
+const BLOCK_CADENCE_MS: u64 = 800;
+// The signed test windows include three fresh stamp searches and a full
+// four-validator restart during casting, plus real proofs during invitations.
+const CASTING_WINDOW_MS: u64 = 720_000;
+const INVITATION_MS: u64 = 360_000;
 
 fn citizen(index: usize) -> Result<KeyPair> {
     Ok(KeyPair::try_from_seed(
         format!("anonymous-four-peer-voter-{index}").into_bytes(),
         Algorithm::Ed25519,
     )?)
+}
+
+fn ballot_parameters() -> ParliamentBallotParametersV1 {
+    // Only one attempt is outstanding. Two default reservations at an 800 ms cadence
+    // leave 899 blocks after the casting clock for the full 1,000-seat commitment.
+    ParliamentBallotParametersV1 {
+        vote_notice_ms: 0,
+        casting_window_ms: CASTING_WINDOW_MS,
+        max_nonterminal_attempts: 1,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn disposable_window_keeps_the_full_reservation_and_stamp() -> Result<()> {
+    let parameters = ballot_parameters();
+    let capacity = parameters.validate(BLOCK_CADENCE_MS)?;
+    assert_eq!(parameters.stamp_difficulty_bits, 28);
+    assert_eq!(capacity.ballots_per_block, 2);
+    assert_eq!(
+        (capacity.opportunities, capacity.capacity, capacity.required),
+        (899, 1_798, 1_000)
+    );
+    // At 1,440 ms there would be only 499 opportunities for 1,000 ballots.
+    assert!(parameters.validate(1_440).is_err());
+    Ok(())
 }
 
 /// Commit candidate testing and finite windows in the positive disposable network's original genesis.
@@ -74,22 +121,20 @@ pub(super) fn genesis(mut builder: NetworkBuilder) -> Result<NetworkBuilder> {
         questions_window_ms: 1,
         responses_window_ms: 1,
         deliberation_window_ms: 1,
-        public_finding_window_ms: INVITATION_MS,
+        public_finding_window_ms: 150_000,
         enactment_delay_ms: 1,
     };
-    let ballot = ParliamentBallotParametersV1 {
-        vote_notice_ms: 0,
-        casting_window_ms: CASTING_WINDOW_MS,
-        ..Default::default()
-    };
+    let ballot = ballot_parameters();
+    ballot.validate(BLOCK_CADENCE_MS)?;
     // Freeze the native beacon cadence in both of its original genesis commitments.
     let mut npos = SumeragiNposParameters::default();
-    npos.epoch_length_blocks = NonZeroU64::new(8).expect("positive epoch");
-    npos.evidence_horizon_blocks = 16;
-    npos.slashing_delay_blocks = 8;
+    npos.epoch_length_blocks = NonZeroU64::new(EPOCH_BLOCKS).expect("positive epoch");
+    npos.evidence_horizon_blocks = EPOCH_BLOCKS * 2;
+    npos.slashing_delay_blocks = EPOCH_BLOCKS;
     npos.validate()
         .map_err(|e| eyre!("invalid four-peer native epoch: {e}"))?;
     builder = builder
+        .with_block_cadence(Duration::from_millis(BLOCK_CADENCE_MS))
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::EpochLengthBlocks(npos.epoch_length_blocks),
         )))
@@ -119,6 +164,189 @@ pub(super) fn genesis(mut builder: NetworkBuilder) -> Result<NetworkBuilder> {
     Ok(builder)
 }
 
+/// Start at H1 and finish the original validators' real genesis ceremony before any proposal.
+/// Keep the returned seat owners alive across every subsequent stop and restart.
+#[cfg(unix)]
+pub(super) fn start_provisioned(
+    builder: NetworkBuilder,
+    context: &str,
+) -> Result<(
+    integration_tests::sandbox::SerializedNetwork,
+    tokio::runtime::Runtime,
+    iroha_test_network::DisposableGenesisDkgOutput,
+)> {
+    let parent = std::env::var("TEST_NETWORK_TMP_DIR").wrap_err(
+        "set TEST_NETWORK_TMP_DIR to a private disposable directory outside the checkout",
+    )?;
+    let private = PrivateDirectory::open(&parent)?;
+    ensure!(
+        private.path().canonicalize()? == Path::new(&parent)
+            && !private.path().starts_with(iroha_test_network::repo_root()),
+        "native network custody needs a canonical directory outside the checkout"
+    );
+    for variable in [
+        "TEST_NETWORK_BIN_IROHAD",
+        "TEST_NETWORK_BIN_IROHA",
+        "TEST_NETWORK_BIN_IROHAD_TAIRA",
+        "TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER",
+    ] {
+        let path = std::env::var_os(variable)
+            .ok_or_else(|| eyre!("set {variable} to the matching prebuilt executable"))?;
+        ensure!(
+            Path::new(&path).is_absolute() && Path::new(&path).is_file(),
+            "invalid {variable}"
+        );
+    }
+    let _descriptors = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
+    iroha_test_network::init_instruction_registry();
+    let owner = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)?;
+    let fees = AssetId::new(
+        SumeragiNposParameters::default().xor_asset_definition_id,
+        AccountId::new(owner.public_key().clone()),
+    );
+    // The normal bootstrap funds Alice and the validators, but the ceremony carriers
+    // and the quorum-authorized H5 installation are submitted by the genesis owner.
+    let builder = genesis(builder)?
+        .with_genesis_keypair(owner.clone())
+        .with_genesis_post_bootstrap_isi(vec![Mint::asset_quantity(1_000_000u32, fees).into()]);
+    // Keep the network and its runtime in field order, including on early errors.
+    // SerializedNetwork needs the live runtime to drain the seat brokers on drop.
+    let started = integration_tests::sandbox::start_network_blocking_or_skip(builder, context)?
+        .ok_or_else(|| eyre!("native beacon provisioning requires real localhost sockets"))?;
+    let (network, runtime) = &started;
+    private.revalidate()?;
+    ensure!(
+        network.env_dir().parent() == Some(private.path()),
+        "native network directory differs from the selected private parent"
+    );
+    ensure!(
+        network.validators().len() == VALIDATOR_COUNT
+            && network.peers().len() == VALIDATOR_COUNT
+            && network.peers().iter().all(|peer| peer
+                .api_address()
+                .to_string()
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.ip().is_loopback())),
+        "native beacon ceremony requires four disposable localhost validators"
+    );
+    eprintln!("BALLOT_STAGE stage=native_genesis validators=4 height=1");
+    let audit = PrivateDirectory::open_or_create(network.env_dir().join("beacon-public"))?;
+    let dkg = provisioning::provision(network, runtime, audit.path(), &owner)?;
+    eprintln!("BALLOT_STAGE stage=native_install validators=4 height=5");
+    // Cross the first boundary after broker restart before deriving the signed
+    // plan's expiry from a block timestamp. The H5 clock predates that restart.
+    verify_first_pulse(network, runtime, &dkg, context)?;
+    Ok((started.0, started.1, dkg))
+}
+
+/// Native DKG workers require Unix inherited descriptors and private broker endpoints.
+#[cfg(not(unix))]
+pub(super) fn start_provisioned(
+    _: NetworkBuilder,
+    _: &str,
+) -> Result<(
+    integration_tests::sandbox::SerializedNetwork,
+    tokio::runtime::Runtime,
+    (),
+)> {
+    Err(eyre!("native beacon provisioning requires Unix"))
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the matching daemon, CLI, native DKG worker and disposable broker on loopback"]
+fn four_validators_publish_a_native_pulse_before_anonymous_activation() -> Result<()> {
+    let label = "governed_activation_anonymous_native_beacon";
+    let (network, runtime, _dkg) = start_provisioned(super::builder(label)?, label)?;
+    runtime.block_on(network.shutdown_and_release());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_first_pulse(
+    network: &Network,
+    runtime: &tokio::runtime::Runtime,
+    dkg: &iroha_test_network::DisposableGenesisDkgOutput,
+    label: &str,
+) -> Result<()> {
+    use iroha_core::beacon::{
+        GlobalThresholdBeaconSessionBindingV1, global_threshold_beacon_npos_successor_seed_v1,
+        validate_global_threshold_beacon_session_v1,
+        verify_finalized_global_threshold_beacon_pulse_v1,
+    };
+    let founded = harness::runtime_view(&network.peers()[0])?;
+    ensure!(
+        founded.records.is_empty(),
+        "DKG scheduled a runtime upgrade"
+    );
+    let session = dkg.public_session.record();
+    let binding = GlobalThresholdBeaconSessionBindingV1 {
+        network_id: network.network_id(),
+        session_id: session.session_id,
+        roster_hash: session.roster_hash,
+        transcript_hash: session.transcript_hash,
+    };
+    let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+    let validated = validate_global_threshold_beacon_session_v1(session, &binding, &budget)?;
+    let pulse_height = EPOCH_BLOCKS - 1;
+    harness::carry_to_height(network, &network.client(), EPOCH_BLOCKS + 1, label)?;
+    let mut decision = None;
+    for peer in network.peers() {
+        let client = peer.client();
+        let (_, block) =
+            runtime.block_on(finality::certified_block(network, &client, pulse_height))?;
+        let pulse = block
+            .commitment()
+            .beacon
+            .as_ref()
+            .ok_or_else(|| eyre!("missing mandatory native pulse"))?;
+        let (anchor, context) = runtime.block_on(finality::certified_pulse_context(
+            network,
+            &client,
+            pulse_height,
+            pulse,
+        ))?;
+        verify_finalized_global_threshold_beacon_pulse_v1(&validated, pulse, anchor, &context)?;
+        let (_, next) = runtime.block_on(finality::certified_block(
+            network,
+            &client,
+            EPOCH_BLOCKS + 1,
+        ))?;
+        let epoch = &next.commitment().schedule.current;
+        ensure!(
+            pulse.height == pulse_height
+                && pulse.round == 0
+                && epoch.authorization.epoch == 1
+                && epoch.leader_seed
+                    == global_threshold_beacon_npos_successor_seed_v1(pulse, EPOCH_BLOCKS, 1),
+            "native pulse did not select the first successor epoch"
+        );
+        let observed = (block.block().hash(), next.block().hash());
+        ensure!(
+            *decision.get_or_insert(observed) == observed,
+            "validators disagree on the certified pulse or its successor"
+        );
+        let view = harness::runtime_view(peer)?;
+        ensure!(
+            view.selection_id_hex == founded.selection_id_hex && view.records.is_empty(),
+            "native beacon provisioning must not activate any runtime family"
+        );
+    }
+    eprintln!("BALLOT_STAGE stage=pulse_verified validators=4 height={pulse_height}");
+    Ok(())
+}
+
+/// A remote coordinator can report global finality ahead of the observation peer.
+/// Fence dependent reads and subsequent signers' fee quotes on local State application.
+fn submit_and_observe(
+    network: &Network,
+    client: &Client,
+    instruction: InstructionBox,
+) -> Result<()> {
+    let height = harness::submit_applied(client, instruction)?;
+    harness::await_height_on_every_peer(network, height)
+}
+
 fn fund_citizens(network: &Network) -> Result<BTreeMap<AccountId, Client>> {
     let admin = network.client();
     let asset = AssetId::new(
@@ -131,12 +359,14 @@ fn fund_citizens(network: &Network) -> Result<BTreeMap<AccountId, Client>> {
     for index in 0..CITIZENS {
         let key = citizen(index)?;
         let owner = AccountId::new(key.public_key().clone());
-        harness::submit_applied(
+        submit_and_observe(
+            network,
             &admin,
             Transfer::asset_quantity(asset.clone(), allocation.clone(), owner.clone()).into(),
         )?;
         let client = network.peers()[0].client_for(&owner, key.private_key().clone());
-        harness::submit_applied(
+        submit_and_observe(
+            network,
             &client,
             RegisterCitizen {
                 owner: owner.clone(),
@@ -169,6 +399,7 @@ fn read(peer: &NetworkPeer, id: GovernanceAttemptId) -> Result<AnonymousParliame
 }
 
 fn transition(
+    network: &Network,
     c: &Client,
     id: GovernanceAttemptId,
     transition: AnonymousParliamentTransitionV1,
@@ -179,8 +410,7 @@ fn transition(
             transition,
         },
     )?;
-    harness::submit_applied(c, instruction)?;
-    Ok(())
+    submit_and_observe(network, c, instruction)
 }
 
 /// A timeout, unrelated validation error or HTTP failure is never a credential verdict.
@@ -229,7 +459,8 @@ fn public_example(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        // The outer evidence stream must not contain wallet interaction or child diagnostics.
+        .stderr(Stdio::null())
         .spawn()
         .wrap_err_with(|| {
             format!(
@@ -294,6 +525,14 @@ fn invitations(
         .generations()
         .first()
         .ok_or_else(|| eyre!("initial sortition is missing"))?;
+    ensure!(
+        generation.candidates().iter().eq(citizens.keys())
+            && generation.elections().len() == 7
+            && matches!(generation.status(), AnonymousGenerationStatusV1::Drawn(draw)
+                if draw.assignment_cap == Some(1) && draw.at.height == generation.slot()),
+        "the first native draw did not allocate the seven bodies from exactly the funded citizens"
+    );
+    eprintln!("BALLOT_STAGE stage=sortition bodies=7 citizens={CITIZENS}");
     let mut seats = Vec::new();
     let mut voter = None;
     let mut first_registration = None;
@@ -369,7 +608,7 @@ fn invitations(
                         );
                     }
                 }
-                harness::submit_applied(signer, instruction)?;
+                submit_and_observe(network, signer, instruction)?;
                 if election.body() == POLICY {
                     voter = Some(body);
                     seats.push(PolicySeat {
@@ -380,6 +619,7 @@ fn invitations(
                 }
             } else {
                 transition(
+                    network,
                     signer,
                     id,
                     AnonymousParliamentTransitionV1::RecordInvitationResponse(
@@ -424,7 +664,22 @@ fn govern_to_opening(
             "the public bodies did not reach the jury opening"
         );
         let state = read(&network.peers()[0], id)?;
+        ensure!(
+            !state.is_terminal(),
+            "the attempt ended before jury opening"
+        );
         if state.opening_at_ms(POLICY).is_some() {
+            ensure!(
+                state
+                    .policy()
+                    .required_bodies
+                    .iter()
+                    .filter(|required| required.decision_mode == BodyDecisionModeV1::PublicFinding)
+                    .filter(|required| state.result(required.body).is_some())
+                    .count()
+                    == 6,
+                "the jury opened without all six public findings"
+            );
             carry(network)?;
             carry(network)?;
             return Ok(());
@@ -460,6 +715,7 @@ fn govern_to_opening(
                     continue;
                 }
                 transition(
+                    network,
                     &citizens[&seat.member],
                     id,
                     AnonymousParliamentTransitionV1::EndorsePublicFinding(
@@ -706,8 +962,12 @@ fn closed_reads(
     agreed.ok_or_else(|| eyre!("missing validators"))
 }
 
-/// Exercise the candidate after a genuine baseline Parliament decision activated the family.
-pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> Result<()> {
+/// Exercise the activated candidate with a separate runtime proposal bound to the same daemon.
+pub(super) fn exercise(
+    network: &Network,
+    runtime: &tokio::runtime::Runtime,
+    daemon_digest: [u8; 32],
+) -> Result<()> {
     ensure!(
         network.validators().len() == 4
             && network.peers().iter().all(|p| p
@@ -726,15 +986,22 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
             .ok_or_else(|| eyre!("missing Cargo profile path"))?
             .join("examples")
     };
-    let private = tempfile::tempdir()?;
+    let mut wallets = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        wallets.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let private = wallets.prefix("wallets-").tempdir_in(network.env_dir())?;
     let root = private.path();
     let clients = fund_citizens(network)?;
+    eprintln!("BALLOT_STAGE stage=citizens count={CITIZENS}");
     let admin = network.client();
     let draft = harness::draft_on_every_validator(
         network,
         "iroha.runtime.ivm_c10.v1",
         harness::tip(&admin)? + 100_000,
-        [0x54; 32],
+        daemon_digest,
     )?;
     // Runtime admission freezes the notice and timestamp in the source-bound creator.
     // A generic creator cannot supply runtime proposal metadata.
@@ -762,6 +1029,7 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
             "stored proposal differs from the admitted change"
         );
     }
+    eprintln!("BALLOT_STAGE stage=proposal_stored validators=4");
     for _ in 0..3 {
         carry(network)?;
     }
@@ -773,6 +1041,7 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
         "qualification has not ended"
     );
     transition(
+        network,
         &admin,
         id,
         AnonymousParliamentTransitionV1::RegisterInitialSortition,
@@ -786,24 +1055,30 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
         .slot();
     harness::carry_to_height(network, &admin, slot, "native Parliament draw")?;
     let (seats, voter) = invitations(network, id, &clients, root, &examples)?;
+    eprintln!("BALLOT_STAGE stage=registrations_checked accepted=3 refused=2");
     govern_to_opening(network, id, &clients)?;
     let opened = authenticated_opening(network, voter, &proposal)?;
     check_membership(&opened.board, &seats)?;
     ensure!(
         opened.board.context.policy.binding.stamp_difficulty_bits == 28
-            && opened.board.context.policy.binding.casting_window_ms == CASTING_WINDOW_MS,
+            && opened.board.context.policy.binding.casting_window_ms == CASTING_WINDOW_MS
+            && opened.board.context.policy.binding.capacity_commitment
+                == BallotCapacityCommitmentV1::from_parameters(
+                    &ballot_parameters(),
+                    BLOCK_CADENCE_MS
+                ),
         "unexpected candidate stamp or casting window"
+    );
+    eprintln!(
+        "BALLOT_STAGE stage=casting_opened findings=6 stamp_bits=28 window_ms={CASTING_WINDOW_MS}"
     );
     let restart = || -> Result<()> {
         let height = harness::tip(&admin)?;
         harness::await_height_on_every_peer(network, height)?;
-        for peer in network.validators() {
-            runtime.block_on(peer.shutdown());
-        }
-        for peer in network.validators() {
-            let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-            runtime.block_on(peer.start_checked(layers.iter(), None))?;
-        }
+        runtime.block_on(network.shutdown());
+        // This entry point requires every original signed genesis on disk and waits for
+        // current-run HTTP readiness on all peers. No validator gets any new settings.
+        runtime.block_on(network.restart_with_first_validator_layer(&Default::default()))?;
         harness::await_height_on_every_peer(network, height)
     };
     let mut entries = Vec::new();
@@ -833,6 +1108,7 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
                     "open board changed across retained-store restart"
                 );
             }
+            eprintln!("BALLOT_STAGE stage=open_restart validators=4");
         }
         let name = format!("peer-{peer}.toml");
         vote_config(&directory, network, &network.peers()[peer], &name)?;
@@ -871,6 +1147,7 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
             );
         }
     }
+    eprintln!("BALLOT_STAGE stage=casts_checked accepted=2 submissions=3");
     let wallet = &seats[0].wallet;
     let pre = PrivateDirectory::open(wallet)?;
     let config = wallet.join("peer-0.toml");
@@ -893,6 +1170,7 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
         expected == closed,
         "closure changed the frozen board or accepted votes"
     );
+    eprintln!("BALLOT_STAGE stage=closed validators=4 accepted=2 quorum=false");
     store(&pre, "closed.nrt", &before.0)?;
     let verify = |config: &Path| -> Result<()> {
         public_example(
@@ -909,17 +1187,18 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
         Ok(())
     };
     verify(&config)?;
+    eprintln!("BALLOT_STAGE stage=replayed");
     restart()?;
     ensure!(
         closed_reads(network, &opened, id)? == before,
         "closed board or attempt changed on retained-store restart"
     );
+    eprintln!("BALLOT_STAGE stage=closed_restart validators=4");
     vote_config(&pre, network, &network.peers()[3], "restored.toml")?;
     verify(&wallet.join("restored.toml"))?;
+    eprintln!("BALLOT_STAGE stage=replayed_after_restart");
     eprintln!(
-        "ANONYMOUS_PARLIAMENT_BALLOT validators=4 accepted=2 aye=1 nay=1 quorum=false closed=true restarted=4 genesis={} scope={}",
-        network.network_id(),
-        hex::encode(opened.scope.as_bytes())
+        "ANONYMOUS_PARLIAMENT_BALLOT validators=4 accepted=2 aye=1 nay=1 quorum=false closed=true restarted=4"
     );
     Ok(())
 }

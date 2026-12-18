@@ -1581,7 +1581,9 @@ Signed transaction hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iro
 marker) and are never trimmed, case-folded, prefix-stripped, or loosely rebound from
 embedded contract response aliases.
 Status reads require an HTTP `200` JSON envelope of at most 64 KiB
-matching the requested hash and scope. They return `None` only for an HTTP `404`
+matching the requested hash and scope. A `200` with an `x-iroha-reject-code`
+header fails before the SDK reads the body or calls the status observer.
+Status reads return `None` only for an HTTP `404`
 `application/json` error of at most 4096 bytes with code
 `pipeline_transaction_status_not_found` and the same hash and
 scope in `details.pipeline_transaction_status_not_found`. Other responses, including
@@ -1722,7 +1724,7 @@ config = TransactionConfig(
     fee_payment=requested_fee_payment,
     ttl_ms=120_000,
 )
-envelope, quote = TransactionDraft(config).register_domain("payments").quote_and_sign(
+envelope, quote = TransactionDraft(config).register_domain("payments.sora").quote_and_sign(
     client,
     pair.private_key,
 )
@@ -1732,7 +1734,9 @@ envelope, quote = TransactionDraft(config).register_domain("payments").quote_and
 single-key `authority_witness` (the fee basis counts the witness bytes the
 signed transaction carries), verifies that the returned intent retained the
 payer, exact program/revision, and gas bound, and replaces only the charge
-maxima. Use
+maxima. It validates against the same native payload JSON used for signing,
+even when a custom quote client edits its copy. The returned quote retains the
+validated intent and evidence independently of that client. Use
 `client.get_fee_sponsor_program(program_id, canonical_auth=auth)` to inspect the
 exact lifecycle record before constructing a sponsored draft. Metadata keys
 named `fee_sponsor`, `gas_asset_id`, or `gas_limit` are retired and rejected;

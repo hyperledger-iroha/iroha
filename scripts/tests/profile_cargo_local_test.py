@@ -191,15 +191,18 @@ def measured_run(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("options", [(), ("--direct",)])
-@pytest.mark.parametrize("selector", ["relative", "symlink", "local"])
+@pytest.mark.parametrize("selector", ["relative", "symlink", "local", "short", "cluster", "duplicate"])
 def test_manifest_must_belong_to_the_profiled_checkout(measured_run, options, selector):
     case = measured_run
     foreign = case.root.parent / "Cargo.toml"
     foreign.write_bytes((case.root / "Cargo.toml").read_bytes())
-    if selector == "symlink":
+    if selector in ("symlink", "cluster"):
         (case.root / "link").symlink_to(case.root.parent, target_is_directory=True)
     args = {"relative": ["--manifest-path", "../Cargo.toml"],
             "symlink": ["--manifest-path=link/Cargo.toml"],
+            "short": ["-m", "../Cargo.toml"],
+            "cluster": ["-qrm=link/Cargo.toml"],
+            "duplicate": ["-m../Cargo.toml", "--manifest-path=Cargo.toml"],
             "local": ["--manifest-path", "Cargo.toml"]}[selector]
     result, report = case.invoke(*options, cargo_args=args)
     if selector == "local":
@@ -212,7 +215,8 @@ def test_manifest_must_belong_to_the_profiled_checkout(measured_run, options, se
 
 @pytest.mark.parametrize("options", [(), ("--direct",)])
 @pytest.mark.parametrize("kind", ["ignored", "ignored-link", "ignored-destination"])
-def test_manifest_must_be_in_the_source_snapshot(measured_run, options, kind):
+@pytest.mark.parametrize("short", [False, True])
+def test_manifest_must_be_in_the_source_snapshot(measured_run, options, kind, short):
     case = measured_run
     tracked = case.root / "Cargo.toml"
     ignored = case.root / "target/detached/Cargo.toml"
@@ -225,7 +229,8 @@ def test_manifest_must_be_in_the_source_snapshot(measured_run, options, kind):
         tracked.unlink()
         tracked.symlink_to(ignored)
     selected = tracked if kind == "ignored-destination" else ignored
-    result, report = case.invoke(*options, cargo_args=["--manifest-path", str(selected)])
+    args = ["-vvm" + str(selected)] if short else ["--manifest-path", str(selected)]
+    result, report = case.invoke(*options, cargo_args=args)
     assert result == 3 and not report["valid"]
     assert "manifest" in report["error"] and not report["samples"]
     assert all(Path(cmd[1]).name == "check_cargo_target_owner.py" for cmd, _ in case.calls)

@@ -15,6 +15,7 @@ import {
   buildBrowserTransferPayload,
   _browserSignedTransferTransactionHashHex,
   finalizeBrowserSignedTransaction,
+  normalizeTransactionTiming,
   validateBrowserTransferSignable,
 } from "./transactionCodec.js";
 import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
@@ -22,6 +23,7 @@ import { isExactJsonMediaType, matchesFetchContentLength } from "./toriiBoundedR
 import { networkIdBytes } from "./networkId.js";
 import {
   parseSubmissionReceiptJson,
+  requireNoRejectionCode,
   requireSubmissionReceiptHeaders,
   validateSubmissionReceipt,
 } from "./transactionSubmissionReceipt.js";
@@ -1867,10 +1869,15 @@ class BrowserToriiPipelineClient {
         throwIfAbortSignalAborted(signal);
         throw new Error(`Torii transaction status returned HTTP ${response.status}`);
       }
-      if (!isExactJsonMediaType(responseHeader(response, "content-type"))) {
+      try {
+        requireNoRejectionCode((name) => responseHeader(response, name), "Torii transaction status");
+        if (!isExactJsonMediaType(responseHeader(response, "content-type"))) {
+          throw new TypeError("Torii transaction status must use application/json");
+        }
+      } catch (error) {
         await cancelResponseBody(response, signal);
         throwIfAbortSignalAborted(signal);
-        throw new TypeError("Torii transaction status must use application/json");
+        throw error;
       }
       const text = await readBoundedResponseText(
         response,
@@ -2324,19 +2331,6 @@ export class NexusAppClient {
         "transfer input requires a signature-bound feePayment intent",
       );
     }
-    const payloadInput = {
-      networkId,
-      networkPrefix: chainDiscriminant,
-      authority,
-      sourceAssetHoldingId,
-      quantity,
-      destinationAccountId,
-      metadata: input.metadata ?? null,
-      creationTimeMs: input.creationTimeMs ?? null,
-      ttlMs: input.ttlMs ?? null,
-      nonce: input.nonce ?? null,
-      feePayment: input.feePayment,
-    };
     let transactionCodec;
     let payloadBuilder = null;
     let payloadHasher = null;
@@ -2366,8 +2360,25 @@ export class NexusAppClient {
         }
       }
     }
+    let draftInput;
     let payloadResult;
     try {
+      const timing = normalizeTransactionTiming(input);
+      // Preserve explicit integers losslessly. Only the clock and default TTL
+      // are converted back to numbers for the public draft input.
+      draftInput = {
+        networkId,
+        authority,
+        sourceAssetHoldingId,
+        quantity,
+        destinationAccountId,
+        metadata: input.metadata ?? null,
+        creationTimeMs: input.creationTimeMs ?? Number(timing.creationTimeMs),
+        ttlMs: input.ttlMs ?? Number(timing.ttlMs),
+        nonce: input.nonce ?? null,
+        feePayment: input.feePayment,
+      };
+      const payloadInput = { ...draftInput, networkPrefix: chainDiscriminant };
       payloadResult =
         payloadBuilder === null
           ? defaultBuildTransferPayload(payloadInput)
@@ -2436,7 +2447,7 @@ export class NexusAppClient {
       "transfer signing public key",
     );
     return {
-      input: { ...payloadInput, signingPublicKey },
+      input: { ...draftInput, signingPublicKey },
       signable: {
         networkId,
         networkPrefix: chainDiscriminant,

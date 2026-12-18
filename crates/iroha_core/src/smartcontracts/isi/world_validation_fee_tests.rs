@@ -1901,6 +1901,47 @@ fn post_genesis_authority_cannot_bootstrap_another_sponsors_program() {
     assert!(format!("{error:?}").contains("cannot manage fee sponsor program"));
 }
 #[test]
+fn replayed_genesis_header_cannot_restore_root_fee_bootstrap_exceptions() {
+    use iroha_data_model::{
+        block::{BlockHeader, consensus::SumeragiRootScope},
+        isi::SetParameter,
+        parameter::Parameter,
+    };
+
+    let state = State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    seed_committed_world_test_block(&state);
+    let mut block = state.block(BlockHeader::new(NonZeroU64::MIN, None, None, 0, 0));
+    let mut stx = block.transaction();
+    assert!(stx._curr_block.is_genesis());
+    assert!(!crate::executor::is_initial_genesis_context(&stx));
+    let original = stx.root_fee_policy().unwrap().clone();
+    let mut replacement = original.clone();
+    replacement.sponsor_vault_custody_account_id = ALICE_ID.clone();
+    assert_ne!(replacement, original);
+    let update = Parameter::Custom(replacement.into_custom_parameter().unwrap());
+
+    // The synthetic committed history deliberately has no signed root metadata.
+    let error = SetParameter::new(update.clone())
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("a height-one header cannot invent Global scope");
+    assert!(format!("{error:?}").contains("root fee update requires signed root scope"));
+    // Exercise the publication guard independently, even with a valid scope.
+    let error = stx
+        .prepare_parameter_change(&update, None, Some(SumeragiRootScope::Global))
+        .err()
+        .expect("a height-one header cannot reassign the sponsor vault");
+    assert_eq!(
+        error.to_string(),
+        "root fee currency and sponsor custody are immutable after genesis"
+    );
+    assert_eq!(stx.world.parameters.get().root_fees(), Some(&original));
+}
+
+#[test]
 fn replayed_genesis_header_cannot_regain_fee_sponsor_bootstrap_authority() {
     use iroha_data_model::{
         isi::nexus::CreateFeeSponsorProgram,

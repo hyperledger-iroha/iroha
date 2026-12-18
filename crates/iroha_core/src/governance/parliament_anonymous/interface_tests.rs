@@ -312,6 +312,82 @@ fn a_candidate_contract_retry_keeps_its_frozen_purpose_after_bootstrap() {
 }
 
 #[test]
+fn retries_can_only_tighten_the_frozen_proposal_redraw_ceiling() {
+    use super::{
+        AnonymousParliamentErrorV1,
+        test_driver::{attempt, lifecycle_parameters, policy_with, proposal},
+    };
+
+    for (initial, current) in [(0, 16), (16, 0), (1, 16), (16, 1), (1, 1)] {
+        // With fewer than three citizens and no sortition retries, the initial
+        // generation ends the attempt without spending any proposal redraws.
+        let mut parameters = lifecycle_parameters();
+        parameters.sortition.max_sortition_retries = 0;
+        parameters.sortition.max_randomness_redraws = initial;
+        let mut first = Driver::with(
+            candidate(),
+            attempt(0, RiskTierV1::Standard),
+            policy_with(&parameters),
+            0,
+            2,
+        );
+        first.qualify();
+        first.register_initial();
+        first.step();
+        first.assert_restores();
+        assert!(first.state.is_terminal());
+        assert_eq!(first.state.randomness_redraws_used(), Ok(0));
+
+        let state = state(world(true, None));
+        let height = first.height + 1;
+        let mut block = state.block(header(height, first.now_ms + 1));
+        let mut tx = block.transaction();
+        crate::governance::parliament::seed_npos_sortition_cadence_for_tests(&mut tx, height + 2);
+        parameters.sortition.max_randomness_redraws = current;
+        tx.world
+            .set_parameter_for_testing(Parameter::Custom(parameters.to_custom_parameter().unwrap()))
+            .unwrap();
+        crate::state::parliament_anonymous_tables::store_attempt(
+            &mut tx.world,
+            first.id(),
+            first.state.clone(),
+        );
+        let retry = CreateAnonymousParliamentAttemptV1 {
+            proposal: proposal(),
+            attempt_sequence: 1,
+        };
+        let id = retry.governance_attempt_id();
+        let result = run(&mut tx, &ALICE_ID, retry);
+        let stored = tx.world.parliament_anonymous_attempts.get(&id);
+        let ceiling = initial.min(current);
+        if ceiling == 0 {
+            let error = result.expect_err("no redraw available for a successor");
+            assert!(error.contains("lineage"), "{error}");
+            assert!(stored.is_none());
+            assert!(tx.world.parliament_anonymous_due.get(&id).is_none());
+            continue;
+        }
+        result.expect("a redraw is available");
+        let next = stored.expect("successor");
+        assert_eq!(
+            next.policy().sortition_policy.max_randomness_redraws,
+            ceiling
+        );
+        next.validate_restored_retry_v1(|_| Some(&first.state))
+            .unwrap();
+        if initial < current {
+            let mut raised = next.clone();
+            raised.policy.sortition_policy.max_randomness_redraws = current;
+            raised.validate(&network()).expect("valid in isolation");
+            assert_eq!(
+                raised.validate_restored_retry_v1(|_| Some(&first.state)),
+                Err(AnonymousParliamentErrorV1::RedrawLineage)
+            );
+        }
+    }
+}
+
+#[test]
 fn the_admission_cap_refuses_an_attempt_beyond_k_nonterminal_ones() {
     let state = state(world(true, Some(2)));
     let mut block = state.block(header(HEIGHT, NOW_MS));

@@ -39,7 +39,10 @@ burns its own registered, currency restricted to that data space and requires po
 and gas rates. Public claim exemptions and public sponsor vaults cannot authorize
 private-root fees. The typed sink remains the receiver for SCCP and SoraCloud fee
 transfers; alias changes cannot redirect it. Currency and sponsor custody are
-immutable after H1. Authorized changes of rates, sink and Global claim exemptions
+immutable after H1. Only an initial genesis with empty committed history may
+use Global scope before the signed metadata slot is installed. Replaying a
+height-one header restores neither this exception nor permission to change
+currency or sponsor custody. Authorized changes of rates, sink and Global claim exemptions
 apply from the next block. Signed fee limits, sponsor authorization, rejection
 charging and conservation rules remain mandatory.
 
