@@ -41560,7 +41560,7 @@ impl<'state> StateBlock<'state> {
     /// # Errors
     /// Returns an error for a latched storage refusal, staged block-level effects,
     /// failed AXT incarnation or counter finalization, or failed World accumulator
-    /// preparation.
+    /// preparation under the World-only commitment profile.
     pub fn commit_world_overlay_for_testing(self) -> Result<(), TransactionsBlockError> {
         self.require_storage_admission()
             .map_err(TransactionsBlockError::LocalStateStorage)?;
@@ -41591,11 +41591,14 @@ impl<'state> StateBlock<'state> {
             current_axt_slot,
             this.nexus.axt.replay_retention_slots.get(),
         );
-        // Fixture World edits stay inside the complete World state commitment.
-        let genesis = this._curr_block.is_genesis();
-        this.world
-            .advance_state_accumulator(genesis)
-            .map_err(|_| TransactionsBlockError::WorldCommitPreparation)?;
+        // Fixture World edits stay inside the complete World state commitment. As in block
+        // publication, a root that selects keyed State has no World-only accumulator to advance.
+        if !crate::runtime::keyed_state::selected(this.world.runtime_selection.get()) {
+            let genesis = this._curr_block.is_genesis();
+            this.world
+                .advance_state_accumulator(genesis)
+                .map_err(|_| TransactionsBlockError::WorldCommitPreparation)?;
+        }
         let _state_commit_lock = commit_fence.lock();
         let _state_write_lock = write_fence.lock();
         this.world.prepare_publication();

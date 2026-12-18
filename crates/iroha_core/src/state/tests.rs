@@ -31940,3 +31940,38 @@ state_test! { sync manifest_validator_accounts_resolve_to_the_present_peer_their
         vec![(present, PeerId::new(keypairs[0].public_key().clone()))]
     );
 }
+
+/// A fixture World edit under keyed State leaves the World-only accumulator alone, as block
+/// publication does: the keyed storage owners are not World tables.
+#[test]
+fn fixture_world_commit_under_keyed_state_skips_the_world_accumulator() {
+    use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+    let mut chain =
+        CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).expect("test chain");
+    chain.commit(Vec::new());
+    let keyed_storage = crate::runtime::release_catalog()
+        .expect("release catalog")
+        .keyed_storage
+        .clone();
+    assert!(!keyed_storage.is_empty());
+    let accumulator = chain.state().view().world.state_accumulator.get().clone();
+    // The committed overlay itself selects keyed State and installs its storage owners.
+    chain.setup_world_at(1_500, |tx| {
+        let selection = tx.world.runtime_selection.get_mut();
+        selection.commitment_profile = iroha_data_model::runtime::keyed_state::profile_id();
+        selection
+            .installed_storage
+            .extend(keyed_storage.iter().copied());
+        selection.installed_storage.sort_unstable();
+        selection.installed_storage.dedup();
+    });
+    let view = chain.state().view();
+    assert!(crate::runtime::keyed_state::selected(
+        view.world.runtime_selection.get()
+    ));
+    assert_eq!(
+        view.world.state_accumulator.get(),
+        &accumulator,
+        "keyed State has no World-only accumulator to advance"
+    );
+}
