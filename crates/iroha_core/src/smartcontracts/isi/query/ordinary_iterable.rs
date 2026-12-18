@@ -3148,7 +3148,7 @@ mod tests {
         use iroha_primitives::nonzero;
         let state = trigger_test_state();
         let view = state.view();
-        let limits = trigger_test_limits(super::super::ORDINARY_NAME_ID_SOURCE_BYTES);
+        let limits = trigger_test_limits(super::super::ORDINARY_TRIGGER_SOURCE_BYTES);
         let params = QueryParams {
             fetch_size: FetchSize::new(Some(nonzero!(2_u64))),
             ..QueryParams::default()
@@ -3278,9 +3278,10 @@ mod tests {
         let state = trigger_test_state();
         let view = state.view();
         let expected = view.world().triggers().triggers_iter().collect::<Vec<_>>();
-        let source_bytes = super::super::ORDINARY_NAME_ID_SOURCE_BYTES;
+        let source_bytes = super::super::ORDINARY_TRIGGER_SOURCE_BYTES;
         let maximum = usize::try_from(source_bytes).unwrap();
         let mut ordinal = 0;
+        let mut allocating = 0;
         view.world()
             .triggers()
             .visit_borrowed_trigger_sources(|source| {
@@ -3299,14 +3300,21 @@ mod tests {
                 let (mut graph, inline) = RetainedDecodeBudget::new::<Trigger>(1, source_bytes)?;
                 let before = graph.remaining_graph_bytes;
                 let owned = own_trigger_row(source, maximum, &mut graph)?;
+                // A trigger whose executable, filter and metadata own no heap
+                // memory fits in its inline size: fixed-width account IDs
+                // allocate nothing. Only an owned graph can be one byte short.
                 let allocated = before - graph.remaining_graph_bytes;
-                assert!(allocated > 0);
                 assert_eq!(norito::encode_canonical(&owned).unwrap(), canonical);
                 let exact = inline.checked_add(allocated).unwrap();
                 let (mut exact_graph, _) = RetainedDecodeBudget::new::<Trigger>(1, exact)?;
                 let exact_owned = own_trigger_row(source, maximum, &mut exact_graph)?;
                 assert_eq!(exact_graph.remaining_graph_bytes, 0);
                 assert_eq!(norito::encode_canonical(&exact_owned).unwrap(), canonical);
+                if allocated == 0 {
+                    ordinal += 1;
+                    return Ok(std::ops::ControlFlow::Continue(()));
+                }
+                allocating += 1;
                 let (mut short_graph, _) = RetainedDecodeBudget::new::<Trigger>(1, exact - 1)?;
                 assert!(matches!(
                     own_trigger_row(source, maximum, &mut short_graph),
@@ -3334,6 +3342,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ordinal, 4);
+        assert!(
+            allocating > 0,
+            "the data trigger owns a graph beyond its inline size"
+        );
     }
     #[test]
     fn account_prefix_target_bounds_each_cursor_mode_and_explicit_limit() {
