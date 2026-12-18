@@ -394,6 +394,13 @@
       {
         "class": "refused",
         "details_repeat_reject_code": true,
+        "envelope_code": "proved_execution_unavailable",
+        "reject_code": "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+        "status": 400
+      },
+      {
+        "class": "refused",
+        "details_repeat_reject_code": true,
         "envelope_code": "queue_unresolved_route",
         "reject_code": "PRTRY:ROUTE_UNRESOLVED",
         "status": 400

@@ -107,6 +107,7 @@ use std::{
 };
 #[path = "committed_hash_journal_tests.rs"]
 mod committed_hash_journal_tests;
+mod family_writes;
 #[path = "tiered_stack_tests.rs"]
 mod tiered_stack_tests;
 #[path = "transaction_stack_tests.rs"]
@@ -375,6 +376,98 @@ fn account_role_ranges_borrow_state_without_retaining_lookup_accounts() {
     verify(&block);
     block.commit();
     verify(&world.view());
+}
+
+#[test]
+fn asset_scope_checks_borrow_the_live_definition_and_follow_rollback() {
+    let domain = DomainId::try_new("shop", "universal").unwrap();
+    let id = AssetDefinitionId::derive_from_components(domain.clone(), "coin".parse().unwrap());
+    let asset = AssetId::new(id.clone(), ALICE_ID.clone());
+    let build = |policy| {
+        AssetDefinition::numeric(id.clone(), "coin", policy, Some(domain.clone())).build(&ALICE_ID)
+    };
+    let mut world = World::default();
+    world
+        .asset_definitions
+        .insert(id.clone(), build(AssetBalancePolicy::Global));
+    let mut block = world.block();
+    let space = DataSpaceId::new(7);
+    {
+        let mut tx = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+        assert_eq!(
+            tx.resolve_asset_scope_for_hint(&asset, Some(space))
+                .unwrap(),
+            AssetBalanceScope::Global
+        );
+        tx.asset_definitions
+            .insert(id.clone(), build(AssetBalancePolicy::DataspaceRestricted));
+        assert!(tx.resolve_asset_balance_scope(&id).is_err());
+        assert_eq!(
+            tx.resolve_asset_scope_for_hint(&asset, Some(space))
+                .unwrap(),
+            AssetBalanceScope::Dataspace(space)
+        );
+        tx.current_dataspace_id = Some(space);
+        assert_eq!(
+            tx.resolve_asset_balance_scope(&id).unwrap(),
+            AssetBalanceScope::Dataspace(space)
+        );
+        assert_eq!(
+            tx.asset_definition(&id).unwrap().balance_scope_policy(),
+            AssetBalancePolicy::DataspaceRestricted
+        );
+        let stored = stored_asset_definition(&*tx, &id).unwrap();
+        assert!(std::ptr::eq(
+            asset_quantity_fields(&*tx, &id).unwrap().1,
+            stored.total_quantity()
+        ));
+        tx.asset_definitions.remove(id.clone());
+        assert!(matches!(
+            tx.resolve_asset_scope_for_hint(&asset, None),
+            Err(Error::Find(FindError::AssetDefinition(missing))) if missing == id
+        ));
+    }
+    let tx = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    assert_eq!(
+        tx.resolve_asset_balance_scope(&id).unwrap(),
+        AssetBalanceScope::Global
+    );
+}
+
+#[test]
+fn sibling_header_hash_matches_fresh_encoding_and_replays_scoped_work() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+
+    let original = BlockHeader::new(nonzero!(2_u64), None, None, 5, 0);
+    let next_view = BlockHeader::new(nonzero!(2_u64), None, None, 5, 1);
+    assert_ne!(original.hash(), next_view.hash());
+    for header in [original, original, next_view, original] {
+        assert_eq!(transaction_header_hash(&header), header.hash());
+    }
+    let measure = |hash: fn(&BlockHeader) -> HashOf<BlockHeader>| {
+        let mut budget = EncodeWorkBudget::new(1 << 20, 1 << 20);
+        let result = with_cumulative_encode_work(&mut budget, || {
+            let limits = EncodeWorkLimits {
+                max_frame_bytes: 1 << 20,
+                max_byte_visits: 1 << 20,
+                max_operations: 1 << 20,
+                max_depth: 64,
+            };
+            with_bounded_encode_work(limits, || Ok(hash(&original)))
+        })
+        .unwrap()
+        .unwrap();
+        (
+            result,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    let expected = measure(BlockHeader::hash);
+    assert!(expected.1 < 1 << 20);
+    assert_eq!(measure(transaction_header_hash), expected);
 }
 
 state_test! { sync current_block_hash_is_captured_once_and_follows_a_replaced_header
@@ -7857,7 +7950,7 @@ state_test! { sync signed_lane_lifecycle_rejects_physical_replacement_without_mu
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
     let mut transaction = block.transaction();
     transaction.stage_consensus_lane_lifecycle(&payload).expect_err("physical lane replacement is prohibited");
-    assert_eq!(transaction.lane_incarnations, incarnations);
+    assert_eq!(*transaction.lane_incarnations, incarnations);
     drop(transaction);
     drop(block);
     assert_eq!(state.nexus_snapshot().lane_catalog, catalog);
@@ -19774,7 +19867,7 @@ state_test! { sync space_directory_manifest_expiry_rebuilds_bindings_and_emits_e
         stx.world.uaid_dataspaces().get(&uaid).is_some(),
         "bindings should be populated while manifest is active"
     );
-    let_row! { expired_count = stx.world.expire_due_space_directory_manifests( 7, &stx.nexus.lane_config, stx.axt_current_slot(), ) };
+    let_row! { expired_count = stx.world.expire_due_space_directory_manifests( 7, stx.axt_current_slot(), ) };
     assert_eq!(expired_count, 1, "expected one manifest to expire");
     assert!(
         stx.world.uaid_dataspaces().get(&uaid).is_none(),
@@ -19801,7 +19894,7 @@ state_test! { sync space_directory_manifest_expiry_rebuilds_bindings_and_emits_e
     assert!(!stored.is_active());
     // Subsequent epochs should not emit duplicate events.
     stx.world.take_external_events();
-    let_row! { repeat_expired = stx.world.expire_due_space_directory_manifests( 10, &stx.nexus.lane_config, stx.axt_current_slot(), ) };
+    let_row! { repeat_expired = stx.world.expire_due_space_directory_manifests( 10, stx.axt_current_slot(), ) };
     assert_eq!(repeat_expired, 0);
     assert!(stx.world.take_external_events().is_empty());
 }
@@ -20017,7 +20110,7 @@ state_test! { sync axt_policy_map_rebuilds_from_space_directory_manifests
     assert_eq!(stx.axt_current_slot(), creation_time_ms);
     let_row! { stored = stx .world .axt_policies() .get(&dataspace) .expect("persisted policy") };
     assert_eq!(stored.manifest_root, expected_root);
-    let_row! { expired = stx.world.expire_due_space_directory_manifests( 1, &stx.nexus.lane_config, stx.axt_current_slot(), ) };
+    let_row! { expired = stx.world.expire_due_space_directory_manifests( 1, stx.axt_current_slot(), ) };
     assert_eq!(expired, 1);
     assert!(stx.world.axt_policies().get(&dataspace).is_none());
 }
@@ -31573,7 +31666,7 @@ fn sccp_derived_indexes_bind_inserted_keys_and_deletions_in_merge_write_sets() {
 fn pair_index_members_write_only_when_membership_changes() {
     let storage: Storage<(u32, u32), ()> = [((1, 10), ())].into_iter().collect();
     let mut block = storage.block();
-    let mut transaction = block.transaction();
+    let mut transaction = block.deferred_transaction();
     assert!(!insert_index_member(&mut transaction, &1, &10));
     assert!(!remove_index_member(&mut transaction, &1, &11));
     assert!(!remove_index_member(&mut transaction, &2, &10));

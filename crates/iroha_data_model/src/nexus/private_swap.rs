@@ -61,9 +61,10 @@ pub const PRIVATE_SWAP_FEE_PIPS_DENOMINATOR_V1: u32 = 1_000_000;
 pub const PRIVATE_SWAP_MAX_BIN_STEP_V1: u32 = 100_000;
 /// Largest absolute bin identifier of any rank.
 pub const PRIVATE_SWAP_MAX_ABS_BIN_ID_V1: i32 = 200_000;
-/// Shared note-resource locks one priced leg holds: one pool head, two
-/// nullifiers, three outputs and three recipients.
-pub const PRICED_SETTLEMENT_RESOURCE_LOCKS_PER_LEG_V1: usize = 9;
+/// Shared note-resource locks one priced leg holds: two nullifiers, three
+/// outputs and three recipients. No lock covers the note-pool head: a leg
+/// anchors at a retained root and finalization appends to the current head.
+pub const PRICED_SETTLEMENT_RESOURCE_LOCKS_PER_LEG_V1: usize = 8;
 /// Shared note-resource locks one registered priced bundle holds.
 pub const PRICED_SETTLEMENT_RESOURCE_LOCKS_V1: usize =
     PRICED_PRIVATE_SETTLEMENT_LEGS_V1 * PRICED_SETTLEMENT_RESOURCE_LOCKS_PER_LEG_V1;

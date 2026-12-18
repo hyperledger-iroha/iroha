@@ -509,10 +509,8 @@ fn sample_value(line: &str, family: &str) -> Option<f64> {
     value.parse().ok()
 }
 
-/// Every `sumeragi_*` family the node exports is written by live node code: the per-instance
-/// families by this recorder (the driver's only telemetry writer) and the transaction-queue
-/// gauges by the queue's backpressure telemetry. The telemetry crate pins that its registered
-/// `sumeragi_*` families are exactly these.
+/// Exercise the live writers for the driver, queue and committed global work. The telemetry
+/// crate checks that these families cover the registered Sumeragi catalog.
 #[test]
 fn live_writers_move_every_exported_sumeragi_family() {
     let metrics = Arc::new(Metrics::default());
@@ -558,6 +556,30 @@ fn live_writers_move_every_exported_sumeragi_family() {
         700,
     );
 
+    let lane = iroha_model_base::topology::LaneId::new(1);
+    let work = crate::sumeragi::lanes::work::GlobalBlockWork {
+        inputs: [(lane, 3)].into(),
+        merged_frames: [(lane, 2)].into(),
+    };
+    crate::telemetry::refresh_global_input_slots(&metrics, &crate::state::World::default().view());
+    // The last block contributed one of the three inputs in this classified chunk.
+    crate::telemetry::record_global_work(&metrics, &work, 1);
+    assert_eq!(
+        metrics
+            .sumeragi_global_work_inputs_total
+            .with_label_values(&["1"])
+            .get(),
+        3
+    );
+    assert_eq!(
+        metrics
+            .sumeragi_global_work_merged_frames_total
+            .with_label_values(&["1"])
+            .get(),
+        2
+    );
+    assert_eq!(metrics.sumeragi_global_work_block_inputs.get(), 1);
+
     let exposition = metrics.try_to_string().unwrap();
     let families: std::collections::BTreeSet<&str> = exposition
         .lines()
@@ -567,6 +589,10 @@ fn live_writers_move_every_exported_sumeragi_family() {
         .collect();
     assert!(families.contains("sumeragi_commit_latency_ms"));
     assert!(families.contains("sumeragi_tx_queue_depth"));
+    assert!(families.contains("sumeragi_global_work_inputs_total"));
+    assert!(families.contains("sumeragi_global_work_merged_frames_total"));
+    assert!(families.contains("sumeragi_global_work_block_inputs"));
+    assert!(families.contains("sumeragi_global_work_input_slots"));
     for family in families {
         assert!(
             exposition

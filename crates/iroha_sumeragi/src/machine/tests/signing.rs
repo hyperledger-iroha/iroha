@@ -500,8 +500,25 @@ fn det_aggregation_refusal_retains_verified_votes_without_certificates() {
             Action::CommitBlock { .. } | Action::ReportEvidence(_) | Action::Halt(_)
         )));
         // A fourth valid vote may arrive while the backend is still unavailable. Retain it,
-        // then retry an exact quorum without another network event after recovery.
-        let fourth = h.vote(kind, h.me, 0, &block);
+        // then retry an exact quorum without another network event after recovery. The fourth
+        // member is this node: it casts that vote itself (a vote with its key that it never
+        // cast would be an uncovered own signature, SR46), and a relayed copy changes nothing.
+        match kind {
+            VoteKind::Prepare => {
+                let proposal = h.proposal(0, &block, None);
+                h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
+                h.exec_all();
+            }
+            VoteKind::Commit => {
+                let pqc = h.qc_q(VoteKind::Prepare, 0, &block);
+                h.deliver(h.others(1, &[])[0], WireMessage::Qc(pqc));
+            }
+        }
+        let fourth = match kind {
+            VoteKind::Prepare => h.core.mine.prepare.clone(),
+            VoteKind::Commit => h.core.mine.commit.clone(),
+        }
+        .expect("this node casts its own vote");
         h.deliver(fourth.signer, WireMessage::Vote(fourth.clone()));
         for vote in inputs.iter().chain(std::iter::once(&fourth)) {
             assert_eq!(h.core.votes.get(kind, 0, vote.signer), Some(vote));

@@ -159,14 +159,25 @@ the chain never commits. The only recovery before any block commits is to stop e
 validator, delete its `records_dir` and `installation_log` (nothing was signed) and repeat the
 first boot with the assertion.
 
-Generated `kagami localnet` and `kagami sora-network` start scripts pass the assertion only when a peer's
-safety-record directory does not exist yet: `nodes/peer<i>/state/kura-sumeragi-records` in a
-developer localnet, whose peers derive it from `data_dir`, and `state/peer<i>/sumeragi-records` in
-a Sora network bundle. The Compose launcher that `kagami docker` renders for a developer
-localnet applies the same rule to the mounted node data directory, and refuses a public chain
-identity. That inference is for disposable
-networks only: a production launcher must not derive the assertion from a missing directory,
-because a lost record store looks the same.
+Missing history never authorizes the assertion: a lost record store looks the same as a new
+one, and its key may already have signed. Generated `kagami localnet` and `kagami sora-network`
+bundles therefore write an empty one-shot token `sumeragi-first-boot` into every validator's
+state directory (`nodes/peer<i>/state/` in a developer localnet, `state/peer<i>/` in a Sora
+network bundle), and their start scripts pass the assertion only by consuming it: the token
+must be an empty regular file, and neither the safety-record directory nor the installation log
+may exist (`nodes/peer<i>/state/kura-sumeragi-records` and
+`kura-sumeragi-installation.log`, or `state/peer<i>/sumeragi-records` and
+`sumeragi-installation.log`). The script removes the token and syncs before it starts the
+daemon; a token beside history refuses and stays for investigation. A start with history and
+without a token runs without the assertion. A start without history and without a token (the
+state directory was lost, or the daemon died before it wrote its installation log) refuses and
+names the two choices: create the empty one-shot marker `sumeragi-reanchor` in the same state
+directory to start once without the assertion, so the same key re-anchors through probes
+(§7.4 R2; `2f + 1` other validators must be running), or rotate the key (§7). The Compose
+launcher that `kagami docker` renders for a developer localnet applies the same rule to the
+mounted node data directory (`/var/lib/iroha/state/sumeragi-first-boot`), and Kagami refuses a
+public chain identity there. A restored image taken before the first boot carries the token:
+after a restoration, remove it before the start (§6).
 
 ### Taira validator units: the first-boot step
 
@@ -236,8 +247,29 @@ active beacon provider nor admits an arbitrary configuration filename.
 
 - Back up the configuration, the consensus key pair and the installation log together (the
   key store). Optionally back up the Kura store.
-- Never back up, restore or copy `records_dir` (record files and `store_id`). A rolled-back
-  record would let a key sign again below its real history (§7.4 rule 1).
+- Never back up, restore or copy `records_dir` (record files and `store_id`). Volume, VM and
+  filesystem snapshots and disk clones that contain it are backups. A rolled-back record would
+  let a key sign again below its real history (§7.4 rule 1), and the node cannot see it at
+  startup.
+- After an uncertain restoration (any of the above, or any doubt), start the node once with
+  `--sumeragi-storage-restored`, then remove the flag. Before the record store opens, the node
+  renames `records_dir` aside to `<records_dir>.quarantined-<k>` (never read again) and keeps
+  the installation log, so every key anchors through probes and abstains through `t' + 2` (§7.4
+  R2, rule 5). The flag is safe to repeat: after a crash during the start, pass it again. It
+  conflicts with `--sumeragi-assert-fresh-key`. Restore at most `f` validators of a committee at
+  a time, because anchoring needs `2f + 1` replies from the others. An image taken before the
+  first boot also restores the first-boot token: remove it before the start (§5). The Taira
+  validator launcher cannot pass this flag yet (a `TODO` in `irohad`); until it can, stop the
+  unit and, as root, rename `/var/lib/taira/<role>/sumeragi-records` to an unused path outside
+  the managed role directory on the same filesystem. Keep `sumeragi-installation.log` in place.
+  Sync that filesystem (for example, `sync -f /var/lib/taira/<role>`) before starting the unit.
+- If the node halts with `SafetyRecordInconsistent` and logs the local fault
+  `RecordContradicted`, it verified one of its own signatures that its record does not cover
+  (SR46). Its storage was rolled back or the key signs on another machine. Stop every other
+  machine that holds the key. If this node's storage was restored, restart it once with
+  `--sumeragi-storage-restored`. If the key may be running elsewhere, or the cause is unknown,
+  rotate the key (§7). The check is opportunistic. A restored node that never sees such a
+  signature is not detected, so a restoration always needs the flag.
 - Restoring a key store from a backup is safe: when the restored installation log is older than
   the record store, its newest store id no longer matches `records_dir/store_id` and the node
   marks every key imported. Missing records are then `Absent`; the key probes (§6.11) and anchors

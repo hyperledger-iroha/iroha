@@ -32,7 +32,7 @@ pub use relation::{
 };
 #[doc(hidden)]
 pub use relation::{validate_audit_openings_v1, validate_priced_audit_openings_v1};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub use wallet::AtomicPrivateSettlementBootstrapPlanV1;
 #[cfg(test)]
 pub(crate) use wallet::tests::funded_quotient_proof_fixture;

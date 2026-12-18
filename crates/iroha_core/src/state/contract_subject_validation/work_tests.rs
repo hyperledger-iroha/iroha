@@ -105,9 +105,9 @@ fn every_actual_advance_mask_and_lookup_tail_is_funded_before_next() {
 }
 
 #[test]
-fn shared_controller_and_lifecycle_geometry_are_complete_without_new_validity() {
-    // Independently sum the retained predicate inputs, not Norito frame sizes.
-    // All classes compare the fixed commitment: header, curve or class byte, digest.
+fn fixed_account_and_lifecycle_geometry_are_complete_without_new_validity() {
+    // Every class commits to a header, a curve byte and a 48-byte digest.
+    // Equality does not inspect a key, member list or controller record.
     const ACCOUNT_WORK: u64 = 1 + 1 + 48;
     const LIFECYCLE_FIELDS: u64 = 2 // u16 version
         + 8 // u64 revision
@@ -123,12 +123,13 @@ fn shared_controller_and_lifecycle_geometry_are_complete_without_new_validity() 
     const HOLD_REASON: u64 = 4096 + 8; // original whitespace and "incident" bytes
     const HELD_WORK: u64 = DIRECT_WORK + HOLD_FIELDS + HOLD_REASON;
     const PARLIAMENT_WORK: u64 = LIFECYCLE_FIELDS + 1 + 2 * 32;
-    // The owner tags above are separate from AccountId headers. Direct
-    // deployer and Parliament proposer are historical, uninspected origin fields.
+    // Historical deployer and proposer fields are not inspected.
     let owner = multi();
-    // A structurally valid but unassigned curve is comparable without key admission.
+    let protocol = test_support::other_address().subject_id();
+    // An unassigned curve still has a valid ID shape. Comparison must not
+    // invoke controller admission or try to reconstruct a key.
     let mut bytes = ALICE_ID.id_bytes().to_array();
-    bytes[1] = 0x06;
+    bytes[1] = 0xff;
     let unassigned = AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap());
     let exact = 2 * ACCOUNT_WORK;
     for (left, right) in [
@@ -136,6 +137,7 @@ fn shared_controller_and_lifecycle_geometry_are_complete_without_new_validity() 
         (ALICE_ID.clone(), owner.clone()),
         (owner.clone(), owner.clone()),
         (test_support::address().subject_id(), owner.clone()),
+        (protocol.clone(), protocol),
         (unassigned, ALICE_ID.clone()),
     ] {
         assert_eq!(

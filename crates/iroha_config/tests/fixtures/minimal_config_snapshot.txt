@@ -406,6 +406,9 @@ Root {
         finality_max_working_set_bytes: Bytes(
             384000000,
         ),
+        endpoint_execution_max_bytes: Bytes(
+            536870912,
+        ),
         sccp_history_cache_max_bytes: Bytes(
             8000000,
         ),
@@ -1171,7 +1174,7 @@ Root {
         cache_size: 128,
         ivm_cache_max_decoded_ops: 8000000,
         ivm_cache_max_bytes: 67108864,
-        ivm_execution_max_bytes: 1073741824,
+        ivm_execution_max_bytes: 2147483648,
         state_capture: StateCapture {
             source_elements: 16777216,
             source_variable_bytes: 268435456,
@@ -1564,6 +1567,7 @@ Root {
                 max_native_steps: 16,
                 max_source_entries: 65536,
                 max_source_statements: 16384,
+                worker_threads: None,
             },
             execution_mode: Cpu,
             poseidon_mode: Cpu,

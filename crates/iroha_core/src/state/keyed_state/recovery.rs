@@ -475,6 +475,72 @@ mod tests {
         Ok(state)
     }
 
+    /// The fresh recipe publishes no predecessor definition. The signed genesis still
+    /// requires original execution, and the first ordinary snapshot needs its successor.
+    #[test]
+    fn keyed_genesis_foundation_executes_and_restores_from_its_first_certified_snapshot() {
+        let catalog = runtime::release_catalog().unwrap();
+        let recipe = catalog.keyed_genesis_foundation().unwrap();
+        let schema = runtime::keyed_state::schema_digest(&recipe.selection).unwrap();
+        let mut world = World::new();
+        world.runtime_definitions = recipe
+            .definition_ids
+            .iter()
+            .map(|id| (*id, catalog.definitions[id].clone()))
+            .collect();
+        world.runtime_selection = mv::cell::Cell::new(recipe.selection.clone());
+        let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
+        let empty = KeyedStateTreeV1::new(schema, &chain.state().ivm_execution_budget());
+        assert_eq!(
+            chain
+                .committed(1)
+                .commitment()
+                .execution
+                .parent_world_state_root,
+            KeyedStateRoot(empty.root()),
+        );
+        let published = chain.state().verify_replayed_state_commitment().unwrap();
+        let genesis = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        chain.commit_at(2_000, vec![]);
+        assert_eq!(chain.height(), 2);
+        assert_eq!(
+            chain
+                .committed(2)
+                .commitment()
+                .execution
+                .parent_world_state_root,
+            published
+        );
+        assert!(matches!(
+            decode(&chain, genesis.as_json()),
+            Err(StateRestoreError::NativeExecutionReplayRequired)
+        ));
+
+        let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        chain.commit_at(3_000, vec![]);
+        let original = chain.state().verify_replayed_state_commitment().unwrap();
+        let restored: Arc<State> = Arc::from(decode(&chain, snapshot.as_json()).unwrap());
+        assert_eq!(restored.committed_height(), 2);
+        let _prepared = crate::sumeragi::node::prepare(crate::sumeragi::node::PrepareInputs {
+            state: Arc::clone(&restored),
+            events: tokio::sync::broadcast::channel(16).0,
+            genesis: None,
+            genesis_account: chain.genesis_account().clone(),
+            consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+        })
+        .expect("authenticate the first complete claim and replay its certified successor");
+        assert_eq!(restored.committed_height(), 3);
+        assert_eq!(restored.world_view().runtime_selection(), &recipe.selection);
+        assert_eq!(
+            restored.view().native_execution_tip(),
+            chain.state().view().native_execution_tip()
+        );
+        assert_eq!(
+            restored.verify_replayed_state_commitment().unwrap(),
+            original
+        );
+    }
+
     /// A keyed chain at height 3 and the snapshot its State had at height 2.
     fn keyed_chain_with_snapshot() -> (CertifiedTestChain, CapturedStateSnapshot) {
         let mut world = World::new();
@@ -722,5 +788,60 @@ mod tests {
                 .join("runtime-history-boundary.norito")
                 .exists()
         );
+    }
+
+    #[test]
+    fn restart_defers_when_the_pool_cannot_hold_the_cold_state_image() {
+        use crate::sumeragi::node::{NodeError, PrepareInputs};
+        use iroha_allocation::AllocationRefusal;
+        // Keep earlier EBR retirement from refunding the occupied pool mid-check.
+        let _epoch = crossbeam_epoch::pin();
+        let (chain, snapshot) = keyed_chain_with_snapshot();
+        let capacity = |deferred: &crate::execution_attempt::ExecutionDeferred| {
+            matches!(
+                deferred.allocation_refusal(),
+                Some(AllocationRefusal::Capacity { .. })
+            )
+        };
+
+        // The terminal audit after replay (§16.5 P6): an occupied pool says nothing about
+        // the State, so startup defers instead of failing replay.
+        let budget = chain.state().ivm_execution_budget();
+        let occupied = budget
+            .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+            .unwrap();
+        let refused = chain
+            .state()
+            .verify_replayed_state_commitment()
+            .expect_err("the cold image does not fit an occupied pool");
+        let deferred = refused
+            .into_local_deferral()
+            .unwrap_or_else(|error| panic!("a pool refusal is local, not {error}"));
+        assert!(capacity(&deferred), "{deferred:?}");
+        drop(occupied);
+        // The same check passes once the pool frees: the refusal was local.
+        chain.state().verify_replayed_state_commitment().unwrap();
+
+        // Authentication of a restored snapshot claim, through node preparation.
+        let restored: Arc<State> = Arc::from(decode(&chain, snapshot.as_json()).unwrap());
+        let budget = restored.ivm_execution_budget();
+        let occupied = budget
+            .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+            .unwrap();
+        match crate::sumeragi::node::prepare(PrepareInputs {
+            state: Arc::clone(&restored),
+            events: tokio::sync::broadcast::channel(1).0,
+            genesis: None,
+            genesis_account: chain.genesis_account().clone(),
+            consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+        }) {
+            Err(NodeError::Deferred(deferred)) => assert!(capacity(&deferred), "{deferred:?}"),
+            Err(other) => panic!("an occupied pool defers restart, not {other:?}"),
+            Ok(_) => panic!("the cold image cannot be built in an occupied pool"),
+        }
+        drop(occupied);
+        // The claim was not discharged by the refusal; it authenticates once the pool frees.
+        assert!(restored.authenticate_restored_keyed_state().unwrap());
+        assert!(!restored.authenticate_restored_keyed_state().unwrap());
     }
 }

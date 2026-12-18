@@ -118,10 +118,26 @@ struct RegisteredWebhook {
     entry: WebhookEntry,
     generation: [u8; WEBHOOK_GENERATION_BYTES],
 }
-#[derive(Clone, Default)]
+mod ingress;
+pub(crate) use ingress::EventIngest;
+
+#[derive(Default)]
 struct RegistryInner {
     next_id: u64,
     items: HashMap<u64, RegisteredWebhook>,
+    // Runtime identity of one published registry. Reloads and prospective
+    // updates always start a new revision, even across create then delete.
+    revision: Arc<()>,
+}
+
+impl Clone for RegistryInner {
+    fn clone(&self) -> Self {
+        Self {
+            next_id: self.next_id,
+            items: self.items.clone(),
+            revision: Arc::new(()),
+        }
+    }
 }
 fn registry() -> &'static Mutex<RegistryInner> {
     static REG: OnceLock<Mutex<RegistryInner>> = OnceLock::new();

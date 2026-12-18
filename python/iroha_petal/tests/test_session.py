@@ -37,6 +37,7 @@ from iroha_petal import (
     Luma,
     RenderOptions,
     ScanLimits,
+    ScanPhase,
     ScanSession,
     render_frame,
     render_square,
@@ -152,7 +153,8 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(session._tried[-1], (LaneHeader(stream.meta.tag, 5), 3))
 
     def test_tries_that_read_nothing_back_off(self) -> None:
-        stream = encoder(payload(3000, 3), 2)
+        # Keep all 32 frames under test before completion.
+        stream = encoder(payload(12_182, 3), 2)
         session = ScanSession(ScanLimits())
         tried_at = []
         bands_tried_at = []
@@ -201,6 +203,7 @@ class SessionTest(unittest.TestCase):
         # a frame much later with nothing readable resets the session first
         outcome = session.push(Luma(WIDTH, HEIGHT), 60_000)
         self.assertIs(outcome.error, DecodeErrorKind.NO_FINDERS)
+        self.assertIs(outcome.phase, ScanPhase.SEARCHING)
         self.assertEqual(outcome.progress.rank, 0)
         self.assertIsNone(outcome.progress.meta)
 
@@ -217,6 +220,7 @@ class SessionTest(unittest.TestCase):
         session = ScanSession(ScanLimits())
         outcome = session.push(Luma(512, 512, bytes(data)), 0)
         self.assertIs(outcome.error, DecodeErrorKind.NO_ORIENTATION)
+        self.assertIs(outcome.phase, ScanPhase.SYNCHRONIZING)
         self.assertEqual(session.stats().located, 1)
         self.assertEqual(session.stats().readable, 0)
         # a frame with no code at all is not "located"
@@ -236,16 +240,40 @@ class SessionTest(unittest.TestCase):
         outcome = session.push(Luma(10, 10), 6)
         self.assertIs(outcome.error, DecodeErrorKind.UNSUPPORTED_IMAGE)
 
+    def test_guidance_uses_rank_and_restarts_on_stream_change(self) -> None:
+        session = ScanSession(ScanLimits(absolute_timeout_ms=2_000))
+        first = payload(3_000, 7)
+        acquired = session.push(rendered_square(first, 1, 1, 512, 2).to_luma(), 0)
+        self.assertIs(acquired.phase, ScanPhase.RECEIVING)
+        self.assertEqual(acquired.progress.source_atoms, encoder(first, 1).meta.source_atoms)
+        blank = Luma(320, 240)
+        self.assertIs(session.push(blank, 1_499).phase, ScanPhase.RECEIVING)
+        stalled = session.push(blank, 1_500)
+        self.assertIs(stalled.phase, ScanPhase.STALLED)
+        self.assertIn("angle", stalled.guidance)
+        self.assertEqual(stalled.progress.rank, acquired.progress.rank)
+        second = payload(2_000, 19)
+        session.push(rendered_square(second, 2, 0, 512, 2).to_luma(), 1_600)
+        changed = session.push(rendered_square(second, 2, 1, 512, 2).to_luma(), 1_700)
+        self.assertEqual(changed.progress.meta, encoder(second, 2).meta)
+        self.assertIs(changed.phase, ScanPhase.RECEIVING)
+        self.assertEqual(session.push(blank, 2_100).progress.meta, changed.progress.meta)
+        session.reset()
+        small = rendered_square(payload(60, 31), 1, 1, 512, 2).to_luma()
+        self.assertIs(session.push(small, 2_200).phase, ScanPhase.COMPLETE)
+        self.assertIs(session.push(blank, 3_800).phase, ScanPhase.COMPLETE)
+
     def test_absolute_timeout_restarts_a_slow_stream(self) -> None:
         data = payload(4_000, 4)
         session = ScanSession(ScanLimits(absolute_timeout_ms=500))
         session.push(camera_frame(data, 1, 0, rotation_deg=0.0), 0)
         self.assertIsNotNone(session.progress().meta)
-        # frame 2 carries no beacon: after the reset its atoms wait for one
-        outcome = session.push(camera_frame(data, 1, 2, rotation_deg=0.0), 1_000)
+        # A fresh session locks immediately on frame 2's field beacon.
+        image = camera_frame(data, 1, 2, rotation_deg=0.0)
+        outcome = session.push(image, 1_000)
         self.assertEqual(outcome.lanes, "D0123")
-        self.assertIsNone(outcome.progress.meta)
-        self.assertEqual(outcome.progress.rank, 0)
+        self.assertEqual(outcome.progress.meta, encoder(data, 1).meta)
+        self.assertEqual(outcome.progress.rank, ScanSession().push(image, 1_000).progress.rank)
 
     def test_camera_planes_with_row_padding_are_accepted(self) -> None:
         data = payload(300, 5)

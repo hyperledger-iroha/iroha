@@ -83,6 +83,7 @@ fn test_state_value_gas(path: &impl AsRef<str>, value_len: usize) -> u64 {
 }
 include!("host/core_codec_and_contract_tests.rs");
 include!("host/native_event_tests.rs");
+include!("host/point_state_tests.rs");
 
 #[test]
 fn remote_spend_asset_scope_respects_registered_balance_policy() {
@@ -3996,6 +3997,55 @@ fn get_authority_allocates_in_input_bump() {
     let decoded: AccountId = CoreHost::decode_tlv_typed(&vm, authority_ptr, PointerType::AccountId)
         .expect("authority TLV should remain intact");
     assert_eq!(decoded, authority);
+}
+#[test]
+fn core_query_account_filter_defers_enclosing_decode_refusal() {
+    let mut vm = IVM::new(1_000_000);
+    let account = fixture_account("alice");
+    let pointer = store_tlv(&mut vm, PointerType::AccountId, &norito_blob(&account));
+    let exhausted = norito::core::DecodeLimits::new(0, 0, 0, 0, 0);
+    let refused = norito::core::with_decode_limits_scope(exhausted, || {
+        CoreQueryAccountFilter::decode(&vm, pointer)
+    })
+    .err()
+    .expect("the enclosing scope refuses the account filter");
+    assert!(matches!(
+        refused,
+        ivm::VMError::Deferred(VmDeferral::DecodeDeferred(_))
+    ));
+    assert_eq!(refused.metered_gas(), None);
+    let retried = CoreQueryAccountFilter::decode(&vm, pointer).unwrap();
+    assert_eq!(retried.account, Some(account));
+}
+#[test]
+fn typed_pointer_decode_defers_local_refusal_and_traps_malformed_payloads() {
+    let mut vm = IVM::new(1_000_000);
+    let path = state_path_for_test(&"orders/1");
+    let pointer = store_state_path_tlv(&mut vm, &"orders/1");
+    let exhausted =
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let refused = norito::core::with_decode_limits_scope(exhausted, || {
+        CoreHost::decode_tlv_typed::<StatePath>(&vm, pointer, PointerType::NoritoBytes)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            ivm::VMError::Deferred(VmDeferral::DecodeDeferred(_))
+        ),
+        "local decoder capacity cannot become a deterministic trap: {refused:?}"
+    );
+    assert_eq!(refused.metered_gas(), None);
+    assert_eq!(
+        CoreHost::decode_tlv_typed::<StatePath>(&vm, pointer, PointerType::NoritoBytes)
+            .expect("decode with capacity"),
+        path
+    );
+    let malformed = store_tlv(&mut vm, PointerType::NoritoBytes, &[0xFF]);
+    assert!(matches!(
+        CoreHost::decode_tlv_typed::<StatePath>(&vm, malformed, PointerType::NoritoBytes),
+        Err(ivm::VMError::Trap(VmTrap::DecodeError))
+    ));
 }
 #[test]
 fn get_authority_spills_to_owned_heap_after_input_exhaustion() {

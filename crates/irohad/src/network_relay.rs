@@ -18,7 +18,7 @@ use std::{
 use iroha_core::{
     IrohaNetwork, NetworkMessage, gossiper::TransactionGossiperHandle,
     peers_gossiper::PeersGossiperHandle, retained_gossip::RetainedGossip,
-    streaming::StreamingHandle,
+    streaming::StreamingHandle, sumeragi::pq_beacon::live,
 };
 use iroha_futures::supervisor::ShutdownSignal;
 use iroha_model_base::peer::{Peer, PeerId};
@@ -37,6 +37,7 @@ const RESUBSCRIBE_DELAY: Duration = Duration::from_millis(50);
 /// The relay's inputs.
 pub struct NetworkRelay {
     pub(crate) state: Arc<iroha_core::state::State>,
+    pub(crate) pq_beacon: Option<live::Sender>,
     pub(crate) local_peer: PeerId,
     pub(crate) da_relay_period: Duration,
     pub(crate) tx_gossiper: TransactionGossiperHandle,
@@ -52,6 +53,8 @@ type IncomingDa = (Arc<Vec<u8>>, PeerMessageRetentionGuard);
 
 struct Shared {
     da_inbox: Option<mpsc::Sender<IncomingDa>>,
+    pq_beacon: Option<live::Sender>,
+    managed_launch: bool,
     tx_gossiper: TransactionGossiperHandle,
     peers_gossiper: PeersGossiperHandle,
     network: IrohaNetwork,
@@ -62,16 +65,19 @@ struct Shared {
 }
 
 impl NetworkRelay {
-    /// Register the managed validators’ low-priority FIFO before native services submit their startup
-    /// transactions. Signal the returned sender at normal Torii startup to open the other routes.
+    /// Register one low-priority FIFO early if a beacon or managed startup
+    /// needs peer traffic. Open the other routes when Torii signals readiness.
     pub(crate) fn commission(
         self,
         managed_launch: bool,
         shutdown_signal: ShutdownSignal,
     ) -> (oneshot::Sender<()>, impl Future<Output = ()> + Send) {
-        let startup = match (self.emergency_fast, managed_launch) {
+        let startup = match (
+            self.emergency_fast,
+            managed_launch || self.pq_beacon.is_some(),
+        ) {
             (true, _) => RelayStartup::EmergencyFast,
-            (false, true) => RelayStartup::Managed,
+            (false, true) => RelayStartup::EarlyLow,
             (false, false) => RelayStartup::Ordinary,
         };
         let da = (!self.emergency_fast).then(|| mpsc::channel::<IncomingDa>(1));
@@ -81,6 +87,8 @@ impl NetworkRelay {
         };
         let shared = Arc::new(Shared {
             da_inbox,
+            pq_beacon: self.pq_beacon,
+            managed_launch,
             tx_gossiper: self.tx_gossiper,
             peers_gossiper: self.peers_gossiper,
             network: self.network,
@@ -174,7 +182,7 @@ async fn run_da_relay(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelayStartup {
-    Managed,
+    EarlyLow,
     Ordinary,
     EmergencyFast,
 }
@@ -183,7 +191,7 @@ pub(super) fn early_subscription(
     startup: RelayStartup,
     base: usize,
 ) -> Option<(SubscriberFilter, usize)> {
-    (startup == RelayStartup::Managed).then(|| {
+    (startup == RelayStartup::EarlyLow).then(|| {
         (
             SubscriberFilter::semantic_class(TransportAdmissionClass::Low),
             base,
@@ -204,7 +212,7 @@ pub(super) fn subscriptions_after_torii(
         TransportAdmissionClass::ALL
             .into_iter()
             .filter(|class| {
-                startup != RelayStartup::Managed || *class != TransportAdmissionClass::Low
+                startup != RelayStartup::EarlyLow || *class != TransportAdmissionClass::Low
             })
             .map(|class| (SubscriberFilter::semantic_class(class), base))
             .collect()
@@ -243,18 +251,47 @@ async fn subscribe_and_relay(
     }
 }
 
-fn accepts_message(torii_started: bool, payload: &NetworkMessage) -> bool {
-    torii_started || matches!(payload, NetworkMessage::TransactionGossiper(_))
+fn accepts_message(
+    torii_started: bool,
+    managed_launch: bool,
+    beacon_enabled: bool,
+    payload: &NetworkMessage,
+) -> bool {
+    match payload {
+        NetworkMessage::PqBeacon(_) => beacon_enabled,
+        NetworkMessage::TransactionGossiper(_) => torii_started || managed_launch,
+        _ => torii_started,
+    }
 }
 
 #[cfg(test)]
 mod commissioning_tests;
 
+fn relay_beacon(
+    inbox: &live::Sender,
+    origin: &PeerId,
+    bytes: Arc<Vec<u8>>,
+    retention: PeerMessageRetentionGuard,
+) {
+    // The transport credit and authenticated peer stay together through
+    // admission. Only a direct sender can claim a seat in this exchange.
+    if origin == retention.authenticated_via()
+        && (1..=live::MAX_PACKET_BYTES).contains(&bytes.len())
+    {
+        let _ = inbox.try_send((retention.authenticated_via().clone(), bytes, retention));
+    }
+}
+
 impl Shared {
     fn handle(&self, message: PeerMessage<NetworkMessage>) {
         let (peer, authenticated_via, payload, size_bytes, retention) = message.into_parts();
         // The retained transport guard drops here for unrelated pre-Torii traffic.
-        if !accepts_message(self.torii_started.load(Ordering::Acquire), &payload) {
+        if !accepts_message(
+            self.torii_started.load(Ordering::Acquire),
+            self.managed_launch,
+            self.pq_beacon.is_some(),
+            &payload,
+        ) {
             return;
         }
         if Self::low_priority(&payload) && !self.admit_low_priority(&authenticated_via, size_bytes)
@@ -267,16 +304,10 @@ impl Shared {
             );
             return;
         }
-        self.dispatch(peer, authenticated_via, payload, retention);
+        self.dispatch(peer, payload, retention);
     }
 
-    fn dispatch(
-        &self,
-        peer: Peer,
-        _authenticated_via: PeerId,
-        payload: NetworkMessage,
-        retention: PeerMessageRetentionGuard,
-    ) {
+    fn dispatch(&self, peer: Peer, payload: NetworkMessage, retention: PeerMessageRetentionGuard) {
         use NetworkMessage::*;
         match payload {
             StreamingControl(frame) => {
@@ -291,6 +322,11 @@ impl Shared {
                 if let Some(inbox) = &self.da_inbox {
                     // Original transport credit follows the body through signature and disk work.
                     let _ = inbox.try_send((data, retention));
+                }
+            }
+            PqBeacon(bytes) => {
+                if let Some(inbox) = &self.pq_beacon {
+                    relay_beacon(inbox, peer.id(), bytes, retention);
                 }
             }
             TransactionGossiper(data) => {

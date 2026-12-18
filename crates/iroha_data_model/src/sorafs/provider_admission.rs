@@ -314,6 +314,28 @@ impl ProviderAdmissionCouncilPolicyV1 {
         Ok(())
     }
 
+    /// Check that an admitted envelope stays current across this council revision.
+    ///
+    /// # Errors
+    /// Refuses an invalid successor or a change to any policy field other than
+    /// the revision, predecessor digest and admission pause.
+    pub fn validate_admission_preserving_successor(
+        &self,
+        previous: &Self,
+    ) -> Result<(), ProviderAdmissionCouncilPolicyValidationErrorV1> {
+        self.validate_successor(previous)?;
+        let pause_only = Self {
+            revision: self.revision,
+            predecessor_policy_digest: self.predecessor_policy_digest,
+            paused: self.paused,
+            ..previous.clone()
+        };
+        if *self != pause_only {
+            return Err(ProviderAdmissionCouncilPolicyValidationErrorV1::AdmissionAuthorityChanged);
+        }
+        Ok(())
+    }
+
     /// Verify one signed envelope's policy claims, quorum, network, and deterministic lifetime.
     ///
     /// This only validates supplied values. Core must obtain this policy from governed State and
@@ -418,6 +440,9 @@ pub enum ProviderAdmissionCouncilPolicyValidationErrorV1 {
     /// A successor skipped a revision or substituted its predecessor.
     #[error("provider admission council predecessor does not match")]
     PredecessorMismatch,
+    /// A valid successor requires providers to renew their admission under its policy.
+    #[error("provider admission council successor changed admission authority")]
+    AdmissionAuthorityChanged,
     /// The governed policy is paused.
     #[error("provider admission council policy is paused")]
     Paused,

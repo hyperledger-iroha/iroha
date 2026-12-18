@@ -7,10 +7,11 @@ use iroha_data_model::nexus::{
     ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PRICED_PRIVATE_SETTLEMENT_LEGS_V1,
     PRIVATE_SETTLEMENT_BLS_BYTES_V1, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1,
     PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1, PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1,
-    PRIVATE_SWAP_MAX_PROOF_BYTES_V1, PricedSettlementIntentV1, PrivateSettlementAuditApprovalV1,
+    PRIVATE_SWAP_MAX_PROOF_BYTES_V1, PricedSettlementIntentV1,
+    PrivateSettlementAuditApprovalBodyV1, PrivateSettlementAuditApprovalV1,
     PrivateSettlementAuditCapsuleV1, PrivateSettlementAuditPolicyV1,
     PrivateSettlementAuthorityCatalogV1, PrivateSettlementCommitteeAuthorityV1,
-    PrivateSettlementPoolKeyV1, PrivateSettlementSidecarAvailabilityBodyV1,
+    PrivateSettlementPoolKeyV1, PrivateSettlementSidecarAvailabilityBodyV1, SwapPoolConfigV1,
     priced_authority_for_leg_v1, private_settlement_sidecar_material_bytes_len_v1,
     private_settlement_sidecar_material_digest_v1, validate_priced_authority_catalog_v1,
     validate_private_settlement_authority_cryptography_v1,
@@ -23,9 +24,9 @@ use super::{
     auditor::priced_approval_body_v1,
     committee::{
         PricedCommitteeRefusalV1, PricedLocalLegV1, PricedPrepareRequestV1, PricedSharedEvidenceV1,
-        check_shared_terms_v1, framed_hash_v1, slot_zero_of_v1,
+        check_priced_note_for_vote_v1, check_shared_terms_v1, framed_hash_v1, slot_zero_of_v1,
     },
-    planner::{PricedLegKeysSeenV1, PrivateSwapLedgerReadV1, plan_note_leg_v1},
+    planner::{PricedExecutionContextV1, PrivateSwapLedgerReadV1},
     protocol::{Apx1PrivateSwapProofSystemV1, verify_private_swap_proof_v1},
 };
 use crate::{
@@ -41,6 +42,44 @@ const SIGNATURE_DOMAIN: &[u8] =
     b"iroha:nexus:priced-private-settlement:availability-signature:v1\0";
 const CERTIFICATE_DOMAIN: &[u8] =
     b"iroha:nexus:priced-private-settlement:availability-certificate:v1\0";
+
+/// Only the native availability check below can mint this local verification.
+pub(crate) struct VerifiedPricedProofsV1(Hash);
+
+impl VerifiedPricedProofsV1 {
+    /// Consume a successful check after the second live view and durable admission.
+    pub(crate) fn into_key(self) -> Hash {
+        self.0
+    }
+}
+
+/// The two addresses cover every byte of both wires, their public statements
+/// and the restricted delta. They must be computed from the actual objects,
+/// never copied from a certificate or a manifest. The remaining arguments
+/// bind the validator's identity and the exact native verifier inputs.
+pub(super) fn priced_proof_key_v1(
+    member: &PeerId,
+    context: &PricedExecutionContextV1,
+    intent: &PricedSettlementIntentV1,
+    config: &SwapPoolConfigV1,
+    shared: Hash,
+    local: Hash,
+) -> Option<Hash> {
+    // Fixed-width fields only. Encoding failure disables reuse.
+    let member = Hash::new(norito::encode_canonical(member).ok()?);
+    let intent = Hash::new(norito::encode_canonical(intent).ok()?);
+    let config = Hash::new(norito::encode_canonical(config).ok()?);
+    Some(Hash::new_from_chunks(&[
+        b"iroha:nexus:priced-private-settlement:verified-apx1-apz1:v1\0".as_slice(),
+        member.as_ref(),
+        context.network_id.as_bytes(),
+        &context.position.height.to_le_bytes(),
+        intent.as_ref(),
+        config.as_ref(),
+        shared.as_ref(),
+        local.as_ref(),
+    ]))
+}
 
 /// The certificate-free request for a single committee. It contains no other
 /// leg's ciphertext capsule, proof, audit policy or approvals.
@@ -97,7 +136,7 @@ pub struct PricedAvailabilityCertificateV1 {
     pub aggregate_signature: Vec<u8>,
 }
 
-/// Restricted evidence supplied to the local Prepare signer.
+/// Approvals and availability paired with the signer's retained policy and capsule.
 #[derive(Clone)]
 pub struct PricedPrepareEvidenceV1 {
     /// Governed audit policy.
@@ -263,20 +302,24 @@ fn governed_retention_v1(
         .ok_or(refused)
 }
 
-impl PricedAvailabilityRequestV1<'_> {
-    /// Reconstruct both content addresses and authenticate the local policy,
-    /// capsule header, roles, local proof digest and validator against this view.
-    pub(crate) fn checked_body(
+/// Exact addresses derived here from a borrowed immutable request. Neither
+/// the caller nor a certificate can inject a digest into the proof cache.
+pub(crate) struct CheckedPricedUploadV1<'a> {
+    upload: PricedAvailabilityRequestV1<'a>,
+    member: &'a PeerId,
+    body: PricedAvailabilityBodyV1,
+    authority: PrivateSettlementCommitteeAuthorityV1,
+    binding: PrivateSettlementAuditApprovalBodyV1,
+}
+
+impl<'a> PricedAvailabilityRequestV1<'a> {
+    /// Repeat every state-dependent check on each committed view. No proof
+    /// bytes need to be copied, serialized or hashed to recheck that view.
+    fn check_view(
         &self,
         view: &PricedCommitteeViewV1<'_, '_>,
         member: &PeerId,
-    ) -> Result<
-        (
-            PricedAvailabilityBodyV1,
-            PrivateSettlementCommitteeAuthorityV1,
-        ),
-        Error,
-    > {
+    ) -> Result<(u64, PrivateSettlementCommitteeAuthorityV1), Error> {
         let refused = Error::Rejected;
         let height = view.context.position.height;
         let material = &self.intent.material;
@@ -346,6 +389,18 @@ impl PricedAvailabilityRequestV1<'_> {
         {
             return Err(refused);
         }
+        Ok((retention_until_height, authority))
+    }
+
+    /// Bind the content addresses and auditor preimage to the same upload.
+    pub(crate) fn checked_body(
+        &self,
+        view: &PricedCommitteeViewV1<'_, '_>,
+        member: &'a PeerId,
+    ) -> Result<CheckedPricedUploadV1<'a>, Error> {
+        let refused = Error::Rejected;
+        let (retention_until_height, authority) = self.check_view(view, member)?;
+        let statement = &self.local.statement;
         // Reuse the auditor's binding check, including the plaintext commitment,
         // before offering any signature on the ciphertext.
         let auditor = self.policy.body.auditors.first().ok_or(refused)?;
@@ -386,10 +441,16 @@ impl PricedAvailabilityRequestV1<'_> {
             .map_err(|_| refused)?,
         };
         body.check_authority(&authority)?;
-        Ok((body, authority))
+        Ok(CheckedPricedUploadV1 {
+            upload: *self,
+            member,
+            body,
+            authority,
+            binding,
+        })
     }
 
-    /// Only issue shares over a live predecessor and unspent payment inputs.
+    /// Require a live book predecessor, a fresh retained anchor and unspent inputs.
     pub(crate) fn check_head(&self, view: &PricedCommitteeViewV1<'_, '_>) -> Result<(), Error> {
         let refused = Error::Rejected;
         let material = &self.intent.material;
@@ -414,6 +475,10 @@ impl PricedAvailabilityRequestV1<'_> {
         self.intent
             .validate_against_config(&pool.config)
             .map_err(|_| refused)?;
+        #[expect(
+            clippy::suspicious_operation_groupings,
+            reason = "the committed book head must equal the swap's declared predecessor"
+        )]
         if pool.head != swap.predecessor
             || pool.config_digest != swap.config_digest
             || ledger.swap_head_lock(&swap.pool_id).is_some()
@@ -426,40 +491,65 @@ impl PricedAvailabilityRequestV1<'_> {
         {
             return Err(refused);
         }
-        plan_note_leg_v1(
-            ledger,
-            material,
-            self.intent.bundle_id.0,
-            self.local.statement.leg_ordinal,
-            &self.local.delta,
-            height,
-            Hash::prehashed([0; Hash::LENGTH]),
-            &mut PricedLegKeysSeenV1::default(),
-        )
-        .map_err(|_| refused)?;
-        Ok(())
+        check_priced_note_for_vote_v1(ledger, self.intent, &self.local.delta, height)
+            .map_err(|_| refused)
+    }
+}
+
+impl CheckedPricedUploadV1<'_> {
+    pub(crate) fn body(&self) -> PricedAvailabilityBodyV1 {
+        self.body
     }
 
-    pub(crate) fn verify_proofs(&self, view: &PricedCommitteeViewV1<'_, '_>) -> Result<(), Error> {
+    /// Recheck the committed policy, routes, membership, limits, live book
+    /// and payment inputs immediately before persistence. The promise may
+    /// not differ from the one reserved before verification.
+    pub(crate) fn recheck(&self, view: &PricedCommitteeViewV1<'_, '_>) -> Result<(), Error> {
+        let (retention, authority) = self.upload.check_view(view, self.member)?;
+        if retention != self.body.local.retention_until_height || authority != self.authority {
+            return Err(Error::Rejected);
+        }
+        self.upload.check_head(view)
+    }
+
+    pub(crate) fn verify_proofs(
+        &self,
+        view: &PricedCommitteeViewV1<'_, '_>,
+    ) -> Result<Option<VerifiedPricedProofsV1>, Error> {
+        let upload = self.upload;
         let pool = view
             .ledger
-            .swap_pool(&self.intent.swap.pool_id)
+            .swap_pool(&upload.intent.swap.pool_id)
             .ok_or(Error::Rejected)?;
         verify_private_swap_proof_v1(
             &Apx1PrivateSwapProofSystemV1,
-            &self.shared.swap_statement,
+            &upload.shared.swap_statement,
             &pool.config,
-            &self.shared.apx_proof,
+            &upload.shared.apx_proof,
         )
         .map_err(|e| PricedCommitteeRefusalV1::SwapProof(e).redact())?;
         verify_priced_private_settlement_intent_v1(
-            self.intent,
-            &self.local.statement,
+            upload.intent,
+            &upload.local.statement,
             *view.context.network_id.as_bytes(),
             view.context.position.height,
-            &self.local.apz_proof,
+            &upload.local.apz_proof,
         )
-        .map_err(|e| PricedCommitteeRefusalV1::LegProof(e).redact())
+        .map_err(|e| PricedCommitteeRefusalV1::LegProof(e).redact())?;
+        // The shared address already covers the exact borrowed APX1 bytes.
+        // The local cache key covers the leg alone, unlike the custody address.
+        let Ok(local) = upload.local.digest() else {
+            return Ok(None);
+        };
+        Ok(priced_proof_key_v1(
+            self.member,
+            &view.context,
+            upload.intent,
+            &pool.config,
+            self.body.shared_evidence_digest,
+            local,
+        )
+        .map(VerifiedPricedProofsV1))
     }
 }
 
@@ -496,7 +586,8 @@ impl PricedPrepareEvidenceV1 {
             policy: &self.policy,
             capsule: &self.capsule,
         };
-        let (expected, authority) = upload.checked_body(view, member)?;
+        let checked = upload.checked_body(view, member)?;
+        let expected = checked.body;
         if expected != self.availability.body
             || leg.payload_digest != expected.local.payload_digest
             || request.manifest.shared_evidence_digest != expected.shared_evidence_digest
@@ -505,14 +596,8 @@ impl PricedPrepareEvidenceV1 {
         {
             return Err(refused);
         }
-        self.availability.verify(&authority)?;
-        let mut body = priced_approval_body_v1(
-            &request.local,
-            &self.capsule,
-            &authority,
-            &self.approvals.first().ok_or(refused)?.body.auditor_id,
-        )
-        .map_err(|_| refused)?;
+        self.availability.verify(&checked.authority)?;
+        let mut body = checked.binding;
         for approval in &self.approvals {
             body.auditor_id.clone_from(&approval.body.auditor_id);
             if approval.body != body {

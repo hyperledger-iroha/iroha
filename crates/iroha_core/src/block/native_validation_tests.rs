@@ -274,6 +274,97 @@ fn native_validation_executes_original_nonempty_proposal_without_publishing_it()
 }
 
 #[test]
+fn execution_measurement_is_scoped_to_the_original_immutable_validation() {
+    use norito::core::{
+        BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+    };
+    let fixture = NativeValidationFixture::new();
+    let proposal = fixture.proposal(vec![fixture.transaction(2_001, None)], fixture.cadence());
+    let (mut valid, mut overlay) = fixture.validate(proposal).unpack(|_| {}).unwrap();
+    let mut witness = overlay.take_exec_witness().unwrap();
+    let identity = valid.as_ref().executed_block_wire_identity().unwrap();
+    let (source, measured) = valid.measured_execution_wire().unwrap();
+    assert!(std::ptr::eq(source, valid.as_ref()));
+    assert_eq!(measured, identity);
+    assert_eq!(
+        overlay
+            .verified_valid_execution_output(&valid)
+            .unwrap()
+            .reusable_wire_identity(),
+        Some(identity)
+    );
+    assert_eq!(
+        overlay
+            .verify_valid_execution_witness(&valid, &witness)
+            .unwrap(),
+        identity
+    );
+    let copy = valid.clone();
+    assert!(copy.measured_execution_wire().is_none());
+    assert_eq!(
+        overlay
+            .verify_valid_execution_witness(&copy, &witness)
+            .unwrap(),
+        identity
+    );
+
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || {
+            assert!(valid.measured_execution_wire().is_none());
+            assert_eq!(
+                overlay
+                    .verify_valid_execution_witness(&valid, &witness)
+                    .unwrap(),
+                identity
+            );
+        },
+    );
+    let bounded = with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        },
+        || {
+            assert!(valid.measured_execution_wire().is_none());
+            Ok(overlay.verify_valid_execution_witness(&valid, &witness))
+        },
+    );
+    assert!(matches!(
+        bounded,
+        Err(BoundedEncodeWorkError::Refused(EncodeWorkRefusal::Source))
+    ));
+    assert!(valid.measured_execution_wire().is_some());
+
+    witness.offer_reconstructed_tamper_for_test(|wire| {
+        wire.writes
+            .push(iroha_data_model::block::consensus::ExecKv {
+                key: b"altered-witness".to_vec(),
+                value: vec![1],
+            });
+    });
+    assert!(
+        overlay
+            .verify_valid_execution_witness(&valid, &witness)
+            .is_err()
+    );
+
+    // A mutation outside the header still changes the executed attachment.
+    let mut policy = valid.as_ref().axt_policy_snapshot().unwrap().clone();
+    policy.version ^= 1;
+    valid
+        .as_mut()
+        .replace_axt_policy_snapshot_for_testing(policy)
+        .unwrap();
+    assert_eq!(copy.as_ref().hash(), valid.as_ref().hash());
+    assert!(valid.measured_execution_wire().is_none());
+    assert!(overlay.verified_valid_execution_output(&valid).is_err());
+    assert!(overlay.verified_valid_execution_output(&copy).is_ok());
+}
+
+#[test]
 fn native_validation_populates_stateless_cache() {
     let fixture = NativeValidationFixture::new();
     let tx = fixture.transaction(2_001, None);

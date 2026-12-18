@@ -51,6 +51,38 @@ std::thread_local! {
     static EXTERNAL_EVENT_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Borrow the actual event sequence for its World value hash. The V1 vector
+/// has a count and one length-prefixed event per element. A small event can
+/// supply its prefix and body in one traversal regardless of nesting depth.
+struct PublicationEvents<'a>(&'a [EventBox]);
+
+impl norito::core::SerializePayload for PublicationEvents<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        use norito::core;
+        if core::effective_layout() != core::WireLayout::Compact
+            || core::encode_work_accounting_active()
+            || core::decode_limits_active()
+        {
+            return core::write_element_slice(writer, self.0);
+        }
+        core::write_seq_len(
+            writer,
+            u64::try_from(self.0.len()).map_err(|_| norito::Error::LengthMismatch)?,
+        )?;
+        let mut scratch = [0; 2048];
+        for event in self.0 {
+            if let Some(bytes) = crate::sumeragi::commitment::small_event_bytes(event, &mut scratch)
+            {
+                core::write_len(writer, bytes.len() as u64)?;
+                writer.write_all(bytes)?;
+            } else {
+                core::write_len_prefixed(writer, event)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Digest of the undelivered external events, plus the immutable payloads it hashed.
 ///
 /// Equality compares only the digest, exactly as before. A first capture retains a
@@ -64,7 +96,7 @@ std::thread_local! {
 /// Any other element kind or difference recomputes the original digest, with the
 /// original verdict and error.
 #[derive(Debug)]
-struct ExternalEventSeal {
+pub(in crate::state) struct ExternalEventSeal {
     digest: Hash,
     retained: Option<RetainedEventPayloads>,
 }
@@ -111,6 +143,44 @@ impl PartialEq for ExternalEventSeal {
 }
 
 impl ExternalEventSeal {
+    /// Compute the ordered event digest alongside independent work on the State
+    /// thread. Only immutable events cross threads. A worker miss is advisory:
+    /// capture still reports the original first error at its ordinary position.
+    pub(in crate::state) fn prepare_during<T>(
+        events: &[EventBox],
+        pool: Option<&rayon::ThreadPool>,
+        work: impl FnOnce() -> T,
+    ) -> (T, Option<Self>) {
+        use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+
+        let Some(pool) = pool.filter(|pool| {
+            events.len() >= 256
+                && pool.current_num_threads() > 1
+                && norito::core::unmetered_encode_root()
+        }) else {
+            return (work(), None);
+        };
+        let profile = chain_discriminant();
+        let mut prepared = None;
+        let result = pool.in_place_scope(|scope| {
+            let destination = &mut prepared;
+            scope.spawn(move |_| {
+                let _profile = ChainDiscriminantGuard::enter(profile);
+                if norito::core::unmetered_encode_root()
+                    && let Some(retained) = RetainedEventPayloads::retain(events)
+                    && let Ok(digest) = hash_value(&PublicationEvents(events))
+                {
+                    *destination = Some(Self {
+                        digest,
+                        retained: Some(retained),
+                    });
+                }
+            });
+            work()
+        });
+        (result, prepared)
+    }
+
     /// Hash the block's complete event buffer as the original `Vec` value.
     fn capture(block: &StateBlock<'_>, prior: Option<&Self>) -> Result<Self, String> {
         let events = &block.world.external_event_buf;
@@ -124,7 +194,7 @@ impl ExternalEventSeal {
         }
         #[cfg(test)]
         EXTERNAL_EVENT_DIGESTS.with(|count| count.set(count.get() + 1));
-        let digest = hash_value(events)?;
+        let digest = hash_value(&PublicationEvents(events))?;
         // Only a first capture becomes a reference seal; comparison captures are discarded.
         let retained = prior
             .is_none()
@@ -373,14 +443,15 @@ impl FinalizedPublicationSurface {
     /// Capture actual journals and deferred effects before or after metadata.
     /// Event bytes remain separate because they are outside the World journals.
     pub(in crate::state) fn capture(block: &StateBlock<'_>) -> Result<Self, String> {
-        Self::capture_against(block, None)
+        Self::capture_against(block, None, None)
     }
 
     /// A comparison capture may reuse `reference`'s event digest only for provably the
     /// same immutable event payloads; every other field is captured as before.
-    fn capture_against(
+    pub(in crate::state) fn capture_against(
         block: &StateBlock<'_>,
         reference: Option<&ExternalEventSeal>,
+        prepared: Option<ExternalEventSeal>,
     ) -> Result<Self, String> {
         let expected = block.state_ref;
         let mode = block.block_hashes.mode;
@@ -474,11 +545,21 @@ impl FinalizedPublicationSurface {
             world: block.world.publication_state_delta()?,
             world_journals,
             world_dataspaces: block.world.dataspace_catalog.clone(),
-            external_events: ExternalEventSeal::capture(block, reference)?,
+            external_events: match prepared {
+                Some(seal)
+                    if reference.is_none()
+                        && norito::core::unmetered_encode_root()
+                        && seal.hashed_same_payloads(&block.world.external_event_buf) =>
+                {
+                    seal
+                }
+                _ => ExternalEventSeal::capture(block, reference)?,
+            },
             header: block._curr_block,
             previous_topology: block.prev_commit_topology.get().clone(),
             next_topology: block.commit_topology.get().clone(),
             execution_policy: compute_execution_policy_digest_v1(
+                &block.chain_id,
                 &block.pipeline,
                 &block.oracle,
                 &block.nexus,
@@ -527,7 +608,7 @@ impl FinalizedPublicationSurface {
 
     /// Reject any change to the original prepared journals or deferred effects.
     pub(in crate::state) fn verify(&self, block: &StateBlock<'_>) -> Result<(), String> {
-        if *self != Self::capture_against(block, Some(&self.external_events))? {
+        if *self != Self::capture_against(block, Some(&self.external_events), None)? {
             return Err("finalized execution publication surface changed".into());
         }
         Ok(())
@@ -734,6 +815,143 @@ mod tests {
     }
 
     #[test]
+    fn event_hashes_preserve_bare_leaves_and_framed_elements_across_scratch_misses() {
+        use crate::sumeragi::commitment::{event_commitment, small_event_bytes};
+        use iroha_crypto::{HashOf, MerkleTree};
+        use norito::core::{WireLayout, WireLayoutGuard};
+        let small = data_event("short");
+        let large = data_event(&"x".repeat(4096));
+        let mut bytes = [0; 2048];
+        assert_eq!(
+            small_event_bytes(&small, &mut bytes).unwrap(),
+            norito::codec::encode_adaptive(&small)
+        );
+        assert!(small_event_bytes(&large, &mut bytes).is_none());
+        let events = vec![
+            small.clone(),
+            time_event(1),
+            large,
+            small,
+            BlockEvent {
+                header: header(),
+                status: BlockStatus::Applied,
+            }
+            .into(),
+        ];
+        for n in 0..=events.len() {
+            let rows = events[..n].to_vec();
+            let expected = hash_value(&rows).unwrap();
+            let tree: MerkleTree<EventBox> = rows.iter().map(HashOf::new).collect();
+            let check = || {
+                assert_eq!(hash_value(&PublicationEvents(&rows)).unwrap(), expected);
+                let commitment = event_commitment(&rows).unwrap();
+                assert_eq!(commitment.map(|c| *c.root()), tree.root());
+            };
+            check();
+            norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), check);
+            for layout in [WireLayout::Compact, WireLayout::Dense, WireLayout::Fixed] {
+                let _guard = WireLayoutGuard::enter(layout);
+                check();
+                assert_eq!(
+                    norito::codec::encode_bare_with_layout(&PublicationEvents(&rows), layout)
+                        .unwrap(),
+                    norito::codec::encode_bare_with_layout(&rows, layout).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_publication_events_overlap_only_unmetered_immutable_work() {
+        let state = state();
+        let mut block = state.block(header());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let caller = std::thread::current().id();
+        let mut events = vec![data_event("first"); 256];
+        events[1] = time_event(7);
+        events[2] = data_event(&"large".repeat(512));
+        block.world.external_event_buf = events.clone();
+        let prepare = || {
+            let (thread, seal) = ExternalEventSeal::prepare_during(&events, Some(&pool), || {
+                std::thread::current().id()
+            });
+            assert_eq!(thread, caller, "recorder must stay on State");
+            seal
+        };
+        let surface = FinalizedPublicationSurface::capture(&block).unwrap();
+        let prepared = prepare().expect("wide data and time events");
+        assert_eq!(prepared.digest, hash_value(&events).unwrap());
+        assert_eq!(
+            event_digests_during(|| {
+                let actual =
+                    FinalizedPublicationSurface::capture_against(&block, None, Some(prepared))
+                        .unwrap();
+                assert_eq!(actual, surface);
+                actual.verify(&block).unwrap();
+            }),
+            0
+        );
+        // An equal new allocation and a reordered sequence both require a fresh traversal.
+        block.world.external_event_buf[0] = data_event("first");
+        assert_eq!(
+            event_digests_during(|| {
+                let actual =
+                    FinalizedPublicationSurface::capture_against(&block, None, prepare()).unwrap();
+                assert_eq!(actual, surface);
+            }),
+            1
+        );
+        block.world.external_event_buf = events.clone();
+        block.world.external_event_buf.swap(0, 1);
+        let changed =
+            FinalizedPublicationSurface::capture_against(&block, None, prepare()).unwrap();
+        assert_ne!(changed, surface);
+        assert_eq!(
+            changed,
+            FinalizedPublicationSurface::capture(&block).unwrap()
+        );
+        block.world.external_event_buf = events.clone();
+        let prepared = prepare();
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 24), || {
+            assert!(prepare().is_none());
+            assert_eq!(
+                event_digests_during(|| {
+                    let actual =
+                        FinalizedPublicationSurface::capture_against(&block, None, prepared)
+                            .unwrap();
+                    assert_eq!(actual, surface);
+                }),
+                1
+            );
+        });
+        assert!(
+            ExternalEventSeal::prepare_during(&events[..255], Some(&pool), || ())
+                .1
+                .is_none()
+        );
+        assert!(
+            ExternalEventSeal::prepare_during(&events, None, || ())
+                .1
+                .is_none()
+        );
+        events.push(
+            BlockEvent {
+                header: header(),
+                status: BlockStatus::Applied,
+            }
+            .into(),
+        );
+        assert!(
+            ExternalEventSeal::prepare_during(&events, Some(&pool), || ())
+                .1
+                .is_none()
+        );
+    }
+
+    #[test]
     fn external_event_digest_is_reused_only_for_the_same_retained_payloads() {
         use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
         let state = state();
@@ -804,9 +1022,12 @@ mod tests {
         )
         .unwrap();
         // A comparison capture never becomes a reference seal.
-        let comparison =
-            FinalizedPublicationSurface::capture_against(&block, Some(&surface.external_events))
-                .unwrap();
+        let comparison = FinalizedPublicationSurface::capture_against(
+            &block,
+            Some(&surface.external_events),
+            None,
+        )
+        .unwrap();
         assert!(comparison.external_events.retained.is_none());
         assert_eq!(comparison, surface);
     }

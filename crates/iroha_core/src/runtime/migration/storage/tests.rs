@@ -38,13 +38,13 @@ fn point_and_scan_capabilities_read_the_original_overlay_with_distinct_rights() 
     let mut tx = block.transaction_without_telemetry(Default::default(), 0);
     tx.tx_sequences.insert(keys[1].clone(), 20);
     let point = Source::<PointOnly, _, _> {
-        storage: &tx.tx_sequences,
+        storage: tx.tx_sequences.journal_mut(),
         access: PhantomData,
     };
     assert_eq!(point.get(&keys[1]), Some(&20));
     assert_eq!(point.get(&account(4)), None);
     let scan = Source::<ScanOnly, _, _> {
-        storage: &tx.tx_sequences,
+        storage: tx.tx_sequences.journal_mut(),
         access: PhantomData,
     };
     assert_eq!(

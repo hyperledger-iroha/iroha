@@ -365,6 +365,60 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_c10_host_without_its_service_cannot_authorize_execution() {
+        use crate::runtime::{attestation, catalog, change_set::PublishedDefinitions};
+        use crate::smartcontracts::ivm::host_profile::ensure_at_height;
+
+        let release = catalog::release_catalog().expect("release catalog");
+        let interface = ResolvedIvmProfile::interface_default();
+        let c10 = ResolvedIvmProfile::of_id(IvmProfileId::C10_ABI_V1);
+        let host = c10.definition_id();
+        let bytes = ivm::ProgramMetadata::default().encode_for_profile(c10.id(), 0);
+
+        // Model an existing World whose sole host descriptor changed before C10 registration
+        // and execution were selected. This fixture grants no authority to repeat that change.
+        let mut world = crate::state::World::new();
+        let mut selection = world.view().runtime_selection().clone();
+        let index = selection
+            .active
+            .binary_search(&interface.definition_id())
+            .expect("baseline host");
+        selection.active[index] = host;
+        selection.active.sort_unstable();
+        world
+            .runtime_definitions
+            .insert(host, release.definitions[&host].clone());
+        world.runtime_selection = mv::cell::Cell::new(selection);
+        let view = world.view();
+        view.runtime_selection()
+            .check_closure(&PublishedDefinitions(view.runtime_definitions()))
+            .expect("all selected definitions are published");
+        assert_eq!(attestation::committed_host_profiles(&view), vec![host]);
+        assert!(!catalog::ivm_c10::selected(view.runtime_selection()));
+        assert!(!activates(&view, &host, c10));
+        assert!(!is_selected(&view, c10));
+        assert_eq!(resolve_selected(&view, c10.id()), None);
+        assert_eq!(resolve_abi_hash(&view, &c10.abi()), None);
+        assert_eq!(resolve_artifact(&view, &bytes), interface);
+        assert_eq!(resolve_raw_artifact(&view, &bytes), interface);
+        assert!(ensure_at_height(&view, c10.id(), 1).is_err());
+        assert_eq!(resolve_selected(&view, interface.id()), Some(interface));
+        assert!(ensure_at_height(&view, interface.id(), 1).is_ok());
+
+        // The same header resolves to C10 only with the complete service on a separate root.
+        let enabled = crate::state::World::new();
+        crate::runtime::activate_additions_for_testing(
+            &enabled,
+            catalog::additions::IVM_C10.module,
+        )
+        .expect("activate the full C10 addition");
+        let active = enabled.view();
+        assert_eq!(resolve_artifact(&active, &bytes), c10);
+        assert_eq!(resolve_raw_artifact(&active, &bytes), interface);
+        assert!(ensure_at_height(&active, c10.id(), 1).is_ok());
+    }
+
+    #[test]
     fn artifact_resolution_follows_the_interface_the_advertised_hash_and_the_selection() {
         let baseline = crate::state::World::new();
         let selected = selected_world();

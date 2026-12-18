@@ -2756,6 +2756,7 @@ fn mk_app_state_for_tests_with_native_scope(
         sccp_history: std::sync::Mutex::new(
             iroha_core::smartcontracts::isi::sccp::read::SccpHistoryNodeCache::new(),
         ),
+        endpoint_execution: crate::EndpointExecution::for_test(),
         sccp_history_budget: iroha_core::state::AllocationBudget::new(
             usize::try_from(defaults::torii::SCCP_HISTORY_CACHE_MAX_BYTES.get())
                 .expect("default cache fits usize"),

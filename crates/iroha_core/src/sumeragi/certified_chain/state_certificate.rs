@@ -1087,6 +1087,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         let mut parent = None;
         let mut current = None;
         view.canonical_history()
+            .for_parent_service()
             .visit_executed_backwards_admitted_until(predecessor, target, before_read, |receipt| {
                 if receipt.height() == target.get() as u64 {
                     current = Some(receipt);

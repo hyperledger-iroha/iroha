@@ -532,6 +532,7 @@ fn write_log_backing_reserves_before_allocation_and_frees_before_final_credit_re
         .expect("one log allocator observer");
     LOG_PAYLOAD_BYTES.store(PAYLOAD, SeqCst);
     let mut vm = ivm::IVM::try_new_with_memory_budget(257, &budget).unwrap();
+    vm.attach_access_logs();
     // Own probe-read capacity before observing exact write-row/payload requests.
     assert!(matches!(vm.memory.load_u8(ivm::Memory::STACK_START), Ok(0)));
     let base = budget.reserved_bytes();

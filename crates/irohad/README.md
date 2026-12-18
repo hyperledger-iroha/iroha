@@ -547,10 +547,10 @@ expected_hash_file = "genesis.expected_hash"
 exit_teu = 50000000
 ```
 
-Consensus-bound settings in `nexus`, `gov`, `oracle`, `content` and `settlement`
-feed policy digests committed by the signed genesis, so a
-node keeps them exactly as `network.toml` sets them; otherwise startup fails with a
-signed genesis policy mismatch. To join a network created some other way, put its chain,
+The signed genesis binds `chain` and the consensus settings in `nexus`, `gov` and
+`oracle`, including Parliament TLE limits and the public signer-provider binding.
+Changing one locally causes a signed genesis policy mismatch at startup.
+To join a network created some other way, put its chain,
 roster, `[genesis]` and the consensus-bound sections its reference node configuration
 sets into `network.toml` (Kagami localnets set `[nexus.fusion] exit_teu`).
 Pipeline, ZK and fraud validity policies come from committed parameters or protocol
@@ -657,6 +657,10 @@ Run these with a new binary before it replaces an old one:
   `nexus_policy_digest`, `host_profiles`, `execution_policy_hash`,
   `nexus_amx_context_hash`, plus `status`). Genesis-bound values are `null`
   while the signed genesis is not available locally.
+  A ready report and the live P2P hello use the same signed genesis
+  `execution_policy_hash`. The Makoto observer derives it from that same block.
+  Regenerate observer profiles that contain a zero placeholder. Peers refuse
+  a zero or differing digest before exchanging consensus messages.
 - When this configuration derives other policy commitments than the signed
   genesis, `--check-config` fails with a signed genesis policy mismatch. With the
   network's `nexus-amx-context.v1.bin` (Kagami writes it beside
@@ -664,7 +668,7 @@ Run these with a new binary before it replaces an old one:
   each differing Nexus field with both values, such as
   `nexus.fusion.exit_teu: signed genesis 50000000, this node 6000`. The file is
   used only when its hash equals the signed commitment. A mismatch outside the
-  Nexus/AMX context comes from `gov`, `oracle`, `content`, `settlement` or the
+  Nexus/AMX context comes from `chain`, `gov`, `oracle` or the
   other `nexus` service sections.
 - `iroha3d --config <file> --check-storage` inspects a stopped node's store:
   it opens Kura in emergency-Fast mode (taking the store-root lock, so a store

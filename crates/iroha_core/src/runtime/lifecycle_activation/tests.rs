@@ -1,23 +1,45 @@
 //! Governed change-set activation and read-only provenance; fixture scheduling is not governance qualification.
 
+use std::{collections::BTreeMap, num::NonZeroU64};
+
 use super::*;
 use crate::{
     state::{StorageReadOnly, World, WorldReadOnly},
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, fixture_keys},
 };
 use iroha_data_model::runtime::lifecycle::{
-    ChangeSetRecordV1, RuntimeNoticeV1, SupportAttestationV1, committee_digest,
+    ChangeSetRecordV1, RuntimeNoticeV1, SupportAttestationV1,
 };
 
 /// Supply an approved record only through the test setup boundary. Its admission,
 /// validator signatures, activation readiness and subsequent blocks use production code.
 fn schedule(chain: &CertifiedTestChain, attest: bool) -> ChangeSetId {
+    let change = prepare_lifecycle_change_set(
+        chain.state().view().world(),
+        chain.network_id(),
+        3,
+        [0x91; 32],
+    )
+    .unwrap();
+    let (id, record) = approved_record(chain, change, &BTreeMap::new(), 0, NonZeroU64::MIN, attest);
+    chain.setup_world_at(record.approved_ms + 1, |tx| {
+        tx.world.runtime_change_sets.insert(id, record);
+    });
+    id
+}
+
+fn approved_record(
+    chain: &CertifiedTestChain,
+    change: ChangeSetV1,
+    scheduled: &BTreeMap<ChangeSetId, ChangeSetRecordV1>,
+    ms: u64,
+    support_window_blocks: NonZeroU64,
+    attest: bool,
+) -> (ChangeSetId, ChangeSetRecordV1) {
     let view = chain.state().view();
-    let change =
-        prepare_lifecycle_change_set(view.world(), chain.network_id(), 3, [0x91; 32]).unwrap();
     let notice = RuntimeNoticeV1 {
         blocks: 1,
-        ms: 0,
+        ms,
         approval_cushion_ms: 0,
     };
     let id = super::super::change_set::admit(
@@ -26,22 +48,19 @@ fn schedule(chain: &CertifiedTestChain, attest: bool) -> ChangeSetId {
         chain.height(),
         notice,
         view.world().runtime_selection(),
-        &std::collections::BTreeMap::new(),
+        scheduled,
         &super::super::change_set::PublishedDefinitions(view.world().runtime_definitions()),
     )
     .unwrap();
     drop(view);
-    let committee: Vec<_> = chain
-        .validators()
-        .iter()
-        .map(|(peer, _)| peer.public_key().clone())
-        .collect();
+    let approved_ms = chain.committed(1).block_time_ms();
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
-        proposed_ms: 0,
+        proposed_ms: approved_ms,
         approved_height: 1,
-        approved_ms: 0,
+        approved_ms,
         notice,
         attestations: Vec::new(),
     };
@@ -53,10 +72,9 @@ fn schedule(chain: &CertifiedTestChain, attest: bool) -> ChangeSetId {
                 change_set: id,
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: committee_digest(&committee).unwrap(),
                 tested_checkpoint: 1,
                 valid_from: 1,
-                valid_until: 4,
+                valid_until: record.support_window_end().unwrap(),
                 release: [0x92; 32],
                 validator: key.public_key().clone(),
             }
@@ -65,10 +83,7 @@ fn schedule(chain: &CertifiedTestChain, attest: bool) -> ChangeSetId {
             super::super::change_set::record_attestation(&mut record, signed);
         }
     }
-    chain.setup_world_at(1_001, |tx| {
-        tx.world.runtime_change_sets.insert(id, record);
-    });
-    id
+    (id, record)
 }
 
 #[test]
@@ -143,6 +158,157 @@ fn governed_lifecycle_boundary_and_fingerprint_follow_committed_activation() {
             .unwrap(),
         selected
     );
+}
+
+#[test]
+fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
+    use iroha_data_model::sumeragi_finality::consensus_configuration_fingerprint;
+
+    let start = || CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    let mut chain = start();
+    // The configured timestamp starts the genesis transactions. Notice starts
+    // at the committed block, which follows the last transaction in the batch.
+    let genesis_ms = chain.committed(1).block_time_ms();
+    let [(first_id, first), (second_id, second)] = delayed_pair(&chain);
+    assert!(
+        first_id > second_id,
+        "the scheduled order must override identity order"
+    );
+    let seed = |chain: &CertifiedTestChain| {
+        chain.setup_world_at(genesis_ms + 1, |tx| {
+            tx.world.runtime_change_sets.insert(first_id, first.clone());
+            tx.world
+                .runtime_change_sets
+                .insert(second_id, second.clone());
+        });
+    };
+    seed(&chain);
+    chain.commit_at(genesis_ms + 2, vec![]);
+    chain.commit_at(genesis_ms + 3, vec![]);
+    assert_eq!(chain.committed(3).block_time_ms(), genesis_ms + 3);
+    {
+        let view = chain.state().view();
+        assert_eq!(
+            view.world()
+                .runtime_change_sets()
+                .get(&first_id)
+                .unwrap()
+                .status,
+            ChangeSetStatusV1::Scheduled
+        );
+        assert!(!view.lifecycle_activation_policy().unwrap().active);
+    }
+    chain.commit_at(genesis_ms + 4, vec![]);
+    assert_eq!(chain.committed(4).block_time_ms(), genesis_ms + 4);
+    let expected = CommittedLifecyclePolicy {
+        selection: second.change_set.successor,
+        active: true,
+        activation: Some((first_id, NonZeroU64::new(4).unwrap())),
+    };
+    let genesis = consensus_configuration_fingerprint(chain.committed(1).block()).unwrap();
+    let fingerprint = configuration_fingerprint(genesis, &expected);
+    let check = |chain: &CertifiedTestChain| {
+        let view = chain.state().view();
+        for id in [first_id, second_id] {
+            assert_eq!(
+                view.world().runtime_change_sets().get(&id).unwrap().status,
+                ChangeSetStatusV1::Activated(4)
+            );
+        }
+        assert_eq!(view.lifecycle_activation_policy().unwrap(), expected);
+        assert_eq!(
+            view.lifecycle_consensus_config_fingerprint().unwrap(),
+            fingerprint
+        );
+    };
+    check(&chain);
+    chain.commit_at(genesis_ms + 5, vec![]);
+    let mut replay = start();
+    seed(&replay);
+    replay.replay_from(&chain).unwrap();
+    check(&replay);
+
+    // Both heights fit their own windows, but the predecessor now follows its successor.
+    // The second corruption instead puts the successor exactly at its exclusive end.
+    for (id, reason) in [
+        (first_id, "unordered committed runtime activation lineage"),
+        (
+            second_id,
+            "inconsistent committed runtime activation provenance",
+        ),
+    ] {
+        chain.setup_world_at(genesis_ms + 6, |tx| {
+            for key in [first_id, second_id] {
+                let mut record = tx.world.runtime_change_sets.get(&key).unwrap().clone();
+                record.status = ChangeSetStatusV1::Activated(if key == id { 5 } else { 4 });
+                tx.world.runtime_change_sets.insert(key, record);
+            }
+        });
+        let view = chain.state().view();
+        assert_eq!(view.lifecycle_activation_policy().unwrap_err(), reason);
+        assert!(view.lifecycle_consensus_config_fingerprint().is_err());
+    }
+}
+
+/// The lifecycle change waits for committed time at H=3. A restriction on its successor
+/// is already due when both install at h=4. Vary qualification only to reverse their IDs.
+fn delayed_pair(chain: &CertifiedTestChain) -> [(ChangeSetId, ChangeSetRecordV1); 2] {
+    use iroha_data_model::runtime::definition::RestrictionEntryV1;
+
+    let view = chain.state().view();
+    let mut first =
+        prepare_lifecycle_change_set(view.world(), chain.network_id(), 3, [1; 32]).unwrap();
+    let mut selection = first
+        .apply(
+            view.world().runtime_selection(),
+            &super::super::change_set::PublishedDefinitions(view.world().runtime_definitions()),
+        )
+        .unwrap()
+        .selection;
+    drop(view);
+    let definition = selection.bindings[0].interface;
+    selection.restrictions.push(RestrictionEntryV1 {
+        definition,
+        restriction: RestrictionKindV1::Deprecated.at(4),
+    });
+    selection.restrictions.sort_by_key(|row| row.definition);
+    let mut second = ChangeSetV1 {
+        network: chain.network_id(),
+        root: RootScopeV1::Universal,
+        predecessor: first.successor,
+        successor: selection.id().unwrap(),
+        effective_height: 4,
+        publish: Vec::new(),
+        transitions: vec![SelectionTransitionV1::Restrict {
+            definition,
+            restriction: RestrictionKindV1::Deprecated,
+        }],
+        qualification: [2; 32],
+    };
+    for seed in 1..=u8::MAX {
+        first.qualification = [seed; 32];
+        second.qualification = [!seed; 32];
+        if first.id().unwrap() > second.id().unwrap() {
+            break;
+        }
+    }
+    let first = approved_record(
+        chain,
+        first,
+        &BTreeMap::new(),
+        4,
+        NonZeroU64::new(3).unwrap(),
+        true,
+    );
+    let second = approved_record(
+        chain,
+        second,
+        &BTreeMap::from([first.clone()]),
+        0,
+        NonZeroU64::MIN,
+        true,
+    );
+    [first, second]
 }
 
 #[test]
@@ -434,6 +600,7 @@ fn child_restriction_record(world: &World, network: NetworkId) -> ChangeSetId {
     block.runtime_change_sets.insert(
         id,
         ChangeSetRecordV1 {
+            support_window_blocks: std::num::NonZeroU64::MIN,
             change_set: change,
             status: ChangeSetStatusV1::Activated(3),
             proposed_ms: 1,
@@ -539,4 +706,86 @@ fn global_custom_foundation_marker_remains_inert_but_child_authority_cannot_use_
         .unwrap();
     block.commit();
     assert!(committed_policy(&child.view(), network, 1).is_err());
+}
+
+#[test]
+fn private_swap_custom_value_never_substitutes_for_governed_provenance() {
+    use iroha_data_model::{
+        block::consensus::SumeragiRootScope,
+        parameter::{CustomParameter, Parameter},
+    };
+    let catalog = release_catalog().unwrap();
+    let recipe = catalog.private_swap_foundation().unwrap();
+    let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::new(b"ordinary global custom parameter"),
+    ));
+    for marker in [
+        recipe.parameter.clone(),
+        CustomParameter::new(
+            recipe.parameter.id().clone(),
+            iroha_primitives::json::Json::new("ordinary value"),
+        ),
+    ] {
+        let world = crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
+        let mut block = world.block();
+        block
+            .set_parameter_for_testing(Parameter::Custom(marker))
+            .unwrap();
+        block.commit();
+        assert!(!private_swap_founded(&world.view()));
+        assert_eq!(
+            committed_policy(&world.view(), network, 1)
+                .unwrap()
+                .selection,
+            catalog.baseline_id
+        );
+
+        // Exercise the same selected closure through a retained activation edge. A copied
+        // parameter, even an exact one, must never let a foreign activation pass as genesis.
+        let mut block = world.block();
+        let published = super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
+        let change = catalog
+            .activation(
+                super::super::catalog::additions::PRIVATE_SWAP.module,
+                &catalog.baseline,
+                &published,
+                network,
+                3,
+                [0x61; 32],
+            )
+            .unwrap();
+        let applied = change.apply(&catalog.baseline, &published).unwrap();
+        assert_eq!(applied.selection, recipe.selection);
+        for (id, descriptor) in applied.published {
+            block.runtime_definitions.insert(id, descriptor);
+        }
+        let id = change.id().unwrap();
+        block.runtime_change_sets.insert(
+            id,
+            ChangeSetRecordV1 {
+                change_set: change,
+                status: ChangeSetStatusV1::Activated(3),
+                proposed_ms: 1,
+                approved_height: 1,
+                approved_ms: 1,
+                notice: RuntimeNoticeV1 {
+                    blocks: 1,
+                    ms: 0,
+                    approval_cushion_ms: 0,
+                },
+                support_window_blocks: NonZeroU64::MIN,
+                attestations: Vec::new(),
+            },
+        );
+        *block.runtime_selection.get_mut() = applied.selection;
+        block.commit();
+        assert!(!private_swap_founded(&world.view()));
+        assert_eq!(
+            committed_policy(&world.view(), network, 3)
+                .unwrap()
+                .selection,
+            recipe.identity
+        );
+        assert!(committed_policy(&world.view(), network, 2).is_err());
+    }
 }

@@ -26,7 +26,7 @@ use crate::{
             PrivateSettlementVerifiedProvisionalUploadV1,
             private_settlement_empty_store_admission_bytes_for_tests_v1,
         },
-        state::{PrivateSettlementPoolGovernanceExtV1 as _, PrivateSettlementPoolStateExtV1 as _},
+        state::PrivateSettlementPoolGovernanceExtV1 as _,
     },
     query::store::LiveQueryStore,
     smartcontracts::Execute,
@@ -375,7 +375,7 @@ impl MaskChainV1 {
     }
 
     /// Provisional material for leg 0 on the pool under `policy` at `context_height`,
-    /// extending the committed head with the successor committed state derives.
+    /// anchored at the committed head, which State retains.
     fn material(
         &self,
         policy: &PrivateSettlementAuditPolicyV1,
@@ -390,7 +390,6 @@ impl MaskChainV1 {
             .get(&pool_key())
             .expect("pool frontier")
             .clone();
-        let successor = pool.successor(&outputs()).expect("successor frontier");
         let sponsor = AccountId::new(
             KeyPair::from_seed(vec![0xD5; 32], Algorithm::Ed25519)
                 .public_key()
@@ -416,10 +415,8 @@ impl MaskChainV1 {
         let mut delta = finalization_delta_v1(&manifest, 0);
         assert_eq!(delta.output_commitments, outputs());
         delta.audit_key_epoch = policy.body.key_epoch;
-        delta.old_epoch = pool.epoch();
-        delta.old_root = pool.root();
-        delta.new_epoch = successor.epoch;
-        delta.new_root = successor.root;
+        delta.anchor_epoch = pool.epoch();
+        delta.anchor_root = pool.root();
         let padding = policy.body.capsule_padding;
         let authority_digest = self.authority.digest().expect("authority digest");
         let audit_capsule = PrivateSettlementAuditCapsuleV1 {
@@ -467,10 +464,8 @@ impl MaskChainV1 {
             authority_context_height: manifest.authority_context_height,
             pool_id: delta.pool_id,
             asset_binding_commitment: delta.asset_binding_commitment,
-            old_root: delta.old_root,
-            new_root: delta.new_root,
-            old_epoch: delta.old_epoch,
-            new_epoch: delta.new_epoch,
+            anchor_root: delta.anchor_root,
+            anchor_epoch: delta.anchor_epoch,
             nullifiers: delta.nullifiers.clone(),
             output_commitments: delta.output_commitments.clone(),
             encrypted_outputs: delta.encrypted_outputs.clone(),

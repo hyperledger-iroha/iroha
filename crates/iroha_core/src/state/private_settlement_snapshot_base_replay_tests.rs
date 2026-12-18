@@ -1,5 +1,6 @@
-// A populated private-settlement governance snapshot frozen at the series base restores,
-// re-encodes byte for byte, and reproduces its governance digests and World state root.
+// A frozen settlement snapshot still reproduces its exact bytes, governance digests and
+// World root. The account commitment cutover retired its native implementation. Test
+// startup refusal separately from the historical data and current-release restore.
 //
 // `tests/fixtures/private_settlement_rotated_pool_world.json` is the canonical World
 // snapshot JSON of a default World holding one governed pool after one rotation (current
@@ -17,10 +18,9 @@
 // World layout change at that base.
 //
 // The snapshot is the full `to_json` form of the base World, so it holds every member the
-// base had, installed or not. A release addition after the base (the priced private swap
-// tables) is uninstalled under the base selection and absent from the snapshot: the test
-// reads each such member as its empty default and re-encodes the World without it, as a
-// release reads a snapshot written before the addition (`specs/live_runtime_upgrades.md`
+// base had, installed or not. The base selection predates the account controller and
+// priced private swap tables. The test reads each absent, uninstalled member as its
+// empty default and re-encodes the World without it (`specs/live_runtime_upgrades.md`
 // §5.5).
 
 const BASE_WORLD: &str =
@@ -87,9 +87,8 @@ fn frame_hex<T: norito::NoritoSerialize>(value: &T) -> String {
     hex::encode(norito::to_bytes(value).expect("canonical frame"))
 }
 
-#[test]
-fn rotated_pool_world_from_base_replays() {
-    let ivm = IVM::new(0);
+/// Keep the exact frozen World fields available for both startup and data checks.
+fn frozen_pool_fields() -> (SnapshotJsonMap<'static>, Vec<&'static str>) {
     let mut map = SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World");
     let mut added = omit_members_added_after_the_base(&mut map);
     added.sort_unstable();
@@ -97,6 +96,7 @@ fn rotated_pool_world_from_base_replays() {
     assert_eq!(
         added,
         [
+            "account_controllers",
             "priced_settlement_bundles",
             "private_swap_head_locks",
             "private_swap_pools",
@@ -104,7 +104,41 @@ fn rotated_pool_world_from_base_replays() {
         ],
         "the World members added after the base"
     );
-    let restored = parse_world(
+    (map, added)
+}
+
+#[test]
+fn rotated_pool_startup_refuses_the_retired_native_definition() {
+    // iroha.baseline at the series base. The account commitment cutover
+    // changes its identity (specs/account_id_commitment.md §9.2).
+    const BASE_NATIVE: &str = "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1";
+    let ivm = IVM::new(0);
+    let (map, _) = frozen_pool_fields();
+    let result = parse_world(
+        &iroha_allocation::AllocationBudget::new(
+            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+        ),
+        map,
+        &IvmSeed {
+            ivm: &ivm,
+            _marker: PhantomData,
+        },
+    );
+    match result {
+        Err(StateRestoreError::RuntimeUnsupported(id)) => {
+            assert_eq!(hex::encode(id.0), BASE_NATIVE)
+        }
+        Err(error) => panic!("unexpected refusal of frozen World: {error}"),
+        Ok(_) => panic!("retired native definition accepted at startup"),
+    }
+}
+
+#[test]
+fn rotated_pool_world_from_base_replays() {
+    let ivm = IVM::new(0);
+    let (map, added) = frozen_pool_fields();
+    // Only inspect the frozen projection here. Startup support is checked above.
+    let mut restored = decode_world_fields(
         &iroha_allocation::AllocationBudget::new(
             iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
         ),
@@ -114,8 +148,8 @@ fn rotated_pool_world_from_base_replays() {
             _marker: PhantomData,
         },
     )
-    .map_err(crate::state::deserialize::snapshot_format_error_for_test)
-    .expect("the base World restores");
+    .expect("decode the frozen fields");
+    assert!(restored.account_controllers.view().is_empty());
     assert_eq!(
         written_without(&restored, &added),
         BASE_WORLD,
@@ -223,5 +257,36 @@ fn rotated_pool_world_from_base_replays() {
         ),
         BASE_WORLD_ROOT,
         "the World state root of the base snapshot is unchanged"
+    );
+    drop(block);
+
+    // A newly constructed World selects this release. Exercise ordinary restore
+    // with the same three settlement tables, without importing any old selection.
+    let mut current = World::default();
+    std::mem::swap(
+        &mut current.private_settlement_governance,
+        &mut restored.private_settlement_governance,
+    );
+    std::mem::swap(
+        &mut current.private_settlement_pools,
+        &mut restored.private_settlement_pools,
+    );
+    std::mem::swap(
+        &mut current.private_settlement_roots,
+        &mut restored.private_settlement_roots,
+    );
+    {
+        let mut block = current.block();
+        let captured = crate::state::world_projection::WorldStateAccumulator::capture(&block)
+            .expect("capture current World");
+        *block.state_accumulator.get_mut() = captured;
+        block.commit();
+    }
+    let reopened = decode_world_component_for_testing(&current)
+        .expect("restore rotated pool rows under the current selection");
+    assert_eq!(
+        json::to_json(&reopened).unwrap(),
+        json::to_json(&current).unwrap(),
+        "current rotated-pool World re-encodes byte for byte"
     );
 }

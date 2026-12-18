@@ -21,10 +21,19 @@ impl Core {
         }
         match msg {
             WireMessage::ApplicationControl(message) => self.on_application_control(from, message),
-            // Rule 2: service messages are never height-filtered.
-            WireMessage::Status(status) => self.on_status(from, *status),
+            // Rule 2: service messages are never height-filtered. SR46 checks the signing
+            // key's own history in certificates before they are used.
+            WireMessage::Status(status) => {
+                if !self.status_contradicts_record(&status) {
+                    self.on_status(from, *status);
+                }
+            }
             WireMessage::SyncRequest(request) => self.serve_sync(from.clone(), &request),
-            WireMessage::SyncResponse(response) => self.on_sync_response(from, response),
+            WireMessage::SyncResponse(response) => {
+                if !self.sync_contradicts_record(&response) {
+                    self.on_sync_response(from, response);
+                }
+            }
             WireMessage::PayloadRequest(request) => {
                 self.on_block_request(from.clone(), request.height, request.block_hash);
             }
@@ -41,7 +50,11 @@ impl Core {
                     });
                 }
             }
-            round => self.on_round_message(from, round),
+            round => {
+                if !self.round_contradicts_record(&round) {
+                    self.on_round_message(from, round);
+                }
+            }
         }
     }
 

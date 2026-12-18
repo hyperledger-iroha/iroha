@@ -138,8 +138,9 @@ def install_opening_study(wallet, backend):
         write_new(target / relative, body.replace(b"use plonky2::", b"use crate::"))
 
 
-def stage(output, archive=None, *, opening_study=False, path_study=False):
-    if path_study and opening_study:
+def stage(output, archive=None, *, opening_study=False, path_study=False,
+          direct_study=False):
+    if sum((path_study, opening_study, direct_study)) > 1:
         raise ValueError("Select only one isolated study")
     manifest, lock = wallet_cargo()
     data = archive_bytes(archive)
@@ -192,6 +193,17 @@ def stage(output, archive=None, *, opening_study=False, path_study=False):
             ["git", "apply", "--no-index", "--whitespace=error", str(prover)],
             cwd=wallet, env=env, check=True, stdin=subprocess.DEVNULL,
         )
+        if direct_study:
+            # These patches target the already staged compact prover and wallet.
+            for target, name in ((backend, "direct-backend"), (wallet, "direct-wallet")):
+                body = source(overlay / (name + ".patch"))
+                subprocess.run(
+                    ["git", "apply", "--no-index", "--whitespace=error", "-"],
+                    cwd=target, env=env, check=True, input=body,
+                )
+                if any(path.is_symlink() for path in target.rglob("*")):
+                    raise ValueError("The study overlay introduced a symbolic link")
+            copy_sources(overlay / "direct", wallet / "src/recursive/direct")
         if any(path.is_symlink() for path in wallet.rglob("*")):
             raise ValueError("The prover overlay introduced a symbolic link")
         write_new(wallet / "tests/stripes.rs", stripes_test)
@@ -218,10 +230,12 @@ def main(argv=None):
                        help="Study biased FRI nonce selection in a separate, experimental prover")
     study.add_argument("--opening-study", action="store_true",
                         help="Measure an extra in-memory FRI proof, unsuitable for baseline timings")
+    study.add_argument("--direct-study", action="store_true",
+                       help="Test a separate in-memory, non-FRI terminal opening on transfers")
     args = parser.parse_args(argv)
     try:
         wallet = stage(args.new_dir, args.archive, opening_study=args.opening_study,
-                       path_study=args.path_study)
+                       path_study=args.path_study, direct_study=args.direct_study)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")

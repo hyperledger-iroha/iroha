@@ -39,6 +39,8 @@ CRYPTO = f"{CORE}/crypto.rs"
 MESSAGE = f"{CORE}/message.rs"
 PREIMAGE = f"{CORE}/preimage.rs"
 PERSIST = f"{NODE}/driver/persist.rs"
+LANE_RUNNER = f"{NODE}/lanes/runner.rs"
+LANE_STARTUP = f"{NODE}/lanes/runner/startup.rs"
 EXEC = f"{NODE}/driver/exec.rs"
 EXECUTOR = f"{NODE}/executor.rs"
 PUBLICATION = f"{NODE}/executor/publication.rs"
@@ -62,7 +64,9 @@ _BINDINGS = {
     f"{CORE}/types.rs": ("pub type ValidatorIndex = u32;", "mod control_witness;",
                          "pub use control_witness::{ControlWitness, MAX_CONTROL_WITNESS_BYTES};"),
     "crates/iroha_core/src/lib.rs": ("#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod sumeragi;",),
-    f"{NODE}/mod.rs": ("pub mod driver;", "pub mod records;", "pub mod node;", "pub mod crypto;", "pub mod executor;"),
+    f"{NODE}/mod.rs": ("pub mod driver;", "pub mod records;", "pub mod node;", "pub mod crypto;", "pub mod executor;", "pub mod lanes;"),
+    f"{NODE}/lanes/mod.rs": ("pub mod runner;", "pub mod step;"),
+    LANE_RUNNER: ("mod startup;",),
     EXECUTOR: ("pub(crate) mod publication;", "mod preparation;", "mod replay;"),
     DRIVER: ("pub mod ingress;", "pub mod barrier;", "pub mod persist;", "pub mod exec;", "mod startup;", "pub mod serve;", "mod node_gate;"),
 }
@@ -309,7 +313,22 @@ _WIRING = {
     "admissionCheck": (f"{CORE}/prepare_admission.rs", "ExecutionAdmission", "pub fn check("),
     "verifyPrepareSignature": (f"{CORE}/safety.rs", "SafetyRecord", "pub fn prepare_signature_verifies("),
     "restoreRound": (RESTART, "Core", "pub(super) fn restore_round("),
+    "laneCreation": (f"{NODE}/lanes/step.rs", None, "fn create("),
+    "spawnLanes": (LANE_RUNNER, "LaneRunner", "pub fn spawn(inputs: LaneRunnerInputs)"),
+    "laneBoot": (LANE_RUNNER, "LaneRunner", "fn new(inputs: LaneRunnerInputs) -> std::io::Result<Self>"),
+    "laneReconcile": (LANE_RUNNER, "Inner", "fn reconcile(self: &Arc<Self>)"),
+    "laneEligible": (LANE_STARTUP, "Inner", "fn startup_eligible("),
+    "prepareLane": (LANE_STARTUP, "Inner", "fn prepare_lane("),
+    "laneProvenance": (LANE_STARTUP, None, "fn may_seed_lane("),
+    "installRecords": (PERSIST, None, "pub fn install_records<R: RecordStore + ?Sized>("),
+    "installUnderLock": (PERSIST, None, "pub(in crate::sumeragi) fn install_records_with<R: RecordStore + ?Sized>("),
+    "reconcileStore": (PERSIST, None, "pub fn reconcile_store_id<R: RecordStore + ?Sized>("),
     "startNode": (f"{NODE}/node.rs", "Prepared", "pub fn start<N: Net + 'static>(self,"),
+    "guardSigningKey": (f"{NODE}/node.rs", None, "pub(in crate::sumeragi) fn guard_signing_key("),
+    "bindSigningKey": (NODE_GATE, "NodeGate", "pub(in crate::sumeragi) fn bind_signing_key("),
+    "keyContradicted": (NODE_GATE, "NodeGate", "pub(super) fn contradicted("),
+    "commitContradiction": (NODE_GATE, "NodeGate", "pub(super) fn commit_contradiction("),
+    "closeNodeGate": (NODE_GATE, "NodeGate", "pub(crate) fn close("),
     "driverNew": (DRIVER, _BACKEND_IMPL.format(owner="Driver"), "pub fn new("),
     "driverSpawn": (DRIVER, _BACKEND_IMPL.format(owner="Driver"), "pub fn spawn("),
     "spawn": (STARTUP, None, "pub fn spawn<N, R, B, K, C, E>("),
@@ -336,6 +355,9 @@ _WIRING = {
     "openWithFaults": (RECORDS, "FileRecordStore", "pub fn open_with_faults("),
     "instanceDir": (RECORDS, "FileRecordStore", "pub fn instance_dir("),
     "recordName": (RECORDS, "FileRecordStore", "pub fn record_name("),
+    "contradictionPath": (RECORDS, "FileRecordStore", "fn contradiction_path("),
+    "markContradiction": (RECORDS, "FileRecordStore", "pub(in crate::sumeragi) fn mark_contradiction("),
+    "checkSigningKey": (RECORDS, "FileRecordStore", "pub(in crate::sumeragi) fn check_signing_key("),
     "durableDir": (RECORDS, "FileRecordStore", "fn durable_dir("),
     "createDir": (RECORDS, None, "pub fn create_dir_durable("),
     "atomicWrite": (RECORDS, None, "pub fn write_atomic("),
@@ -348,6 +370,8 @@ _WIRING = {
 # These are the reviewed lint/derive attributes directly on the selected item.
 # A cfg on the item, its impl, or the file module path changes its ownership check.
 _ATTRIBUTES = {
+    "installRecords": "#[allow(clippy::too_many_arguments)]",
+    "installUnderLock": "#[allow(clippy::too_many_arguments)]",
     "restartReplayRange": '#[expect(clippy::result_large_err, reason = "Retain the original typed local refusal.")]',
     "restartBlank": "#[allow(clippy::too_many_lines)]",
     "headerHashChunks": "#[must_use]",
@@ -400,7 +424,7 @@ _ARMS = {
     "completeFailure": ("complete", "Err(write) => {"),
 }
 
-for key in ("restartReplayWorker", "restartReplayRetire", "executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
+for key in ("guardSigningKey", "restartReplayWorker", "restartReplayRetire", "executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
             "executorOperations", "executorAdmission", "executorWorkerCommit", "executorCommitWith", "executorCommitInner",
             "executorFinish", "executorPrepareInner"):
     _ATTRIBUTES[key] = _ATTRIBUTES["applyRecoveryRefusal"]
@@ -425,7 +449,14 @@ def _item(text, code, key, path, owner, declaration):
     attr = _ATTRIBUTES.get(key, "")
     # read_body expects the first body brace after the supplied *prefix*.
     prefix = declaration.removesuffix("{").rstrip()
-    if key in {"lanePop", "wireLimits", "wireEncode", "noticeEpochFollows", "noticeConfigFollows", "blockHeaderHash", "qcDigestEntry"}:
+    if path == kura_append.VALID:
+        # The builder and ValidBlock both implement try_sign. Require the
+        # unconditional valid module and the method in its declared impl.
+        module = read_body(text, code, "pub(crate) mod valid", None, path)
+        masked = _source_code(module)
+        start = masked.index("{") + 1
+        item = read_body(module[start:-1], masked[start:-1], _source_code(f"{attr} {prefix}"), owner, path)
+    elif key in {"lanePop", "wireLimits", "wireEncode", "noticeEpochFollows", "noticeConfigFollows", "blockHeaderHash", "qcDigestEntry"}:
         # The file has another method of the same name and signature. Require the
         # single unconditional owner first, then the single method inside that impl.
         impl = read_body(text, code, f"impl {owner}", None, path)

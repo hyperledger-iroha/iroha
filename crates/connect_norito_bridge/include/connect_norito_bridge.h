@@ -427,6 +427,22 @@ int32_t connect_norito_private_settlement_committee_proof_response_verify_v1(
     const uint8_t* requested_payload_digest,
     unsigned long requested_payload_digest_len);
 
+// Verify a retained proof against its exact POST request, network and leg digest.
+// Request JSON is bounded to 12 MiB, response JSON to 32 MiB. Returns 0 or -507.
+int32_t connect_norito_private_settlement_retained_proof_response_verify_v1(
+    const uint8_t* response_json, unsigned long response_json_len,
+    const uint8_t* request_json, unsigned long request_json_len,
+    const uint8_t* expected_network_id, unsigned long expected_network_id_len,
+    const uint8_t* requested_payload_digest, unsigned long requested_payload_digest_len);
+
+// Verify a retained capsule against its exact POST request, network and leg digest.
+// Request JSON is bounded to 12 MiB, response JSON to 32 MiB. Returns 0 or -507.
+int32_t connect_norito_private_settlement_retained_capsule_response_verify_v1(
+    const uint8_t* response_json, unsigned long response_json_len,
+    const uint8_t* request_json, unsigned long request_json_len,
+    const uint8_t* expected_network_id, unsigned long expected_network_id_len,
+    const uint8_t* requested_payload_digest, unsigned long requested_payload_digest_len);
+
 // Verifies one exact policy-bearing auditor capsule POST request and its
 // response, including responder attestation, governed auditor signing-key
 // membership, request-policy equality, and consensus/auditor key separation.

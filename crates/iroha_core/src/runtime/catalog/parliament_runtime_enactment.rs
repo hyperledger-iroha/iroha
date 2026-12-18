@@ -246,8 +246,8 @@ pub(crate) mod tests {
         (catalog, id)
     }
 
-    /// Taira's selection after its certified Time and Ironwood activation over the SoraFS
-    /// repair, and every definition such a chain has published.
+    /// Compose the candidate's Time and Ironwood activation over a synthetic
+    /// SoraFS repair, retaining all published definitions.
     fn taira_like(
         catalog: &ReleaseCatalog,
     ) -> (
@@ -281,69 +281,58 @@ pub(crate) mod tests {
         (applied.selection, published)
     }
 
-    /// Replay the keyed and scoped transitions using the compiled catalog and its
-    /// publication history. A catalog projection cannot certify a deployed selection.
-    pub(crate) fn compiled_scoped(
+    /// Replay the candidate's keyed and scoped transitions with its published definitions.
+    /// A compiled catalog cannot authorize a deployed selection.
+    pub(crate) fn candidate_scoped(
         catalog: &ReleaseCatalog,
     ) -> (
         RootSelectionV1,
         RootSelectionV1,
         BTreeMap<DefinitionId, DefinitionDescriptorV1>,
     ) {
-        use crate::runtime::{keyed_state::next_change_set, state_scope_permission};
-        let (activated, mut published) = taira_like(catalog);
-        let adoption =
-            next_change_set(network(), &catalog.baseline, &published, 3, [1; 32]).unwrap();
-        let [SelectionTransitionV1::SetKernel(kernel)] = adoption.transitions.as_slice() else {
-            panic!("expected R's kernel")
-        };
-        let mut predecessor = activated;
-        predecessor.kernel = *kernel;
-        for descriptor in adoption.publish {
-            published.insert(descriptor.id().unwrap(), descriptor);
+        use crate::runtime::{keyed_state, state_scope_permission};
+        let (mut keyed, mut published) = taira_like(catalog);
+        for height in [101, 102] {
+            let applied =
+                keyed_state::next_change_set(network(), &keyed, &published, height, [1; 32])
+                    .unwrap()
+                    .apply(&keyed, &published)
+                    .unwrap();
+            published.extend(applied.published);
+            keyed = applied.selection;
         }
-        let keyed = next_change_set(network(), &predecessor, &published, 4, [1; 32])
-            .unwrap()
-            .apply(&predecessor, &published)
-            .unwrap();
-        published.extend(keyed.published);
-        keyed.selection.check_closure(&published).unwrap();
-        assert!(crate::runtime::keyed_state::selected(&keyed.selection));
-        assert!(!state_scope_permission::selected(&keyed.selection));
+        keyed.check_closure(&published).unwrap();
+        assert!(keyed_state::selected(&keyed));
+        assert!(!state_scope_permission::selected(&keyed));
         let scoped =
-            state_scope_permission::activation(&keyed.selection, &published, network(), 5, [1; 32])
+            state_scope_permission::activation(&keyed, &published, network(), 103, [1; 32])
                 .unwrap()
-                .apply(&keyed.selection, &published)
+                .apply(&keyed, &published)
                 .unwrap();
         published.extend(scoped.published);
         scoped.selection.check_closure(&published).unwrap();
         assert!(catalog.unsupported(&scoped.selection).is_none());
-        let mut expected = keyed.selection.clone();
+        let mut expected = keyed.clone();
         expected
             .active
             .push(iroha_data_model::runtime::taira_read_scope::SCOPED_PERMISSION);
         expected.active.sort_unstable();
         assert_eq!(scoped.selection, expected);
-        (keyed.selection, scoped.selection, published)
+        (keyed, scoped.selection, published)
     }
 
-    /// Verify both historical certificate identities independently of SDK generation.
-    pub(crate) fn taira_scoped(
-        catalog: &ReleaseCatalog,
-    ) -> (
-        RootSelectionV1,
-        BTreeMap<DefinitionId, DefinitionDescriptorV1>,
-    ) {
-        let (keyed, scoped, published) = compiled_scoped(catalog);
-        assert_eq!(
-            keyed.id().unwrap(),
-            iroha_data_model::runtime::taira_read_scope::KEYED_PREDECESSOR
-        );
-        assert_eq!(
-            scoped.id().unwrap(),
-            iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
-        );
-        (scoped, published)
+    #[test]
+    fn candidate_selections_are_distinct_from_the_certified_taira_pair() {
+        use crate::runtime::catalog::tests::{CANDIDATE_KEYED, CANDIDATE_SCOPED};
+        use iroha_data_model::runtime::taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR};
+
+        let (keyed, scoped, _) = candidate_scoped(release_catalog().unwrap());
+        let keyed_id = keyed.id().unwrap();
+        let scoped_id = scoped.id().unwrap();
+        assert_eq!(keyed_id.to_string(), CANDIDATE_KEYED);
+        assert_eq!(scoped_id.to_string(), CANDIDATE_SCOPED);
+        assert_ne!(keyed_id, KEYED_PREDECESSOR);
+        assert_ne!(scoped_id, SCOPED_SUCCESSOR);
     }
 
     fn timed_ovn_interfaces(selection: &RootSelectionV1) -> Vec<DefinitionId> {
@@ -617,11 +606,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn parliament_registration_preserves_historical_foundation_and_taira_owners() {
+    fn parliament_registration_preserves_the_candidate_foundation_and_scoped_owners() {
         let catalog = release_catalog().expect("release catalog");
-        let (scoped, _) = taira_scoped(catalog);
-        // Independent pre-bootstrap pins from the frozen foundation catalog and the
-        // Python verifier's Time/Ironwood pair (both in 5574f0e0bc).
+        let (_, scoped, _) = candidate_scoped(catalog);
+        // Baseline selection and implementation from runtime_baseline_catalog.json.
+        // The merged lifecycle verifier independently checks the second owner.
         assert_eq!(
             hex::encode(catalog.baseline.id().unwrap().0),
             "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
@@ -629,17 +618,17 @@ pub(crate) mod tests {
         for (selection, pinned) in [
             (
                 &catalog.baseline,
-                "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1",
+                "0626be0b2c5b186b2a58d7ec114efb88c4882fa00659a0b7d472ca31fc633e37",
             ),
             (
                 &scoped,
-                "f861394da1e3999ba3efe89ed1ec226a1b2cf97ce713434872de3e16c079fac5",
+                "195ebc2c41c7fa9f9bf38d4e7c9bad8a39ac3e6f435e35ea0e16ea5885cf22f7",
             ),
         ] {
             let owner = selection
                 .bindings
                 .first()
-                .expect("historical bindings")
+                .expect("candidate bindings")
                 .implementation;
             assert_eq!(hex::encode(owner.0), pinned);
             assert!(
@@ -653,9 +642,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn taira_s_scoped_keyed_selection_activates_the_family_then_still_drafts_spartan() {
+    fn the_candidate_scoped_keyed_selection_activates_the_family_then_still_drafts_spartan() {
         let catalog = release_catalog().expect("release catalog");
-        let (previous, published) = taira_scoped(catalog);
+        let (_, previous, published) = candidate_scoped(catalog);
         assert!(crate::runtime::keyed_state::selected(&previous));
         let (successor, definitions) = activate_family(catalog, &previous, &published, 300);
         assert!(crate::runtime::keyed_state::selected(&successor));
@@ -679,9 +668,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn node_draft_uses_definitions_published_but_inactive_at_the_taira_cut() {
+    fn node_draft_uses_definitions_published_but_inactive_at_the_scoped_cut() {
         let catalog = release_catalog().unwrap();
-        let (previous, published) = taira_scoped(catalog);
+        let (_, previous, published) = candidate_scoped(catalog);
         let mut world = World::new();
         world.runtime_selection = mv::cell::Cell::new(previous);
         for (id, definition) in published {

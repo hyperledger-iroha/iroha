@@ -13,7 +13,7 @@ use iroha_data_model::{
         definition::{DefinitionKind, RestrictionEntryV1, RestrictionV1},
         lifecycle::{
             ChangeSetRecordV1, ChangeSetStatusV1, RestrictionKindV1, RuntimeNoticeV1,
-            SupportAttestationV1, committee_digest,
+            SupportAttestationV1,
         },
     },
 };
@@ -55,8 +55,8 @@ fn committee() -> Vec<PublicKey> {
 
 /// Record `change` as scheduled and attested by every validator.
 fn schedule(world: &World, change: &ChangeSetV1) {
-    let committee = committee();
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -76,7 +76,6 @@ fn schedule(world: &World, change: &ChangeSetV1) {
             change_set: change.id().unwrap(),
             predecessor: change.predecessor,
             successor: change.successor,
-            committee: committee_digest(&committee).unwrap(),
             tested_checkpoint: 1,
             valid_from: 0,
             valid_until: u64::MAX,

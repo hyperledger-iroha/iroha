@@ -11,12 +11,12 @@ use super::{
     map_transparent_error_v1,
 };
 use crate::privacy_engines::{
-    aggregate_stark::batch_invert_fp4_nonzero_v1,
+    aggregate_stark::{batch_invert_fp4_nonzero_v1, map_verification_batch_v1},
     transparent_stark::{
-        GOLDILOCKS_GENERATOR_V1, goldilocks_batch_invert_v1, goldilocks_primitive_root_v1,
+        GOLDILOCKS_GENERATOR_V1, GoldilocksFp4DotV1, goldilocks_batch_invert_v1,
+        goldilocks_primitive_root_v1,
     },
 };
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 /// At most four native cosets retain weight tables and inversion scratch at once.
@@ -67,7 +67,37 @@ fn base_dot(terms: impl Iterator<Item = (F, F)>, small_sum: bool) -> F {
     if small_sum {
         F::reduce(terms.map(|(a, b)| u128::from(a.0) * u128::from(b.0)).sum())
     } else {
-        terms.fold(F::ZERO, |sum, (a, b)| sum.add(a.mul(b)))
+        // Separate 64-bit limbs before summing. There are at most 2^32
+        // terms (Goldilocks two-adicity), so each sum fits in 96 bits.
+        let (mut low, mut high) = (0_u128, 0_u128);
+        for (a, b) in terms {
+            let product = u128::from(a.0) * u128::from(b.0);
+            low += product & u128::from(u64::MAX);
+            high += product >> 64;
+        }
+        // 2^64 = 2^32 - 1 in this field. Reduce high first so the final
+        // addition fits even for the largest valid domain.
+        F::reduce(low + u128::from(F::reduce(high).0) * u128::from(u32::MAX))
+    }
+}
+
+/// Subtract a public constant before interpolating. The first entry alone
+/// is a poor baseline for boundary selectors and round schedules: an initial
+/// one followed by zeros would turn into a dense column of p-1 deltas.
+/// Preserve an already sparse representation, otherwise choose the minimum
+/// so small public words remain small without wrapping around the modulus.
+fn column_offset(column: &[F]) -> F {
+    let first = column[0];
+    if first == F::ZERO
+        || column.iter().filter(|&&v| v == first).count() >= column.len() - column.len() / 4
+    {
+        first
+    } else {
+        F(column
+            .iter()
+            .map(|value| value.0)
+            .min()
+            .expect("nonempty native domain"))
     }
 }
 
@@ -102,7 +132,7 @@ impl Oracle {
             .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
         let mut fingerprints = BTreeMap::<u64, Vec<usize>>::new();
         for mut column in columns {
-            let offset = column[0];
+            let offset = column_offset(&column);
             let mut nonzero = 0;
             let mut delta_sum = 0_u128;
             let mut fingerprint = 0xcbf2_9ce4_8422_2325_u64;
@@ -211,11 +241,13 @@ impl Oracle {
                     deltas,
                     small_sum,
                 } => {
-                    let terms = deltas
-                        .iter()
-                        .copied()
-                        .zip(suffix.iter().chain(prefix).copied());
-                    offset.add(base_dot(terms, *small_sum))
+                    // Two contiguous dot products avoid a wrap check at
+                    // each word and expose both lengths to the compiler.
+                    let (first, last) = deltas.split_at(suffix.len());
+                    let dot = |a: &[F], b: &[F]| {
+                        base_dot(a.iter().copied().zip(b.iter().copied()), *small_sum)
+                    };
+                    offset.add(dot(first, suffix)).add(dot(last, prefix))
                 }
                 Column::Sparse {
                     offset,
@@ -267,25 +299,18 @@ impl Oracle {
             result.push(match column {
                 Column::Constant(value) => E::from_base(*value),
                 Column::Shift { source, offset } => result[*source].add(E::from_base(*offset)),
-                Column::Dense { offset, deltas, .. } => deltas
-                    .iter()
-                    .zip(&weights)
-                    .fold(E::ZERO, |sum, (delta, weight)| {
-                        if *delta == F::ZERO {
-                            sum
-                        } else {
-                            sum.add(weight.mul_base(*delta))
-                        }
-                    })
-                    .mul(factor)
-                    .add(E::from_base(*offset)),
-                Column::Sparse { offset, deltas, .. } => deltas
-                    .iter()
-                    .fold(E::ZERO, |sum, (index, delta)| {
-                        sum.add(weights[*index].mul_base(*delta))
-                    })
-                    .mul(factor)
-                    .add(E::from_base(*offset)),
+                Column::Dense { offset, deltas, .. } => {
+                    let mut dot = GoldilocksFp4DotV1::default();
+                    dot.add_products(&weights, deltas);
+                    dot.finish().mul(factor).add(E::from_base(*offset))
+                }
+                Column::Sparse { offset, deltas, .. } => {
+                    let mut dot = GoldilocksFp4DotV1::default();
+                    for &(index, delta) in deltas {
+                        dot.add_product(weights[index], delta);
+                    }
+                    dot.finish().mul(factor).add(E::from_base(*offset))
+                }
             });
         }
         Ok(result)
@@ -309,17 +334,15 @@ impl Oracle {
         let cosets = cosets.into_iter().collect::<Vec<_>>();
         let mut rows = BTreeMap::new();
         for batch in cosets.chunks(COSET_BATCH) {
-            let results = batch
-                .par_iter()
-                .map(|(residue, indices)| {
-                    let x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(*residue as u128));
-                    let weights = self.base_weights(x)?;
-                    indices
-                        .par_iter()
-                        .map(|&index| Ok((index, self.base_row(&weights, index / stride)?)))
-                        .collect::<Result<Vec<_>, ProofManagedNoteStarkErrorV1>>()
+            let results = map_verification_batch_v1(batch, |_, (residue, indices)| {
+                let x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(*residue as u128));
+                let weights = self.base_weights(x)?;
+                map_verification_batch_v1(indices, |_, &index| {
+                    Ok((index, self.base_row(&weights, index / stride)?))
                 })
-                .collect::<Vec<_>>();
+                .into_iter()
+                .collect::<Result<Vec<_>, ProofManagedNoteStarkErrorV1>>()
+            });
             for result in results {
                 rows.extend(result?);
             }
@@ -383,6 +406,46 @@ pub(super) fn query_rows_and_deep_point_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_row_selectors_remain_sparse_and_shifted_copies_share_storage() {
+        let mut first = vec![F::ZERO; 32];
+        first[0] = F::ONE;
+        let shifted = first.iter().map(|v| v.add(F(37))).collect::<Vec<_>>();
+        let mut last = vec![F(11); 32];
+        // One negative difference still fits in one word. Two canonical
+        // representatives of -8 exceed the small-sum bound together.
+        last[30..].fill(F(3));
+        assert_eq!(column_offset(&first), F::ZERO);
+        assert_eq!(column_offset(&shifted), F(37));
+        assert_eq!(column_offset(&last), F(11));
+        let oracle = Oracle::new(vec![first, shifted, last], 5).unwrap();
+        assert!(
+            matches!(&oracle.columns[0], Column::Sparse { deltas, small_sum: true, .. } if deltas.len() == 1)
+        );
+        assert!(matches!(
+            oracle.columns[1],
+            Column::Shift {
+                source: 0,
+                offset: F(37)
+            }
+        ));
+        assert!(
+            matches!(&oracle.columns[2], Column::Sparse { deltas, small_sum: false, .. } if deltas.len() == 2)
+        );
+    }
+
+    #[test]
+    fn deferred_dot_reduction_matches_field_arithmetic_for_wide_inputs() {
+        use crate::privacy_engines::transparent_stark::GOLDILOCKS_MODULUS_V1 as P;
+        for len in [0, 1, 2, 17, 136, 16384] {
+            let terms = (0..len).map(|i| (F(P - 1 - i), F(P - 1 - i * 17)));
+            let expected = terms.clone().fold(F::ZERO, |s, (a, b)| s.add(a.mul(b)));
+            assert_eq!(base_dot(terms, false), expected);
+            let small = (0..len).map(|i| (F(i), F(P - 1 - i)));
+            assert_eq!(base_dot(small.clone(), true), base_dot(small, false));
+        }
+    }
 
     #[test]
     fn selected_queries_equal_full_native_ifft_lde_for_every_column_shape() {

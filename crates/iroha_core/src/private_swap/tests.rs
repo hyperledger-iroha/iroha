@@ -110,6 +110,14 @@ impl PrivateSwapLedgerReadV1 for TestLedgerV1 {
         self.notes.roots.contains_key(key)
     }
 
+    fn note_pool_output_rows(&self, key: &PrivateSettlementPoolKeyV1, limit: usize) -> usize {
+        self.notes
+            .staged_locks
+            .range(crate::private_settlement::global_state::pool_output_lock_range_v1(*key))
+            .take(limit)
+            .count()
+    }
+
     fn nullifier_exists(&self, key: &PrivateSettlementNullifierKeyV1) -> bool {
         self.notes.nullifiers.contains_key(key)
     }
@@ -885,13 +893,8 @@ impl PricedCoreFixtureV1 {
                 delta.encrypted_outputs[0].commitment = slot.commitment;
             }
             let pool = &ledger.notes.pools[&side.key()];
-            delta.old_epoch = pool.epoch();
-            delta.old_root = pool.root();
-            let successor = pool
-                .successor(&delta.output_commitments)
-                .expect("fixture successor frontier");
-            delta.new_epoch = successor.epoch;
-            delta.new_root = successor.root;
+            delta.anchor_epoch = pool.epoch();
+            delta.anchor_root = pool.root();
             delta
         });
         let leg_commitments = [0_usize, 1].map(|index| {
@@ -1122,7 +1125,7 @@ fn a_world_with_a_predecessor_keeps_both_cuts_of_every_table() {
             .is_none()
     );
     assert_eq!(world.private_swap_transitions.view().iter().count(), 1);
-    // Predecessor cut: registered with its eighteen locks and its owner count.
+    // The predecessor cut retains the registration's sixteen resource locks and owner count.
     assert!(matches!(
         world
             .priced_settlement_bundles
@@ -1855,30 +1858,18 @@ fn lp_update_and_registration_exclude_each_other() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_lock_set_is_two_heads_four_nullifiers_six_outputs_and_six_recipients() {
+fn the_lock_set_is_four_nullifiers_six_outputs_and_six_recipients() {
     let fixture = priced_fixture();
     let barrier = fixture.barrier(&fixture.ledger, &fixture.market, &BarrierSpecV1::new(1));
     let records = priced_staged_lock_records_v1(&barrier).expect("lock rows");
     assert_eq!(records.len(), PRICED_SETTLEMENT_RESOURCE_LOCKS_V1);
+    // No row locks a note pool's head: completion appends to whatever head is current.
     let mut kinds = [0_usize; 4];
     for (key, record) in &records {
         let leg = match key {
             PrivateSettlementStagedLockKeyV1::Bundle(_) => panic!("a priced bundle has no row"),
             PrivateSettlementStagedLockKeyV1::AccountLock(_) => {
                 panic!("a priced bundle pins no funding lock")
-            }
-            PrivateSettlementStagedLockKeyV1::PoolHead { pool, epoch, root } => {
-                kinds[0] += 1;
-                barrier
-                    .deltas
-                    .iter()
-                    .position(|delta| {
-                        delta.route == pool.route
-                            && delta.pool_id == pool.pool_id
-                            && delta.old_epoch == *epoch
-                            && delta.old_root == *root
-                    })
-                    .expect("head belongs to a leg")
             }
             PrivateSettlementStagedLockKeyV1::Nullifier(key) => {
                 kinds[1] += 1;
@@ -1922,7 +1913,7 @@ fn the_lock_set_is_two_heads_four_nullifiers_six_outputs_and_six_recipients() {
             }
         );
     }
-    assert_eq!(kinds, [2, 4, 6, 6]);
+    assert_eq!(kinds, [0, 4, 6, 6]);
 
     // Two legs that would lock the same recipient are refused.
     let mut colliding = barrier.clone();
@@ -2349,16 +2340,16 @@ fn both_recording_orders_complete_in_one_step_and_the_first_record_moves_nothing
         };
         assert_eq!(receipt.successor, successor);
 
-        // Both note frontiers advanced to the independently derived successors.
+        // Both note frontiers advanced by appending each leg's outputs to its head.
         for (index, delta) in barrier.deltas.iter().enumerate() {
             let side = &market.sides[index];
             let key = side.key();
-            assert_eq!(ledger.note_head(side), (delta.new_epoch, delta.new_root));
             let previous = &registered.notes.pools[&key];
             let derived = previous
                 .successor(&delta.output_commitments)
                 .expect("derived successor");
             assert_eq!((derived.epoch, derived.root), ledger.note_head(side));
+            assert_eq!(derived.epoch, delta.anchor_epoch + 1);
             let reference = PrivateSettlementFinalizationReferenceV1 {
                 bundle_id: bundle_id.0,
                 receipt_digest,
@@ -2368,8 +2359,8 @@ fn both_recording_orders_complete_in_one_step_and_the_first_record_moves_nothing
             assert_eq!(
                 ledger.notes.roots.get(&PrivateSettlementRootKeyV1 {
                     pool: key,
-                    epoch: delta.new_epoch,
-                    root: delta.new_root,
+                    epoch: derived.epoch,
+                    root: derived.root,
                 }),
                 Some(&PrivateSettlementRootProvenanceV1::Settlement(reference))
             );
@@ -2695,8 +2686,9 @@ fn of_two_bundles_on_one_head_only_one_can_ever_register() {
         .validate(&fixture.network_id)
         .expect("second registered");
 
-    // Two swap pools over the same note pools: the note-pool head lock
-    // excludes the second bundle even though its swap pool is free.
+    // Two swap pools over the same note pools: no row locks a note-pool head,
+    // so bundles on both register at the same anchors and complete in either
+    // order, each appending to the note heads the other left.
     let mut ledger = fixture.ledger.clone();
     let mut twin = market.clone();
     twin.creation_nonce = [0x36; 32];
@@ -2713,9 +2705,44 @@ fn of_two_bundles_on_one_head_only_one_can_ever_register() {
     ledger.apply_pool_registration(plan);
     let on_twin = fixture.barrier(&ledger, &twin, &BarrierSpecV1::new(3));
     assert_eq!(ledger.register(&fixture, (10, 0), &first), Ok(true));
-    assert_eq!(
-        ledger.register(&fixture, (10, 1), &on_twin),
-        Err(PrivateSwapLedgerErrorV1::Conflict)
+    assert_eq!(ledger.register(&fixture, (10, 1), &on_twin), Ok(true));
+    ledger
+        .validate(&fixture.network_id)
+        .expect("both registered on shared note pools");
+    let registered = ledger.clone();
+    let mut heads = Vec::new();
+    for order in [[&on_twin, &first], [&first, &on_twin]] {
+        let mut ledger = registered.clone();
+        for (offset, barrier) in order.into_iter().enumerate() {
+            let index = u32::try_from(2 * offset).expect("index");
+            assert_eq!(
+                ledger.record(
+                    &fixture,
+                    (11, index),
+                    &fixture.commit(barrier, 0, [0, 1, 2])
+                ),
+                Ok(false)
+            );
+            assert_eq!(
+                ledger.record(
+                    &fixture,
+                    (11, index + 1),
+                    &fixture.commit(barrier, 1, [0, 1, 2])
+                ),
+                Ok(true)
+            );
+        }
+        assert!(ledger.notes.staged_locks.is_empty());
+        ledger
+            .validate(&fixture.network_id)
+            .expect("both completed on shared note pools");
+        let side = &market.sides[0];
+        assert_eq!(ledger.note_head(side).0, registered.note_head(side).0 + 2);
+        heads.push(ledger.note_head(side));
+    }
+    assert_ne!(
+        heads[0], heads[1],
+        "completion order decides the appended root"
     );
 }
 
@@ -2739,7 +2766,7 @@ fn note_pool_governance_rotates_only_after_the_registration_ends() {
         replacement
     };
 
-    // The registration's note-pool head lock excludes a policy rotation, so
+    // The registration's reserved note outputs exclude a policy rotation, so
     // a rotation can never precede the completion of a live registration.
     let held = ledger.clone();
     assert_eq!(
@@ -2748,7 +2775,7 @@ fn note_pool_governance_rotates_only_after_the_registration_ends() {
     );
     assert!(ledger == held);
 
-    // Completion releases the lock, but a rotation of the pool later in the
+    // Completion releases the output rows, but a rotation of the pool later in the
     // completing block is refused, as after an ordinary receipt at that height.
     assert_eq!(
         ledger.record(&fixture, (12, 0), &fixture.commit(&barrier, 0, [0, 1, 2])),
@@ -3023,7 +3050,7 @@ fn release_removes_exactly_one_owners_locks() {
     let living = fixture.barrier(&ledger, &fixture.other_market, &BarrierSpecV1::new(2));
     assert_eq!(ledger.register(&fixture, (10, 0), &expiring), Ok(true));
     assert_eq!(ledger.register(&fixture, (10, 1), &living), Ok(true));
-    assert_eq!(ledger.notes.staged_locks.len(), 36);
+    assert_eq!(ledger.notes.staged_locks.len(), 32);
     assert_eq!(ledger.head_locks.len(), 2);
     ledger
         .validate(&fixture.network_id)
@@ -3039,7 +3066,7 @@ fn release_removes_exactly_one_owners_locks() {
     let living_rows = priced_staged_lock_records_v1(&living).expect("lock rows");
     assert_eq!(ledger.notes.staged_locks, living_rows);
     assert_eq!(priced_lock_rows(&ledger, &expiring), 0);
-    assert_eq!(priced_lock_rows(&ledger, &living), 18);
+    assert_eq!(priced_lock_rows(&ledger, &living), 16);
     assert_eq!(
         ledger.head_locks.keys().copied().collect::<Vec<_>>(),
         vec![fixture.other_market.config.pool_id]
@@ -3081,7 +3108,7 @@ fn ordinary_abort(
 }
 
 #[test]
-fn ordinary_and_priced_bundles_exclude_each_other_on_a_note_pool_head() {
+fn ordinary_and_priced_bundles_on_one_note_pool_register_together_and_append_in_order() {
     let fixture = priced_fixture();
     let market = &fixture.market;
     let ordinary = &fixture.ordinary_receipt;
@@ -3090,45 +3117,97 @@ fn ordinary_and_priced_bundles_exclude_each_other_on_a_note_pool_head() {
     let priced_id = priced.manifest.intent.bundle_id;
     assert_ne!(priced_id.0, ordinary.manifest.bundle_id);
 
-    // Ordinary first: the priced bundle finds the note-pool heads locked.
-    let mut ledger = fixture.ledger.clone();
+    // Neither family locks a note-pool head: both register at the same anchors.
+    let mut registered = fixture.ledger.clone();
     assert_eq!(
-        ledger
+        registered
             .notes
             .register_prepare(&ordinary_barrier, CONTEXT_HEIGHT),
         Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
     );
-    assert_eq!(
-        ledger.register(&fixture, (10, 0), &priced),
-        Err(PrivateSwapLedgerErrorV1::Conflict)
-    );
-    ledger
+    assert_eq!(registered.register(&fixture, (10, 0), &priced), Ok(true));
+    registered
         .validate(&fixture.network_id)
-        .expect("ordinary registered");
-    // After the ordinary settlement finalizes, the priced parents are stale.
+        .expect("both registered");
+
+    // Ordinary first: the priced legs append to the heads it left.
+    let mut ordinary_first = registered.clone();
     assert_eq!(
-        ledger.notes.apply_receipt(ordinary.clone(), 20),
+        ordinary_first.notes.apply_receipt(ordinary.clone(), 20),
         Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
     );
-    assert_eq!(
-        ledger.register(&fixture, (21, 0), &priced),
-        Err(PrivateSwapLedgerErrorV1::NotePool)
-    );
-    ledger
+    ordinary_first
         .validate(&fixture.network_id)
-        .expect("ordinary finalized");
+        .expect("ordinary finalized, priced live");
+    assert_eq!(
+        ordinary_first.record(&fixture, (20, 3), &fixture.commit(&priced, 0, [0, 1, 2])),
+        Ok(false)
+    );
+    assert_eq!(
+        ordinary_first.record(&fixture, (20, 4), &fixture.commit(&priced, 1, [0, 1, 2])),
+        Ok(true)
+    );
 
-    // Priced first: no ordinary carrier can register, finalize or abort
-    // against the priced bundle's resources or identifier.
+    // Priced first: the ordinary legs append to the heads it left.
+    let mut priced_first = registered.clone();
+    assert_eq!(
+        priced_first.record(&fixture, (11, 0), &fixture.commit(&priced, 0, [0, 1, 2])),
+        Ok(false)
+    );
+    assert_eq!(
+        priced_first.record(&fixture, (11, 1), &fixture.commit(&priced, 1, [0, 1, 2])),
+        Ok(true)
+    );
+    priced_first
+        .validate(&fixture.network_id)
+        .expect("priced completed, ordinary live");
+    assert_eq!(
+        priced_first.notes.apply_receipt(ordinary.clone(), 20),
+        Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
+    );
+
+    for (ledger, ordinary_leads) in [(&ordinary_first, true), (&priced_first, false)] {
+        ledger
+            .validate(&fixture.network_id)
+            .expect("both finalized");
+        assert!(ledger.notes.staged_locks.is_empty());
+        for (index, side) in market.sides.iter().enumerate() {
+            let (ordinary_outputs, priced_outputs) = (
+                &ordinary.legs[index].delta.output_commitments,
+                &priced.deltas[index].output_commitments,
+            );
+            let outputs: Vec<_> = if ordinary_leads {
+                ordinary_outputs
+                    .iter()
+                    .chain(priced_outputs)
+                    .copied()
+                    .collect()
+            } else {
+                priced_outputs
+                    .iter()
+                    .chain(ordinary_outputs)
+                    .copied()
+                    .collect()
+            };
+            let origin = &fixture.ledger.notes.pools[&side.key()];
+            let appended = origin.successor(&outputs).expect("appended frontier");
+            assert_eq!(
+                ledger.note_head(side),
+                (origin.epoch() + 2, appended.epoch_and_root_for_tests_v1().1),
+                "leg {index}, ordinary first: {ordinary_leads}"
+            );
+        }
+    }
+    assert_ne!(
+        ordinary_first.note_head(&market.sides[0]),
+        priced_first.note_head(&market.sides[0]),
+        "block order decides the appended root"
+    );
+
+    // No ordinary carrier finalizes or aborts against the priced identifier.
     let mut ledger = fixture.ledger.clone();
     assert_eq!(ledger.register(&fixture, (10, 0), &priced), Ok(true));
     let held = ledger.clone();
-    assert_eq!(
-        ledger
-            .notes
-            .register_prepare(&ordinary_barrier, CONTEXT_HEIGHT),
-        Err(PrivateSettlementGlobalStateErrorV1::Conflict)
-    );
     assert_eq!(
         ledger.notes.apply_receipt(ordinary.clone(), 20),
         Err(PrivateSettlementGlobalStateErrorV1::MissingPrepareLock)
@@ -3140,26 +3219,6 @@ fn ordinary_and_priced_bundles_exclude_each_other_on_a_note_pool_head() {
         Err(PrivateSettlementGlobalStateErrorV1::Substitution)
     );
     assert!(ledger == held);
-
-    // The priced bundle completes; the ordinary bundle's parents are stale.
-    assert_eq!(
-        ledger.record(&fixture, (11, 0), &fixture.commit(&priced, 0, [0, 1, 2])),
-        Ok(false)
-    );
-    assert_eq!(
-        ledger.record(&fixture, (11, 1), &fixture.commit(&priced, 1, [0, 1, 2])),
-        Ok(true)
-    );
-    assert!(
-        ledger
-            .notes
-            .register_prepare(&ordinary_barrier, 12)
-            .is_err()
-    );
-    assert!(ledger.notes.receipts.is_empty());
-    ledger
-        .validate(&fixture.network_id)
-        .expect("priced completed");
 }
 
 #[test]
@@ -3179,7 +3238,7 @@ fn both_families_finalize_side_by_side_and_every_reference_resolves_to_one_famil
         Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
     );
     assert_eq!(ledger.register(&fixture, (10, 0), &priced), Ok(true));
-    assert_eq!(ledger.notes.staged_locks.len(), 18 + 18 + 1);
+    assert_eq!(ledger.notes.staged_locks.len(), 16 + 16 + 1);
     ledger
         .validate(&fixture.network_id)
         .expect("both registered");
@@ -3193,7 +3252,7 @@ fn both_families_finalize_side_by_side_and_every_reference_resolves_to_one_famil
         Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
     );
     // The ordinary finalization released only its own rows.
-    assert_eq!(priced_lock_rows(&ledger, &priced), 18);
+    assert_eq!(priced_lock_rows(&ledger, &priced), 16);
     ledger
         .validate(&fixture.network_id)
         .expect("ordinary finalized, priced live");

@@ -116,12 +116,12 @@ pub fn validate_sumeragi_lane_state(
             || state.lanes[..index]
                 .iter()
                 .any(|old| old.incarnation == lane.incarnation)
+            // A closing lane may outlive `c + A + 1` while a registered private-settlement
+            // bundle holds its incarnation. This validator sees no World; the restore site
+            // refuses an unheld record past retirement (`validate_restored_sumeragi_lane_cut`).
             || lane.closing.is_some_and(|closing| {
                 closing < lane.created_at || closing > height.saturating_add(1)
             })
-            || lane
-                .retirement_height()
-                .is_some_and(|retirement| retirement <= height)
         {
             return Err("invalid lane incarnation or lifecycle bounds".into());
         }
@@ -160,6 +160,73 @@ pub fn validate_sumeragi_lane_state(
         {
             return Err("invalid merged lane frontier".into());
         }
+    }
+    Ok(())
+}
+
+/// Validate a restored lane cut against the World cut it belongs to.
+///
+/// Beyond [`validate_sumeragi_lane_state`], every record at or past its retirement height must
+/// be held, as [`validate_sumeragi_lane_retirement_holds`] checks.
+///
+/// # Errors
+/// The lane state is invalid, or a record past retirement is not held.
+pub(crate) fn validate_restored_sumeragi_lane_cut(
+    network: iroha_data_model::NetworkId,
+    height: u64,
+    state: &iroha_data_model::sumeragi_lanes::SumeragiLaneState,
+    staged_locks: &impl mv::storage::StorageReadOnly<
+        crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1,
+        crate::private_settlement::global_state::PrivateSettlementStagedLockRecordV1,
+    >,
+    lock_counts: &impl mv::storage::StorageReadOnly<Hash, usize>,
+) -> Result<(), String> {
+    validate_sumeragi_lane_state(network, height, state)?;
+    validate_sumeragi_lane_retirement_holds(height, state, staged_locks, lock_counts)
+}
+
+/// Refuse a lane record at or past its retirement height that no registered private-settlement
+/// bundle of the same World cut holds.
+///
+/// The lane step of block `height` keeps such a record only while a registered bundle
+/// references its exact incarnation (`private_settlement_registered_incarnations_v1`). The
+/// step runs after the block's transactions and no later writer of that block changes the
+/// registry, so the committed World holds exactly the set the step read. The registry is read
+/// only when some record is due.
+///
+/// # Errors
+/// A record past retirement is not held.
+pub(crate) fn validate_sumeragi_lane_retirement_holds(
+    height: u64,
+    state: &iroha_data_model::sumeragi_lanes::SumeragiLaneState,
+    staged_locks: &impl mv::storage::StorageReadOnly<
+        crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1,
+        crate::private_settlement::global_state::PrivateSettlementStagedLockRecordV1,
+    >,
+    lock_counts: &impl mv::storage::StorageReadOnly<Hash, usize>,
+) -> Result<(), String> {
+    let due = |record: &iroha_data_model::sumeragi_lanes::SumeragiLaneRecord| {
+        record
+            .retirement_height()
+            .is_some_and(|retirement| retirement <= height)
+    };
+    if !state.lanes.iter().any(|record| due(record)) {
+        return Ok(());
+    }
+    let held = crate::private_settlement::protocol::private_settlement_registered_incarnations_v1(
+        staged_locks,
+        lock_counts,
+    );
+    let unheld = state
+        .lanes
+        .iter()
+        .filter(|record| due(*record))
+        .any(|record| {
+            !Hash::from_marked_bytes(record.incarnation)
+                .is_some_and(|incarnation| held.contains(&incarnation))
+        });
+    if unheld {
+        return Err("lane record past retirement is not held by a registered bundle".into());
     }
     Ok(())
 }
@@ -249,6 +316,30 @@ mod tests {
                 "mutation {mutation}"
             );
         }
+        // A registered private-settlement bundle can hold a closing lane past `c + A + 1`.
+        let mut held = exact.clone();
+        held.lanes[0].closing = Some(4);
+        assert_eq!(held.lanes[0].retirement_height(), Some(21));
+        assert!(validate_sumeragi_lane_state(network, 30, &held).is_ok());
+        // The restore site keeps such a record only while a registered bundle of its World cut
+        // holds the incarnation (`lane_closing` restores a World that holds it).
+        let staged_locks = mv::storage::Storage::<
+            crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1,
+            crate::private_settlement::global_state::PrivateSettlementStagedLockRecordV1,
+        >::new();
+        let lock_counts = mv::storage::Storage::<Hash, usize>::new();
+        let restored = |height| {
+            validate_restored_sumeragi_lane_cut(
+                network,
+                height,
+                &held,
+                &staged_locks.view(),
+                &lock_counts.view(),
+            )
+        };
+        assert!(restored(20).is_ok(), "not yet due");
+        assert!(restored(21).is_err(), "an unheld record past retirement");
+        assert!(restored(30).is_err());
     }
 }
 

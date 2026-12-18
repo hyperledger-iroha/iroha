@@ -82,8 +82,7 @@ pub(crate) fn priced_approval_body_v1(
         proof_digest: local.delta.proof_digest,
         capsule_digest: statement.audit_capsule_digest,
         delta_digest: local.delta.digest().map_err(|_| Error::InvalidView)?,
-        old_root: statement.old_root,
-        new_root: statement.new_root,
+        anchor_root: statement.anchor_root,
         authority_digest,
         authority_context_height: statement.authority_context_height,
         expiry_height: statement.expiry_height,
@@ -95,7 +94,8 @@ pub(crate) fn priced_approval_body_v1(
 /// The caller supplies the committed pool projection and committee at the
 /// authority context. The evaluator may inspect the validated plaintext only
 /// during this call and must keep the opened material confidential. The
-/// committee verifies availability and both proofs independently at Prepare.
+/// committee checks availability and requires its own verification of both
+/// proofs before it signs Prepare.
 ///
 /// # Errors
 ///
@@ -124,6 +124,10 @@ pub fn approve_priced_leg_v1<P: PrivateSettlementAuditorCredentialProviderV1 + ?
     } else {
         manifest.swap_statement.delivering
     };
+    #[expect(
+        clippy::suspicious_operation_groupings,
+        reason = "the first output of the local statement must match the selected swap slot"
+    )]
     if slot_zero_of_v1(statement) != Some(slot)
         || governance.route != statement.route
         || governance.pool_id != statement.pool_id

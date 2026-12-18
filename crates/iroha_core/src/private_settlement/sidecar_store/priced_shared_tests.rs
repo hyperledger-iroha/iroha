@@ -13,7 +13,10 @@ use crate::private_swap::{
         three_proof_tests::{AuditLegV1, ExchangeProofsV1, exchange_with_proofs, fixture_upload},
     },
 };
-use iroha_data_model::nexus::{PrivateSettlementPhaseV1, priced_phase_body_v1};
+use iroha_data_model::{
+    nexus::{PrivateSettlementPhaseV1, priced_phase_body_v1},
+    privacy::PrivacyRootV1,
+};
 
 use PrivateSettlementSidecarStoreErrorV1 as StoreError;
 
@@ -77,26 +80,14 @@ fn priced_leg_v1(
     leg
 }
 
-/// The keys of the ordinary leg `verified`: a priced leg over them takes the
-/// same parent head, nullifiers and output commitments of the same note pool.
+/// The priced leg's reservation keys for the ordinary leg's pool and anchor.
 fn ordinary_keys_v1(verified: &ValidatedPrivateSettlementLegV1) -> PricedVerifiedLegKeysV1 {
-    let (parent_epoch, parent_root) = verified.parent_head();
-    PricedVerifiedLegKeysV1 {
-        route: verified.delta().route,
-        pool_id: verified.pool_id(),
-        parent_epoch,
-        parent_root,
-        nullifiers: verified.nullifiers().to_vec(),
-        output_commitments: verified.output_commitments().to_vec(),
-        successor_epoch: parent_epoch + 1,
-        successor_root: PrivacyRootV1::new([0x5A; 32]),
-    }
+    PricedVerifiedLegKeysV1::from(verified.delta())
 }
 
-/// Keys of the same note pool that share nothing with `keys`.
+/// Disjoint keys under the same note pool anchor as `keys`.
 fn disjoint_keys_v1(keys: &PricedVerifiedLegKeysV1, tag: u8) -> PricedVerifiedLegKeysV1 {
     PricedVerifiedLegKeysV1 {
-        parent_root: PrivacyRootV1::new([tag; 32]),
         nullifiers: vec![
             PrivacyNullifierV1::new([tag ^ 0x11; 32]),
             PrivacyNullifierV1::new([tag ^ 0x12; 32]),
@@ -171,45 +162,50 @@ fn a_priced_leg_holds_its_keys_against_ordinary_staging_until_it_expires_also_af
     let (evidence, shared, audits) = priced_evidence_v1();
     let tmp = tempfile::tempdir().expect("tempdir");
 
-    // A priced leg settleable at the staging height holds the parent head:
-    // the ordinary leg is refused, before and after a restart.
+    // A priced leg and an ordinary leg on the same anchor can both stage
+    // when they have no nullifier or output in common, also across a restart.
     let root = tmp.path().join("live");
     let store = open_default(&root);
     let (digest, verified) = audited_ordinary_v1(&store, &fixture);
     let keys = ordinary_keys_v1(&verified());
-    let head_only = PricedVerifiedLegKeysV1 {
-        nullifiers: disjoint_keys_v1(&keys, 0x40).nullifiers,
-        output_commitments: disjoint_keys_v1(&keys, 0x40).output_commitments,
-        ..keys.clone()
-    };
-    let live = priced_leg_v1(&evidence, &shared, 0, head_only, 10, STAGE_HEIGHT);
+    let live = priced_leg_v1(
+        &evidence,
+        &shared,
+        0,
+        disjoint_keys_v1(&keys, 0x40),
+        10,
+        STAGE_HEIGHT,
+    );
     retain_payment_v1(&store, &evidence, &audits, live.leg_ordinal()).unwrap();
     store
         .stage_priced_prepare_v1(&shared, &live)
         .expect("stage the priced leg");
-    assert_eq!(
-        store.stage_verified(digest, verified(), STAGE_HEIGHT),
-        Err(StoreError::Conflict)
-    );
     drop(store);
     let store = open_default(&root);
-    assert_eq!(
-        store.stage_verified(digest, verified(), STAGE_HEIGHT),
-        Err(StoreError::Conflict)
-    );
+    store
+        .stage_verified(digest, verified(), STAGE_HEIGHT)
+        .expect("a common anchor is not a reservation");
     drop(store);
 
-    // A shared nullifier alone holds it as well.
+    // A shared nullifier still excludes an ordinary leg even when its
+    // anchor is different, before and after reopening the priced store.
     let root = tmp.path().join("nullifier");
     let store = open_default(&root);
     let (digest, verified) = audited_ordinary_v1(&store, &fixture);
     let mut one_nullifier = disjoint_keys_v1(&keys, 0x50);
     one_nullifier.nullifiers[1] = keys.nullifiers[0];
-    let live = priced_leg_v1(&evidence, &shared, 1, one_nullifier, 10, STAGE_HEIGHT + 5);
+    one_nullifier.anchor_root = PrivacyRootV1::new([0x50; 32]);
+    let live = priced_leg_v1(&evidence, &shared, 1, one_nullifier, 10, STAGE_HEIGHT);
     retain_payment_v1(&store, &evidence, &audits, live.leg_ordinal()).unwrap();
     store
         .stage_priced_prepare_v1(&shared, &live)
         .expect("stage the priced leg");
+    assert_eq!(
+        store.stage_verified(digest, verified(), STAGE_HEIGHT),
+        Err(StoreError::Conflict)
+    );
+    drop(store);
+    let store = open_default(&root);
     assert_eq!(
         store.stage_verified(digest, verified(), STAGE_HEIGHT),
         Err(StoreError::Conflict)
@@ -298,12 +294,10 @@ fn ordinary_and_priced_custody_share_one_capacity_total_in_both_orders() {
     let keys = PricedVerifiedLegKeysV1 {
         route: fixture.sidecar.payload.statement.route,
         pool_id: fixture.sidecar.payload.statement.pool_id,
-        parent_epoch: 7,
-        parent_root: PrivacyRootV1::new([0x31; 32]),
+        anchor_epoch: 7,
+        anchor_root: PrivacyRootV1::new([0x31; 32]),
         nullifiers: Vec::new(),
         output_commitments: Vec::new(),
-        successor_epoch: 8,
-        successor_root: PrivacyRootV1::new([0x32; 32]),
     };
     let leg = priced_leg_v1(
         &evidence,
@@ -427,4 +421,254 @@ fn ordinary_and_priced_custody_share_one_capacity_total_in_both_orders() {
     store
         .store_provisional_unverified_for_tests(material, stored_at)
         .expect("dropping the priced upload releases the slot and both objects");
+}
+
+/// Use the actual leg template and key set; the store only verifies custody
+/// commitments. Three valid signatures authorize the journal transition test.
+fn priced_journal_fixture_v1() -> (
+    PricedEvidenceV1,
+    [AuditLegV1; 2],
+    PricedVerifiedLegV1,
+    iroha_data_model::nexus::PricedPhaseCertificateV1,
+) {
+    let (fixture, evidence, audits) = exchange_with_proofs(ExchangeProofsV1::CustodyOnly);
+    let material = &evidence.manifest.intent.material;
+    let verified = priced_leg_v1(
+        &evidence,
+        &evidence.shared(),
+        0,
+        PricedVerifiedLegKeysV1::from(&evidence.deltas[0]),
+        material.authority_context_height,
+        material.expiry_height,
+    );
+    let authority = fixture.authority(&fixture.market, 0);
+    let certificate = fixture.certify(*verified.prepare_body(), &authority, [0, 1, 2]);
+    (evidence, audits, verified, certificate)
+}
+
+#[test]
+fn priced_inventory_detects_complete_loss_and_requires_exact_repair() {
+    let (evidence, audits, verified, certificate) = priced_journal_fixture_v1();
+    let shared = evidence.shared();
+    let bundle = verified.bundle_id();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("recipient");
+    let donor = open_default(&tmp.path().join("donor"));
+    let recipient = open_default(&root);
+    for store in [&donor, &recipient] {
+        retain_payment_v1(store, &evidence, &audits, 0).unwrap();
+        store.stage_priced_prepare_v1(&shared, &verified).unwrap();
+    }
+    let repair = || {
+        PrivateSettlementFileSidecarStoreV1::repair_priced_custody_from_v1(&root, &donor, bundle, 0)
+    };
+    assert_eq!(repair(), Err(StoreError::StoreAlreadyOpen));
+    recipient
+        .record_priced_registration_v1(&verified, &certificate)
+        .unwrap();
+    let deadline = recipient
+        .priced_material_v1(bundle.0, 0)
+        .unwrap()
+        .0
+        .local
+        .retention_until_height;
+    drop(recipient);
+    let directory = root.join(PRICED_DIRECTORY_V1);
+    fs::rename(&directory, tmp.path().join("original")).unwrap();
+    assert_eq!(
+        PrivateSettlementFileSidecarStoreV1::open(&root, Default::default()).unwrap_err(),
+        StoreError::Corrupt
+    );
+    // A donor whose APQ1 predates registration cannot replace this vote.
+    assert!(repair().is_err());
+    assert!(!directory.exists());
+    donor
+        .record_priced_registration_v1(&verified, &certificate)
+        .unwrap();
+    assert_eq!(repair(), Ok(3));
+    assert_eq!(repair(), Ok(0));
+    for file in fs::read_dir(&directory).unwrap() {
+        let entry = file.unwrap();
+        assert_eq!(
+            fs::read(entry.path()).unwrap(),
+            fs::read(tmp.path().join("original").join(entry.file_name())).unwrap()
+        );
+    }
+    let reopened = open_default(&root);
+    assert_eq!(
+        reopened.staged_priced_prepare_v1(bundle.0, 0),
+        Ok(Some(verified))
+    );
+    assert_eq!(
+        reopened.priced_shared_evidence_v1(shared.digest().unwrap()),
+        Ok(Some(shared))
+    );
+    assert_eq!(reopened.prune(deadline), Ok(0));
+    assert_eq!(reopened.prune(deadline + 1), Ok(1));
+    drop(reopened);
+    assert_eq!(repair(), Err(StoreError::InvalidTransition));
+    assert_eq!(open_default(&root).prune(deadline + 1), Ok(0));
+}
+
+#[test]
+fn priced_repair_refuses_conflicting_material_and_preserves_present_files() {
+    let (evidence, shared, audits) = priced_evidence_v1();
+    let bundle = evidence.manifest.intent.bundle_id;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("recipient");
+    let donor = open_default(&tmp.path().join("donor"));
+    let recipient = open_default(&root);
+    for store in [&donor, &recipient] {
+        retain_payment_v1(store, &evidence, &audits, 0).unwrap();
+    }
+    let repair = || {
+        PrivateSettlementFileSidecarStoreV1::repair_priced_custody_from_v1(&root, &donor, bundle, 0)
+    };
+    // No matching inventory slot exists for the other leg.
+    drop(recipient);
+    assert_eq!(
+        PrivateSettlementFileSidecarStoreV1::repair_priced_custody_from_v1(
+            &root, &donor, bundle, 1
+        ),
+        Err(StoreError::InvalidTransition)
+    );
+    let directory = root.join(PRICED_DIRECTORY_V1);
+    let record = |extension: &str| {
+        fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == extension))
+            .unwrap()
+    };
+    let local = record("apl1");
+    let common = record("apw1");
+    fs::remove_file(&common).unwrap();
+    assert_eq!(repair(), Ok(1));
+    fs::remove_file(&local).unwrap();
+    assert_eq!(repair(), Ok(1));
+    assert_eq!(
+        open_default(&root).priced_shared_evidence_v1(shared.digest().unwrap()),
+        Ok(Some(shared))
+    );
+    fs::remove_file(&common).unwrap();
+    fs::write(&local, b"different retained material").unwrap();
+    assert_eq!(repair(), Err(StoreError::Corrupt));
+    assert_eq!(fs::read(&local).unwrap(), b"different retained material");
+    assert!(!common.exists());
+}
+
+#[test]
+fn priced_journal_recovers_each_create_stage_certify_and_prune_cut() {
+    use super::super::fault_tests::cut;
+    let (evidence, audits, verified, certificate) = priced_journal_fixture_v1();
+    let shared = evidence.shared();
+    let bundle = verified.bundle_id();
+    let tmp = tempfile::tempdir().unwrap();
+    // One cut per actual mutation, including inventory slot growth and
+    // replacement. Stop only after observing one uncut completion.
+    for step in 0..4 {
+        for at in 1.. {
+            assert!(at < 32);
+            let root = tmp.path().join(format!("step-{step}-cut-{at}"));
+            let store = open_default(&root);
+            let run = |store: &PrivateSettlementFileSidecarStoreV1, operation| match operation {
+                0 => retain_payment_v1(store, &evidence, &audits, 0),
+                1 => store.stage_priced_prepare_v1(&shared, &verified),
+                2 => store.record_priced_registration_v1(&verified, &certificate),
+                3 => store.prune(u64::MAX).map(|_| ()),
+                _ => unreachable!(),
+            };
+            for prior in 0..step {
+                run(&store, prior).unwrap();
+            }
+            let (result, events) = cut(at, || run(&store, step));
+            let completed = result.is_ok();
+            assert_eq!(completed, events.len() < at);
+            drop(store);
+            let recovered = open_default(&root);
+            run(&recovered, step).unwrap();
+            if step < 3 {
+                recovered.priced_material_v1(bundle.0, 0).unwrap();
+                assert_eq!(
+                    recovered
+                        .staged_priced_prepare_v1(bundle.0, 0)
+                        .unwrap()
+                        .is_some(),
+                    step >= 1
+                );
+            }
+            assert_eq!(recovered.prune(u64::MAX), Ok(usize::from(step < 3)));
+            drop(recovered);
+            assert_eq!(open_default(&root).prune(u64::MAX), Ok(0));
+            if completed {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn each_priced_transition_flushes_once_and_a_failed_flush_stops_the_store() {
+    use super::super::fault_tests::cut_flush;
+    let (evidence, audits, verified, certificate) = priced_journal_fixture_v1();
+    let shared = evidence.shared();
+    let bundle = verified.bundle_id();
+    let tmp = tempfile::tempdir().unwrap();
+    for step in 0..4 {
+        for fails in [false, true] {
+            let root = tmp.path().join(format!("step-{step}-{fails}"));
+            let store = open_default(&root);
+            let run = |store: &PrivateSettlementFileSidecarStoreV1, operation| match operation {
+                0 => retain_payment_v1(store, &evidence, &audits, 0),
+                1 => store.stage_priced_prepare_v1(&shared, &verified),
+                2 => store.record_priced_registration_v1(&verified, &certificate),
+                3 => store.prune(u64::MAX).map(|_| ()),
+                _ => unreachable!(),
+            };
+            for prior in 0..step {
+                run(&store, prior).unwrap();
+            }
+            let (result, flushes) = cut_flush(if fails { 1 } else { 2 }, || run(&store, step));
+            assert_eq!(flushes, 1, "step {step}");
+            if !fails {
+                result.unwrap();
+                continue;
+            }
+            // Every write was issued, but none is known durable: nothing may be signed over
+            // them until a reopen has read back what the disk kept.
+            assert_eq!(result, Err(StoreError::Backend));
+            for operation in 0..4 {
+                assert_eq!(run(&store, operation), Err(StoreError::Backend));
+            }
+            drop(store);
+            let recovered = open_default(&root);
+            assert_eq!(
+                recovered.priced_material_v1(bundle.0, 0).is_ok(),
+                step < 3,
+                "step {step}"
+            );
+            run(&recovered, step).unwrap();
+        }
+    }
+}
+
+#[test]
+fn live_priced_commitments_refuse_inventory_loss_before_a_retry() {
+    let (evidence, _, audits) = priced_evidence_v1();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("active");
+    let store = open_default(&root);
+    retain_payment_v1(&store, &evidence, &audits, 0).unwrap();
+    let id = evidence.manifest.intent.bundle_id;
+    fs::remove_file(root.join(INVENTORY_DIRECTORY).join("0")).unwrap();
+    assert_eq!(store.priced_material_v1(id.0, 0), Err(StoreError::Corrupt));
+    assert_eq!(
+        retain_payment_v1(&store, &evidence, &audits, 0),
+        Err(StoreError::Corrupt)
+    );
+    drop(store);
+    assert_eq!(
+        PrivateSettlementFileSidecarStoreV1::open(&root, Default::default()).unwrap_err(),
+        StoreError::Corrupt
+    );
 }

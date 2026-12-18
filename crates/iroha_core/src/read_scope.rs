@@ -36,15 +36,13 @@ pub fn home_dataspace(
     definition: &AssetDefinition,
 ) -> Result<Option<DataSpaceId>, ParseError> {
     let direct = world.asset_definition_dataspace(definition.id())?;
-    Ok(
-        match AssetDefinitionHome::from_definition(definition, direct)? {
-            AssetDefinitionHome::Global => Some(DataSpaceId::UNIVERSAL),
-            AssetDefinitionHome::Dataspace(dataspace) => Some(dataspace),
-            AssetDefinitionHome::Domain(domain) => {
-                catalog_dataspace_id(world.dataspace_catalog(), domain.dataspace().as_ref())
-            }
-        },
-    )
+    AssetDefinitionHome::validate_definition(definition, direct)?;
+    Ok(match definition.owning_domain() {
+        Some(domain) => {
+            catalog_dataspace_id(world.dataspace_catalog(), domain.dataspace().as_ref())
+        }
+        None => Some(direct.unwrap_or(DataSpaceId::UNIVERSAL)),
+    })
 }
 
 /// Home that confines every balance of `definition`, if any.
@@ -212,5 +210,13 @@ mod tests {
         // A restricted domainless definition without its row has no coherent home.
         let homeless = build("homeless", AssetBalancePolicy::DataspaceRestricted, None);
         assert!(home_dataspace(&view, &homeless).is_err());
+        // The direct row and an owning domain are mutually exclusive, even
+        // when both would resolve to the same data space.
+        let conflict = build(
+            "sbd",
+            AssetBalancePolicy::DataspaceRestricted,
+            Some(DomainId::try_new("cash", "cbsi").unwrap()),
+        );
+        assert!(home_dataspace(&view, &conflict).is_err());
     }
 }

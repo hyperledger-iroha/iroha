@@ -840,6 +840,15 @@ pub fn preserve_execution_deferral(error: VMError, malformed: VMError) -> VMErro
     }
 }
 
+/// Map a canonical decode failure to `fault` unless this node refused it locally.
+///
+/// Use as `.map_err(trap_unless_deferred(VmTrap::DecodeError))`. An allocator or
+/// enclosing-scope refusal stays a [`VmDeferral`], so a syscall result, status or
+/// rejection never depends on the capacity of the node that executed it.
+pub fn trap_unless_deferred(fault: VmTrap) -> impl FnOnce(VMError) -> VMError {
+    move |error| preserve_execution_deferral(error, VMError::Trap(fault))
+}
+
 // Numeric pointer faults have one canonical conversion for all ABI producers and runtime consumers.
 impl From<iroha_primitives::numeric_abi::NumericAbiError> for VMError {
     fn from(error: iroha_primitives::numeric_abi::NumericAbiError) -> Self {
@@ -902,6 +911,29 @@ mod numeric_abi_error_tests {
 #[cfg(test)]
 mod execution_deferral_tests {
     use crate::error::{VmDeferral, VmErrorRef, VmTrap};
+
+    #[test]
+    fn trap_unless_deferred_keeps_local_decode_refusal_and_maps_malformed_bytes() {
+        let bytes = norito::encode_canonical(&vec!["value".to_owned()]).unwrap();
+        let scope =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let local = norito::core::with_decode_limits_scope(scope, || {
+            crate::codec::decode_canonical_norito::<Vec<String>>(&bytes)
+        })
+        .unwrap_err();
+        let mapped = super::trap_unless_deferred(VmTrap::DecodeError)(local);
+        assert!(matches!(
+            mapped,
+            VMError::Deferred(VmDeferral::DecodeDeferred(_))
+        ));
+        assert_eq!(mapped.fault_kind(), None);
+        let malformed =
+            crate::codec::decode_canonical_norito::<Vec<String>>(&bytes[..3]).unwrap_err();
+        assert!(matches!(
+            super::trap_unless_deferred(VmTrap::DecodeError)(malformed),
+            VMError::Trap(VmTrap::DecodeError)
+        ));
+    }
 
     #[test]
     fn diagnostic_text_keeps_the_baseline_metering_and_local_cause() {

@@ -1293,6 +1293,46 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
             durable.measurement().0,
             &restored.executed
         ));
+        for _ in 0..2 {
+            assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+            let retry = staging.get(&qc.block_hash).unwrap();
+            let receipt = staging.appended_identity(&retry).unwrap();
+            assert_eq!(receipt.measurement().1, measured);
+            assert!(SharedSignedBlock::ptr_eq(
+                receipt.measurement().0,
+                &restored.executed
+            ));
+        }
+        worker.commit(&body, &qc).unwrap();
+        assert_eq!(worker.state.committed_height(), 2);
+    });
+}
+
+#[test]
+fn restaging_cannot_create_or_resurrect_an_append_measurement() {
+    with_worker(|chain, worker, blocks, _| {
+        let (body, qc) = executed(chain, worker);
+        let staging = worker.context.staging.clone();
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let staged = staging.get(&qc.block_hash).unwrap();
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        assert!(staging.appended_identity(&staged).is_none());
+        blocks.append(&body, &qc).unwrap();
+        assert!(staging.appended_identity(&staged).is_some());
+        let PublicationPhase::Prepared { prepared_wire, .. } = &worker.live.as_ref().unwrap().phase
+        else {
+            panic!("original prepared owner");
+        };
+        norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+            || staging.stage_prepared(staged.clone(), prepared_wire),
+        );
+        assert!(staging.appended_identity(&staged).is_none());
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        assert!(staging.appended_identity(&staged).is_none());
+        // Reading an already committed height does not mint a new receipt.
+        blocks.append(&body, &qc).unwrap();
+        assert!(staging.appended_identity(&staged).is_none());
         worker.commit(&body, &qc).unwrap();
         assert_eq!(worker.state.committed_height(), 2);
     });
@@ -3883,6 +3923,10 @@ fn native_context_archive_preparation_refuses_foreign_pool_without_reexecuting()
 
 #[test]
 fn original_lane_policy_proposal_refusal_retains_worker_owner_and_exact_queued_retry() {
+    // Pin before the worker constructs its private State pool. Genesis
+    // retires charged generations that can otherwise be reclaimed between
+    // the two budget observations, independently of proposal construction.
+    let _state_retirement = crossbeam_epoch::pin();
     // Queue admission and proposal construction observe the same original local clock.
     let (_, time) = iroha_primitives::time::TimeSource::new_mock(Duration::from_millis(2_001));
     with_worker_from_clock(
@@ -3946,6 +3990,7 @@ fn original_lane_policy_proposal_refusal_retains_worker_owner_and_exact_queued_r
                 .to_owned();
             let budget = worker.state.ivm_execution_budget();
             let charged = budget.reserved_bytes();
+            crate::unit_test_support::exercise_fixture_reclamation();
             let returned =
                 norito::with_decode_limits_scope(limits, || worker.build(2, 0, 1 << 20, 100));
             let Err(PublicationError::Deferred(returned)) = returned else {
@@ -4748,13 +4793,7 @@ fn original_worker_world_cut_physical_allocator_refusal_retains_tail_and_publica
         assert_eq!(worker.prepare(&block, &qc).unwrap(), Some(qc.result));
         blocks.append(&block, &qc).unwrap();
         let layout = completion_observer::control_layout();
-        let (result, denied) = crate::test_allocations::refuse_one_layout_during(layout, || {
-            worker.commit(&block, &qc)
-        });
-        assert!(
-            denied,
-            "the actual publisher requested the final shell allocation"
-        );
+        let result = completion_observer::refuse_control_during(|| worker.commit(&block, &qc));
         let Err(PublicationError::Deferred(reason)) = result else {
             panic!("actual physical refusal remains retryable publication")
         };

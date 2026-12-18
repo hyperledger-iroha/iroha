@@ -24,6 +24,7 @@ pub(crate) fn selection(input: &str) -> Result<(u64, Hash), String> {
 
 pub(crate) fn run(
     config: &Config,
+    pq_launcher: bool,
     (height, session): (u64, Hash),
     output: &Path,
     config_path: Option<&Path>,
@@ -44,6 +45,7 @@ pub(crate) fn run(
     let mut captured = None;
     let report = check_replay_observed(
         config,
+        pq_launcher,
         |state, at| {
             if at == height {
                 captured = Some(GameSessionProofRetentionV1::recover_public_stock(

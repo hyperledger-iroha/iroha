@@ -9,7 +9,7 @@ import java.nio.charset.StandardCharsets
  * Cryptographically verifies restricted atomic-private-settlement Torii responses.
  *
  * Implementations must validate the exact response bytes received from Torii. The approval
- * verifier additionally receives the exact request bytes sent to Torii. A verifier reports
+ * and retained-leg verifiers additionally receive the exact request bytes sent to Torii. A verifier reports
  * rejection by throwing; callers never treat a missing verifier or a verifier failure as a
  * successful restricted response.
  */
@@ -17,9 +17,28 @@ interface AtomicPrivateSettlementResponseVerifierV1 {
     /** Fail unless this verifier can perform production-strength verification now. */
     fun requireAvailable()
 
+    /** Fail before requesting retained leg material when its verification is unavailable. */
+    fun requireRetainedReadsAvailable() = requireAvailable()
+
     /** Verify a committee proof against the configured network and requested payload digest. */
     fun verifyCommitteeProofResponse(
         responseJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    )
+
+    /** Verify the retained proof and encrypted capsule digest against the exact signed request. */
+    fun verifyRetainedProofResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    )
+
+    /** Verify the retained encrypted capsule and access policy against the exact signed request. */
+    fun verifyRetainedCapsuleResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
         expectedNetworkId: ByteArray,
         requestedPayloadDigest: ByteArray,
     )
@@ -109,6 +128,25 @@ object AtomicPrivateSettlementNativeResponseVerifierV1 :
         }
     }
 
+    private val retainedMethods: Result<Unit> by lazy {
+        runCatching {
+            requireAvailable()
+            val invalid = ByteArray(0)
+            check(
+                nativeVerifyRetainedProofResponseV1(invalid, invalid, invalid, invalid) ==
+                    PRIVATE_SETTLEMENT_REJECTED_STATUS &&
+                    nativeVerifyRetainedCapsuleResponseV1(invalid, invalid, invalid, invalid) ==
+                    PRIVATE_SETTLEMENT_REJECTED_STATUS,
+            ) { "native retained private settlement verifier rejected its linkage probe" }
+        }
+    }
+
+    override fun requireRetainedReadsAvailable() {
+        retainedMethods.getOrElse { failure ->
+            throw IllegalStateException("native retained private settlement verifier is unavailable", failure)
+        }
+    }
+
     override fun requireAvailable() {
         nativeLoadResult.getOrElse { failure ->
             throw IllegalStateException(
@@ -127,6 +165,46 @@ object AtomicPrivateSettlementNativeResponseVerifierV1 :
         invokeRequiredNative("nativeVerifyCommitteeProofResponseV1") {
             nativeVerifyCommitteeProofResponseV1(
                 responseJson.copyOf(),
+                expectedNetworkId.copyOf(),
+                requestedPayloadDigest.copyOf(),
+            )
+        }
+    }
+
+    override fun verifyRetainedProofResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) {
+        requireCommonInputs(responseJson, expectedNetworkId, requestedPayloadDigest)
+        require(requestJson.isNotEmpty() && requestJson.size <= AtomicPrivateSettlementOperationV1.RETAINED_PROOF.maximumRequestBytes) {
+            "private settlement retained request is outside the native verification bound"
+        }
+        invokeRequiredNative("nativeVerifyRetainedProofResponseV1") {
+            nativeVerifyRetainedProofResponseV1(
+                responseJson.copyOf(),
+                requestJson.copyOf(),
+                expectedNetworkId.copyOf(),
+                requestedPayloadDigest.copyOf(),
+            )
+        }
+    }
+
+    override fun verifyRetainedCapsuleResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) {
+        requireCommonInputs(responseJson, expectedNetworkId, requestedPayloadDigest)
+        require(requestJson.isNotEmpty() && requestJson.size <= AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE.maximumRequestBytes) {
+            "private settlement retained request is outside the native verification bound"
+        }
+        invokeRequiredNative("nativeVerifyRetainedCapsuleResponseV1") {
+            nativeVerifyRetainedCapsuleResponseV1(
+                responseJson.copyOf(),
+                requestJson.copyOf(),
                 expectedNetworkId.copyOf(),
                 requestedPayloadDigest.copyOf(),
             )
@@ -232,6 +310,22 @@ object AtomicPrivateSettlementNativeResponseVerifierV1 :
     @JvmStatic
     private external fun nativeVerifyCommitteeProofResponseV1(
         responseJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ): Int
+
+    @JvmStatic
+    private external fun nativeVerifyRetainedProofResponseV1(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ): Int
+
+    @JvmStatic
+    private external fun nativeVerifyRetainedCapsuleResponseV1(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
         expectedNetworkId: ByteArray,
         requestedPayloadDigest: ByteArray,
     ): Int

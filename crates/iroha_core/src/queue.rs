@@ -1162,6 +1162,11 @@ pub enum Error {
         /// than any proposer of the committed chain can include.
         reason: String,
     },
+    // `Executable::IvmProved`: no IVM execution relation is registered, so executing the
+    // envelope commits `NotPermitted("zk_proof: IvmProved requires the complete native STARK
+    // execution relation")` after its binding checks. Honest proposers never carry it.
+    /// No profile of this release admits proved IVM execution
+    ProvedExecutionUnavailable,
     /// Transaction routing could not be resolved: {reason}
     UnresolvedRoute {
         /// Deterministic route-resolution failure reason.
@@ -1822,6 +1827,23 @@ impl Queue {
         hashes: impl IntoIterator<Item = EntrypointHash>,
     ) -> usize {
         self.remove_committed_hashes(hashes, None)
+    }
+
+    /// Retire committed inputs and refresh the affected lane and data space
+    /// gauges even if the node receives no further transactions.
+    pub(crate) fn remove_committed_hashes_with_state(
+        &self,
+        hashes: impl IntoIterator<Item = EntrypointHash>,
+        state: &State,
+    ) -> usize {
+        #[cfg(feature = "telemetry")]
+        let telemetry = Some(&state.telemetry);
+        #[cfg(not(feature = "telemetry"))]
+        let telemetry = {
+            let _ = state;
+            None
+        };
+        self.remove_committed_hashes(hashes, telemetry)
     }
 
     /// Retire exact transaction identities after the authenticated G block is applied.
@@ -3730,6 +3752,17 @@ impl Queue {
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
     ) -> Option<Vec<QueuedTransaction>> {
+        self.pending_input_window(state_view, max_scan, 0)
+    }
+
+    /// Scan at most `max_scan` residents, topping up a short FIFO suffix for the
+    /// requested number of slots before running the ordinary eligibility checks.
+    pub(crate) fn pending_input_window(
+        self: &Arc<Self>,
+        state_view: &StateView<'_>,
+        max_scan: NonZeroUsize,
+        fill_slots: usize,
+    ) -> Option<Vec<QueuedTransaction>> {
         let _ = self.cull_expired_entries_if_due();
         if self.admission_faulted() {
             return None;
@@ -3738,7 +3771,10 @@ impl Queue {
         if self.admission_faulted() {
             return None;
         }
-        let (window, more) = self.pending_order.lock().next_window(max_scan.get());
+        let (window, more) = self
+            .pending_order
+            .lock()
+            .next_window(max_scan.get(), fill_slots);
         let mut sccp_budget = SccpExemptBlockBudgetV1::new(state_view.world());
         let mut sccp_committed_time_ms = None;
         let mut ballots = anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
@@ -4584,6 +4620,18 @@ impl Queue {
         retired: &mut QueuePrivacyRetirements,
         #[cfg(feature = "telemetry")] telemetry_handle: &StateTelemetry,
     ) -> Result<PreparedQueueAdmission, Failure> {
+        // Honest proposers never carry an envelope no profile of this release can execute: it
+        // would only commit the fixed `IvmProved` rejection after the binding checks. The
+        // signed executable alone decides, before any State read, so every node and every
+        // overlay content gets the same verdict.
+        // TODO(M.2): removed with `Executable::IvmProved` when the canonical proved-invocation
+        // instruction replaces it.
+        if matches!(
+            checked.as_accepted().executable(),
+            Some(Executable::IvmProved(_))
+        ) {
+            return Err(Self::refused(Error::ProvedExecutionUnavailable, checked));
+        }
         if let Err(error) = state_access.check_runtime_payload(checked.as_accepted()) {
             return Err(Self::refused(error, checked));
         }
@@ -10190,6 +10238,7 @@ pub mod tests {
     }
     include!("queue/current_admission_tests.rs");
     include!("queue/runtime_envelope_admission_tests.rs");
+    include!("queue/proved_execution_admission_tests.rs");
     include!("queue/keepalive_tests.rs");
     include!("queue/domain_admission_tests.rs");
 

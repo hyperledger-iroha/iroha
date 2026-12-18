@@ -1,0 +1,119 @@
+--- a/src/multiproof.rs
++++ b/src/multiproof.rs
+@@ -24,7 +24,7 @@
+
+ use crate::{F, recursive::Proof, suite::Config};
+
+-mod leaf;
++pub(crate) mod leaf;
+ mod roots;
+ mod tail;
+
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -277,6 +277,24 @@
+         incoming: Option<&Proof>,
+         signature: &crate::authorization::Signature,
+     ) -> Result<Proof> {
++        let pw = self.prepare(owner, step, previous, incoming, signature)?;
++        self.prove_prepared(pw)
++    }
++
++    pub(crate) fn prove_prepared(&self, pw: PartialWitness<F>) -> Result<Proof> {
++        let proof = self.data.prove(pw)?;
++        self.verify(&proof)?;
++        Ok(proof)
++    }
++
++    pub(crate) fn prepare(
++        &self,
++        owner: &Opening,
++        step: &Step,
++        previous: Option<&Proof>,
++        incoming: Option<&Proof>,
++        signature: &crate::authorization::Signature,
++    ) -> Result<PartialWitness<F>> {
+         ensure!(
+             previous.is_some() == (step.op != BOOT) && incoming.is_some() == (step.op == RECEIVE),
+             "wrong parent count"
+@@ -287,8 +305,6 @@
+         pw.set_verifier_data_target(&t.key, &self.data.verifier_only)?;
+         pw.set_proof_with_pis_target(&t.own, previous.unwrap_or(&self.base))?;
+         pw.set_proof_with_pis_target(&t.peer, incoming.unwrap_or(&self.base))?;
+-        let proof = self.data.prove(pw)?;
+-        self.verify(&proof)?;
+-        Ok(proof)
+-    }
+-}
++        Ok(pw)
++    }
++}
+--- a/src/recursive/compact.rs
++++ b/src/recursive/compact.rs
+@@ -1,6 +1,9 @@
+ //! Canonical Norito projection of an active proof. Derive the queries
+ //! from the original transcript, restore the exact backend proof, and hand
+ //! it to the same cyclic verifier as a locally produced proof.
++
++#[path = "direct/mod.rs"]
++mod direct;
+
+ use super::{Config, F, Proof, Verifier, WIDTH, codec};
+ use crate::{
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -432,8 +432,10 @@
+         &mut self,
+         step: &Step,
+         incoming: Option<(&Proof, &Statement)>,
+-        send_request: Option<&[u8]>,
++        transfer: Option<(Transfer<'_>, &[u8])>,
+     ) -> Result<(Proof, Statement)> {
++        let send_request =
++            transfer.and_then(|(t, p)| matches!(t, Transfer::Payment { .. }).then_some(p));
+         ensure!(
+             send_request.is_some() == (step.op == SEND),
+             "wrong request role"
+@@ -460,15 +462,19 @@
+         if let Some(request) = send_request {
+             self.reserved_send.get_or_insert_with(|| request.to_vec());
+         }
+-        let proof = self.engine.prove(
++        let pw = self.engine.prepare(
+             &self.owner,
+             step,
+             Some(&self.proof),
+             incoming.map(|(p, _)| p),
+             &signature,
+         )?;
++        let proof = self.engine.prove_prepared(pw.clone())?;
+         let state = Statement::parse(&proof.public_inputs)?;
+         ensure!(state == intent.statement, "successor mismatch");
++        if let Some((context, parent)) = transfer {
++            self.engine.measure_direct(pw, &proof, context, parent)?;
++        }
+         Ok((proof, state))
+     }
+     fn commit(&mut self, proof: Proof, state: Statement, balance: u128, approvals: Approvals) {
+@@ -555,7 +561,7 @@
+             opening: t.opening,
+             nonce: t.nonce,
+         };
+-        let (proof, state) = self.advance(&step, None, Some(request))?;
++        let (proof, state) = self.advance(&step, None, Some((t.payment(self.grant), request)))?;
+         ensure!(state.tag == t.tag(self.grant), "debit terms changed");
+         let compact = self.engine.compact(&proof)?;
+         let approvals = self.approvals.seal(
+@@ -632,7 +638,11 @@
+             opening: t.opening,
+             nonce: t.nonce,
+         };
+-        let (proof, state) = self.advance(&step, Some((&incoming, &sent)), None)?;
++        let (proof, state) = self.advance(
++            &step,
++            Some((&incoming, &sent)),
++            Some((t.credit(&sent), payment)),
++        )?;
+         ensure!(state.tag == relation::credit_tag(&sent), "credit binding");
+         let compact = self.engine.compact(&proof)?;
+         let approvals = self.approvals.seal(

@@ -94,6 +94,22 @@ enum class AtomicPrivateSettlementOperationV1(
         1024 * 1024,
     ),
 
+    /** Fetch the material covered by a committee validator's availability share. */
+    RETAINED_PROOF(
+        "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+        AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+        setOf("manifest", "availability"),
+        12 * 1024 * 1024,
+    ),
+
+    /** Fetch an encrypted retained capsule under the current governed auditor policy. */
+    RETAINED_CAPSULE(
+        "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+        AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+        setOf("manifest", "availability", "audit_policy"),
+        12 * 1024 * 1024,
+    ),
+
     /** Submit one purpose-separated governed auditor approval. */
     AUDIT_APPROVAL(
         "/v1/nexus/private-settlements/legs/{payload_digest}/audit-approvals",
@@ -243,7 +259,7 @@ class AtomicPrivateSettlementJsonResponseV1 internal constructor(
     private val body: ByteArray = responseBytes.copyOf()
     private var closed: Boolean = false
 
-    /** Defensive copy suitable for a native decoder. */
+    /** Defensive copy for a native decoder. Retained reads preserve the exact verified bytes. */
     fun bytes(): ByteArray = synchronized(this) {
         check(!closed) { "atomic private settlement response is closed" }
         body.copyOf()
@@ -285,6 +301,16 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
 
         data class CommitteeProof(
             override val payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        ) : RestrictedResponseVerification()
+
+        data class RetainedProof(
+            override val payloadDigest: AtomicPrivateSettlementIdentifierV1,
+            val requestJson: ByteArray,
+        ) : RestrictedResponseVerification()
+
+        data class RetainedCapsule(
+            override val payloadDigest: AtomicPrivateSettlementIdentifierV1,
+            val requestJson: ByteArray,
         ) : RestrictedResponseVerification()
 
         data class AuditorCapsule(
@@ -455,31 +481,58 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         payloadDigest: AtomicPrivateSettlementIdentifierV1,
         request: AtomicPrivateSettlementPreparedRequestV1,
         auditorSigningContext: OperatorSigningContext,
-    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> {
-        require(auditorSigningContext.networkId() == localSigningContext.networkId()) {
-            "auditor signing context must use the settlement client's exact network"
+    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> =
+        getRestrictedLeg(
+            payloadDigest, request, AtomicPrivateSettlementOperationV1.AUDITOR_CAPSULE, auditorSigningContext,
+        ) {
+            RestrictedResponseVerification.AuditorCapsule(payloadDigest, it, auditorSigningContext.publicKey())
         }
-        requireOperation(request, AtomicPrivateSettlementOperationV1.AUDITOR_CAPSULE)
-        val path = operationPath(request.operation, payloadDigest)
+
+    /** Fetch a retained proof bound to the supplied manifest and availability certificate. */
+    fun getRetainedProof(
+        payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        request: AtomicPrivateSettlementPreparedRequestV1,
+        validatorSigningContext: OperatorSigningContext,
+    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> =
+        getRestrictedLeg(
+            payloadDigest, request, AtomicPrivateSettlementOperationV1.RETAINED_PROOF, validatorSigningContext,
+        ) {
+            RestrictedResponseVerification.RetainedProof(payloadDigest, it)
+        }
+
+    /** Fetch a retained encrypted capsule bound to the manifest, certificate and requested access policy. */
+    fun getRetainedCapsule(
+        payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        request: AtomicPrivateSettlementPreparedRequestV1,
+        auditorSigningContext: OperatorSigningContext,
+    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> =
+        getRestrictedLeg(
+            payloadDigest, request, AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE, auditorSigningContext,
+        ) {
+            RestrictedResponseVerification.RetainedCapsule(payloadDigest, it)
+        }
+
+    private fun getRestrictedLeg(
+        payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        request: AtomicPrivateSettlementPreparedRequestV1,
+        operation: AtomicPrivateSettlementOperationV1,
+        signer: OperatorSigningContext,
+        verification: (ByteArray) -> RestrictedResponseVerification,
+    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> {
+        require(signer.networkId() == localSigningContext.networkId()) {
+            "role signing context must use the settlement client's exact network"
+        }
+        requireOperation(request, operation)
         val body = request.bytes()
         return executeMutation(
-            path,
+            operationPath(operation, payloadDigest),
             body,
             identityHeaders = { target, signedBody ->
-                OperatorRequestSigner.buildHeaders(
-                    auditorSigningContext,
-                    "POST",
-                    target,
-                    signedBody,
-                )
+                OperatorRequestSigner.buildHeaders(signer, "POST", target, signedBody)
             },
             expectedIdentifier = payloadDigest,
             expectedIdentifierField = null,
-            restrictedVerification = RestrictedResponseVerification.AuditorCapsule(
-                payloadDigest,
-                body.copyOf(),
-                auditorSigningContext.publicKey(),
-            ),
+            restrictedVerification = verification(body.copyOf()),
         )
     }
 
@@ -589,9 +642,14 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         val result = CompletableFuture<AtomicPrivateSettlementJsonResponseV1>()
         if (restrictedVerification != null) {
             try {
-                checkNotNull(responseVerifier) {
+                val verifier = checkNotNull(responseVerifier) {
                     "restricted private settlement response verifier is not configured"
-                }.requireAvailable()
+                }
+                when (restrictedVerification) {
+                    is RestrictedResponseVerification.RetainedProof,
+                    is RestrictedResponseVerification.RetainedCapsule -> verifier.requireRetainedReadsAvailable()
+                    else -> verifier.requireAvailable()
+                }
             } catch (_: RuntimeException) {
                 result.completeExceptionally(
                     AtomicPrivateSettlementToriiExceptionV1(INVALID_RESPONSE_MESSAGE),
@@ -697,8 +755,12 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                 approvalContext,
             )
             verifyRestrictedResponse(restrictedVerification, body)
-            val canonical = JsonEncoder.encode(parsed).toByteArray(StandardCharsets.UTF_8)
-            return AtomicPrivateSettlementJsonResponseV1(route, canonical)
+            val responseBytes = when (restrictedVerification) {
+                is RestrictedResponseVerification.RetainedProof,
+                is RestrictedResponseVerification.RetainedCapsule -> body
+                else -> JsonEncoder.encode(parsed).toByteArray(StandardCharsets.UTF_8)
+            }
+            return AtomicPrivateSettlementJsonResponseV1(route, responseBytes)
         } catch (_: RuntimeException) {
             throw AtomicPrivateSettlementToriiExceptionV1(INVALID_RESPONSE_MESSAGE)
         }
@@ -720,6 +782,14 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                     exactResponseJson.copyOf(),
                     network,
                     payload,
+                )
+            is RestrictedResponseVerification.RetainedProof ->
+                verifier.verifyRetainedProofResponse(
+                    exactResponseJson.copyOf(), verification.requestJson.copyOf(), network, payload,
+                )
+            is RestrictedResponseVerification.RetainedCapsule ->
+                verifier.verifyRetainedCapsuleResponse(
+                    exactResponseJson.copyOf(), verification.requestJson.copyOf(), network, payload,
                 )
             is RestrictedResponseVerification.AuditorCapsule ->
                 verifier.verifyAuditorCapsuleResponse(
@@ -1022,8 +1092,7 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             "proof_digest",
             "capsule_digest",
             "delta_digest",
-            "old_root",
-            "new_root",
+            "anchor_root",
             "authority_digest",
             "authority_context_height",
             "expiry_height",
@@ -1416,6 +1485,16 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                     "lifecycle_height",
                     "expiry_height",
                     "lifecycle",
+                )
+            route.endsWith("/retained-proof") ->
+                setOf(
+                    "authoritative_height", "manifest", "audit_policy", "committee_authority",
+                    "statement", "proof", "delta", "audit_capsule_digest", "availability",
+                )
+            route.endsWith("/retained-capsule") ->
+                setOf(
+                    "authoritative_height", "manifest", "audit_policy", "access_audit_policy",
+                    "committee_authority", "statement", "delta", "audit_capsule", "availability",
                 )
             route.endsWith("/committee-proof") ->
                 setOf(

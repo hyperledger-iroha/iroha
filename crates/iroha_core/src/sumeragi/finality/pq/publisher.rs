@@ -27,6 +27,7 @@ use super::{
     require_durable, transport::PendingVotesV1,
 };
 
+mod handoff;
 mod taira;
 use taira::TairaSeats;
 
@@ -153,6 +154,15 @@ impl RetainedKeys {
     }
 }
 
+fn valid_assignment(keys: &[PublicKey]) -> bool {
+    is_valid_committee_size(keys.len())
+        && keys.iter().enumerate().all(|(index, key)| {
+            key.try_algorithm().ok() == Some(Algorithm::MlDsa)
+                && key.input_payload_len() == ML_DSA_65_PUBLIC_KEY_BYTES
+                && !keys[..index].contains(key)
+        })
+}
+
 /// Drives local execution signing, untrusted vote ingestion and contiguous
 /// publication. Changes of assignment require an immutable provisioned plan.
 pub struct PqFinalityPublisherV1 {
@@ -161,6 +171,7 @@ pub struct PqFinalityPublisherV1 {
     verifier: SumeragiPqVerifierV1,
     transitions: BTreeMap<u64, Vec<PublicKey>>,
     retained: Option<RetainedKeys>,
+    live: Option<Box<handoff::LivePlan>>,
     taira: Option<TairaSeats>,
     pending: Option<Round>,
 }
@@ -222,15 +233,9 @@ impl PqFinalityPublisherV1 {
             return Err(PqPublisherErrorV1::Genesis);
         }
         if transitions.len() > Self::MAX_TRANSITIONS
-            || transitions.iter().any(|(&height, keys)| {
-                height < 2
-                    || !is_valid_committee_size(keys.len())
-                    || keys.iter().enumerate().any(|(index, key)| {
-                        key.try_algorithm().ok() != Some(Algorithm::MlDsa)
-                            || key.input_payload_len() != ML_DSA_65_PUBLIC_KEY_BYTES
-                            || keys[..index].contains(key)
-                    })
-            })
+            || transitions
+                .iter()
+                .any(|(&height, keys)| height < 2 || !valid_assignment(keys))
         {
             return Err(PqPublisherErrorV1::Transition);
         }
@@ -254,6 +259,7 @@ impl PqFinalityPublisherV1 {
             verifier,
             transitions,
             retained: None,
+            live: None,
             taira,
             pending: None,
         })
@@ -420,6 +426,9 @@ impl PqFinalityPublisherV1 {
             return Ok(result);
         }
 
+        if !self.resolve_handoff(view, height, target, ready)? {
+            return Ok(result);
+        }
         let next_keys = self
             .transitions
             .get(&height)
@@ -461,8 +470,7 @@ impl PqFinalityPublisherV1 {
             result.native_history = Some(Box::new(proof));
             return Ok(result);
         }
-        let mut original = None;
-        if self.pending.is_none() {
+        let original = if self.pending.is_none() {
             let candidate = LocalCandidate::read_while(
                 view,
                 &self.verifier,
@@ -473,6 +481,10 @@ impl PqFinalityPublisherV1 {
             let challenge = &candidate.challenge;
             if let Some(retained) = &self.retained {
                 retained.check(challenge)?;
+            } else if let Some(source) = &self.live
+                && next_keys.is_some()
+            {
+                source.check(challenge)?;
             }
             if let Some(pins) = &self.taira {
                 pins.check_voters(
@@ -540,8 +552,10 @@ impl PqFinalityPublisherV1 {
                 unpublished,
                 beacon,
             });
-            original = Some(candidate.proof);
-        }
+            Some(candidate.proof)
+        } else {
+            None
+        };
         let round = self.pending.as_mut().ok_or(PqSigningErrorV1::Source)?;
         for frame in incoming {
             if round.votes.accept(frame).is_err() {
@@ -573,7 +587,13 @@ impl PqFinalityPublisherV1 {
                 .transitions
                 .remove(&height)
                 .or_else(|| self.retained.take().map(|entry| entry.keys));
-            self.retained = RetainedKeys::after_draw(&block, &self.verifier, &self.transitions);
+            // A live plan is conditional on the actual native outcome, even if
+            // it was installed before startup or the election was cancelled.
+            self.retained = if self.live.is_some() {
+                RetainedKeys::after_draw(&block, &self.verifier, &BTreeMap::new())
+            } else {
+                RetainedKeys::after_draw(&block, &self.verifier, &self.transitions)
+            };
             result.finalized = Some(PqPublishedDecisionV1 {
                 proof,
                 next_keys,

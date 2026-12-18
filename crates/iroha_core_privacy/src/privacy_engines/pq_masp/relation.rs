@@ -706,6 +706,8 @@ pub fn validate_pq_masp_relation_v1(
         if is_zero(&input_witness.nullifier_secret) {
             return Err(PqMaspRelationErrorV1::ZeroWitnessComponent);
         }
+        // TODO: ZK-AUDIT-38. Every input must share the public digest. A payer can recognize
+        // spends by this key but the digest alone cannot distinguish notes that share it.
         if input_witness.note.authorization_key_digest != statement.authorization_key_digest {
             return Err(PqMaspRelationErrorV1::AuthorizationKeyMismatch);
         }

@@ -1,6 +1,7 @@
 package org.hyperledger.iroha.sdk.crypto
 
 import java.nio.charset.StandardCharsets
+import org.hyperledger.iroha.sdk.address.AccountIdCommitment
 import org.hyperledger.iroha.sdk.client.JsonEncoder
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
 import org.hyperledger.iroha.sdk.core.model.NetworkId
@@ -66,10 +67,10 @@ class NativeSignerBridge private constructor() {
             scaffold: ByteArray, publicKey: ByteArray, signature: ByteArray,
         ): Array<ByteArray?>?
 
-        /** Admit a complete canonical account controller through the ABI-34 Rust owner. */
+        /** Admit the fixed-width account commitment through the ABI-34 Rust owner. */
         @JvmStatic
         internal fun validateAccountAddressCanonical(canonical: ByteArray) {
-            require(canonical.size in 1..64 * 1024 * 1024) { "canonical account address exceeds the JNI input bound" }
+            require(canonical.size == AccountIdCommitment.ID_LENGTH) { "canonical address must be exactly 50 bytes" }
             check(nativeAvailable) { "$LIBRARY_NAME is not available in this runtime" }
             val owned = canonical.copyOf()
             val admitted = checkNotNull(nativeValidateAccountAddressCanonical(owned)) {

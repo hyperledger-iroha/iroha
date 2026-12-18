@@ -152,11 +152,28 @@ pub trait BodyStore: BodyReader {
     /// # Errors
     /// A write failure (retried like a store).
     fn prune_through(&self, height: u64) -> io::Result<()>;
+    /// The lock-superseded release (§7.4 body durability): drop the stored bodies `hashes` of the
+    /// unapplied `height`; a body that is not stored is ignored. A store without a limit may keep
+    /// them: its ledger counts nothing.
+    ///
+    /// # Errors
+    /// A write failure (retried like a store).
+    fn release(&self, _height: u64, _hashes: &[Hash32]) -> io::Result<()> {
+        Ok(())
+    }
     /// Whether this store has received local authority to retire this applied height.
     /// An in-flight read that loses its path may then retry its exact source in the
     /// committed store. This is not proof that any replacement body is available.
     fn retirement_authorized(&self, _height: u64) -> bool {
         false
+    }
+    /// The store's capacity and the records it holds, for the kernel's admission ledger
+    /// (§7.4); a store without a limit holds nothing that needs counting.
+    ///
+    /// # Errors
+    /// A failure to list the stored records.
+    fn custody(&self) -> io::Result<super::custody::BodyCustody> {
+        Ok(super::custody::BodyCustody::unbounded())
     }
 }
 

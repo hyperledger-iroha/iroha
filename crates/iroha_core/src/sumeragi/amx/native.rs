@@ -514,15 +514,6 @@ fn decode_retained_leg(
     let result = pending.try_decode_retained(bytes);
     #[cfg(test)]
     retry_probe::retained_attempt(&result, before, budget);
-    #[cfg(test)]
-    if let Ok(owner) = &result {
-        retry_probe::decoded(
-            bytes,
-            owner.canonical(),
-            owner.allocation_bytes().unwrap(),
-            budget,
-        );
-    }
     result
 }
 

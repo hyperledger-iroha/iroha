@@ -2355,6 +2355,9 @@ pub struct FastpqProducer {
     pub max_source_entries: std::num::NonZeroU32,
     /// Complete nonempty source statements admitted before allocation.
     pub max_source_statements: std::num::NonZeroU32,
+    /// Background-priority proof threads, separate from execution and settlement
+    /// verification (None = as many as the process-wide Rayon pool).
+    pub worker_threads: Option<NonZeroUsize>,
 }
 impl Default for FastpqProducer {
     fn default() -> Self {
@@ -2365,6 +2368,7 @@ impl Default for FastpqProducer {
             max_native_steps: d::PRODUCER_MAX_NATIVE_STEPS,
             max_source_entries: d::PRODUCER_MAX_SOURCE_ENTRIES,
             max_source_statements: d::PRODUCER_MAX_SOURCE_STATEMENTS,
+            worker_threads: d::PRODUCER_WORKER_THREADS,
         }
     }
 }
@@ -4194,6 +4198,7 @@ fn execution_policy_canonical_set<'a, T: Encode + 'a>(
 // `pipeline_validity_policy_v1` did (census entries `cfg.*` of
 // specs/zk_runtime_validity_census.json), then remove this digest from genesis metadata.
 pub fn execution_policy_digest_v1(
+    chain_id: &ChainId,
     pipeline: &Pipeline,
     oracle: &Oracle,
     fraud_monitoring: &FraudMonitoring,
@@ -4207,6 +4212,9 @@ pub fn execution_policy_digest_v1(
     const DOMAIN: &[u8] = b"iroha:execution-policy:v1\0";
     const VERSION: u16 = 1;
     let mut policy = ExecutionPolicyFieldsV1::default();
+    // The State cell and Sumeragi instance both depend on this label. NetworkId is
+    // derived from the resulting signed block and cannot enter its own preimage.
+    policy.push("chain_id", chain_id);
     // Pipeline validity and deterministic-effect boundaries. Parallelism, caches, tracing,
     // acceleration selection, and exact signature batching are implementation details.
     policy.push("pipeline.dynamic_prepass", &pipeline.dynamic_prepass);
@@ -4494,13 +4502,12 @@ pub fn execution_policy_digest_v1(
     );
     policy.push("governance.viral.daily_budget", &viral.daily_budget);
     policy.push("governance.viral.halt", &viral.halt);
-    policy.push(
-        "governance.viral.deny_uaids",
-        &execution_policy_canonical_set(viral.deny_uaids.iter()),
-    );
+    // These lists and the telemetry submitters are ordered vectors in the
+    // governance State cell. Signing a deduplicated set loses committed bytes.
+    policy.push("governance.viral.deny_uaids", &viral.deny_uaids);
     policy.push(
         "governance.viral.deny_binding_digests",
-        &execution_policy_canonical_set(viral.deny_binding_digests.iter()),
+        &viral.deny_binding_digests,
     );
     policy.push(
         "governance.viral.promo_starts_at_ms",
@@ -4612,16 +4619,11 @@ pub fn execution_policy_digest_v1(
     );
     policy.push(
         "governance.sorafs_telemetry.submitters",
-        &execution_policy_canonical_set(sorafs_telemetry.submitters.iter()),
+        &sorafs_telemetry.submitters,
     );
-    let per_provider_submitters = sorafs_telemetry
-        .per_provider_submitters
-        .iter()
-        .map(|(provider, accounts)| (*provider, execution_policy_canonical_set(accounts.iter())))
-        .collect::<Vec<_>>();
     policy.push(
         "governance.sorafs_telemetry.per_provider_submitters",
-        &per_provider_submitters,
+        &sorafs_telemetry.per_provider_submitters,
     );
     policy.push(
         "governance.sorafs_provider_owners",
@@ -4702,6 +4704,32 @@ pub fn execution_policy_digest_v1(
     policy.push(
         "governance.parliament_timed_ovn.max_corpus_entries",
         &timed_ovn.max_corpus_entries,
+    );
+    // The public signer-provider binding is part of the governance projection,
+    // including the absence of a provider. Private signing material stays local.
+    policy.push(
+        "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
+        &governance
+            .parliament_tle_key_lifecycle
+            .session_lifetime_blocks,
+    );
+    policy.push(
+        "governance.parliament_tle_key_lifecycle.max_fresh_ballots_per_session",
+        &governance
+            .parliament_tle_key_lifecycle
+            .max_fresh_ballots_per_session,
+    );
+    policy.push(
+        "governance.parliament_tle_partial_release_signer_provider_handle",
+        &governance.parliament_tle_partial_release_signer_provider_handle,
+    );
+    policy.push(
+        "governance.parliament_tle_partial_release_signer_provider_revision",
+        &governance.parliament_tle_partial_release_signer_provider_revision,
+    );
+    policy.push(
+        "governance.parliament_tle_partial_release_signer_provider_policy_digest",
+        &governance.parliament_tle_partial_release_signer_provider_policy_digest,
     );
     for (name, size) in [
         (
@@ -5511,7 +5539,8 @@ pub struct Pipeline {
     pub ivm_cache_max_decoded_ops: usize,
     /// Aggregate IVM preparation/runtime allocation retention budget (bytes; 0 disables).
     pub ivm_cache_max_bytes: usize,
-    /// Finite active IVM allocation budget, distinct from idle retention (zero denies allocation).
+    /// State execution pool in bytes, separate from idle cache retention.
+    /// Startup requires at least [`defaults::pipeline::IVM_EXECUTION_MIN_BYTES`].
     pub ivm_execution_max_bytes: usize,
     /// Original State capture work policy, independent of allocation and committed validity.
     pub state_capture: StateCapture,
@@ -7033,6 +7062,8 @@ pub struct Torii {
     pub query_fanout_max_working_set_bytes: Bytes,
     /// Maximum initial native-finality/anchor working set within the same shared fanout pool.
     pub finality_max_working_set_bytes: Bytes,
+    /// Bytes shared by Torii contract execution, governance manifest checks and stream block reads.
+    pub endpoint_execution_max_bytes: Bytes,
     /// Bytes retained by this node's authenticated SCCP history-node cache.
     pub sccp_history_cache_max_bytes: Bytes,
     /// Absolute deadline for one admitted App routed-read body.
@@ -7256,6 +7287,10 @@ impl fmt::Debug for Torii {
             .field(
                 "finality_max_working_set_bytes",
                 &self.finality_max_working_set_bytes,
+            )
+            .field(
+                "endpoint_execution_max_bytes",
+                &self.endpoint_execution_max_bytes,
             )
             .field(
                 "sccp_history_cache_max_bytes",

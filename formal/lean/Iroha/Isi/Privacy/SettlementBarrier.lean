@@ -52,10 +52,10 @@ structure Delta where
   ordinal : Nat
   key : PoolKey
   asset : Nat
-  oldRoot : Nat
-  newRoot : Nat
-  oldEpoch : Nat
-  newEpoch : Nat
+  /-- The retained root the spends prove membership under, and its epoch. A delta names no
+  successor: finalization appends its outputs to whatever head is current. -/
+  anchorRoot : Nat
+  anchorEpoch : Nat
   nullifiers : List Nat
   outputs : List Nat
   encrypted : List Encrypted
@@ -150,8 +150,7 @@ def Manifest.valid (c : Wire) (m : Manifest) : Bool :=
 def Delta.valid (d : Delta) : Bool :=
   d.version == 1 &&
   [d.bundle,d.key.route.incarnation,d.asset,d.statement,d.proof,d.capsule,d.audit].all (· != 1) &&
-  [d.key.id,d.oldRoot,d.newRoot,d.oldEpoch,d.auditEpoch].all (· != 0) &&
-  d.oldRoot != d.newRoot && decide (d.oldEpoch < u64Max) && d.newEpoch == d.oldEpoch+1 &&
+  [d.key.id,d.anchorRoot,d.anchorEpoch,d.auditEpoch].all (· != 0) &&
   d.nullifiers.length == 2 && d.outputs.length == 3 && d.encrypted.length == 3 &&
   !d.nullifiers.contains 0 && !d.outputs.contains 0 && decide d.nullifiers.Nodup &&
   decide d.outputs.Nodup && decide (d.encrypted.map Encrypted.recipient).Nodup &&
@@ -214,9 +213,10 @@ def Barrier.valid (c : Wire) (b : Barrier) : Bool :=
     return d.valid && r.signedKeys c && q.verify c r i body).getD false) &&
   c.preparedHash m b.catalog b.deltas b.statements == some b.prepared
 
+/-- Staged-lock keys. No key names a pool head: registered legs on one pool share it, and
+each appends at finalization. -/
 inductive Resource where
   | bundle (id : Nat)
-  | poolHead (key : PoolKey) (epoch root : Nat)
   | nullifier (key : PoolKey) (n : Nat)
   | output (key : PoolKey) (v : Nat)
   | recipient (id : Nat)
@@ -240,7 +240,7 @@ row per pinned funding lock, all derived from the stored bundle row alone. -/
 def Barrier.resourceRows (b : Barrier) (h : Nat) (pins : List Nat) : List (Resource × Lock) :=
   (.bundle b.manifest.bundle, .barrier b h pins) :: ((b.deltas.zipIdx.flatMap fun (d,i) =>
     let owner := Lock.resource b.manifest.bundle b.prepared i
-    ((Resource.poolHead d.key d.oldEpoch d.oldRoot :: d.nullifiers.map (.nullifier d.key)) ++
+    (d.nullifiers.map (Resource.nullifier d.key) ++
       d.outputs.map (Resource.output d.key) ++ d.encrypted.map (fun o => Resource.recipient o.recipient)).map (·,owner)) ++
     pins.zipIdx.map fun (id,i) => (Resource.accountLock id, Lock.resource b.manifest.bundle b.prepared i))
 

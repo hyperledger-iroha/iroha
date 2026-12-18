@@ -7,6 +7,48 @@ use crate::{
     sumeragi_lanes::{SumeragiLaneMerge, SumeragiLaneMergeSection},
 };
 
+impl SignedBlock {
+    /// Try to write the original proposal into an exact, already admitted destination.
+    ///
+    /// Only `true` makes the entire slice valid. On a miss discard all scratch
+    /// bytes and use [`Self::write_resultless_proposal_wire`] for the ordinary
+    /// checks and errors. This is an encoding operation, never a verification.
+    #[must_use]
+    pub fn try_write_resultless_proposal_wire_into(&self, bytes: &mut [u8]) -> bool {
+        let Some((version, frame)) = bytes.split_first_mut() else {
+            return false;
+        };
+        let Some(payload_len) = frame.len().checked_sub(norito::core::Header::SIZE) else {
+            return false;
+        };
+        if self.lane_merge().is_some()
+            || norito::core::decode_limits_active()
+            || norito::core::encode_work_accounting_active()
+            || enforce_payload_len_limit(payload_len).is_err()
+        {
+            return false;
+        }
+        // Without a merged suffix the complete stored payload is the proposal
+        // payload. Keep its ordinary row encoders. Only result and certificate
+        // are absent. Norito patches child lengths and the frame checksum in
+        // the caller's backing, with no streaming measurement pass.
+        let proposal = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&self.signatures),
+            payload: OutputFieldRef(&self.payload),
+            result: None,
+            commit_certificate: None,
+        };
+        if !matches!(
+            norito::core::try_canonical_frame_into_scratch(&proposal, frame),
+            Ok(Some(used)) if used == frame.len()
+        ) {
+            return false;
+        }
+        *version = Self::WIRE_VERSION;
+        true
+    }
+}
+
 /// The sole `SignedBlock` payload layout, with only execution-derived fields projected.
 #[derive(Encode)]
 pub(super) struct Proposal<'a> {

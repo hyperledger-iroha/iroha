@@ -218,17 +218,17 @@ public sealed class PetalImageTests
     {
         var frame = Cells(3);
         var image = PetalTestSupport.Square(frame, 1024, 1);
+        PetalColor[] colors = [PetalPalette.Default.Pink, new PetalColor(196, 195, 236), PetalPalette.Default.Ice];
         var checkedSlots = 0;
         for (var ring = 0; ring < PetalLayout.RingCount; ring++)
         {
             for (var slot = 0; slot < PetalLayout.RingSlots[ring]; slot++)
             {
                 var c = PetalLayout.SlotCenter(ring, slot);
-                var value = image.Data[((int)c.Y * 1024 + (int)c.X) * 3];
-                if (frame.Dots[PetalLayout.RingOffset(ring) + slot])
-                    Assert.True(value > 150, $"ring {ring} slot {slot} should be lit");
-                else
-                    Assert.Equal(0, value);
+                var at = ((int)c.Y * 1024 + (int)c.X) * 3;
+                var value = new PetalColor(image.Data[at], image.Data[at + 1], image.Data[at + 2]);
+                var lit = frame.Dots[PetalLayout.RingOffset(ring) + slot];
+                Assert.Equal(lit ? colors[ring] : PetalPalette.Default.Background, value);
                 checkedSlots++;
             }
         }
@@ -241,10 +241,13 @@ public sealed class PetalImageTests
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new PetalRenderOptions { Size = 0 });
         Assert.Throws<ArgumentOutOfRangeException>(() => new PetalRenderOptions { Supersample = 5 });
-        Assert.Equal(new PetalColor(245, 175, 208), PetalPalette.Default.Pink);
-        Assert.Equal(new PetalColor(25, 24, 24), PetalPalette.Default.Backdrop);
-        Assert.Equal(new PetalColor(20, 4, 14), PetalPalette.Default.Ink);
-        Assert.Equal(PetalPalette.Default.Light, PetalRenderer.Shade(Cells(1), 72.0, 72.0));
+        Assert.Equal(new PetalColor(255, 168, 216), PetalPalette.Default.Pink);
+        Assert.Equal(new PetalColor(136, 222, 255), PetalPalette.Default.Ice);
+        Assert.Equal(new PetalColor(38, 10, 78), PetalPalette.Default.Backdrop);
+        Assert.Equal(new PetalColor(17, 3, 32), PetalPalette.Default.Ink);
+        Assert.Equal(PetalPalette.Default.Pink, PetalRenderer.Shade(Cells(1), 72.0, 72.0));
+        Assert.Equal(PetalPalette.Default.Pink, PetalRenderer.Shade(Cells(1), 72.0, 46.0));
+        Assert.Equal(PetalPalette.Default.Light, PetalRenderer.Shade(Cells(1), 72.0, 38.0));
         Assert.Equal(PetalPalette.Default.Background, PetalRenderer.Shade(Cells(1), 2.0, 1000.0));
         // outside the square the bands: a light pilot's fill (ロ is hollow in the middle), a gutter
         Assert.Equal(PetalPalette.Default.Light, PetalRenderer.Shade(Cells(1), 6.5 + 12.5, -312.0 + 12.5));
@@ -268,6 +271,9 @@ public sealed class PetalImageTests
         var finder = list.Finders[0];
         Assert.Equal(new PetalPoint(72.0, 72.0), finder.Center);
         Assert.Equal(5, finder.PetalCenters.Count);
+        Assert.Equal(5, finder.StamenCenters.Count);
+        Assert.Equal(new PetalPoint(72.0, 46.0), finder.StamenCenters[0]);
+        Assert.Equal(6.0, finder.StamenRadius);
         Assert.True(Math.Abs(finder.PetalCenters[0].X - 72.0) < 1e-9 && Math.Abs(finder.PetalCenters[0].Y - 38.0) < 1e-9);
         Assert.True(Math.Abs(finder.NotchCenters[0].Y - 12.0) < 1e-9);
         // the backdrop is every # cell of the 天 lattice
@@ -297,6 +303,7 @@ public sealed class PetalImageTests
 
         Assert.Equal(cells.Dots.Count(static d => d), list.Dots.Count);
         Assert.All(list.Dots, static dot => Assert.Equal(9.0, dot.Radius));
+        Assert.All(list.Dots, dot => Assert.Equal(list.DotColor(dot), PetalRenderer.Shade(cells, dot.Center.X, dot.Center.Y)));
         Assert.All(list.Dots, dot => Assert.True(cells.Dots[PetalLayout.RingOffset(dot.Ring) + dot.Slot]));
         Assert.Equal((double)PetalLayout.PetalHalfLength, PetalDrawList.PetalHalfLength);
         Assert.Equal((double)PetalLayout.PetalHalfWidth, PetalDrawList.PetalHalfWidth);
@@ -323,6 +330,74 @@ public sealed class PetalImageTests
             var at = ((py + 322) * 1024 + px) * 3;
             Assert.Equal(expected, new PetalColor(card.Data[at], card.Data[at + 1], card.Data[at + 2]));
         }
+    }
+
+    [Fact]
+    public void BitmapPlayerReusesOnlyGeometryAcrossCardsAndResizes()
+    {
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_182, 5), 1);
+        var palette = PetalPalette.Default with
+        {
+            Background = new(249, 22, 241),
+            Backdrop = new(196, 250, 23),
+            Pink = new(5, 2, 3),
+            Ice = new(3, 196, 7),
+        };
+        var player = new PetalFramePlayer(encoder, firstFrame: 65_535, palette: palette);
+        foreach (var (size, s) in new[] { (256, 1), (320, 4), (384, 2), (256, 3), (192, 4), (257, 2) })
+        {
+            var options = new PetalRenderOptions { Size = size, Supersample = s };
+            Assert.Equal(size != 257, PetalRenderer.Prepared.Supports(options));
+            foreach (var ms in new[] { 0, 40, 740, 0 })
+            {
+                var time = TimeSpan.FromMilliseconds(ms);
+                var expected = PetalRenderer.Render(encoder.Cells(player.FrameAt(time)), options with { Palette = palette });
+                var image = player.RenderAt(time, options);
+                Assert.True(expected.Data.AsSpan().SequenceEqual(image.Data), $"size {size}, samples {s}, time {ms}");
+                image.Data.AsSpan().Clear();
+            }
+        }
+
+        Assert.False(PetalRenderer.Prepared.Supports(new PetalRenderOptions { Size = 1088 }));
+    }
+
+    [Fact]
+    public void CompactBandsReuseCoverageAcrossSupersamplingAndPaletteChanges()
+    {
+        var cells = new PetalStreamEncoder(PetalTestSupport.Payload(700, 2), 2).Cells(1);
+        var options = new PetalRenderOptions { Size = 320, Supersample = 1 };
+        var one = PetalRenderer.Render(cells, options);
+        var two = PetalRenderer.Render(cells, options with { Supersample = 2 });
+        var grey = new PetalColor(73, 73, 73);
+        var palette = new PetalPalette(grey, grey, grey, grey, grey) { Ice = grey };
+        var plain = PetalRenderer.Render(cells, options with { Palette = palette });
+        // The square occupies rows 100.625 to 420.625, including two partial rows.
+        foreach (var (from, to) in new[] { (0, 100), (421, one.Height) })
+        {
+            var start = from * 320 * 3;
+            var length = (to - from) * 320 * 3;
+            Assert.True(one.Data.AsSpan(start, length).SequenceEqual(two.Data.AsSpan(start, length)));
+            Assert.False(plain.Data.AsSpan(start, length).ContainsAnyExcept((byte)73));
+        }
+    }
+
+    [Fact]
+    public void PreparedBitmapResolvesOverlapAndNoncanonicalTurnsWithTheReferenceShader()
+    {
+        var options = new PetalRenderOptions { Size = 192, Supersample = 4 };
+        var prepared = new PetalRenderer.Prepared(options);
+        var cells = Cells(5);
+        Array.Fill(cells.Petals, true);
+        Array.Fill(cells.Dots, true);
+        for (byte turn = 0; turn <= PetalTurns.TurnPositions; turn++)
+        {
+            Array.Fill(cells.Turns, turn);
+            var expected = PetalRenderer.Render(cells, options);
+            Assert.True(expected.Data.AsSpan().SequenceEqual(prepared.Render(cells).Data), $"turn {turn}");
+        }
+
+        cells.Kana[0] = new PetalKanaSymbol(16, false);
+        Assert.Throws<ArgumentException>(() => prepared.Render(cells));
     }
 
     [Fact]

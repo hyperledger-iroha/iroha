@@ -40,13 +40,19 @@ fn successful_claim_fee_exemption_uses_exact_account_identity() {
     let (_, mut nexus, _, payload) = multi_component_fee_quote_fixture();
     let authority = payload.authority;
     let (other_authority, _) = gen_account_in("fee_quote_other");
-    assert!(!successful_claim_fee_authority_allowed(&nexus.fees, &authority));
+    assert!(!successful_claim_fee_authority_allowed(
+        &nexus.fees,
+        &authority
+    ));
     nexus
         .fees
         .successful_claim_fee_exempt_authorities
         .try_insert(authority.clone())
         .expect("fixture fee exemption");
-    assert!(successful_claim_fee_authority_allowed(&nexus.fees, &authority));
+    assert!(successful_claim_fee_authority_allowed(
+        &nexus.fees,
+        &authority
+    ));
     assert!(!successful_claim_fee_authority_allowed(
         &nexus.fees,
         &other_authority
@@ -119,7 +125,10 @@ fn original_claim_metadata_refusal_defers_fee_quote_and_retries_exact_payload() 
     // Otherwise an earlier root-scope decode refusal could mask an erased claim refusal.
     let original_reader = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
-        || successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50).unwrap_err(),
+        || {
+            successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50)
+                .unwrap_err()
+        },
     );
     assert_eq!(
         original_reader.reason(),
@@ -205,7 +214,10 @@ fn original_claim_alias_refusal_after_metadata_defers_fee_quote_and_retries() {
     let metadata_prefix = minimum_prefix(false);
     let original_reader = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, metadata_prefix, 32),
-        || successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50).unwrap_err(),
+        || {
+            successful_claim_fee_exempt_payload(&world.view(), &nexus.fees, &payload, 50)
+                .unwrap_err()
+        },
     );
     assert_eq!(
         original_reader.reason(),
@@ -301,7 +313,13 @@ fn original_claim_fee_admission_latches_refusal_before_debit_and_publication() {
         assert!(!is_initial_genesis_context(&attempt));
         let error = norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
-            || validate_transaction_fee_admission(&mut attempt, &transaction).unwrap_err(),
+            || {
+                validate_transaction_fee_admission(
+                    &mut attempt,
+                    &crate::executor::ExecutionFeeInput::new(&transaction),
+                )
+                .unwrap_err()
+            },
         );
         assert!(matches!(error, ValidationFail::InternalError(_)));
         assert_eq!(
@@ -332,7 +350,11 @@ fn original_claim_fee_admission_latches_refusal_before_debit_and_publication() {
     assert_eq!(transaction.encode(), original_transaction);
     let mut retry_block = state.block(header);
     let mut retry = retry_block.transaction();
-    validate_transaction_fee_admission(&mut retry, &transaction).unwrap();
+    validate_transaction_fee_admission(
+        &mut retry,
+        &crate::executor::ExecutionFeeInput::new(&transaction),
+    )
+    .unwrap();
     assert!(!retry.is_execution_deferred());
     assert_eq!(
         retry.world.assets().get(&payer).unwrap().as_ref(),
@@ -435,6 +457,122 @@ fn fee_quote_discovers_pipeline_gas_and_matches_strict_signed_payload_quote() {
     assert_eq!(strict.authority_balances.len(), 2);
     assert_eq!(strict.authority_charge_assets.len(), 2);
 }
+
+#[test]
+fn transfer_admission_checks_limits_and_balance_without_a_gas_tail() {
+    let (world, nexus, mut pipeline, mut payload) = multi_component_fee_quote_fixture();
+    pipeline.gas.accepted_assets.clear();
+    let asset = nexus.fees.fee_asset_id.clone();
+    let payer = AssetId::new(asset.clone(), payload.authority.clone());
+    payload.instructions = vec![InstructionBox::from(Transfer::asset_quantity(
+        payer.clone(),
+        1_u32,
+        BOB_ID.clone(),
+    ))]
+    .into();
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let evaluate = |payload: &TransactionPayload| {
+        evaluate_nexus_fee_admission_payload(
+            &world.view(),
+            &nexus,
+            &nexus.fees,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            FeeQuoteSubject::Draft {
+                payload,
+                witness: &witness,
+            },
+            0,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+            true,
+        )
+        .map(ValidatedFeeAdmission::into_rejection_tail_quote)
+    };
+    let error =
+        crate::execution_attempt::expect_completed_rejection(evaluate(&payload).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::InvalidFeeIntent);
+    payload.fee_payment = FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            asset,
+            nexus.fees.base_fee.clone(),
+        )],
+        None,
+    );
+    assert_eq!(evaluate(&payload).unwrap(), None);
+    let quote = quote_nexus_fee_admission_payload(
+        &world.view(),
+        &nexus,
+        &pipeline,
+        &crate::gas::DEFAULT_ZK_GAS,
+        &payload,
+        &witness,
+        0,
+        None,
+        1,
+        Some(DataSpaceId::UNIVERSAL),
+    )
+    .unwrap();
+    assert_eq!(
+        quote.authority_balances[&payer],
+        Quantity::from(1_000_000_u32)
+    );
+    assert_eq!(quote.authority_charge_assets[&FeeChargeKind::Nexus], payer);
+}
+
+#[test]
+fn admission_aggregates_shared_gas_and_nexus_funding_before_checking_balances() {
+    let (world, mut nexus, mut pipeline, payload) = multi_component_fee_quote_fixture();
+    let asset = nexus.fees.fee_asset_id.clone();
+    pipeline.gas.accepted_assets = vec![asset.canonical_address()];
+    pipeline.gas.units_per_gas[0].asset = asset.canonical_address();
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let evaluate = |nexus: &iroha_config::parameters::actual::Nexus| {
+        evaluate_nexus_fee_admission_payload(
+            &world.view(),
+            nexus,
+            &nexus.fees,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            FeeQuoteSubject::Draft {
+                payload: &payload,
+                witness: &witness,
+            },
+            0,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+            false,
+        )
+        .map(ValidatedFeeAdmission::into_rejection_tail_quote)
+    };
+    let quote = evaluate(&nexus).unwrap().expect("pipeline gas tail");
+    let payer = AssetId::new(asset, payload.authority.clone());
+    assert_eq!(quote.charges.len(), 2);
+    assert_eq!(quote.authority_balances.len(), 1);
+    assert_eq!(
+        quote.authority_balances[&payer],
+        Quantity::from(1_000_000_u32)
+    );
+    for kind in [FeeChargeKind::Nexus, FeeChargeKind::PipelineGas] {
+        assert_eq!(quote.authority_charge_assets[&kind], payer);
+    }
+    // The payer can fund either component alone, but cannot fund both.
+    nexus.fees.base_fee = Quantity::from(1_000_000_u32);
+    let error = crate::execution_attempt::expect_completed_rejection(evaluate(&nexus).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+    let required = nexus
+        .fees
+        .base_fee
+        .checked_add(&quote.charges[1].max_bound)
+        .unwrap();
+    assert!(
+        error
+            .reason()
+            .contains(&format!("requires {required}, available 1000000"))
+    );
+}
+
 /// The fee bound and the fee quote of a proof-bearing transaction follow the verification
 /// gas schedule of the committed ZK validity policy the quoting view holds: not the protocol
 /// default, and not a schedule the node installed.
@@ -455,8 +593,12 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
         .expect("a policy that differs in gas is valid");
     {
         let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
-        crate::state::set_parameter_cell_for_testing(&mut parameters, Parameter::Custom(policy.clone().into_custom_parameter()), world.sccp_committee_generations.allocation_budget())
-            .expect("valid fixture parameters");
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            Parameter::Custom(policy.clone().into_custom_parameter()),
+            world.sccp_committee_generations.allocation_budget(),
+        )
+        .expect("valid fixture parameters");
         parameters.commit();
     }
     let fixture = crate::zk::test_utils::native_framing_fixture_envelope(
@@ -510,7 +652,17 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
     assert_eq!(count, 1);
     assert_eq!(gas_committed - gas_default, delta);
 
-    // The quote charges pipeline gas at three units per gas unit (the fixture rate).
+    // The first witness also writes the authority controller. Price that record
+    // independently of the proof schedule, then apply the fixture's rate of three.
+    assert!(
+        view.world()
+            .account_controller(&payload.authority)
+            .is_none()
+    );
+    let controller = iroha_data_model::account::AccountController::single(
+        iroha_test_samples::sample_account_key(&payload.authority).expect("fixture signing key"),
+    );
+    let record_gas = crate::gas::account_controller_record_gas(&controller);
     let pipeline_gas_bound = |zk_gas: &ConfidentialGas| {
         let draft = quote_nexus_fee_admission_draft(
             view.world(),
@@ -537,11 +689,11 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
     };
     assert_eq!(
         pipeline_gas_bound(&committed),
-        Quantity::from(u128::from(gas_committed) * 3)
+        Quantity::from(u128::from(gas_committed + record_gas) * 3)
     );
     assert_eq!(
         pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS),
-        Quantity::from(u128::from(gas_default) * 3)
+        Quantity::from(u128::from(gas_default + record_gas) * 3)
     );
     assert_ne!(
         pipeline_gas_bound(&committed),
@@ -591,6 +743,9 @@ fn fee_quote_and_execution_bill_the_same_bytes_for_single_key_and_multisig_trans
             metered
         );
         assert_eq!(draft().metered_bytes().expect("draft subject"), metered);
+        let input = ExecutionFeeInput::new(signed);
+        assert_eq!(input.metered_bytes().unwrap(), metered);
+        assert_eq!(input.bytes.get(), None, "non-transfer source");
         let signed_bound = fee_bound_for_admission_payload(
             FeeQuoteSubject::Signed(signed),
             &crate::gas::DEFAULT_ZK_GAS,
@@ -645,4 +800,71 @@ fn fee_quote_and_execution_bill_the_same_bytes_for_single_key_and_multisig_trans
         norito::canonical_frame_len(&one).expect("one-signature envelope")
             < norito::canonical_frame_len(&both).expect("two-signature envelope")
     );
+}
+
+#[test]
+fn transfer_quote_reuses_its_own_measurement_and_keeps_bounded_charges() {
+    let signer = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let authority = AccountId::new(signer.public_key().clone());
+    let definition = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("wonderland", "universal").unwrap(),
+        "rose".parse().unwrap(),
+    );
+    let transaction = TransactionBuilder::new(
+        executor_test_network_id(b"transfer-fee-basis"),
+        authority.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Transfer::asset_quantity(
+        AssetId::new(definition, authority),
+        1_u32,
+        checked_account_id(),
+    )])
+    .sign(signer.private_key());
+    let input = ExecutionFeeInput::new(&transaction);
+    assert!(std::ptr::eq(input.transaction(), &transaction));
+    let quote = FeeQuoteSubject::Execution(&input);
+    assert_eq!(input.bytes.get(), None);
+    let bytes = quote.metered_bytes().unwrap();
+    let recorded = input.bytes.get().unwrap();
+    assert_eq!(recorded.1, bytes);
+    // Model a different registry binding without replacing the shared registry.
+    input.bytes.set(Some(("different-transfer-id", usize::MAX)));
+    assert_eq!(quote.metered_bytes().unwrap(), bytes);
+    assert_eq!(input.bytes.get(), Some(recorded));
+    assert!(std::ptr::eq(quote.payload(), transaction.payload()));
+    assert_eq!(
+        quote.metered_bytes().unwrap(),
+        fee_metered_bytes(&transaction).unwrap()
+    );
+    assert_eq!(
+        fee_bound_for_admission_payload(quote, &crate::gas::DEFAULT_ZK_GAS)
+            .unwrap()
+            .0,
+        bytes
+    );
+    norito::core::with_decode_limits_scope(norito::canonical_decode_limits(4096), || {
+        let bounded = ExecutionFeeInput::new(&transaction);
+        assert_eq!(bounded.metered_bytes().unwrap(), bytes);
+        assert_eq!(bounded.bytes.get(), None);
+    });
+    let limits = norito::core::EncodeWorkLimits {
+        max_frame_bytes: 4096,
+        max_byte_visits: 0,
+        max_operations: 0,
+        max_depth: 64,
+    };
+    assert!(matches!(
+        norito::core::with_bounded_encode_work(limits, || quote.metered_bytes()),
+        Err(norito::core::BoundedEncodeWorkError::Refused(_))
+    ));
+    let retry = ExecutionFeeInput::new(&transaction);
+    assert_eq!(retry.bytes.get(), None);
+    assert!(matches!(
+        norito::core::with_bounded_encode_work(limits, || retry.metered_bytes()),
+        Err(norito::core::BoundedEncodeWorkError::Refused(_))
+    ));
+    assert_eq!(retry.bytes.get(), None);
+    assert_eq!(retry.metered_bytes().unwrap(), bytes);
+    assert_eq!(retry.bytes.get(), Some(recorded));
 }

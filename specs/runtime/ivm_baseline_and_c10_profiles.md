@@ -1,22 +1,63 @@
 # IVM baseline and C10 host profiles
 
-The November 18 owner decision authorizes a distinct release wire identity and coordinated decoder rollout for certified C10 outputs. The candidate implements the dormant C10 catalog addition, governed registration, captured storage and result-family dispatch. Combined-source qualification is in progress. ABI V1 and the default Kotodama target continue to use Taira’s frozen baseline engine. This record
-couples to `specs/live_runtime_upgrades.md` (immutable definitions, selection-based dispatch,
-governed retirement) and `specs/runtime_baseline_catalog.json`.
+## Account commitment candidate
+
+ABI V1 and Kotodama's default target (`abi-v1`) use the baseline engine with its
+49-byte header and unchanged gas schedule. [Account recovery](../account_id_commitment.md#66-ivm-and-kotodama)
+now takes `&NoritoBytes(AccountController)` in `r11` of `ACCOUNT_RECOVERY_PROPOSE`.
+This changes the ABI hash. Recompile and redeploy contracts built for the old ABI.
+The [Taira decision](../account_id_commitment.md#92-owner-decision-and-taira)
+requires a fresh genesis. The [upgrade rules](../live_runtime_upgrades.md)
+preserve the meaning of every definition in a live selection.
+
+The [baseline catalog](../runtime_baseline_catalog.json),
+[instruction layouts](../runtime_baseline_instruction_layouts.tsv) and
+[ABI declarations](../first_release_history_cutover.json) pin the candidate.
+The [wire identity test](../../crates/iroha_core/src/snapshot/byte_accounting_tests.rs)
+checks the release wire identity alongside the baseline ABI.
+
+| Candidate identity | Digest |
+| --- | --- |
+| Baseline selection | `618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf` |
+| Baseline host profile `abi.v1` | `2bbf19c2da8be6ff3ccc8ef7a275dc35b5be40684abd5efa03f5fee5e693ad05` |
+| Baseline ABI V1 | `9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623` |
+| Baseline gas schedule | `af5a27f5fc57ebfb9eae3c4f8a25091ce78d97ff7797dbc3b304a0091069731f` |
+| `RegisterSmartContractCode` instruction layout | `9af4ef928a96bef000303e91a90906ae8f858979a05490df64469a1dddc1b7e5` |
+| `iroha.register` instruction layout | `f9f09d087624867566728508bd289614c0991616aeac642b9633b476f92da25e` |
+| C10 ABI V1 | `53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5` |
+| Release wire identity | `89515a0cd3212939c24bbd048a38ceb464e45623d5e6aca0d3318b0fded6479b` |
+
+C10 has its own 48-byte header. The catalog publishes `iroha.runtime.ivm_c10.v1`
+as a dormant addition. Only a governed change can select the C10 host profile.
+Combined-source qualification remains open.
+
+The [original capture](../../crates/ivm/tests/fixtures/baseline_v1/README.md)
+and its capture program remain fixed at `77600a4840`. The
+[reviewed replay](../../crates/ivm/tests/fixtures/baseline_cutover/README.md)
+checks all 499 cases by ID. After deriving the ABI and code hash changes, 215
+cases have reviewed differences and 284 need no additional row. Admission,
+outcomes, instruction counts, return values and faults apart from code identity
+remain equal. The [differential test](../../crates/ivm/tests/baseline_v1_differential.rs)
+rejects missing, stale or unexpected differences.
 
 ## Decision
 
-The IVM ABI consolidation ("C10", commit `c5511ebfc4` and its follow-ups) changed contracts that
-Taira's installed baseline selection depends on. Installed definitions never change meaning, so
-the release:
+The November C10 consolidation (`c5511ebfc4` and its follow-ups) affected contracts
+that Taira's then-installed selection depended on. The decision and phase records
+below describe those historical revisions. The phase 4 and step 6 gates that
+reconstructed Taira's selection and required its original hashes apply only to
+those revisions. The [candidate checks](#account-commitment-candidate) use the
+new catalog and the reviewed replay.
 
-1. restores the installed baseline exactly: selection `56c23286…`, HostProfile `abi.v1`
+The November release plan required two changes.
+
+1. Restore the installed baseline with selection `56c23286…`, HostProfile `abi.v1`
    `d50c38a8…`, ABI hash `7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7`,
    gas schedule `af5a27f5fc57ebfb9eae3c4f8a25091ce78d97ff7797dbc3b304a0091069731f`, the frozen
    instruction layouts (`RegisterSmartContractCode` `dc449482…`, `iroha.register` `6a79ea4e…`)
    and the pre-C10 header, ISA, admission, fault, privacy and gas semantics for every contract
-   that executes under the baseline selection; and
-2. publishes C10 as new definitions: a distinct named HostProfile (still `abi_version = 1`)
+   that executes under the baseline selection.
+2. Publish C10 as new definitions including a distinct named HostProfile (still `abi_version = 1`)
    with its own descriptor and gas schedule, new public payload/result types and registration
    instructions with new wire IDs wherever C10 changed a public payload, packaged as the release
    addition `iroha.runtime.ivm_c10.v1`, and selected only through a governed change set.
@@ -49,8 +90,8 @@ semantics and projection; an internal union never becomes the baseline wire enum
 
 ## Phases
 
-Each phase ends compiling and passing its focused gate. Known baseline failures stay open (never
-re-pinned) until phase 4 closes them.
+Each phase required compilation and its focused checks. The plan kept known
+baseline failures open until phase 4 addressed them.
 
 | Phase | Deliverable and gate | Writes `iroha_data_model`? |
 |---|---|---|
@@ -67,13 +108,14 @@ re-pinned) until phase 4 closes them.
 - Whether the first C10 profile permits mixed-profile nested calls, and their budgeting/error contract.
 - Whether C10 and the runtime-lifecycle profile ship as one composition.
 - Which networks and obligations must drain before the baseline engine is retired and deleted.
-The owner authorized a new release wire identity for the certified C10 output family on November 18. The decoder rollout precedes activation. The installed selections, baseline ABI and gas, and Ironwood fixtures stay pinned.
+
+The owner authorized a new release wire identity for the certified C10 output family on November 18. The decoder rollout precedes activation. The November decision kept the installed selections, baseline ABI and gas, and Ironwood fixtures pinned for that revision.
 
 In the November 18 candidate the release catalog compiles the two C10 registration interfaces, the C10 host and event definitions, and the manifest, captured profile and trigger tables. The universal root can draft this selection through the existing runtime-upgrade route. Only a governed change effective at a certified height opens it. The native registration code checks the selected host, the artifact's advertised C10 ABI, its code hash, the authenticated compiler interface and the C10 manifest signing frame. Restore authenticates the stored registration in both the current and rollback cuts.
 
 The signed contract-artifact GET serves a registered C10 manifest when the request explicitly accepts `application/vnd.iroha.c10-manifest.v1+json`. It returns the network, data-space-scoped artifact, captured host definition and signed C10 manifest. The Rust client checks those identities and verifies the signature under the caller's budget. Original artifact reads retain their previous representation.
 
-The phase records below describe their named snapshots. Release qualification of the combined source requires the certified execution, activation, restore, consumer-decoder and frozen release gates.
+The phase records below describe their named snapshots. Release qualification of the combined source requires the certified execution, activation, restore, consumer-decoder and release gates for the [current candidate](#account-commitment-candidate).
 
 
 ## Phase 1 record (2026-11-16)
@@ -904,14 +946,14 @@ phase 5b files in the copy. The gate logs are under
 
 ### November 18 integration and qualification
 
-The release catalog publishes `iroha.runtime.ivm_c10.v1` as a dormant addition. Its draft
+The November 18 release catalog published `iroha.runtime.ivm_c10.v1` as a dormant addition. Its draft
 binds the C10 host, registration interfaces, storage declarations, event family and certified
 result service in one successor selection. A governed boundary can install this closure.
 The installed baseline still selects its original host. Raw IVM transactions continue to use
 their original interface. Explicit registration and deployed execution resolve the separate C10
 ABI and check its selected definition and restrictions.
 
-The approved certified block schema has wire identity
+Before the account commitment change, the approved certified block schema had wire identity
 `6dd75f608b5935ee4de7fb9c72b1c192c6c906b0963b52cbc83a9865184727b1`. The November 18 C10
 identity `f06b6d0e…` gained the DA proof scheme's corrected label and the exact BLAKE3
 commitment `chunk_root` under the same coordinated decoder rollout; Taira has committed no DA

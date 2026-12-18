@@ -726,12 +726,12 @@ impl StateTransaction<'_, '_> {
             axt_authorization_transitioned,
             dataspace_catalog,
             parameters,
-            nexus: prospective_nexus,
+            nexus: Box::new(prospective_nexus),
             lane_manifests,
             lane_privacy_registry,
-            lane_incarnations,
-            lane_incarnation_lineage,
-            lane_incarnation_activation_heights,
+            lane_incarnations: Box::new(lane_incarnations),
+            lane_incarnation_lineage: Box::new(lane_incarnation_lineage),
+            lane_incarnation_activation_heights: Box::new(lane_incarnation_activation_heights),
             pending_lane_lifecycle,
             canonical_runtime,
         })
@@ -745,12 +745,14 @@ impl StateTransaction<'_, '_> {
         self.world.axt_authorization_transitioned = prepared.axt_authorization_transitioned;
         self.world.dataspace_catalog = prepared.dataspace_catalog;
         self.world.parameters.replace(prepared.parameters);
-        self.nexus = prepared.nexus;
+        self.nexus.stage(prepared.nexus);
         self.lane_manifests = prepared.lane_manifests;
         self.lane_privacy_registry = prepared.lane_privacy_registry;
-        self.lane_incarnations = prepared.lane_incarnations;
-        self.lane_incarnation_lineage = prepared.lane_incarnation_lineage;
-        self.lane_incarnation_activation_heights = prepared.lane_incarnation_activation_heights;
+        self.lane_incarnations.stage(prepared.lane_incarnations);
+        self.lane_incarnation_lineage
+            .stage(prepared.lane_incarnation_lineage);
+        self.lane_incarnation_activation_heights
+            .stage(prepared.lane_incarnation_activation_heights);
         self.pending_lane_lifecycle = Some(prepared.pending_lane_lifecycle);
         if let Some(canonical_runtime) = prepared.canonical_runtime {
             self.canonical_runtime.replace(canonical_runtime);
@@ -764,12 +766,25 @@ struct PreparedConsensusCatalogTransition {
     axt_authorization_transitioned: BTreeSet<DataSpaceId>,
     dataspace_catalog: DataSpaceCatalog,
     parameters: RetainedStateParameters,
-    nexus: iroha_config::parameters::actual::Nexus,
+    nexus: Box<iroha_config::parameters::actual::Nexus>,
     lane_manifests: LaneManifestRegistryHandle,
     lane_privacy_registry: LanePrivacyRegistry,
-    lane_incarnations: BTreeMap<LaneId, Hash>,
-    lane_incarnation_lineage: BTreeMap<LaneId, LaneIncarnationLineage>,
-    lane_incarnation_activation_heights: BTreeMap<LaneId, u64>,
+    // Boxed during preparation so that publication stages them without allocating.
+    #[allow(
+        clippy::box_collection,
+        reason = "publication must not allocate; staging takes a Box"
+    )]
+    lane_incarnations: Box<BTreeMap<LaneId, Hash>>,
+    #[allow(
+        clippy::box_collection,
+        reason = "publication must not allocate; staging takes a Box"
+    )]
+    lane_incarnation_lineage: Box<BTreeMap<LaneId, LaneIncarnationLineage>>,
+    #[allow(
+        clippy::box_collection,
+        reason = "publication must not allocate; staging takes a Box"
+    )]
+    lane_incarnation_activation_heights: Box<BTreeMap<LaneId, u64>>,
     pending_lane_lifecycle: PendingAutoscaleLaneLifecycle,
     canonical_runtime: Option<SnapshotNexusRuntime>,
 }

@@ -169,6 +169,9 @@ pub struct ProviderAdmissionSnapshotOriginalsV1<'a> {
     pub council_head: &'a Vec<u8>,
     /// Original immediate council predecessor, absent only for revision one.
     pub council_predecessor: Option<&'a Vec<u8>>,
+    /// Older council revision frames after the immediate predecessor, newest first
+    /// through the admitted envelope's claimed policy revision.
+    pub council_history: &'a [&'a Vec<u8>],
     /// Original current provider head bytes.
     pub provider_head: &'a Vec<u8>,
     /// Original immediate provider predecessor, absent only for revision one.
@@ -1084,10 +1087,9 @@ impl State {
         consume: impl FnOnce(ProviderAdmissionSnapshotOriginalsV1<'_>) -> Result<T, String>,
     ) -> Result<T, WorldStateSnapshotError> {
         self.with_native_world_state_snapshot_cut_v1(tip, None, budget, |snapshot, world| {
-            consume(retained_provider::admission_rows(
-                snapshot, world, provider, budget,
-            )?)
-            .map_err(WorldStateSnapshotError::from)
+            retained_provider::with_admission_rows(snapshot, world, provider, budget, |rows| {
+                consume(rows).map_err(WorldStateSnapshotError::from)
+            })
         })
     }
 
@@ -1647,45 +1649,6 @@ mod cut_observation_tests {
         ));
         require_cut(&view, &chain.committed(3)).unwrap();
     }
-}
-
-fn admission_originals<'a>(
-    snapshot: &WorldStateSnapshotV1,
-    world: &'a impl WorldReadOnly,
-    subject: Option<iroha_data_model::sorafs::capacity::ProviderId>,
-    budget: &AllocationBudget,
-) -> Result<(&'a Vec<u8>, Option<&'a Vec<u8>>), String> {
-    use crate::query::provider_admission::{AdmissionHistoryPathV1, path, read_head};
-    // The canonical reader can retain two 8 MiB decoded heads and a 2 MiB
-    // predecessor digest frame. Fund this finite scratch before it allocates;
-    // only borrowed originals escape this helper, so the reservation ends here.
-    let _scratch = budget
-        .try_reserve_bytes(18 * 1024 * 1024)
-        .map_err(|error| error.to_string())?;
-    let head = read_head(world, subject)
-        .map_err(|e| e.to_string())?
-        .ok_or("World snapshot native provider admission head is absent")?;
-    let read_original = |suffix: AdmissionHistoryPathV1| -> Result<&'a Vec<u8>, String> {
-        let key = path(subject, suffix);
-        let bytes = world
-            .smart_contract_state()
-            .get(&key)
-            .ok_or("World snapshot native provider admission original is absent")?;
-        require_target(
-            snapshot,
-            "world.smart_contract_state",
-            WorldStateElementKindV1::Table,
-            Some(hash_value(&key)?),
-            hash_value(bytes)?,
-        )?;
-        Ok(bytes)
-    };
-    let bytes = read_original(AdmissionHistoryPathV1::Head)?;
-    read_original(AdmissionHistoryPathV1::Revision(head.revision))?;
-    let previous = (head.revision > 1)
-        .then(|| read_original(AdmissionHistoryPathV1::Revision(head.revision - 1)))
-        .transpose()?;
-    Ok((bytes, previous))
 }
 
 type StreamTokenOriginals<'a> = (&'a Vec<u8>, &'a Vec<u8>);

@@ -216,7 +216,20 @@ impl Kura {
         Ok(root)
     }
 
+    /// Publish one object as a single durable commit: the receipt is issued only after the
+    /// flush that makes its bytes, its name and the directory chain durable together.
     fn persist_fastpq_object(
+        &self,
+        bytes: &[u8],
+        name: &str,
+    ) -> Result<FastpqDurableArtifactReceipt> {
+        iroha_fs::durable_commit(
+            || self.write_fastpq_object(bytes, name),
+            |error| Error::IO(error, self.store_root.join(DIRECTORY).join(name)),
+        )
+    }
+
+    fn write_fastpq_object(
         &self,
         bytes: &[u8],
         name: &str,
@@ -305,7 +318,7 @@ impl Kura {
             limits.max_artifact_bytes.get(),
             KIND,
         )?;
-        if let Some(existing) = existing {
+        if let Some(existing) = existing.as_deref() {
             if existing != bytes {
                 return Err(invalid(
                     path,
@@ -336,7 +349,12 @@ impl Kura {
                 reference.byte_len,
                 &path,
             )?;
-            if !self.publish_bound_noclobber_file_locked(
+            #[cfg(windows)]
+            let install = Self::publish_bound_noclobber_file_locked;
+            #[cfg(not(windows))]
+            let install = Self::promote_bound_noclobber_file_locked;
+            if !install(
+                self,
                 &namespace,
                 &path,
                 &directory.join(TEMPORARY),
@@ -346,15 +364,21 @@ impl Kura {
                 return Err(invalid(path, "FASTPQ artifact appeared during publication"));
             }
         }
-        // Existing bytes might be a previous publication whose directory sync
-        // failed. Presence never skips this exact-object sync/readback barrier.
+        // Both fresh promotions and retries pass the same durability barrier.
+        // Bind the promoted object's bytes before syncing the file and directory
+        // chain, then recheck its identity and bytes through the same descriptor.
+        // A failed sync can leave a visible name, which never suffices for a receipt.
         #[cfg(not(windows))]
         let _durability_original = {
+            // One complete admitted scratch buffer covers both exact reads.
+            // On retry the already compared bytes supply that backing.
+            let mut readback = existing.unwrap_or_else(|| Vec::with_capacity(bytes.len()));
             let (mut file, metadata) = self.open_bound_regular_file_with_exact_bytes_locked(
                 &namespace,
                 &path,
                 bytes,
                 limits.max_artifact_bytes.get(),
+                &mut readback,
                 KIND,
             )?;
             sync_artifact_file(&file).map_err(|error| Error::IO(error, path.clone()))?;
@@ -365,12 +389,15 @@ impl Kura {
                 &mut file,
                 &metadata,
                 bytes,
-                limits.max_artifact_bytes.get(),
+                &mut readback,
                 KIND,
             )?;
+            drop(readback);
             self.inventory_fastpq_artifacts(&namespace, limits)?;
             file
         };
+        #[cfg(windows)]
+        drop(existing);
         #[cfg(windows)]
         let _durability_original =
             self.finish_native_fastpq_object(&namespace, &path, bytes, limits)?;
@@ -640,8 +667,17 @@ impl Kura {
 
     fn open_fastpq_artifact_namespace(&self, create: bool) -> Result<BoundProgressNamespace> {
         self.validate_fastpq_artifact_root()?;
+        let directory = self.store_root.join(DIRECTORY);
+        // The creation helper syncs the root even on EEXIST. On Unix an existing
+        // direct child only needs the descriptor-bound open below. Every receipt,
+        // including a retry after an interrupted mkdir, still requires a fresh
+        // file and full directory-chain sync after the exact bytes are bound.
+        #[cfg(all(unix, not(target_os = "espidf")))]
+        let create = create && self.canonical_sidecar_directory(&directory)?.is_none();
         #[cfg(any(windows, all(unix, not(target_os = "espidf"))))]
         if create {
+            #[cfg(all(test, unix))]
+            DIRECTORY_CREATION_ATTEMPTS.with(|count| count.set(count.get() + 1));
             self.open_or_create_bound_storage_child_directory(
                 &self.store_root_directory,
                 std::ffi::OsStr::new(DIRECTORY),
@@ -649,8 +685,12 @@ impl Kura {
         }
         #[cfg(not(any(windows, all(unix, not(target_os = "espidf")))))]
         let _ = create;
-        let directory = self.store_root.join(DIRECTORY);
-        self.open_bound_progress_namespace(&directory.join("content"), &directory.join(TEMPORARY))
+        let namespace = self.open_bound_progress_namespace(
+            &directory.join("content"),
+            &directory.join(TEMPORARY),
+        )?;
+        self.validate_fastpq_artifact_root()?;
+        Ok(namespace)
     }
 
     fn inventory_fastpq_artifacts(
@@ -683,6 +723,19 @@ impl Kura {
         let mut retained_seen = false;
         let directory = self.store_root.join(DIRECTORY);
         let before = self.stable_sidecar_directory_metadata(&directory)?;
+        #[cfg(unix)]
+        let (canonical, original) = before
+            .canonical_path
+            .as_deref()
+            .zip(before.metadata.as_ref())
+            .filter(|(path, metadata)| {
+                namespace.directories.first().is_some_and(|bound| {
+                    bound.expected_path == directory
+                        && bound.canonical_path == *path
+                        && Self::sidecar_directory_binding_unchanged(&bound.metadata, metadata)
+                })
+            })
+            .ok_or_else(|| invalid(&directory, "FASTPQ inventory lost its bound directory"))?;
         #[cfg(not(windows))]
         let entries = std::fs::read_dir(&directory)
             .map_err(|error| Error::IO(error, directory.clone()))?
@@ -728,10 +781,25 @@ impl Kura {
                     ));
                 }
             }
-            let metadata = Self::regular_sidecar_metadata_for(&self.store_root, &path, &directory)?
-                .ok_or_else(|| {
-                    invalid(path.clone(), "FASTPQ artifact vanished during inventory")
-                })?;
+            #[cfg(unix)]
+            let metadata = {
+                // The inventory brackets the entire scan with canonical checks.
+                // Recheck the original directory generation per direct leaf and
+                // still resolve each leaf against that exact canonical parent.
+                let current = super::secure_file_metadata::from_path(&directory)
+                    .map_err(|error| Error::IO(error, directory.clone()))?;
+                if path.parent() != Some(directory.as_path())
+                    || !Self::sidecar_directory_metadata_unchanged(original, &current)
+                {
+                    return Err(invalid(&directory, "FASTPQ inventory directory changed"));
+                }
+                Self::regular_sidecar_metadata_in_directory(&path, Some((canonical, &current)))?
+            };
+            #[cfg(not(unix))]
+            let metadata = Self::regular_sidecar_metadata_for(&self.store_root, &path, &directory)?;
+            let metadata = metadata.ok_or_else(|| {
+                invalid(path.clone(), "FASTPQ artifact vanished during inventory")
+            })?;
             #[cfg(windows)]
             {
                 let owner = Self::native_evidence_parent(namespace, &path)?;
@@ -893,12 +961,21 @@ fn sync_artifact_file(file: &ArtifactDurabilityFile) -> std::io::Result<()> {
             "injected FASTPQ artifact file sync failure",
         ));
     }
-    file.sync_all()
+    #[cfg(not(windows))]
+    {
+        iroha_fs::sync_file(file)
+    }
+    #[cfg(windows)]
+    {
+        file.sync_all()
+    }
 }
 
 #[cfg(test)]
 std::thread_local! {
     static FAIL_NEXT_FILE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(all(unix, not(target_os = "espidf")))]
+    static DIRECTORY_CREATION_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, any(windows, all(unix, not(target_os = "espidf")))))]
@@ -1305,6 +1382,78 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn existing_directory_skips_creation_but_retries_the_receipt_barrier() {
+        let kura = configured_fixture(generous());
+        DIRECTORY_CREATION_ATTEMPTS.with(|count| count.set(0));
+        let first = kura
+            .persist_fastpq_artifact(b"initial")
+            .unwrap()
+            .reference();
+        assert_eq!(DIRECTORY_CREATION_ATTEMPTS.with(|count| count.get()), 1);
+        super::super::fail_progress_sidecar_ancestor_sync_for_tests(0, 1);
+        assert!(kura.persist_fastpq_artifact(b"next").is_err());
+        let next = kura.persist_fastpq_artifact(b"next").unwrap().reference();
+        assert_eq!(kura.read_fastpq_artifact(first).unwrap(), b"initial");
+        assert_eq!(kura.read_fastpq_artifact(next).unwrap(), b"next");
+        assert_eq!(DIRECTORY_CREATION_ATTEMPTS.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn inventory_directory_walks_are_constant_and_bound_to_the_original() {
+        let kura = configured_fixture(generous());
+        let namespace = kura.open_fastpq_artifact_namespace(true).unwrap();
+        let scan = |expected: usize| {
+            super::super::SIDECAR_DIRECTORY_CANONICALIZATIONS.with(|count| count.set(Some(0)));
+            let inventory = kura.inventory_fastpq_artifacts(&namespace, generous());
+            let walks = super::super::SIDECAR_DIRECTORY_CANONICALIZATIONS
+                .with(|count| count.take().unwrap());
+            let inventory = inventory.unwrap();
+            assert_eq!(inventory.stable_count, expected);
+            assert_eq!(inventory.total_bytes, expected as u64);
+            walks
+        };
+        let empty = scan(0);
+        assert!(empty >= 2, "canonical checks must bracket the scan");
+        for value in 0..16_u8 {
+            let bytes = [value];
+            let reference = FastpqStoredArtifactReference::for_bytes(&bytes);
+            std::fs::write(path(&kura, reference), bytes).unwrap();
+        }
+        assert_eq!(scan(16), empty);
+        let directory = kura.store_root.join(DIRECTORY);
+        std::fs::rename(&directory, kura.store_root.join("original")).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        assert!(
+            kura.inventory_fastpq_artifacts(&namespace, generous())
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn new_source_and_retry_each_sync_the_complete_namespace_once() {
+        let kura = configured_fixture(generous());
+        let carrier = iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"carrier"));
+        let namespace = kura.open_fastpq_artifact_namespace(true).unwrap();
+        let ancestors = namespace.directories.len() - 1;
+        assert!(ancestors > 0);
+        // The first failure must be on the retry's first ancestor. A duplicate
+        // namespace walk fails the new publication, a skipped walk passes both.
+        super::super::fail_progress_sidecar_ancestor_sync_for_tests(ancestors, 1);
+        let publish = || kura.persist_fastpq_source_record(2, carrier, b"tape");
+        let first = publish().unwrap().reference();
+        assert!(publish().is_err());
+        assert_eq!(publish().unwrap().reference(), first);
+        assert!(
+            kura.persist_fastpq_source_record(2, carrier, b"other")
+                .is_err()
+        );
+        assert_eq!(publish().unwrap().reference(), first);
+    }
+
+    #[test]
     fn publication_and_retry_directory_sync_failures_never_mint_receipts() {
         let kura = configured_fixture(generous());
         let reference = FastpqStoredArtifactReference::for_bytes(b"abc");
@@ -1384,6 +1533,38 @@ mod tests {
             kura.refresh_total_disk_usage_bytes().unwrap(),
             before - 7 + 2
         );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn exact_readback_reuses_backing_and_rejects_prefix_suffix_and_drift() {
+        let bytes = vec![0x5a; 33 * 1024];
+        let mut drift = bytes.clone();
+        drift[16 * 1024] ^= 1;
+        let mut readback = Vec::with_capacity(bytes.len());
+        let ptr = readback.as_ptr();
+        let checks = crate::test_allocations::allocations_during(|| {
+            for len in [1, 16 * 1024 - 1, 16 * 1024, 16 * 1024 + 1, 32 * 1024] {
+                let expected = &bytes[..len];
+                assert!(
+                    Kura::evidence_bytes_match(&mut &bytes[..len], expected, &mut readback)
+                        .unwrap()
+                );
+                assert!(
+                    !Kura::evidence_bytes_match(&mut &bytes[..len - 1], expected, &mut readback)
+                        .unwrap()
+                );
+                assert!(
+                    !Kura::evidence_bytes_match(&mut &bytes[..len + 1], expected, &mut readback)
+                        .unwrap()
+                );
+            }
+            assert!(!Kura::evidence_bytes_match(&mut &drift[..], &bytes, &mut readback).unwrap());
+            assert_eq!(readback, drift);
+            assert!(Kura::evidence_bytes_match(&mut &bytes[..], &bytes, &mut readback).unwrap());
+        });
+        assert_eq!(checks, 0);
+        assert_eq!(readback.as_ptr(), ptr);
     }
 
     #[test]

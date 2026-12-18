@@ -1886,6 +1886,34 @@ impl GoldilocksColumnInterpolatorV1 {
         Ok(self.coefficients_v1(base_column, mask)?.into_inner())
     }
 }
+/// Multiply an ordinary field element by a public twiddle stored as `w*R mod p`.
+/// For `R = 2^64` and `p = R - 2^32 + 1`, `(2^32 + 1) * p = 1 mod R`.
+/// Thus `t = x*(w*R mod p)` and `m*p` have identical low limbs, and
+/// `(t - m*p)/R` equals `x*w mod p`. Both high limbs are below `p`.
+#[inline]
+fn multiply_column_twiddle_v1(
+    x: GoldilocksFieldV1,
+    scaled: GoldilocksFieldV1,
+) -> GoldilocksFieldV1 {
+    let t = u128::from(x.0) * u128::from(scaled.0);
+    let low = t as u64;
+    let m = low.wrapping_add(low << 32);
+    let correction = u128::from(m) * u128::from(GOLDILOCKS_MODULUS_V1);
+    GoldilocksFieldV1((t >> 64) as u64).sub(GoldilocksFieldV1((correction >> 64) as u64))
+}
+
+/// The column transform keeps the witness in ordinary canonical form at every stage.
+fn column_fft_butterfly_v1(
+    even: &mut GoldilocksFieldV1,
+    odd: &mut GoldilocksFieldV1,
+    scaled_twiddle: GoldilocksFieldV1,
+) {
+    let scaled_odd = multiply_column_twiddle_v1(*odd, scaled_twiddle);
+    let original_even = *even;
+    *even = original_even.add(scaled_odd);
+    *odd = original_even.sub(scaled_odd);
+}
+
 /// Exact public tables for canonical-coset LDEs of native columns, one column per worker.
 ///
 /// Root and coset-shift power tables replace the kernels' running products. Every masked result
@@ -1894,7 +1922,8 @@ impl GoldilocksColumnInterpolatorV1 {
 pub(crate) struct GoldilocksColumnLdeTablesV1 {
     interpolator: GoldilocksColumnInterpolatorV1,
     lde_root: GoldilocksFieldV1,
-    lde_powers: GoldilocksFftPowersV1,
+    /// Forward powers in Montgomery form, consumed only by `multiply_column_twiddle_v1`.
+    scaled_lde_powers: Vec<GoldilocksFieldV1>,
     /// `g^0, ..., g^(n + max_mask_len - 1)` for the canonical coset generator `g`.
     shift_powers: Vec<GoldilocksFieldV1>,
     lde_size: usize,
@@ -1927,11 +1956,17 @@ impl GoldilocksColumnLdeTablesV1 {
         {
             return Err(TransparentStarkErrorV1::InvalidDomain);
         }
-        let lde_powers = GoldilocksFftPowersV1::new_v1(
+        // Reuse the admitted public table allocation. Its ordinary root order
+        // has already been validated, and R mod p is exactly 2^32 - 1.
+        let mut scaled_lde_powers = GoldilocksFftPowersV1::new_v1(
             lde_size,
             lde_root,
             GoldilocksFftPowersV1::required_payload_bytes_v1(lde_size)?,
-        )?;
+        )?
+        .values;
+        for power in &mut scaled_lde_powers {
+            *power = power.mul(GoldilocksFieldV1(GOLDILOCKS_EPSILON_V1));
+        }
         let mut shift_powers = Vec::new();
         shift_powers
             .try_reserve_exact(coefficient_limit)
@@ -1944,7 +1979,7 @@ impl GoldilocksColumnLdeTablesV1 {
         Ok(Self {
             interpolator,
             lde_root,
-            lde_powers,
+            scaled_lde_powers,
             shift_powers,
             lde_size,
         })
@@ -2007,7 +2042,8 @@ impl GoldilocksColumnLdeTablesV1 {
                 let high = high.mul(self.shift_powers[degree + residue_count]);
                 let (left, right) = block.split_at_mut(block_len / 2);
                 for (j, (even, odd)) in left.iter_mut().zip(right).enumerate() {
-                    let term = high.mul(self.lde_powers.values[j * residue_count]);
+                    let term =
+                        multiply_column_twiddle_v1(high, self.scaled_lde_powers[j * residue_count]);
                     *even = low.add(term);
                     *odd = low.sub(term);
                 }
@@ -2025,8 +2061,8 @@ impl GoldilocksColumnLdeTablesV1 {
                 &mut evaluations,
                 width,
                 step,
-                Some(&self.lde_powers.values),
-                goldilocks_fft_butterfly_v1,
+                Some(&self.scaled_lde_powers),
+                column_fft_butterfly_v1,
             );
         }
         Ok(evaluations.into_inner())
@@ -2249,15 +2285,23 @@ impl PrivacyOuterMerkleTreeV1 {
                 let (groups, remainder) = previous.as_chunks::<4>();
                 debug_assert!(remainder.is_empty());
                 let mut parents = vec![PrivacyOuterDigestV1::default(); previous.len() / 2];
-                parents
-                    .as_chunks_mut::<2>()
-                    .0
-                    .par_iter_mut()
-                    .zip(groups.par_iter())
-                    .enumerate()
-                    .for_each(|(i, (out, children))| {
-                        *out = paired.merkle_parents_v1(2 * i as u64, children);
-                    });
+                let output = parents.as_chunks_mut::<2>().0;
+                let hash_pair = |(i, (out, children)): (usize, (&mut [_; 2], &[_; 4]))| {
+                    *out = paired.merkle_parents_v1(2 * i as u64, children);
+                };
+                if groups.len() == 1 || rayon::current_num_threads() == 1 {
+                    output
+                        .iter_mut()
+                        .zip(groups)
+                        .enumerate()
+                        .for_each(hash_pair);
+                } else {
+                    output
+                        .par_iter_mut()
+                        .zip(groups.par_iter())
+                        .enumerate()
+                        .for_each(hash_pair);
+                }
                 parents
             };
             levels.push(next);
@@ -4198,6 +4242,43 @@ mod tests {
         );
     }
     #[test]
+    fn scaled_column_twiddles_match_canonical_products_and_butterflies() {
+        let max = GOLDILOCKS_MODULUS_V1 - 1;
+        let epsilon = GOLDILOCKS_EPSILON_V1;
+        let edges = [
+            0,
+            1,
+            2,
+            epsilon - 1,
+            epsilon,
+            epsilon + 1,
+            max / 2,
+            1 << 63,
+            max - 1,
+            max,
+        ];
+        let check = |x: GoldilocksFieldV1, w: GoldilocksFieldV1| {
+            let scaled = w.mul(GoldilocksFieldV1(epsilon));
+            assert_eq!(multiply_column_twiddle_v1(x, scaled), x.mul(w));
+            let (mut even, mut odd) = (w, x);
+            column_fft_butterfly_v1(&mut even, &mut odd, scaled);
+            assert_eq!((even, odd), (w.add(x.mul(w)), w.sub(x.mul(w))));
+        };
+        for x in edges {
+            for w in edges {
+                check(GoldilocksFieldV1(x), GoldilocksFieldV1(w));
+            }
+        }
+        let mut rng = ChaCha12Rng::from_seed([0x85; 32]);
+        for _ in 0..4096 {
+            check(
+                random_goldilocks_v1(&mut rng).expect("field value"),
+                random_goldilocks_v1(&mut rng).expect("field value"),
+            );
+        }
+    }
+
+    #[test]
     fn pruned_column_coset_matches_dense_fft_at_degree_boundaries() {
         type F = GoldilocksFieldV1;
         for log_size in 1..=7 {
@@ -4233,6 +4314,12 @@ mod tests {
             let count = (1 << 14) + mask_len;
             let tables = GoldilocksColumnLdeTablesV1::new_v1(14, log_size, mask_len)
                 .expect("settlement column geometry");
+            let dense_powers = GoldilocksFftPowersV1::new_v1(
+                tables.lde_size,
+                tables.lde_root,
+                GoldilocksFftPowersV1::required_payload_bytes_v1(tables.lde_size).unwrap(),
+            )
+            .expect("ordinary dense reference powers");
             let coefficients = (0..count)
                 .map(|_| random_goldilocks_v1(&mut rng).expect("field value"))
                 .collect::<Vec<_>>();
@@ -4254,7 +4341,7 @@ mod tests {
                     goldilocks_fft_coarse_with_powers_v1(
                         &mut dense,
                         tables.lde_root,
-                        &tables.lde_powers,
+                        &dense_powers,
                     )
                     .unwrap();
                     dense

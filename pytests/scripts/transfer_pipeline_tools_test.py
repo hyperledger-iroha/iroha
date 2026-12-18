@@ -70,6 +70,17 @@ def test_classify_prefers_the_deepest_matching_frame():
     assert profile.classify(["nothing"], families) is None
 
 
+def test_payment_digest_workers_belong_to_fastpq():
+    families = profile.compile_families(profile.OWNER_FAMILIES)
+    for frame in (
+        "hash_payment_chunk",
+        "hash_payments",
+        "iroha_core::fastpq::transfer_digest_plan::hash_payment_chunk",
+    ):
+        assert profile.classify([frame], families) == "fastpq_transcripts"
+    assert profile.classify(["PayloadChunk"], families) == "availability_rs16"
+
+
 def test_leaf_family_uses_leaf_and_image():
     families = profile.compile_families(profile.LEAF_FAMILIES)
     stack = profile.Stack("t", ["a", "_xzm_free"], ["", "libsystem_malloc.dylib"], 1)
@@ -188,6 +199,61 @@ def test_run_medians_uses_measured_blocks_only(tmp_path):
     assert thread == {("disjoint", 2048, "execute"): 10.0}
 
 
+def budget_block(height, elapsed, path, *, measured=True):
+    block = json.loads(block_line("run", "shared", 20_000, 4000, measured))
+    block.update(height=height, rep=height - 2, max_inputs=20_000, cadence_ms=1000,
+                 wire_hash=f"{height:064x}", settled=True)
+    block["phases"]["execute"].update(wall_ms=elapsed, threads=[
+        ["sumeragi-state-exec", 800, 1], ["pipeline-worker-0", 50, 1],
+        ["pipeline-worker-1", 70, 1], ["unrelated", 90, 1],
+    ])
+    block["derived"]["block_path"]["wall_ms"] = path
+    return block
+
+
+def test_transfer_budgets_compare_elapsed_time_and_keep_cpu_separate(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    blocks = [
+        budget_block(2, 5000, 6000, measured=False),
+        budget_block(3, 1000, 1100),
+        budget_block(4, 800, 1000),
+        budget_block(5, 1001, 1002),
+    ]
+    a.write_text("\n".join(map(json.dumps, blocks)))
+    blocks[-1]["phases"]["execute"]["threads"] = []
+    blocks[-1]["settled"] = False
+    b.write_text("\n".join(map(json.dumps, blocks)))
+    left, right = ab.transfer_budgets([(a, b)])
+    assert left["arm"] == "A" and right["arm"] == "B"
+    assert left["blocks"] == 3
+    assert (left["within_50us"], left["within_cadence"]) == (2, 1)
+    assert left["execute_us_per_transfer"] == 50
+    assert left["state_cpu_us_per_transfer"] == 40
+    assert left["pool_cpu_us_per_transfer"] == 6
+    # Subtract within each block before taking the median.
+    assert left["other_path_ms"] == 100 and left["block_path_ms"] == 1002
+    assert right["unsettled"] == 1
+    assert right["state_cpu_us_per_transfer"] is right["pool_cpu_us_per_transfer"] is None
+    assert "n/a" in ab.render_budgets([left, right])
+
+
+def test_transfer_budgets_require_paired_blocks_including_warmup(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    warm = budget_block(2, 1000, 2000, measured=False)
+    paid = budget_block(3, 800, 900)
+    a.write_text(json.dumps(warm))
+    b.write_text(a.read_text())
+    with pytest.raises(ValueError, match="no measured"):
+        ab.transfer_budgets([(a, b)])
+    a.write_text("\n".join(map(json.dumps, [warm, paid])))
+    with pytest.raises(ValueError, match="block counts"):
+        ab.transfer_budgets([(a, b)])
+    for field, value in (("wire_hash", "f" * 64), ("cadence_ms", 100), ("measured", True)):
+        b.write_text("\n".join(map(json.dumps, [{**warm, field: value}, paid])))
+        with pytest.raises(ValueError, match=field):
+            ab.transfer_budgets([(a, b)])
+
+
 def test_summarize_and_render_pair_statistics():
     key = ("shared", 2048, "execute")
     pairs = [({key: 100.0}, {key: 90.0 + i}) for i in range(7)]
@@ -222,8 +288,10 @@ def fake_bench(path, cpu):
             label = args[args.index("--label") + 1]
             with open(out, "a") as f:
                 f.write(json.dumps({{"kind": "block", "label": label, "workload": "disjoint", "n": 2048,
-                    "measured": True, "phases": {{"execute": {{"process_cpu_ms": {cpu}, "thread_cpu_ms": 1,
-                    "wall_ms": 1}}}}, "derived": {{}}}}) + "\\n")
+                    "height": 2, "rep": 0, "wire_hash": "0"*64, "max_inputs": 2048, "cadence_ms": 100,
+                    "settled": True, "measured": True, "phases": {{"execute": {{"process_cpu_ms": {cpu},
+                    "thread_cpu_ms": 1, "wall_ms": 1, "threads": []}}}},
+                    "derived": {{"block_path": {{"process_cpu_ms": {cpu}+1, "wall_ms": 2}}}}}}) + "\\n")
             """
         )
     )
@@ -242,6 +310,7 @@ def test_run_once_and_main_alternate_two_binaries(tmp_path, capsys):
     summary = json.loads((out / "summary.json").read_text())
     assert [load["order"] for load in summary["loads"]][:2] == ["AB", "BA"]
     assert summary["loads"][0]["a"]["paging"] is False
+    assert [r["within_cadence"] for r in summary["budgets"]] == [7, 7]
     row = summary["rows"][0]
     assert row["median_delta_ms"] == pytest.approx(-20.0) and row["b_cheaper"] == 7
     assert "execute" in capsys.readouterr().out

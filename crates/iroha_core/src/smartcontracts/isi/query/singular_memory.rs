@@ -392,13 +392,11 @@ where
             let requested_charge = retained_allocation_bytes::<T>(capacity, capacity, 0)?;
             ensure_retained_builder_charge(0, requested_charge, limits)?;
         }
-        values
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::CapacityLimit)?;
+        crate::execution_attempt::query_reservation(values.try_reserve_exact(capacity))?;
         if ACTIVE_LIMITS.get().is_some() {
-            item_allocation_bytes
-                .try_reserve_exact(capacity)
-                .map_err(|_| Error::CapacityLimit)?;
+            crate::execution_attempt::query_reservation(
+                item_allocation_bytes.try_reserve_exact(capacity),
+            )?;
         }
         let charge_table_capacity = if ACTIVE_LIMITS.get().is_some() {
             capacity
@@ -429,9 +427,7 @@ where
     pub(crate) fn try_push(&mut self, value: T) -> Result<(), Error> {
         let Some(limits) = ACTIVE_LIMITS.get() else {
             if self.values.len() == self.values.capacity() {
-                self.values
-                    .try_reserve_exact(1)
-                    .map_err(|_| Error::CapacityLimit)?;
+                crate::execution_attempt::query_reservation(self.values.try_reserve_exact(1))?;
             }
             self.values.push(value);
             return Ok(());
@@ -884,9 +880,7 @@ impl SingularQueryCurrentAllocation {
         }
         .ensure_fits()?;
         let mut values = Vec::new();
-        values
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::CapacityLimit)?;
+        crate::execution_attempt::query_reservation(values.try_reserve_exact(capacity))?;
         self.retained_bytes = next;
         Ok(SingularQueryFixedVec {
             values,
@@ -981,6 +975,33 @@ mod tests {
     use norito::NoritoSchema as _;
     use norito::core::DeserializePayload;
     use std::cell::Cell;
+
+    #[test]
+    fn builder_allocator_refusal_defers_a_guest_query_and_reports_capacity_to_paging() {
+        use crate::execution_attempt::{
+            ExecutionAttemptError, with_query_allocation_scope, with_refused_execution_reservations,
+        };
+        let paging = with_refused_execution_reservations(|| SingularQueryVecBuilder::<u64>::new(4));
+        assert!(matches!(paging, Err(Error::CapacityLimit)));
+        let guest: Result<SingularQueryVecBuilder<u64>, ExecutionAttemptError<Error>> =
+            with_query_allocation_scope(|| {
+                with_refused_execution_reservations(|| SingularQueryVecBuilder::<u64>::new(4))
+                    .map_err(ExecutionAttemptError::Rejected)
+            });
+        assert!(
+            matches!(guest, Err(ExecutionAttemptError::Deferred(_))),
+            "a guest query cannot see this node's allocator as CapacityLimit"
+        );
+        let mut builder = SingularQueryVecBuilder::<u64>::new(0).expect("empty builder");
+        let pushed: Result<(), ExecutionAttemptError<Error>> = with_query_allocation_scope(|| {
+            with_refused_execution_reservations(|| builder.try_push(7))
+                .map_err(ExecutionAttemptError::Rejected)
+        });
+        assert!(matches!(pushed, Err(ExecutionAttemptError::Deferred(_))));
+        builder
+            .try_push(7)
+            .expect("push with an available allocator");
+    }
 
     #[test]
     fn borrowed_optional_fields_preserve_owned_frames_and_nominal_arguments() {

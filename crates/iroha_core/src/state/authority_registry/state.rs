@@ -99,8 +99,6 @@ classified_owner!(State, check_state_fields, STATE_FIELDS, {
         Role::Local("Optional bounded notification of published execution to authenticated local C10 stream readers"));
     trigger_ivm_cache: parking_lot::Mutex<IvmCache> => ("state.trigger_ivm_cache",
         Role::Local("Reusable execution/validation machinery; semantics belong to bytecode, ABI and canonical policy; capacity/refusal cannot select consensus validity"));
-    contract_query_ivm_cache: parking_lot::Mutex<IvmCache> => ("state.contract_query_ivm_cache",
-        Role::Local("Reusable execution/validation machinery; semantics belong to bytecode, ABI and canonical policy; capacity/refusal cannot select consensus validity"));
     finality_prefix_checkpoints: crate::sumeragi::certified_chain::FinalityPrefixCheckpoints => ("state.finality_prefix_checkpoints",
         Role::Local("Bounded resume points for off-chain finality proof production; each use rechecks its pinned frame and natively verifies every later height; consensus execution never reads it"));
     pipeline_ivm_prepared_cache: PublicationRwLock<PreparedContractCache> => ("state.pipeline_ivm_prepared_cache",

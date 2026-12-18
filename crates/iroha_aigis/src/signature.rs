@@ -8,7 +8,7 @@ use crate::{
     PUBLIC_KEY_BYTES, SEED_BYTES, SIGNATURE_BYTES,
     math::{
         BETA1, BETA2, D, GAMMA1, GAMMA2, K, L, Matrix, N, Poly, centered, decompose, multiply, ntt,
-        power2round, row_product,
+        power2round, row_product, verification_row,
     },
     sampling::{challenge, expand, mask, matrix, noise_vectors},
     valid_public_key,
@@ -246,11 +246,10 @@ fn verify_with_context(pk: &[u8], context: &[u8], message: &[u8], sig: &[u8]) ->
     };
     let c_hat = ntt(parsed.c);
     let high = array::from_fn(|row| {
-        let az = row_product(&matrix[row], &parsed.z_hat);
         let t = ntt(array::from_fn(|i| i32::from(pk[32 + row * N + i]) << D));
-        let ct = multiply(&c_hat, &t);
+        let w = verification_row(&matrix[row], &parsed.z_hat, &c_hat, &t);
         array::from_fn(|i| {
-            let (high, low) = decompose(az[i] - ct[i]);
+            let (high, low) = decompose(w[i]);
             if parsed.hints[row][i] {
                 (high + if low > 0 { 1 } else { -1 }).rem_euclid(6)
             } else {

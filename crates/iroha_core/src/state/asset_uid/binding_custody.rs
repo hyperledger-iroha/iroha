@@ -45,17 +45,27 @@ pub(super) fn binding_uid_with_owner(
     let Some(owner) = owner else {
         return binding(world, definition, account).map(|value| value.map(|value| value.uid));
     };
-    let path = binding_key(definition, account);
-    let bytes = world.smart_contract_state().get(&path);
+    let binding = crate::state::canonical_text_digest::lookup(
+        world.smart_contract_state(),
+        BINDING_ROOT,
+        || binding_key(definition, account),
+    );
     let budget = owner.sccp_committee_generations.allocation_budget();
     if let Some(original) = owner.uid_binding_execution.as_ref() {
+        // Every miss still occupies its read ordinal. Retry must detect a
+        // missing previously retained row even if the entire root disappeared.
         return original
-            .read(&path, bytes.map(Vec::as_slice), definition, account, budget)
+            .read(
+                binding.as_ref().map(|(path, bytes)| (path, *bytes)),
+                definition,
+                account,
+                budget,
+            )
             .map_err(|error| owner.attempt_error_to_instruction_error(error));
     }
     // Explicit standalone callers have no retained native execution job. Native
     // validation installs its original bank before opening any World transaction.
-    let Some(bytes) = bytes else {
+    let Some((_, bytes)) = binding else {
         return Ok(None);
     };
     // SPEC: §13.4 HC975 substitutes the binding's original graph/control pool.

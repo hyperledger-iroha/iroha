@@ -5,7 +5,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 
 /// <summary>
 /// Conformance against the shared golden vectors in
-/// <c>fixtures/petal/petal_stream_v5.json</c> (every section).
+/// <c>fixtures/petal/petal_stream_v6.json</c> (every section).
 /// </summary>
 public sealed class PetalFixtureTests
 {
@@ -14,8 +14,8 @@ public sealed class PetalFixtureTests
     [Fact]
     public void ConstantsMatch()
     {
-        Assert.Equal(5, PetalTestSupport.Number(Doc, "fixture_version"));
-        Assert.Equal("petal-stream-v5", Doc.GetProperty("format").GetString());
+        Assert.Equal(6, PetalTestSupport.Number(Doc, "fixture_version"));
+        Assert.Equal("petal-stream-v6", Doc.GetProperty("format").GetString());
         var constants = Doc.GetProperty("constants");
         Assert.Equal(PetalLayout.Canvas, constants.GetProperty("canvas").GetDouble());
         Assert.Equal(PetalLanes.AtomLength, PetalTestSupport.Number(constants, "atom_len"));
@@ -172,7 +172,11 @@ public sealed class PetalFixtureTests
             return new PetalColor((byte)rgb[0], (byte)rgb[1], (byte)rgb[2]);
         }
 
-        Assert.Equal(PetalPalette.Default, new PetalPalette(Colour("background"), Colour("light"), Colour("pink"), Colour("backdrop"), Colour("ink")));
+        var expected = new PetalPalette(Colour("background"), Colour("light"), Colour("pink"), Colour("backdrop"), Colour("ink"))
+        {
+            Ice = Colour("ice"),
+        };
+        Assert.Equal(expected, PetalPalette.Default);
     }
 
     [Fact]

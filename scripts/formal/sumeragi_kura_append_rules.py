@@ -13,6 +13,7 @@ WRITE = f"{NODE}/block_store/publication.rs"
 EXECUTION = f"{NODE}/block_store/execution.rs"
 WITNESSED = f"{NODE}/executor/witnessed_block.rs"
 SEAL = "crates/iroha_core/src/state/output_seal.rs"
+VALID = "crates/iroha_core/src/block.rs"
 RESULT = "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs"
 BLOCK = "crates/iroha_data_model/src/block/mod.rs"
 BLOCK_PAYLOAD = "crates/iroha_data_model/src/block/payload.rs"
@@ -57,12 +58,23 @@ WIRING = {
         "kuraOutputMerkleCache",
         "kuraValidateOutputStructure",
     )},
-    # The witnessed frame's witness measurement: `WitnessedBlock::verify` calls exactly this.
+    # WitnessedBlock::verify borrows the original ValidBlock. Block mutation
+    # clears its measurement before handing out a mutable reference.
+    "kuraValidWire": (VALID, "ValidBlock", "pub(crate) fn measured_execution_wire("),
+    "kuraValidMutation": (VALID, "ValidBlock", "fn block_mut("),
+    "kuraValidSign": (VALID, "ValidBlock", "pub fn try_sign("),
+    "kuraValidReplace": (VALID, "ValidBlock", "pub fn replace_signatures("),
+    "kuraValidConstruct": (VALID, "ValidBlock", "fn new_signatures_verified("),
+    "kuraValidAttachment": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn from_valid("),
+    "kuraValidWitness": (SEAL, "StateBlock<'_>", "pub(crate) fn verify_valid_execution_witness("),
+    "kuraValidOutput": (SEAL, "StateBlock<'_>", "pub(crate) fn verified_valid_execution_output<'block>("),
+    "kuraVerifiedAttachment": (SEAL, "StateBlock<'_>", "fn verified_attachment<'block>("),
+    "kuraVerifyMeasured": (SEAL, "StateBlock<'_>", "fn verify_measured_output_seal("),
     "kuraMeasureWitness": (SEAL, "StateBlock<'_>", "pub(crate) fn verify_captured_execution_witness("),
     "kuraCheckWitnessMeasurement": (SEAL, "StateBlock<'_>", "fn verify_publication_witness<'block>("),
     "kuraMeasureAttachment": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn measure(block: &'block SignedBlock)"),
     # Seal-bound output verification (KuraAppend.SealBound): every Rust order that may skip
-    # the complete validation (with kuraMeasureWitness above), the seal's only mint and the
+    # the complete validation (with the witness methods above), the seal's only mint and the
     # laws its theorems take.
     "kuraCheckWitnessWith": (SEAL, "StateBlock<'_>", "fn verify_publication_witness_with<'block>("),
     "kuraSealBoundMeasurement": (SEAL, "StateBlock<'_>", "fn seal_bound_measurement("),
@@ -76,6 +88,7 @@ WIRING = {
     "kuraMeasureAfterAppend": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn after_append("),
     "kuraSealBinding": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn verify_binding("),
     "kuraMintSeal": (SEAL, "StateBlock<'_>", "fn attach_execution_outputs<'block, E>("),
+    "kuraRetainedRowBytes": (SEAL, None, "pub(super) fn retained_row_bytes("),
     "kuraSealAfterAttach": (SEAL, "StateBlock<'_>", "pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>("),
     "kuraFrozenCapacity": ("crates/iroha_core/src/state/output_capacity.rs", "StateBlock<'_>", "fn frozen_output_capacity("),
     "kuraCaptureCapacity": ("crates/iroha_core/src/state/output_capacity.rs", "StateBlock<'_>", "pub(super) fn capture_execution_output_capacity("),

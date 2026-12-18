@@ -257,32 +257,17 @@ impl PayloadDissemination {
         self.row.as_ref().map(|(index, _)| *index)
     }
 
-    /// Advance an admitted wire row. Send all systematic rows first so each
-    /// stripe reaches decoding rank before repair traffic in the lossless case.
-    /// Both passes retain the original signed indices and cover the whole codeword.
+    /// Advance only after admission. Interleave stripes within each systematic
+    /// and repair column, retaining the signed index and one-past-end sentinel.
     pub(super) fn next_row_index(&self, index: usize) -> usize {
-        let count = self
+        let shape = self
             .codeword
             .as_ref()
             .expect("admitted original row")
-            .shape()
-            .chunk_count();
-        let layout = self.source.config().epoch.da_layout;
-        let data = usize::from(layout.data_shards);
-        let parity = usize::from(layout.parity_shards);
-        let width = data + parity;
-        let next = index + 1;
-        match index % width + 1 {
-            end if end == data => {
-                if next + parity == count {
-                    data
-                } else {
-                    next + parity
-                }
-            }
-            end if end == width => (next + data).min(count),
-            _ => next,
-        }
+            .shape();
+        shape
+            .next_interleaved_chunk(index)
+            .unwrap_or_else(|| shape.chunk_count())
     }
 
     /// Materialize an indexed original signed row from the single retained funded codeword.

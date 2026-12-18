@@ -161,7 +161,6 @@ mod tests {
             change_set: ChangeSetId([1; 32]),
             predecessor: SelectionId([2; 32]),
             successor: SelectionId([3; 32]),
-            committee: [4; 32],
             tested_checkpoint: 10,
             valid_from: 11,
             valid_until: 20,

@@ -10,9 +10,8 @@ use super::*;
 use crate::state::{CanonicalHistorySource, NativeExecutionTip};
 use iroha_allocation::AllocationBudget;
 use iroha_data_model::{
-    block::SharedSignedBlock,
     consensus::GlobalThresholdBeaconPulseContextV1,
-    sumeragi_finality::{OriginalGenesisRead, OriginalGenesisReadError},
+    sumeragi_finality::{MeasuredBlockWire, OriginalGenesisRead, OriginalGenesisReadError},
 };
 
 type Attempt<T> = Result<T, ExecutionAttemptError<schedule::ScheduleError>>;
@@ -54,7 +53,7 @@ struct Parent {
 }
 
 struct Carrier {
-    body: Option<SharedSignedBlock>,
+    body: Option<MeasuredBlockWire>,
     acquisition: NativeCarrierAcquisition<'static>,
 }
 
@@ -145,9 +144,9 @@ impl Carrier {
         })
     }
 
-    fn complete(&mut self) -> Attempt<&SharedSignedBlock> {
+    fn complete(&mut self) -> Attempt<&MeasuredBlockWire> {
         if self.body.is_none() {
-            self.body = Some(self.acquisition.complete().map_err(source)?);
+            self.body = Some(self.acquisition.complete_measured().map_err(source)?);
         } else {
             self.recheck()?;
         }
@@ -163,11 +162,11 @@ impl SuccessorContextPreparation {
     /// Adopt the parent body that the same attempt's parent-service preparation already read and
     /// decoded from the parent's original slot, instead of reading and decoding that frame again.
     ///
-    /// Only the carrier is adopted. `prepare` still captures and checks the original State cut,
-    /// uses the carrier only when its storage owner, height, hash and pool are those of this
-    /// preparation's own parent, initializes and links the parent frame itself, and rechecks the
-    /// slot on every later lend. Nothing changes once the parent acquisition exists, and a
-    /// portable cut discards the adopted carrier.
+    /// Only the carrier and its graph-bound measurements are adopted. `prepare` still
+    /// checks the original State cut, storage owner, height, hash and pool. It initializes
+    /// and links the parent frame itself and rechecks the slot on every later lend.
+    /// Nothing changes once the parent acquisition exists, and a portable cut discards
+    /// the adopted carrier.
     pub(crate) fn adopt_parent(&mut self, donor: &super::ParentServicePreparation) {
         if self.parent.is_some() || self.adopted_parent.is_some() {
             return;
@@ -247,12 +246,12 @@ impl SuccessorContextPreparation {
             });
         }
         let parent = self.parent.as_mut().expect("original parent acquisition");
-        let body = parent.carrier.complete()?;
+        let measured = parent.carrier.complete()?;
         if !parent.complete {
             parent
                 .frame
                 .initialize(
-                    body.clone(),
+                    measured.clone(),
                     height,
                     original.tip.root_scope(),
                     &mut EpochValidationScope::new(),
@@ -274,6 +273,7 @@ impl SuccessorContextPreparation {
                 .as_mut()
                 .expect("original signed genesis acquisition")
                 .complete()?
+                .block()
                 .clone()
         };
         if self.genesis_authentication.is_none() {

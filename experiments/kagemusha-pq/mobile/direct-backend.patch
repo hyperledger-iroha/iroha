@@ -1,0 +1,133 @@
+--- a/src/plonk/mod.rs
++++ b/src/plonk/mod.rs
+@@ -13,6 +13,6 @@
+ pub mod proof;
+ pub mod prover;
+ mod validate_shape;
+-pub(crate) mod vanishing_poly;
++pub mod vanishing_poly;
+ pub mod vars;
+ pub mod verifier;
+--- a/src/plonk/prover.rs
++++ b/src/plonk/prover.rs
+@@ -160,7 +160,41 @@
+     prove_with_partition_witness(prover_data, common_data, partition_witness, timing)
+ }
+
+-pub fn prove_with_partition_witness<
++/// Research-only, unpublished commitment state. Never serialize this type.
++pub struct DirectHead<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize> {
++    /// Fresh, salted oracle commitments in PLONK order.
++    pub batches: [PolynomialBatch<F, C, D>; 3],
++    /// Public instance computed from the witness.
++    pub public_inputs: Vec<F>,
++    /// PLONK claims before polynomial testing.
++    pub openings: OpeningSet<F, D>,
++    /// Last challenge of the PLONK phase.
++    pub zeta: F::Extension,
++    /// Only the regular prover continues with the original sponge.
++    challenger: Challenger<F, C::Hasher>,
++}
++
++impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize> core::fmt::Debug
++    for DirectHead<F, C, D>
++{
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        f.debug_struct("DirectHead").finish_non_exhaustive()
++    }
++}
++
++/// Fresh generators and a separate domain for each terminal measurement.
++pub fn direct_head<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>(
++    prover_data: &ProverOnlyCircuitData<F, C, D>,
++    common_data: &CommonCircuitData<F, D>,
++    inputs: PartialWitness<F>,
++    domain: &[F],
++) -> Result<DirectHead<F, C, D>> {
++    ensure!(!domain.is_empty() && common_data.config.zero_knowledge);
++    let witness = generate_partial_witness(inputs, prover_data, common_data)?;
++    commit_plonk(prover_data, common_data, witness, domain, &mut TimingTree::default())
++}
++
++fn commit_plonk<
+     F: RichField + Extendable<D>,
+     C: GenericConfig<D, F = F>,
+     const D: usize,
+@@ -168,8 +202,9 @@
+     prover_data: &ProverOnlyCircuitData<F, C, D>,
+     common_data: &CommonCircuitData<F, D>,
+     mut partition_witness: PartitionWitness<F>,
++    domain: &[F],
+     timing: &mut TimingTree,
+-) -> Result<ProofWithPublicInputs<F, C, D>>
++) -> Result<DirectHead<F, C, D>>
+ where
+     C::Hasher: Hasher<F>,
+     C::InnerHasher: Hasher<F>,
+@@ -220,6 +255,10 @@
+     );
+
+     let mut challenger = Challenger::<F, C::Hasher>::new();
++
++    if !domain.is_empty() {
++        challenger.observe_elements(domain);
++    }
+
+     // Observe the FRI config
+     common_data.fri_params.observe(&mut challenger);
+@@ -359,6 +398,44 @@
+             common_data
+         )
+     );
++    Ok(DirectHead {
++        batches: [
++            wires_commitment,
++            partial_products_zs_and_lookup_commitment,
++            quotient_polys_commitment,
++        ],
++        public_inputs,
++        openings,
++        zeta,
++        challenger,
++    })
++}
++
++pub fn prove_with_partition_witness<
++    F: RichField + Extendable<D>,
++    C: GenericConfig<D, F = F>,
++    const D: usize,
++>(
++    prover_data: &ProverOnlyCircuitData<F, C, D>,
++    common_data: &CommonCircuitData<F, D>,
++    partition_witness: PartitionWitness<F>,
++    timing: &mut TimingTree,
++) -> Result<ProofWithPublicInputs<F, C, D>>
++where
++    C::Hasher: Hasher<F>,
++    C::InnerHasher: Hasher<F>,
++{
++    let DirectHead {
++        batches: [
++            wires_commitment,
++            partial_products_zs_and_lookup_commitment,
++            quotient_polys_commitment,
++        ],
++        public_inputs,
++        openings,
++        zeta,
++        mut challenger,
++    } = commit_plonk(prover_data, common_data, partition_witness, &[], timing)?;
+     challenger.observe_openings(&openings.to_fri_openings());
+     let instance = common_data.get_fri_instance(zeta);
+
+--- a/src/plonk/vanishing_poly.rs
++++ b/src/plonk/vanishing_poly.rs
+@@ -54,7 +54,7 @@
+ /// Evaluate the vanishing polynomial at `x`. In this context, the vanishing polynomial is a random
+ /// linear combination of gate constraints, plus some other terms relating to the permutation
+ /// argument. All such terms should vanish on `H`.
+-pub(crate) fn eval_vanishing_poly<F: RichField + Extendable<D>, const D: usize>(
++pub fn eval_vanishing_poly<F: RichField + Extendable<D>, const D: usize>(
+     common_data: &CommonCircuitData<F, D>,
+     x: F::Extension,
+     vars: EvaluationVars<F, D>,

@@ -18,6 +18,41 @@ pub struct Encoder<'a> {
     field_buffer: Option<&'a mut [u8]>,
 }
 
+/// A pair of streams over one immutable payload. The first stream retains only
+/// the bounded set of outer and large field lengths needed by the second.
+/// Compact children can supply their own lengths in fixed scratch. No payload
+/// bytes, caller-provided lengths or allocations are retained.
+#[doc(hidden)]
+pub struct RepeatedImmutablePayload<'a> {
+    value: &'a dyn super::SerializePayload,
+    measured: std::cell::Cell<Option<StreamLengths>>,
+}
+
+impl<'a> RepeatedImmutablePayload<'a> {
+    /// Borrow a repeatable source for the checksum and output passes of one frame.
+    /// Both passes must visit the same fields in the same layout.
+    pub fn new(value: &'a dyn super::SerializePayload) -> Self {
+        Self {
+            value,
+            measured: std::cell::Cell::new(None),
+        }
+    }
+}
+
+impl super::SerializePayload for RepeatedImmutablePayload<'_> {
+    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+        writer.write_immutable_stream(self.value, Some(&self.measured))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StreamLengths {
+    entries: [usize; 16],
+    used: usize,
+    replay: Option<usize>,
+    layout: u8,
+}
+
 /// Lengths in preorder for one immutable subtree. Counting reserves a slot on entry
 /// and fills it on exit. When the table fills, counting still completes every
 /// retained ancestor. Measure again when the stream consumes the last entry.
@@ -25,6 +60,7 @@ pub(super) struct ChildLengths {
     entries: [usize; 128],
     used: usize,
     next: usize,
+    stream: Option<StreamLengths>,
 }
 enum EncoderSink<'a> {
     Buffer(&'a mut Vec<u8>),
@@ -58,6 +94,23 @@ impl FieldScratch<'_> {
         Ok(())
     }
 
+    /// Start recorded children at their final offset even for wide varints.
+    /// Unrecorded children reserve the minimum and get patched on return.
+    #[inline]
+    fn begin_child(&mut self, compact: bool, measured: Option<usize>) -> io::Result<()> {
+        let len = measured.unwrap_or_default();
+        if !compact {
+            return self.append(&(len as u64).to_le_bytes());
+        }
+        if len < 128 {
+            return self.append(&[len as u8]);
+        }
+        let mut prefix = [0; super::MAX_VARINT_BYTES];
+        let width = super::encode_varint(len as u64, &mut prefix);
+        self.append(&prefix[..width])
+    }
+
+    #[inline]
     fn patch(&mut self, prefix: usize, reserved: usize, compact: bool) -> Result<(), Error> {
         let start = prefix + reserved;
         let len = self.used - start;
@@ -200,6 +253,44 @@ impl<'a> Encoder<'a> {
         Self::with_sink(EncoderSink::Counting(counter))
     }
 
+    /// A failed append or compact-prefix expansion poisons the scratch even
+    /// if the serializer suppresses the write error. Never return a prefix.
+    pub(crate) fn try_scratch(
+        value: &dyn super::SerializePayload,
+        bytes: &'a mut [u8],
+    ) -> Result<Option<(usize, bool)>, Error> {
+        if super::encode_work::thread_accounting_active() || super::decode_limits_active() {
+            return Ok(None);
+        }
+        let _context = super::EncodeContextGuard::enter();
+        let _layout = super::DecodeFlagsGuard::enter(super::default_encode_flags());
+        let used = Self::stage_payload(value, bytes)?;
+        // Only this traversal knows whether a compact length was emitted.
+        // Preserve the caller's flags and context when the guards drop.
+        Ok(used.map(|len| (len, super::compact_len_used())))
+    }
+
+    // Serialize in the caller's layout. A scratch overflow is sticky even if
+    // the value itself ignores the failed write.
+    fn stage_payload(
+        value: &dyn super::SerializePayload,
+        bytes: &mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        let mut encoder = Encoder::with_sink(EncoderSink::Scratch(FieldScratch { bytes, used: 0 }));
+        let result = value.serialize(&mut encoder);
+        let EncoderSink::Scratch(field) = encoder.sink else {
+            return Err(Error::LengthMismatch);
+        };
+        if field.used == usize::MAX {
+            return Ok(None);
+        }
+        result?;
+        if encoder.rejected_write {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(Some(field.used))
+    }
+
     /// Stream a deterministic immutable source with a fixed stack allowance for
     /// nested lengths. The source must emit the same field traversal on every pass.
     /// General serializers, non-stream destinations and metered work keep their
@@ -213,6 +304,17 @@ impl<'a> Encoder<'a> {
         &mut self,
         value: &dyn super::SerializePayload,
     ) -> Result<(), Error> {
+        self.write_immutable_stream(value, None)
+    }
+
+    fn write_immutable_stream(
+        &mut self,
+        value: &dyn super::SerializePayload,
+        pair: Option<&std::cell::Cell<Option<StreamLengths>>>,
+    ) -> Result<(), Error> {
+        let saved = pair
+            .and_then(std::cell::Cell::take)
+            .filter(|plan| plan.layout == super::effective_layout_flags());
         if self.limit.is_some()
             || self.rejected_write
             || self.lengths.is_some()
@@ -228,9 +330,14 @@ impl<'a> Encoder<'a> {
             entries: [0; 128],
             used: 0,
             next: 0,
+            stream: pair.map(|_| saved.unwrap_or_default()),
         };
-        // Both passes use the same framing rules. Small fields can reach the
-        // checksum or digest in one write after filling their measured bound.
+        if saved.is_some() {
+            // A replay has no ordinary preorder slots to consume. Unrecorded
+            // small children use the same scratch as after a full table.
+            lengths.next = lengths.entries.len();
+            lengths.used = lengths.next;
+        }
         let mut field_buffer = [0_u8; 2048];
         let mut stream = Encoder::new(&mut **destination);
         stream.field_buffer = Some(&mut field_buffer);
@@ -240,6 +347,17 @@ impl<'a> Encoder<'a> {
         result?;
         if self.rejected_write || lengths.next != lengths.used {
             return Err(Error::LengthMismatch);
+        }
+        if let (Some(pair), Some(mut plan)) = (pair, lengths.stream) {
+            match plan.replay {
+                None => {
+                    plan.layout = super::effective_layout_flags();
+                    plan.replay = Some(0);
+                    pair.set(Some(plan));
+                }
+                Some(consumed) if consumed != plan.used => return Err(Error::LengthMismatch),
+                Some(_) => {}
+            }
         }
         Ok(())
     }
@@ -256,18 +374,85 @@ impl<'a> Encoder<'a> {
         let Some(lengths) = self.lengths.as_deref_mut() else {
             return super::encoded_payload_len(value);
         };
-        if lengths.next < lengths.used {
-            let length = lengths.entries[lengths.next];
-            lengths.next += 1;
+        if lengths.stream.is_some()
+            && (super::encode_work::thread_accounting_active() || super::decode_limits_active())
+        {
+            // A nested active scope must retain its own count and write charges.
+            lengths.stream = None;
+        }
+        if self.field_buffer.is_some()
+            && let Some(plan) = &mut lengths.stream
+            && let Some(next) = &mut plan.replay
+            && *next < plan.used
+        {
+            let length = plan.entries[*next];
+            *next += 1;
             return Ok(length);
         }
-        lengths.next = 0;
-        lengths.used = 0;
-        let length = super::encoded_payload_len_recording(value, Some(lengths))?;
-        // Descendants beyond the table contributed to every retained ancestor
-        // before this count returned. An incomplete preorder prefix is usable.
-        lengths.used = lengths.used.min(lengths.entries.len());
+        let length = if lengths.next < lengths.used {
+            let length = lengths.entries[lengths.next];
+            lengths.next += 1;
+            length
+        } else {
+            lengths.next = 0;
+            lengths.used = 0;
+            let length = super::encoded_payload_len_recording(value, Some(lengths))?;
+            // Retain the complete lengths of ancestors even when the table fills.
+            lengths.used = lengths.used.min(lengths.entries.len());
+            length
+        };
+        if let Some(scratch) = self.field_buffer.as_ref()
+            && (self.limit.is_none() || length > scratch.len())
+            && let Some(plan) = &mut lengths.stream
+            && plan.replay.is_none()
+            && plan.used < plan.entries.len()
+        {
+            // The replay measures every top-level child and only nested
+            // children that overflow scratch. Each still has an exact bound.
+            plan.entries[plan.used] = length;
+            plan.used += 1;
+        }
         Ok(length)
+    }
+
+    /// Once the preorder table fills, the remaining siblings of a measured
+    /// ancestor have no retained lengths. Stage each such small field once
+    /// and use its actual byte count for the prefix. The enclosing exact
+    /// bounds still apply to both writes. A miss has emitted no prefix.
+    pub(super) fn write_unrecorded_child(
+        &mut self,
+        value: &dyn super::SerializePayload,
+        prefix: super::LengthPrefix,
+    ) -> Result<bool, Error> {
+        if self.field_buffer.is_none()
+            || self.limit.is_none()
+            || self.rejected_write
+            || !self
+                .lengths
+                .as_ref()
+                .is_some_and(|table| table.next == table.entries.len())
+            || super::encode_work::thread_accounting_active()
+            || super::decode_limits_active()
+        {
+            return Ok(false);
+        }
+        let scratch = self.field_buffer.take().expect("immutable field buffer");
+        let result = (|| {
+            let Some(used) = Encoder::stage_payload(value, scratch)? else {
+                return Ok(false);
+            };
+            let length = u64::try_from(used).map_err(|_| Error::LengthMismatch)?;
+            match prefix {
+                super::LengthPrefix::Layout(flags) => {
+                    super::write_len_with_flags(self, length, flags)?
+                }
+                super::LengthPrefix::Fixed => self.write_all(&length.to_le_bytes())?,
+            }
+            self.write_all(&scratch[..used])?;
+            Ok(true)
+        })();
+        self.field_buffer = Some(scratch);
+        result
     }
 
     /// Stage a measured field of an immutable source in a fixed stack slice.
@@ -374,24 +559,81 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// The owned buffer this encoder appends to, when bytes may be placed in
-    /// it after the fact: no exact-length scope bounds the writes, no overrun
-    /// was observed, and no bounded work or count scope fixes their charges.
-    pub(super) fn in_place_buffer(&mut self) -> Option<&mut Vec<u8>> {
+    /// Bytes already appended to a destination that can place an embedded
+    /// frame around its payload. Immutable scratch must not be replaying
+    /// measured child lengths: the frame's internal fields own no slots in
+    /// its enclosing preorder table. Nested decode scopes keep every visit.
+    pub(super) fn in_place_frame_bytes(&self) -> Option<&[u8]> {
         if self.limit.is_some()
             || self.rejected_write
             || super::encode_work::thread_accounting_active()
         {
             return None;
         }
-        match &mut self.sink {
+        match &self.sink {
             EncoderSink::Buffer(buffer) => Some(buffer),
-            EncoderSink::ByteSink(sink) => Some(&mut sink.buf),
-            EncoderSink::Writer(_)
-            | EncoderSink::Scratch(_)
-            | EncoderSink::Counting(_)
-            | EncoderSink::Compare(_) => None,
+            EncoderSink::ByteSink(sink) => Some(&sink.buf),
+            EncoderSink::Scratch(field)
+                if self.lengths.is_none() && !super::decode_limits_active() =>
+            {
+                field.bytes.get(..field.used)
+            }
+            _ => None,
         }
+    }
+
+    /// Finish the original `[payload][prefix]` region as `[prefix][header][padding][payload]`.
+    /// Verify the destination again after the prefix callback, before writing the header.
+    pub(super) fn finish_in_place_frame(
+        &mut self,
+        start: usize,
+        payload_end: usize,
+        header: &super::Header,
+        padding: usize,
+    ) -> Result<(), Error> {
+        if self
+            .in_place_frame_bytes()
+            .is_none_or(|bytes| bytes.len() < payload_end)
+        {
+            return Err(Error::NonCanonicalEncoding);
+        }
+        let bytes = match &mut self.sink {
+            EncoderSink::Scratch(field) => {
+                let Some(end) = field
+                    .used
+                    .checked_add(super::Header::SIZE)
+                    .and_then(|n| n.checked_add(padding))
+                    .filter(|&n| n <= field.bytes.len())
+                else {
+                    field.used = usize::MAX;
+                    return Err(Error::LengthMismatch);
+                };
+                let (head, zeros) = field.bytes[field.used..end].split_at_mut(super::Header::SIZE);
+                header.write(head)?;
+                zeros.fill(0);
+                field.used = end;
+                &mut field.bytes[..end]
+            }
+            _ => {
+                let buffer = match &mut self.sink {
+                    EncoderSink::Buffer(buffer) => &mut **buffer,
+                    EncoderSink::ByteSink(sink) => &mut sink.buf,
+                    _ => return Err(Error::NonCanonicalEncoding),
+                };
+                header.write(&mut *buffer)?;
+                buffer.resize(
+                    buffer
+                        .len()
+                        .checked_add(padding)
+                        .ok_or(Error::LengthMismatch)?,
+                    0,
+                );
+                buffer.as_mut_slice()
+            }
+        };
+        let head_len = bytes.len() - payload_end;
+        bytes[start..].rotate_right(head_len);
+        Ok(())
     }
 
     #[cold]
@@ -477,34 +719,43 @@ impl<'a> Encoder<'a> {
     /// longer multiplies the work, and a length can never disagree with the
     /// bytes it frames. The emitted bytes equal the measured path's.
     ///
-    /// Returns `Ok(false)` without writing when the caller must use the
-    /// measured path: a streaming destination needs the length before the
-    /// payload, an exact-length scope bounds each write as it happens, and a
-    /// bounded work or count scope fixes the charge of every measurement.
+    /// Streams, exact lengths and metered work retain measurement.
+    /// A scratch child also preserves decode charges.
     ///
     /// # Errors
-    /// Propagates the child's error. The destination then holds the reserved
-    /// prefix and a payload prefix, which the caller must discard.
+    /// Discard partial output after any child, measurement or write error.
+    #[inline(always)]
     pub(super) fn write_framed_child(
         &mut self,
         value: &dyn super::SerializePayload,
         prefix: super::LengthPrefix,
-    ) -> Result<bool, Error> {
-        if self.rejected_write || super::encode_work::thread_accounting_active() {
-            return Ok(false);
-        }
+        tls: &super::DecodeTls,
+    ) -> Result<(), Error> {
         let compact = match prefix {
-            super::LengthPrefix::Layout(flags) => super::compact_len_enabled_for_flags(flags),
-            super::LengthPrefix::Fixed => false,
+            super::LengthPrefix::Layout(flags) => {
+                super::validate_layout_code(flags)?;
+                super::compact_len_enabled_for_flags(flags)
+            }
+            super::LengthPrefix::Fixed => {
+                super::validate_layout_code(
+                    tls.effective_flags()
+                        .unwrap_or_else(super::default_encode_flags),
+                )?;
+                false
+            }
         };
+        if self.rejected_write || super::encode_work::thread_accounting_active() {
+            return super::write_measured_child(self, value, prefix);
+        }
         if matches!(self.sink, EncoderSink::Compare(_)) {
-            self.compare_framed_child(value, compact)?;
-            return Ok(true);
+            return self.compare_framed_child(value, compact, tls);
         }
         if self.limit.is_some()
-            || (matches!(self.sink, EncoderSink::Scratch(_)) && super::decode_limits_active())
+            || (matches!(self.sink, EncoderSink::Scratch(_))
+                && !tls.budget.get().is_null()
+                && super::decode_limits_active())
         {
-            return Ok(false);
+            return super::write_measured_child(self, value, prefix);
         }
         let reserved = if compact { 1 } else { FIXED_PREFIX_LEN };
         let prefix_at = match &mut self.sink {
@@ -521,27 +772,46 @@ impl<'a> Encoder<'a> {
             }
             EncoderSink::Scratch(field) => {
                 let at = field.used;
-                field.append(&[0; FIXED_PREFIX_LEN][..reserved])?;
-                at
+                let measured = self.lengths.as_deref_mut().and_then(|lengths| {
+                    if lengths.next >= lengths.used {
+                        return None;
+                    }
+                    let len = lengths.entries[lengths.next];
+                    lengths.next += 1;
+                    Some(len)
+                });
+                field.begin_child(compact, measured)?;
+                let start = field.used;
+                value.serialize(self)?;
+                let EncoderSink::Scratch(field) = &mut self.sink else {
+                    return Err(Error::LengthMismatch);
+                };
+                if self.rejected_write
+                    || field.used == usize::MAX
+                    || measured.is_some_and(|len| field.used.checked_sub(start) != Some(len))
+                {
+                    self.rejected_write = true;
+                    return Err(Error::LengthMismatch);
+                }
+                if measured.is_none() {
+                    field.patch(at, reserved, compact)?;
+                }
+                if compact {
+                    tls.note_compact_len();
+                }
+                return Ok(());
             }
-            EncoderSink::Counting(counter) => counter.len,
-            EncoderSink::Writer(_) | EncoderSink::Compare(_) => return Ok(false),
-        };
-        let mut measured = None;
-        let slot = if matches!(self.sink, EncoderSink::Scratch(_)) {
-            if let Some(lengths) = self.lengths.as_deref_mut()
-                && lengths.next < lengths.used
-            {
-                measured = Some(lengths.entries[lengths.next]);
-                lengths.next += 1;
+            EncoderSink::Counting(counter) => {
+                let start = counter.len;
+                self.count_framed_child(value, start, compact)?;
+                if compact {
+                    tls.note_compact_len();
+                }
+                return Ok(());
             }
-            None
-        } else {
-            self.lengths.as_deref_mut().map(|lengths| {
-                let index = lengths.used;
-                lengths.used = index.saturating_add(1);
-                index
-            })
+            EncoderSink::Writer(_) | EncoderSink::Compare(_) => {
+                return super::write_measured_child(self, value, prefix);
+            }
         };
         value.serialize(self)?;
         if self.rejected_write {
@@ -552,40 +822,51 @@ impl<'a> Encoder<'a> {
             EncoderSink::ByteSink(sink) => {
                 patch_prefix(&mut sink.buf, prefix_at, reserved, compact)?;
             }
-            EncoderSink::Scratch(field) => {
-                if field.used == usize::MAX
-                    || measured.is_some_and(|len| len != field.used - prefix_at - reserved)
-                {
-                    self.rejected_write = true;
-                    return Err(Error::LengthMismatch);
-                }
-                field.patch(prefix_at, reserved, compact)?;
-            }
-            EncoderSink::Counting(counter) => {
-                let length = counter
-                    .len
-                    .checked_sub(prefix_at)
-                    .ok_or_else(|| Error::LengthMismatch)?;
-                if let (Some(index), Some(lengths)) = (slot, self.lengths.as_deref_mut())
-                    && let Some(entry) = lengths.entries.get_mut(index)
-                {
-                    *entry = length;
-                }
-                let prefix_len = if compact {
-                    super::varint_encoded_len(
-                        u64::try_from(length).map_err(|_| Error::LengthMismatch)?,
-                    )
-                } else {
-                    FIXED_PREFIX_LEN
-                };
-                counter.add(prefix_len)?;
-            }
-            EncoderSink::Writer(_) | EncoderSink::Compare(_) => return Err(Error::LengthMismatch),
+            _ => return Err(Error::LengthMismatch),
         }
         if compact {
-            super::note_compact_len_emitted();
+            tls.note_compact_len();
         }
-        Ok(true)
+        Ok(())
+    }
+
+    // Keep the counter's recursive call independent of the backpatch path.
+    // The only position we need across serialization is the parent's start.
+    // Reserve any preorder slot before visiting children, even on table spill.
+    fn count_framed_child(
+        &mut self,
+        value: &dyn super::SerializePayload,
+        start: usize,
+        compact: bool,
+    ) -> Result<(), Error> {
+        let slot = self.lengths.as_deref_mut().map(|lengths| {
+            let index = lengths.used;
+            lengths.used = index.saturating_add(1);
+            index
+        });
+        value.serialize(self)?;
+        let EncoderSink::Counting(counter) = &mut self.sink else {
+            return Err(Error::LengthMismatch);
+        };
+        if self.rejected_write {
+            return Err(Error::LengthMismatch);
+        }
+        let length = counter
+            .len
+            .checked_sub(start)
+            .ok_or(Error::LengthMismatch)?;
+        if let (Some(index), Some(lengths)) = (slot, self.lengths.as_deref_mut())
+            && let Some(entry) = lengths.entries.get_mut(index)
+        {
+            *entry = length;
+        }
+        let prefix = if compact {
+            super::varint_encoded_len(u64::try_from(length).map_err(|_| Error::LengthMismatch)?)
+        } else {
+            FIXED_PREFIX_LEN
+        };
+        counter.add(prefix)?;
+        Ok(())
     }
 
     /// Compare `[len][payload]` with the expected bytes in one pass.
@@ -604,6 +885,7 @@ impl<'a> Encoder<'a> {
         &mut self,
         value: &dyn super::SerializePayload,
         compact: bool,
+        tls: &super::DecodeTls,
     ) -> Result<(), Error> {
         let EncoderSink::Compare(comparison) = &mut self.sink else {
             return Err(Error::LengthMismatch);
@@ -631,7 +913,7 @@ impl<'a> Encoder<'a> {
             comparison.exact.skip_matched(prefix_len);
         }
         if compact {
-            super::note_compact_len_emitted();
+            tls.note_compact_len();
         }
         let previous_limit = self.limit;
         if previous_limit.is_none() {
@@ -748,7 +1030,10 @@ impl<'a> Encoder<'a> {
                     return Ok(());
                 }
                 EncoderSink::Scratch(field) => return field.append(bytes),
-                EncoderSink::Writer(_) | EncoderSink::Counting(_) | EncoderSink::Compare(_) => {}
+                // Both work and count scopes are registered in any_bounded_scope.
+                // A size-only write still observes sticky counter overflow.
+                EncoderSink::Counting(counter) => return counter.add(N),
+                EncoderSink::Writer(_) | EncoderSink::Compare(_) => {}
             }
         }
         self.write_all(bytes)

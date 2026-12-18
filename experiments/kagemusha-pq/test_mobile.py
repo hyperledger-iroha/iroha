@@ -164,6 +164,29 @@ class MobileTests(unittest.TestCase):
             mobile.stage(self.out)
         self.assertTrue(mobile.stage(self.out, external).is_dir())
 
+    def test_direct_overlay_is_explicit_and_exclusive(self):
+        for option in ["opening_study", "path_study"]:
+            with self.assertRaisesRegex(ValueError, "only one"):
+                mobile.stage(self.out, direct_study=True, **{option: True})
+        with self.assertRaises(ValueError):
+            mobile.stage(self.out, direct_study=True)
+        self.assertFalse(self.out.exists())
+        for name in ["direct-backend", "direct-wallet"]:
+            (self.exp / f"mobile/{name}.patch").write_text(
+                "--- /dev/null\n+++ b/src/control.rs\n@@ -0,0 +1 @@\n+// Control\n"
+            )
+        (self.exp / "mobile/direct").mkdir()
+        (self.exp / "mobile/direct/mod.rs").write_text("// Terminal\n")
+        (self.exp / "src/recursive").mkdir()
+        wallet = mobile.stage(self.out, direct_study=True)
+        self.assertEqual((wallet / "src/recursive/direct/mod.rs").read_text(), "// Terminal\n")
+        self.assertTrue((wallet / "src/control.rs").is_file())
+        self.assertTrue((self.out / mobile.PACKAGE / "src/control.rs").is_file())
+        ordinary = mobile.stage(self.base / "ordinary")
+        self.assertFalse((ordinary / "src/recursive/direct").exists())
+        self.assertFalse((ordinary / "src/control.rs").exists())
+        self.assertFalse((ordinary.parent / mobile.PACKAGE / "src/control.rs").exists())
+
     def test_missing_overlay_test_does_not_create_partial_stage(self):
         (self.exp / "mobile/stripes_test.rs").unlink()
         with self.assertRaisesRegex(ValueError, "stripes_test.rs"):

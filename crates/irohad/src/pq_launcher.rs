@@ -155,6 +155,11 @@ fn initialize(cwd: &Path, local: &Enrollment, name: &str, encoded: &[u8]) -> io:
     let enrollment = encode(&(validator.clone(), key.public_key().clone()), 8192)?;
     let _signer = PqFinalitySignerV1::create_for_validator(intent.path(), *network, validator, key)
         .map_err(|_| refused("cannot initialize durable signing record"))?;
+    if name == LOCAL {
+        iroha_core::sumeragi::pq_beacon::live::provision(&root.create_child("beacon-custody")?)?;
+        root.create_child("beacon-inbox")?;
+        root.create_child("beacon-committed")?;
+    }
     let inputs = root.create_child("replicas")?;
     for index in 0..*replicas {
         inputs.create_child(index.to_string())?;
@@ -263,15 +268,28 @@ fn commission(
     if local.validator != validator || identity.node_id.public_key() != &validator {
         return Err(refused("wrong native validator identity"));
     }
-    let plan: Plan = root
-        .read_optional(
-            "transitions.norito",
-            PqFinalityPublisherV1::MAX_TRANSITIONS * ROSTER_LIMIT,
-        )?
-        .as_deref()
-        .map(|bytes| decode(bytes))
-        .transpose()?
-        .unwrap_or_default();
+    let raw_plan = root.read_optional(
+        "transitions.norito",
+        PqFinalityPublisherV1::MAX_TRANSITIONS * ROSTER_LIMIT,
+    )?;
+    let plan: Plan = match raw_plan.as_deref() {
+        None => Plan::new(),
+        Some(bytes) if migration => decode(bytes)?,
+        Some(bytes) => {
+            let approvals: BTreeMap<u64, Vec<(PublicKey, PublicKey)>> = decode(bytes)?;
+            // The publisher reopens the private source and checks both roles
+            // against each actual certified successor before any vote.
+            approvals
+                .into_iter()
+                .map(|(height, seats)| {
+                    (
+                        height,
+                        seats.into_iter().map(|(_, execution)| execution).collect(),
+                    )
+                })
+                .collect()
+        }
+    };
     let (verifier, seats) = if migration {
         let pins = decode(&root.read(taira::PINS, PIN_LIMIT)?)?;
         let (verifier, seats) = taira::verify(recovered, &local, pins)?;
@@ -313,6 +331,20 @@ fn commission(
     if mirrors.len() < publisher.minimum_vote_replicas() {
         return Err(refused("insufficient independent vote replica slots"));
     }
+    let publisher = if migration {
+        publisher
+    } else {
+        let mut reserved = recovered
+            .proof
+            .committee
+            .iter()
+            .map(|v| v.public_key.clone())
+            .collect::<Vec<_>>();
+        reserved.extend([local.genesis_authority.clone(), local.validator.clone()]);
+        publisher
+            .with_live_transitions(root.retain()?, reserved, mirrors.len())
+            .map_err(|_| refused("invalid local execution handoff source"))?
+    };
     let archive = PqFinalityArchiveV1::new(publisher, output.path(), &mirrors)?;
     let proof = encode(&recovered.proof, PqArchivedDecisionV1::MAX_NATIVE_BYTES)?;
     for directory in [&intent, &custody, &output, &inputs, &root] {
@@ -437,9 +469,9 @@ pub fn main_entry(build: CompiledBuildMetadata) -> ExitCode {
             // Replay can commit evidence before the first publisher has
             // bound its empty export archive. Keep both sources separate.
             let root = OwnerDirectory::open(&inbox_root)?.open_private_child(ROOT)?;
-            let committed = root.ensure_child("beacon-committed")?;
-            state
-                .attach_pq_beacon_inbox(root.ensure_child("beacon-inbox")?, committed.retain()?)?;
+            let committed = root.open_child("beacon-committed")?;
+            state.attach_pq_beacon_inbox(root.open_child("beacon-inbox")?, committed.retain()?)?;
+            state.attach_pq_beacon_custody(root.open_child("beacon-custody")?)?;
             Ok(committed)
         },
         move || taira::history(&history_root),

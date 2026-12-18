@@ -377,50 +377,111 @@ native dispatch. Fixture-bundle and Governance DAG block entries use `bytes`.
 
 ## Petal Stream optical transport
 
-`@iroha/iroha-js/petal` is Petal Stream (format 5), the animated optical
+`@iroha/iroha-js/petal` is Petal Stream (format 6), the animated optical
 transport used to hand over a payload (for example a KAGEMUSHA `IPM1` peer
 message) from one screen to a camera. Each frame is a portrait card of
 1024 × 1668 design units: a square code with a band of katakana tiles above and
-below it. The square shows four sakura-blossom finders, three dotted rings and
-inside them a storm of 3,376 petals on 34 concentric bands, white inside the
+below it. Four sakura blossoms with pink centres mark the corners. Three dotted
+rings surround 3,376 petals on 34 concentric bands, white inside the violet
 SORA `天` and pink outside it. The ring dots (lane `D`) and the lit petals of the
 field's four sectors (lanes `F0`-`F3`) are five independent Reed-Solomon
 codewords carrying fountain-coded 16-byte atoms. On top of each field lane, the
-first 360 lit petals of its sector are turned by 0°, 45°, 90° or 135° about
-their centres: a turn lane (`T0`-`T3`) of four more atoms, which a camera that
-resolves the petals' shapes reads once the field lane has said which petals are
-lit. Each band holds 306 rounded tiles, eight of them pilots with fixed symbols;
-each of the other 298 shows one of sixteen katakana (イロハニヘトワカレムノケアヒスン),
-light (filled, the glyph in ink) or dark (the glyph in pink). The polarity of a
+first 360 lit petals in carrier order turn by 0°, 45°, 90° or 135° about
+their centres. They carry four more atoms in a turn lane (`T0`-`T3`). Each
+additional group of four lit petals carries one extra parity byte, up to 16
+bytes. A reader first tries the 90-byte core and uses extra parity only if
+that fails. With all 16 extra bytes it can correct up to 19 wrong bytes.
+
+Each band holds 306 rounded tiles, eight of them pilots with fixed symbols.
+Each of the other 298 shows one of sixteen katakana (イロハニヘトワカレムノケアヒスン),
+light (filled, the glyph in ink) or dark. The dark tiles' glyphs and the rings
+grade from sakura pink to ice blue as they extend outwards. The polarity of a
 band's tiles is a lane `P0`/`P1` of one atom and their katakana a lane `K0`/`K1`
 of seven, each closed by a CRC-32C that binds the atoms to the stream tag, the
-frame and the lane: a card carries up to 53 atoms (848 bytes). A phone held
-upright sees both bands; a camera that frames only the square reads the square
-as before. Any readable lane of any frame helps and lost frames only cost time.
-Beacons carry version `0x50`; those of the retired formats 3, 2 and 1 (`0x30`,
-`0x20`, `0x10`) are refused. The player shows 12 frames per second by default
-and draws the whole card, every petal turned, notched and antialiased and every
-glyph stroked.
+frame and the lane. If a glyph word fails, a verified polarity word lets
+the reader score all sixteen possible glyphs for each tile under its known
+polarity. If the four erasure trials fail, the reader can retry on the
+central 8 × 8 samples. At the strongest fitted blur it uses a 6 × 6 grid
+across the tile and templates that downweight light from neighbouring
+tiles. For weak bands it can reuse those samples to subtract light predicted
+by the four neighbours' verified polarities. All retries require a valid
+check for the exact polarity frame. A card carries up to 52 atoms (832 bytes). A phone held
+upright sees both bands. A camera that frames only the square can still read
+the payload.
+
+Every frame carries 19 atoms and a beacon across the four field sectors.
+`fieldBeaconSector(frame)` selects the sector whose fifth slot carries the
+beacon. Even a camera that captures every fourth frame sees the beacon in all
+four sectors over 16 frames. Lane `D` repeats the beacon every fourth frame and
+carries one more atom otherwise. Each beacon uses version `0x60`, a payload
+kind, a nonzero 24-bit byte count and the payload CRC-32C. Its low byte must
+match the stream tag. A second CRC-32C covers the header, lane index and those
+nine bytes. Three zero bytes complete the slot. A failed check discards the
+whole lane. If the rings are unreadable, the decoder tries the field in every
+allowed orientation, including reflections by default.
+
+By default the live player holds each card for five 60 Hz ticks during
+the first `encoder.systematicFrames()` frames (up to 12 fps), then six
+ticks for each fresh recovery card (up to 10 fps). Every fourth card gets
+one extra tick throughout playback. This shifts the timing relative to
+slower cameras so they can capture different parts of the stream. A
+12,182-byte payload takes 39 frames (204 ticks, 3.4 s) for the first pass.
+Pausing and resuming preserves the timing, even across counter wrap.
+Set `fps` for a fixed rate. Encoders without `systematicFrames()` use a
+fixed 12 fps by default.
+
+For a finite animation, reserve `encoder.recommendedLoopFrames()` consecutive
+recovery frames after the opening pass. With an explicit fixed rate, export
+just the recovery budget. For payloads within the default 65,536-byte receiver limit, this
+budgets at least 16 spare atoms even if only one sector is readable in each
+frame and rounds up to a full 16-frame beacon cycle. With automatic timing,
+the 12,182-byte example uses 39 opening and 208 recovery frames for a
+247-card loop of 1,504 ticks (about 25.07 s).
 
 The module is a port of the `iroha_petal` Rust reference: the encoder is
 bit-exact and the decoder follows the reference step by step. It is pure
 JavaScript on typed arrays, with no Node built-ins, WebAssembly or dependencies,
 and runs in browsers, Node and React Native-like engines.
 
+Use a full-screen canvas with a black surround and zero page margins for
+the sender. Setting both the CSS size and the backing pixels preserves the
+fine strokes on high-density displays. The player scales its own drawing.
+
 ```js
 import {
+  PETAL_LAYOUT,
   PetalCameraScanner,
   PetalStreamEncoder,
   PetalStreamPlayer,
+  petalCardHeight,
 } from "@iroha/iroha-js/petal";
 
-// Sender: animate the frames on a canvas.
+// Fit the whole card, including the two katakana bands.
+const canvas = document.querySelector("canvas");
+canvas.style.display = "block";
+canvas.style.margin = "0 auto";
+const aspect = PETAL_LAYOUT.canvas / PETAL_LAYOUT.cardHeight;
 const encoder = new PetalStreamEncoder(payloadBytes, /* kind */ 2);
 const player = new PetalStreamPlayer({
   encoder,
   context: canvas.getContext("2d"),
 });
+function fitCard() {
+  const cssWidth = Math.min(window.innerWidth, window.innerHeight * aspect);
+  canvas.style.width = `${cssWidth}px`;
+  canvas.style.height = `${cssWidth / aspect}px`;
+  const width = Math.max(1, Math.round(cssWidth * window.devicePixelRatio));
+  const height = petalCardHeight(width);
+  if (canvas.width === width && canvas.height === height) return;
+  canvas.width = width;
+  canvas.height = height;
+  // Resizing clears the bitmap. Repaint without advancing the counter.
+  player.drawFrame(player.frame);
+}
+fitCard();
+window.addEventListener("resize", fitCard);
 player.start();
+// On teardown, call player.stop() and window.removeEventListener("resize", fitCard).
 
 // Receiver: read frames from the camera until the payload is complete.
 const stream = await navigator.mediaDevices.getUserMedia({
@@ -428,6 +489,8 @@ const stream = await navigator.mediaDevices.getUserMedia({
 });
 const scanner = new PetalCameraScanner({
   stream,
+  // Optional elements are a live status region and a labelled <progress> bar.
+  feedback: { status: scanStatus, progress: scanProgress },
   // `stats.inferred` grows while a corner blossom is hidden (a thumb, a glare)
   onProgress: ({ progress }, stats) => render(progress.rank, progress.sourceAtoms, stats),
   onComplete: ({ meta, payload }) => accept(meta.kind, payload),
@@ -435,8 +498,21 @@ const scanner = new PetalCameraScanner({
 await scanner.start();
 ```
 
-`PetalCameraScanner` grabs frames with `requestVideoFrameCallback` (falling back
-to `requestAnimationFrame`), downsizes them to at most 1280 pixels on the long
+The scanner shows `outcome.guidance` in the status region. To localize it, use
+`outcome.phase` in `onProgress`. The scanner starts in `searching`, reports
+`synchronizing` when it finds a card without a readable beacon, and switches to
+`receiving` on lock. The progress bar then shows the number of independent
+atoms (`progress.rank`) out of `progress.sourceAtoms`. After 1,500 ms
+(`PETAL_STALL_MS`) without a rank increase, `stalled` prompts the user to
+adjust the angle and focus. New independent atoms resume progress. The
+scanner reports `complete` after verifying the payload.
+
+`PetalCameraScanner` reads a ready frame on the first paint, then uses
+`requestVideoFrameCallback`. On browsers with only `requestAnimationFrame`,
+playback counters let the scanner skip duplicate exposures after any deferred
+turn read. If the counter stops advancing, the scanner checks the image every
+500 ms. A manual `scanFrame()` always requests a read. The scanner
+downsizes frames to at most 1280 pixels on the long
 side, converts them to Rec. 601 luma and feeds a `PetalScanSession`, which
 applies the reference idle (30 s) and absolute (180 s) timeouts. Once a frame
 decoded, the session reads the next ones by tracking the code from its pose
@@ -464,14 +540,24 @@ frame's decode. `outcome.turned` lists the turn lanes read (the sector digits of
 their field lanes); `stats().turnTries` and `turnLanes` count tries and lanes
 read. The katakana bands are read the same way, each band once per shown frame
 (the last 12 tried are remembered), with their own back-off of up to eight
-captures after band tries that read nothing (bands out of view or too blurred),
-and they go first: a capture whose bands read a kana lane tries the turn lanes
-too only when its work and the session's last turn try fit a 30 fps camera's
-frame time (`PETAL_CAPTURE_BUDGET_MS`); otherwise that shown frame's turn lanes
-wait for its next capture. A turn try costs a slow phone core about five
-tracked decodes and a band try about one, so both on one capture overran a
-frame shown at 12 fps. The session times its work with `performance.now()`;
-the constructor's second argument, `workCost(work, measuredMs)`, puts a model's
+captures after band tries that read nothing (bands out of view or too blurred).
+Once the payload verifies, remaining band or turn reads are skipped.
+
+The bands go first. A capture that reads no kana lane can try turns immediately.
+Otherwise the session estimates whether the turns fit a 30 fps frame time
+(`PETAL_CAPTURE_BUDGET_MS`). When tracking succeeds, two consecutive slow
+capture intervals can raise the budget to 90% of the shorter interval.
+Three steady intervals can raise it further to 95% of the shortest minus
+the difference between the longest and shortest. Each interval is capped
+at 200 ms and the budget at 180 ms. A gap longer than 500 ms, a
+non-advancing timestamp or a reset clears that history.
+If the previous capture skipped turns, a slow camera may spend up to 1.5
+times its raised budget on one capture when two captures together would
+stay on budget. This allows a phone to read turns on alternate cards.
+The session times its work with `performance.now()`.
+It excludes one-time template preparation from the turn cost estimate so
+the first read cannot charge that setup time to later frames.
+The constructor's second argument, `workCost(work, measuredMs)`, puts a model's
 costs in their place, and `stats().spareTurns` counts the captures that had
 the time. `outcome.kana` lists the kana
 lanes read (`"P0K0P1K1"` for all four); `stats().kanaTries` and `kanaLanes`
@@ -483,9 +569,9 @@ the turn lanes and bands tried. Lower-level pieces are exported as well:
 `observeBand`, `kanaTemplateProbe` and `kanaCoarseTemplateProbe`), the finder
 search (`locate`, `locateCandidates`, `selectTriple`, `followFinder`), the
 software `renderPetalFrame` (the whole card, `petalCardHeight(size)` pixels
-tall; RGBA output, ready for `ImageData`), the vector `petalDrawList` (each lit
-petal with its axis: the outward direction plus its turn; each tile with its
-glyph, polarity and colours, over the glyphs' stroke polylines in tile units)
+tall, RGBA output ready for `ImageData`), the vector `petalDrawList` (turned
+petals, pink finder `accents`, each dot's `fill` and each tile's `ink`,
+polarity and glyph strokes in tile units)
 and `drawPetalFrame`, `PetalStreamAssembler`, the lane codecs (`encodeLane`,
 `decodeLane`, `PetalFrameCells` with its `turns`, `kanaGlyphs` and
 `kanaLight`), the turn lane codecs (`PETAL_TURNS`, `carrierOrder`, `carriers`,
@@ -495,31 +581,65 @@ lane codecs (`PETAL_KANA`, `kanaFirstId`, `kanaData`, `kanaPacket`,
 (`PETAL_LAYOUT`, `kanaTiles`, `kanaTileAt`, `kanaInked`) and glyphs
 (`PETAL_GLYPHS`, `isGlyphInked`), `PetalReedSolomon`, the fountain code
 (`maskWords`, `encodeAtom`, `PetalFountainDecoder`) and `crc32c`.
-A reassembled payload is only delivered after its CRC-32C matches the beacon;
-it carries no authentication of its own.
+At widths of 256–438 px, `renderPetalFrame` samples the katakana bands on
+an 8 × 8 grid per pixel while keeping the requested supersampling for the square.
+Before the first beacon the assembler buffers up to 512 atoms by default.
+Repeated captures of the same tag, atom ID and bytes share a single slot.
+Calling `pushAtoms(packet)` processes a field's `packet.beacon` before its
+atoms, including for a lane recovered by merging captures. Switching streams
+requires two consecutive matching beacons with distinct frame counters.
+The session then clears the previous stream's evidence and restarts its timers.
+If the receiver declines a beacon, it skips that capture's turn and kana lanes
+even when the stream tags match. A caller using `frame.feed(assembler)`
+directly should also skip these lanes when the method returns `false`.
+The assembler delivers the payload once its CRC-32C matches the beacon.
+The transport carries no authentication of its own.
 
-Every petal is one bit, thresholded per sector and colour against the light and
-dark levels measured at the finders. While field lanes stay unread the decoder
-searches the pose for the barrel distortion of cheap lenses, and a lane the
-finder levels cannot read is read again from local levels, which rescale every
-petal by its neighbourhood, so over-exposure, veiling light, shadows and banding
-cost little (a deep glare still defeats every lane in the frames it covers);
-lane `D` carries the stream alone when nothing else reads. The turn reader
-samples every carrier petal in its own outward frame, after correcting the pose
-by a cubic fitted to the carriers' centroids, fits the camera's blur, and
-decides each turn with the lit neighbours subtracted; a turn lane passes only
-when its check matches the header of the field lane it rides on. From a fitted
-blur of 3.2 canvas units on (a soft or distant camera) it reads no turn lanes and
-the field lanes and lane `D` carry the stream as before. The band reader extends
-the square's pose beyond the square to place every tile, finds each band's
-pilots by a small search around their places, fits an affine correction to their
-offsets that moves every tile, lets them choose the blur of the glyph templates
-and the levels that tell light tiles from dark ones, and then reads each tile's
-polarity from its level and its glyph from the best-correlating template; a kana
-lane passes when its check matches the square's frame or the frame before or
-after it (a rolling shutter can show a band of a neighbouring frame), and its
-atoms take that frame's ids. The scanner does not change the camera's settings,
-so set the stream up for it (`specs/petal_stream.md` section 8):
+Each field petal carries one bit. The decoder measures light and dark levels
+at the finders, sets a threshold per sector and colour, and checks for barrel
+distortion if any sectors fail. Each unread sector gets one more pass. The
+decoder compares local contrast correction for uneven lighting with subtraction
+of light spilled from nearby petals under blur. It decodes whichever result
+separates light and dark petals better, including when averaging captures.
+Lane `D` can carry the stream alone when no field lanes read.
+
+The turn reader fits a cubic correction to the carriers' centroids, samples
+each carrier relative to its outward direction and estimates the camera's blur.
+At a fitted blur of 3.2 canvas units or more it skips the turns. Otherwise, it
+subtracts the light from neighbouring petals before deciding each turn. If the
+core and available parity fail, it removes the average bias toward each turn
+in four arcs of the sector and tries up to three more times. If the lane still
+fails, it uses saved scores to subtract more light from neighbouring petals.
+Consistent winning margins across the sector allow one final attempt. Every
+attempt must pass the check against the sector's field header.
+
+For glyphs projected at 5–7.5 px, the band reader first tries a 6 × 6 grid
+with integer weights. The reader can reuse these samples to estimate local
+brightness, spill from nearby strokes and varying blur. The reader uses
+Reed–Solomon parity to search for likely glyph changes. When optical scores
+are close, the reader uses the tile's verified colour to order alternatives.
+If no match fits the image, the reader can recalibrate the scores and
+correct for contrast across the band. It then ranks changes using pairs of
+plausible glyphs that differ by the same bits. The last ranking estimates
+light spread from nearby tiles. It tries alternatives earlier on weak tiles
+surrounded by the same colour. It also checks for two nearly tied
+alternatives when the tiles on both sides are light. Each ranking checks
+a different range of pairs when searching for four changes. For three
+or four changes, the reader uses the image scores to choose among up
+to 32 parity matches per ranking. It checks all 33 parity bytes and the
+frame-bound CRC on one selected word. Only a complete, frame-matched
+pair skips the pilot search. The full read extends the square's pose
+to locate each band's pilots. Their offsets guide an affine correction to the tile positions. The
+pilots also determine the glyph templates' blur and the threshold for light
+and dark tiles. The reader takes each tile's polarity from its level and its
+glyph from the best-correlating template. If polarity fails, the reader
+estimates a new threshold from visible data tiles and tries up to three more
+times. A rolling shutter can show a band from an adjacent frame, so the
+reader checks the square's frame and both neighbours.
+The atoms take the matching frame's ids.
+
+The scanner leaves camera settings to the caller. Follow the setup guidance
+in `specs/petal_stream.md` section 8.
 
 - Ask `getUserMedia` for about 1280×720; the default `maxSide` of 1280 already
   matches it. Only drop to 640 when the device cannot sustain about 5 decoded
@@ -540,14 +660,33 @@ if (track.getCapabilities?.().exposureCompensation) {
 ```
 
 `test/petal.test.js` checks the shared fixtures in `fixtures/petal/`
-(`petal_stream_v5.json`, turn and kana lanes, the tiles and glyphs and the turn
+(`petal_stream_v6.json`, turn and kana lanes, the tiles and glyphs and the turn
 and kana readers' template probes included, and the sixteen golden camera
-captures and two tracking pairs in `petal_captures_v5.json`, whose turn and kana
+captures and two tracking pairs in `petal_captures_v6.json`, whose turn and kana
 lanes it reads exactly as the reference) and ports the reference unit tests;
 `test/petalKana.test.js` ports the reference's glyph, card layout, kana lane and
 band reader tests and pins the reader's intermediates on the golden captures, and
 `test/petalMerge.test.js` the merge sets. Run them on their own with
 `node --test test/petal.test.js test/petalKana.test.js test/petalMerge.test.js`.
+
+Run `node scripts/benchmark-petal.mjs` in this directory to measure encoding,
+vector preparation, software rendering, camera decoding and repair-only
+recovery. Pass another format 6 SDK directory as the argument to alternate
+baseline and current runs. Values are median milliseconds over seven measured
+batches after two warmups. Camera decoding uses eight generated captures and
+a fixed work budget so both runs attempt the same lanes.
+
+To measure live Canvas playback, serve this directory over local HTTP and
+open `scripts/benchmark-petal-canvas.html` in a foreground tab. It records
+the displayed counters, measures submission and pixel readback, then decodes
+the captures and checks the payload. Append `?live` to feed the playing
+canvas through `captureStream()` into `PetalCameraScanner` and time the full
+transfer. Use `?live&captureFps=5` to cap the input at five frames per
+second or append `&raf` to test animation polling. The report includes
+time to the first processed exposure and total time inside `scanFrame()`.
+Neither mode requires a physical camera. On native Canvas contexts
+the player builds short `Path2D` batches and fills them together. Browser
+antialiasing can vary at the edges. Use `renderPetalFrame` for pixel checks.
 
 ## Native confidential-payment sessions
 
@@ -620,6 +759,14 @@ route once with redirects, credentials, ambient authorization, compression,
 and retries disabled. It rejects header collisions, response URL substitution,
 unknown public fields, malformed identifiers, and oversized responses, and it
 never renders request or response bodies in errors.
+
+`getRetainedProof` and `getRetainedCapsule` read from the selected
+validator during signed retention, including when it missed promotion.
+Configure the client's `networkId` and pass the leg's payload digest and
+a native-prepared `RETAINED_PROOF` or `RETAINED_CAPSULE` request. Both
+requests carry the final manifest and its leg availability certificate.
+The capsule request also carries the current governed audit policy.
+The native verifier checks the response against the exact signed request.
 
 This transport does not activate the protocol or establish production
 readiness. Operators must keep the feature governed and disabled until the
@@ -1756,8 +1903,36 @@ private state so later caller mutation cannot replace an admitted controller.
 > single-format UX checklist captured in
 > [`specs/sns/address_display_guidelines.md`](../../specs/sns/address_display_guidelines.md):
 > i105 remains the copy/share target, aliases should be shown as
-> `name@dataspace` or `name@domain.dataspace`, and QR codes should always
-> encode the i105 value.
+> `name@dataspace` or `name@domain.dataspace`, and account-sharing QR codes
+> should encode the complete I105 literal.
+
+### Payment request QR
+
+Use the Node SDK with the verified native address codec. Supply the wallet's
+trusted network identity and I105 discriminant on both sides.
+
+```js
+import { NetworkId, encodePaymentQrV1, decodePaymentQrV1 } from "@iroha/iroha-js";
+
+const context = { networkId: NetworkId.parse(pinnedNetworkId), chainDiscriminant };
+const digits = encodePaymentQrV1({
+  accountId: recipientI105,
+  fields: { amount: "12.5", assetDefinitionId, description: "Coffee" },
+}, context);
+// Render one numeric segment at level M, minimum version 10, four quiet modules.
+// Keep scans as strings.
+const request = decodePaymentQrV1(scannedDigits, context);
+```
+
+Payment requests carry at least one field. Use a positive canonical quantity
+string and its Base58 asset definition ID together. An asset can be requested
+without an amount. A description can stand alone and takes 1–128 UTF-8 bytes.
+Use plain I105 for account sharing when there are no fields.
+
+The checksum detects corruption. A scan supplies unsigned details for review.
+Check the asset's precision and confirm the recipient, network, asset and amount
+before signing. Neither helper signs or submits a transaction. See the
+[payment QR format](../../specs/payment_qr.md).
 
 ## Public SCCP metadata
 
@@ -4832,18 +5007,21 @@ mirror the compiler guardrails, and `getRuntimeMetrics()` for the recorded chang
 status (`scheduled`, `activated`, `lapsed`, `canceled`).
 
 The runtime changes only through change sets. A `ChangeSetV1` moves the universal root from one
-selection (`predecessor`) to the next (`successor`) at `effective_height`, publishing new
-immutable definitions and applying transitions. The change-set helpers are operator routes: they
-require an immutable `OperatorSigningContext` and sign every request.
+selection (`predecessor`) to the next (`successor`), publishing new immutable definitions
+and applying transitions. The earliest activation height is `effective_height`. The
+change-set helpers are operator routes. They require an immutable `OperatorSigningContext`
+and sign every request.
 
 - `listRuntimeUpgrades()` returns the committed selection (`selectionIdHex` and the opaque
-  `selection`), the validator `committee` and `committeeDigestHex` that support attestations bind,
-  and every recorded change set by effective height, then identity. A new change set names as its
+  `selection`), the validator `committee` for the next block and every recorded change set by
+  effective height, then identity. Membership may change before activation. A valid statement
+  still counts for a key on the activation roster. A new change set names as its
   predecessor the selection it will meet: the committed one, advanced by every change set scheduled
   to take effect before it. Each item types `idHex`, `effectiveHeight`, `predecessorHex`,
   `successorHex`, `status` (`Scheduled`, or `Activated`, `Lapsed` or `Cancelled` with the
-  `height` at which that happened) and the frozen `notice`. The complete `ChangeSetRecordV1` stays
-  available as `record`, with integers above `Number.MAX_SAFE_INTEGER` as bigint.
+  `height` at which that happened), the frozen `notice` and `supportWindowBlocks`. The complete
+  `ChangeSetRecordV1` stays available as `record`. The window size, transition height and raw
+  record use bigint for integers above `Number.MAX_SAFE_INTEGER`.
 - `proposeRuntimeUpgrade(changeSet, { provenance })` posts the exact `ChangeSetV1` JSON object as
   `change_set` with the trusted release signers' `ChangeSetEndorsementV1` objects as `provenance`,
   and returns the drafted SORA Parliament proposal that schedules it. While the universal root
@@ -4867,9 +5045,11 @@ Each propose or cancel draft contains exactly one
 framed `payload_hex`) for your wallet or key store to sign and submit; a propose draft with
 endorsements contains the release addition's
 `iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal` instead, which a root
-executes once a change set activates it. Admission happens when the signed proposal executes. There is no activation call: an approved change set activates at the
-start of its effective block once the validator committee has attested support and the frozen
-notice has elapsed, and otherwise lapses.
+executes once a change set activates it. Admission happens when the signed proposal executes.
+The support window starts at `effectiveHeight` and lasts `supportWindowBlocks` blocks.
+Activation at block start requires elapsed notice, support from every member of that
+height’s committee and a change that still applies to the committed selection. A change
+still waiting at the end of its window lapses.
 
 ```js
 import { NetworkId, OperatorSigningContext, ToriiClient } from "@iroha/iroha-js";

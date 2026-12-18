@@ -65,6 +65,10 @@ fn fresh_enrollment_reopens_only_original_identity_intent_and_genesis() -> io::R
         enroll(home.path(), own.clone())?;
         assert!(enroll(home.path(), own).is_err());
         let root = private(home.path())?;
+        let private = root.open_child("beacon-custody")?;
+        private.open_child("keys")?;
+        private.open_child("deliveries")?;
+        assert!(iroha_core::sumeragi::pq_beacon::live::provision(&private).is_err());
         let persisted: Enrollment = decode(&root.open_child("custody")?.read(LOCAL, 8192)?)?;
         assert!(persisted.retain_public_stock);
         let export = root.open_child("export")?;

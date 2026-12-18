@@ -12,6 +12,9 @@
 //! record without starting peers.
 #![cfg(unix)]
 
+#[path = "atomic_private_settlement_pool_head.rs"]
+mod pool_head;
+
 use super::*;
 use atomic_private_settlement_onecall::N3SdkFlow;
 use iroha::client::VerifiedPrivateSettlementReceipt;
@@ -122,14 +125,13 @@ const LEG_COUNT: usize = 3;
 const ROTATED_ORDINAL: u8 = 1;
 /// Exact proof length of the genuine APZ1 finite profile, asserted by the producer.
 const GENUINE_PROOF_BYTES: u64 = 2_527_280;
-/// Canonical capsule length of the `KiB16` class with one Ed25519 auditor: recorded by the
-/// passed M smoke on each leg and by LD's sealing tests.
-const KIB16_CAPSULE_NORITO_BYTES: u64 = 18_025;
-/// `KiB64` capsule length with one Ed25519 auditor. Measured by LD's sealing tests and derived
-/// below from the shared frame capacity; REASONED for T until a qualification run prints it.
-const KIB64_CAPSULE_NORITO_BYTES: u64 = 67_177;
-/// `KiB256` capsule length with one Ed25519 auditor (LD's sealing tests).
-const KIB256_CAPSULE_NORITO_BYTES: u64 = 263_785;
+/// Canonical sizes for a single Ed25519 auditor with a committed account ID.
+/// The sealing tests independently pin all three classes against actual frames.
+const KIB16_CAPSULE_NORITO_BYTES: u64 = 18_004;
+/// Canonical `KiB64` capsule with the same signer and recipient layout.
+const KIB64_CAPSULE_NORITO_BYTES: u64 = 67_156;
+/// Canonical `KiB256` capsule with the same signer and recipient layout.
+const KIB256_CAPSULE_NORITO_BYTES: u64 = 263_764;
 /// Bound on attempts to land a rotation at its executing height.
 const ROTATION_MAX_ATTEMPTS: usize = 6;
 const ROTATION_APPLIED: &str = "applied";
@@ -463,10 +465,9 @@ struct QualificationPoolSpendV1 {
     ordinal: u8,
     bundle_id: String,
     receipt_digest: String,
-    old_epoch: u64,
-    new_epoch: u64,
-    old_root: String,
-    new_root: String,
+    /// The retained root the spend proved membership under, and its epoch.
+    anchor_epoch: u64,
+    anchor_root: String,
     tree_size_before: u64,
     tree_size_after: u64,
 }
@@ -1837,10 +1838,8 @@ fn pool_spend(
         ordinal: ROTATED_ORDINAL,
         bundle_id: hash_hex(&manifest.bundle_id),
         receipt_digest: hash_hex(&receipt_digest(receipt)?),
-        old_epoch: delta.old_epoch,
-        new_epoch: delta.new_epoch,
-        old_root: root_hex(delta.old_root),
-        new_root: root_hex(delta.new_root),
+        anchor_epoch: delta.anchor_epoch,
+        anchor_root: root_hex(delta.anchor_root),
         tree_size_before: sizes.0,
         tree_size_after: sizes.1,
     })
@@ -3081,8 +3080,7 @@ fn check_leg_binding_of(
                 .digest()
                 .is_ok_and(|digest| digest == approval.statement_digest)
             && approval.proof_digest == view.delta.proof_digest
-            && approval.old_root == view.delta.old_root
-            && approval.new_root == view.delta.new_root,
+            && approval.anchor_root == view.delta.anchor_root,
         "approval binds another capsule, statement, proof or delta",
     );
     scope.require(
@@ -3613,17 +3611,16 @@ fn check_pool_chain(
         sizes == POOL_CHAIN_SIZES && root_hex(frontiers[0].root) == chain.origin_root,
         "recomputed sizes or origin root differ",
     );
+    // A spend names only its anchor; the ledger appends its outputs at finalization, so the
+    // appended heads are the recomputed frontiers the cuts below must show.
     scope.require(
-        d0.old_root == frontiers[0].root
-            && d0.new_root == frontiers[1].root
-            && d1.old_root == frontiers[1].root
-            && d1.new_root == frontiers[2].root,
-        "an A1 spend's roots are not the ordered append",
+        d0.anchor_root == frontiers[0].root && d1.anchor_root == frontiers[1].root,
+        "an A1 spend does not anchor at the head it was built on",
     );
     scope.require(
-        [d0.old_epoch, d0.new_epoch, d1.new_epoch] == POOL_CHAIN_EPOCHS
-            && d1.old_epoch == d0.new_epoch,
-        "A1's epochs are not 1, 2, 3 or the second spend does not start at the first's head",
+        [d0.anchor_epoch, d1.anchor_epoch] == [POOL_CHAIN_EPOCHS[0], POOL_CHAIN_EPOCHS[1]],
+        "A1's anchors are not epochs 1 and 2, or the second spend does not anchor at the first's \
+         appended head",
     );
     let expected_spends = [
         expected_spend(0, first, (POOL_CHAIN_SIZES[0], POOL_CHAIN_SIZES[1])),
@@ -3714,22 +3711,17 @@ fn check_pool_chain(
             && head.root == root_hex(rotated_cut.pool.pool.root)
             && head.tree_size == rotated_cut.pool.pool.tree_size
             && head.restricted_pool_policy_digest == hash_hex(&rotated_digest)
-            && chain
-                .spends
-                .first()
-                .is_some_and(|spend| spend.new_root == head.root),
-        "head after rotation differs from the rotated cut or the first successor",
+            && head.root == root_hex(frontiers[1].root),
+        "head after rotation differs from the rotated cut or the first appended head",
     );
     let after = &chain.committed_frontier_after;
     scope.require(
         after.epoch == s1_final.pool.pool.epoch
             && after.root == root_hex(s1_final.pool.pool.root)
             && after.tree_size == s1_final.pool.pool.tree_size
-            && chain
-                .spends
-                .get(1)
-                .is_some_and(|spend| spend.new_root == after.root),
-        "committed frontier after settlement 1 differs from the final cut",
+            && after.root == root_hex(frontiers[2].root),
+        "committed frontier after settlement 1 differs from the final cut or the second appended \
+         head",
     );
 
     // Cut records, their live verification and their heights. A frame carries no height; the
@@ -5137,15 +5129,20 @@ fn read_cut(
     chain: &mut QualificationChain,
     key: PrivateSettlementPoolKeyV1,
 ) -> Result<(QualificationCutEvidenceV1, VerifiedSumeragiBlock)> {
+    // Keep a single absolute budget for this cut. The SDK can honor a transient
+    // gateway Retry-After only with an explicit deadline. It reuses the exact
+    // signed selector and height, never a newer tip or a different pool.
+    let deadline = Instant::now() + FINALITY_TIMEOUT;
     let height = committed_height(case.sponsor)?;
     let block = chain.block_at(case.sponsor.client(), height)?;
     let request = PrivateSettlementContextRequestV1 { pools: vec![key] };
-    let contexts =
-        case.runtime
-            .block_on(case.sponsor.client().get_private_settlement_context_async(
-                NonZeroU64::new(height).ok_or_else(|| eyre!("a cut needs a positive height"))?,
-                request.clone(),
-            ))?;
+    let reader = case.sponsor.client().with_request_deadline(deadline);
+    let contexts = case
+        .runtime
+        .block_on(reader.get_private_settlement_context_async(
+            NonZeroU64::new(height).ok_or_else(|| eyre!("a cut needs a positive height"))?,
+            request.clone(),
+        ))?;
     contexts.verify(
         chain.network_id,
         native_world_schema_family_v1().as_slice(),
@@ -6626,15 +6623,8 @@ fn fixture_sidecar(
     delta.audit_key_epoch = policy.body.key_epoch;
     fixture_refresh_outputs(&mut delta, seed, ordinal);
     if let Some(chain) = chain {
-        let after = append_outputs(
-            pool_namespace(spec.pool_id)?,
-            &chain.frontier,
-            &delta.output_commitments,
-        )?;
-        delta.old_root = chain.frontier.root;
-        delta.new_root = after.root;
-        delta.old_epoch = chain.epoch;
-        delta.new_epoch = chain.epoch + 1;
+        delta.anchor_root = chain.frontier.root;
+        delta.anchor_epoch = chain.epoch;
     }
     let padding = policy.body.capsule_padding;
     let plaintext_commitment = Hash::new(fixture_bytes(b"plaintext", &[seed, ordinal]));
@@ -6675,10 +6665,8 @@ fn fixture_sidecar(
         authority_context_height: manifest.authority_context_height,
         pool_id: delta.pool_id,
         asset_binding_commitment: delta.asset_binding_commitment,
-        old_root: delta.old_root,
-        new_root: delta.new_root,
-        old_epoch: delta.old_epoch,
-        new_epoch: delta.new_epoch,
+        anchor_root: delta.anchor_root,
+        anchor_epoch: delta.anchor_epoch,
         nullifiers: delta.nullifiers.clone(),
         output_commitments: delta.output_commitments.clone(),
         encrypted_outputs: delta.encrypted_outputs.clone(),
@@ -7039,8 +7027,7 @@ fn fixture_settlement(
                 proof_digest: view.delta.proof_digest,
                 capsule_digest: view.audit_capsule.digest()?,
                 delta_digest: view.delta.digest()?,
-                old_root: view.delta.old_root,
-                new_root: view.delta.new_root,
+                anchor_root: view.delta.anchor_root,
                 authority_digest: committee.authority.digest()?,
                 authority_context_height: manifest.authority_context_height,
                 expiry_height: manifest.expiry_height,
@@ -8043,19 +8030,17 @@ fn rotation_fixture_receipt_passes_every_check() {
         .iter()
         .map(|spend| {
             (
-                spend.old_epoch,
-                spend.new_epoch,
+                spend.anchor_epoch,
                 spend.tree_size_before,
                 spend.tree_size_after,
             )
         })
         .collect::<Vec<_>>();
-    assert_eq!(spends, [(1, 2, 2, 5), (2, 3, 5, 8)]);
-    assert_eq!(chain.head_after_rotation.root, chain.spends[0].new_root);
-    assert_eq!(
-        chain.committed_frontier_after.root,
-        chain.spends[1].new_root
-    );
+    assert_eq!(spends, [(1, 2, 5), (2, 5, 8)]);
+    assert_eq!(chain.spends[0].anchor_root, chain.origin_root);
+    assert_eq!(chain.head_after_rotation.epoch, 2);
+    assert_eq!(chain.spends[1].anchor_root, chain.head_after_rotation.root);
+    assert_eq!(chain.committed_frontier_after.epoch, 3);
     assert!(chain.fresh_nullifiers && chain.one_time_recipient_identifiers);
     assert_eq!(
         chain

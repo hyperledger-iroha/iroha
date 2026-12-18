@@ -311,7 +311,7 @@ fn finish_genesis(
             CutError::Invalid(reason) => StartupError::Local(reason),
         })?;
     let verified = overlay
-        .verified_execution_output(valid.as_ref())
+        .verified_valid_execution_output(&valid)
         .map_err(StartupError::Local)?;
     let retained_result = execution_result(
         &mut witness,
@@ -402,6 +402,7 @@ fn finish_genesis(
             valid.as_ref(),
             &retained_result,
             &witness,
+            None,
         )
         .map_err(archive_error)?;
     let shell = iroha_data_model::block::SharedSignedBlock::reserve(&budget)

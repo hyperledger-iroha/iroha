@@ -43,6 +43,9 @@ fn assert_exact_borrowed_proposal_wire(block: &SignedBlock) {
     let mut streamed = Vec::new();
     block.write_resultless_proposal_wire(&mut streamed).unwrap();
     assert_eq!(streamed, reference, "exact borrowed proposal writer");
+    let mut scratch = vec![0xa5; reference.len()];
+    assert!(block.try_write_resultless_proposal_wire_into(&mut scratch));
+    assert_eq!(scratch, reference, "exact in-place proposal writer");
     assert!(
         block
             .canonical_resultless_proposal()
@@ -445,6 +448,7 @@ fn checked_resultless_comparison_rejects_archive_cap_in_isolated_process() {
     );
     let exact = small.encode_wire().unwrap();
     norito::core::set_max_archive_len(u64::try_from(small_len - 1).unwrap());
+    assert!(!small.try_write_resultless_proposal_wire_into(&mut vec![0; exact.len()]));
     for supplied in [&exact[..], &exact[..1]] {
         for result in [
             small.matches_original_proposal_wire(supplied),
@@ -952,6 +956,51 @@ fn proposal_writer_preserves_original_meter_and_destination_prefix() {
 }
 
 #[test]
+fn exact_proposal_destination_requires_the_whole_unmetered_wire() {
+    use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+    let mut block = complete_comparison_proposal();
+    block.payload.execution_context.as_mut().unwrap().lane_merge = None;
+    let expected = block.encode_wire().unwrap();
+    block.result = Some(BlockResult::default());
+    block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+        vec![1; 127],
+        vec![2; 128],
+        vec![3; 16383],
+        vec![4; 16384],
+    )));
+    let mut bytes = vec![0xa5; expected.len() + 1];
+    for n in [
+        0,
+        1,
+        norito::core::Header::SIZE,
+        expected.len() - 1,
+        bytes.len(),
+    ] {
+        assert!(!block.try_write_resultless_proposal_wire_into(&mut bytes[..n]));
+    }
+    let exact = &mut bytes[..expected.len()];
+    let attempted = with_bounded_encode_work(
+        EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: 1,
+            max_operations: 1,
+            max_depth: 64,
+        },
+        || Ok(block.try_write_resultless_proposal_wire_into(exact)),
+    )
+    .unwrap();
+    assert!(!attempted);
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || assert!(!block.try_write_resultless_proposal_wire_into(exact)),
+    );
+    let _ambient = norito::core::DecodeFlagsGuard::enter(0);
+    assert!(block.try_write_resultless_proposal_wire_into(exact));
+    assert_eq!(exact, expected.as_slice());
+    assert_eq!(norito::core::get_decode_flags(), 0);
+}
+
+#[test]
 fn proposal_writer_preserves_ambient_codec_flags_and_source_graph() {
     let mut block = plain_signed_block();
     block.result = Some(BlockResult::default());
@@ -994,6 +1043,7 @@ fn merged_execution_projects_exact_original_signed_proposal_in_every_borrowed_op
     let (original, mut expanded) = merged_projection_fixture();
     expanded.result = Some(BlockResult::default());
     let expected = original.encode_wire().unwrap();
+    assert!(!expanded.try_write_resultless_proposal_wire_into(&mut vec![0; expected.len()]));
     assert!(expanded.matches_original_proposal_wire(&expected).unwrap());
     assert!(
         !expanded

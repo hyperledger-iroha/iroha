@@ -2271,6 +2271,374 @@ fn pin_intent_retry_adopts_randomized_mldsa_witness_bytes() {
     .expect_err("a different pin-scope signer set must conflict with the frozen intent");
     assert_eq!(error.kind(), ErrorKind::AlreadyExists);
 }
+
+/// Retire an admitted producer after the pin write, on either side of a receipt append.
+/// Both paths must compare against the writer's actual selected ML-DSA witnesses.
+#[test]
+fn receipt_pin_retirement_releases_the_selected_pin_before_and_after_append() {
+    let mut request = bound_sample_request();
+    let signer = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
+    request.owner = AccountId::new(signer.public_key().clone());
+    request.sequence = 0;
+    let lane = request.lane_id;
+    let epoch = request.epoch;
+    let incarnation = Hash::prehashed([3; 32]);
+    let initial = da_admission_policy(lane, incarnation, vec![request.owner.clone()], epoch, None);
+    let mut next = initial.clone();
+    next.revision += 1;
+    next.expected_previous_policy_hash = Some(initial.policy_hash());
+    next.lanes[0].current_epoch += 1;
+    next.validate_transition(Some(&initial)).unwrap();
+    let snapshot = DaIngestAdmissionSnapshot {
+        policy: Some(next),
+        active_incarnations: BTreeMap::from([(lane, incarnation)]),
+    };
+    assert!(initial.authorizes(&request.owner, lane, incarnation, epoch));
+    assert!(!snapshot.authorizes(&request.owner, lane, epoch));
+    let operator = checked_fixture_ed25519_keypair(0x63);
+    let receipt = test_receipt(&operator, lane, epoch, 0, 0xE3);
+    let record = receipt.commitment_record(0, DaProofScheme::SorafsPorBlake3);
+    let fingerprint = receipt_fingerprint(&receipt);
+    let digest = record.pin_scope_digest();
+    let sign = || {
+        let mut signed = request.clone();
+        signed.signatures.clear();
+        let signature = checked_signature(signer.private_key(), &signed.signing_digest());
+        signed.signatures.push(DaIngestSignatureV1 {
+            signer: signer.public_key().clone(),
+            signature,
+        });
+        let authorization = signed.authorization();
+        let scope = DaPinScopeV1::new(
+            &authorization,
+            record.storage_ticket,
+            record.manifest_hash,
+            None,
+        );
+        let pin = DaPinIntent::new(
+            authorization,
+            hand_signed_pin_scope(scope, &digest, &signer),
+        );
+        verified_pin_intent(&pin, &digest)
+    };
+    let first = sign();
+    let retry = sign();
+    assert_ne!(first, retry);
+    for appended in [false, true] {
+        let spool = tempdir().unwrap();
+        let path = persistence::persist_da_pin_intent(
+            spool.path(),
+            &first,
+            &digest,
+            lane,
+            epoch,
+            0,
+            &record.storage_ticket,
+            &fingerprint,
+        )
+        .unwrap()
+        .unwrap();
+        let mut batch = DaSpoolBatch::new();
+        let selected = queue_da_receipt_pin(
+            &mut batch,
+            spool.path().to_owned(),
+            &record,
+            digest,
+            fingerprint,
+            retry.clone(),
+        );
+        let report = batch.execute_sync();
+        assert_eq!(report.actions()[0].error(), None);
+        assert_eq!(selected.get(), Some(&first));
+        assert!(path.is_file());
+        let cursor = Arc::new(ReplayCursorStore::in_memory());
+        let log = open_receipt_log(spool.path(), &cursor, &operator).unwrap();
+        let key = LaneEpoch::new(lane, epoch);
+        let cache = Arc::new(ReplayCache::new(iroha_core::da::ReplayCacheConfig::new()));
+        let (_, reservation) = cache.reserve(ReplayKey::new(key, 0, fingerprint), Instant::now());
+        let mut replay = FreshReplayReservation::new(Arc::clone(&cache), reservation.unwrap());
+        if appended {
+            log.append(key, 0, &receipt, fingerprint).unwrap();
+            assert_eq!(log.indexed_sequence_for(key), Some(0));
+        }
+        let commit = DaReceiptCommit {
+            log: &log,
+            replay: &mut replay,
+            spool_dir: spool.path(),
+            selected: selected.get(),
+        };
+        assert_eq!(
+            commit.retire(
+                &snapshot,
+                None,
+                |_| {
+                    assert!(log.indexed_sequence_for(key).is_none());
+                    assert!(cursor.highest_sequences().is_empty());
+                    assert!(path.is_file());
+                    None
+                },
+                "retired".into()
+            ),
+            "retired"
+        );
+        drop(replay);
+        assert_eq!(cache.len_for_lane_epoch(key), 0);
+        assert!(!path.exists());
+    }
+    let mut batch = DaSpoolBatch::new();
+    let selected = queue_da_receipt_pin(
+        &mut batch,
+        PathBuf::new(),
+        &record,
+        digest,
+        fingerprint,
+        retry.clone(),
+    );
+    assert_eq!(batch.execute_sync().actions()[0].error(), None);
+    assert_eq!(selected.get(), Some(&retry));
+    assert_eq!(
+        retired_da_receipt_error(
+            &snapshot,
+            Path::new(""),
+            selected.get(),
+            |_| None,
+            "retired".into()
+        ),
+        "retired"
+    );
+}
+
+/// Exercise the pin-only append-error path with a real receipt published before a failed
+/// cursor journal write. Recovery must adopt the receipt before consulting current policy.
+#[test]
+fn receipt_pin_retirement_reconciles_a_published_append_error_before_unlink() {
+    let mut request = bound_sample_request();
+    request.sequence = 0;
+    resign_sample_request(&mut request);
+    let lane = request.lane_id;
+    let epoch = request.epoch;
+    let lane_epoch = LaneEpoch::new(lane, epoch);
+    let incarnation = Hash::prehashed([7; 32]);
+    let operator = checked_fixture_ed25519_keypair(0x69);
+    let receipt = test_receipt(&operator, lane, epoch, 0, 0xE9);
+    let fingerprint = receipt_fingerprint(&receipt);
+    let key = ReplayKey::new(lane_epoch, 0, fingerprint);
+    let record = receipt.commitment_record(0, DaProofScheme::SorafsPorBlake3);
+    let digest = record.pin_scope_digest();
+    let auth = request.authorization();
+    let scope = DaPinScopeV1::new(&auth, record.storage_ticket, record.manifest_hash, None);
+    let signer = checked_fixture_ed25519_keypair(0x42);
+    let pin = DaPinIntent::new(auth, hand_signed_pin_scope(scope, &digest, &signer));
+    let selected = verified_pin_intent(&pin, &digest);
+
+    let policy = |current, grace, producers| {
+        Some(da_admission_policy(
+            lane,
+            incarnation,
+            producers,
+            current,
+            grace,
+        ))
+    };
+    #[derive(Clone, Copy)]
+    enum Case {
+        Authorized,
+        MissingPolicy,
+        OtherProducerGrace,
+        ArchiveFailure,
+        Retired,
+        PendingAuthorization,
+    }
+    for case in [
+        Case::Authorized,
+        Case::MissingPolicy,
+        Case::OtherProducerGrace,
+        Case::ArchiveFailure,
+        Case::Retired,
+        Case::PendingAuthorization,
+    ] {
+        let policy = match case {
+            Case::Authorized => policy(epoch, None, vec![request.owner.clone()]),
+            Case::MissingPolicy => None,
+            Case::OtherProducerGrace => policy(epoch + 1, Some(epoch), vec![BOB_ID.clone()]),
+            _ => policy(epoch + 1, None, vec![request.owner.clone()]),
+        };
+        let block_archive = matches!(case, Case::ArchiveFailure);
+        let keep_receipt = !matches!(case, Case::Retired | Case::PendingAuthorization);
+        // A pending request owns no selected slot, even if one is on disk.
+        let keep_pin = !matches!(case, Case::Retired | Case::OtherProducerGrace);
+        let spool = tempdir().unwrap();
+        let cursor_dir = spool.path().join("cursors");
+        let cursor = Arc::new(ReplayCursorStore::empty(cursor_dir.clone()).unwrap());
+        let log = open_receipt_log(spool.path(), &cursor, &operator).unwrap();
+        let pin_path = persistence::persist_da_pin_intent(
+            spool.path(),
+            &selected,
+            &digest,
+            lane,
+            epoch,
+            0,
+            &record.storage_ticket,
+            &fingerprint,
+        )
+        .unwrap()
+        .unwrap();
+        let cache = Arc::new(ReplayCache::new(iroha_core::da::ReplayCacheConfig::new()));
+        let (_, reservation) = cache.reserve(key, Instant::now());
+        let mut replay = FreshReplayReservation::new(Arc::clone(&cache), reservation.unwrap());
+
+        let journal = cursor_dir.join("replay_cursors.journal");
+        let displaced = cursor_dir.join("displaced");
+        fs::rename(&journal, &displaced).unwrap();
+        fs::write(&journal, b"replacement inode").unwrap();
+        let append_error = log
+            .append(lane_epoch, 0, &receipt, fingerprint)
+            .unwrap_err()
+            .to_string();
+        assert!(append_error.contains("failed to persist receipt cursor"));
+        let published = log
+            .duplicate_receipt_path(lane_epoch, 0, fingerprint)
+            .unwrap()
+            .unwrap();
+        assert!(cursor.highest_sequences().is_empty());
+        fs::remove_file(&journal).unwrap();
+        fs::rename(displaced, journal).unwrap();
+        if block_archive {
+            let archive = spool.path().join("retired-da-receipts-v1");
+            fs::create_dir_all(&archive).unwrap();
+            fs::write(archive.join(published.file_name().unwrap()), b"conflict").unwrap();
+        }
+        let error = DaReceiptCommit {
+            log: &log,
+            replay: &mut replay,
+            spool_dir: spool.path(),
+            selected: (!matches!(case, Case::PendingAuthorization)).then_some(&selected),
+        }
+        .recover_append_error(
+            key,
+            &request.owner,
+            None,
+            || {
+                assert_eq!(log.indexed_sequence_for(lane_epoch), Some(0));
+                assert_eq!(cursor.highest_sequences(), vec![(lane_epoch, 0)]);
+                assert!(pin_path.is_file());
+                Ok(DaIngestAdmissionSnapshot {
+                    policy,
+                    active_incarnations: BTreeMap::from([(lane, incarnation)]),
+                })
+            },
+            |_| {
+                assert!(!keep_pin);
+                assert_eq!(published.is_file(), keep_receipt);
+                assert_eq!(
+                    cache.len_for_lane_epoch(lane_epoch),
+                    usize::from(keep_receipt)
+                );
+                assert!(pin_path.is_file());
+                None
+            },
+            append_error.clone(),
+        );
+        if block_archive {
+            assert!(
+                error.starts_with(&format!(
+                    "{append_error}; failed to retire superseded DA replay windows"
+                )),
+                "{error}"
+            );
+        } else {
+            assert_eq!(error, append_error);
+        }
+        drop(replay);
+        assert_eq!(pin_path.is_file(), keep_pin);
+        assert_eq!(published.is_file(), keep_receipt);
+        assert_eq!(
+            log.indexed_sequence_for(lane_epoch),
+            keep_receipt.then_some(0)
+        );
+        assert_eq!(
+            cache.len_for_lane_epoch(lane_epoch),
+            usize::from(keep_receipt)
+        );
+        let recovered = ReplayCursorStore::open(cursor_dir).unwrap();
+        assert_eq!(recovered.highest_sequences(), cursor.highest_sequences());
+        assert_eq!(
+            recovered.highest_sequences().len(),
+            usize::from(keep_receipt)
+        );
+        assert_eq!(
+            log.receipt_for_duplicate(lane_epoch, 0, fingerprint)
+                .unwrap()
+                .is_some(),
+            keep_receipt
+        );
+    }
+}
+
+#[test]
+fn receipt_pin_retirement_keeps_reversible_and_committed_pins_and_rechecks_replacements() {
+    let spool = tempdir().unwrap();
+    let request = bound_sample_request();
+    let (pin, path, _) = stored_pin_intent_and_unpaired_record(spool.path(), &request, 0xD7);
+    let selected = verified_pin_intent(&pin, &FIXTURE_COMMITMENT_DIGEST);
+    let owner = request.owner.clone();
+    let lane = request.lane_id;
+    let epoch = request.epoch;
+    let incarnation = Hash::prehashed([5; 32]);
+    let policy = |current, grace, producers| {
+        da_admission_policy(lane, incarnation, producers, current, grace)
+    };
+    // The catalog is absent. Even an unauthorized request can be restored while its
+    // producer is still admitted by the policy, including during grace.
+    let check = |policy, committed: Option<&DaPinIntent>| {
+        let snapshot = DaIngestAdmissionSnapshot {
+            policy,
+            active_incarnations: BTreeMap::new(),
+        };
+        assert!(!snapshot.authorizes(&owner, lane, epoch));
+        retired_da_receipt_error(
+            &snapshot,
+            spool.path(),
+            Some(&selected),
+            |ticket| {
+                assert_eq!(ticket, &pin.storage_ticket);
+                committed.cloned()
+            },
+            "refused".into(),
+        )
+    };
+    for reversible in [
+        None,
+        Some(policy(epoch, None, vec![owner.clone()])),
+        Some(policy(epoch, None, vec![])),
+        Some(policy(epoch - 1, None, vec![owner.clone()])),
+        Some(policy(epoch + 1, Some(epoch), vec![owner.clone()])),
+    ] {
+        assert_eq!(check(reversible, None), "refused");
+        assert!(path.is_file());
+    }
+    // Grace for another producer cannot restore this one.
+    let retired = policy(epoch + 1, Some(epoch), vec![BOB_ID.clone()]);
+    assert_eq!(check(Some(retired.clone()), Some(&pin)), "refused");
+    assert!(path.is_file());
+    let replacement = signed_pin_intent(
+        &request,
+        pin.storage_ticket,
+        pin.manifest_hash,
+        Some("replacement".into()),
+    );
+    let bytes = to_bytes(&replacement).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let error = check(Some(retired.clone()), None);
+    assert!(
+        error.starts_with("refused; failed to release retired DA pin intent"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::write(&path, to_bytes(&pin).unwrap()).unwrap();
+    assert_eq!(check(Some(retired), Some(&replacement)), "refused");
+    assert!(!path.exists());
+}
 /// A completed Core refusal of an offered candidate is never retried: the stored pin intent is
 /// released and the producer gets 422. A retryable failure keeps the stored intent and answers
 /// 503, and a slot that holds other bytes is never released (review finding 4).

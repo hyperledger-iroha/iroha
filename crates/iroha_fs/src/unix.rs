@@ -41,6 +41,34 @@ pub fn sync_file_ordered(file: &File) -> io::Result<()> {
     }
 }
 
+/// Make a file durable, or order it inside a [`durable_commit`] on Apple.
+pub fn sync_file(file: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        apple_sync::sync(file)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_all()
+    }
+}
+
+/// Run `work` as one durable commit: one flush per device on Apple, its own syncs elsewhere.
+pub fn durable_commit<T, E>(
+    work: impl FnOnce() -> Result<T, E>,
+    flush_error: impl FnOnce(io::Error) -> E,
+) -> Result<T, E> {
+    #[cfg(target_vendor = "apple")]
+    {
+        apple_sync::commit(work, flush_error)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = flush_error;
+        work()
+    }
+}
+
 /// Persist every ordered sync of this process; the number of devices flushed (Apple only).
 #[cfg_attr(
     not(target_vendor = "apple"),
@@ -117,11 +145,11 @@ struct Link {
 impl Link {
     fn sync(&self) -> io::Result<()> {
         match self.access {
-            DirectoryAccess::Read => self.file.sync_all(),
+            DirectoryAccess::Read => sync_file(&self.file),
             #[cfg(target_vendor = "apple")]
             // Keep File::sync_all's Darwin durability semantics on O_SEARCH; reopening
             // O_RDONLY would require listing permission a write/search-only parent lacks.
-            DirectoryAccess::Search => self.file.sync_all(),
+            DirectoryAccess::Search => sync_file(&self.file),
             #[cfg(target_os = "android")]
             DirectoryAccess::Search => {
                 // O_PATH cannot fsync. Reopen this held directory itself, requiring actual
@@ -727,7 +755,7 @@ impl Directory {
         if create {
             match rustix::fs::mkdirat(&self.current().file, name, Mode::from_raw_mode(0o700)) {
                 Ok(()) => {
-                    self.current().file.sync_all()?;
+                    sync_file(&self.current().file)?;
                 }
                 Err(rustix::io::Errno::EXIST) if !exclusive => {}
                 Err(error) => return Err(error.into()),
@@ -1097,7 +1125,8 @@ impl Directory {
             file.write_all(tail)?;
             before(AtomicWriteStep::SyncFile, &temporary_path)?;
             revalidate()?;
-            file.sync_all()?;
+            // The last directory sync below makes the contents and both names durable.
+            crate::sync_file_before_rename(&file)?;
             validate_file(&file, true)?;
             revalidate()?;
             before(AtomicWriteStep::Publish, &self.path().join(name))?;
@@ -1126,11 +1155,13 @@ impl Directory {
             }
             before(AtomicWriteStep::SyncDirectory, self.path())?;
             revalidate()?;
-            self.current().file.sync_all()?;
-            if !same_directory {
+            if same_directory {
+                sync_file(&self.current().file)?;
+            } else {
+                crate::sync_file_before_rename(&self.current().file)?;
                 before(AtomicWriteStep::SyncDirectory, staging.path())?;
                 revalidate()?;
-                staging.current().file.sync_all()?;
+                sync_file(&staging.current().file)?;
             }
             let published = self.open_read(name)?;
             validate_file(&published, true)?;
@@ -1160,6 +1191,7 @@ impl Directory {
     // The public removal bracket owns full entry and every-result exit custody.
     pub(super) fn remove_private_native(&self, name: &OsStr) -> io::Result<bool> {
         self.remove_file_native(name, true, None, LinkPolicy::Single)
+            .map(|removed| removed.is_some())
     }
 
     pub(super) fn remove_private_if_snapshot_native(
@@ -1168,14 +1200,16 @@ impl Directory {
         expected: &FileSnapshot,
     ) -> io::Result<bool> {
         self.remove_file_native(name, true, Some(expected), LinkPolicy::Single)
+            .map(|removed| removed.is_some())
     }
 
-    pub(super) fn remove_regular_native(&self, name: &OsStr) -> io::Result<bool> {
+    pub(super) fn remove_regular_native(&self, name: &OsStr) -> io::Result<Option<FileIdentity>> {
         self.remove_file_native(name, false, None, LinkPolicy::Single)
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {
         self.remove_file_native(name, false, None, LinkPolicy::Counted)
+            .map(|removed| removed.is_some())
     }
 
     fn remove_file_native(
@@ -1184,7 +1218,7 @@ impl Directory {
         private: bool,
         expected: Option<&FileSnapshot>,
         links: LinkPolicy,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<FileIdentity>> {
         let snapshot = |file: &File| {
             if private {
                 journal_snapshot(file)
@@ -1199,7 +1233,7 @@ impl Directory {
             self.open_regular_with_links(name, links)?
         };
         let Some(file) = admitted else {
-            return Ok(false);
+            return Ok(None);
         };
         let before = snapshot(&file)?;
         if expected.is_some_and(|expected| *expected != before) {
@@ -1214,7 +1248,7 @@ impl Directory {
             return Err(changed());
         }
         rustix::fs::unlinkat(&self.current().file, name, AtFlags::empty())?;
-        if links == LinkPolicy::Counted {
+        if !private {
             let after = FileSnapshot::from_metadata(&file.metadata()?);
             let mut expected = before;
             expected.links = before.links.checked_sub(1).ok_or_else(changed)?;
@@ -1226,7 +1260,7 @@ impl Directory {
             }
         }
         self.current().sync()?;
-        Ok(true)
+        Ok(Some(before.identity))
     }
 
     pub(super) fn reconcile_atomic_staging(
@@ -1316,8 +1350,8 @@ impl Directory {
         if identity(&named)? != identity(&file)? {
             return Err(changed());
         }
-        file.sync_all()?;
-        self.current().file.sync_all()?;
+        sync_file(&file)?;
+        sync_file(&self.current().file)?;
         self.revalidate()?;
         Ok(file)
     }
@@ -1361,8 +1395,8 @@ impl Directory {
             return Err(changed());
         }
         if create_new {
-            file.sync_all()?;
-            self.current().file.sync_all()?;
+            sync_file(&file)?;
+            sync_file(&self.current().file)?;
         }
         self.revalidate()?;
         Ok(file)
@@ -1394,7 +1428,7 @@ impl Directory {
 
     pub(super) fn sync(&self) -> io::Result<()> {
         self.revalidate()?;
-        self.current().file.sync_all()
+        sync_file(&self.current().file)
     }
 
     pub(super) fn sync_ordered(&self) -> io::Result<()> {
@@ -1523,7 +1557,9 @@ impl Directory {
                 }
                 pass.admit_file(snapshot.identity, snapshot.links)?;
                 if !pass.inspecting()
-                    && !self.remove_file_native(name, false, Some(&snapshot), policy)?
+                    && self
+                        .remove_file_native(name, false, Some(&snapshot), policy)?
+                        .is_none()
                 {
                     return Err(changed());
                 }
@@ -1662,7 +1698,7 @@ impl<D: Borrow<Directory>, N: AsRef<OsStr>> RetainedFile<D, N> {
         let retained =
             Self::open_with_links(directory, name, private, create_new, LinkPolicy::Single)?;
         if create_new {
-            retained.file.sync_all()?;
+            sync_file(&retained.file)?;
             retained.directory.borrow().sync()?;
         }
         Ok(retained)
@@ -1721,7 +1757,7 @@ impl<D: Borrow<Directory>, N: AsRef<OsStr>> RetainedFile<D, N> {
         Ok(snapshot)
     }
     pub(super) fn seal(mut self) -> io::Result<Self> {
-        self.file.sync_all()?;
+        sync_file(&self.file)?;
         self.revalidate()?;
         self.before = validate_file_links(&self.file, self.private, self.links)?;
         self.writable = false;

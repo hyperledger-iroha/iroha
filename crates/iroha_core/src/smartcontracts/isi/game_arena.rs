@@ -154,9 +154,12 @@ impl ArenaPoolV1 {
         for (award, claim) in expected.iter().zip(claims) {
             if claim.slot != award.slot
                 || claim.amount != award.amount
-                || claim.remaining > award.amount
                 || claim.remaining.scale() > self.scale
             {
+                return Err("Arena claim differs from its immutable entitlement");
+            }
+            // Payouts only reduce what remains of an award.
+            if claim.remaining > award.amount {
                 return Err("Arena claim differs from its immutable entitlement");
             }
             outstanding = outstanding

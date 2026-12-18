@@ -1,11 +1,35 @@
 //! Borrowed original signed global inputs for the sole economic output producer.
 
-use super::*;
-use iroha_data_model::block::{BlockHeader, execution_output::ExecutionInputs};
+use iroha_crypto::{Hash, HashOf, MerkleTree};
+use iroha_data_model::{
+    block::{BlockHeader, SignedBlock, execution_output::ExecutionInputs},
+    transaction::signed::TransactionEntrypoint,
+};
 
-pub(super) struct ExecutionSource<'source>(pub(super) &'source SignedBlock);
+/// Only the immutable proposal borrow whose complete commitments were checked.
+pub(super) struct ExecutionSource<'source>(&'source SignedBlock);
 
 impl<'source> ExecutionSource<'source> {
+    pub(super) fn checked(block: &'source SignedBlock) -> Result<Self, String> {
+        block.validate_proposal_commitments()?;
+        Ok(Self(block))
+    }
+
+    pub(super) fn block(&self) -> &'source SignedBlock {
+        self.0
+    }
+
+    /// Read at the original comparison or retention point. A caller can enter a
+    /// meter even after validation, so each metered read repeats the traversal.
+    pub(super) fn input_root(&self) -> Option<Hash> {
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return MerkleTree::root_from_typed_leaves(self.0.network_input_hashes())
+                .map(Hash::from);
+        }
+        // The constructor matched this header root to these exact network inputs.
+        self.header().merkle_root().map(Hash::from)
+    }
+
     pub(super) fn header(&self) -> BlockHeader {
         self.0.header()
     }

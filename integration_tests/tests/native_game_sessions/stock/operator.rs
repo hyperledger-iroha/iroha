@@ -8,6 +8,14 @@ use std::{path::PathBuf, process::Command};
 
 #[path = "operator/keyed.rs"]
 mod keyed;
+#[path = "operator/rotation.rs"]
+mod rotation;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schedule {
+    Fixed,
+    PqNpos,
+}
 
 #[test]
 #[ignore = "requires TEST_NETWORK_BIN_IROHAD=.../iroha3d_pq and IROHA_STOCK_CLI=.../iroha-stock"]
@@ -24,7 +32,7 @@ fn commissioned_pq_validators_settle_and_export_verified_history() -> Result<()>
                 layer.write(["snapshot", "mode"], "disabled");
             })
             .build();
-        let deployment = Deployment::commission(&network, [0x51; 32], 2)?;
+        let deployment = Deployment::commission(&network, [0x51; 32], 2, Schedule::Fixed)?;
         let result = timeout(Duration::from_mins(30), async {
             network.start_all().await?;
             let (source, _) = Box::pin(publish_terminal(&network, drivers)).await?;
@@ -99,7 +107,54 @@ fn launch(command: &mut Command) -> Result<()> {
 }
 
 impl Deployment {
-    fn commission(network: &Network, schema: [u8; 32], first: u64) -> Result<Self> {
+    fn enroll(
+        peer: &NetworkPeer,
+        cli: &std::path::Path,
+        daemon: &std::path::Path,
+        network_id: &str,
+        authority: &str,
+    ) -> Result<PrivateDirectory> {
+        let home = peer.kura_store_dir();
+        let home = home
+            .parent()
+            .ok_or_else(|| eyre!("no validator directory"))?;
+        let validator = peer
+            .bls_public_key()
+            .ok_or_else(|| eyre!("no native validator key"))?
+            .to_string();
+        launch(Command::new(daemon).current_dir(home).args([
+            "enroll",
+            "--network-id",
+            network_id,
+            "--validator",
+            &validator,
+            "--genesis-authority",
+            authority,
+            "--replicas",
+            "3",
+            "--retain-public-stock",
+        ]))?;
+        launch(
+            Command::new(cli)
+                .args([
+                    "witness-init",
+                    "--network-id",
+                    network_id,
+                    "--validator",
+                    &validator,
+                    "--home",
+                ])
+                .arg(home),
+        )?;
+        Ok(PrivateDirectory::open(home.join("pq-finality"))?)
+    }
+
+    fn commission(
+        network: &Network,
+        schema: [u8; 32],
+        first: u64,
+        schedule: Schedule,
+    ) -> Result<Self> {
         let cli = executable("IROHA_STOCK_CLI", "iroha-stock")?;
         let daemon = executable("TEST_NETWORK_BIN_IROHAD", "iroha3d_pq")?;
         let release =
@@ -132,45 +187,21 @@ impl Deployment {
         .arg(policy.path())
         .arg("--genesis")
         .arg(release.path().join("genesis.norito"));
+        if schedule == Schedule::PqNpos {
+            make.arg("--pq-beacon");
+        }
         let mut roots = Vec::new();
         for peer in network.peers() {
-            let home = peer.kura_store_dir();
-            let home = home
+            let root = Self::enroll(peer, &cli, &daemon, &network_id, &authority)?;
+            let home = root
+                .path()
                 .parent()
-                .ok_or_else(|| eyre!("no validator directory"))?;
-            let validator = peer
-                .bls_public_key()
-                .ok_or_else(|| eyre!("no native validator key"))?
-                .to_string();
-            launch(Command::new(&daemon).current_dir(home).args([
-                "enroll",
-                "--network-id",
-                &network_id,
-                "--validator",
-                &validator,
-                "--genesis-authority",
-                &authority,
-                "--replicas",
-                "3",
-                "--retain-public-stock",
-            ]))?;
-            launch(
-                Command::new(&cli)
-                    .args([
-                        "witness-init",
-                        "--network-id",
-                        &network_id,
-                        "--validator",
-                        &validator,
-                        "--home",
-                    ])
-                    .arg(home),
-            )?;
+                .ok_or_else(|| eyre!("no validator home"))?;
             make.arg("--execution")
                 .arg(home.join("pq-finality/export/enrollment.norito"))
                 .arg("--witness")
                 .arg(home.join("stock-witness/export/enrollment.norito"));
-            roots.push(PrivateDirectory::open(home.join("pq-finality"))?);
+            roots.push(root);
         }
         launch(&mut make)?;
         let pins = policy.read("pins.norito", StockFinalityPolicyV1::MAX_POLICY_BYTES)?;
@@ -196,6 +227,16 @@ impl Deployment {
         ensure!(self.roots.len() == 4 && first >= 2 && first <= last);
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/native_game_sessions/stock/operator/votes.py");
+        Self::relay(script, self.network, self.roots.iter(), first, last).await
+    }
+
+    async fn relay<'a>(
+        script: PathBuf,
+        network: NetworkId,
+        roots: impl Iterator<Item = &'a PrivateDirectory>,
+        first: u64,
+        last: u64,
+    ) -> Result<()> {
         let python = std::env::var_os("IROHA_STOCK_PYTHON")
             .map(PathBuf::from)
             .or_else(|| {
@@ -210,10 +251,10 @@ impl Deployment {
             .env_clear()
             .args(["-I", "-S", "-B"])
             .arg(script)
-            .arg(hex::encode(self.network.as_bytes()))
+            .arg(hex::encode(network.as_bytes()))
             .arg(first.to_string())
             .arg(last.to_string());
-        for root in &self.roots {
+        for root in roots {
             let path = root.path().canonicalize()?;
             command
                 .arg(path.join("export/archive"))

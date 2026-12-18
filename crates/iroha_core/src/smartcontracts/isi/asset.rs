@@ -2143,6 +2143,10 @@ pub mod isi {
             .into(),
         ))
     }
+    // Every lookup still reads the current transaction's retained FX policies.
+    static FX_CORRIDOR_REGISTRY_ID: LazyLock<iroha_data_model::parameter::CustomParameterId> =
+        LazyLock::new(iroha_data_model::isi::settlement::FxCorridorPolicyRegistry::parameter_id);
+
     fn decode_fx_corridor_registry(
         world: &WorldTransaction<'_, '_>,
         custom: &iroha_data_model::parameter::CustomParameter,
@@ -2176,12 +2180,11 @@ pub mod isi {
         network_id: &iroha_data_model::NetworkId,
         asset_id: &AssetId,
     ) -> Result<bool, Error> {
-        use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
         let Some(custom) = world
             .parameters
             .get()
             .custom()
-            .get(&FxCorridorPolicyRegistry::parameter_id())
+            .get(&*FX_CORRIDOR_REGISTRY_ID)
         else {
             return Ok(false);
         };
@@ -2210,13 +2213,12 @@ pub mod isi {
         state_transaction: &StateTransaction<'_, '_>,
         account_id: &AccountId,
     ) -> Result<bool, Error> {
-        use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
         let Some(custom) = state_transaction
             .world
             .parameters
             .get()
             .custom()
-            .get(&FxCorridorPolicyRegistry::parameter_id())
+            .get(&*FX_CORRIDOR_REGISTRY_ID)
         else {
             return Ok(false);
         };
@@ -2234,13 +2236,12 @@ pub mod isi {
         state_transaction: &StateTransaction<'_, '_>,
         definition_id: &AssetDefinitionId,
     ) -> Result<bool, Error> {
-        use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
         let Some(custom) = state_transaction
             .world
             .parameters
             .get()
             .custom()
-            .get(&FxCorridorPolicyRegistry::parameter_id())
+            .get(&*FX_CORRIDOR_REGISTRY_ID)
         else {
             return Ok(false);
         };
@@ -2477,6 +2478,16 @@ pub mod isi {
         /// Pay a holder or return a residual from an exact bond vault record.
         BondVault(Vec<u8>),
     }
+    /// Digest of the six canonical authorization frames of a direct user
+    /// transfer. No authority, balance observation or policy result is retained.
+    pub(crate) struct DirectTransferFrame {
+        source: AssetId,
+        destination: AssetId,
+        mantissa: u64,
+        scale: u32,
+        digest: Hash,
+    }
+
     /// One-shot authorization and deterministic execution context for a numeric movement.
     ///
     /// This value is intentionally neither [`Clone`] nor [`Copy`]. Callers must choose one of
@@ -2912,6 +2923,65 @@ pub mod isi {
         ) -> Option<Hash> {
             self.quantity_authorization_context_stream(bindings, u64::MAX)
         }
+
+        fn transfer_authorization_digest(
+            &self,
+            plan: &crate::fastpq::PreparedTransferDigests,
+            legs: &[(AssetId, AssetId, TransferDeltaTranscript)],
+        ) -> Option<Hash> {
+            let compute = || {
+                self.quantity_authorization_context_inputs(
+                    &quantity_authorization::BindingFrame::Transfers(legs),
+                )
+            };
+            // The debit owner, transcript authority, purpose, policy and
+            // admission mode fix the first five frames. The last one encodes
+            // only the two resolved IDs (including scope) and exact amount.
+            let Self {
+                debit: NumericMovementDebitAuthorization::ExactUser(owner),
+                transcript_authority,
+                transcript:
+                    NumericMovementTranscriptRequirement::TransactionRequired("asset transfer"),
+                source_policy: NumericAssetTransferSourcePolicy::User,
+                control_policy: NumericAssetTransferControlPolicy::Enforce,
+                destination_admission: NumericAssetDestinationAdmissionPolicy::ImplicitReceive,
+            } = self
+            else {
+                return compute();
+            };
+            let [(source, destination, delta)] = legs else {
+                return compute();
+            };
+            if owner != transcript_authority || owner != source.account() {
+                return compute();
+            }
+            let Some(slot) = plan.direct_frame(owner) else {
+                return compute();
+            };
+            let Some(mantissa) = delta.amount.mantissa().try_to_u64() else {
+                return compute();
+            };
+            let scale = delta.amount.scale();
+            if let Some(row) = slot.get() {
+                if &row.source == source
+                    && &row.destination == destination
+                    && row.mantissa == mantissa
+                    && row.scale == scale
+                {
+                    return Some(row.digest);
+                }
+                return compute();
+            }
+            let digest = compute()?;
+            let _ = slot.set(DirectTransferFrame {
+                source: source.clone(),
+                destination: destination.clone(),
+                mantissa,
+                scale,
+                digest,
+            });
+            Some(digest)
+        }
         // One canonical byte stream; tests retain independent small-cap oracles.
         // The production entry above is independent of optional proof limits.
         fn quantity_authorization_context_stream(
@@ -3245,9 +3315,9 @@ pub mod isi {
             legs: &[(AssetId, AssetId, TransferDeltaTranscript)],
             apply: impl FnOnce(&mut StateTransaction<'_, '_>) -> Result<T, Error>,
         ) -> Result<T, Error> {
-            let Some(context) = self.quantity_authorization_context_inputs(
-                &quantity_authorization::BindingFrame::Transfers(legs),
-            ) else {
+            let Some(context) =
+                self.transfer_authorization_digest(state.prepared_transfer_digests, legs)
+            else {
                 state.poison_quantity_candidate_owner();
                 return apply(state);
             };
@@ -5557,6 +5627,10 @@ pub mod isi {
         #[test]
         fn sccp_fx_custody_guards_preserve_decoder_refusals() {
             use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
+            assert_eq!(
+                &*FX_CORRIDOR_REGISTRY_ID,
+                &FxCorridorPolicyRegistry::parameter_id()
+            );
             for selected in 0..3 {
                 for malformed in [false, true] {
                     let holder = authority(1);

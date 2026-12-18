@@ -14,10 +14,10 @@ def crypto : Crypto := ⟨fun _ _ => true, fun _ _ => true⟩
 
 def statements : List Statement := [⟨1, 0⟩, ⟨2, 0⟩, ⟨3, 0⟩, ⟨4, 0⟩]
 
-/-- Five committed blocks, a committee of four, no boundary yet. -/
+/-- Five committed blocks, a committee of four, keyed lifecycle State with no boundary. -/
 def fresh : World State :=
   ⟨emptyLedger, emptyAuthz,
-    ⟨7, 6, 1000, [10, 11, 12, 13, 14], [1, 2, 3, 4], true, some ⟨100, 50⟩, []⟩⟩
+    ⟨7, 6, 1000, [10, 11, 12, 13, 14], [1, 2, 3, 4], true, true, some ⟨100, 50⟩, []⟩⟩
 
 def record : Record := ⟨7, 3, 12, 99⟩
 

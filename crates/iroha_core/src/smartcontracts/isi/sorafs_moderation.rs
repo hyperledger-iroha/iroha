@@ -4,7 +4,7 @@ use crate::smartcontracts::isi::helpers::instruction_error_as_query_failure as q
 use crate::{
     smartcontracts::ValidSingularQuery,
     smartcontracts::isi::sorafs_pop_registry::{
-        read_active_publications, read_pinned_publications,
+        read_active_publications, read_pinned_publications, with_pop_audit_allocations,
     },
     state::{
         StateBlock, StateStorageAdmissionError, StateTransaction, WorldReadOnly, WorldTransaction,
@@ -409,9 +409,15 @@ fn active_pop_snapshot(
     ),
     InstructionExecutionError,
 > {
-    let active = read_active_publications(state_transaction.world())?.ok_or_else(|| {
-        invalid_parameter("active SoraFS PoP root and revocation publication are required")
-    })?;
+    let active = with_pop_audit_allocations(|| read_active_publications(state_transaction.world()))
+        .map_err(|error| {
+            state_transaction
+                .world
+                .attempt_error_to_instruction_error(error)
+        })?
+        .ok_or_else(|| {
+            invalid_parameter("active SoraFS PoP root and revocation publication are required")
+        })?;
     let registry_audit_head = active.status.audit_head.ok_or_else(|| {
         corrupt_state("active PoP registry status is missing its audit-chain head")
     })?;
@@ -434,16 +440,23 @@ fn require_pinned_pop_snapshot(
     state_transaction: &StateTransaction<'_, '_>,
     snapshot: &ModerationPoPRegistrySnapshotV1,
 ) -> Result<super::sorafs_pop_registry::PinnedPopPublicationsV1, InstructionExecutionError> {
-    read_pinned_publications(
-        state_transaction.world(),
-        snapshot.issuer_policy_digest,
-        (snapshot.commitment_root, snapshot.commitment_tree_version),
-        (snapshot.revocation_root, snapshot.revocation_list_version),
-        (
-            snapshot.registry_audit_sequence,
-            snapshot.registry_audit_head,
-        ),
-    )
+    with_pop_audit_allocations(|| {
+        read_pinned_publications(
+            state_transaction.world(),
+            snapshot.issuer_policy_digest,
+            (snapshot.commitment_root, snapshot.commitment_tree_version),
+            (snapshot.revocation_root, snapshot.revocation_list_version),
+            (
+                snapshot.registry_audit_sequence,
+                snapshot.registry_audit_head,
+            ),
+        )
+    })
+    .map_err(|error| {
+        state_transaction
+            .world
+            .attempt_error_to_instruction_error(error)
+    })
 }
 fn eligibility_class(class: PopEligibilityClassV1) -> ModerationJurorEligibilityClassV1 {
     match class {
@@ -6447,6 +6460,54 @@ mod tests {
     include!("sorafs_moderation_setup_and_commit_tests.rs");
     include!("sorafs_moderation_challenge_and_intake_tests.rs");
     include!("sorafs/moderation_schema_identity_tests.rs");
+
+    #[test]
+    fn moderation_pop_audit_reads_retain_decode_refusal() {
+        use norito::core::{DecodeLimits, DecodeLocalRefusalKind, with_decode_limits_scope};
+
+        // The fixed-size account hash streams without scratch. Refuse the publication decode.
+        let limits = DecodeLimits::new(0, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+        let fixture = PanelFixture::new();
+        let now = 1_001_000;
+        let mut block =
+            fixture
+                .state
+                .block(fixture_header(&fixture.state, fixture.next_height, now));
+        {
+            let tx = block.transaction();
+            assert!(with_decode_limits_scope(limits, || active_pop_snapshot(&tx, now)).is_err());
+            assert_eq!(
+                tx.borrow_execution_deferral()
+                    .expect("active audit refusal")
+                    .decode_refusal()
+                    .expect("retained decoder cause")
+                    .kind(),
+                DecodeLocalRefusalKind::EnclosingLimit
+            );
+        }
+        let snapshot = active_pop_snapshot(&block.transaction(), now)
+            .expect("retry active audit snapshot")
+            .0;
+        {
+            let tx = block.transaction();
+            assert!(
+                with_decode_limits_scope(limits, || {
+                    require_pinned_pop_snapshot(&tx, &snapshot)
+                })
+                .is_err()
+            );
+            assert_eq!(
+                tx.borrow_execution_deferral()
+                    .expect("pinned audit refusal")
+                    .decode_refusal()
+                    .expect("retained decoder cause")
+                    .kind(),
+                DecodeLocalRefusalKind::EnclosingLimit
+            );
+        }
+        require_pinned_pop_snapshot(&block.transaction(), &snapshot)
+            .expect("retry pinned audit snapshot");
+    }
 }
 
 #[cfg(test)]

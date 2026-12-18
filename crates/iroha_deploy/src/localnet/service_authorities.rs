@@ -1997,6 +1997,7 @@ pub(crate) fn configured_execution_policy(
     )
     .map_err(|_| eyre!("service authority Nexus policy is invalid"))?;
     Ok(Hash::prehashed(actual::execution_policy_digest_v1(
+        &config.common.chain,
         &config.pipeline,
         &config.oracle,
         &config.fraud_monitoring,

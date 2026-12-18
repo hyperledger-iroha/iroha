@@ -227,7 +227,8 @@ use mv::{
     Key as MvKey, Value as MvValue,
     cell::{Block as CellBlock, Cell, Transaction as CellTransaction, View as CellView},
     storage::{
-        Block as StorageBlock, Storage, Transaction as StorageTransaction, View as StorageView,
+        Block as StorageBlock, DeferredTransaction as WorldMap, Storage,
+        Transaction as StorageTransaction, View as StorageView,
     },
 };
 use norito::{
@@ -424,7 +425,11 @@ mod native_pristine_control;
 mod original_execution_recorder;
 pub use native_execution_projection::NativeExecutionProjectionV1;
 mod native_lane_state_verified;
-pub(crate) use native_lane_state::validate_sumeragi_lane_state;
+pub(crate) use native_lane_state::validate_restored_sumeragi_lane_cut;
+#[cfg(test)]
+pub(crate) use native_lane_state::{
+    validate_sumeragi_lane_retirement_holds, validate_sumeragi_lane_state,
+};
 pub use native_lane_state_verified::VerifiedSumeragiLaneState;
 mod native_execution_evidence;
 pub use iroha_data_model::sumeragi_finality::{NativeLaneStateProof, NativeLaneStateProofError};
@@ -550,7 +555,7 @@ use crate::{
     settlement::SettlementEngine,
     smartcontracts::{
         isi::{triggers::trigger_is_enabled, world::isi::apply_policy_if_due},
-        ivm::cache::{IvmCache, PreparedContractCache, ProgramSummary},
+        ivm::cache::{IvmCache, PreparedContractCache},
         triggers::{
             set::{
                 DataTriggerMatchSnapshot, ExecutableRef, Set as TriggerSet,
@@ -569,6 +574,8 @@ use crate::{
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use iroha_data_model::da::types::BlobDigest;
 pub(crate) mod storage_transactions;
+mod transaction_config;
+pub use transaction_config::TransactionConfig;
 // Covers the inclusive 1 MiB canonical Kotodama argument-record boundary,
 // whose conservative decode/materialization escrow is a little over 2 Mi gas,
 // while retaining headroom for the entrypoint wrapper and contract body.
@@ -2099,7 +2106,21 @@ impl Default for WorldData {
     }
 }
 
-// Quantity storages wrap their child checkpoints; other fields open ordinary ones.
+// Every original field is admitted now, in the same order. Ordinary maps
+// borrow their parent directly until first mutable use. Cells, trigger sets,
+// quantity wrappers and explicitly prepaid maps keep their original journals.
+impl<'world, K: MvKey, V: MvValue> StorageField<'world, K, V> {
+    fn world_transaction(&mut self) -> WorldMap<'_, 'world, K, V> {
+        self.deferred_transaction()
+    }
+}
+
+impl<'world, V: mv::CellValue, C: Send + Sync + 'static> CellField<'world, V, C> {
+    fn world_transaction(&mut self) -> CellTransaction<'_, 'world, V, C> {
+        self.transaction()
+    }
+}
+
 macro_rules! world_field_transaction {
     ($field:expr, runtime_generic_artifacts) => {
         $field.try_transaction_admitted()?
@@ -2140,8 +2161,11 @@ macro_rules! world_field_transaction {
     ($field:expr, asset_definitions) => {
         fastpq_quantity_storage::QuantityStorageTransaction::new($field.transaction())
     };
-    ($field:expr, $ordinary:ident) => {
+    ($field:expr, triggers) => {
         $field.transaction()
+    };
+    ($field:expr, $ordinary:ident) => {
+        $field.world_transaction()
     };
 }
 
@@ -2149,7 +2173,7 @@ macro_rules! build_world_transaction_from_fields {
     (
         $state:expr,
         $telemetry:expr,
-        $axt_lane_config:expr,
+        $effective_catalog:expr,
         $axt_current_slot:expr,
         $axt_lane_map:expr;
         [$($prefix:ident,)*]
@@ -2166,14 +2190,16 @@ macro_rules! build_world_transaction_from_fields {
             execution_deferral: std::cell::RefCell::default(),
             uid_binding_execution,
             policy_decode_controls,
-            dataspace_catalog: fields.dataspace_catalog.clone(),
+            // A State child uses the current effective catalog, even when its
+            // World parent still holds an earlier projection. Clone only the
+            // chosen catalog and keep the original parent as the apply sink.
+            dataspace_catalog: $effective_catalog.unwrap_or(&fields.dataspace_catalog).clone(),
             quantity_mutation_observation: fastpq_quantity_capture::QuantityMutationObservation::default(),
             axt_last_authorization_identities: authorization_identities,
             axt_authorization_transitioned: BTreeSet::new(),
             $($prefix: world_field_transaction!(fields.$prefix, $prefix),)*
             $($privacy: world_field_transaction!(fields.$privacy, $privacy),)*
             $($suffix: world_field_transaction!(fields.$suffix, $suffix),)*
-            axt_lane_config: $axt_lane_config,
             axt_current_slot: $axt_current_slot,
             axt_lane_map: $axt_lane_map,
             current_dataspace_id: None,
@@ -2199,7 +2225,7 @@ macro_rules! build_world_transaction {
     (
         $state:expr,
         $telemetry:expr,
-        $axt_lane_config:expr,
+        $effective_catalog:expr,
         $axt_current_slot:expr,
         $axt_lane_map:expr
     ) => {
@@ -2207,7 +2233,7 @@ macro_rules! build_world_transaction {
             build_world_transaction_from_fields,
             $state,
             $telemetry,
-            $axt_lane_config,
+            $effective_catalog,
             $axt_current_slot,
             $axt_lane_map
         )
@@ -5006,6 +5032,7 @@ pub struct WorldData {
     pub(crate) private_settlement_pools:
         Storage<PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1>,
     /// Retained private-settlement roots and their public provenance.
+    /// TODO: Any future pruning must preserve anchors held by live registrations and local reservations.
     pub(crate) private_settlement_roots:
         Storage<PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1>,
     /// Consumed fixed-slot private-settlement nullifiers.
@@ -7610,9 +7637,9 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) state_accumulator:
         CellTransaction<'block, 'world, world_projection::WorldStateAccumulator>,
     /// Registered consensus/committee keys.
-    pub(crate) consensus_keys: StorageTransaction<'block, ConsensusKeyId, ConsensusKeyRecord>,
+    pub(crate) consensus_keys: WorldMap<'block, 'world, ConsensusKeyId, ConsensusKeyRecord>,
     /// Secondary index from public key to consensus key identifiers.
-    pub(crate) consensus_keys_by_pk: StorageTransaction<'block, String, Vec<ConsensusKeyId>>,
+    pub(crate) consensus_keys_by_pk: WorldMap<'block, 'world, String, Vec<ConsensusKeyId>>,
     /// The global chain's lanes and autoscale history.
     pub(crate) sumeragi_lanes:
         CellTransaction<'block, 'world, iroha_data_model::sumeragi_lanes::SumeragiLaneState>,
@@ -7633,82 +7660,80 @@ pub struct WorldTransaction<'block, 'world> {
         iroha_data_model::private_dataspace::PrivateDataspaceRegistry,
     >,
     /// Domain endorsement committees keyed by committee identifier.
-    pub(crate) domain_committees: StorageTransaction<'block, String, DomainCommittee>,
+    pub(crate) domain_committees: WorldMap<'block, 'world, String, DomainCommittee>,
     /// Endorsement policy per domain.
     pub(crate) domain_endorsement_policies:
-        StorageTransaction<'block, DomainId, DomainEndorsementPolicy>,
+        WorldMap<'block, 'world, DomainId, DomainEndorsementPolicy>,
     /// Recorded domain endorsements keyed by endorsement body hash.
     pub(crate) domain_endorsements:
-        StorageTransaction<'block, HashOf<DomainEndorsement>, DomainEndorsementRecord>,
+        WorldMap<'block, 'world, HashOf<DomainEndorsement>, DomainEndorsementRecord>,
     /// Index of endorsement ids by domain.
     pub(crate) domain_endorsements_by_domain:
-        StorageTransaction<'block, DomainId, Vec<HashOf<DomainEndorsement>>>,
+        WorldMap<'block, 'world, DomainId, Vec<HashOf<DomainEndorsement>>>,
     /// Registered domains.
-    pub(crate) domains: StorageTransaction<'block, DomainId, Domain>,
+    pub(crate) domains: WorldMap<'block, 'world, DomainId, Domain>,
     /// Read-side `(owner, domain)` membership rows for owned domain ids.
-    pub(crate) domains_by_owner: StorageTransaction<'block, (AccountId, DomainId), ()>,
+    pub(crate) domains_by_owner: WorldMap<'block, 'world, (AccountId, DomainId), ()>,
     /// Derived index from Kaigi relay account ids to authoritative metadata domains.
-    pub(crate) kaigi_relay_registry: StorageTransaction<'block, AccountId, DomainId>,
+    pub(crate) kaigi_relay_registry: WorldMap<'block, 'world, AccountId, DomainId>,
     /// Derived reverse index from raw Kaigi account references to typed metadata locations.
     pub(crate) kaigi_account_dependencies:
-        StorageTransaction<'block, AccountId, BTreeSet<(u8, DomainId, Name)>>,
+        WorldMap<'block, 'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
     /// Registered accounts.
-    pub(crate) accounts: StorageTransaction<'block, AccountId, AccountValue>,
+    pub(crate) accounts: WorldMap<'block, 'world, AccountId, AccountValue>,
     /// Controller records (`specs/account_id_commitment.md` section 7.1): the
     /// controller each recorded ID binds to. Never overwritten or removed.
-    pub(crate) account_controllers: StorageTransaction<'block, AccountId, AccountController>,
+    pub(crate) account_controllers: WorldMap<'block, 'world, AccountId, AccountController>,
     /// Index from UAID to bound account (1:1).
-    pub(crate) uaid_accounts: StorageTransaction<'block, UniversalAccountId, AccountId>,
+    pub(crate) uaid_accounts: WorldMap<'block, 'world, UniversalAccountId, AccountId>,
     /// Index from account alias to canonical I105 account id.
-    pub(crate) account_aliases: StorageTransaction<'block, AccountAlias, AccountId>,
+    pub(crate) account_aliases: WorldMap<'block, 'world, AccountAlias, AccountId>,
     /// Reverse index from canonical I105 account id to bound aliases.
     pub(crate) account_aliases_by_account:
-        StorageTransaction<'block, AccountId, BTreeSet<AccountAlias>>,
+        WorldMap<'block, 'world, AccountId, BTreeSet<AccountAlias>>,
     /// Read-side account scope directory keyed by canonical I105 account id.
     pub(crate) account_scope_directory:
-        StorageTransaction<'block, AccountId, AccountScopeDirectoryEntry>,
+        WorldMap<'block, 'world, AccountId, AccountScopeDirectoryEntry>,
     /// Reverse read-side account scope index keyed by `(dataspace, alias-domain)`.
     pub(crate) account_scope_accounts:
-        StorageTransaction<'block, ((DataSpaceId, AccountAliasDomain), AccountId), ()>,
+        WorldMap<'block, 'world, ((DataSpaceId, AccountAliasDomain), AccountId), ()>,
     /// Account count per account scope, maintained with membership rows.
     pub(crate) account_scope_account_counts:
-        StorageTransaction<'block, (DataSpaceId, AccountAliasDomain), u64>,
+        WorldMap<'block, 'world, (DataSpaceId, AccountAliasDomain), u64>,
     /// Index from opaque identifiers to UAIDs.
-    pub(crate) opaque_uaids: StorageTransaction<'block, OpaqueAccountId, UniversalAccountId>,
+    pub(crate) opaque_uaids: WorldMap<'block, 'world, OpaqueAccountId, UniversalAccountId>,
     /// Global RAM-LFE program policy registry.
     pub(crate) ram_lfe_program_policies:
-        StorageTransaction<'block, RamLfeProgramId, RamLfeProgramPolicy>,
+        WorldMap<'block, 'world, RamLfeProgramId, RamLfeProgramPolicy>,
     /// Global identifier policy registry.
-    pub(crate) identifier_policies:
-        StorageTransaction<'block, IdentifierPolicyId, IdentifierPolicy>,
+    pub(crate) identifier_policies: WorldMap<'block, 'world, IdentifierPolicyId, IdentifierPolicy>,
     /// Sponsor-owned fee program registry.
     pub(crate) fee_sponsor_programs:
-        StorageTransaction<'block, FeeSponsorProgramId, FeeSponsorProgram>,
+        WorldMap<'block, 'world, FeeSponsorProgramId, FeeSponsorProgram>,
     /// Immutable sponsor-program revision registry.
     pub(crate) fee_sponsor_program_revisions:
-        StorageTransaction<'block, FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
+        WorldMap<'block, 'world, FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
     /// Sponsor-program enrollment registry.
     pub(crate) fee_sponsor_enrollments:
-        StorageTransaction<'block, FeeSponsorEnrollmentKey, FeeSponsorEnrollment>,
+        WorldMap<'block, 'world, FeeSponsorEnrollmentKey, FeeSponsorEnrollment>,
     /// Sponsor-program vault allocation registry.
-    pub(crate) fee_sponsor_vaults: StorageTransaction<'block, FeeSponsorVaultKey, FeeSponsorVault>,
+    pub(crate) fee_sponsor_vaults: WorldMap<'block, 'world, FeeSponsorVaultKey, FeeSponsorVault>,
     /// Sponsor-program durable budget-counter registry.
     pub(crate) fee_sponsor_budget_counters:
-        StorageTransaction<'block, FeeSponsorBudgetCounterKey, FeeSponsorBudgetCounter>,
+        WorldMap<'block, 'world, FeeSponsorBudgetCounterKey, FeeSponsorBudgetCounter>,
     /// Active identifier claims keyed by opaque identifier.
-    pub(crate) identifier_claims:
-        StorageTransaction<'block, OpaqueAccountId, IdentifierClaimRecord>,
+    pub(crate) identifier_claims: WorldMap<'block, 'world, OpaqueAccountId, IdentifierClaimRecord>,
     /// Stable account labels and signatory history.
-    pub(crate) account_rekey_records: StorageTransaction<'block, AccountAlias, AccountRekeyRecord>,
+    pub(crate) account_rekey_records: WorldMap<'block, 'world, AccountAlias, AccountRekeyRecord>,
     /// Derived reverse occurrence index from rekey-history account ids to supporting aliases.
     pub(crate) account_rekey_records_by_account:
-        StorageTransaction<'block, AccountId, BTreeSet<AccountAlias>>,
+        WorldMap<'block, 'world, AccountId, BTreeSet<AccountAlias>>,
     /// Alias-keyed account recovery policies.
     pub(crate) account_recovery_policies:
-        StorageTransaction<'block, AccountAlias, AccountRecoveryPolicy>,
+        WorldMap<'block, 'world, AccountAlias, AccountRecoveryPolicy>,
     /// Alias-keyed account recovery requests.
     pub(crate) account_recovery_requests:
-        StorageTransaction<'block, AccountAlias, AccountRecoveryRequest>,
+        WorldMap<'block, 'world, AccountAlias, AccountRecoveryRequest>,
     /// Registered asset definitions.
     pub(crate) asset_definitions: fastpq_quantity_storage::QuantityStorageTransaction<
         'block,
@@ -7717,200 +7742,211 @@ pub struct WorldTransaction<'block, 'world> {
     >,
     /// Index mapping asset alias literals to canonical asset definition ids.
     pub(crate) asset_definition_aliases:
-        StorageTransaction<'block, AssetDefinitionAlias, AssetDefinitionId>,
+        WorldMap<'block, 'world, AssetDefinitionAlias, AssetDefinitionId>,
     /// Alias lease metadata keyed by canonical asset definition id.
     pub(crate) asset_definition_alias_bindings:
-        StorageTransaction<'block, AssetDefinitionId, AssetDefinitionAliasBindingRecord>,
+        WorldMap<'block, 'world, AssetDefinitionId, AssetDefinitionAliasBindingRecord>,
     /// Index mapping contract alias literals to canonical contract addresses.
-    pub(crate) contract_aliases: StorageTransaction<'block, ContractAlias, ContractAddress>,
+    pub(crate) contract_aliases: WorldMap<'block, 'world, ContractAlias, ContractAddress>,
     /// Alias lease metadata keyed by canonical contract address.
     pub(crate) contract_alias_bindings:
-        StorageTransaction<'block, ContractAddress, ContractAliasBindingRecord>,
+        WorldMap<'block, 'world, ContractAddress, ContractAliasBindingRecord>,
     /// Authoritative domain ownership context for canonical asset definition ids.
-    pub(crate) asset_definition_domains: StorageTransaction<'block, AssetDefinitionId, DomainId>,
+    pub(crate) asset_definition_domains: WorldMap<'block, 'world, AssetDefinitionId, DomainId>,
     /// Asset-definition index keyed by definition domain.
     pub(crate) domain_asset_definitions:
-        StorageTransaction<'block, (DomainId, AssetDefinitionId), ()>,
+        WorldMap<'block, 'world, (DomainId, AssetDefinitionId), ()>,
     /// Asset-definition index keyed by owner account.
     pub(crate) asset_definitions_by_owner:
-        StorageTransaction<'block, (AccountId, AssetDefinitionId), ()>,
+        WorldMap<'block, 'world, (AccountId, AssetDefinitionId), ()>,
     /// Holder index keyed by asset definition id.
     pub(crate) asset_definition_holders:
-        StorageTransaction<'block, (AssetDefinitionId, AccountId), ()>,
+        WorldMap<'block, 'world, (AssetDefinitionId, AccountId), ()>,
     /// Asset-id index keyed by asset definition id.
-    pub(crate) asset_definition_assets:
-        StorageTransaction<'block, (AssetDefinitionId, AssetId), ()>,
+    pub(crate) asset_definition_assets: WorldMap<'block, 'world, (AssetDefinitionId, AssetId), ()>,
     /// Concrete balance partition count per asset definition.
-    pub(crate) asset_definition_asset_counts: StorageTransaction<'block, AssetDefinitionId, u64>,
+    pub(crate) asset_definition_asset_counts: WorldMap<'block, 'world, AssetDefinitionId, u64>,
     /// Exact asset-id index keyed by asset-definition domain.
-    pub(crate) assets_by_domain: StorageTransaction<'block, (DomainId, AssetId), ()>,
+    pub(crate) assets_by_domain: WorldMap<'block, 'world, (DomainId, AssetId), ()>,
     /// Non-zero holder index keyed by asset definition id.
     pub(crate) asset_definition_nonzero_holders:
-        StorageTransaction<'block, (AssetDefinitionId, AccountId), ()>,
+        WorldMap<'block, 'world, (AssetDefinitionId, AccountId), ()>,
     /// Registered assets.
     pub(crate) assets:
         fastpq_quantity_storage::QuantityStorageTransaction<'block, AssetId, AssetValue>,
     /// Metadata attached to concrete asset balances.
-    pub(crate) asset_metadata: StorageTransaction<'block, AssetId, Metadata>,
+    pub(crate) asset_metadata: WorldMap<'block, 'world, AssetId, Metadata>,
     /// Registered NFTs.
-    pub(crate) nfts: StorageTransaction<'block, NftId, NftValue>,
+    pub(crate) nfts: WorldMap<'block, 'world, NftId, NftValue>,
     /// Read-side index from NFT owner account to owned NFT ids.
-    pub(crate) nfts_by_owner: StorageTransaction<'block, (AccountId, NftId), ()>,
+    pub(crate) nfts_by_owner: WorldMap<'block, 'world, (AccountId, NftId), ()>,
     /// Exact NFT-id index keyed by NFT domain.
-    pub(crate) nfts_by_domain: StorageTransaction<'block, (DomainId, NftId), ()>,
+    pub(crate) nfts_by_domain: WorldMap<'block, 'world, (DomainId, NftId), ()>,
     /// Registered RWA lots.
-    pub(crate) rwas: StorageTransaction<'block, RwaId, RwaValue>,
+    pub(crate) rwas: WorldMap<'block, 'world, RwaId, RwaValue>,
     /// Read-side index from RWA owner account to owned RWA lot ids.
-    pub(crate) rwas_by_owner: StorageTransaction<'block, (AccountId, RwaId), ()>,
+    pub(crate) rwas_by_owner: WorldMap<'block, 'world, (AccountId, RwaId), ()>,
     /// Read-side index from RWA status to RWA lot ids.
-    pub(crate) rwas_by_status: StorageTransaction<'block, (Option<Name>, RwaId), ()>,
+    pub(crate) rwas_by_status: WorldMap<'block, 'world, (Option<Name>, RwaId), ()>,
     /// Read-side index from RWA frozen state to RWA lot ids.
-    pub(crate) rwas_by_frozen: StorageTransaction<'block, (bool, RwaId), ()>,
+    pub(crate) rwas_by_frozen: WorldMap<'block, 'world, (bool, RwaId), ()>,
     /// Roles. [`Role`] pairs.
-    pub(crate) roles: StorageTransaction<'block, RoleId, Role>,
+    pub(crate) roles: WorldMap<'block, 'world, RoleId, Role>,
     /// Permission tokens of an account.
-    pub(crate) account_permissions: StorageTransaction<'block, AccountId, Permissions>,
+    pub(crate) account_permissions: WorldMap<'block, 'world, AccountId, Permissions>,
     /// Roles of an account.
-    pub(crate) account_roles: StorageTransaction<'block, RoleIdWithOwner, ()>,
+    pub(crate) account_roles: WorldMap<'block, 'world, RoleIdWithOwner, ()>,
     /// Oracle feed configurations.
-    pub(crate) oracle_feeds: StorageTransaction<
+    pub(crate) oracle_feeds: WorldMap<
         'block,
+        'world,
         iroha_data_model::oracle::FeedId,
         iroha_data_model::oracle::FeedConfig,
     >,
     /// Buffered oracle observations.
-    pub(crate) oracle_observations: StorageTransaction<
+    pub(crate) oracle_observations: WorldMap<
         'block,
+        'world,
         crate::oracle::ObservationWindowKey,
         crate::oracle::ObservationWindow,
     >,
     /// Bounded oracle feed history.
-    pub(crate) oracle_history: StorageTransaction<
+    pub(crate) oracle_history: WorldMap<
         'block,
+        'world,
         iroha_data_model::oracle::FeedId,
         Vec<iroha_data_model::events::data::oracle::FeedEventRecord>,
     >,
     /// Per-provider aggregation statistics.
     pub(crate) oracle_provider_stats:
-        StorageTransaction<'block, OracleProviderKey, OracleProviderStats>,
+        WorldMap<'block, 'world, OracleProviderKey, OracleProviderStats>,
     /// Oracle dispute records.
     pub(crate) oracle_disputes:
-        StorageTransaction<'block, OracleDisputeId, iroha_data_model::oracle::OracleDispute>,
+        WorldMap<'block, 'world, OracleDisputeId, iroha_data_model::oracle::OracleDispute>,
     /// Oracle change proposals.
-    pub(crate) oracle_changes: StorageTransaction<
+    pub(crate) oracle_changes: WorldMap<
         'block,
+        'world,
         iroha_data_model::oracle::OracleChangeId,
         iroha_data_model::oracle::OracleChangeProposal,
     >,
     /// Retained `DeFi` oracle attestations.
     pub(crate) defi_oracle_attestations:
-        StorageTransaction<'block, DefiOracleAttestationKey, Vec<DefiOracleAttestation>>,
+        WorldMap<'block, 'world, DefiOracleAttestationKey, Vec<DefiOracleAttestation>>,
     /// Twitter follow binding attestations keyed by binding digest.
-    pub(crate) twitter_bindings: StorageTransaction<'block, Hash, TwitterBindingRecord>,
+    pub(crate) twitter_bindings: WorldMap<'block, 'world, Hash, TwitterBindingRecord>,
     /// Inverted index from UAID to binding digests.
-    pub(crate) twitter_bindings_by_uaid: StorageTransaction<'block, UniversalAccountId, Vec<Hash>>,
+    pub(crate) twitter_bindings_by_uaid: WorldMap<'block, 'world, UniversalAccountId, Vec<Hash>>,
     /// Rolling reward budget for viral incentive payouts.
     pub(crate) viral_reward_budget: CellTransaction<'block, 'world, ViralRewardBudget>,
     /// Campaign-wide budget for viral incentives.
     pub(crate) viral_campaign_budget: CellTransaction<'block, 'world, ViralCampaignBudget>,
     /// Daily reward counters keyed by UAID.
     pub(crate) viral_daily_counters:
-        StorageTransaction<'block, UniversalAccountId, ViralDailyCounter>,
+        WorldMap<'block, 'world, UniversalAccountId, ViralDailyCounter>,
     /// Lifetime reward claims keyed by binding digest.
-    pub(crate) viral_binding_claims: StorageTransaction<'block, Hash, u32>,
+    pub(crate) viral_binding_claims: WorldMap<'block, 'world, Hash, u32>,
     /// Pending escrows for unbound handles keyed by binding digest.
-    pub(crate) viral_escrows: StorageTransaction<'block, Hash, ViralEscrowRecord>,
+    pub(crate) viral_escrows: WorldMap<'block, 'world, Hash, ViralEscrowRecord>,
     /// Bindings that have already paid a sender bonus.
-    pub(crate) viral_bonus_paid: StorageTransaction<'block, Hash, bool>,
+    pub(crate) viral_bonus_paid: WorldMap<'block, 'world, Hash, bool>,
     /// Native asset escrows keyed by escrow identifier.
-    pub(crate) asset_escrows: StorageTransaction<'block, EscrowId, AssetEscrowRecord>,
+    pub(crate) asset_escrows: WorldMap<'block, 'world, EscrowId, AssetEscrowRecord>,
     /// Native asset escrows grouped by seller account.
-    pub(crate) asset_escrows_by_seller: StorageTransaction<'block, (AccountId, EscrowId), ()>,
+    pub(crate) asset_escrows_by_seller: WorldMap<'block, 'world, (AccountId, EscrowId), ()>,
     /// Native asset escrows grouped by buyer account.
-    pub(crate) asset_escrows_by_buyer: StorageTransaction<'block, (AccountId, EscrowId), ()>,
+    pub(crate) asset_escrows_by_buyer: WorldMap<'block, 'world, (AccountId, EscrowId), ()>,
     /// Native asset escrows grouped by lifecycle status.
-    pub(crate) asset_escrows_by_status:
-        StorageTransaction<'block, (AssetEscrowStatus, EscrowId), ()>,
+    pub(crate) asset_escrows_by_status: WorldMap<'block, 'world, (AssetEscrowStatus, EscrowId), ()>,
     /// Registered immutable compiled execution-proof profiles.
-    pub(crate) execution_proof_profiles: StorageTransaction<'block, Hash, ExecutionProofProfileV1>,
+    pub(crate) execution_proof_profiles: WorldMap<'block, 'world, Hash, ExecutionProofProfileV1>,
     /// Successfully verified mathematical statements, distinct from settlement.
     pub(crate) execution_proof_verifications:
-        StorageTransaction<'block, Hash, ExecutionProofVerificationV1>,
-    pub(crate) game_sessions: StorageTransaction<'block, Hash, GameSessionRecordV1>,
-    pub(crate) game_partitions: StorageTransaction<'block, Hash, GamePartitionStateV1>,
+        WorldMap<'block, 'world, Hash, ExecutionProofVerificationV1>,
+    pub(crate) game_sessions: WorldMap<'block, 'world, Hash, GameSessionRecordV1>,
+    pub(crate) game_partitions: WorldMap<'block, 'world, Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one.
-    pub(crate) account_signing_keys:
-        StorageTransaction<'block, AccountId, AccountSigningKeyRecordV1>,
+    pub(crate) account_signing_keys: WorldMap<'block, 'world, AccountId, AccountSigningKeyRecordV1>,
     /// Every key that is or was an account's off-chain signing key.
     pub(crate) account_signing_key_reservations:
-        StorageTransaction<'block, AccountId, AccountSigningKeyReservationV1>,
+        WorldMap<'block, 'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
-    pub(crate) private_swap_pools: StorageTransaction<'block, SwapPoolIdV1, SwapPoolRecordV1>,
+    pub(crate) private_swap_pools: WorldMap<'block, 'world, SwapPoolIdV1, SwapPoolRecordV1>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
-        StorageTransaction<'block, PricedBundleIdV1, PricedBundleStateV1>,
+        WorldMap<'block, 'world, PricedBundleIdV1, PricedBundleStateV1>,
     /// The live priced registration that holds each swap pool.
-    pub(crate) private_swap_head_locks: StorageTransaction<'block, SwapPoolIdV1, SwapHeadLockV1>,
+    pub(crate) private_swap_head_locks: WorldMap<'block, 'world, SwapPoolIdV1, SwapHeadLockV1>,
     /// Every swap-pool transition.
     pub(crate) private_swap_transitions:
-        StorageTransaction<'block, SwapTransitionKeyV1, SwapTransitionRecordV1>,
+        WorldMap<'block, 'world, SwapTransitionKeyV1, SwapTransitionRecordV1>,
     /// Obligations registered through the kernel.
-    pub(crate) runtime_obligations: StorageTransaction<
+    pub(crate) runtime_obligations: WorldMap<
         'block,
+        'world,
         iroha_data_model::runtime::obligation::ObligationId,
         iroha_data_model::runtime::obligation::ObligationRecordV1,
     >,
     /// Consent captured for deferred execution, installed only by its selected service.
-    pub(crate) runtime_deferred_consents: StorageTransaction<
+    pub(crate) runtime_deferred_consents: WorldMap<
         'block,
+        'world,
         iroha_data_model::runtime::deferred::DeferredConsentKeyV1,
         iroha_data_model::runtime::deferred::DeferredConsentRecordV1,
     >,
     /// Original AMX decision and settlement captures, installed only by its selected service.
-    pub(crate) runtime_amx_captures: StorageTransaction<
+    pub(crate) runtime_amx_captures: WorldMap<
         'block,
+        'world,
         iroha_data_model::runtime::obligation::ObligationId,
         iroha_data_model::runtime::native_amx::NativeAmxCaptureV1,
     >,
     /// Native game transfers and their original completion captures, installed by its service.
-    pub(crate) runtime_game_transfers: StorageTransaction<
+    pub(crate) runtime_game_transfers: WorldMap<
         'block,
+        'world,
         iroha_crypto::Hash,
         iroha_data_model::runtime::native_game::NativeGameTransferV1,
     >,
     /// Authenticated manifests of C10 contract artifacts.
-    pub(crate) c10_contract_manifests: StorageTransaction<
+    pub(crate) c10_contract_manifests: WorldMap<
         'block,
+        'world,
         iroha_data_model::smart_contract::ContractArtifactId,
         iroha_data_model::ivm_c10::ContractManifestC10V1,
     >,
     /// Captured host-profile definition of each registered C10 artifact.
-    pub(crate) c10_contract_profiles: StorageTransaction<
+    pub(crate) c10_contract_profiles: WorldMap<
         'block,
+        'world,
         iroha_data_model::smart_contract::ContractArtifactId,
         iroha_data_model::runtime::definition::DefinitionId,
     >,
     /// Registered triggers owned by the C10 execution profile.
-    pub(crate) c10_triggers: StorageTransaction<
+    pub(crate) c10_triggers: WorldMap<
         'block,
+        'world,
         iroha_data_model::trigger::TriggerId,
         iroha_data_model::ivm_c10::StoredC10TriggerV1,
     >,
     /// Derived scan candidates from the bounded Data, Time and Pipeline C10 registrations.
-    pub(crate) c10_trigger_candidates: StorageTransaction<
+    pub(crate) c10_trigger_candidates: WorldMap<
         'block,
+        'world,
         iroha_data_model::trigger::TriggerId,
         iroha_data_model::events::TriggeringEventType,
     >,
     /// Exact reserve-authorized Spartan installation, selected by governance.
-    pub(crate) kagemusha_spartan_programs: StorageTransaction<
+    pub(crate) kagemusha_spartan_programs: WorldMap<
         'block,
+        'world,
         [u8; 32],
         iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1,
     >,
     /// Permanent definition history and exclusion receipts, installed by its selected service.
-    pub(crate) runtime_retirements: StorageTransaction<
+    pub(crate) runtime_retirements: WorldMap<
         'block,
+        'world,
         iroha_data_model::runtime::definition::DefinitionId,
         iroha_data_model::runtime::retirement::RuntimeRetirementStateV1,
     >,
@@ -7925,98 +7961,98 @@ pub struct WorldTransaction<'block, 'world> {
         ArtifactStorageMode,
     >,
     /// Original native escrow execution retained until terminal custody, installed only by its selected service.
-    pub(crate) runtime_escrow_captures: StorageTransaction<
+    pub(crate) runtime_escrow_captures: WorldMap<
         'block,
+        'world,
         EscrowId,
         iroha_data_model::runtime::native_escrow::NativeEscrowCaptureV1,
     >,
     /// The committed cursor of every migration.
-    pub(crate) runtime_migrations: StorageTransaction<
+    pub(crate) runtime_migrations: WorldMap<
         'block,
+        'world,
         iroha_data_model::runtime::definition::DefinitionId,
         iroha_data_model::runtime::obligation::MigrationRecordV1,
     >,
     /// The boundaries of the root's history by height.
     pub(crate) runtime_boundaries:
-        StorageTransaction<'block, u64, iroha_data_model::runtime::checkpoint::RuntimeBoundaryV1>,
+        WorldMap<'block, 'world, u64, iroha_data_model::runtime::checkpoint::RuntimeBoundaryV1>,
     /// Parliament-owned SoraFS authority state, installed only by its selected addition.
     pub(crate) sorafs_authority_proposals:
-        StorageTransaction<'block, [u8; 32], SorafsAuthorityProposalRecordV1>,
+        WorldMap<'block, 'world, [u8; 32], SorafsAuthorityProposalRecordV1>,
     /// Parliament-owned SoraFS authority state, installed only by its selected addition.
-    pub(crate) sorafs_authority_heads: StorageTransaction<'block, [u8; 32], SorafsAuthorityHeadV1>,
+    pub(crate) sorafs_authority_heads: WorldMap<'block, 'world, [u8; 32], SorafsAuthorityHeadV1>,
     /// Retained two-vote lease mandates and exact execution receipts.
-    pub(crate) sorafs_authority_leases:
-        StorageTransaction<'block, [u8; 32], SorafsAuthorityLeaseV1>,
+    pub(crate) sorafs_authority_leases: WorldMap<'block, 'world, [u8; 32], SorafsAuthorityLeaseV1>,
     /// State of each anonymous Parliament attempt.
     pub(crate) parliament_anonymous_attempts:
-        StorageTransaction<'block, GovernanceAttemptId, AnonymousParliamentAttemptStateV1>,
+        WorldMap<'block, 'world, GovernanceAttemptId, AnonymousParliamentAttemptStateV1>,
     /// Credential of each accepted binding assignment.
     pub(crate) parliament_anonymous_registrations:
-        StorageTransaction<'block, AssignmentId, ParliamentCredentialRecordV1>,
+        WorldMap<'block, 'world, AssignmentId, ParliamentCredentialRecordV1>,
     /// Board of each sealed binding jury, by ballot scope.
     pub(crate) parliament_anonymous_boards:
-        StorageTransaction<'block, BallotScopeV1, ParliamentBallotBoardRecordV1>,
+        WorldMap<'block, 'world, BallotScopeV1, ParliamentBallotBoardRecordV1>,
     /// Due index of the anonymous family: each nonterminal attempt with the scopes of its
     /// boards, so listing reads at most `K` attempts (design §9).
     pub(crate) parliament_anonymous_due:
-        StorageTransaction<'block, GovernanceAttemptId, Vec<BallotScopeV1>>,
+        WorldMap<'block, 'world, GovernanceAttemptId, Vec<BallotScopeV1>>,
     /// The committed G3 result of each runtime attempt, one receipt per attempt (N14).
     pub(crate) parliament_anonymous_runtime_enactments:
-        StorageTransaction<'block, GovernanceAttemptId, RuntimeEnactmentReceiptV1>,
+        WorldMap<'block, 'world, GovernanceAttemptId, RuntimeEnactmentReceiptV1>,
     /// Native NFT sale/custody state or derived reservation guard.
-    pub(crate) nft_sale_offers: StorageTransaction<'block, Hash, NftSaleRecordV1>,
+    pub(crate) nft_sale_offers: WorldMap<'block, 'world, Hash, NftSaleRecordV1>,
     /// Native NFT sale/custody state or derived reservation guard.
-    pub(crate) nft_custody_records: StorageTransaction<'block, AccountId, NftCustodyRecordV1>,
+    pub(crate) nft_custody_records: WorldMap<'block, 'world, AccountId, NftCustodyRecordV1>,
     /// Native NFT sale/custody state or derived reservation guard.
-    pub(crate) nft_custody_by_nft: StorageTransaction<'block, NftId, AccountId>,
+    pub(crate) nft_custody_by_nft: WorldMap<'block, 'world, NftId, AccountId>,
     /// Native NFT sale/custody state or derived reservation guard.
-    pub(crate) nft_custody_owner_refs: StorageTransaction<'block, AccountId, u32>,
+    pub(crate) nft_custody_owner_refs: WorldMap<'block, 'world, AccountId, u32>,
     /// Native NFT sale/custody state or derived reservation guard.
-    pub(crate) nft_custody_domain_refs: StorageTransaction<'block, DomainId, u32>,
+    pub(crate) nft_custody_domain_refs: WorldMap<'block, 'world, DomainId, u32>,
     /// Exact permanent game custody ownership.
-    pub(crate) game_custody_by_account: StorageTransaction<'block, AccountId, Hash>,
+    pub(crate) game_custody_by_account: WorldMap<'block, 'world, AccountId, Hash>,
     /// Number of funded game sessions retaining each participant wallet.
-    pub(crate) game_account_references: StorageTransaction<'block, AccountId, u32>,
+    pub(crate) game_account_references: WorldMap<'block, 'world, AccountId, u32>,
     /// Number of funded game sessions retaining each asset definition.
-    pub(crate) game_asset_references: StorageTransaction<'block, AssetDefinitionId, u32>,
+    pub(crate) game_asset_references: WorldMap<'block, 'world, AssetDefinitionId, u32>,
     /// Native `SoraNet` VPN leases.
-    pub(crate) vpn_leases: StorageTransaction<'block, [u8; 32], VpnLeaseRecordV1>,
+    pub(crate) vpn_leases: WorldMap<'block, 'world, [u8; 32], VpnLeaseRecordV1>,
     /// Exact active VPN lease claim held by each client account.
-    pub(crate) vpn_active_lease_by_account: StorageTransaction<'block, AccountId, [u8; 32]>,
+    pub(crate) vpn_active_lease_by_account: WorldMap<'block, 'world, AccountId, [u8; 32]>,
     /// Exact active VPN lease claim held on each address slot.
     pub(crate) vpn_active_lease_by_address_slot:
-        StorageTransaction<'block, VpnAddressSlotV1, [u8; 32]>,
+        WorldMap<'block, 'world, VpnAddressSlotV1, [u8; 32]>,
     /// Newest settled VPN lease ids per client, ordered by settlement timestamp and lease id.
     pub(crate) vpn_settled_leases_by_account:
-        StorageTransaction<'block, AccountId, BTreeSet<(u64, [u8; 32])>>,
+        WorldMap<'block, 'world, AccountId, BTreeSet<(u64, [u8; 32])>>,
     /// UAID dataspace bindings maintained by the Space Directory.
-    pub(crate) uaid_dataspaces:
-        StorageTransaction<'block, UniversalAccountId, UaidDataspaceBindings>,
+    pub(crate) uaid_dataspaces: WorldMap<'block, 'world, UniversalAccountId, UaidDataspaceBindings>,
     /// UAID manifest records maintained by the Space Directory.
     pub(crate) space_directory_manifests:
-        StorageTransaction<'block, UniversalAccountId, SpaceDirectoryManifestSet>,
+        WorldMap<'block, 'world, UniversalAccountId, SpaceDirectoryManifestSet>,
     /// Per-dataspace AXT policy entries derived from Space Directory manifests.
-    pub(crate) axt_policies: StorageTransaction<'block, DataSpaceId, AxtPolicyEntry>,
+    pub(crate) axt_policies: WorldMap<'block, 'world, DataSpaceId, AxtPolicyEntry>,
     /// Permanent per-dataspace AXT handle-counter ratchets.
-    pub(crate) axt_handle_counters: StorageTransaction<'block, DataSpaceId, AxtHandleCounterRecord>,
+    pub(crate) axt_handle_counters: WorldMap<'block, 'world, DataSpaceId, AxtHandleCounterRecord>,
     /// Live asset-definition incarnations for this transaction.
     pub(crate) axt_asset_incarnations:
-        StorageTransaction<'block, AssetDefinitionId, AxtAssetIncarnationV1>,
+        WorldMap<'block, 'world, AssetDefinitionId, AxtAssetIncarnationV1>,
     /// Immutable direct dataspace homes of live definitions for this transaction.
     pub(crate) asset_definition_direct_homes:
-        StorageTransaction<'block, AssetDefinitionId, AssetDefinitionDirectHomeV1>,
+        WorldMap<'block, 'world, AssetDefinitionId, AssetDefinitionDirectHomeV1>,
     /// Bounded replay ledger for AXT handles.
-    pub(crate) axt_replay_ledger: StorageTransaction<'block, AxtHandleReplayKey, AxtReplayRecord>,
+    pub(crate) axt_replay_ledger: WorldMap<'block, 'world, AxtHandleReplayKey, AxtReplayRecord>,
     /// Permanent once-only issuer nonce ledger for this transaction.
-    pub(crate) axt_spend_nonce_ledger: StorageTransaction<'block, AxtAnchoredSpendReplayKeyV1, u64>,
+    pub(crate) axt_spend_nonce_ledger: WorldMap<'block, 'world, AxtAnchoredSpendReplayKeyV1, u64>,
     /// Permanent once-only physical source transfer occurrences for this transaction.
     pub(crate) axt_source_transfer_replay_ledger:
-        StorageTransaction<'block, AxtSourceTransferReplayKeyV1, AxtSourceTransferReplayRecordV1>,
+        WorldMap<'block, 'world, AxtSourceTransferReplayKeyV1, AxtSourceTransferReplayRecordV1>,
     /// Consensus-persisted cumulative AXT handle-family spend for this transaction.
     pub(crate) axt_handle_budget_ledger:
-        StorageTransaction<'block, AxtHandleBudgetKey, AxtHandleBudgetRecord>,
+        WorldMap<'block, 'world, AxtHandleBudgetKey, AxtHandleBudgetRecord>,
     /// Latest committed transaction sequence per account.
-    pub(crate) tx_sequences: StorageTransaction<'block, AccountId, u64>,
+    pub(crate) tx_sequences: WorldMap<'block, 'world, AccountId, u64>,
     /// Triggers
     pub(crate) triggers: TriggerSetTransaction<'block>,
     /// Runtime IVM executor
@@ -8024,41 +8060,47 @@ pub struct WorldTransaction<'block, 'world> {
     /// Executor-defined data model
     pub(crate) executor_data_model: CellTransaction<'block, 'world, ExecutorDataModel>,
     /// Registry of verifying keys (per-backend namespace).
-    pub(crate) verifying_keys: StorageTransaction<
+    pub(crate) verifying_keys: WorldMap<
         'block,
+        'world,
         iroha_data_model::proof::VerifyingKeyId,
         iroha_data_model::proof::VerifyingKeyRecord,
     >,
     /// Secondary index from `(circuit_id, version)` to verifying-key identifier.
     pub(crate) verifying_keys_by_circuit:
-        StorageTransaction<'block, (String, u32), iroha_data_model::proof::VerifyingKeyId>,
+        WorldMap<'block, 'world, (String, u32), iroha_data_model::proof::VerifyingKeyId>,
     /// Registry of Pedersen parameter sets for confidential operations.
-    pub(crate) pedersen_params: StorageTransaction<
+    pub(crate) pedersen_params: WorldMap<
         'block,
+        'world,
         iroha_data_model::confidential::ConfidentialParamsId,
         iroha_data_model::confidential::PedersenParams,
     >,
     /// Registry of Poseidon parameter sets for confidential operations.
-    pub(crate) poseidon_params: StorageTransaction<
+    pub(crate) poseidon_params: WorldMap<
         'block,
+        'world,
         iroha_data_model::confidential::ConfidentialParamsId,
         iroha_data_model::confidential::PoseidonParams,
     >,
     /// Governed runtime change sets by identity.
-    pub(crate) runtime_change_sets: StorageTransaction<
+    pub(crate) runtime_change_sets: WorldMap<
         'block,
+        'world,
         iroha_data_model::runtime::lifecycle::ChangeSetId,
         iroha_data_model::runtime::lifecycle::ChangeSetRecordV1,
     >,
     /// Emergency containments of runtime definitions by identity.
-    pub(crate) runtime_containments: StorageTransaction<
+    pub(crate) runtime_containments: WorldMap<
         'block,
+        'world,
         [u8; 32],
         iroha_data_model::runtime::lifecycle::ContainmentRecordV1,
     >,
     /// Published live-upgrade definitions.
-    pub(crate) runtime_definitions: StorageTransaction<
+    pub(crate) runtime_definitions: WorldMap<
         'block,
+        'world,
         iroha_data_model::runtime::definition::DefinitionId,
         iroha_data_model::runtime::definition::DefinitionDescriptorV1,
     >,
@@ -8074,105 +8116,115 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) privacy_consensus_policy:
         CellTransaction<'block, 'world, iroha_data_model::privacy::PrivacyConsensusPolicyV1>,
     /// Optional committed resource policies keyed by closed protocol identity.
-    pub(crate) privacy_protocol_policies: StorageTransaction<
+    pub(crate) privacy_protocol_policies: WorldMap<
         'block,
+        'world,
         iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1,
         iroha_data_model::privacy::PrivacyProtocolPolicyV1,
     >,
     /// Canonical KAGEMUSHA ledger transaction.
-    pub(crate) kagemusha_wallet_ledger: StorageTransaction<
-        'block,
-        iroha_data_model::kagemusha::KagemushaWalletLedgerKeyV1,
-        Vec<u8>,
-    >,
+    pub(crate) kagemusha_wallet_ledger:
+        WorldMap<'block, 'world, iroha_data_model::kagemusha::KagemushaWalletLedgerKeyV1, Vec<u8>>,
     /// Public private-settlement governance projections without restricted openings.
-    pub(crate) private_settlement_governance: StorageTransaction<
+    pub(crate) private_settlement_governance: WorldMap<
         'block,
+        'world,
         PrivateSettlementPoolKeyV1,
         PrivateSettlementPoolGovernanceProjectionV1,
     >,
     /// Authoritative private-settlement pool frontiers.
     pub(crate) private_settlement_pools:
-        StorageTransaction<'block, PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1>,
+        WorldMap<'block, 'world, PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1>,
     /// Retained private-settlement root history.
     pub(crate) private_settlement_roots:
-        StorageTransaction<'block, PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1>,
+        WorldMap<'block, 'world, PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1>,
     /// Consumed private-settlement nullifiers.
-    pub(crate) private_settlement_nullifiers: StorageTransaction<
+    pub(crate) private_settlement_nullifiers: WorldMap<
         'block,
+        'world,
         PrivateSettlementNullifierKeyV1,
         PrivateSettlementFinalizationReferenceV1,
     >,
     /// Encrypted private-settlement outputs.
     pub(crate) private_settlement_outputs:
-        StorageTransaction<'block, PrivateSettlementOutputKeyV1, PrivateSettlementOutputRecordV1>,
+        WorldMap<'block, 'world, PrivateSettlementOutputKeyV1, PrivateSettlementOutputRecordV1>,
     /// Derived one-time private-settlement recipient index.
-    pub(crate) private_settlement_recipient_index: StorageTransaction<
+    pub(crate) private_settlement_recipient_index: WorldMap<
         'block,
+        'world,
         iroha_data_model::privacy::PrivacyRecipientIdV1,
         PrivateSettlementFinalizationReferenceV1,
     >,
     /// Globally replicated complete-bundle and resource Prepare locks.
-    pub(crate) private_settlement_staged_locks: StorageTransaction<
+    pub(crate) private_settlement_staged_locks: WorldMap<
         'block,
+        'world,
         PrivateSettlementStagedLockKeyV1,
         PrivateSettlementStagedLockRecordV1,
     >,
     /// Total canonical lock rows owned by each bundle.
-    pub(crate) private_settlement_lock_counts: StorageTransaction<'block, Hash, usize>,
+    pub(crate) private_settlement_lock_counts: WorldMap<'block, 'world, Hash, usize>,
     /// One ordered expiry key per registered bundle.
-    pub(crate) private_settlement_lock_expiries: StorageTransaction<'block, (u64, Hash), ()>,
+    pub(crate) private_settlement_lock_expiries: WorldMap<'block, 'world, (u64, Hash), ()>,
     /// Public finalized private-settlement receipts.
     pub(crate) private_settlement_receipts:
-        StorageTransaction<'block, Hash, iroha_data_model::nexus::PrivateSettlementReceiptV1>,
+        WorldMap<'block, 'world, Hash, iroha_data_model::nexus::PrivateSettlementReceiptV1>,
     /// Public private-settlement abort and expiry markers.
     pub(crate) private_settlement_aborts:
-        StorageTransaction<'block, Hash, iroha_data_model::nexus::PrivateSettlementAbortReceiptV1>,
+        WorldMap<'block, 'world, Hash, iroha_data_model::nexus::PrivateSettlementAbortReceiptV1>,
     /// Canonical encrypted Anonymous PGC account state keyed by pool and public key.
-    pub(crate) privacy_pgc_accounts: StorageTransaction<
+    pub(crate) privacy_pgc_accounts: WorldMap<
         'block,
+        'world,
         crate::privacy_state::PrivacyPgcAccountKeyV1,
         crate::privacy_state::PrivacyPgcAccountStateV1,
     >,
     /// Immutable verified supply and audit binding for each Anonymous PGC pool.
-    pub(crate) privacy_pgc_pool_invariants: StorageTransaction<
+    pub(crate) privacy_pgc_pool_invariants: WorldMap<
         'block,
+        'world,
         crate::privacy_state::PrivacyPgcPoolInvariantKeyV1,
         crate::privacy_state::PrivacyPgcPoolInvariantV1,
     >,
     /// Scoped consumed nullifiers used for deterministic replay prevention.
-    pub(crate) privacy_nullifiers: StorageTransaction<
+    pub(crate) privacy_nullifiers: WorldMap<
         'block,
+        'world,
         crate::privacy_state::PrivacyNullifierKeyV1,
         crate::privacy_state::PrivacyStateItemRecordV1,
     >,
     /// Scoped commitments admitted by successfully verified privacy actions.
-    pub(crate) privacy_commitments: StorageTransaction<
+    pub(crate) privacy_commitments: WorldMap<
         'block,
+        'world,
         crate::privacy_state::PrivacyCommitmentKeyV1,
         crate::privacy_state::PrivacyStateItemRecordV1,
     >,
     /// Ordered exact root membership retained for privacy proof admission.
-    pub(crate) privacy_roots: StorageTransaction<
+    pub(crate) privacy_roots: WorldMap<
         'block,
+        'world,
         crate::privacy_state::PrivacyRootKeyV1,
         crate::privacy_state::PrivacyRootProvenanceV1,
     >,
     /// Single current root for each independent namespace and semantic role.
-    pub(crate) privacy_root_heads: StorageTransaction<
+    pub(crate) privacy_root_heads: WorldMap<
         'block,
+        'world,
         crate::privacy_state::PrivacyRootHeadKeyV1,
         crate::privacy_state::PrivacyRootHeadRecordV1,
     >,
     /// Records of proof verification outcomes keyed by proof id.
-    pub(crate) proofs: StorageTransaction<
+    pub(crate) proofs: WorldMap<
         'block,
+        'world,
         iroha_data_model::proof::ProofId,
         iroha_data_model::proof::ProofRecord,
     >,
     /// Inverted index from proof status to proof ids.
-    pub(crate) proofs_by_status: StorageTransaction<
+    pub(crate) proofs_by_status: WorldMap<
         'block,
+        'world,
         (
             iroha_data_model::proof::ProofStatus,
             iroha_data_model::proof::ProofId,
@@ -8180,110 +8232,108 @@ pub struct WorldTransaction<'block, 'world> {
         (),
     >,
     /// ZK1 TLV tags per proof id.
-    pub(crate) proof_tags:
-        StorageTransaction<'block, iroha_data_model::proof::ProofId, Vec<[u8; 4]>>,
+    pub(crate) proof_tags: WorldMap<'block, 'world, iroha_data_model::proof::ProofId, Vec<[u8; 4]>>,
     /// Inverted index from TLV tag to proof ids.
     pub(crate) proofs_by_tag:
-        StorageTransaction<'block, ([u8; 4], iroha_data_model::proof::ProofId), ()>,
+        WorldMap<'block, 'world, ([u8; 4], iroha_data_model::proof::ProofId), ()>,
     /// Persisted consensus evidence records keyed by deterministic digest.
-    pub(crate) consensus_evidence: StorageTransaction<'block, Hash, RetainedEvidenceRecord>,
+    pub(crate) consensus_evidence: WorldMap<'block, 'world, Hash, RetainedEvidenceRecord>,
     /// Contract manifests
-    pub(crate) contract_manifests: StorageTransaction<
+    pub(crate) contract_manifests: WorldMap<
         'block,
+        'world,
         ContractArtifactId,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     >,
-    pub(crate) contract_code: StorageTransaction<'block, ContractArtifactId, Vec<u8>>,
+    pub(crate) contract_code: WorldMap<'block, 'world, ContractArtifactId, Vec<u8>>,
     pub(crate) contract_code_uploads:
-        StorageTransaction<'block, SmartContractCodeUploadKey, SmartContractCodeUploadDescriptor>,
+        WorldMap<'block, 'world, SmartContractCodeUploadKey, SmartContractCodeUploadDescriptor>,
     pub(crate) contract_code_upload_chunks:
-        StorageTransaction<'block, SmartContractCodeUploadChunkKey, Vec<u8>>,
-    pub(crate) contract_instances: StorageTransaction<
+        WorldMap<'block, 'world, SmartContractCodeUploadChunkKey, Vec<u8>>,
+    pub(crate) contract_instances: WorldMap<
         'block,
+        'world,
         iroha_data_model::smart_contract::ContractAddress,
         iroha_crypto::Hash,
     >,
-    pub(crate) contract_subject_bindings: StorageTransaction<
+    pub(crate) contract_subject_bindings: WorldMap<
         'block,
+        'world,
         iroha_data_model::smart_contract::ContractAddress,
         crate::smartcontracts::code::ContractSubjectBinding,
     >,
     pub(crate) contract_subject_addresses:
-        StorageTransaction<'block, AccountId, iroha_data_model::smart_contract::ContractAddress>,
+        WorldMap<'block, 'world, AccountId, iroha_data_model::smart_contract::ContractAddress>,
     /// Durable smart-contract state keyed by logical path.
-    pub(crate) smart_contract_state: StorageTransaction<'block, StatePath, Vec<u8>>,
+    pub(crate) smart_contract_state: WorldMap<'block, 'world, StatePath, Vec<u8>>,
     /// Immutable public namespace bindings.
     pub(crate) musubi_namespace_bindings:
-        StorageTransaction<'block, MusubiNamespaceV1, MusubiNamespaceBindingV1>,
+        WorldMap<'block, 'world, MusubiNamespaceV1, MusubiNamespaceBindingV1>,
     /// Monotonic domain-owner generations used by Musubi delegation validation.
-    pub(crate) musubi_domain_ownership_generations: StorageTransaction<'block, DomainId, u64>,
+    pub(crate) musubi_domain_ownership_generations: WorldMap<'block, 'world, DomainId, u64>,
     /// Authoritative package records.
-    pub(crate) musubi_packages:
-        StorageTransaction<'block, MusubiPackageIdV1, MusubiPackageRecordV1>,
+    pub(crate) musubi_packages: WorldMap<'block, 'world, MusubiPackageIdV1, MusubiPackageRecordV1>,
     /// Mutable package metadata records.
     pub(crate) musubi_package_metadata:
-        StorageTransaction<'block, MusubiPackageIdV1, MusubiPackageMetadataRecordV1>,
+        WorldMap<'block, 'world, MusubiPackageIdV1, MusubiPackageMetadataRecordV1>,
     /// Accepted package members.
     pub(crate) musubi_package_members:
-        StorageTransaction<'block, MusubiPackageMemberKeyV1, MusubiPackageMemberV1>,
+        WorldMap<'block, 'world, MusubiPackageMemberKeyV1, MusubiPackageMemberV1>,
     /// Package governance invitations.
     pub(crate) musubi_package_invitations:
-        StorageTransaction<'block, MusubiInviteIdV1, MusubiMaintainerInvitationV1>,
+        WorldMap<'block, 'world, MusubiInviteIdV1, MusubiMaintainerInvitationV1>,
     /// Accepted members and pending invitations ordered for package queries.
-    pub(crate) musubi_maintainer_directory: StorageTransaction<
-        'block,
-        MusubiMaintainerDirectoryKeyV1,
-        MusubiMaintainerDirectoryEntryV1,
-    >,
+    pub(crate) musubi_maintainer_directory:
+        WorldMap<'block, 'world, MusubiMaintainerDirectoryKeyV1, MusubiMaintainerDirectoryEntryV1>,
     /// Immutable release records and mutable governance projections.
-    pub(crate) musubi_releases:
-        StorageTransaction<'block, MusubiReleaseIdV1, MusubiReleaseRecordV1>,
+    pub(crate) musubi_releases: WorldMap<'block, 'world, MusubiReleaseIdV1, MusubiReleaseRecordV1>,
     /// Canonical source archive commitments.
-    pub(crate) musubi_archives: StorageTransaction<'block, ArchiveId, MusubiArchiveRecordV1>,
+    pub(crate) musubi_archives: WorldMap<'block, 'world, ArchiveId, MusubiArchiveRecordV1>,
     /// Finalized signer/session pin-outbox high-waters.
     pub(crate) musubi_pin_outbox_high_waters:
-        StorageTransaction<'block, AccountId, MusubiPinOutboxHighWaterV1>,
+        WorldMap<'block, 'world, AccountId, MusubiPinOutboxHighWaterV1>,
     /// Immutable provider bundle attestations.
-    pub(crate) musubi_provider_bundle_attestations: StorageTransaction<
+    pub(crate) musubi_provider_bundle_attestations: WorldMap<
         'block,
+        'world,
         MusubiProviderBundleAttestationKeyV1,
         MusubiProviderBundleAttestationRecordV1,
     >,
     /// Renewable archive locations.
     pub(crate) musubi_archive_locations:
-        StorageTransaction<'block, MusubiArchiveLocationKeyV1, MusubiArchiveLocationV1>,
+        WorldMap<'block, 'world, MusubiArchiveLocationKeyV1, MusubiArchiveLocationV1>,
     /// Exact pin-manifest reverse index.
     pub(crate) musubi_locations_by_pin:
-        StorageTransaction<'block, ManifestDigest, MusubiPinLocationReferenceV1>,
+        WorldMap<'block, 'world, ManifestDigest, MusubiPinLocationReferenceV1>,
     /// Exact replication-order reverse index.
     pub(crate) musubi_locations_by_replication_order:
-        StorageTransaction<'block, ReplicationOrderId, MusubiReplicationOrderLocationReferenceV1>,
+        WorldMap<'block, 'world, ReplicationOrderId, MusubiReplicationOrderLocationReferenceV1>,
     /// Ordered provider/location reverse index.
     pub(crate) musubi_locations_by_provider:
-        StorageTransaction<'block, MusubiProviderLocationKeyV1, ()>,
+        WorldMap<'block, 'world, MusubiProviderLocationKeyV1, ()>,
     /// Finalized aggregate archive availability.
     pub(crate) musubi_archive_availability:
-        StorageTransaction<'block, ArchiveId, MusubiArchiveAvailabilityV1>,
+        WorldMap<'block, 'world, ArchiveId, MusubiArchiveAvailabilityV1>,
     /// Reverse references from archives to bound releases.
     pub(crate) musubi_archive_reverse_references:
-        StorageTransaction<'block, ArchiveId, MusubiArchiveReverseReferencesV1>,
+        WorldMap<'block, 'world, ArchiveId, MusubiArchiveReverseReferencesV1>,
     /// Compact universal exact-resolution index.
     pub(crate) musubi_resolver_index:
-        StorageTransaction<'block, MusubiReleaseIdV1, MusubiResolverReleaseRowV1>,
+        WorldMap<'block, 'world, MusubiReleaseIdV1, MusubiResolverReleaseRowV1>,
     /// Block-final resolver-index revision activation anchors.
     pub(crate) musubi_resolver_index_checkpoints:
-        StorageTransaction<'block, MusubiResolverIndexRevisionV1, MusubiRegistrySnapshotV1>,
+        WorldMap<'block, 'world, MusubiResolverIndexRevisionV1, MusubiRegistrySnapshotV1>,
     /// Public ordered package directory.
     pub(crate) musubi_public_directory:
-        StorageTransaction<'block, MusubiPackageSelectorV1, MusubiOrderedPackageEntryV1>,
+        WorldMap<'block, 'world, MusubiPackageSelectorV1, MusubiOrderedPackageEntryV1>,
     /// Permanent global aliases.
-    pub(crate) musubi_aliases: StorageTransaction<'block, MusubiAliasNameV1, MusubiAliasRecordV1>,
+    pub(crate) musubi_aliases: WorldMap<'block, 'world, MusubiAliasNameV1, MusubiAliasRecordV1>,
     /// Complete permanent-alias history.
     pub(crate) musubi_alias_history:
-        StorageTransaction<'block, MusubiAliasHistoryKeyV1, MusubiAliasHistoryEntryV1>,
+        WorldMap<'block, 'world, MusubiAliasHistoryKeyV1, MusubiAliasHistoryEntryV1>,
     /// Replayed enacted governance decisions.
     pub(crate) musubi_governance_decisions:
-        StorageTransaction<'block, [u8; 32], MusubiGovernanceDecisionConsumptionV1>,
+        WorldMap<'block, 'world, [u8; 32], MusubiGovernanceDecisionConsumptionV1>,
     /// Active registry admission and alias-pricing policy.
     pub(crate) musubi_registry_policy: CellTransaction<'block, 'world, MusubiRegistryPolicyV1>,
     /// Universal sparse-index revision.
@@ -8296,138 +8346,137 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) soracloud_sequence_watermark: CellTransaction<'block, 'world, u64>,
     /// Admitted Soracloud service revisions.
     pub(crate) soracloud_service_revisions:
-        StorageTransaction<'block, (String, String), SoraDeploymentBundleV1>,
+        WorldMap<'block, 'world, (String, String), SoraDeploymentBundleV1>,
     /// Current Soracloud deployment state keyed by service name.
     pub(crate) soracloud_service_deployments:
-        StorageTransaction<'block, Name, SoraServiceDeploymentStateV1>,
+        WorldMap<'block, 'world, Name, SoraServiceDeploymentStateV1>,
     /// Current Soracloud app topology state keyed by app name.
-    pub(crate) soracloud_app_infra_states: StorageTransaction<'block, Name, SoraAppInfraStateV1>,
+    pub(crate) soracloud_app_infra_states: WorldMap<'block, 'world, Name, SoraAppInfraStateV1>,
     /// Active Soracloud runtime state keyed by service name.
-    pub(crate) soracloud_service_runtime:
-        StorageTransaction<'block, Name, SoraServiceRuntimeStateV1>,
+    pub(crate) soracloud_service_runtime: WorldMap<'block, 'world, Name, SoraServiceRuntimeStateV1>,
     /// Active placed-replica runtime state keyed by `(service_name, service_version, replica_slot)`.
     pub(crate) soracloud_inrou_replica_runtime:
-        StorageTransaction<'block, (String, String, String), SoraInrouReplicaRuntimeStateV1>,
+        WorldMap<'block, 'world, (String, String, String), SoraInrouReplicaRuntimeStateV1>,
     /// Soracloud lifecycle audit events keyed by deterministic sequence.
     pub(crate) soracloud_service_audit_events:
-        StorageTransaction<'block, u64, SoraServiceAuditEventV1>,
+        WorldMap<'block, 'world, u64, SoraServiceAuditEventV1>,
     /// Soracloud app topology audit events keyed by deterministic sequence.
     pub(crate) soracloud_app_infra_audit_events:
-        StorageTransaction<'block, u64, SoraAppInfraAuditEventV1>,
+        WorldMap<'block, 'world, u64, SoraAppInfraAuditEventV1>,
     /// Authoritative service state keyed by `(service_name, binding_name, state_key)`.
     pub(crate) soracloud_service_state_entries:
-        StorageTransaction<'block, (String, String, String), SoraServiceStateEntryV1>,
+        WorldMap<'block, 'world, (String, String, String), SoraServiceStateEntryV1>,
     /// Recorded decryption requests keyed by `(service_name, request_id)`.
     pub(crate) soracloud_decryption_request_records:
-        StorageTransaction<'block, (String, String), SoraDecryptionRequestRecordV1>,
+        WorldMap<'block, 'world, (String, String), SoraDecryptionRequestRecordV1>,
     /// Authoritative agent apartments keyed by apartment name.
     pub(crate) soracloud_agent_apartments:
-        StorageTransaction<'block, String, SoraAgentApartmentRecordV1>,
+        WorldMap<'block, 'world, String, SoraAgentApartmentRecordV1>,
     /// Agent-apartment audit events keyed by deterministic sequence.
     pub(crate) soracloud_agent_apartment_audit_events:
-        StorageTransaction<'block, u64, SoraAgentApartmentAuditEventV1>,
+        WorldMap<'block, 'world, u64, SoraAgentApartmentAuditEventV1>,
     /// Authoritative training jobs keyed by `(service_name, job_id)`.
     pub(crate) soracloud_training_jobs:
-        StorageTransaction<'block, (String, String), SoraTrainingJobRecordV1>,
+        WorldMap<'block, 'world, (String, String), SoraTrainingJobRecordV1>,
     /// Training-job audit events keyed by deterministic sequence.
     pub(crate) soracloud_training_job_audit_events:
-        StorageTransaction<'block, u64, SoraTrainingJobAuditEventV1>,
+        WorldMap<'block, 'world, u64, SoraTrainingJobAuditEventV1>,
     /// Model registries keyed by `(service_name, model_name)`.
     pub(crate) soracloud_model_registries:
-        StorageTransaction<'block, (String, String), SoraModelRegistryV1>,
+        WorldMap<'block, 'world, (String, String), SoraModelRegistryV1>,
     /// Model-weight versions keyed by `(service_name, model_name, weight_version)`.
     pub(crate) soracloud_model_weight_versions:
-        StorageTransaction<'block, (String, String, String), SoraModelWeightVersionRecordV1>,
+        WorldMap<'block, 'world, (String, String, String), SoraModelWeightVersionRecordV1>,
     /// Model-weight audit events keyed by deterministic sequence.
     pub(crate) soracloud_model_weight_audit_events:
-        StorageTransaction<'block, u64, SoraModelWeightAuditEventV1>,
+        WorldMap<'block, 'world, u64, SoraModelWeightAuditEventV1>,
     /// Model artifacts keyed by `(service_name, training_job_id)`.
     pub(crate) soracloud_model_artifacts:
-        StorageTransaction<'block, (String, String), SoraModelArtifactRecordV1>,
+        WorldMap<'block, 'world, (String, String), SoraModelArtifactRecordV1>,
     /// Model-artifact audit events keyed by deterministic sequence.
     pub(crate) soracloud_model_artifact_audit_events:
-        StorageTransaction<'block, u64, SoraModelArtifactAuditEventV1>,
+        WorldMap<'block, 'world, u64, SoraModelArtifactAuditEventV1>,
     /// Uploaded-model bundle roots keyed by `(service_name, model_id, weight_version)`.
     pub(crate) soracloud_uploaded_model_bundles:
-        StorageTransaction<'block, (String, String, String), SoraUploadedModelBundleV1>,
+        WorldMap<'block, 'world, (String, String, String), SoraUploadedModelBundleV1>,
     /// Active Inrou validator-host capability adverts keyed by validator account id.
     pub(crate) soracloud_inrou_host_capabilities:
-        StorageTransaction<'block, AccountId, SoraInrouHostCapabilityRecordV1>,
+        WorldMap<'block, 'world, AccountId, SoraInrouHostCapabilityRecordV1>,
     /// Canonical Hugging Face sources keyed by source identifier.
-    pub(crate) soracloud_hf_sources: StorageTransaction<'block, Hash, SoraHfSourceRecordV1>,
+    pub(crate) soracloud_hf_sources: WorldMap<'block, 'world, Hash, SoraHfSourceRecordV1>,
     /// Shared lease pools keyed by canonical pool identifier.
     pub(crate) soracloud_hf_shared_lease_pools:
-        StorageTransaction<'block, Hash, SoraHfSharedLeasePoolV1>,
+        WorldMap<'block, 'world, Hash, SoraHfSharedLeasePoolV1>,
     /// Shared lease memberships keyed by `(pool_id, account_id)` string literals.
     pub(crate) soracloud_hf_shared_lease_members:
-        StorageTransaction<'block, (String, String), SoraHfSharedLeaseMemberV1>,
+        WorldMap<'block, 'world, (String, String), SoraHfSharedLeaseMemberV1>,
     /// Shared lease audit events keyed by deterministic sequence.
     pub(crate) soracloud_hf_shared_lease_audit_events:
-        StorageTransaction<'block, u64, SoraHfSharedLeaseAuditEventV1>,
+        WorldMap<'block, 'world, u64, SoraHfSharedLeaseAuditEventV1>,
     /// Active Inrou placement records keyed by `(service_name, service_version)`.
     pub(crate) soracloud_inrou_service_placements:
-        StorageTransaction<'block, (String, String), SoraInrouServicePlacementRecordV1>,
+        WorldMap<'block, 'world, (String, String), SoraInrouServicePlacementRecordV1>,
     /// Ordered Soracloud mailbox messages keyed by message id.
     pub(crate) soracloud_mailbox_messages:
-        StorageTransaction<'block, Hash, SoraServiceMailboxMessageV1>,
+        WorldMap<'block, 'world, Hash, SoraServiceMailboxMessageV1>,
     /// Soracloud runtime receipts keyed by receipt id.
-    pub(crate) soracloud_runtime_receipts: StorageTransaction<'block, Hash, SoraRuntimeReceiptV1>,
+    pub(crate) soracloud_runtime_receipts: WorldMap<'block, 'world, Hash, SoraRuntimeReceiptV1>,
     /// Capacity declarations keyed by provider identifier.
     pub(crate) capacity_declarations:
-        StorageTransaction<'block, ProviderId, CapacityDeclarationRecord>,
+        WorldMap<'block, 'world, ProviderId, CapacityDeclarationRecord>,
     /// Capacity fee ledger entries per provider.
-    pub(crate) capacity_fee_ledger: StorageTransaction<'block, ProviderId, CapacityFeeLedgerEntry>,
+    pub(crate) capacity_fee_ledger: WorldMap<'block, 'world, ProviderId, CapacityFeeLedgerEntry>,
     /// Capacity disputes keyed by dispute identifier.
     pub(crate) capacity_disputes:
-        StorageTransaction<'block, CapacityDisputeId, CapacityDisputeRecord>,
+        WorldMap<'block, 'world, CapacityDisputeId, CapacityDisputeRecord>,
     /// Governance-controlled `SoraFS` pricing schedule.
     pub sorafs_pricing: CellTransaction<'block, 'world, PricingScheduleRecord>,
     /// Provider credit ledger entries per provider.
-    pub(crate) provider_credit_ledger: StorageTransaction<'block, ProviderId, ProviderCreditRecord>,
+    pub(crate) provider_credit_ledger: WorldMap<'block, 'world, ProviderId, ProviderCreditRecord>,
     /// Owner bindings for `SoraFS` providers.
-    pub(crate) provider_owners: StorageTransaction<'block, ProviderId, AccountId>,
+    pub(crate) provider_owners: WorldMap<'block, 'world, ProviderId, AccountId>,
     /// Chain-authoritative completion-owner and signer-policy bindings.
     pub(crate) provider_ingest_completion_authorities:
-        StorageTransaction<'block, ProviderId, ProviderIngestCompletionAuthorityV1>,
+        WorldMap<'block, 'world, ProviderId, ProviderIngestCompletionAuthorityV1>,
     /// DA pin intents keyed by storage ticket (on-chain registry).
     pub(crate) da_pin_intents_by_ticket:
-        StorageTransaction<'block, StorageTicketId, DaPinIntentWithLocation>,
+        WorldMap<'block, 'world, StorageTicketId, DaPinIntentWithLocation>,
     /// Alias index for DA pin intents (`alias` -> `ticket`).
-    pub(crate) da_pin_intents_by_alias: StorageTransaction<'block, String, StorageTicketId>,
+    pub(crate) da_pin_intents_by_alias: WorldMap<'block, 'world, String, StorageTicketId>,
     /// Manifest index for DA pin intents (`manifest digest` -> `ticket`).
     pub(crate) da_pin_intents_by_manifest:
-        StorageTransaction<'block, ManifestDigest, StorageTicketId>,
+        WorldMap<'block, 'world, ManifestDigest, StorageTicketId>,
     /// Lane/epoch/sequence index for DA pin intents.
     pub(crate) da_pin_intents_by_lane_epoch:
-        StorageTransaction<'block, (LaneId, u64, u64), StorageTicketId>,
+        WorldMap<'block, 'world, (LaneId, u64, u64), StorageTicketId>,
     /// `SoraFS` pin manifest registry keyed by manifest digest.
-    pub(crate) pin_manifests: StorageTransaction<'block, ManifestDigest, PinManifestRecord>,
+    pub(crate) pin_manifests: WorldMap<'block, 'world, ManifestDigest, PinManifestRecord>,
     /// Active alias bindings keyed by alias identifier.
-    pub(crate) manifest_aliases: StorageTransaction<'block, ManifestAliasId, ManifestAliasRecord>,
+    pub(crate) manifest_aliases: WorldMap<'block, 'world, ManifestAliasId, ManifestAliasRecord>,
     /// Outstanding replication orders keyed by order identifier.
     pub(crate) replication_orders:
-        StorageTransaction<'block, ReplicationOrderId, ReplicationOrderRecord>,
+        WorldMap<'block, 'world, ReplicationOrderId, ReplicationOrderRecord>,
     /// Content bundles keyed by bundle identifier.
-    pub(crate) content_bundles: StorageTransaction<'block, ContentBundleId, ContentBundleRecord>,
+    pub(crate) content_bundles: WorldMap<'block, 'world, ContentBundleId, ContentBundleRecord>,
     /// Chunk storage backing content bundles (deduplicated).
-    pub(crate) content_chunks: StorageTransaction<'block, [u8; 32], ContentChunk>,
+    pub(crate) content_chunks: WorldMap<'block, 'world, [u8; 32], ContentChunk>,
     /// Resolver directory records keyed by directory identifier.
     pub(crate) soradns_directory_records:
-        StorageTransaction<'block, DirectoryId, ResolverDirectoryRecordV1>,
+        WorldMap<'block, 'world, DirectoryId, ResolverDirectoryRecordV1>,
     /// Pending resolver directory drafts awaiting publication.
     pub(crate) soradns_directory_pending:
-        StorageTransaction<'block, DirectoryId, PendingDirectoryDraftV1>,
+        WorldMap<'block, 'world, DirectoryId, PendingDirectoryDraftV1>,
     /// Latest published resolver directory identifier.
     pub(crate) soradns_directory_latest: CellTransaction<'block, 'world, Option<DirectoryId>>,
     /// Historical directory identifiers keyed by rotation index.
-    pub(crate) soradns_directory_history: StorageTransaction<'block, u64, DirectoryId>,
+    pub(crate) soradns_directory_history: WorldMap<'block, 'world, u64, DirectoryId>,
     /// Reverse pointer from directory identifier to its predecessor.
-    pub(crate) soradns_directory_prev_of: StorageTransaction<'block, DirectoryId, DirectoryId>,
+    pub(crate) soradns_directory_prev_of: WorldMap<'block, 'world, DirectoryId, DirectoryId>,
     /// Resolver revocation records applied as hotfixes.
     pub(crate) soradns_directory_revocations:
-        StorageTransaction<'block, ResolverId, ResolverRevocationRecordV1>,
+        WorldMap<'block, 'world, ResolverId, ResolverRevocationRecordV1>,
     /// Release-signing keys authorized to submit drafts.
-    pub(crate) soradns_release_signers: StorageTransaction<'block, PublicKey, ()>,
+    pub(crate) soradns_release_signers: WorldMap<'block, 'world, PublicKey, ()>,
     /// Directory rotation policy enforced by governance.
     pub(crate) soradns_rotation_policy: CellTransaction<'block, 'world, DirectoryRotationPolicyV1>,
     /// Timestamp (ms) when the last directory publish was recorded.
@@ -8435,66 +8484,67 @@ pub struct WorldTransaction<'block, 'world> {
     /// Next rotation history index.
     pub(crate) soradns_history_len: CellTransaction<'block, 'world, u64>,
     /// Active repo agreements keyed by agreement id.
-    pub(crate) repo_agreements: StorageTransaction<'block, RepoAgreementId, RepoAgreement>,
+    pub(crate) repo_agreements: WorldMap<'block, 'world, RepoAgreementId, RepoAgreement>,
     /// Repo agreement membership rows keyed by initiating account.
     pub(crate) repo_agreements_by_initiator:
-        StorageTransaction<'block, (AccountId, RepoAgreementId), ()>,
+        WorldMap<'block, 'world, (AccountId, RepoAgreementId), ()>,
     /// Repo agreement membership rows keyed by counterparty account.
     pub(crate) repo_agreements_by_counterparty:
-        StorageTransaction<'block, (AccountId, RepoAgreementId), ()>,
+        WorldMap<'block, 'world, (AccountId, RepoAgreementId), ()>,
     /// Repo agreement membership rows keyed by custodian account.
     pub(crate) repo_agreements_by_custodian:
-        StorageTransaction<'block, (AccountId, RepoAgreementId), ()>,
+        WorldMap<'block, 'world, (AccountId, RepoAgreementId), ()>,
     /// Successful settlement receipts keyed by their one-shot identifier.
-    pub(crate) settlement_receipts: StorageTransaction<'block, SettlementId, SettlementReceipt>,
+    pub(crate) settlement_receipts: WorldMap<'block, 'world, SettlementId, SettlementReceipt>,
     /// Native bond records keyed by the bond asset definition.
-    pub(crate) bonds: StorageTransaction<'block, AssetDefinitionId, BondRecord>,
+    pub(crate) bonds: WorldMap<'block, 'world, AssetDefinitionId, BondRecord>,
     /// Record-date bond entitlements keyed by bond, cash flow and holder.
-    pub(crate) bond_entitlements: StorageTransaction<'block, BondEntitlementId, BondEntitlement>,
+    pub(crate) bond_entitlements: WorldMap<'block, 'world, BondEntitlementId, BondEntitlement>,
     /// Bond identifiers keyed by their deterministic vault account.
-    pub(crate) bond_vaults: StorageTransaction<'block, AccountId, AssetDefinitionId>,
+    pub(crate) bond_vaults: WorldMap<'block, 'world, AccountId, AssetDefinitionId>,
     /// Public-lane validators keyed by lane and account.
     pub(crate) public_lane_validators:
-        StorageTransaction<'block, (LaneId, AccountId), PublicLaneValidatorRecord>,
+        WorldMap<'block, 'world, (LaneId, AccountId), PublicLaneValidatorRecord>,
     pub(crate) public_lane_stake_shares:
-        StorageTransaction<'block, (LaneId, AccountId, AccountId), PublicLaneStakeShare>,
+        WorldMap<'block, 'world, (LaneId, AccountId, AccountId), PublicLaneStakeShare>,
     /// Exact pinned escrow asset and positive held stake for each validator.
     pub(crate) public_lane_stake_custody:
-        StorageTransaction<'block, (LaneId, AccountId), (AssetId, Quantity)>,
+        WorldMap<'block, 'world, (LaneId, AccountId), (AssetId, Quantity)>,
     /// Bonded and pending-unbond obligations aggregated by exact pinned escrow asset.
-    pub(crate) public_lane_stake_reserves: StorageTransaction<'block, AssetId, Quantity>,
+    pub(crate) public_lane_stake_reserves: WorldMap<'block, 'world, AssetId, Quantity>,
     /// ZK shielded ledger state per asset definition (policy, roots, nullifiers).
-    pub(crate) zk_assets: StorageTransaction<'block, AssetDefinitionId, ZkAssetState>,
+    pub(crate) zk_assets: WorldMap<'block, 'world, AssetDefinitionId, ZkAssetState>,
     /// Pending confidential-policy transitions keyed by effective height and definition.
     pub(crate) confidential_policy_transition_index:
-        StorageTransaction<'block, (u64, AssetDefinitionId), ()>,
+        WorldMap<'block, 'world, (u64, AssetDefinitionId), ()>,
     /// Exact pending confidential-policy transition cardinality at each effective height.
-    pub(crate) confidential_policy_transition_counts: StorageTransaction<'block, u64, u32>,
+    pub(crate) confidential_policy_transition_counts: WorldMap<'block, 'world, u64, u32>,
     /// Elections state
-    pub(crate) elections: StorageTransaction<'block, String, ElectionState>,
+    pub(crate) elections: WorldMap<'block, 'world, String, ElectionState>,
     /// Registered citizens keyed by account id.
-    pub(crate) citizens: StorageTransaction<'block, AccountId, CitizenshipRecord>,
+    pub(crate) citizens: WorldMap<'block, 'world, AccountId, CitizenshipRecord>,
     /// Submitted Ministry agenda proposals keyed by `proposal_id`.
     pub(crate) ministry_agenda_proposals:
-        StorageTransaction<'block, String, iroha_data_model::ministry::AgendaProposalRecordV1>,
-    pub(crate) governance_proposals: StorageTransaction<'block, [u8; 32], GovernanceProposalRecord>,
+        WorldMap<'block, 'world, String, iroha_data_model::ministry::AgendaProposalRecordV1>,
+    pub(crate) governance_proposals: WorldMap<'block, 'world, [u8; 32], GovernanceProposalRecord>,
     /// Governance referenda
-    pub(crate) governance_referenda: StorageTransaction<'block, String, GovernanceReferendumRecord>,
-    pub(crate) governance_locks: StorageTransaction<'block, String, GovernanceLocksForReferendum>,
+    pub(crate) governance_referenda: WorldMap<'block, 'world, String, GovernanceReferendumRecord>,
+    pub(crate) governance_locks: WorldMap<'block, 'world, String, GovernanceLocksForReferendum>,
     /// Expiry-height buckets for governance locks.
     pub(crate) governance_lock_expiry_index:
-        StorageTransaction<'block, u64, BTreeSet<(String, iroha_data_model::account::AccountId)>>,
+        WorldMap<'block, 'world, u64, BTreeSet<(String, iroha_data_model::account::AccountId)>>,
     /// Ordered validation-fee proposal index.
-    pub(crate) validation_fee_proposal_index: StorageTransaction<'block, (u64, [u8; 32]), ()>,
+    pub(crate) validation_fee_proposal_index: WorldMap<'block, 'world, (u64, [u8; 32]), ()>,
     /// Governance slashing ledger per referendum id.
-    pub(crate) governance_slashes: StorageTransaction<'block, String, GovernanceSlashLedger>,
+    pub(crate) governance_slashes: WorldMap<'block, 'world, String, GovernanceSlashLedger>,
     /// Height at which governance locks were last swept.
     pub(crate) governance_last_unlock_sweep_height: CellTransaction<'block, 'world, u64>,
     /// O(1) statistics snapshot produced by the latest unlock sweep.
     pub(crate) governance_unlock_stats:
         CellTransaction<'block, 'world, GovernanceUnlockStatsSnapshot>,
-    pub(crate) parliament_attempts: StorageTransaction<
+    pub(crate) parliament_attempts: WorldMap<
         'block,
+        'world,
         iroha_data_model::governance::types::GovernanceAttemptId,
         ParliamentAttemptStateV1,
     >,
@@ -8503,59 +8553,60 @@ pub struct WorldTransaction<'block, 'world> {
         CellTransaction<'block, 'world, ParliamentAttemptCountsV1>,
     /// Derived distinct-attempt reference counts for each Parliament member account.
     pub(crate) parliament_member_reference_counts:
-        StorageTransaction<'block, AccountId, ParliamentMemberReferenceCountsV1>,
+        WorldMap<'block, 'world, AccountId, ParliamentMemberReferenceCountsV1>,
     /// Active timed-OVN resource reservations derived from Parliament attempts.
     parliament_timed_ovn_resource_reservations:
-        StorageTransaction<'block, BallotAttemptId, ParliamentTimedOvnResourceReservationV1>,
+        WorldMap<'block, 'world, BallotAttemptId, ParliamentTimedOvnResourceReservationV1>,
     /// Active hidden-ballot phase windows eligible for compact casting snapshots.
     pub(crate) parliament_timed_ovn_casting_candidates:
-        StorageTransaction<'block, BallotAttemptId, ParliamentTimedOvnCastingCandidateV1>,
+        WorldMap<'block, 'world, BallotAttemptId, ParliamentTimedOvnCastingCandidateV1>,
     /// Governance-local read index of the beacon slots that live attempts await.
     ///
     /// It creates no consensus obligation: no pulse is demanded, vetoed or checked against it.
     /// TODO: rename and re-scope with the governance due-item iterator when timed-OVN is
     /// retired (`specs/parliament_private_ballot_design.md` 12.2 step 4).
     pub(crate) parliament_required_beacon_pulse_slots:
-        StorageTransaction<'block, (BeaconSessionId, u64), BTreeSet<GovernanceAttemptId>>,
+        WorldMap<'block, 'world, (BeaconSessionId, u64), BTreeSet<GovernanceAttemptId>>,
     /// Certified governance attempts keyed by their exact enactment height.
     pub(crate) parliament_certified_enactments:
-        StorageTransaction<'block, u64, BTreeSet<GovernanceAttemptId>>,
+        WorldMap<'block, 'world, u64, BTreeSet<GovernanceAttemptId>>,
     /// Exact attempt contributors grouped by TLE key session and opening deadline.
     pub(crate) parliament_tle_key_session_retention_deadlines:
-        StorageTransaction<'block, TleKeySessionId, ParliamentTleKeySessionRetentionIndexV1>,
+        WorldMap<'block, 'world, TleKeySessionId, ParliamentTleKeySessionRetentionIndexV1>,
     /// TLE key-session selection windows keyed by activation height.
     pub(crate) tle_key_session_selection_intervals:
-        StorageTransaction<'block, u64, (u64, TleKeySessionId)>,
+        WorldMap<'block, 'world, u64, (u64, TleKeySessionId)>,
     /// Finalized public-only adaptive TLE key sessions.
     pub(crate) tle_key_sessions:
-        StorageTransaction<'block, TleKeySessionId, TleKeySessionPublicStateV1>,
+        WorldMap<'block, 'world, TleKeySessionId, TleKeySessionPublicStateV1>,
     /// Frozen ordered validator roster bound to each finalized TLE key session.
-    pub(crate) tle_key_session_rosters: StorageTransaction<'block, TleKeySessionId, Vec<PeerId>>,
+    pub(crate) tle_key_session_rosters: WorldMap<'block, 'world, TleKeySessionId, Vec<PeerId>>,
     /// Versioned TLE key-session lifecycle metadata.
     pub(crate) tle_key_session_lifecycles:
-        StorageTransaction<'block, TleKeySessionId, TleKeySessionLifecycleV1>,
+        WorldMap<'block, 'world, TleKeySessionId, TleKeySessionLifecycleV1>,
     /// Singleton TLE key session eligible for new ballots.
-    pub(crate) tle_active_key_session: StorageTransaction<'block, u64, TleKeySessionId>,
+    pub(crate) tle_active_key_session: WorldMap<'block, 'world, u64, TleKeySessionId>,
     /// Single authoritative public timed-OVN lifecycle keyed by ballot attempt.
     pub(crate) timed_ovn_evidence:
-        StorageTransaction<'block, BallotAttemptId, TimedOvnLifecycleStateV1>,
+        WorldMap<'block, 'world, BallotAttemptId, TimedOvnLifecycleStateV1>,
     /// Immutable future elections and their preparation progress keyed by target epoch.
     pub(crate) validator_committee_transitions:
-        StorageTransaction<'block, u64, iroha_data_model::nexus::ValidatorCommitteeTransitionV1>,
+        WorldMap<'block, 'world, u64, iroha_data_model::nexus::ValidatorCommitteeTransitionV1>,
     pub(crate) global_beacon_dkg:
-        StorageTransaction<'block, [u8; 32], GlobalThresholdBeaconDkgSnapshotV1>,
+        WorldMap<'block, 'world, [u8; 32], GlobalThresholdBeaconDkgSnapshotV1>,
     pub(crate) global_beacon_key_sessions:
-        StorageTransaction<'block, [u8; 32], RetainedFinalizedGlobalThresholdBeaconSessionV1>,
-    pub(crate) global_beacon_active_session: StorageTransaction<'block, u64, [u8; 32]>,
+        WorldMap<'block, 'world, [u8; 32], RetainedFinalizedGlobalThresholdBeaconSessionV1>,
+    pub(crate) global_beacon_active_session: WorldMap<'block, 'world, u64, [u8; 32]>,
     pub(crate) global_beacon_latest_pulse:
-        StorageTransaction<'block, u64, GlobalThresholdBeaconPulseLinkV1>,
-    pub(crate) global_beacon_pulses: StorageTransaction<
+        WorldMap<'block, 'world, u64, GlobalThresholdBeaconPulseLinkV1>,
+    pub(crate) global_beacon_pulses: WorldMap<
         'block,
+        'world,
         [u8; 32],
         iroha_data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1,
     >,
     pub(crate) global_beacon_pulse_slots:
-        StorageTransaction<'block, (BeaconSessionId, u64), [u8; 32]>,
+        WorldMap<'block, 'world, (BeaconSessionId, u64), [u8; 32]>,
     /// Retained canonical merge-hint values in this transaction scope.
     pub(crate) merge_hint_roots: CellTransaction<'block, 'world, Vec<Hash>>,
     /// Retained canonical reduced merge-root value in this transaction scope.
@@ -8573,7 +8624,7 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) sccp_committee_current:
         CellTransaction<'block, 'world, u64, iroha_allocation::AllocationCharge>,
     /// Derived ordered index of ended generations awaiting destination clearance.
-    pub(crate) sccp_destination_pending_generations: StorageTransaction<'block, u64, ()>,
+    pub(crate) sccp_destination_pending_generations: WorldMap<'block, 'world, u64, ()>,
     /// Bounded liability clock of the executing block (§4.8 S0).
     pub(crate) sccp_liability_clock:
         CellTransaction<'block, 'world, u64, iroha_allocation::AllocationCharge>,
@@ -8601,42 +8652,46 @@ pub struct WorldTransaction<'block, 'world> {
         CellTransaction<'block, 'world, Option<u64>, iroha_allocation::AllocationCharge>,
     /// Leaf references by `(height, commitment_index)` (§4.5).
     pub(crate) sccp_block_leaves:
-        StorageTransaction<'block, (u64, u32), iroha_data_model::sccp::control::SccpLeafRefV1>,
+        WorldMap<'block, 'world, (u64, u32), iroha_data_model::sccp::control::SccpLeafRefV1>,
     /// Block commitment roots of SCCP-bearing heights (§4.5).
     pub(crate) sccp_block_commitments:
-        StorageTransaction<'block, u64, iroha_data_model::sccp::commitment::SccpBlockCommitmentV1>,
+        WorldMap<'block, 'world, u64, iroha_data_model::sccp::commitment::SccpBlockCommitmentV1>,
     /// History accumulator size and peaks (§3.5).
     pub(crate) sccp_history:
         CellTransaction<'block, 'world, iroha_data_model::sccp::commitment::SccpHistoryStateV1>,
     /// History leaves by index as `(height, leaf)` (§3.5).
-    pub(crate) sccp_history_leaves: StorageTransaction<'block, u64, (u64, [u8; 32])>,
+    pub(crate) sccp_history_leaves: WorldMap<'block, 'world, u64, (u64, [u8; 32])>,
     /// Outbound message records by message id (§4.4).
-    pub(crate) sccp_outbound_messages: StorageTransaction<
+    pub(crate) sccp_outbound_messages: WorldMap<
         'block,
+        'world,
         [u8; 32],
         iroha_data_model::sccp::outbound::SccpOutboundMessageRecordV1,
     >,
     /// Outbound message ids by `(network, revision, nonce)` (§4.4).
     pub(crate) sccp_outbound_by_nonce:
-        StorageTransaction<'block, (iroha_data_model::bridge::SccpNetworkV1, u32, u64), [u8; 32]>,
+        WorldMap<'block, 'world, (iroha_data_model::bridge::SccpNetworkV1, u32, u64), [u8; 32]>,
     /// Destination control records by `(network, revision, control_nonce)` (§4.14.6).
-    pub(crate) sccp_control_messages: StorageTransaction<
+    pub(crate) sccp_control_messages: WorldMap<
         'block,
+        'world,
         (iroha_data_model::bridge::SccpNetworkV1, u32, u64),
         iroha_data_model::sccp::control::SccpControlRecordV1,
     >,
     /// Current fast-pause parts, expiry and exact enacting cause (§4.14.7).
-    pub(crate) sccp_fast_pauses: StorageTransaction<
+    pub(crate) sccp_fast_pauses: WorldMap<
         'block,
+        'world,
         iroha_data_model::bridge::SccpNetworkV1,
         crate::smartcontracts::isi::sccp::pause_record::RetainedSccpFastPause,
     >,
     /// Parliament suspension deadline by external network (§4.14.7).
     pub(crate) sccp_fast_pause_suspended_until_ms:
-        StorageTransaction<'block, iroha_data_model::bridge::SccpNetworkV1, u64>,
+        WorldMap<'block, 'world, iroha_data_model::bridge::SccpNetworkV1, u64>,
     /// Independent primary and backup endorsement rounds (§4.14.7).
-    pub(crate) sccp_fast_pause_rounds: StorageTransaction<
+    pub(crate) sccp_fast_pause_rounds: WorldMap<
         'block,
+        'world,
         (
             iroha_data_model::bridge::SccpNetworkV1,
             iroha_data_model::sccp::fast_pause::SccpPanelRoleV1,
@@ -8650,26 +8705,24 @@ pub struct WorldTransaction<'block, 'world> {
         Option<crate::smartcontracts::isi::sccp::pause_record::RetainedSccpPausePanel>,
     >,
     /// Route registry by external network (§4.14.1).
-    pub(crate) sccp_routes: StorageTransaction<
+    pub(crate) sccp_routes: WorldMap<
         'block,
+        'world,
         iroha_data_model::bridge::SccpNetworkV1,
         iroha_data_model::sccp::registry::SccpRouteV1,
     >,
     /// Globally unique destination words to `(network, revision)`; never freed (§4.14.1).
     pub(crate) sccp_destination_words:
-        StorageTransaction<'block, [u8; 32], (iroha_data_model::bridge::SccpNetworkV1, u32)>,
+        WorldMap<'block, 'world, [u8; 32], (iroha_data_model::bridge::SccpNetworkV1, u32)>,
     /// Per-subject SCCP governance revision counters; absent means 0 (§4.14.3).
-    pub(crate) sccp_governance_revisions: StorageTransaction<
-        'block,
-        iroha_data_model::sccp::governance::SccpGovernanceSubjectV1,
-        u64,
-    >,
+    pub(crate) sccp_governance_revisions:
+        WorldMap<'block, 'world, iroha_data_model::sccp::governance::SccpGovernanceSubjectV1, u64>,
     /// Inbound message records by message id (§4.12).
     pub(crate) sccp_inbound_messages:
-        StorageTransaction<'block, [u8; 32], iroha_data_model::sccp::inbound::SccpInboundRecordV1>,
+        WorldMap<'block, 'world, [u8; 32], iroha_data_model::sccp::inbound::SccpInboundRecordV1>,
     /// Pending `(inbound, refund)` settlement counts per `(network, revision)` (§4.14.2).
     pub(crate) sccp_pending_counts:
-        StorageTransaction<'block, (iroha_data_model::bridge::SccpNetworkV1, u32), (u64, u64)>,
+        WorldMap<'block, 'world, (iroha_data_model::bridge::SccpNetworkV1, u32), (u64, u64)>,
     /// Authoritative fixed-size reconciliation accounting.
     pub(crate) sccp_reconciliations: StorageTransaction<
         'block,
@@ -8699,8 +8752,9 @@ pub struct WorldTransaction<'block, 'world> {
         sccp_reconciliation_store::Mode,
     >,
     /// Inbound light clients by source network (§4.13.1).
-    pub(crate) sccp_light_clients: StorageTransaction<
+    pub(crate) sccp_light_clients: WorldMap<
         'block,
+        'world,
         iroha_data_model::bridge::SccpNetworkV1,
         iroha_data_model::sccp::light_client::SccpLightClientV1,
     >,
@@ -8712,17 +8766,19 @@ pub struct WorldTransaction<'block, 'world> {
         LightClientSetMode,
     >,
     /// Finalized source checkpoints by `(network, source_height)` (§4.13.1).
-    pub(crate) sccp_light_client_checkpoints: StorageTransaction<
+    pub(crate) sccp_light_client_checkpoints: WorldMap<
         'block,
+        'world,
         (iroha_data_model::bridge::SccpNetworkV1, u64),
         iroha_data_model::sccp::light_client::SccpLcCheckpointV1,
     >,
     /// Lowest checkpoint height per `(network, stride bucket)`, kept permanently (§4.13.1).
     pub(crate) sccp_light_client_stride_index:
-        StorageTransaction<'block, (iroha_data_model::bridge::SccpNetworkV1, u64), u64>,
+        WorldMap<'block, 'world, (iroha_data_model::bridge::SccpNetworkV1, u64), u64>,
     /// Parliament-activated light-client profile versions by `(network, version)` (§4.13.2).
-    pub(crate) sccp_light_client_profiles: StorageTransaction<
+    pub(crate) sccp_light_client_profiles: WorldMap<
         'block,
+        'world,
         (iroha_data_model::bridge::SccpNetworkV1, u32),
         iroha_data_model::sccp::light_client::SccpLcProfileActivationV1,
     >,
@@ -8730,11 +8786,11 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) external_event_sink: &'block mut Vec<EventBox>,
     /// Transaction-local buffer of external events. Dropping a transaction drops its events.
     pub(crate) external_event_buf: Vec<EventBox>,
-    /// Lane catalog snapshot used when deriving AXT policy caches.
-    pub(crate) axt_lane_config: LaneConfig,
     /// Current slot snapshot used when deriving AXT policy caches.
     pub(crate) axt_current_slot: u64,
-    /// Dataspace-to-lane map used when deriving AXT policy caches.
+    /// Exact data space to lane projection used when deriving AXT policies.
+    /// This includes the active-height filter on a State transaction. Event
+    /// refreshes reuse these bindings without retaining the entire configuration.
     pub(crate) axt_lane_map: BTreeMap<DataSpaceId, LaneId>,
     /// Last authorization identity observed inside this transaction.
     axt_last_authorization_identities: BTreeMap<DataSpaceId, AxtAuthorizationId>,
@@ -8829,7 +8885,7 @@ impl Drop for GovernanceProposalsMutForTesting<'_, '_, '_> {
 }
 /// Insert one membership row only when absent, without cloning an index group.
 fn insert_index_member<K: MvKey, M: MvKey>(
-    index: &mut StorageTransaction<'_, (K, M), ()>,
+    index: &mut WorldMap<'_, '_, (K, M), ()>,
     key: &K,
     member: &M,
 ) -> bool {
@@ -8841,7 +8897,7 @@ fn insert_index_member<K: MvKey, M: MvKey>(
 }
 /// Remove one membership row only when present.
 fn remove_index_member<K: MvKey, M: MvKey>(
-    index: &mut StorageTransaction<'_, (K, M), ()>,
+    index: &mut WorldMap<'_, '_, (K, M), ()>,
     key: &K,
     member: &M,
 ) -> bool {
@@ -8852,7 +8908,7 @@ fn remove_index_member<K: MvKey, M: MvKey>(
     true
 }
 /// Increment the count after inserting a previously absent membership row.
-fn increment_index_count<K: MvKey>(counts: &mut StorageTransaction<'_, K, u64>, key: &K) {
+fn increment_index_count<K: MvKey>(counts: &mut WorldMap<'_, '_, K, u64>, key: &K) {
     let count = counts.get(key).copied().unwrap_or(0);
     counts.insert(
         key.clone(),
@@ -8860,7 +8916,7 @@ fn increment_index_count<K: MvKey>(counts: &mut StorageTransaction<'_, K, u64>, 
     );
 }
 /// Decrement the count after deleting an existing membership row.
-fn decrement_index_count<K: MvKey>(counts: &mut StorageTransaction<'_, K, u64>, key: &K) {
+fn decrement_index_count<K: MvKey>(counts: &mut WorldMap<'_, '_, K, u64>, key: &K) {
     let count = counts
         .get(key)
         .copied()
@@ -8958,21 +9014,21 @@ impl<'block> WorldTransaction<'block, '_> {
     pub fn musubi_domain_ownership_generations_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, DomainId, u64> {
-        &mut self.musubi_domain_ownership_generations
+        self.musubi_domain_ownership_generations.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Mutable Musubi archive-commitment storage.
     pub fn musubi_archives_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, ArchiveId, MusubiArchiveRecordV1> {
-        &mut self.musubi_archives
+        self.musubi_archives.journal_mut()
     }
     /// Provides mutable archive locations for finalized-publication tests.
     #[cfg(any(test, feature = "iroha-core-tests"))]
     pub fn musubi_archive_locations_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, MusubiArchiveLocationKeyV1, MusubiArchiveLocationV1> {
-        &mut self.musubi_archive_locations
+        self.musubi_archive_locations.journal_mut()
     }
     /// Provides mutable bundle attestations for finalized-publication tests.
     #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -8983,14 +9039,14 @@ impl<'block> WorldTransaction<'block, '_> {
         MusubiProviderBundleAttestationKeyV1,
         MusubiProviderBundleAttestationRecordV1,
     > {
-        &mut self.musubi_provider_bundle_attestations
+        self.musubi_provider_bundle_attestations.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Provides mutable access to durable smart-contract state for tests and API scaffolding.
     pub fn smart_contract_state_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, StatePath, Vec<u8>> {
-        &mut self.smart_contract_state
+        self.smart_contract_state.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Provides mutable access to contract manifests for tests that need to
@@ -9002,7 +9058,7 @@ impl<'block> WorldTransaction<'block, '_> {
         ContractArtifactId,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     > {
-        &mut self.contract_manifests
+        self.contract_manifests.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Install the minimal internally consistent active-address, materialized
@@ -9070,7 +9126,7 @@ impl<'block> WorldTransaction<'block, '_> {
         iroha_data_model::account::rekey::AccountAlias,
         iroha_data_model::account::AccountId,
     > {
-        &mut self.account_aliases
+        self.account_aliases.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Provides mutable access to reverse account-alias bindings for tests and API scaffolding.
@@ -9081,7 +9137,7 @@ impl<'block> WorldTransaction<'block, '_> {
         iroha_data_model::account::AccountId,
         BTreeSet<iroha_data_model::account::rekey::AccountAlias>,
     > {
-        &mut self.account_aliases_by_account
+        self.account_aliases_by_account.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Insert or replace an account rekey fixture while maintaining its reverse index.
@@ -9638,14 +9694,14 @@ impl<'block> WorldTransaction<'block, '_> {
         self.track_rwa_frozen(rwa_id, next_is_frozen);
     }
     fn track_escrow_index<K: MvKey>(
-        storage: &mut StorageTransaction<'block, (K, EscrowId), ()>,
+        storage: &mut WorldMap<'block, '_, (K, EscrowId), ()>,
         key: &K,
         escrow_id: EscrowId,
     ) {
         insert_index_member(storage, key, &escrow_id);
     }
     fn untrack_escrow_index<K: MvKey>(
-        storage: &mut StorageTransaction<'block, (K, EscrowId), ()>,
+        storage: &mut WorldMap<'block, '_, (K, EscrowId), ()>,
         key: &K,
         escrow_id: &EscrowId,
     ) {
@@ -9845,14 +9901,14 @@ impl<'block> WorldTransaction<'block, '_> {
         Ok(previous)
     }
     fn track_repo_agreement_index(
-        storage: &mut StorageTransaction<'block, (AccountId, RepoAgreementId), ()>,
+        storage: &mut WorldMap<'block, '_, (AccountId, RepoAgreementId), ()>,
         account_id: &AccountId,
         agreement_id: &RepoAgreementId,
     ) {
         insert_index_member(storage, account_id, agreement_id);
     }
     fn untrack_repo_agreement_index(
-        storage: &mut StorageTransaction<'block, (AccountId, RepoAgreementId), ()>,
+        storage: &mut WorldMap<'block, '_, (AccountId, RepoAgreementId), ()>,
         account_id: &AccountId,
         agreement_id: &RepoAgreementId,
     ) {
@@ -13780,11 +13836,6 @@ pub struct State {
     stateless_validation_cache: parking_lot::Mutex<StatelessValidationCache>,
     /// Cache for IVM trigger program summaries and runtime templates.
     trigger_ivm_cache: parking_lot::Mutex<IvmCache>,
-    /// Isolated cache for Torii contract preparation, views, and simulations.
-    ///
-    /// Keeping public query traffic separate prevents an untrusted stream of
-    /// distinct contracts from evicting consensus-path trigger runtimes.
-    contract_query_ivm_cache: parking_lot::Mutex<IvmCache>,
     /// Bounded completed native prefixes that finite finality proof walks resume from.
     ///
     /// Process-local memory only; every use rechecks the pinned frame against the
@@ -14250,8 +14301,8 @@ pub struct StateBlockFields<'state> {
     pub(crate) genesis_staking_policy:
         Option<crate::block::genesis_staking_policy::GenesisStakingPolicy>,
     /// Exact signed fresh-child foundation retained only through its original genesis overlay.
-    pub(crate) genesis_child_runtime:
-        Option<crate::block::genesis_child_runtime::GenesisChildRuntime>,
+    pub(crate) genesis_runtime_foundation:
+        Option<crate::block::genesis_child_runtime::GenesisRuntimeFoundation>,
     /// First local storage refusal, sticky across every child rollback and error handler.
     local_storage_refusal: Option<StateStorageAdmissionError>,
     /// Immutable policy inputs captured with this scope's actual predecessor.
@@ -15666,8 +15717,8 @@ pub struct StateTransaction<'block, 'state> {
     genesis_staking_policy:
         Option<&'block crate::block::genesis_staking_policy::GenesisStakingPolicy>,
     /// Borrowed original signed child recipe; no live instruction can manufacture this owner.
-    pub(crate) genesis_child_runtime:
-        Option<&'block crate::block::genesis_child_runtime::GenesisChildRuntime>,
+    pub(crate) genesis_runtime_foundation:
+        Option<&'block crate::block::genesis_child_runtime::GenesisRuntimeFoundation>,
     /// Original signed genesis committee, borrowed from the pristine native schedule owner.
     pub(crate) native_genesis_context:
         Option<&'block iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1>,
@@ -15748,30 +15799,22 @@ pub struct StateTransaction<'block, 'state> {
     pub(crate) governance_due_applied: bool,
     #[cfg(feature = "zk-preverify")]
     pub(crate) zk_dedup: &'block mut crate::zk::DedupCache,
-    /// Pipeline execution preferences snapshot for this transaction.
-    pub pipeline: iroha_config::parameters::actual::Pipeline,
+    /// Transaction-local pipeline preferences. Changes never propagate to the block.
+    pub pipeline: TransactionConfig<'block, iroha_config::parameters::actual::Pipeline>,
     /// The exact block-owned immutable policy; rollback never acquires another source.
     static_policy: &'block StaticExecutionPolicy,
-    /// Nexus configuration snapshot for this transaction.
-    pub nexus: iroha_config::parameters::actual::Nexus,
+    /// Nexus configuration published only with a staged lane lifecycle transition.
+    pub nexus: TransactionConfig<'block, iroha_config::parameters::actual::Nexus>,
     /// Active lane incarnation commitments for this transaction overlay.
-    pub lane_incarnations: BTreeMap<LaneId, Hash>,
+    pub lane_incarnations: TransactionConfig<'block, BTreeMap<LaneId, Hash>>,
     /// Latest active or retired incarnation commitment for every lane id seen by this overlay.
-    lane_incarnation_lineage: BTreeMap<LaneId, LaneIncarnationLineage>,
+    lane_incarnation_lineage: TransactionConfig<'block, BTreeMap<LaneId, LaneIncarnationLineage>>,
     /// Global activation height for recreated lane incarnations.
-    pub lane_incarnation_activation_heights: BTreeMap<LaneId, u64>,
-    /// Parent block incarnation activation map updated on transaction apply.
-    block_lane_incarnation_activation_heights: &'block mut BTreeMap<LaneId, u64>,
-    /// Parent block Nexus snapshot updated only when this transaction is applied.
-    block_nexus: &'block mut iroha_config::parameters::actual::Nexus,
+    pub lane_incarnation_activation_heights: TransactionConfig<'block, BTreeMap<LaneId, u64>>,
     /// Parent block manifest snapshot published with accepted lifecycle geometry.
     block_lane_manifests: &'block mut LaneManifestRegistryHandle,
     /// Parent block privacy snapshot published with accepted lifecycle manifests.
     block_lane_privacy_registry: &'block mut LanePrivacyRegistry,
-    /// Parent block incarnation map updated only when this transaction is applied.
-    block_lane_incarnations: &'block mut BTreeMap<LaneId, Hash>,
-    /// Parent block incarnation lineage updated only when this transaction is applied.
-    block_lane_incarnation_lineage: &'block mut BTreeMap<LaneId, LaneIncarnationLineage>,
     /// Parent block lifecycle staging slot updated only when this transaction is applied.
     block_pending_lane_lifecycle: &'block mut Option<PendingAutoscaleLaneLifecycle>,
     /// Whether an earlier accepted transaction already staged a lifecycle transition.
@@ -15786,10 +15829,8 @@ pub struct StateTransaction<'block, 'state> {
     pub lane_compliance: Option<Arc<LaneComplianceEngine>>,
     /// Fraud monitoring configuration snapshot for this transaction.
     pub fraud_monitoring: iroha_config::parameters::actual::FraudMonitoring,
-    /// Zero-knowledge configuration snapshot for this transaction.
-    pub zk: iroha_config::parameters::actual::Zk,
-    /// Parent block ZK configuration snapshot updated when the transaction commits.
-    block_zk: &'block mut iroha_config::parameters::actual::Zk,
+    /// Zero-knowledge configuration published on transaction apply.
+    pub zk: TransactionConfig<'block, iroha_config::parameters::actual::Zk>,
     /// Settlement engine snapshot for this transaction.
     pub settlement_engine: crate::settlement::SettlementEngine,
     /// Display chain identifier snapshot exposed through the display sysvar.
@@ -15973,7 +16014,7 @@ pub struct StateTransaction<'block, 'state> {
     /// transactions that begin with the initial executor and upgrade it later.
     pub(crate) executor_fuel_remaining: u64,
     /// Immutable payment digest hints for this block.
-    prepared_transfer_digests: &'block crate::fastpq::PreparedTransferDigests,
+    pub(crate) prepared_transfer_digests: &'block crate::fastpq::PreparedTransferDigests,
     /// Block-level transfer transcript accumulator shared across transactions.
     fastpq_transcripts:
         &'block mut BTreeMap<Hash, Vec<iroha_data_model::fastpq::TransferTranscript>>,
@@ -16135,7 +16176,7 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     pub(crate) const fn is_trigger_execution_active(&self) -> bool {
         self.active_trigger_execution_depth != 0
     }
-    /// Hash of the executing block header, computed once when this transaction opened.
+    /// Hash of the executing block header, captured when this transaction opened.
     ///
     /// Equal to `self._curr_block.hash()`; recomputed only if the header was replaced.
     #[must_use]
@@ -19596,6 +19637,19 @@ mod custom_parameter_tests {
         let params = params_with_gas_limit(Some(Json::new(2_500_000_u64)));
         assert_eq!(gas_limit_from_parameters(&params), 2_500_000_u64);
     }
+    #[test]
+    fn gas_limit_reloads_the_selected_parameter_snapshot() {
+        let original = params_with_gas_limit(Some(Json::new(17_u64)));
+        let replacement = params_with_gas_limit(Some(Json::new(91_u64)));
+        assert_eq!(gas_limit_from_parameters(&original), 17);
+        assert_eq!(
+            gas_limit_from_parameters(&params_with_gas_limit(None)),
+            DEFAULT_GAS_LIMIT_PER_BLOCK
+        );
+        assert_eq!(gas_limit_from_parameters(&replacement), 91);
+        assert_eq!(gas_limit_from_parameters(&original), 17);
+    }
+
     #[test]
     fn zero_value_falls_back_to_default() {
         let params = params_with_gas_limit(Some(Json::new(0_u64)));
@@ -23541,16 +23595,24 @@ macro_rules! world_ro_accessors {
         );
     };
 }
+/// Borrow the current overlay row for balance, home and quantity checks.
+/// Display aliases live in a separate index and cannot affect these decisions.
+fn stored_asset_definition<'world>(
+    world: &'world (impl WorldReadOnly + ?Sized),
+    id: &AssetDefinitionId,
+) -> Result<&'world AssetDefinition, FindError> {
+    world
+        .asset_definitions()
+        .get(id)
+        .ok_or_else(|| FindError::AssetDefinition(id.clone()))
+}
+
 /// Read the stored numeric specification and supply together under the same World borrow.
-/// The public definition view additionally resolves the independently managed display alias.
 pub(crate) fn asset_quantity_fields<'world>(
     world: &'world (impl WorldReadOnly + ?Sized),
     id: &AssetDefinitionId,
 ) -> Result<(NumericSpec, &'world Quantity), FindError> {
-    let definition = world
-        .asset_definitions()
-        .get(id)
-        .ok_or_else(|| FindError::AssetDefinition(id.clone()))?;
+    let definition = stored_asset_definition(world, id)?;
     Ok((definition.spec(), definition.total_quantity()))
 }
 
@@ -24331,11 +24393,7 @@ pub trait WorldReadOnly {
     /// # Errors
     /// - Asset definition entry not found
     fn asset_definition(&self, asset_id: &AssetDefinitionId) -> Result<AssetDefinition, FindError> {
-        let mut definition = self
-            .asset_definitions()
-            .get(asset_id)
-            .ok_or_else(|| FindError::AssetDefinition(asset_id.clone()))
-            .cloned()?;
+        let mut definition = stored_asset_definition(self, asset_id)?.clone();
         definition.alias = self
             .asset_definition_alias_bindings()
             .get(asset_id)
@@ -24774,7 +24832,7 @@ impl<'world> WorldBlock<'world> {
         self.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             telemetry,
-            axt_lane_config,
+            None,
             axt_current_slot,
             axt_lane_map,
         )
@@ -24782,14 +24840,14 @@ impl<'world> WorldBlock<'world> {
     pub(crate) fn try_transaction_with_axt_lane_map(
         &mut self,
         #[cfg(feature = "telemetry")] telemetry: Option<&'world StateTelemetry>,
-        axt_lane_config: LaneConfig,
+        effective_catalog: Option<&DataSpaceCatalog>,
         axt_current_slot: u64,
         axt_lane_map: BTreeMap<DataSpaceId, LaneId>,
     ) -> Result<Box<WorldTransaction<'_, 'world>>, StateStorageAdmissionError> {
         Ok(build_world_transaction!(
             self,
             telemetry,
-            axt_lane_config,
+            effective_catalog,
             axt_current_slot,
             axt_lane_map
         ))
@@ -25010,14 +25068,14 @@ impl<'block> WorldTransaction<'block, '_> {
     pub fn provider_owners_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ProviderId, AccountId> {
-        &mut self.provider_owners
+        self.provider_owners.journal_mut()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Provides mutable access to provider-ingest completion authorities for tests.
     pub fn provider_ingest_completion_authorities_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ProviderId, ProviderIngestCompletionAuthorityV1> {
-        &mut self.provider_ingest_completion_authorities
+        self.provider_ingest_completion_authorities.journal_mut()
     }
 }
 
@@ -25056,6 +25114,8 @@ impl WorldTransaction<'_, '_> {
                 .parameters
                 .try_retain_authoring(|parameter| {
                     !is_consensus_owned_custom_parameter(parameter.id())
+                        && !(parameter.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                            && crate::runtime::lifecycle_activation::private_swap_founded(self))
                         && !(self.runtime_child_admin_state.get().is_some()
                             && parameter.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id())
                         && !crate::runtime::committed_policy::consensus_owned(
@@ -25334,6 +25394,8 @@ impl WorldTransaction<'_, '_> {
         let selection = self.runtime_selection.get();
         let owned = |id| {
             is_consensus_owned_custom_parameter(id)
+                || (id.name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                    && crate::runtime::lifecycle_activation::private_swap_founded(self))
                 || (self.runtime_child_admin_state.get().is_some()
                     && id == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id())
                 || crate::runtime::committed_policy::consensus_owned(selection, id)
@@ -25464,12 +25526,10 @@ impl WorldTransaction<'_, '_> {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn rebuild_axt_policies_from_space_directory(
         &mut self,
-        lane_config: &LaneConfig,
         current_slot: u64,
     ) -> Option<AxtPolicySnapshot> {
         use std::collections::btree_map::Entry;
         self.axt_current_slot = current_slot;
-        self.axt_lane_config = lane_config.clone();
         let durable_counters: BTreeMap<_, _> = self
             .axt_handle_counters
             .view()
@@ -25477,7 +25537,7 @@ impl WorldTransaction<'_, '_> {
             .map(|(dsid, record)| (*dsid, *record))
             .collect();
         let mut had_active_manifest = false;
-        let lane_for_dataspace = self.axt_lane_map.clone();
+        let lane_for_dataspace = &self.axt_lane_map;
         let active_lanes: BTreeSet<_> = lane_for_dataspace.values().copied().collect();
         if lane_for_dataspace.is_empty() {
             let stale: Vec<_> = self
@@ -25644,7 +25704,6 @@ impl WorldTransaction<'_, '_> {
         uaid: UniversalAccountId,
         dataspace: DataSpaceId,
         expired_epoch: u64,
-        lane_config: &LaneConfig,
         current_slot: u64,
     ) -> Result<SpaceDirectoryManifestExpired, Error> {
         let mut set = self
@@ -25664,7 +25723,7 @@ impl WorldTransaction<'_, '_> {
         set.upsert(record);
         self.space_directory_manifests.insert(uaid, set);
         self.rebuild_space_directory_bindings(uaid);
-        let _ = self.rebuild_axt_policies_from_space_directory(lane_config, current_slot);
+        let _ = self.rebuild_axt_policies_from_space_directory(current_slot);
         let payload = SpaceDirectoryManifestExpired {
             dataspace,
             uaid,
@@ -25681,7 +25740,6 @@ impl WorldTransaction<'_, '_> {
     pub(crate) fn expire_due_space_directory_manifests(
         &mut self,
         current_epoch: u64,
-        lane_config: &LaneConfig,
         current_slot: u64,
     ) -> usize {
         let mut due: Vec<(UniversalAccountId, DataSpaceId, u64)> = Vec::new();
@@ -25711,7 +25769,6 @@ impl WorldTransaction<'_, '_> {
                     uaid,
                     dataspace,
                     expired_epoch,
-                    lane_config,
                     current_slot,
                 ) {
                     Ok(payload) => {
@@ -25738,7 +25795,7 @@ impl WorldTransaction<'_, '_> {
             })
             .count();
         if expired > 0 {
-            let _ = self.rebuild_axt_policies_from_space_directory(lane_config, current_slot);
+            let _ = self.rebuild_axt_policies_from_space_directory(current_slot);
         }
         expired
     }
@@ -25749,18 +25806,14 @@ impl WorldTransaction<'_, '_> {
                     record.lifecycle.mark_activated(payload.activation_epoch);
                 });
                 self.rebuild_space_directory_bindings(payload.uaid);
-                let lane_config = self.axt_lane_config.clone();
-                let current_slot = self.axt_current_slot;
-                let _ = self.rebuild_axt_policies_from_space_directory(&lane_config, current_slot);
+                self.refresh_axt_policies_from_directory();
             }
             SpaceDirectoryEvent::ManifestExpired(payload) => {
                 self.update_space_directory_manifest(payload.uaid, payload.dataspace, |record| {
                     record.lifecycle.mark_expired(payload.expired_epoch);
                 });
                 self.rebuild_space_directory_bindings(payload.uaid);
-                let lane_config = self.axt_lane_config.clone();
-                let current_slot = self.axt_current_slot;
-                let _ = self.rebuild_axt_policies_from_space_directory(&lane_config, current_slot);
+                self.refresh_axt_policies_from_directory();
             }
             SpaceDirectoryEvent::ManifestRevoked(payload) => {
                 self.update_space_directory_manifest(payload.uaid, payload.dataspace, |record| {
@@ -25769,9 +25822,7 @@ impl WorldTransaction<'_, '_> {
                         .mark_revoked(payload.revoked_epoch, payload.reason.clone());
                 });
                 self.rebuild_space_directory_bindings(payload.uaid);
-                let lane_config = self.axt_lane_config.clone();
-                let current_slot = self.axt_current_slot;
-                let _ = self.rebuild_axt_policies_from_space_directory(&lane_config, current_slot);
+                self.refresh_axt_policies_from_directory();
             }
         }
     }
@@ -27218,7 +27269,6 @@ impl WorldTransaction<'_, '_> {
             #[cfg(feature = "telemetry")]
                 telemetry: _,
             internal_event_buf: _,
-            axt_lane_config: _,
             axt_current_slot: _,
             axt_lane_map: _,
             axt_last_authorization_identities: _,
@@ -27709,8 +27759,8 @@ impl WorldTransaction<'_, '_> {
         &self,
         definition_id: &AssetDefinitionId,
     ) -> Result<AssetBalanceScope, Error> {
-        let definition = self.asset_definition(definition_id).map_err(Error::from)?;
-        if let Some(home) = self.confined_asset_home(&definition)? {
+        let definition = stored_asset_definition(self, definition_id).map_err(Error::from)?;
+        if let Some(home) = self.confined_asset_home(definition)? {
             self.ensure_confined_asset_route(home)?;
             return Ok(AssetBalanceScope::Dataspace(home));
         }
@@ -27779,14 +27829,12 @@ impl WorldTransaction<'_, '_> {
         id: &AssetId,
         dataspace_hint: Option<DataSpaceId>,
     ) -> Result<AssetBalanceScope, Error> {
-        let definition = self
-            .asset_definition(id.definition())
-            .map_err(Error::from)?;
+        let definition = stored_asset_definition(self, id.definition()).map_err(Error::from)?;
         let requested_dataspace = match id.scope() {
             AssetBalanceScope::Dataspace(dataspace) => Some(*dataspace),
             AssetBalanceScope::Global => None,
         };
-        if let Some(home) = self.confined_asset_home(&definition)? {
+        if let Some(home) = self.confined_asset_home(definition)? {
             if requested_dataspace.is_some_and(|requested| requested != home)
                 || dataspace_hint.is_some_and(|hint| hint != home)
             {
@@ -28130,9 +28178,7 @@ impl WorldTransaction<'_, '_> {
     }
     /// Refresh cached AXT policies from Space Directory manifests and lane bindings.
     fn refresh_axt_policies_from_directory(&mut self) {
-        let lane_config = self.axt_lane_config.clone();
-        let current_slot = self.axt_current_slot;
-        let _ = self.rebuild_axt_policies_from_space_directory(&lane_config, current_slot);
+        let _ = self.rebuild_axt_policies_from_space_directory(self.axt_current_slot);
     }
 }
 #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -28166,31 +28212,31 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         iroha_data_model::runtime::lifecycle::ChangeSetId,
         iroha_data_model::runtime::lifecycle::ChangeSetRecordV1,
     > {
-        &mut self.runtime_change_sets
+        self.runtime_change_sets.journal_mut()
     }
     /// Provides mutable access to the pin-manifest registry for test scaffolding.
     pub fn pin_manifests_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ManifestDigest, PinManifestRecord> {
-        &mut self.pin_manifests
+        self.pin_manifests.journal_mut()
     }
     /// Provides mutable access to the alias-manifest registry during tests.
     pub fn manifest_aliases_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ManifestAliasId, ManifestAliasRecord> {
-        &mut self.manifest_aliases
+        self.manifest_aliases.journal_mut()
     }
     /// Provides mutable access to replication orders for deterministic test setup.
     pub fn replication_orders_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ReplicationOrderId, ReplicationOrderRecord> {
-        &mut self.replication_orders
+        self.replication_orders.journal_mut()
     }
     /// Provides mutable access to resolver directory records for deterministic tests.
     pub fn soradns_directory_records_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, DirectoryId, ResolverDirectoryRecordV1> {
-        &mut self.soradns_directory_records
+        self.soradns_directory_records.journal_mut()
     }
     /// Provides mutable access to the latest directory pointer for tests.
     pub fn soradns_directory_latest_mut_for_testing(
@@ -28202,11 +28248,11 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
     pub fn governance_referenda_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, String, GovernanceReferendumRecord> {
-        &mut self.governance_referenda
+        self.governance_referenda.journal_mut()
     }
     /// Test helper: get mutable access to elections storage for direct seeding.
     pub fn elections_mut(&mut self) -> &mut StorageTransaction<'block, String, ElectionState> {
-        &mut self.elections
+        self.elections.journal_mut()
     }
     /// Test helper: seed governance locks while retaining the exact expiry index.
     pub fn governance_locks_mut(&mut self) -> GovernanceLocksMutForTesting<'_, 'block, 'world> {
@@ -28216,7 +28262,7 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
     pub fn governance_slashes_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, String, GovernanceSlashLedger> {
-        &mut self.governance_slashes
+        self.governance_slashes.journal_mut()
     }
     /// Test helper: seed governance proposals while retaining the exact typed index.
     pub fn governance_proposals_mut(
@@ -28231,7 +28277,7 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
     pub fn sorafs_authority_proposals_mut(
         &mut self,
     ) -> &mut StorageTransaction<'block, [u8; 32], SorafsAuthorityProposalRecordV1> {
-        &mut self.sorafs_authority_proposals
+        self.sorafs_authority_proposals.journal_mut()
     }
     /// Test helper: get mutable access to stored proof records for direct seeding.
     pub fn proofs_mut_for_testing(
@@ -28241,31 +28287,31 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         iroha_data_model::proof::ProofId,
         iroha_data_model::proof::ProofRecord,
     > {
-        &mut self.proofs
+        self.proofs.journal_mut()
     }
     /// Test helper: get mutable access to public lane validators for direct seeding.
     pub fn public_lane_validators_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, (LaneId, AccountId), PublicLaneValidatorRecord> {
-        &mut self.public_lane_validators
+        self.public_lane_validators.journal_mut()
     }
     /// Test helper: get mutable access to public lane stake shares for direct seeding.
     pub fn public_lane_stake_shares_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, (LaneId, AccountId, AccountId), PublicLaneStakeShare> {
-        &mut self.public_lane_stake_shares
+        self.public_lane_stake_shares.journal_mut()
     }
     /// Test helper: get mutable access to stored proof tags for direct seeding.
     pub fn proof_tags_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, iroha_data_model::proof::ProofId, Vec<[u8; 4]>> {
-        &mut self.proof_tags
+        self.proof_tags.journal_mut()
     }
     /// Test helper: get mutable access to the tag → proof index for direct seeding.
     pub fn proofs_by_tag_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, ([u8; 4], iroha_data_model::proof::ProofId), ()> {
-        &mut self.proofs_by_tag
+        self.proofs_by_tag.journal_mut()
     }
     /// Test helper: get mutable access to verifying-key registry for seeding.
     pub fn verifying_keys_mut_for_testing(
@@ -28275,20 +28321,20 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         iroha_data_model::proof::VerifyingKeyId,
         iroha_data_model::proof::VerifyingKeyRecord,
     > {
-        &mut self.verifying_keys
+        self.verifying_keys.journal_mut()
     }
     /// Test helper: get mutable access to the verifying-key circuit index for seeding.
     pub fn verifying_keys_by_circuit_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, (String, u32), iroha_data_model::proof::VerifyingKeyId>
     {
-        &mut self.verifying_keys_by_circuit
+        self.verifying_keys_by_circuit.journal_mut()
     }
     /// Test helper: get mutable access to shielded asset state for direct seeding.
     pub fn zk_assets_mut_for_testing(
         &mut self,
     ) -> &mut StorageTransaction<'block, AssetDefinitionId, ZkAssetState> {
-        &mut self.zk_assets
+        self.zk_assets.journal_mut()
     }
 }
 /// Snapshot of consensus-key policy copied into runtime state.
@@ -30300,11 +30346,6 @@ impl State {
                     pipeline_cache_size, execution_budget.clone(),
                 ),
             )),
-            contract_query_ivm_cache: parking_lot::Mutex::new(IvmCache::with_prepared_contract_cache(
-                pipeline_cache_size, PreparedContractCache::with_execution_budget(
-                    pipeline_cache_size, execution_budget.clone(),
-                ),
-            )),
             finality_prefix_checkpoints:
                 crate::sumeragi::certified_chain::FinalityPrefixCheckpoints::new(),
             pipeline_ivm_prepared_cache: PublicationRwLock::try_new(
@@ -30657,17 +30698,14 @@ impl State {
                 .world
                 .try_block(&s.ivm_execution_budget())
                 .map_err(StateStorageAdmissionError::World)?;
-            #[cfg(feature = "telemetry")]
             let mut wtx = wblock.try_transaction_with_axt_lane_map(
+                #[cfg(feature = "telemetry")]
                 Some(&s.telemetry),
-                lane_config.clone(),
+                None,
                 0,
                 axt_lane_map,
             )?;
-            #[cfg(not(feature = "telemetry"))]
-            let mut wtx =
-                wblock.try_transaction_with_axt_lane_map(lane_config.clone(), 0, axt_lane_map)?;
-            let _ = wtx.rebuild_axt_policies_from_space_directory(&lane_config, 0);
+            let _ = wtx.rebuild_axt_policies_from_space_directory(0);
             wtx.apply();
             wblock.commit();
         }
@@ -31894,7 +31932,7 @@ impl State {
         let mut wtx = sb.world.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             Some(sb.telemetry),
-            sb.nexus.lane_config.clone(),
+            None,
             current_slot,
             axt_lane_map,
         )?;
@@ -31965,19 +32003,21 @@ impl State {
             program.lifecycle = FeeSponsorProgramLifecycle::Active;
             wtx.fee_sponsor_programs.insert(program_id, program);
         }
-        let _expired_manifests = wtx.expire_due_space_directory_manifests(
-            now_h.saturating_sub(1),
-            &sb.nexus.lane_config,
-            current_slot,
-        );
+        let _expired_manifests =
+            wtx.expire_due_space_directory_manifests(now_h.saturating_sub(1), current_slot);
         apply_confidential_transitions(&mut wtx, &transitions, sb.zk.registry_max_delta_per_block);
         // Governed runtime change sets take effect before ordinary execution of their height.
-        let committee: Vec<iroha_crypto::PublicKey> = sb
-            .commit_topology
-            .get()
-            .iter()
-            .map(|peer| peer.public_key().clone())
-            .collect();
+        let committee =
+            crate::runtime::change_set::activation_committee(&wtx, now_h).map_err(|error| {
+                match error {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                        StateBlockStartError::ExecutionDeferred(original)
+                    }
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => {
+                        StateBlockStartError::Policy(reason.to_string())
+                    }
+                }
+            })?;
         let now_ms = u64::try_from(sb._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX);
         crate::runtime::change_set::activate_due(&mut wtx, now_h, now_ms, &committee)?;
         // Containment leases end after the height's change sets apply, so a ratification that
@@ -32001,7 +32041,6 @@ impl State {
             sb.fastpq_quantity_candidate.apply(quantity_candidate);
             let fields = &mut *sb;
             let mut context = crate::runtime::migration::MigrationContext {
-                lane_config: &fields.nexus.lane_config,
                 current_slot,
                 lane_map: &axt_lane_map,
                 quantity_candidate: &mut fields.fastpq_quantity_candidate,
@@ -32025,7 +32064,7 @@ impl State {
             wtx = sb.world.try_transaction_with_axt_lane_map(
                 #[cfg(feature = "telemetry")]
                 Some(sb.telemetry),
-                sb.nexus.lane_config.clone(),
+                None,
                 current_slot,
                 axt_lane_map,
             )?;
@@ -32322,7 +32361,7 @@ impl State {
         let mut wtx = sb.world.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             Some(sb.telemetry),
-            sb.nexus.lane_config.clone(),
+            None,
             current_slot,
             axt_lane_map,
         )?;
@@ -32601,56 +32640,6 @@ impl State {
         world.dataspace_catalog = nexus.dataspace_catalog.clone();
         world
     }
-    /// Prepare a deployed contract in the isolated Torii query cache.
-    ///
-    /// A cache hit trusts the content address established by world-state
-    /// admission and therefore performs no artifact copy, hash, parse, or
-    /// instruction decode. A miss recomputes and verifies the complete
-    /// domain-separated artifact hash before publishing the prepared value.
-    ///
-    /// # Errors
-    /// Returns [`ivm::VMError`] if `bytecode` is malformed or does not match
-    /// `code_hash`.
-    pub fn prepare_contract_query_program(
-        &self,
-        code_hash: Hash,
-        bytecode: &[u8],
-    ) -> Result<ProgramSummary, ivm::VMError> {
-        self.contract_query_ivm_cache
-            .lock()
-            .summarize_program_with_hash(code_hash, bytecode)
-    }
-    /// Prepare a query contract against the same original World view that supplied its bytes.
-    ///
-    /// # Errors
-    /// Returns original artifact admission/resource failures without substituting another root.
-    pub fn prepare_contract_query_program_in_world(
-        &self,
-        world: &impl WorldReadOnly,
-        code_hash: Hash,
-        bytecode: &[u8],
-    ) -> Result<ProgramSummary, ivm::VMError> {
-        self.contract_query_ivm_cache
-            .lock()
-            .summarize_program_with_hash_in_world(world, code_hash, bytecode)
-    }
-    #[cfg(test)]
-    /// Return contract query summary and preparation counters.
-    #[must_use]
-    pub fn contract_query_ivm_cache_stats(&self) -> crate::smartcontracts::ivm::cache::CacheStats {
-        self.contract_query_ivm_cache.lock().stats()
-    }
-    #[cfg(test)]
-    /// Return prepared-artifact and owned-runtime counters for contract queries.
-    #[must_use]
-    pub fn contract_query_prepared_cache_stats(
-        &self,
-    ) -> crate::smartcontracts::ivm::cache::PreparedContractCacheStats {
-        self.contract_query_ivm_cache
-            .lock()
-            .prepared_contract_cache()
-            .stats()
-    }
     /// Create a point-in-time snapshot tuned for query/IVM execution.
     ///
     /// This avoids taking the transactions index view and other full-snapshot
@@ -32905,10 +32894,29 @@ impl State {
         Option<iroha_data_model::block::SharedSignedBlock>,
         crate::execution_attempt::ExecutionAttemptError<CanonicalHistoryError>,
     > {
+        self.block_by_height_in(height, &self.ivm_execution_budget)
+    }
+    /// Read a committed block, funding a cold Kura body from the caller's pool.
+    ///
+    /// A cache hit retains the original allocation. The committed hash journal
+    /// supplies the expected identity regardless of the caller or pool.
+    ///
+    /// # Errors
+    /// Returns the original local refusal or canonical history error if the
+    /// read fails or the body contradicts the committed height or hash.
+    #[track_caller]
+    pub fn block_by_height_in(
+        &self,
+        height: NonZeroUsize,
+        budget: &AllocationBudget,
+    ) -> core::result::Result<
+        Option<iroha_data_model::block::SharedSignedBlock>,
+        crate::execution_attempt::ExecutionAttemptError<CanonicalHistoryError>,
+    > {
         let Some(expected) = self.block_hashes.view().get(height.get() - 1).copied() else {
             return Ok(None);
         };
-        committed_block_from_kura(&self.kura, height, expected, &self.ivm_execution_budget())
+        committed_block_from_kura(&self.kura, height, expected, budget)
     }
     /// Load a committed block hash by height from Kura's durable index.
     ///
@@ -38529,15 +38537,21 @@ pub(crate) fn sumeragi_npos_parameters_from_parameters(
 /// Read the per-block gas limit from on-chain parameters, falling back to defaults on errors.
 pub(crate) fn gas_limit_from_parameters(params: &Parameters) -> u64 {
     use core::str::FromStr;
-    let name = match iroha_model_base::name::Name::from_str("ivm_gas_limit_per_block") {
-        Ok(name) => name,
+    // The literal and its NFC profile are fixed. The selected value can change
+    // between parameter snapshots, including across a replacement block.
+    static ID: LazyLock<Result<CustomParameterId, iroha_model_base::error::ParseError>> =
+        LazyLock::new(|| {
+            iroha_model_base::name::Name::from_str("ivm_gas_limit_per_block")
+                .map(CustomParameterId::new)
+        });
+    let id = match &*ID {
+        Ok(id) => id,
         Err(error) => {
             warn!(?error, "Failed to parse hardcoded gas limit parameter name");
             return DEFAULT_GAS_LIMIT_PER_BLOCK;
         }
     };
-    let id = CustomParameterId::new(name);
-    let Some(custom) = params.custom().get(&id) else {
+    let Some(custom) = params.custom().get(id) else {
         return DEFAULT_GAS_LIMIT_PER_BLOCK;
     };
     match custom.payload().try_into_any_norito::<u64>() {
@@ -40245,6 +40259,7 @@ pub fn compute_zk_consensus_policy_hash(
 }
 #[allow(clippy::too_many_arguments)]
 fn compute_execution_policy_digest_v1(
+    chain_id: &iroha_model_base::chain::ChainId,
     pipeline: &iroha_config::parameters::actual::Pipeline,
     oracle: &iroha_config::parameters::actual::Oracle,
     nexus: &iroha_config::parameters::actual::Nexus,
@@ -40269,6 +40284,7 @@ fn compute_execution_policy_digest_v1(
         )?;
     Ok(
         iroha_config::parameters::actual::execution_policy_digest_v1(
+            chain_id,
             pipeline,
             oracle,
             fraud_monitoring,
@@ -40334,6 +40350,7 @@ impl State {
         let settlement = self.settlement_snapshot();
         let parameters = self.world.parameters.view();
         compute_execution_policy_digest_v1(
+            &self.chain_id,
             &pipeline,
             &self.oracle,
             nexus,
@@ -40369,6 +40386,7 @@ impl StateBlock<'_> {
         );
 
         compute_execution_policy_digest_v1(
+            &self.chain_id,
             &self.pipeline,
             &self.oracle,
             &self.nexus,
@@ -40396,6 +40414,7 @@ impl StateBlock<'_> {
         iroha_config::parameters::actual::NexusConsensusPolicyDigestError,
     > {
         compute_execution_policy_digest_v1(
+            &self.chain_id,
             &self.pipeline,
             &self.oracle,
             &self.nexus,
@@ -41191,7 +41210,19 @@ impl<'state> StateBlock<'state> {
                     .sort_by(|left, right| left.key.cmp(&right.key));
                 // D7 is one mandatory original source write; retain exact physical
                 // backing before any witness/result owner can outlive this State.
-                let witness = state.retain_quantity_source_witness(witness)?;
+                // The immutable event buffer is independent of witness retention.
+                // Keep recorder access and every fallible ownership step on State.
+                let pool = state
+                    .execution_output_plan
+                    .as_ref()
+                    .and_then(|_| state.state_ref.pipeline_parallelism().pool());
+                let (witness, prepared_events) =
+                    output_publication::ExternalEventSeal::prepare_during(
+                        &state.world.external_event_buf,
+                        pool.as_deref(),
+                        || state.retain_quantity_source_witness(witness),
+                    );
+                let witness = witness?;
                 let entry_dsid_bytes: BTreeMap<Hash, [u8; 16]> = state
                     .fastpq_entry_dataspaces
                     .iter()
@@ -41219,7 +41250,7 @@ impl<'state> StateBlock<'state> {
                     entry_dataspaces: entry_dsid_bytes,
                     _source_inventory: Some(source_inventory),
                 });
-                state.bind_execution_output_witness(&witness)?;
+                state.bind_captured_execution_output_witness(&witness, prepared_events)?;
                 // Publish only after every fallible preparation and binding check.
                 state
                     .fields
@@ -41299,7 +41330,7 @@ impl<'state> StateBlock<'state> {
             if !witness.fastpq_batches.is_empty() {
                 return Err("ordinary captured witness contains prebuilt FASTPQ batches".into());
             }
-            inventory.verify_ordinary_witness_bundles(&witness.fastpq_transcripts)?;
+            witness.verify_transcripts_for(inventory)?;
             witness.verify_current(self)?;
         }
         Ok(())
@@ -41623,7 +41654,7 @@ impl<'state> StateBlock<'state> {
         let mut world = match fields.world.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             ingest_event_telemetry.then_some(fields.telemetry),
-            fields.nexus.lane_config.clone(),
+            Some(&fields.nexus.dataspace_catalog),
             axt_current_slot,
             axt_lane_map,
         ) {
@@ -41635,21 +41666,14 @@ impl<'state> StateBlock<'state> {
                 return Err(error);
             }
         };
-        world.dataspace_catalog = fields.nexus.dataspace_catalog.clone();
         world.retail_fee_now_ms =
             u64::try_from(fields._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX);
         world.retail_fee_height = fields._curr_block.height().get();
         let executor_fuel_remaining = world.parameters.get().executor().fuel.get();
-        let zk = fields.zk.clone();
         let privacy_budget_after_block = fields.privacy_budget_in_block;
         let sccp_verifier_work_after_block = fields.sccp_verifier_work_in_block;
-        let nexus = fields.nexus.clone();
         let lane_manifests = Arc::clone(&fields.lane_manifests);
         let lane_privacy_registry = fields.lane_privacy_registry.clone();
-        let lane_incarnations = fields.lane_incarnations.clone();
-        let lane_incarnation_lineage = fields.lane_incarnation_lineage.clone();
-        let lane_incarnation_activation_heights =
-            fields.lane_incarnation_activation_heights.clone();
         let lane_lifecycle_already_staged_in_block = fields.pending_autoscale_lifecycle.is_some();
         let axt_block_start_snapshot = Arc::clone(
             fields
@@ -41662,7 +41686,7 @@ impl<'state> StateBlock<'state> {
             c10_execution: None,
             genesis_crypto_policy: fields.genesis_crypto_policy.as_ref(),
             genesis_staking_policy: fields.genesis_staking_policy.as_ref(),
-            genesis_child_runtime: fields.genesis_child_runtime.as_ref(),
+            genesis_runtime_foundation: fields.genesis_runtime_foundation.as_ref(),
             native_epoch_boundary: fields.sumeragi_schedule.frozen_boundary(),
             native_genesis_context: fields.sumeragi_schedule.original_genesis_context(),
             local_storage_refusal: &mut fields.local_storage_refusal,
@@ -41694,23 +41718,21 @@ impl<'state> StateBlock<'state> {
             public_lane_staking_status_overlay:
                 crate::status::begin_public_lane_staking_status_overlay(),
             _curr_block: fields._curr_block,
-            curr_block_hash_cache: (fields._curr_block, fields._curr_block.hash()),
+            curr_block_hash_cache: (
+                fields._curr_block,
+                transaction_header_hash(&fields._curr_block),
+            ),
             governance_due_applied: fields.governance_due_applied,
             #[cfg(feature = "zk-preverify")]
             zk_dedup: &mut fields.zk_dedup,
-            pipeline: fields.pipeline.clone(),
+            pipeline: TransactionConfig::new(&mut fields.pipeline),
             static_policy: fields.runtime_policy.static_inputs(),
-            nexus,
-            lane_incarnations,
-            lane_incarnation_lineage,
-            lane_incarnation_activation_heights,
-            block_lane_incarnation_activation_heights: &mut fields
-                .lane_incarnation_activation_heights,
-            block_nexus: &mut fields.nexus,
+            nexus: TransactionConfig::new(&mut fields.nexus),
+            lane_incarnations: TransactionConfig::new(&mut fields.lane_incarnations),
+            lane_incarnation_lineage: TransactionConfig::new(&mut fields.lane_incarnation_lineage),
+            lane_incarnation_activation_heights: TransactionConfig::new(&mut fields.lane_incarnation_activation_heights),
             block_lane_manifests: &mut fields.lane_manifests,
             block_lane_privacy_registry: &mut fields.lane_privacy_registry,
-            block_lane_incarnations: &mut fields.lane_incarnations,
-            block_lane_incarnation_lineage: &mut fields.lane_incarnation_lineage,
             block_pending_lane_lifecycle: &mut fields.pending_autoscale_lifecycle,
             lane_lifecycle_already_staged_in_block,
             pending_lane_lifecycle: None,
@@ -41718,8 +41740,7 @@ impl<'state> StateBlock<'state> {
             lane_privacy_registry,
             lane_compliance: fields.lane_compliance.clone(),
             fraud_monitoring: fields.fraud_monitoring.clone(),
-            zk,
-            block_zk: &mut fields.zk,
+            zk: TransactionConfig::new(&mut fields.zk),
             settlement_engine: fields.settlement_engine.clone(),
             chain_id: fields.chain_id.clone(),
             network_id: fields.network_id,
@@ -42406,6 +42427,31 @@ impl<'state> StateBlock<'state> {
         TimeEvent { interval }
     }
 }
+
+/// Hash the complete proposal header once across sibling transactions.
+/// An execution thread retains just one immutable header and digest. A
+/// replacement or reorg must match every header field to reuse this result.
+fn transaction_header_hash(header: &BlockHeader) -> HashOf<BlockHeader> {
+    // Metering, depth and local codec refusals belong to the current attempt.
+    if !norito::core::unmetered_encode_root() {
+        return header.hash();
+    }
+    std::thread_local! {
+        static LAST: std::cell::RefCell<Option<(BlockHeader, HashOf<BlockHeader>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|recent| {
+        if let Some((previous, hash)) = recent.borrow().as_ref()
+            && previous == header
+        {
+            return *hash;
+        }
+        let hash = header.hash();
+        recent.replace(Some((*header, hash)));
+        hash
+    })
+}
+
 #[cfg(feature = "zk-preverify")]
 impl StateTransaction<'_, '_> {
     /// Pre-verify a proof under a simple budget using the per-block dedup cache.
@@ -44471,6 +44517,19 @@ impl StateTransaction<'_, '_> {
         .map(|_| ())
         .map_err(|_| PrivateSettlementGlobalStateErrorV1::Capability)
     }
+    // Finalize continues a registered bundle: its exact incarnation must still exist, but it
+    // need not admit new anchors. The lane step holds retirement while the bundle is registered.
+    fn ensure_private_settlement_route_present_v1(
+        &self,
+        route: iroha_data_model::nexus::PrivateSettlementRouteV1,
+    ) -> core::result::Result<(), PrivateSettlementGlobalStateErrorV1> {
+        crate::private_settlement::protocol::private_settlement_route_incarnation_v1(
+            self.world.sumeragi_lanes(),
+            route,
+        )
+        .map(|_| ())
+        .map_err(|_| PrivateSettlementGlobalStateErrorV1::Capability)
+    }
     /// Bootstrap one explicitly governed confidential settlement pool in this transaction.
     pub(crate) fn bootstrap_private_settlement_pool_v1(
         &mut self,
@@ -44519,11 +44578,12 @@ impl StateTransaction<'_, '_> {
         self.ensure_private_settlement_route_active_v1(replacement.route)?;
         let replacement_key =
             PrivateSettlementPoolKeyV1::new(replacement.route, replacement.pool_id)?;
+        // Any registered leg of the pool holds output rows in it; rotate only when none does.
         if self
             .world
             .private_settlement_staged_locks
             .range(
-                crate::private_settlement::global_state::pool_head_lock_range_v1(replacement_key),
+                crate::private_settlement::global_state::pool_output_lock_range_v1(replacement_key),
             )
             .next()
             .is_some()
@@ -44541,8 +44601,8 @@ impl StateTransaction<'_, '_> {
         let Some(plan) = plan else {
             return Ok(PrivateSettlementGlobalStateOutcomeV1::Idempotent);
         };
-        // A priced completion at this height releases its note-pool head lock; as after an
-        // ordinary receipt at this height, the pool's policy rotates only at a later height.
+        // A priced completion releases its output rows. As with an ordinary receipt,
+        // the pool's policy can rotate only at a later height.
         if crate::private_swap::planner::priced_completion_on_note_pool_at_v1(
             self.world
                 .priced_settlement_bundles
@@ -44664,7 +44724,7 @@ impl StateTransaction<'_, '_> {
             .validate_shape()
             .map_err(|_| PrivateSettlementGlobalStateErrorV1::Receipt)?;
         for (index, leg) in receipt.manifest.legs.iter().enumerate() {
-            self.ensure_private_settlement_route_active_v1(leg.route)?;
+            self.ensure_private_settlement_route_present_v1(leg.route)?;
             let authority = receipt
                 .authority_catalog
                 .authority_for_leg(&receipt.manifest, index)
@@ -44940,11 +45000,16 @@ impl StateTransaction<'_, '_> {
         );
         self.nexus.lane_catalog = lifecycle_update.updated_catalog.clone();
         self.nexus.lane_config = lifecycle_update.updated_lane_config.clone();
-        self.lane_incarnations = lifecycle_update.updated_lane_incarnations.clone();
-        self.lane_incarnation_lineage = lifecycle_update.updated_lane_incarnation_lineage.clone();
-        self.lane_incarnation_activation_heights = lifecycle_update
-            .updated_lane_incarnation_activation_heights
-            .clone();
+        self.lane_incarnations
+            .stage(Box::new(lifecycle_update.updated_lane_incarnations.clone()));
+        self.lane_incarnation_lineage.stage(Box::new(
+            lifecycle_update.updated_lane_incarnation_lineage.clone(),
+        ));
+        self.lane_incarnation_activation_heights.stage(Box::new(
+            lifecycle_update
+                .updated_lane_incarnation_activation_heights
+                .clone(),
+        ));
         self.pending_lane_lifecycle = Some(PendingAutoscaleLaneLifecycle {
             catalog_update: lifecycle_update,
             updated_lane_manifests,
@@ -45001,10 +45066,8 @@ impl StateTransaction<'_, '_> {
     pub fn refresh_axt_policies_from_directory(&mut self) -> Option<AxtPolicySnapshot> {
         let block_height = self.block_height();
         self.world.axt_lane_map = axt_active_lane_map_at_height(&self.nexus, block_height);
-        self.world.rebuild_axt_policies_from_space_directory(
-            &self.nexus.lane_config,
-            self.axt_current_slot(),
-        )
+        self.world
+            .rebuild_axt_policies_from_space_directory(self.axt_current_slot())
     }
     /// Register a confidential proof verification, enforcing per-transaction and per-block quotas.
     ///
@@ -45872,16 +45935,11 @@ impl StateTransaction<'_, '_> {
             lane_incarnations,
             lane_incarnation_lineage,
             lane_incarnation_activation_heights,
-            block_nexus,
             block_lane_manifests,
             block_lane_privacy_registry,
-            block_lane_incarnations,
-            block_lane_incarnation_lineage,
-            block_lane_incarnation_activation_heights,
             block_pending_lane_lifecycle,
             pending_lane_lifecycle,
             zk,
-            block_zk,
             block_privacy_budget,
             privacy_budget_after_block,
             block_sccp_verifier_work,
@@ -45926,16 +45984,16 @@ impl StateTransaction<'_, '_> {
             ..
         } = self;
         if let Some(pending) = pending_lane_lifecycle {
-            *block_nexus = nexus.clone();
+            nexus.apply();
             *block_lane_manifests = Arc::clone(&pending.updated_lane_manifests);
             *block_lane_privacy_registry = pending.updated_lane_privacy.clone();
-            *block_lane_incarnations = lane_incarnations;
-            *block_lane_incarnation_lineage = lane_incarnation_lineage;
-            *block_lane_incarnation_activation_heights = lane_incarnation_activation_heights;
+            lane_incarnations.apply();
+            lane_incarnation_lineage.apply();
+            lane_incarnation_activation_heights.apply();
             *block_pending_lane_lifecycle = Some(pending);
         }
         canonical_runtime.apply();
-        *block_zk = zk;
+        zk.apply();
         *block_privacy_budget = privacy_budget_after_block;
         *block_sccp_verifier_work = sccp_verifier_work_after_block;
         if let Some(lane_id) = current_lane_id {

@@ -433,9 +433,9 @@ fn canonical_framing_restores_ambient_layout_and_clone_only_restores_the_meter()
     }
 }
 
-// Exact captured corpus sizes from the real canonical encoder and the unchanged
-// whole-entry meter (September 26). This is framing evidence, not release policy,
-// transfer validity, authorization, retained-obligation admission or host capacity.
+// AccountId commits to the controller. One key and a 16-member policy both
+// produce the same 50-byte identifier and 98-byte canonical account frame.
+// These are measured fixture sizes, independent of the policy ceilings.
 fn candidate_controller(members: usize, marker: u8) -> iroha_data_model::account::AccountId {
     use iroha_crypto::{Algorithm, PublicKey};
     use iroha_data_model::account::{
@@ -471,10 +471,9 @@ fn measured_candidate_source_frames_keep_exact_intrinsic_and_obligation_bounds()
     use iroha_primitives::bigint::BigInt;
     let mut maximum = [0xff; 64];
     maximum[63] = 0x7f;
-    for (members, count, account_bytes, input_bytes, statement_bytes) in [
-        (1, 16, 3_960, 670_864, 272_175),
-        (16, 1, 62_799, 159_609, 252_617),
-    ] {
+    for (members, count, account_bytes, input_bytes, statement_bytes) in
+        [(1, 16, 98, 547_248, 24_941), (16, 1, 98, 34_203, 1_796)]
+    {
         let from = candidate_controller(members, 17);
         let to = candidate_controller(members, 23);
         assert_eq!(
@@ -546,4 +545,56 @@ fn measured_candidate_source_frames_keep_exact_intrinsic_and_obligation_bounds()
             }
         }
     }
+}
+
+#[test]
+fn singleton_lengths_follow_total_signed_width_and_preserve_continuations() {
+    for width in 0..=9 {
+        let wide = Quantity::from(if width == 0 {
+            0_u128
+        } else {
+            1_u128 << (8 * width - 8)
+        });
+        for reverse in [false, true] {
+            let mut value = delta(0, reverse);
+            value.from_balance_before = wide.clone();
+            value.to_balance_after = Quantity::zero();
+            if reverse {
+                std::mem::swap(&mut value.from_balance_before, &mut value.to_balance_after);
+                value.amount = quantity(1, 28);
+                value.from_smt_witness.root_before = [255; 32];
+            }
+            let bundle = [
+                transcript(vec![value], 42),
+                transcript(vec![delta(0, !reverse)], 11),
+            ];
+            let mut sizer = SourceEntryFrameSizer::new(hash(), limits()).unwrap();
+            assert_eq!(sizer.append(&bundle[0]).unwrap(), reference(&bundle[..1]));
+            assert!(
+                first_occurrence_slot(&bundle[0].deltas)
+                    .unwrap()
+                    .get()
+                    .is_some()
+            );
+            assert_eq!(sizer.append(&bundle[1]).unwrap(), reference(&bundle));
+        }
+    }
+}
+
+#[test]
+fn metered_roots_paths_and_wide_quantities_cannot_use_singleton_lengths() {
+    let mut d = delta(0, false);
+    assert!(first_occurrence_slot(std::slice::from_ref(&d)).is_some());
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || assert!(first_occurrence_slot(std::slice::from_ref(&d)).is_none()),
+    );
+    d.from_smt_witness.path_bits.push(0);
+    assert!(first_occurrence_slot(std::slice::from_ref(&d)).is_none());
+    d.from_smt_witness.path_bits.clear();
+    d.to_smt_witness.siblings.push([1; 32]);
+    assert!(first_occurrence_slot(std::slice::from_ref(&d)).is_none());
+    d.to_smt_witness.siblings.clear();
+    d.amount = Quantity::from(1_u128 << 71);
+    assert!(first_occurrence_slot(&[d]).is_none());
 }

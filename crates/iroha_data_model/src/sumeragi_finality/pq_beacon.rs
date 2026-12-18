@@ -390,6 +390,38 @@ impl RoundV1 {
         Ok(digest(b"receipt", &[&self.deal_message(table)?, &[seat]]))
     }
 
+    /// Check one custody acknowledgement before counting a recipient.
+    ///
+    /// # Errors
+    /// Rejects a foreign seat, table, slot or signature.
+    pub fn verify_receipt(
+        &self,
+        table: &CommitmentV1,
+        receipt: &ReceiptV1,
+    ) -> Result<(), BeaconError> {
+        let challenge = self.receipt_challenge(table, receipt.seat)?;
+        self.verify_signature(receipt.seat, &challenge, &receipt.signature)
+    }
+
+    /// Check one independently available dealer package before proposal assembly.
+    ///
+    /// # Errors
+    /// Requires a signed table and exactly one ordered quorum of distinct recipients.
+    pub fn verify_deal(&self, deal: &DealV1) -> Result<(), BeaconError> {
+        if deal.receipts.len() != self.quorum()
+            || deal.receipts.windows(2).any(|p| p[0].seat >= p[1].seat)
+        {
+            return Err(BeaconError::Shape);
+        }
+        let challenge = self.deal_message(&deal.commitment)?;
+        self.verify_signature(deal.commitment.dealer, &challenge, &deal.signature)?;
+        for receipt in &deal.receipts {
+            let message = digest(b"receipt", &[&challenge, &[receipt.seat]]);
+            self.verify_signature(receipt.seat, &message, &receipt.signature)?;
+        }
+        Ok(())
+    }
+
     /// Recipient key possession must be authenticated independently of the envelope.
     ///
     /// # Errors
@@ -460,19 +492,11 @@ impl RoundV1 {
                 .deals
                 .windows(2)
                 .any(|p| p[0].commitment.dealer >= p[1].commitment.dealer)
-            || freeze.deals.iter().any(|d| {
-                d.receipts.len() != q || d.receipts.windows(2).any(|p| p[0].seat >= p[1].seat)
-            })
         {
             return Err(BeaconError::Shape);
         }
         for deal in &freeze.deals {
-            let challenge = self.deal_message(&deal.commitment)?;
-            self.verify_signature(deal.commitment.dealer, &challenge, &deal.signature)?;
-            for receipt in &deal.receipts {
-                let message = digest(b"receipt", &[&challenge, &[receipt.seat]]);
-                self.verify_signature(receipt.seat, &message, &receipt.signature)?;
-            }
+            self.verify_deal(deal)?;
         }
         Ok(freeze)
     }

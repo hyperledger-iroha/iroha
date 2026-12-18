@@ -476,7 +476,7 @@ fn failed_candidate_transaction_rolls_back_peer_key_and_stake() {
     let peer = PeerId::new(peer_key.public_key().clone());
     {
         let mut stx = block.transaction_for_callback_testing();
-        stx.nexus = nexus.clone();
+        *stx.nexus = nexus.clone();
         let lane = LaneId::new(42);
         let candidate = signed_candidate(&stx, &validator, &peer_key, 1_000, lane);
         crate::executor::Executor::Initial
@@ -513,7 +513,7 @@ fn failed_candidate_transaction_rolls_back_peer_key_and_stake() {
         // A rejected multi-instruction transaction drops its entire StateTransaction.
     }
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     assert!(!stx.world.peers.iter().any(|id| id == &peer));
     assert!(
         stx.world
@@ -807,7 +807,7 @@ fn global_candidate_without_authenticated_schedule_fails_before_any_write() {
         (validator, escrow, definition, nexus)
     };
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus.clone();
+    *stx.nexus = nexus.clone();
     let peer_key = checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let mut candidate = signed_candidate(&stx, &validator, &peer_key, 1000, LaneId::new(42));
     candidate.registration.lane_id = LaneId::SINGLE;
@@ -830,7 +830,7 @@ fn global_candidate_without_authenticated_schedule_fails_before_any_write() {
     // Reject the actual transaction, then inspect the independent next overlay.
     drop(stx);
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     assert!(
         !stx.world
             .peers
@@ -1026,7 +1026,7 @@ fn participant_exit_and_unbonds_keep_reserved_custody_until_liability_ends() {
         .clone();
     stx.apply();
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus.clone();
+    *stx.nexus = nexus.clone();
     let error = BondPublicLaneStake {
         monetary_plan: fixture_bond_plan(
             &stx,
@@ -1050,7 +1050,7 @@ fn participant_exit_and_unbonds_keep_reserved_custody_until_liability_ends() {
     // Drop the rejected transaction; all existing withdrawal liabilities survive.
     drop(stx);
     let mut stx = block.transaction_for_callback_testing();
-    stx.nexus = nexus;
+    *stx.nexus = nexus;
     assert_eq!(
         stx.world.assets.get(&delegator_asset).unwrap().as_ref(),
         &delegator_before

@@ -45,6 +45,28 @@ const DIAGNOSTIC: Schedule = Schedule {
     ..QUALIFICATION
 };
 
+#[derive(Clone, Copy)]
+struct TransferProfile {
+    inputs: NonZeroU32,
+    cadence_ms: u64,
+}
+
+const SHORT: TransferProfile = TransferProfile {
+    inputs: BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+    cadence_ms: BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS,
+};
+const ONE_SECOND: TransferProfile = TransferProfile {
+    inputs: BlockParameters::TRANSFER_ONE_SECOND_INPUTS,
+    cadence_ms: BlockParameters::TRANSFER_ONE_SECOND_CADENCE_MS,
+};
+
+// The one-second diagnostic has exactly 20,000 slots/s. Keep the same target,
+// latency bound and measurement windows without scheduling a growing backlog.
+const ONE_SECOND_LOAD: Schedule = Schedule {
+    offer_tps: QUALIFICATION.target_tps,
+    ..QUALIFICATION
+};
+
 #[derive(Debug, Clone, Copy)]
 enum Recipients {
     DisjointPairs,
@@ -136,8 +158,18 @@ fn funding_admission(pairs: usize) -> AccountAdmissionPolicy {
     }
 }
 
-fn committed_admission(client: &iroha::blocking::Client) -> Result<AccountAdmissionPolicy> {
+fn committed_admission(
+    client: &iroha::blocking::Client,
+    profile: TransferProfile,
+) -> Result<AccountAdmissionPolicy> {
     let parameters = client.client().get_parameters()?;
+    ensure!(
+        parameters.sumeragi().block_cadence_ms().get() == profile.cadence_ms
+            && parameters.block()
+                == BlockParameters::throughput_benchmark(profile.inputs)
+                    .map_err(|err| eyre!(err))?,
+        "committed block capacity or cadence differs from the selected transfer profile"
+    );
     match parameters
         .custom()
         .get(&AccountAdmissionPolicy::parameter_id())
@@ -150,7 +182,11 @@ fn committed_admission(client: &iroha::blocking::Client) -> Result<AccountAdmiss
 
 // Keep all signed inputs and the output threshold fixed before the clock starts. Funding enough
 // for every scheduled debit avoids measuring insufficient funds on the shared-recipient workload.
-fn funded_network(pairs: usize, total: usize) -> Result<(NetworkBuilder, Vec<Pair>)> {
+fn funded_network(
+    pairs: usize,
+    total: usize,
+    profile: TransferProfile,
+) -> Result<(NetworkBuilder, Vec<Pair>)> {
     ensure!(
         pairs > 0 && total >= pairs,
         "each benchmark payer must receive funds"
@@ -172,11 +208,15 @@ fn funded_network(pairs: usize, total: usize) -> Result<(NetworkBuilder, Vec<Pai
             recipient_key: recipient,
         });
     }
-    let cadence_ms = BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS;
+    let TransferProfile { cadence_ms, inputs } = profile;
     let (gossip_period_ms, resend_ticks) =
-        iroha_config::parameters::defaults::network::benchmark_paid_transfer_gossip(cadence_ms);
+        iroha_config::parameters::defaults::network::benchmark_paid_transfer_gossip(
+            cadence_ms, inputs,
+        );
     let gossip_period_ms = i64::try_from(gossip_period_ms)?;
-    let reshuffle_ms = i64::try_from(cadence_ms)?;
+    let reshuffle_ms = i64::try_from(
+        iroha_config::parameters::defaults::network::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS,
+    )?;
     let storage_budget = transfer_storage_budget(total)?;
     let queue_capacity =
         i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_CAPACITY);
@@ -210,8 +250,7 @@ fn funded_network(pairs: usize, total: usize) -> Result<(NetworkBuilder, Vec<Pai
                     reshuffle_ms,
                 );
         });
-    let block = BlockParameters::throughput_benchmark(BlockParameters::TRANSFER_BENCHMARK_INPUTS)
-        .map_err(|err| eyre!(err))?;
+    let block = BlockParameters::throughput_benchmark(inputs).map_err(|err| eyre!(err))?;
     for parameter in block.parameters() {
         network = network.with_genesis_instruction(SetParameter::new(Parameter::Block(parameter)));
     }
@@ -509,8 +548,14 @@ fn observe(
     Ok(completions)
 }
 
-fn run(schedule: Schedule, pairs: usize, recipients: Recipients, phase_audit: bool) -> Result<()> {
-    let (mut network_builder, accounts) = funded_network(pairs, schedule.offers())?;
+fn run(
+    schedule: Schedule,
+    pairs: usize,
+    recipients: Recipients,
+    profile: TransferProfile,
+    phase_audit: bool,
+) -> Result<()> {
+    let (mut network_builder, accounts) = funded_network(pairs, schedule.offers(), profile)?;
     if phase_audit {
         network_builder = network_builder.with_config_layer(|layer| {
             layer.write(["logger", "format"], "json").write(
@@ -546,7 +591,7 @@ fn run(schedule: Schedule, pairs: usize, recipients: Recipients, phase_audit: bo
         let expected_admission = funding_admission(pairs);
         let default_admission = AccountAdmissionPolicy::default();
         ensure!(
-            committed_admission(&clients[0])? == expected_admission,
+            committed_admission(&clients[0], profile)? == expected_admission,
             "genesis did not install the expected account admission policy"
         );
         if expected_admission != default_admission {
@@ -595,7 +640,7 @@ fn run(schedule: Schedule, pairs: usize, recipients: Recipients, phase_audit: bo
         }
         for client in &clients {
             ensure!(
-                committed_admission(client)? == default_admission,
+                committed_admission(client, profile)? == default_admission,
                 "the measured workload requires ordinary account admission on every validator"
             );
         }
@@ -622,14 +667,16 @@ fn run(schedule: Schedule, pairs: usize, recipients: Recipients, phase_audit: bo
             manifest.update(Sha256::digest(payment.as_bytes()));
         }
         eprintln!(
-            "network={} workload={recipients:?} pairs={pairs} offer_tps={} warmup_s={} steady_windows={}x{}s unique_offers={} ordered_offer_sha256={}",
+            "network={} workload={recipients:?} pairs={pairs} offer_tps={} warmup_s={} steady_windows={}x{}s unique_offers={} ordered_offer_sha256={} max_inputs={} cadence_ms={}",
             network.network_id(),
             schedule.offer_tps,
             schedule.warmup_secs,
             schedule.windows,
             schedule.window_secs,
             expected.len(),
-            hex::encode(manifest.finalize())
+            hex::encode(manifest.finalize()),
+            profile.inputs,
+            profile.cadence_ms
         );
         runtime.block_on(connectivity::wait(&network, &http))?;
         let start = Instant::now() + Duration::from_millis(200);
@@ -799,15 +846,29 @@ fn transfer_storage_budget_covers_the_schedule_and_retains_the_smoke_floor() -> 
 
 #[test]
 fn qualified_funding_genesis_applies_every_payer_and_payee_mint() -> Result<()> {
+    check_funding_genesis(SHORT, QUALIFICATION, 10, 10)?;
+    check_funding_genesis(ONE_SECOND, ONE_SECOND_LOAD, 12, 9)
+}
+
+fn check_funding_genesis(
+    profile: TransferProfile,
+    schedule: Schedule,
+    poll_ms: i64,
+    resend_ticks: i64,
+) -> Result<()> {
     use std::collections::BTreeSet;
 
     use iroha_data_model::{isi::InstructionBox, transaction::Executable};
 
     assert_eq!(funding_admission(4), AccountAdmissionPolicy::default());
     let pairs = 128;
-    let offers = QUALIFICATION.offers();
-    let (network, accounts) = funded_network(pairs, offers)?;
+    let offers = schedule.offers();
+    let (network, accounts) = funded_network(pairs, offers, profile)?;
     let network = network.build();
+    assert_eq!(
+        network.block_cadence(),
+        Duration::from_millis(profile.cadence_ms)
+    );
     for peer in network.validators() {
         let configured = network
             .config_layers_for_peer(peer)
@@ -820,6 +881,18 @@ fn qualified_funding_genesis_applies_every_payer_and_payee_mint() -> Result<()> 
             })
             .last();
         assert_eq!(configured, Some(transfer_storage_budget(offers)?));
+        for (key, expected) in [
+            ("transaction_gossip_period_ms", poll_ms),
+            ("transaction_gossip_resend_ticks", resend_ticks),
+            ("transaction_gossip_public_target_reshuffle_ms", 100),
+            ("transaction_gossip_restricted_target_reshuffle_ms", 100),
+        ] {
+            let configured = network
+                .config_layers_for_peer(peer)
+                .filter_map(|layer| layer.get("network")?.get(key)?.as_integer())
+                .last();
+            assert_eq!(configured, Some(expected), "network.{key}");
+        }
         for (key, expected) in [
             ("capacity", 32_768),
             ("capacity_per_user", 32_768),
@@ -882,6 +955,7 @@ fn four_validator_transfer_throughput_smoke() -> Result<()> {
         },
         4,
         Recipients::DisjointPairs,
+        SHORT,
         false,
     )
 }
@@ -889,31 +963,49 @@ fn four_validator_transfer_throughput_smoke() -> Result<()> {
 #[test]
 #[ignore = "four validators at one percent of qualification load"]
 fn disjoint_pairs_diagnostic() -> Result<()> {
-    run(DIAGNOSTIC, 128, Recipients::DisjointPairs, true)
+    run(DIAGNOSTIC, 128, Recipients::DisjointPairs, SHORT, true)
 }
 
 #[test]
 #[ignore = "four validators at one percent of qualification load with a shared recipient"]
 fn shared_recipient_diagnostic() -> Result<()> {
-    run(DIAGNOSTIC, 128, Recipients::Shared, true)
+    run(DIAGNOSTIC, 128, Recipients::Shared, SHORT, true)
 }
 
 #[test]
 #[ignore = "sustained release qualification: 20,000 independently signed paid transfers per second"]
 fn disjoint_pairs_20000_committed_tps() -> Result<()> {
-    run(QUALIFICATION, 128, Recipients::DisjointPairs, false)
+    run(QUALIFICATION, 128, Recipients::DisjointPairs, SHORT, false)
 }
 
 #[test]
 #[ignore = "sustained release qualification with a shared destination balance"]
 fn shared_recipient_20000_committed_tps() -> Result<()> {
-    run(QUALIFICATION, 128, Recipients::Shared, false)
+    run(QUALIFICATION, 128, Recipients::Shared, SHORT, false)
 }
 
 #[test]
 #[ignore = "full-load shared-recipient phase diagnostic on four release validators"]
 fn shared_recipient_full_load_phase_diagnostic() -> Result<()> {
-    run(QUALIFICATION, 128, Recipients::Shared, true)
+    run(QUALIFICATION, 128, Recipients::Shared, SHORT, true)
+}
+
+#[test]
+#[ignore = "four-validator diagnostic at 20,000 paid transfers/s with one-second blocks"]
+fn disjoint_pairs_one_second_full_load_diagnostic() -> Result<()> {
+    run(
+        ONE_SECOND_LOAD,
+        128,
+        Recipients::DisjointPairs,
+        ONE_SECOND,
+        true,
+    )
+}
+
+#[test]
+#[ignore = "four-validator shared-recipient diagnostic at 20,000 transfers/s with one-second blocks"]
+fn shared_recipient_one_second_full_load_diagnostic() -> Result<()> {
+    run(ONE_SECOND_LOAD, 128, Recipients::Shared, ONE_SECOND, true)
 }
 
 #[test]

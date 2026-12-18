@@ -247,7 +247,10 @@ fn status_certificates_and_rate_limit() {
 
 #[test]
 fn status_from_a_member_behind_is_answered_and_sources_wants() {
-    let mut h = H::new(4, pick::set_a(0));
+    // A set-A member of `(2, 0)` that does not lead it: the proposal below is signed by that
+    // round's leader, and one signed with this node's key that it never made would be an
+    // uncovered own signature (SR46, §12.5).
+    let mut h = H::new(4, pick::at(2, 0, 1));
     h.auto_fetch = false;
     h.commit_heights(1);
     let peer = h.others(1, &[])[0];

@@ -765,11 +765,11 @@ fn sealed_commitment_checks_before_decode(
                 }
                 _ => TransactionSignatureError::UnsupportedMultisigAuthority,
             };
-            return Err(AcceptTransactionFail::TransactionLimit(
+            Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
                     reason: format!("sealed commitment carrier refuses its authority: {error}"),
                 },
-            ));
+            ))
         }
         Err(error @ iroha_data_model::account::SignerKeyError::MalformedKey) => {
             Err(malformed(&error))
@@ -1201,6 +1201,32 @@ impl<'a> PreSignatureChecked<'a> {
         self.prepared
             .map(|prepared| prepared.identities_of(self.tx))
     }
+    /// Bind a bare transfer receipt at step S. Only closed, repeatable instructions may
+    /// restart the ordinary encoder after a partial scratch write. In-place framing
+    /// backfills nested lengths and hashes the complete bare V1 envelope in one update,
+    /// including the signature, bundle and witness. Metered scopes retain the original
+    /// traversal and every miss leaves any refusal to the ordinary encoder.
+    fn staged_receipt_envelope(&self, scratch: &mut [u8]) -> Option<StatelessValidationCacheKey> {
+        if self.prepared.is_some() || !norito::core::unmetered_encode_root() {
+            return None;
+        }
+        let Executable::Instructions(instructions) = self.tx.instructions() else {
+            return None;
+        };
+        let [instruction] = instructions.as_ref() else {
+            return None;
+        };
+        let concrete = instruction.as_any();
+        if !concrete.is::<iroha_data_model::isi::TransferBox>()
+            && !concrete.is::<iroha_data_model::asset::instructions::TransferAsset>()
+        {
+            return None;
+        }
+        let len = norito::codec::encode_adaptive_into_scratch(self.tx, scratch).ok()??;
+        Some(StatelessValidationCacheKey(HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(&scratch[..len]),
+        )))
+    }
     /// The metadata nesting depths of the checked candidate, parsed into its own metadata on
     /// first use. `None` for a bare candidate.
     pub(crate) fn metadata_depths(
@@ -1318,16 +1344,6 @@ impl<'t> PreparedSigned<'t> {
         checked
             .covers(self.tx)
             .then(|| self.metadata.identities_of(self.tx))
-    }
-    /// The key and identities an earlier step derived after this candidate's checks, for a
-    /// speculative equation. Never decodes or derives.
-    pub(crate) fn derived_equation_inputs(
-        &self,
-    ) -> Option<(iroha_crypto::Ed25519ParsedPublicKey, PreparedIdentities)> {
-        self.metadata
-            .single_ed25519_key
-            .decoded_key()
-            .zip(self.metadata.derived_identities())
     }
     /// The identities if an earlier step derived them. Never derives.
     #[cfg(test)]
@@ -3565,16 +3581,19 @@ impl<'tx> AcceptedTransaction<'tx> {
             SignatureCheck::Verified(receipt) => {
                 // For bare Network input bind the envelope after L, W and A,
                 // preserving a local encoding refusal for the execution owner.
-                let envelope = match checked.identities() {
-                    Some(identities) => identities.stateless_cache_key,
-                    None => StatelessValidationCacheKey(HashOf::try_new(tx).map_err(|error| {
+                let envelope = if let Some(identities) = checked.identities() {
+                    identities.stateless_cache_key
+                } else if let Some(key) = checked.staged_receipt_envelope(&mut [0; 2048]) {
+                    key
+                } else {
+                    StatelessValidationCacheKey(HashOf::try_new(tx).map_err(|error| {
                         Self::signature_admission_failure(
                             tx,
                             &TransactionSignatureError::MessageUnencoded(EncodeRefusal::classify(
                                 &error,
                             )),
                         )
-                    })?),
+                    })?)
                 };
                 if receipt.envelope() == envelope {
                     return Ok(());
@@ -4859,12 +4878,13 @@ impl StateBlock<'_> {
     /// Physical policy uses the captured source capability independently of the native execution
     /// route. Only an authenticated genesis input may omit runtime fraud-assessment metadata.
     pub(crate) fn validate_stateful_admission(
-        tx: &SignedTransaction,
+        input: &crate::executor::ExecutionFeeInput<'_>,
         state_transaction: &mut StateTransaction<'_, '_>,
         routing_decision: crate::queue::RoutingDecision,
         policy_route: &CapturedNetworkPolicyRoute,
         genesis: Option<&crate::block::AuthenticatedGenesisTransaction>,
     ) -> Result<StatefulAdmission, TransactionRejectionReason> {
+        let tx = input.transaction();
         if let Some(genesis) = genesis {
             genesis
                 .validate(tx, state_transaction)
@@ -4968,10 +4988,23 @@ impl StateBlock<'_> {
         #[cfg(not(feature = "telemetry"))]
         let telemetry_handle: Option<&StateTelemetry> = None;
         if state_transaction.world.account(&authority).is_ok() {
+            let local_key;
+            let key = match state_transaction
+                .prepared_transfer_digests
+                .multisig_path(&authority)
+            {
+                Some(path) => path,
+                None => {
+                    local_key = crate::smartcontracts::isi::multisig::multisig_account_state_key(
+                        &authority,
+                    );
+                    local_key.as_ref()
+                }
+            };
             let has_multisig_state = state_transaction
                 .world
                 .smart_contract_state
-                .get(&crate::smartcontracts::isi::multisig::multisig_account_state_key(&authority))
+                .get(key)
                 .is_some();
             // The policy lives only in the controller record (`specs/account_id_commitment.md`
             // section 7.3); no metadata marks an account multisig.
@@ -5013,7 +5046,7 @@ impl StateBlock<'_> {
                 )
             },
         )?;
-        crate::executor::validate_transaction_fee_admission(state_transaction, tx)
+        crate::executor::validate_transaction_fee_admission(state_transaction, input)
             .map_err(TransactionRejectionReason::Validation)?;
         if let Err(error) =
             crate::validation_fee::enforce_validation_fee_admission(tx, state_transaction)
@@ -5183,6 +5216,7 @@ impl StateBlock<'_> {
                 ExecutionAttemptError::from(TransactionRejectionReason::Validation(error))
             })?;
         }
+        let signed = &crate::executor::ExecutionFeeInput::new(signed);
         let admission = Self::validate_stateful_admission(
             signed,
             state_transaction,
@@ -5190,13 +5224,14 @@ impl StateBlock<'_> {
             policy_route,
             genesis,
         )?;
+        let tx = signed.transaction();
         state_transaction.genesis_execution_scope =
-            policy_route.genesis_execution_scope(signed, state_transaction, genesis)?;
+            policy_route.genesis_execution_scope(tx, state_transaction, genesis)?;
         let authority = admission.authority.clone();
         let allow_unregistered_authority = admission.allow_unregistered_authority;
-        match signed.instructions() {
+        match tx.instructions() {
             Executable::ContractCall(call) => {
-                if crate::executor::transaction_gas_limit(signed).is_none() {
+                if crate::executor::transaction_gas_limit(tx).is_none() {
                     return Err(TransactionRejectionReason::Validation(
                         ValidationFail::NotPermitted(
                             "missing gas limit in fee payment intent".to_owned(),
@@ -5238,7 +5273,7 @@ impl StateBlock<'_> {
                 )?;
             }
             Executable::Ivm(bytes) => {
-                if crate::executor::transaction_gas_limit(signed).is_none() {
+                if crate::executor::transaction_gas_limit(tx).is_none() {
                     return Err(TransactionRejectionReason::Validation(
                         ValidationFail::NotPermitted(
                             "missing gas limit in fee payment intent".to_owned(),
@@ -5250,18 +5285,18 @@ impl StateBlock<'_> {
                     authority.clone(),
                     state_transaction,
                     bytes,
-                    Some(signed.metadata()),
+                    Some(tx.metadata()),
                     None,
                     ivm_cache,
                 )?;
             }
             _ => {}
         }
-        debug!(tx=%signed.hash_as_entrypoint(), "Validating transaction");
+        debug!(tx=%tx.hash_as_entrypoint(), "Validating transaction");
         Self::validate_transaction_with_runtime_executor(signed, state_transaction, ivm_cache)?;
         if let Some(original) = genesis {
             original
-                .schedule_keyed_state(signed, state_transaction)
+                .schedule_keyed_state(signed.transaction(), state_transaction)
                 .map_err(|error| error.map_rejection(reject_not_permitted))?;
         }
         let trigger_sequence = if allow_unregistered_authority {
@@ -5681,16 +5716,16 @@ impl StateBlock<'_> {
     ///
     /// Note: transaction instructions will be executed on the given `state_transaction`.
     fn validate_transaction_with_runtime_executor(
-        tx: &SignedTransaction,
+        input: &crate::executor::ExecutionFeeInput<'_>,
         state_transaction: &mut StateTransaction<'_, '_>,
         ivm_cache: &mut IvmCache,
     ) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
-        let authority = tx.authority().clone();
+        let authority = input.transaction().authority().clone();
         state_transaction
             .world
             .executor
             .clone()
-            .execute_transaction(state_transaction, &authority, tx, ivm_cache)
+            .execute_transaction_with_fee_input(state_transaction, &authority, input, ivm_cache)
             .map_err(|error| {
                 error.map_rejection(|error| {
                     if let ValidationFail::InternalError(msg) = &error {
@@ -8972,8 +9007,14 @@ pub mod tests {
         let policy_route = CapturedNetworkPolicyRoute::for_component(&accepted, &overlay, native)
             .expect("completed original physical policy capture");
         assert_not_permitted_contains(
-            StateBlock::validate_stateful_admission(&tx, &mut overlay, native, &policy_route, None)
-                .map(|_| ()),
+            StateBlock::validate_stateful_admission(
+                &crate::executor::ExecutionFeeInput::new(&tx),
+                &mut overlay,
+                native,
+                &policy_route,
+                None,
+            )
+            .map(|_| ()),
             "runtime upgrade hook prohibits runtime upgrade instructions",
         );
         assert_eq!(overlay.current_lane_id, Some(native.lane_id));
@@ -9008,8 +9049,14 @@ pub mod tests {
         let policy_route = CapturedNetworkPolicyRoute::for_component(&accepted, &overlay, native)
             .expect("completed original physical policy capture");
         assert_not_permitted_contains(
-            StateBlock::validate_stateful_admission(&tx, &mut overlay, native, &policy_route, None)
-                .map(|_| ()),
+            StateBlock::validate_stateful_admission(
+                &crate::executor::ExecutionFeeInput::new(&tx),
+                &mut overlay,
+                native,
+                &policy_route,
+                None,
+            )
+            .map(|_| ()),
             "physical policy dataspace differs from authenticated native source",
         );
         assert_eq!(overlay.current_lane_id, None);
@@ -9082,7 +9129,7 @@ pub mod tests {
         let result = if let Some(limits) = limits {
             norito::with_decode_limits_scope(limits, || {
                 StateBlock::validate_stateful_admission(
-                    tx,
+                    &crate::executor::ExecutionFeeInput::new(tx),
                     &mut overlay,
                     native,
                     &policy_route,
@@ -9091,8 +9138,14 @@ pub mod tests {
                 .map(|_| ())
             })
         } else {
-            StateBlock::validate_stateful_admission(tx, &mut overlay, native, &policy_route, None)
-                .map(|_| ())
+            StateBlock::validate_stateful_admission(
+                &crate::executor::ExecutionFeeInput::new(tx),
+                &mut overlay,
+                native,
+                &policy_route,
+                None,
+            )
+            .map(|_| ())
         };
         (result, overlay.is_execution_deferred())
     }
@@ -14518,6 +14571,115 @@ pub mod tests {
             ),
             other => panic!("expected TransactionLimit for excessive TTL, got {other:?}"),
         }
+    }
+    #[test]
+    fn bare_transfer_receipt_binds_the_full_envelope_and_respects_metering() {
+        let (authority, keypair) = gen_ed25519_account();
+        let (recipient, _) = gen_ed25519_account();
+        let definition = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
+        let network = test_network_id();
+        let builder = TransactionBuilder::new(
+            network,
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Transfer::asset_quantity(
+            AssetId::new(definition, authority),
+            1_u32,
+            recipient,
+        )]);
+        let valid = builder.clone().sign(keypair.private_key());
+        let now = valid.creation_time();
+        let limits = TransactionParameters::default();
+        let policy = transaction_fixture_policy();
+        let checked = AcceptedTransaction::pre_signature_checks(
+            Candidate::bare(&valid),
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            now,
+        )
+        .unwrap();
+        let receipt = VerifiedSignature::verify_for_test(&valid);
+        let bytes = norito::codec::encode_adaptive(&valid);
+        let mut scratch = [0; 2048];
+        assert_eq!(
+            checked.staged_receipt_envelope(&mut scratch),
+            Some(receipt.envelope())
+        );
+        assert_eq!(&scratch[..bytes.len()], bytes.as_slice());
+        assert_eq!(
+            checked.staged_receipt_envelope(&mut scratch[..bytes.len() - 1]),
+            None
+        );
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(bytes.len()), || {
+            assert_eq!(checked.staged_receipt_envelope(&mut scratch), None);
+        });
+        let verify = || {
+            AcceptedTransaction::verify_signature_for_check(
+                &checked,
+                SignatureCheck::Verified(receipt),
+            )
+        };
+        let refused = under_an_encode_allowance(0, verify).unwrap_err();
+        assert_eq!(
+            refused.into_execution_deferred().unwrap().reason(),
+            ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+        );
+
+        let mut changed = valid.clone();
+        changed.set_signature(TransactionSignature(checked_signature_of(
+            checked_random_tx_keypair().private_key(),
+            changed.payload(),
+        )));
+        assert_eq!(valid.hash(), changed.hash());
+        let watch = admission_work::Watch::new(valid.authority());
+        verify().unwrap();
+        assert_eq!(watch.work().signature_checks, 0);
+        let rejected = AcceptedTransaction::validate_with_now_and_signature_check(
+            Candidate::bare(&changed),
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            now,
+            SignatureCheck::Verified(receipt),
+        );
+        assert!(matches!(
+            rejected,
+            Err(AcceptTransactionFail::SignatureVerification(_))
+        ));
+        assert_eq!(watch.work().signature_checks, 1);
+        drop(watch);
+
+        // The fixed scratch size is not an admission limit. A matching receipt
+        // still skips signature work when its envelope requires streaming.
+        let mut metadata = Metadata::default();
+        metadata.insert("memo".parse().unwrap(), Json::new("x".repeat(3072)));
+        let large = builder.with_metadata(metadata).sign(keypair.private_key());
+        assert!(norito::codec::encode_adaptive(&large).len() > scratch.len());
+        let checked = AcceptedTransaction::pre_signature_checks(
+            Candidate::bare(&large),
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            large.creation_time(),
+        )
+        .unwrap();
+        assert_eq!(checked.staged_receipt_envelope(&mut scratch), None);
+        let receipt = VerifiedSignature::verify_for_test(&large);
+        let watch = admission_work::Watch::new(large.authority());
+        AcceptedTransaction::verify_signature_for_check(
+            &checked,
+            SignatureCheck::Verified(receipt),
+        )
+        .unwrap();
+        assert_eq!(watch.work().signature_checks, 0);
     }
     #[test]
     fn prepared_admission_rejects_a_receipt_for_another_signature() {

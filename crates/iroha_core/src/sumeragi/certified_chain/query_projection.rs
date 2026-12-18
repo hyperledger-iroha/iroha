@@ -115,7 +115,7 @@ mod tests {
         missing.control_witness = iroha_sumeragi::types::ControlWitness::empty();
         assert!(matches!(
             validate_frame_result(
-                original.block(),
+                &original.block().clone().into(),
                 original.height(),
                 Some(&missing),
                 original.certified_result(),

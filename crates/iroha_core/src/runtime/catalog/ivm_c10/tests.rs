@@ -36,6 +36,122 @@ fn draft(chain: &CertifiedTestChain) -> ChangeSetV1 {
 }
 
 #[test]
+fn dormant_host_is_carried_only_without_any_part_of_the_execution_family() {
+    let catalog = release_catalog().unwrap();
+    let host = ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1).definition_id();
+    let baseline_host = ResolvedIvmProfile::interface_default().definition_id();
+    let dormant = |mut root: RootSelectionV1| {
+        let index = root.active.binary_search(&baseline_host).unwrap();
+        root.active[index] = host;
+        root.active.sort_unstable();
+        root.check_closure(&catalog.definitions).unwrap();
+        root
+    };
+    let before = dormant(catalog.baseline.clone());
+    let after = dormant(catalog.lifecycle.clone());
+    assert_ne!(before, after);
+    assert!(!selected(&after));
+    validate_transition(&before, &after).unwrap();
+    assert!(validate_transition(&catalog.baseline, &after).is_err());
+    let addition = catalog
+        .additions
+        .iter()
+        .find(|a| a.module == additions::IVM_C10.module)
+        .unwrap();
+    assert_eq!(inherited_host(&before, catalog, addition), Some(host));
+    let reject = |partial: RootSelectionV1| {
+        assert!(validate_transition(&before, &partial).is_err());
+        assert!(validate_transition(&partial, &after).is_err());
+        assert_eq!(inherited_host(&partial, catalog, addition), None);
+    };
+    for id in addition.storage.values() {
+        let mut partial = after.clone();
+        partial.installed_storage.push(*id);
+        partial.installed_storage.sort_unstable();
+        reject(partial);
+    }
+    let event = catalog
+        .definitions
+        .iter()
+        .find_map(|(id, descriptor)| {
+            matches!(descriptor, DefinitionDescriptorV1::Event(event) if event.name == EVENT)
+                .then_some(*id)
+        })
+        .unwrap();
+    for id in
+        addition
+            .interfaces
+            .values()
+            .copied()
+            .chain([event, addition.implementation, baseline_host])
+    {
+        let mut partial = after.clone();
+        partial.active.push(id);
+        partial.active.sort_unstable();
+        if id == baseline_host {
+            assert!(validate_transition(&before, &partial).is_err());
+        } else {
+            reject(partial);
+        }
+    }
+    // A different owner of a C10 wire must not count as absence of the wire.
+    let mut partial = after.clone();
+    partial.bindings[0].wire_id = RegisterSmartContractCodeC10V1::WIRE_ID.into();
+    reject(partial);
+    let mut unknown = after.clone();
+    unknown.services_profile = host;
+    reject(unknown);
+    let mut restricted = after;
+    restricted.restrictions.push(RestrictionEntryV1 {
+        definition: host,
+        restriction: RestrictionKindV1::AdmissionClosed.at(7),
+    });
+    assert!(validate_transition(&before, &restricted).is_err());
+}
+
+#[test]
+fn complete_opening_from_dormant_host_activates_the_host_only_once() {
+    let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).unwrap();
+    let catalog = release_catalog().unwrap();
+    let host = ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1).definition_id();
+    let mut predecessor = catalog.baseline.clone();
+    predecessor.active.push(host);
+    predecessor.active.sort_unstable();
+    predecessor.check_closure(&catalog.definitions).unwrap();
+    let published = catalog
+        .baseline_definitions
+        .iter()
+        .copied()
+        .chain([host])
+        .map(|id| (id, catalog.definitions[&id].clone()))
+        .collect::<BTreeMap<_, _>>();
+    let change = catalog
+        .activation(
+            additions::IVM_C10.module,
+            &predecessor,
+            &published,
+            chain.network_id(),
+            chain.height() + 2,
+            [0x10; 32],
+        )
+        .unwrap();
+    assert!(
+        !change
+            .transitions
+            .contains(&SelectionTransitionV1::Activate(host))
+    );
+    let successor = change.apply(&predecessor, &published).unwrap().selection;
+    assert!(selected(&successor));
+    assert_eq!(successor.id().unwrap(), draft(&chain).successor);
+    validate_transition(&predecessor, &successor).unwrap();
+    let mut partial = successor;
+    partial
+        .bindings
+        .retain(|binding| binding.wire_id != RegisterSmartContractCodeC10V1::WIRE_ID);
+    assert!(validate_transition(&predecessor, &partial).is_err());
+}
+
+#[test]
 fn governed_c10_draft_activates_only_at_its_certified_boundary() {
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).unwrap();
     let catalog = release_catalog().unwrap();

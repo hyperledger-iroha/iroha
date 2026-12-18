@@ -1,4 +1,4 @@
-"""HTTP pipeline status absence contracts shared by SDK and CLI mock consumers."""
+"""HTTP pipeline receipt and status contracts shared by SDK and CLI mock consumers."""
 
 from __future__ import annotations
 
@@ -78,6 +78,21 @@ class MockPipelineTests(unittest.TestCase):
         parsed = urlparse(server.base_url)
         self.connection = HTTPConnection(parsed.hostname, parsed.port, timeout=5)
         self.addCleanup(self.connection.close)
+
+    def test_generated_receipts_use_marked_hash_literals_and_poll_by_hex(self) -> None:
+        for digit, checksum in [("1", "C50E"), ("3", "E54C")]:
+            hash_hex = "0" * 63 + digit
+            self.connection.request("POST", "/v1/pipeline/transactions", body=b"signed-transaction")
+            response = self.connection.getresponse()
+            self.assertEqual(response.status, 202)
+            payload = json.loads(response.read())["payload"]
+            self.assertEqual(payload["entrypoint_hash"], f"hash:{hash_hex}#{checksum}")
+            self.assertIsNone(payload["signed_transaction_hash"])
+
+            self.connection.request("GET", _status_path(hash_hex, "global"))
+            status = self.connection.getresponse()
+            self.assertEqual(status.status, 200)
+            self.assertEqual(json.loads(status.read())["hash"], hash_hex)
 
     def test_missing_status_returns_exact_scoped_json_absence(self) -> None:
         for hash_value in HASHES:

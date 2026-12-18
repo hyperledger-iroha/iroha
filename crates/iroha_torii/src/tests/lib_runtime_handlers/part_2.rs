@@ -1127,6 +1127,38 @@ async fn handler_policy_reports_required_token_even_when_configuration_is_unavai
 }
 #[tokio::test]
 #[cfg(feature = "app_api")]
+async fn kaigi_signal_history_requires_query_memory_before_loading_call_data() {
+    let app = mk_native_app_state_for_tests();
+    let held = app
+        .query_fanout_inflight
+        .try_acquire_parts([app.query_fanout_inflight.available_bytes()])
+        .unwrap();
+    let error = super::handler_kaigi_call_signals(
+        State(app.clone()),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+        AxPath("kaigi.universal:indexed".to_owned()),
+        AxQuery(routing::KaigiCallSignalsParams::default()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Query(ValidationFail::QueryFailed(
+            iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+        ))
+    ));
+    assert!(
+        app.state
+            .ivm_execution_budget()
+            .try_reserve_bytes(1)
+            .is_ok()
+    );
+    drop(held);
+}
+
+#[tokio::test]
+#[cfg(feature = "app_api")]
 async fn kaigi_signal_history_rate_bypass_still_requires_heavy_query_admission() {
     let mut app = mk_native_app_state_for_tests();
     {

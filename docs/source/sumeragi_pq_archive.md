@@ -101,22 +101,36 @@ canonical Norito tuple `(Vec<u8>, NetworkId, String, Vec<PublicKey>)` of
 the original signed genesis wire frame, network ID, exact chain label and
 execution keys in signed validator order. Before a handoff, provision
 `pq-finality/transitions.norito` as a canonical
-`BTreeMap<u64, Vec<PublicKey>>` from the incumbent epoch's final height to
-the next execution roster in native order. Keep the original pins and all
-historical transitions. Supply at most 64 explicit handoffs. Restart to
-load a new plan. An explicit plan takes precedence. For a signed PQ draw
-only, if there is no entry at B, the publisher can propose the current
-execution assignments again. It checks that every certified successor
-validator key remains in the exact same slot before signing. Even a
-permutation requires a new assignment. The vector remains explicit in
-the signed decision and wallet history.
+`BTreeMap<u64, Vec<(PublicKey, PublicKey)>>`. The height is the last
+incumbent height B. Each pair identifies one successor's native and
+execution keys in consensus order. Authenticate each pair independently.
+Keep the original pins and all historical approvals. The limit is 64 entries.
 
-On a signed PQ epoch, deliver the [public proposals](sumeragi_pq_beacon.md#native-execution-and-replay)
-to the node's private `pq-finality/beacon-inbox/` directory. Only the
+On a signed PQ epoch a running publisher reads the same owner-only file
+after verifying the B−1 pulse. If B changes any native seat it waits for
+the exact ordered assignment before reserving a vote. Append only the
+entry for that boundary using an atomic owner-only replacement. A running
+publisher rejects amendments, deletions and additional heights. Install
+the historical plan and the incoming assignment before starting a new
+operator. Keep its original evidence and signer record through restart.
+
+If the certificate retains every native seat in order, the publisher keeps
+the current execution keys. It ignores a conditional plan for a different
+roster, including after cancellation. An explicit execution-only rotation
+must name those same native identities in order. The full execution vector
+remains in the signed decision and wallet history. A mirror cannot approve
+a replacement. Allow at least three distinct replica directories for a
+four-seat turnover so retiring and incoming observers can recover quorum.
+
+On a signed PQ epoch the [beacon worker](sumeragi_pq_beacon.md#native-execution-and-replay)
+collects encrypted deliveries over native peer connections and writes
+verified public proposals to `pq-finality/beacon-inbox/`. Keep
+`pq-finality/beacon-custody/` private and back up its original keys and
+delivery records together under single-writer protection. Only the
 native receipt selects a frame for `pq-finality/beacon-committed/`.
 The execution voter reads the bound archive first, then its own committed
-copy, and verifies the frame again. These directories contain no private
-rows, dealer keys or signing credentials. Do not give remote senders
+copy, and verifies the frame again. The inbox and committed evidence
+directories contain no private rows, dealer keys or signing credentials. Do not give remote senders
 write access to either directory.
 
 Replicate each peer's public `vote-*.norito` files into one distinct local
@@ -200,8 +214,10 @@ validator roster against the original chain. Supply these to
 `pq-finality/`. This canonical Norito tuple contains the complete canonical
 H1 `SumeragiFinalityProof` bytes, network ID, chain string, H as a u64, result as 32
 bytes, ordered execution keys and ordered (native, witness) key pairs.
-Mixed enrollment and pin profiles fail closed. Later epoch transitions
-use `transitions.norito` with heights strictly above H.
+Mixed enrollment and pin profiles fail closed. The Taira migration uses
+a static `transitions.norito` of type `BTreeMap<u64, Vec<PublicKey>>`
+with execution keys at heights strictly above H. Live PQ assignments
+apply only to native Global deployments.
 
 Stage canonical proofs from 1 through H−1 in the private directory
 `pq-finality/taira-history/`, one decimal height per file, beginning with

@@ -105,6 +105,16 @@ class PrngTest(unittest.TestCase):
 
 
 class ReedSolomonTest(unittest.TestCase):
+    def test_packed_parity_matches_field_syndromes_at_all_lane_lengths(self) -> None:
+        for parity in (1, 11, 17, 22, 33, 254):
+            code = ReedSolomon(parity)
+            data = bytes((i * 37 + 123) % 256 for i in range(255 - parity))
+            word = code.encode(data)
+            self.assertEqual(word[:len(data)], data)
+            self.assertEqual(code.syndromes(word), [0] * parity)
+            self.assertEqual(code.encode(bytes(255 - parity)), bytes(255))
+
+
     def test_matches_the_qr_hello_world_check_vector(self) -> None:
         # QR Code version 1-M "HELLO WORLD": 16 data codewords, 10 EC codewords.
         data = bytes([32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236, 17, 236, 17])
@@ -365,7 +375,7 @@ class LaneTest(unittest.TestCase):
         self.assertEqual(D_WORD, 30)
         self.assertEqual((D_DATA, FIELD_DATA), (19, 83))
         self.assertEqual(SPARE_SECTOR_CELLS, 4)
-        self.assertEqual(ATOMS_PER_FRAME, 21)
+        self.assertEqual(ATOMS_PER_FRAME, 20)
         self.assertEqual(DECODE_ORDER, (Lane.D, Lane.F0, Lane.F1, Lane.F2, Lane.F3))
         self.assertEqual(tuple(Lane), DECODE_ORDER)
         for lane in Lane:

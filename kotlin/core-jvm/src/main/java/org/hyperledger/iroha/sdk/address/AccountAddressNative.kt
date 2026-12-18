@@ -2,14 +2,13 @@ package org.hyperledger.iroha.sdk.address
 
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 
-/** One mandatory cryptographic admission boundary for complete account controllers. */
+/** Native admission for commitment IDs and the keys used to construct them. */
 internal object AccountAddressNative {
-    private const val MAX_CANONICAL_ADDRESS_BYTES = 64 * 1024 * 1024
     const val MAX_PUBLIC_KEY_BYTES = 0xffff
 
     fun requireCanonicalSize(size: Int) {
-        if (size <= 0 || size > MAX_CANONICAL_ADDRESS_BYTES) {
-            throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "canonical address exceeds the 64 MiB JNI input bound")
+        if (size != AccountIdCommitment.ID_LENGTH) {
+            throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "canonical address must be exactly 50 bytes")
         }
     }
 

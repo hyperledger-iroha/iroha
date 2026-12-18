@@ -430,6 +430,18 @@ pub(super) fn validate_public_original(file: &File) -> io::Result<()> {
     snapshot(file, false, false).map(|_| ())
 }
 
+pub(super) fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Windows has no write barrier: every sync inside the commit is already durable.
+pub(super) fn durable_commit<T, E>(
+    work: impl FnOnce() -> Result<T, E>,
+    _flush_error: impl FnOnce(io::Error) -> E,
+) -> Result<T, E> {
+    work()
+}
+
 /// Windows publication syncs are write-through: an ordered sync is the durable `FlushFileBuffers`.
 pub(super) fn sync_file_ordered(file: &File) -> io::Result<()> {
     file.sync_all()
@@ -1648,6 +1660,7 @@ impl Directory {
     // The public removal bracket owns full entry and every-result exit custody.
     pub(super) fn remove_private_native(&self, name: &OsStr) -> io::Result<bool> {
         self.remove_file_native(name, true, None, LinkPolicy::Single)
+            .map(|removed| removed.is_some())
     }
 
     pub(super) fn remove_private_if_snapshot_native(
@@ -1656,14 +1669,16 @@ impl Directory {
         expected: &FileSnapshot,
     ) -> io::Result<bool> {
         self.remove_file_native(name, true, Some(expected), LinkPolicy::Single)
+            .map(|removed| removed.is_some())
     }
 
-    pub(super) fn remove_regular_native(&self, name: &OsStr) -> io::Result<bool> {
+    pub(super) fn remove_regular_native(&self, name: &OsStr) -> io::Result<Option<FileIdentity>> {
         self.remove_file_native(name, false, None, LinkPolicy::Single)
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {
         self.remove_file_native(name, false, None, LinkPolicy::Counted)
+            .map(|removed| removed.is_some())
     }
 
     fn remove_file_native(
@@ -1672,7 +1687,7 @@ impl Directory {
         private: bool,
         expected: Option<&FileSnapshot>,
         links: LinkPolicy,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<FileIdentity>> {
         let snapshot = |file: &File| {
             if private {
                 journal_snapshot(file)
@@ -1690,7 +1705,7 @@ impl Directory {
             false,
         ) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         let before = snapshot(&file)?;
@@ -1757,7 +1772,7 @@ impl Directory {
         }
         drop(file);
         sync_directory_metadata(&self.current().file)?;
-        Ok(true)
+        Ok(Some(before.0.id))
     }
 
     pub(super) fn reconcile_atomic_staging(

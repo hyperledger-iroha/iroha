@@ -26,8 +26,19 @@ MANIFEST = ROOT / "formal" / "lean" / "sumeragi_anchors.json"
 # and rules. The same handler can discharge obligations for several models.
 MODELS = {
     DRIVER_MODEL: wiring_anchors(),
+    "Sumeragi.BodyRetention": {
+        "crates/iroha_core/src/sumeragi/driver/custody.rs": (
+            "impl RecordLock {", "impl SignedViews {", "pub fn releasable(",
+            "pub fn new(custody: BodyCustody)", "pub fn store(", "pub fn retire_through(",
+            "pub fn record_routed(", "pub fn superseded(", "pub fn durable(",
+        ),
+        "crates/iroha_core/src/sumeragi/driver/mod.rs": ("fn release_bodies(",),
+        "machine/mod": ("pub fn keeps_body(",),
+    },
     "Sumeragi.KuraAppend": {
         "crates/iroha_core/src/block.rs": (
+            "pub struct ValidBlock {", "impl Clone for ValidBlock {",
+            "fn validate_with_profile<'state>(", "fn execute_and_record_canonical_outputs_in_context(",
             "impl AsRef<SignedBlock> for ValidBlock {", "impl From<ValidBlock> for SignedBlock {",
             "pub(crate) fn with_commit_certificate(", "pub fn commit_unchecked(",
             "pub(super) fn from_execution(block: ValidBlock,",
@@ -257,7 +268,8 @@ MODELS = {
     },
     "Sumeragi.AvailabilityEncoder": {
         "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
-            "fn new(payload:", "fn encode_into(", "fn encode_with_backend(", "fn encode_parity_rows(",
+            "fn new(payload:", "fn next_interleaved_chunk(", "fn encode_into(", "fn encode_with_backend(",
+            "fn encode_parity_rows(",
         ),
         "crates/iroha_primitives/src/erasure/rs16/compact/funded.rs": ("fn encode_funded(",),
         "crates/iroha_primitives/src/erasure/rs16.rs": ("fn prepare(", "fn interpolation_row("),
@@ -370,6 +382,7 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn receive(",),
     },
     "Sumeragi.AvailabilityBroadcast": {
+        "crates/iroha_primitives/src/erasure/rs16/compact.rs": ("fn new(payload:", "fn next_interleaved_chunk("),
         "crypto": ("fn verify_qc(",),
         "machine/proposal": ("fn put_body(", "fn try_prepare("),
         "machine/votes": ("fn record_vote(", "fn try_commit("),
@@ -459,13 +472,16 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
             "fn load(", "fn expand_from_view<", "fn own_input_covered(",
             "impl<'policy> Admissibility<'policy> {", "impl MergeWorkIdentity {",
-            "impl MergeIdentityIndex {", "impl Expansion<'_> {",
+            "impl MergeIdentityIndex {", "impl Expansion<'_> {", "impl MergeBudget {",
+            "fn apply(", "fn checks_before_identity(",
         ),
         "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
         "crates/iroha_data_model/src/sumeragi_lanes.rs": ("fn is_stale(",),
     },
     "Sumeragi.LaneLiveness": {
-        "crates/iroha_core/src/sumeragi/lanes/merge.rs": ("fn propose<", "fn block_capacity(", "fn load("),
+        "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
+            "fn propose<", "fn block_capacity(", "impl MergeBudget {", "fn load(",
+        ),
         "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
         "crates/iroha_data_model/src/sumeragi_lanes.rs": (
             "fn validate(&self) -> Result<(), SumeragiLanePolicyError>", "fn is_stale(",

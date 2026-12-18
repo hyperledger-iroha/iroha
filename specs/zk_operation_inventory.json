@@ -584,7 +584,7 @@
     },
     {
      "path": "crates/iroha_core/src/private_settlement/committee.rs",
-     "test": "stale_pool_head_and_wsv_replays_are_uniformly_rejected",
+     "test": "substituted_head_at_the_anchor_epoch_and_wsv_replays_are_uniformly_rejected",
      "covers": "Replay rejection with the same no-proof validator."
     },
     {
@@ -617,7 +617,7 @@
      "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs",
      "test": "verifier_refuses_proofs_of_forged_account_principals",
      "ignored": true,
-     "covers": "Release gate, verifier level. A test-only dishonest prover skips the native pre-check, commits to copy products that do not close and truncates the quotient to the admitted degree. It proves each of the six forged account traces under the unmasked (IPS1) and the masked (APZ1) quotient split, and the verifier refuses every proof at the out-of-domain composition check. Control: on the honest trace the same prover emits the honest proof byte for byte, and it verifies. The proofs use the private-note adapter with the account profile (the same AIR, fixed columns and copy schedule), not the settlement adapter's public input."
+     "covers": "Release gate, verifier level. A test-only dishonest prover skips the native pre-check, commits to copy products that do not close and truncates the quotient to the admitted degree. It proves each of the six forged account traces under the unmasked test control (REF1) and the masked IPS1 and APZ1 profiles, and the verifier refuses every proof at the out-of-domain composition check. Control: on the honest trace the same prover emits the honest proof byte for byte, and it verifies. The proofs use the private-note adapter with the account profile (the same AIR, fixed columns and copy schedule), not the settlement adapter's public input."
     }
    ],
    "test_evidence": "none",
@@ -3724,7 +3724,7 @@
     }
    ],
    "test_evidence": "default",
-   "note": "Registers a complete priced all-Prepare barrier: both Prepare certificates are verified under the committed lane committees, the swap-pool head is compared and held, and the eighteen resource locks are taken. The global ledger never sees the swap proof; it recomputes the APX1 public-input digest of the swap statement through the linked `Apx1PrivateSwapProofSystemV1` and refuses a barrier whose certified digest differs. A genuine APX1 proof registers through the signed carrier in `a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head`. The instruction belongs to the `iroha.private_swap.v1` addition, inactive until a governed change set activates it.",
+   "note": "Registers a complete priced all-Prepare barrier: both Prepare certificates are verified under the committed lane committees, the swap-pool head is compared and held, each leg's note-pool anchor and capacity are checked, and the sixteen resource locks are taken. The global ledger never sees the swap proof; it recomputes the APX1 public-input digest of the swap statement through the linked `Apx1PrivateSwapProofSystemV1` and refuses a barrier whose certified digest differs. A genuine APX1 proof registers through the signed carrier in `a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head`. The instruction belongs to the `iroha.private_swap.v1` addition, inactive until a governed change set activates it.",
    "kotodama": {"binding": "none"},
    "routes": [],
    "status": {
@@ -5692,7 +5692,7 @@
     "kind": "executable",
     "evidence": [
      {"path": "crates/iroha_data_model/src/transaction/executable.rs", "symbol": "IvmProved(IvmProved),"},
-     {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn verify_ivm_proved_execution<R>("}
+     {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn ivm_proved_execution_unavailable() -> OverlayBuildError {"}
     ]
    },
    "relation": "ivm.invocation",
@@ -5710,10 +5710,10 @@
     "verification": "refused",
     "state_effects": "unreachable",
     "delivery": "not_delivered",
-    "missing": "The complete invocation relation and its canonical instruction (M.2); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "The complete invocation relation and its canonical instruction (M.2), including the execution and authorization tests in M.2; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["M.2", "I.3"],
-   "note": "A separate executable variant, not an instruction. The plan replaces it with one canonical proved-invocation instruction."
+   "note": "A separate executable variant, not an instruction. The queue refuses it, and a block that carries one commits the fixed refusal after the binding checks; no replay path exists. The plan replaces it with one canonical proved-invocation instruction."
   },
   {
    "id": "fastpq.ordinary_effect_artifact",
@@ -9968,6 +9968,38 @@
     "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.auditor.capsule"}
    },
    {
+    "id": "private_settlement.auditor.retained_capsule",
+    "method": "POST",
+    "path": "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "atomic_settlement",
+    "does": "Read the retained audit capsule one availability share of a leg covers.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement.rs", "symbol": "pub async fn handler_retained_capsule("},
+    "sdk_literal": "/retained-capsule",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/private_settlement.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AtomicPrivateSettlementToriiClientV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/AtomicPrivateSettlementToriiClientV1.swift", "via": ["route_path"]}
+     ],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/atomicPrivateSettlement.js", "via": ["route_path"]}
+     ],
+     "python": [
+      {"path": "python/iroha_torii_client/private_settlement_client.py", "via": ["route_path"]}
+     ],
+     "csharp": []
+    },
+    "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.auditor.retained_capsule"}
+   },
+   {
     "id": "private_settlement.availability.share",
     "method": "POST",
     "path": "/v1/nexus/private-settlements/legs/availability-shares",
@@ -10146,6 +10178,38 @@
      "csharp": []
     },
     "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.committee.proof"}
+   },
+   {
+    "id": "private_settlement.committee.retained_proof",
+    "method": "POST",
+    "path": "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "atomic_settlement",
+    "does": "Read the retained proof material one availability share of a leg covers.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement.rs", "symbol": "pub async fn handler_retained_proof("},
+    "sdk_literal": "/retained-proof",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/private_settlement.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AtomicPrivateSettlementToriiClientV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/AtomicPrivateSettlementToriiClientV1.swift", "via": ["route_path"]}
+     ],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/atomicPrivateSettlement.js", "via": ["route_path"]}
+     ],
+     "python": [
+      {"path": "python/iroha_torii_client/private_settlement_client.py", "via": ["route_path"]}
+     ],
+     "csharp": []
+    },
+    "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.committee.retained_proof"}
    },
    {
     "id": "private_settlement.context",
@@ -10884,8 +10948,8 @@
     {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_commit_certificate_v1("},
     {"path": "crates/iroha_core_timed_ovn/src/evidence.rs", "symbol": "pub fn finalize_release("},
     {"path": "crates/iroha_parliament_ballot/src/board.rs", "symbol": "pub fn register("},
-    {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn verify_ivm_proved_execution<R>("},
-    {"path": "crates/iroha_core/src/executor.rs", "symbol": "let replay_result = crate::pipeline::overlay::verify_ivm_proved_execution("},
+    {"path": "crates/iroha_core/src/pipeline/overlay.rs", "symbol": "pub(crate) fn ivm_proved_execution_unavailable() -> OverlayBuildError {"},
+    {"path": "crates/iroha_core/src/executor.rs", "symbol": "crate::pipeline::overlay::ivm_proved_execution_unavailable(),"},
     {
      "path": "crates/iroha_core/src/executor/attachment_custody/pgc_bootstrap.rs",
      "symbol": "let verified = verify_bootstrap_encoded(&native, proof)?;"
@@ -11379,9 +11443,9 @@
     },
     {
      "id": "ivm_proved",
-     "needle": "verify_ivm_proved_execution",
-     "pattern": "\\bverify_ivm_proved_execution\\s*\\(",
-     "what": "Admission of the proved executable (always refused)."
+     "needle": "ivm_proved_execution_unavailable",
+     "pattern": "\\bivm_proved_execution_unavailable\\s*\\(",
+     "what": "The fixed refusal of the proved executable."
     },
     {
      "id": "pgc_bootstrap",
@@ -11491,7 +11555,7 @@
     {"token": "generic_backend_guardrails", "path": "crates/iroha_torii/src/zk_prover.rs", "count": 1, "route": "torii"},
     {"token": "host_envelope", "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "count": 2, "route": "ivm_syscalls"},
     {"token": "ivm_proved", "path": "crates/iroha_core/src/executor.rs", "count": 1, "route": "direct_protocol_instructions"},
-    {"token": "ivm_proved", "path": "crates/iroha_core/src/pipeline/overlay.rs", "count": 1, "route": "direct_protocol_instructions"},
+    {"token": "ivm_proved", "path": "crates/iroha_core/src/pipeline/overlay.rs", "count": 2, "route": "direct_protocol_instructions"},
     {"token": "kaigi", "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "count": 5, "route": "direct_protocol_instructions"},
     {"token": "kaigi", "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs", "count": 2, "route": "direct_protocol_instructions"},
     {
@@ -11524,10 +11588,10 @@
     },
     {
      "token": "ordinary_effects",
-     "path": "crates/iroha_core/src/fastpq/lane/durable.rs",
-     "count": 1,
+     "path": "crates/iroha_core/src/fastpq/lane.rs",
+     "count": 2,
      "route": "not_admission",
-     "note": "Restart recovery of the lane producer (`FastpqWitnessJob::recover_next`): the node re-verifies an artifact it persisted itself in Kura against freshly prepared expectations before advancing its cursor; it admits no external proof."
+     "note": "The lane's proof engine verifies on its own background workers; the second call is the trait's default for test engines. Its one production caller is restart recovery of the lane producer (`FastpqWitnessJob::recover_next`): the node re-verifies an artifact it persisted itself in Kura against freshly prepared expectations before advancing its cursor; it admits no external proof."
     },
     {
      "token": "parliament_registration",
@@ -13608,6 +13672,8 @@
      "private_settlement_phase_rejected_v1",
      "private_settlement_reserved_prepared_digest_v1",
      "private_settlement_resource_path_v1",
+     "private_settlement_retained_capsule_from_v1",
+     "private_settlement_retained_proof_from_v1",
      "private_settlement_test_network_state_evidence_v1",
      "promote_private_settlement_legs_v1",
      "recover_or_certify_private_settlement_commit_v1",
@@ -13707,7 +13773,13 @@
     "family": "rust",
     "path": "crates/iroha_cli/src/nexus.rs",
     "product": "atomic_settlement",
-    "symbols": ["private_settlement", "private_settlement_digest", "private_settlement_operator_key", "read_private_settlement_json"]
+    "symbols": [
+     "private_settlement",
+     "private_settlement_digest",
+     "private_settlement_operator_key",
+     "private_settlement_retained_leg",
+     "read_private_settlement_json"
+    ]
    },
    {
     "family": "rust",
@@ -14862,6 +14934,7 @@
      "normalizePrivacyExact12FixtureBundleInputV1",
      "normalizePrivacyExact12InputBytesV1",
      "preflightPrivacyExact12FixtureBundleInputV1",
+     "validatePrivacyExact12AuthorityWitnessV1",
      "validatePrivacyExact12FixtureRowBindingsCompactV1",
      "validatePrivacyExact12FixtureRowBindingsV1",
      "validatePrivacyExact12NestedFrameV1",
@@ -15675,6 +15748,7 @@
      "_private_settlement_native_verifier",
      "_private_settlement_public_request",
      "_private_settlement_request_headers",
+     "_private_settlement_retained_read",
      "_private_settlement_role_request",
      "_private_settlement_sponsor_mutation",
      "_private_settlement_sponsor_request",
@@ -15687,6 +15761,8 @@
      "private_settlement_committee_proof_v1",
      "private_settlement_leg_status_v1",
      "private_settlement_phase_certificates_v1",
+     "private_settlement_retained_capsule_v1",
+     "private_settlement_retained_proof_v1",
      "request_private_settlement_availability_share_v1",
      "request_private_settlement_commit_vote_v1",
      "request_private_settlement_prepare_vote_v1",

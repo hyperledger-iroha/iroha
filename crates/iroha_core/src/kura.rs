@@ -298,6 +298,8 @@ pub struct Kura {
     block_height_index: ResidentMutex<BlockHeightIndex>,
     /// Reverse lookup for committed transaction entrypoint hash to containing block heights.
     transaction_entrypoint_index: ResidentMutex<TransactionEntrypointIndex>,
+    /// Strict decoder inputs for recurring parent reads. This never authenticates a slot.
+    pub(crate) parent_frames: iroha_data_model::sumeragi_finality::ParentWireCache,
     /// Authenticated native identities of checkpoint heights for off-chain
     /// history reads; node-local and never consensus authority.
     history_checkpoints: history_checkpoints::HistoryCheckpoints,
@@ -473,6 +475,14 @@ impl Kura {
     pub(crate) fn transaction_history_budget(&self) -> iroha_allocation::AllocationBudget {
         self.transaction_history_budget.clone()
     }
+    /// Snapshot a resident candidate without loading or trusting it. The parent
+    /// reader still acquires the current frame independently and checks every byte.
+    pub(crate) fn resident_parent(
+        &self,
+        height: std::num::NonZeroUsize,
+    ) -> Option<iroha_data_model::block::SharedSignedBlock> {
+        self.block_data.lock().cached_body(height.get() - 1)
+    }
     /// Node-local checkpoints that let off-chain history reads start below the tip.
     pub(crate) fn history_checkpoints(&self) -> &history_checkpoints::HistoryCheckpoints {
         &self.history_checkpoints
@@ -567,33 +577,31 @@ impl Kura {
         // Validate the entire carrier before any membership is exposed, including
         // internal outputs, source joins and every retained Merkle cache node.
         index.inventories_by_height.entry(height).or_default();
+        let mut carrier_hash = None;
+        let unmetered = norito::core::unmetered_encode_root();
         for (input_index, entrypoint) in block.network_entrypoints().enumerate() {
             let input_index = u32::try_from(input_index).expect("validated Network index range");
             let (_, output) = block
                 .network_execution_output_at(input_index)
                 .expect("validated complete Network output join");
             let hash = entrypoint.hash();
-            let inserted = index
-                .inventories_by_height
-                .entry(height)
-                .or_default()
-                .entrypoint_hashes
-                .insert(hash);
-            index.nested_associations.inserted(inserted);
-            let inserted = index
-                .heights_by_entrypoint
-                .entry(hash)
-                .or_default()
-                .insert(height);
-            index.nested_associations.inserted(inserted);
-            if let Some(authority) = entrypoint.authority_opt() {
+            // Each per-height inventory is built from empty. Only the first
+            // occurrence needs to update the reverse height membership. Signal
+            // positions below remain per input, including repeated senders.
+            let inventory = index.inventories_by_height.entry(height).or_default();
+            if inventory.entrypoint_hashes.insert(hash) {
+                index.nested_associations.inserted(true);
                 let inserted = index
-                    .inventories_by_height
-                    .entry(height)
+                    .heights_by_entrypoint
+                    .entry(hash)
                     .or_default()
-                    .authorities
-                    .insert(authority.clone());
+                    .insert(height);
                 index.nested_associations.inserted(inserted);
+            }
+            if let Some(authority) = entrypoint.authority_opt()
+                && inventory.authorities.insert(authority.clone())
+            {
+                index.nested_associations.inserted(true);
                 let inserted = index
                     .heights_by_authority
                     .entry(authority.clone())
@@ -601,14 +609,10 @@ impl Kura {
                     .insert(height);
                 index.nested_associations.inserted(inserted);
             }
-            if let Some(timestamp_ms) = entrypoint.creation_time_ms() {
-                let inserted = index
-                    .inventories_by_height
-                    .entry(height)
-                    .or_default()
-                    .timestamps_ms
-                    .insert(timestamp_ms);
-                index.nested_associations.inserted(inserted);
+            if let Some(timestamp_ms) = entrypoint.creation_time_ms()
+                && inventory.timestamps_ms.insert(timestamp_ms)
+            {
+                index.nested_associations.inserted(true);
                 let inserted = index
                     .heights_by_timestamp_ms
                     .entry(timestamp_ms)
@@ -617,23 +621,26 @@ impl Kura {
                 index.nested_associations.inserted(inserted);
             }
             let status = output.result().is_ok();
-            let inserted = index
-                .inventories_by_height
-                .entry(height)
-                .or_default()
-                .result_statuses
-                .insert(status);
-            index.nested_associations.inserted(inserted);
-            let inserted = index
-                .heights_by_result_status
-                .entry(status)
-                .or_default()
-                .insert(height);
-            index.nested_associations.inserted(inserted);
+            if inventory.result_statuses.insert(status) {
+                index.nested_associations.inserted(true);
+                let inserted = index
+                    .heights_by_result_status
+                    .entry(status)
+                    .or_default()
+                    .insert(height);
+                index.nested_associations.inserted(inserted);
+            }
+            // Only the immutable carrier is common to all positions. A codec
+            // scope still observes the header traversal for every input.
+            let block_hash = if unmetered {
+                *carrier_hash.get_or_insert_with(|| block.hash())
+            } else {
+                block.hash()
+            };
             if !Self::insert_kaigi_signal_candidate(
                 index,
                 height,
-                block.hash(),
+                block_hash,
                 input_index,
                 entrypoint,
                 output.result(),
@@ -662,10 +669,9 @@ impl Kura {
                 return None;
             }
         };
-        let key = "kaigi_signal".parse::<Name>().ok()?;
         let signal = transaction
             .metadata()
-            .get(&key)?
+            .get("kaigi_signal")?
             .try_into_any_norito::<JsonValue>()
             .ok()?;
         let object = signal.as_object()?;
@@ -1571,6 +1577,7 @@ impl Kura {
                 transaction_entrypoint_index,
                 &resource_inventory,
             ),
+            parent_frames: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::new(
                 config.history_checkpoint_cache_capacity.get(),
             ),
@@ -1803,6 +1810,7 @@ impl Kura {
                 TransactionEntrypointIndex::complete_empty(),
                 &resource_inventory,
             ),
+            parent_frames: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::default(),
             retained_attestation: crate::sumeragi::finality::RetainedAttestation::default(),
             block_notify_tx,
@@ -6675,6 +6683,7 @@ impl Kura {
         path: &Path,
         expected_bytes: &[u8],
         max_bytes: usize,
+        readback: &mut Vec<u8>,
         kind: &str,
     ) -> Result<(std::fs::File, StableSidecarMetadata)> {
         let directory = path.parent().ok_or_else(|| {
@@ -6704,10 +6713,32 @@ impl Kura {
             &mut file,
             &metadata,
             expected_bytes,
-            max_bytes,
+            readback,
             kind,
         )?;
         Ok((file, metadata))
+    }
+    /// Reuse the first readback's backing, never its contents. The caller
+    /// already checked the expected length against the object cap. Require
+    /// EOF separately so an oversized suffix cannot grow the readback.
+    #[cfg(not(windows))]
+    fn evidence_bytes_match(
+        reader: &mut impl Read,
+        expected: &[u8],
+        readback: &mut Vec<u8>,
+    ) -> std::io::Result<bool> {
+        readback.clear();
+        reader.take(expected.len() as u64).read_to_end(readback)?;
+        if readback.as_slice() != expected {
+            return Ok(false);
+        }
+        let mut suffix = [0];
+        loop {
+            match reader.read(&mut suffix) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => return result.map(|count| count == 0),
+            }
+        }
     }
     #[allow(clippy::too_many_arguments)]
     #[cfg(not(windows))]
@@ -6718,7 +6749,7 @@ impl Kura {
         file: &mut std::fs::File,
         metadata: &StableSidecarMetadata,
         expected_bytes: &[u8],
-        max_bytes: usize,
+        readback: &mut Vec<u8>,
         kind: &str,
     ) -> Result<()> {
         #[cfg(windows)]
@@ -6731,10 +6762,7 @@ impl Kura {
         })?;
         file.seek(SeekFrom::Start(0))
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let mut readback = Vec::with_capacity(expected_bytes.len());
-        std::io::Read::by_ref(&mut *file)
-            .take(u64::try_from(max_bytes)?.saturating_add(1))
-            .read_to_end(&mut readback)
+        let exact = Self::evidence_bytes_match(file, expected_bytes, readback)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
         let opened = secure_file_metadata::from_file(file)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
@@ -6745,7 +6773,7 @@ impl Kura {
                     format!("{kind} disappeared during exact-object binding"),
                 )
             })?;
-        if readback != expected_bytes
+        if !exact
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &opened)
             || !Self::stable_sidecar_metadata_unchanged(metadata, &current)
             || !Self::progress_mutation_namespace_unchanged(namespace)
@@ -6775,7 +6803,7 @@ impl Kura {
         file: &mut std::fs::File,
         metadata: &StableSidecarMetadata,
         expected_bytes: &[u8],
-        max_bytes: usize,
+        readback: &mut Vec<u8>,
         kind: &str,
     ) -> Result<()> {
         #[cfg(windows)]
@@ -6788,10 +6816,7 @@ impl Kura {
         })?;
         file.seek(SeekFrom::Start(0))
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let mut readback = Vec::with_capacity(expected_bytes.len());
-        std::io::Read::by_ref(&mut *file)
-            .take(u64::try_from(max_bytes)?.saturating_add(1))
-            .read_to_end(&mut readback)
+        let exact = Self::evidence_bytes_match(file, expected_bytes, readback)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
         let opened = secure_file_metadata::from_file(file)
             .map_err(|error| Error::IO(error, path.to_path_buf()))?;
@@ -6802,7 +6827,7 @@ impl Kura {
                     format!("{kind} disappeared after namespace mutation"),
                 )
             })?;
-        if readback != expected_bytes
+        if !exact
             || metadata.canonical_path != current.canonical_path
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &opened)
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &current.file)
@@ -6825,8 +6850,11 @@ impl Kura {
         }
         Ok(())
     }
+    /// Sync the new temporary file and move it into place without replacement.
+    /// A successful promotion still requires the caller's exact-object check,
+    /// file and namespace barriers, and post-sync readback under the same locks.
     #[cfg(not(windows))]
-    fn publish_bound_noclobber_file_locked(
+    fn promote_bound_noclobber_file_locked(
         &self,
         namespace: &BoundProgressNamespace,
         path: &Path,
@@ -6884,7 +6912,7 @@ impl Kura {
         if let Err(error) = temporary
             .write_all(bytes)
             .and_then(|()| temporary.flush())
-            .and_then(|()| temporary.sync_all())
+            .and_then(|()| iroha_fs::sync_file(&temporary))
         {
             drop(temporary);
             let _ = Self::remove_bound_progress_temp_if_present(namespace, temp_path);
@@ -6911,21 +6939,6 @@ impl Kura {
                 let _ = Self::sync_bound_progress_intent_directories(namespace);
             }
             return Err(Error::IO(error.source, path.to_path_buf()));
-        }
-        Self::sync_bound_evidence_namespace(namespace, kind)?;
-        let persisted = self
-            .read_bound_regular_file_bytes_locked(namespace, path, bytes.len().max(1), kind)?
-            .ok_or_else(|| {
-                Self::invalid_lane_artifact_error(
-                    path.to_path_buf(),
-                    format!("{kind} disappeared after publication"),
-                )
-            })?;
-        if persisted != bytes {
-            return Err(Self::invalid_lane_artifact_error(
-                path.to_path_buf(),
-                format!("{kind} changed during publication"),
-            ));
         }
         Ok(true)
     }
@@ -7766,20 +7779,25 @@ impl BlockStore {
     fn da_block_path(&self, height: u64) -> PathBuf {
         self.da_blocks_dir.join(format!("{height:020}.norito"))
     }
+    fn da_block_root_metadata(&self) -> Result<SecureMetadata> {
+        let root = &self.path_to_blockchain;
+        let (_, metadata) =
+            Kura::canonical_sidecar_directory_for(root, root)?.ok_or_else(|| {
+                Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "canonical block directory is missing",
+                    ),
+                    root.clone(),
+                )
+            })?;
+        Ok(metadata)
+    }
     fn ensure_da_blocks_dir(&self) -> Result<()> {
         if self.da_blocks_dir.as_os_str().is_empty() {
             return Ok(());
         }
-        let (_, root_before) = Kura::canonical_sidecar_directory_for(
-            &self.path_to_blockchain,
-            &self.path_to_blockchain,
-        )?
-        .ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "canonical block directory is missing"),
-                self.path_to_blockchain.clone(),
-            )
-        })?;
+        let root_before = self.da_block_root_metadata()?;
         match std::fs::create_dir(&self.da_blocks_dir) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -8551,8 +8569,29 @@ impl BlockStore {
         Ok(())
     }
     fn remove_da_block_file(&self, height: u64) -> Result<()> {
-        self.ensure_da_blocks_dir()?;
         let path = self.da_block_path(height);
+        // Most inline appends have no stale sidecar. Prove absence under the
+        // same canonical root without creating a cache directory or syncing
+        // an unchanged parent. A missing cache must not hide a missing root.
+        let root_before = self.da_block_root_metadata()?;
+        if Kura::regular_sidecar_metadata_for(&self.path_to_blockchain, &path, &self.da_blocks_dir)?
+            .is_none()
+        {
+            let root_after = self.da_block_root_metadata()?;
+            if !Kura::sidecar_metadata_same_object(&root_before, &root_after) {
+                return Err(Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "canonical block directory changed during DA cache lookup",
+                    ),
+                    self.path_to_blockchain.clone(),
+                ));
+            }
+            return Ok(());
+        }
+        // For a real removal preserve the parent barrier and bind the target
+        // again after it, before unlinking and syncing the cache directory.
+        self.ensure_da_blocks_dir()?;
         let Some(before) = Kura::regular_sidecar_metadata_for(
             &self.path_to_blockchain,
             &path,
@@ -9293,7 +9332,8 @@ impl BlockStore {
     /// Make the published marker and its directory entry durable. `fresh` is the temporary
     /// this writer created and synced, with its post-sync metadata, when the rename just
     /// published it. The file barrier repeats only when the published object is not
-    /// provably that already-durable descriptor; the directory barrier always runs.
+    /// provably that already-synced descriptor; the directory barrier always runs, and makes
+    /// every file ordered before it on this device durable.
     fn sync_commit_marker_file_after(
         path: &Path,
         parent: &Path,
@@ -9459,7 +9499,7 @@ impl BlockStore {
                 temporary
                     .write_all(&bytes)
                     .and_then(|()| temporary.flush())
-                    .and_then(|()| temporary.sync_all())
+                    .and_then(|()| iroha_fs::sync_file_before_rename(&temporary))
                     .map_err(|error| Error::IO(error, temporary_path.clone()))?;
                 // Only Unix compares the retained descriptor; elsewhere it closes here.
                 secure_file_metadata::from_file(&temporary)
@@ -9949,7 +9989,8 @@ impl BlockStore {
         if !self.fsync.is_due(now, force) {
             return Ok(());
         }
-        // Sync index last so the commit marker only advances after data/hashes/index are durable.
+        // Sync index last so the commit marker only advances after data/hashes/index. A pending
+        // marker makes them durable with its own final sync; without one they sync by themselves.
         self.sync_target(FsyncTarget::Data, Self::ensure_data_file)?;
         self.sync_target(FsyncTarget::Hashes, Self::ensure_hashes_file)?;
         self.sync_target(FsyncTarget::Index, Self::ensure_index_file)?;
@@ -10047,7 +10088,14 @@ impl BlockStore {
         open: impl Fn(&mut Self) -> Result<&mut FileWrap>,
     ) -> Result<()> {
         let start = Instant::now();
-        let result = open(self)?.try_io(|inner| inner.sync_data());
+        let marker_follows = self.commit_marker_pending.is_some();
+        let result = open(self)?.try_io(|inner| {
+            if marker_follows {
+                order_before_marker(inner)
+            } else {
+                inner.sync_data()
+            }
+        });
         match result {
             Ok(()) => {
                 self.fsync_telemetry.record_success(target, start.elapsed());

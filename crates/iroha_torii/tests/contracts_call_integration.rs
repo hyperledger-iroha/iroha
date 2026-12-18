@@ -315,7 +315,7 @@ fn contract_call_configure_account_map_program() -> Vec<u8> {
 }
 struct ContractTestApp {
     runtime: iroha_torii::TestApiRouterRuntime,
-    _harness: fixtures::ToriiHarness,
+    harness: fixtures::ToriiHarness,
     _data_dir: iroha_torii::test_utils::TestDataDirGuard,
     authority: iroha_data_model::account::AccountId,
     key_pair: iroha_crypto::KeyPair,
@@ -380,7 +380,7 @@ fn contract_test_queue_and_app(
     let runtime = harness.router();
     let app = ContractTestApp {
         runtime,
-        _harness: harness,
+        harness,
         _data_dir: data_dir,
         authority: creds.account.clone(),
         key_pair: iroha_crypto::KeyPair::from_private_key(creds.private_key.0.clone())
@@ -664,9 +664,12 @@ fn run_contract_view_response_in_test_overlay(
     // Local view semantics over the explicitly staged world fixture are independent of
     // public routed-read authority; this fixture intentionally has no certified committee.
     let request = json::from_str(&body).expect("view DTO");
-    let (status, bytes) =
-        iroha_torii::handle_post_contract_view(&(app.state), iroha_torii::NoritoJson(request))
-            .expect("local contract view");
+    let (status, bytes) = iroha_torii::handle_post_contract_view(
+        app.harness.endpoint_execution(),
+        &(app.state),
+        iroha_torii::NoritoJson(request),
+    )
+    .expect("local contract view");
     (
         status,
         json::from_slice(&bytes).expect("decode contract view response"),

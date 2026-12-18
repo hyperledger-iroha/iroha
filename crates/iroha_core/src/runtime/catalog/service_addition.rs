@@ -268,23 +268,20 @@ impl ReleaseCatalog {
                 *id = *replacement;
             }
         }
-        successor.active.extend(
-            addition
-                .interfaces
-                .values()
-                .chain([&addition.implementation])
-                .chain(&composition.active)
-                .copied(),
-        );
-        successor.active = sorted(successor.active);
+        let inherited_host = ivm_c10::inherited_host(current, self, addition);
         for id in addition
             .interfaces
             .values()
             .chain([&addition.implementation])
             .chain(&composition.active)
         {
+            if Some(*id) == inherited_host {
+                continue;
+            }
+            successor.active.push(*id);
             transitions.push(SelectionTransitionV1::Activate(*id));
         }
+        successor.active = sorted(successor.active);
         for binding in &mut successor.bindings {
             binding.implementation = *composition
                 .replacements

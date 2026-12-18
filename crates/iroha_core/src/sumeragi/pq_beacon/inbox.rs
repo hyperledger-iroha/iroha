@@ -21,8 +21,11 @@ use std::{
 };
 
 pub(super) struct Inbox {
-    input: PrivateDirectory,
-    archive: PrivateDirectory,
+    pub(super) input: PrivateDirectory,
+    pub(super) archive: PrivateDirectory,
+    pub(super) read_only: bool,
+    // One replaceable lookup hint. This never authorizes a vote or disclosure.
+    wanted: Mutex<Option<(u64, ControlWitness)>>,
     progress: Mutex<Progress>,
 }
 
@@ -47,29 +50,74 @@ fn refused(_: impl std::fmt::Display) -> io::Error {
 }
 
 impl Progress {
-    // One bounded step per invocation. Reuse the authenticated prefix rather
-    // than replaying from genesis at each freeze. Never import a peer cursor.
+    fn new() -> Self {
+        Self {
+            cursor: NativeFinalityCursorV1::new(SumeragiRootScope::Global),
+            through: 0,
+            freeze: None,
+            pulse: None,
+        }
+    }
+
     fn advance(
         &mut self,
         view: &impl StateReadOnly,
         target: u64,
+        read_only: bool,
+    ) -> io::Result<Option<NativeFinalityAtHeightV1>> {
+        self.advance_in_batches(
+            view,
+            target,
+            read_only,
+            NonZeroU16::new(64).expect("nonzero"),
+        )
+    }
+
+    fn advance_in_batches(
+        &mut self,
+        view: &impl StateReadOnly,
+        target: u64,
+        read_only: bool,
+        steps: NonZeroU16,
     ) -> io::Result<Option<NativeFinalityAtHeightV1>> {
         if self.through >= target || target < 2 {
             return Ok(None);
         }
-        let result = self
-            .cursor
-            .advance_pq_replay(
-                view,
-                NonZeroU64::new(target).ok_or_else(unavailable)?,
-                &view.execution_budget(),
-                Instant::now() + Duration::from_secs(10),
-                NonZeroU16::new(64).expect("nonzero"),
-            )
-            .map_err(refused)?
-            .ok_or_else(unavailable)?;
-        self.through = target;
-        Ok(Some(result))
+        // A restored snapshot can start immediately before the opening or
+        // boundary, with no authenticated cursor prefix. Strict replay has
+        // already appended the successor and has no live retry loop. Complete
+        // the applied prefix only, never the unapplied durable suffix.
+        let batches = (target - self.through).div_ceil(u64::from(steps.get()));
+        let limit = if batches > 1
+            && (read_only
+                || view.kura().exact_durable_blocks_count().map_err(refused)?
+                    > view.block_hashes().len())
+        {
+            batches
+        } else {
+            1
+        };
+        let budget = view.execution_budget();
+        let height = NonZeroU64::new(target).ok_or_else(unavailable)?;
+        // For a non-genesis target Ok(None) consumes a full batch, including
+        // genesis on first use. Never retry a refusal, deadline or missing file.
+        for _ in 0..limit {
+            if let Some(result) = self
+                .cursor
+                .advance_pq_replay(
+                    view,
+                    height,
+                    &budget,
+                    Instant::now() + Duration::from_secs(10),
+                    steps,
+                )
+                .map_err(refused)?
+            {
+                self.through = target;
+                return Ok(Some(result));
+            }
+        }
+        Err(unavailable())
     }
 }
 
@@ -87,6 +135,35 @@ impl State {
         inbox: PrivateDirectory,
         archive: PrivateDirectory,
     ) -> io::Result<()> {
+        self.bind_pq_beacon_sources(inbox, archive, false)
+    }
+
+    /// Reproduce certified controls on an isolated offline replay. Read only the
+    /// bounded public frames of the stopped validator. Never republish a frame,
+    /// reserve a live proposal, or acquire any of its private signing material.
+    ///
+    /// # Errors
+    /// Refuses a live store, stale or overlapping directory owners, or a second attachment.
+    pub fn attach_pq_beacon_replay(
+        &self,
+        inbox: PrivateDirectory,
+        archive: PrivateDirectory,
+    ) -> io::Result<()> {
+        if !self.kura_handle().is_temporary_staging() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PQ replay requires an isolated Kura copy",
+            ));
+        }
+        self.bind_pq_beacon_sources(inbox, archive, true)
+    }
+
+    fn bind_pq_beacon_sources(
+        &self,
+        inbox: PrivateDirectory,
+        archive: PrivateDirectory,
+        read_only: bool,
+    ) -> io::Result<()> {
         inbox.revalidate()?;
         archive.revalidate()?;
         if inbox.identity()? == archive.identity()?
@@ -100,16 +177,7 @@ impl State {
         }
         self.pq_beacon_staging
             .inbox
-            .set(Box::new(Inbox {
-                input: inbox,
-                archive,
-                progress: Mutex::new(Progress {
-                    cursor: NativeFinalityCursorV1::new(SumeragiRootScope::Global),
-                    through: 0,
-                    freeze: None,
-                    pulse: None,
-                }),
-            }))
+            .set(Box::new(Inbox::new(inbox, archive, read_only)))
             .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "PQ inbox already attached"))
     }
 
@@ -125,6 +193,12 @@ impl State {
             return;
         };
         if let Err(error) = inbox.drive(self, instance, height, requested) {
+            if !inbox.read_only
+                && let Some(control) = requested
+                && control.as_slice().len() == 48
+            {
+                *inbox.wanted.lock() = Some((height, *control));
+            }
             // Storage and local pressure can only defer. Header authentication
             // still checks the staged evidence and exact generation independently.
             iroha_logger::debug!(height, kind = ?error.kind(), "PQ beacon input pending");
@@ -132,7 +206,7 @@ impl State {
     }
 }
 
-fn pinned_name(height: u64, control: &ControlWitness) -> String {
+pub(super) fn pinned_name(height: u64, control: &ControlWitness) -> String {
     format!(
         "checked-{height:020}-{}.norito",
         hex::encode(iroha_crypto::Hash::new(control.as_slice()).as_ref())
@@ -140,10 +214,39 @@ fn pinned_name(height: u64, control: &ControlWitness) -> String {
 }
 
 impl Inbox {
+    pub(super) fn new(input: PrivateDirectory, archive: PrivateDirectory, read_only: bool) -> Self {
+        Self {
+            input,
+            archive,
+            read_only,
+            wanted: Mutex::new(None),
+            progress: Mutex::new(Progress::new()),
+        }
+    }
+
+    pub(super) fn wanted(&self, height: u64) -> Option<ControlWitness> {
+        self.wanted
+            .lock()
+            .as_ref()
+            .filter(|(h, _)| *h == height)
+            .map(|(_, c)| *c)
+    }
+
     // Preserve each verified original across view changes. A new proposal
     // must not evict an earlier lock. Only a certified decision may occupy
     // the public archive. Do not copy rejected candidate bytes.
-    fn retain(&self, height: u64, control: &ControlWitness, bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn retain(
+        &self,
+        height: u64,
+        control: &ControlWitness,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot retain PQ proposals during offline replay",
+            ));
+        }
         let name = pinned_name(height, control);
         match self.input.read_optional(&name, MAX_FREEZE_BYTES)? {
             Some(original) if original.as_slice() != bytes => {
@@ -155,10 +258,15 @@ impl Inbox {
                 .write_atomic(name, bytes, PublishMode::CreateNew)?,
         }
         self.input.sync()?;
-        self.input.revalidate()
+        self.input.revalidate()?;
+        let _ = self
+            .wanted
+            .lock()
+            .take_if(|(h, c)| *h == height && c == control);
+        Ok(())
     }
 
-    fn read(
+    pub(super) fn read(
         &self,
         height: u64,
         requested: Option<&ControlWitness>,
@@ -166,6 +274,16 @@ impl Inbox {
     ) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
         self.input.revalidate()?;
         self.archive.revalidate()?;
+        if self.read_only {
+            // An offline replay can end just after the certified freeze or
+            // opening, before its successor publishes the committed file.
+            // Recover that tip only by the exact original header control.
+            let control = requested.ok_or_else(unavailable)?;
+            if let Some(bytes) = self.archive.read_optional(beacon_name(height), bound)? {
+                return Ok(bytes);
+            }
+            return self.input.read(pinned_name(height, control), bound);
+        }
         if let Some(control) = requested {
             if let Some(bytes) = self
                 .input
@@ -215,7 +333,7 @@ impl Inbox {
             // the last boundary. This avoids an epoch-length jump at B−1.
             progress.freeze = None;
             progress.pulse = None;
-            progress.advance(&view, tip.height())?;
+            progress.advance(&view, tip.height(), self.read_only)?;
             return Ok(());
         }
         if remaining == 0 && staged.has_election(tip, generation) {
@@ -239,7 +357,9 @@ impl Inbox {
                 }
             };
             let freeze = ProposalV1::check(&round, &control, &bytes).map_err(refused)?;
-            self.retain(height, &control, freeze.evidence())?;
+            if !self.read_only {
+                self.retain(height, &control, freeze.evidence())?;
+            }
             return state.stage_pq_freeze(instance, &freeze).map_err(refused);
         }
         let freeze_height = boundary - 2;
@@ -249,10 +369,10 @@ impl Inbox {
             .is_none_or(|p| p.block().height() != freeze_height)
         {
             progress.pulse = None;
-            progress.freeze = progress.advance(&view, freeze_height)?;
+            progress.freeze = progress.advance(&view, freeze_height, self.read_only)?;
         }
         if remaining == 0 && progress.pulse.is_none() {
-            progress.pulse = progress.advance(&view, boundary - 1)?;
+            progress.pulse = progress.advance(&view, boundary - 1, self.read_only)?;
         }
         let receipt = progress.freeze.as_ref().ok_or_else(unavailable)?;
         let parent = receipt.block();
@@ -264,7 +384,11 @@ impl Inbox {
         let bytes = self.read(freeze_height, Some(control), MAX_FREEZE_BYTES)?;
         let round = RoundV1::new(instance, current).map_err(refused)?;
         let freeze = ProposalV1::check(&round, control, &bytes).map_err(refused)?;
-        let reducer = freeze.commit(parent, &self.archive).map_err(refused)?;
+        let reducer = if self.read_only {
+            ProducerV1::from_parent(&round, parent, freeze.evidence()).map_err(refused)?
+        } else {
+            freeze.commit(parent, &self.archive).map_err(refused)?
+        };
         let frozen = reducer.frozen();
         let pulse_height = boundary - 1;
         if remaining == 1 {
@@ -276,7 +400,9 @@ impl Inbox {
                 return Err(refused("mismatched pulse"));
             }
             let opening = PulseProposalV1::check(frozen, &control, &bytes).map_err(refused)?;
-            self.retain(height, &control, opening.evidence())?;
+            if !self.read_only {
+                self.retain(height, &control, opening.evidence())?;
+            }
             return state
                 .stage_pq_opening(instance, parent, freeze.evidence(), &opening)
                 .map_err(refused);
@@ -289,9 +415,15 @@ impl Inbox {
             .control_witness;
         let bytes = self.read(pulse_height, Some(control), MAX_OPENING_BYTES)?;
         let opening = PulseProposalV1::check(frozen, control, &bytes).map_err(refused)?;
-        opening
-            .commit(frozen, signed.block(), &self.archive)
-            .map_err(refused)?;
+        if self.read_only {
+            frozen
+                .verify_pulse(signed.block(), opening.evidence())
+                .map_err(refused)?;
+        } else {
+            opening
+                .commit(frozen, signed.block(), &self.archive)
+                .map_err(refused)?;
+        }
         drop(view);
         state
             .stage_retained_pq_election(
@@ -301,5 +433,136 @@ impl Inbox {
                 opening.evidence(),
             )
             .map_err(refused)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        state::World,
+        sumeragi::test_chain::{CertifiedTestChain, Signers, TestChainConfig},
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn cold_replay_completes_multiple_batches_without_promoting_the_durable_suffix() {
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::default(), 10_000)).unwrap();
+        chain.commit_at(20_000, Vec::new());
+        chain.commit_at(30_000, Vec::new());
+        let state = Arc::clone(chain.state());
+        let proposal = chain.proposal(Some(40_000), Vec::new());
+        let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+        pending.prepare(Signers::Quorum).unwrap();
+        pending.append_prepared().unwrap();
+        let mut cursor = Progress::new();
+        {
+            let view = state.view();
+            assert_eq!(view.block_hashes().len(), 3);
+            assert_eq!(view.kura().exact_durable_blocks_count().unwrap(), 4);
+            // One height per batch exercises the cold snapshot path with
+            // genuine certificates and without constructing 65 blocks.
+            assert!(
+                cursor
+                    .advance_in_batches(&view, 4, false, NonZeroU16::MIN)
+                    .is_err()
+            );
+            assert_eq!(cursor.through, 0);
+            let receipt = cursor
+                .advance_in_batches(&view, 3, false, NonZeroU16::MIN)
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.block().height(), 3);
+            assert_eq!(
+                receipt.native_block().block_hash(),
+                *view.block_hashes().last().unwrap()
+            );
+            assert_eq!(cursor.through, 3);
+            assert!(cursor.advance(&view, 3, false).unwrap().is_none());
+        }
+        pending.publish(Signers::Quorum).unwrap();
+        drop(pending);
+        let next = cursor.advance(&state.view(), 4, false).unwrap().unwrap();
+        assert_eq!(next.block().height(), 4);
+    }
+
+    #[test]
+    fn live_tip_yields_after_one_batch_while_offline_replay_finishes_the_same_prefix() {
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::default(), 10_000)).unwrap();
+        chain.commit_at(20_000, Vec::new());
+        let view = chain.state().view();
+        let mut live = Progress::new();
+        assert!(matches!(
+            live.advance_in_batches(&view, 2, false, NonZeroU16::MIN),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(live.through, 0);
+        let current = live
+            .advance_in_batches(&view, 2, false, NonZeroU16::MIN)
+            .unwrap()
+            .unwrap();
+        let expected = current.native_block().block_hash();
+        drop((current, live));
+        let offline = Progress::new()
+            .advance_in_batches(&view, 2, true, NonZeroU16::MIN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(offline.native_block().block_hash(), expected);
+    }
+
+    #[test]
+    fn replay_reads_only_bounded_committed_or_control_pinned_frames() {
+        let root = tempfile::tempdir().unwrap();
+        let replay = Inbox::new(
+            PrivateDirectory::open_or_create(root.path().join("input")).unwrap(),
+            PrivateDirectory::open_or_create(root.path().join("archive")).unwrap(),
+            true,
+        );
+        let expected = ControlWitness::try_from_slice(&[1]).unwrap();
+        let other = ControlWitness::try_from_slice(&[2]).unwrap();
+        let height = 6;
+        replay
+            .input
+            .write_atomic(beacon_name(height), b"proposal", PublishMode::CreateNew)
+            .unwrap();
+        replay
+            .input
+            .write_atomic(
+                pinned_name(height, &other),
+                b"other",
+                PublishMode::CreateNew,
+            )
+            .unwrap();
+        assert!(replay.read(height, None, 8).is_err());
+        assert!(replay.read(height, Some(&expected), 8).is_err());
+        assert_eq!(
+            replay.retain(height, &expected, b"tip").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        replay
+            .input
+            .write_atomic(
+                pinned_name(height, &expected),
+                b"tip",
+                PublishMode::CreateNew,
+            )
+            .unwrap();
+        assert_eq!(
+            replay.read(height, Some(&expected), 8).unwrap().as_slice(),
+            b"tip"
+        );
+        replay
+            .archive
+            .write_atomic(beacon_name(height), b"final", PublishMode::CreateNew)
+            .unwrap();
+        assert_eq!(
+            replay.read(height, Some(&expected), 8).unwrap().as_slice(),
+            b"final"
+        );
+        // Never hide a broken or oversized committed original behind a tip.
+        assert!(replay.read(height, Some(&expected), 4).is_err());
+        assert!(replay.read(height, None, 8).is_err());
     }
 }

@@ -2245,6 +2245,23 @@ fn instruction_encoding_entry(type_name: &'static str) -> Option<InstructionEnco
     registry::default_encoding_entry(type_name)
 }
 
+/// Snapshot the installed registry without initializing the cold default.
+/// Each installation owns a fresh Arc. Holding the old Arc across a measurement
+/// detects a concurrent replacement even if the same wire ID is restored.
+pub(crate) fn installed_instruction_registry() -> Option<Arc<InstructionRegistry>> {
+    #[cfg(test)]
+    if let Some(local) = INSTRUCTION_REGISTRY_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return Some(local);
+    }
+    INSTRUCTION_REGISTRY.get().map(|lock| {
+        Arc::clone(
+            &lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    })
+}
+
 fn instruction_registry() -> InstructionRegistryReadGuard {
     #[cfg(test)]
     if let Some(local) = INSTRUCTION_REGISTRY_OVERRIDE.with(|cell| cell.borrow().clone()) {

@@ -1112,9 +1112,9 @@ fn runtime_catalog_preparation_preserves_cut_and_publication_allocates_nothing()
         ));
         assert_eq!(tx.nexus.lane_catalog, catalog);
         assert_eq!(tx.world.dataspace_catalog, dataspaces);
-        assert_eq!(tx.lane_incarnations, incarnations);
-        assert_eq!(tx.lane_incarnation_lineage, lineage);
-        assert_eq!(tx.lane_incarnation_activation_heights, activations);
+        assert_eq!(*tx.lane_incarnations, incarnations);
+        assert_eq!(*tx.lane_incarnation_lineage, lineage);
+        assert_eq!(*tx.lane_incarnation_activation_heights, activations);
         assert_eq!(tx.world.axt_authorization_transitioned, transitioned);
         assert!(tx.pending_lane_lifecycle.is_none());
 
@@ -1290,9 +1290,9 @@ fn runtime_catalog_second_parameter_refusal_keeps_complete_original_cut_and_retr
             assert_eq!(tx.canonical_runtime.get(), &canonical);
             assert!(tx.canonical_runtime.touched_value().is_none());
             assert!(tx.world.parameters.touched_value().is_none());
-            assert_eq!(tx.lane_incarnations, incarnations);
-            assert_eq!(tx.lane_incarnation_lineage, lineage);
-            assert_eq!(tx.lane_incarnation_activation_heights, activations);
+            assert_eq!(*tx.lane_incarnations, incarnations);
+            assert_eq!(*tx.lane_incarnation_lineage, lineage);
+            assert_eq!(*tx.lane_incarnation_activation_heights, activations);
             assert_eq!(tx.world.axt_authorization_transitioned, transitioned);
             assert!(tx.pending_lane_lifecycle.is_none());
             assert_eq!(

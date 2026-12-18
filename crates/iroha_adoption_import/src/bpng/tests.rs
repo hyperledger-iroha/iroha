@@ -1,6 +1,11 @@
 //! Offline donor and installed projections, using disposable keys only.
 
 use iroha_crypto::{Algorithm, KeyPair};
+use iroha_data_model::{
+    account::AccountId,
+    asset::AssetId,
+    sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
+};
 
 use super::*;
 use crate::{AdoptionRekey, predecessor_id_bytes, retired_literal};
@@ -55,8 +60,8 @@ fn inventory() -> Inventory {
 
 fn fixture(aliases: Vec<(&'static str, Vec<u8>)>) -> Inventory {
     let anchor = TairaCheckpoint {
-        chain_id: CHAIN.into(),
-        network: hex::decode(NETWORK).unwrap().try_into().unwrap(),
+        chain_id: TAIRA_CHAIN_ID_V1.into(),
+        network: TAIRA_NETWORK_ID_V1,
         height: 22_291,
         block_hash: [7; 32],
         world_root: [8; 32],
@@ -134,6 +139,137 @@ fn fixture(aliases: Vec<(&'static str, Vec<u8>)>) -> Inventory {
         installed,
         controllers,
     }
+}
+
+fn proof(height: u64) -> SumeragiFinalityProof {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../fixtures/sumeragi/taira-adoption/{height}.norito"
+    ));
+    let bytes = std::fs::read(path).unwrap();
+    norito::decode_canonical_with_limits(&bytes, norito::canonical_decode_limits(bytes.len()))
+        .unwrap()
+}
+
+fn pin(s: &str) -> [u8; 32] {
+    hex::decode(s).unwrap().try_into().unwrap()
+}
+
+fn original_cut() -> TairaCheckpoint {
+    TairaCheckpoint {
+        chain_id: TAIRA_CHAIN_ID_V1.into(),
+        network: TAIRA_NETWORK_ID_V1,
+        height: 2,
+        block_hash: pin("e5001af7e0019d6c2082c614e6ff446565275828751024ae656c248a9aea60dd"),
+        world_root: pin("e53f91b49a3f3f6255d9377da8a4662021d581d42d27caccc6367da652ad5fbf"),
+    }
+}
+
+fn check_cut(
+    anchor: &TairaCheckpoint,
+    next: &SumeragiFinalityProof,
+) -> Result<PublishedTairaCut, BpngError> {
+    let mut walk = TairaOriginV1::authenticate(&proof(1))
+        .unwrap()
+        .into_history();
+    walk.advance(&proof(2)).unwrap();
+    anchor.verify_published(
+        walk,
+        pin("49b89168da28902aaa0cbef25949b8d406d9d446ebbca4cd8279b54f12207fab"),
+        next,
+        pin("8d4d0dc92f7c8762b7cf5bebb162dae2e240293e442b275a76cb419d70d5d113"),
+        pin("6895d28e7179cf4b9a5a84bbf4f677dadd5beb5f3b2192ac0cfb921a606cfa9e"),
+    )
+}
+
+#[test]
+fn publication_needs_the_exact_predecessor_and_authenticated_successor() {
+    let mut bad = original_cut();
+    bad.world_root[0] ^= 1;
+    assert_eq!(
+        check_cut(&bad, &proof(3)).err(),
+        Some(BpngError::Checkpoint)
+    );
+    let mut bad = original_cut();
+    bad.block_hash[0] ^= 1;
+    assert_eq!(
+        check_cut(&bad, &proof(3)).err(),
+        Some(BpngError::Checkpoint)
+    );
+    let mut successor = proof(3);
+    successor.committee.swap(0, 1);
+    assert_eq!(
+        check_cut(&original_cut(), &successor).err(),
+        Some(BpngError::Checkpoint)
+    );
+    assert_eq!(
+        check_cut(&original_cut(), &proof(31)).err(),
+        Some(BpngError::Checkpoint)
+    );
+}
+
+#[test]
+fn stages_typed_buckets_and_preserves_originals_before_separate_read_back() {
+    // Exercise the real 1..3 archive boundary with a synthetic ledger projection.
+    // No historical BPNG state or deployment authority is asserted by this test.
+    let anchor = original_cut();
+    let cut = check_cut(&anchor, &proof(3)).unwrap();
+    let mut rows = inventory();
+    let pins: Vec<_> = rows
+        .authorities
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let stage = |source| cut.stage_bpng(&rows.accounts, &pins, rows.registration, source);
+    assert_eq!(
+        stage(rows.source.clone()).err(),
+        Some(BpngError::Checkpoint)
+    );
+    rows.source.predecessor = anchor.clone();
+    rows.installed.predecessor = anchor;
+    let mut duplicate = rows.source.clone();
+    duplicate.wallet.push(duplicate.wallet[0].clone());
+    assert_eq!(stage(duplicate).err(), Some(BpngError::Wallet));
+    let mut broken = rows.source.clone();
+    broken.balances[0].1.clear();
+    assert_eq!(stage(broken).err(), Some(BpngError::Controller));
+
+    let staged = stage(rows.source.clone()).unwrap();
+    let observed = &rows.installed;
+    let (route, owner, supply) = staged.definition();
+    assert_eq!(route, &observed.route);
+    assert_eq!(owner, AccountId::from_id_bytes(observed.owner));
+    assert_eq!(supply, &observed.supply);
+    assert_eq!(
+        staged.controllers().collect::<BTreeMap<_, _>>(),
+        rows.controllers
+            .iter()
+            .map(|(&id, c)| (AccountId::from_id_bytes(id), c))
+            .collect()
+    );
+    assert_eq!(
+        staged.balances().collect::<BTreeMap<_, _>>(),
+        observed
+            .balances
+            .iter()
+            .map(|(d, a, s, n)| (
+                AssetId::with_scope(d.clone(), AccountId::from_id_bytes(*a), *s),
+                n
+            ))
+            .collect()
+    );
+    assert_eq!(
+        staged.aliases().collect::<BTreeMap<_, _>>(),
+        observed
+            .aliases
+            .iter()
+            .map(|(name, id)| (name.as_str(), AccountId::from_id_bytes(*id)))
+            .collect()
+    );
+    assert_eq!(staged.wallet(), &observed.wallet.iter().cloned().collect());
+    let expected = staged.into_checkpoint();
+    rows.reconcile(&expected).unwrap();
+    rows.installed.wallet[0].1.push(0);
+    assert_eq!(rows.reconcile(&expected), Err(BpngError::Wallet));
 }
 
 #[test]

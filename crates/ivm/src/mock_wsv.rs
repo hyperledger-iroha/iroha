@@ -7424,6 +7424,7 @@ mod tests_null_decode {
         );
         let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller);
         let mut vm = IVM::new(u64::MAX);
+        vm.attach_access_logs();
         let json = Json::from_str_norito(&format!(r#"{{"payload":"{}"}}"#, "ab".repeat(8 * 1024)))
             .expect("large json");
         let payload = norito::to_bytes(&json).expect("encode large json");
@@ -7492,6 +7493,7 @@ mod tests_null_decode {
         );
         let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller);
         let mut vm = IVM::new(1_000_000);
+        vm.attach_access_logs();
         let mut header = [0_u8; 7];
         header[..2].copy_from_slice(&(PointerType::Json as u16).to_be_bytes());
         header[2] = 1;
@@ -7546,6 +7548,7 @@ mod tests_null_decode {
         let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller)
             .with_public_inputs(BTreeMap::from([(input_name.clone(), input_value)]));
         let mut vm = IVM::new(1_000_000);
+        vm.attach_access_logs();
         let mut code = Vec::new();
         code.extend_from_slice(
             &crate::encoding::wide::encode_scall(syscalls::SYSCALL_GET_PUBLIC_INPUT).to_le_bytes(),
@@ -7903,6 +7906,7 @@ mod read_deferral_tests {
         let mut host = WsvHost::new_with_subject(MockWorldStateView::new(), caller);
         let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
         let mut vm = IVM::try_new_with_memory_budget(1_000_000, &budget).unwrap();
+        vm.attach_access_logs();
         vm.set_register(10, crate::Memory::INPUT_START);
         budget.set_limit_bytes(budget.reserved_bytes());
         assert!(matches!(

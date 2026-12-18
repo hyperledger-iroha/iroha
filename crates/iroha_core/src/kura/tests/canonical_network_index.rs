@@ -126,6 +126,39 @@ fn network_index_internal_output() -> iroha_data_model::block::execution_output:
 }
 
 #[test]
+fn canonical_network_index_reuses_memberships_without_collapsing_positions() {
+    use super::resident_inventory::ResidentOwner;
+    // Distinct execution calls with the same authority, result and call ID.
+    // Duplicating one signed call would fail carrier validation before indexing.
+    let inputs: Vec<_> = (1..=8).map(network_index_signal_input).collect();
+    let block = network_index_block_at(2, inputs.clone());
+    let height = nonzero!(2_usize);
+    let mut index = super::TransactionEntrypointIndex::complete_empty();
+    Kura::insert_transaction_entrypoint_heights(&mut index, height, &block);
+    let expected = recount_transaction_resident_associations(&index);
+    assert_eq!(index.resident_associations().unwrap(), expected);
+    assert_eq!(index.heights_by_entrypoint.len(), inputs.len());
+    assert_eq!(index.heights_by_authority.len(), 1);
+    assert_eq!(index.heights_by_timestamp_ms.len(), inputs.len());
+    assert_eq!(index.heights_by_result_status.len(), 1);
+    let signals =
+        &index.kaigi_signal_candidates[&kaigi_signal_test_call("canonical-inputs")][&height];
+    assert_eq!(signals.len(), inputs.len());
+    for ((position, locator), input) in signals.iter().zip(&inputs) {
+        assert_eq!(locator.position.network_input_index(), *position);
+        assert_eq!(locator.position.block_hash(), block.hash());
+        assert_eq!(locator.position.entrypoint_hash(), input.hash());
+    }
+    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+        Kura::insert_transaction_entrypoint_heights(&mut index, height, &block);
+    });
+    assert_eq!(index.resident_associations().unwrap(), expected);
+    assert_eq!(recount_transaction_resident_associations(&index), expected);
+    Kura::remove_transaction_entrypoint_height(&mut index, height);
+    assert_eq!(index.resident_associations().unwrap(), 0);
+}
+
+#[test]
 fn canonical_network_index_joins_sealed_rejected_and_internal_outputs() {
     use iroha_data_model::{
         block::execution_output::ExecutionOutputV1, transaction::signed::SealedTransactionReveal,

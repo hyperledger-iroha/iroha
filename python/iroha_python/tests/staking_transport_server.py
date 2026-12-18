@@ -9,9 +9,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 @contextmanager
 def observation_server(body=b"ok", *, status=200, headers=None, header_delay=0,
                        chunk_delay=0, chunk_size=8192, probe_before_body=False,
-                       disconnect=False):
+                       disconnect=False, probe_after_first_chunk=False):
     state = {"calls": [], "body_writes": 0, "peer_closed": False,
-             "finished": threading.Event()}
+             "finished": threading.Event(), "first_chunk": threading.Event()}
     response_headers = {"Content-Type": "application/x-norito", "Connection": "close"}
     response_headers.update(headers or {})
 
@@ -42,6 +42,11 @@ def observation_server(body=b"ok", *, status=200, headers=None, header_delay=0,
                     self.wfile.write(body[offset:offset + chunk_size])
                     self.wfile.flush()
                     state["body_writes"] += 1
+                    if probe_after_first_chunk:
+                        state["first_chunk"].set()
+                        self.connection.settimeout(30)
+                        state["peer_closed"] = self.connection.recv(1) == b""
+                        return
             except (BrokenPipeError, ConnectionResetError):
                 state["peer_closed"] = True
             except socket.timeout:

@@ -263,6 +263,20 @@ the pinned activation result. No historical body can supply a Stock receipt.
 A proof archive does not restore account state. Verify the original signed
 snapshot, complete account mapping, BPNG authority and asset reconciliation,
 candidate state root, successor and rollback copy before a switch.
+
+For a predecessor-format cut, the offline BPNG importer takes the verified
+history through H. Call `TairaCheckpoint::verify_published` with the selected
+result at H, the original successor proof and the independent block and result
+pins at H+1. Match the full donor World to the approved root separately.
+Then `PublishedTairaCut::stage_bpng` checks the complete donor projection,
+account table, authority manifest and wallet registration before returning
+any rows. Write the definition owner, controllers, aliases, Global holdings
+and original wallet entries to an unpublished store. Keep the checkpoint
+returned by `BpngImport::into_checkpoint`. Reopen the restored World and
+call `BpngCheckpoint::reconcile` with independent reads of its rows and
+controllers before allowing any new transaction. The staged rows cannot
+serve as that read-back.
+
 See [account cutover](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
 and [running network adoption](../../specs/live_runtime_upgrades.md#13-adopting-a-running-network).
 
@@ -491,7 +505,7 @@ arguments. Merge both entries from `genesis-custom.json` into the signed
 parameters. Independently pin this profile with `iroha-stock policy --pq-beacon`.
 An NPoS root with an installed threshold beacon cannot pass this check.
 Successful policy creation establishes offline pins only. See the
-[remaining live validator work](sumeragi_pq_beacon.md) before operating a network.
+[rotation and recovery checks](sumeragi_pq_beacon.md#rotation-and-recovery-checks) before operating a network.
 
 When the elected PQ committee changes, prepare a new witness interval in
 a fresh output directory. Run `iroha-stock policy --pq-beacon --handoff-export

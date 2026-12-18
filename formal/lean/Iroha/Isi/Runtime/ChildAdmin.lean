@@ -123,7 +123,8 @@ def actionGuards (c : Crypto) (k : Keys) (index : List Nat) (m : Admin) (s : Sta
         decide ((noticeFor m.policy cs).blocks ≤ cs.effective - s.height), .policy),
      ((s.records cs.id).isNone, .alreadyExists), (provenanceMet k m.policy cs prov, .verification),
      (index.all (fun i => (s.records i).all (fun r => r.status != .scheduled || ownRoot m r.changeSet)), .policy),
-     (c.projects s.selection (due s index cs.effective) cs, .policy)]
+     (c.projects s.selection (due s index cs.effective) cs, .policy),
+     (validWindow cs.effective (if cs.spartan then 1 else m.policy.window), .policy)]
   | .cancel id =>
     [((s.records id).isSome, .notFound),
      ((s.records id).all (fun r => r.status == .scheduled && ownRoot m r.changeSet), .policy)]
@@ -136,7 +137,8 @@ def applyAction (m : Admin) (s : State) (a : Action) : State :=
   match a with
   | .schedule cs _ =>
     { s with
-      records := put s.records cs.id (some ⟨cs, .scheduled, s.nowMs, s.height, s.nowMs, noticeFor m.policy cs, []⟩)
+      records := put s.records cs.id (some ⟨cs, .scheduled, s.nowMs, s.height, s.nowMs, noticeFor m.policy cs,
+        (if cs.spartan then 1 else m.policy.window), []⟩)
       containments := reviewed s cs
       admin := some spent }
   | .cancel id =>

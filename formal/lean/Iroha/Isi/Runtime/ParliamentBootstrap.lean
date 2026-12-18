@@ -66,7 +66,7 @@ def activeBootstrap (c : Crypto) (s : State) : Option Certificate := do
   let r ← s.records cert.changeSet.id
   if s.taira && s.globalScope && c.certified .parliamentBootstrap cert &&
       cert.chain == s.chain && cert.network == s.network && decide (cert.changeSet.effective ≤ s.height) &&
-      r.changeSet == cert.changeSet && r.notice == cert.notice && r.status == .activated cert.changeSet.effective then
+      r.changeSet == cert.changeSet && r.notice == cert.notice && r.window == 1 && r.status == .activated cert.changeSet.effective then
     some cert
   else none
 
@@ -75,7 +75,7 @@ theorem active_bootstrap_iff {c s cert} :
       s.receipts .parliamentBootstrap = some cert ∧ s.taira = true ∧ s.globalScope = true ∧
       c.certified .parliamentBootstrap cert = true ∧ cert.chain = s.chain ∧ cert.network = s.network ∧
       cert.changeSet.effective ≤ s.height ∧ ∃ r, s.records cert.changeSet.id = some r ∧
-        r.changeSet = cert.changeSet ∧ r.notice = cert.notice ∧ r.status = .activated cert.changeSet.effective := by
+        r.changeSet = cert.changeSet ∧ r.notice = cert.notice ∧ r.window = 1 ∧ r.status = .activated cert.changeSet.effective := by
   cases receipt : s.receipts .parliamentBootstrap with
   | none => simp [activeBootstrap, receipt]
   | some held =>
@@ -89,13 +89,13 @@ theorem active_bootstrap_iff {c s cert} :
         · cases h
           rename_i validated
           simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at validated
-          obtain ⟨⟨⟨⟨⟨⟨⟨⟨t, g⟩, ok⟩, ch⟩, net⟩, due⟩, cs⟩, notice⟩, status⟩ := validated
-          exact ⟨rfl, t, g, ok, ch, net, due, r, row, cs, notice, status⟩
+          obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨t, g⟩, ok⟩, ch⟩, net⟩, due⟩, cs⟩, notice⟩, width⟩, status⟩ := validated
+          exact ⟨rfl, t, g, ok, ch, net, due, r, row, cs, notice, width, status⟩
         · cases h
-      · rintro ⟨rfl, t, g, ok, ch, net, due, q, lookup, cs, notice, status⟩
+      · rintro ⟨rfl, t, g, ok, ch, net, due, q, lookup, cs, notice, width, status⟩
         rw [row] at lookup
         cases lookup
-        simp [t, g, ok, ch, net, due, cs, notice, status]
+        simp [t, g, ok, ch, net, due, cs, notice, width, status]
 
 isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
   rust := ["crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::impl Execute for ScheduleTairaParliamentBootstrapV1",
@@ -108,7 +108,9 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn verify(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("]
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := scheduleBootstrap
   characterization := [bootstrap_ok]
   effects := [bootstrap_within]

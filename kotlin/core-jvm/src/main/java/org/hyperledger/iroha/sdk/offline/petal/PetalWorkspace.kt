@@ -7,9 +7,10 @@ package org.hyperledger.iroha.sdk.offline.petal
  * one workspace per decoding thread.
  */
 internal class PetalWorkspace {
-    var integral = IntArray(0)
+    // Vertical sums and their row prefix for the adaptive finder threshold.
+    var columns = IntArray(0)
         private set
-    var mask = BooleanArray(0)
+    var prefix = IntArray(0)
         private set
     var labels = IntArray(0)
         private set
@@ -69,7 +70,7 @@ internal class PetalWorkspace {
 
     private var turns: PetalTurnReader? = null
 
-    /** The turn reader and its carrier windows (about 2 MB once a capture has turn lanes to read). */
+    /** The turn reader reuses its carrier windows between sectors and captures. */
     val turnReader: PetalTurnReader
         get() = turns ?: PetalTurnReader().also { turns = it }
 
@@ -83,19 +84,22 @@ internal class PetalWorkspace {
     val wordBytes = ByteArray(PetalLanes.FIELD_WORD)
     val wordConfidence = DoubleArray(PetalLanes.FIELD_WORD)
 
-    private var neighbours = DoubleArray(0)
+    private var neighbours = LongArray(0)
 
-    /** Sorting scratch for the levels of one neighbourhood of [size] cells. */
-    fun neighbourValues(size: Int): DoubleArray {
-        if (neighbours.size < size) neighbours = DoubleArray(size)
+    /** Sorting scratch for the [size] retained neighbourhood keys. */
+    fun neighbourValues(size: Int): LongArray {
+        if (neighbours.size < size) neighbours = LongArray(size)
         return neighbours
     }
 
-    fun ensurePixels(width: Int, height: Int) {
-        val pixels = width * height
-        val integralSize = (width + 1) * (height + 1)
-        if (integral.size < integralSize) integral = IntArray(integralSize)
-        if (mask.size < pixels) mask = BooleanArray(pixels)
+    fun ensureColumns(width: Int) {
+        if (columns.size < width) {
+            columns = IntArray(width)
+            prefix = IntArray(width + 1)
+        }
+    }
+
+    fun ensureLabels(pixels: Int) {
         if (labels.size < pixels) labels = IntArray(pixels)
     }
 

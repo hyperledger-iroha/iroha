@@ -714,8 +714,7 @@ fn state_get_reserves_exact_available_gas_for_base_overlay_miss_and_tombstone() 
 /// The activation receipts carry authority. Every key a deployed contract writes is scoped to its
 /// own namespace, and a path its interface does not declare is refused outright. Generic programs
 /// cannot reach these syscalls at all
-/// (`generic_summary_rejects_contract_only_syscalls_with_stable_reason`), and a proved artifact
-/// cannot name a receipt (`pipeline::overlay`).
+/// (`generic_summary_rejects_contract_only_syscalls_with_stable_reason`).
 #[test]
 fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
     let declared: StatePath = "declared_user_key".parse().unwrap();

@@ -354,3 +354,107 @@ for a design that fits the budget. The current blinding analysis cannot
 be assumed to cover two sets of openings on the same witness. No extra
 claims, witness values or proof bytes from this diagnostic leave memory.
 Only counts and timings are reported.
+
+## Direct masked opening on the monetary circuit
+
+The optional `--direct-study` build measures a terminal proof with no FRI
+rounds. It is incompatible with the two other studies. The regular payment
+and credit still use FRI. Each direct measurement starts from the same
+assigned monetary inputs and parent proofs, reruns the random generators,
+and commits again under a separate challenge domain. Both parent verifiers
+in the existing circuit still use FRI. A direct proof cannot be forwarded
+as a parent or used to move funds.
+
+```sh
+python3 -B mobile.py "$OUT/direct" --direct-study
+(
+  cd "$OUT/direct/wallet"
+  export CARGO_TARGET_DIR="$OUT/direct-target"
+  cargo test --locked --release --lib -- --nocapture
+  cargo ndk -t arm64-v8a --platform 26 build --release --locked --bin kagemusha-pq-recursive
+)
+```
+
+Use the same strip and USB procedure above with the separate executable
+and an unused output directory. Use only fresh test identities. Each
+`direct role=` line measures an in-memory Norito frame signed with a new
+ML-DSA-65 test key outside the grant. The verifier reconstructs the statement
+from the original request or the actual cyclic payment. It uses only the
+decoded frame and local verification parameters for the proof check. The
+measurement also requires the cyclic reader to reject the direct proof.
+The cyclic reader rejects it at its length bound, before circuit verification.
+A failed diagnostic stops the staged transfer. Only the standard records
+are exported. Timings for the surrounding wallet
+stages include two provers plus negative checks and cannot qualify latency.
+The `send_us` field covers fresh PLONK generation, direct opening, signing
+and packing for that role. It excludes witness assignment, authorization
+and key generation. The `verify_us` field covers frame decoding, signature
+verification and the native proof check.
+
+### Protocol under test
+
+For the pinned 32,768-row circuit, commit the 53 wires, 10 permutation
+columns and 16 quotient chunks in their original challenge order. Retain
+all 79 evaluations at z and the two shifted Z evaluations. The verifier
+replays the challenges, evaluates the fixed columns from its pinned setup
+and checks both PLONK quotient identities. No public column is supplied
+by the sender.
+
+For shift s, write each committed column as
+`f(X) = sum_r X^r p_r(X^4 / s^3)` for r from 0 through 3.
+Every p has at most 8,192 coefficients. Before drawing any batching weights,
+commit the two base-field components of a fresh random extension polynomial
+M of that length in a fourth salted tree. The signed response includes the
+coefficients of a single polynomial Q. It is the sum of M, an independently
+weighted sum of all p, and one independently weighted term for each claim
+`f(a) = y`. Each such term before weighting is
+
+```text
+(sum_r a^r p_r(T) - y) / (T - a^4 / s^3)
+```
+
+The prover checks the remainder. The verifier rejects base-field division
+points. After absorbing Q, draw 64 indices and open each distinct quartet
+once, in sorted order. The four rows at u, -u, iu and -iu recover the
+values of p at `T = u^4 / s^3`. The verifier checks the identity there
+and authenticates the quartets and mask against four distinct roots.
+The product and quotient salts derive from the wire salt at that position.
+Each tree transmits only the siblings outside the queried subtree.
+All field words are canonical little-endian Goldilocks values. The fixed
+`KPDIR001` transcript contains four roots and 81 extension claims. The
+opening contains Q, then 338 words per distinct query, then the four
+bottom-up Merkle frontiers in commitment order.
+
+This is a size and implementation experiment. The 64 draws have no assigned
+security level. The response mask and original blinding schedule require
+a joint hiding analysis for these disclosures. Proximity, Fiat–Shamir
+soundness and a cyclic verifier for this format remain open. Never export
+the direct transcript or use it to authorize a transfer.
+
+### Size check before another split
+
+For this family of encodings let R be the number of residue classes, N the
+trace length, and q the number of distinct cosets opened. With the entire
+masked response sent at quadratic-extension width, and one base-field word
+per residue of each of 79 private columns at each coset, the payload costs
+at least `16 ceil(N / R) + 8 q R × 79` bytes. This omits the signature,
+headers, salts, mask rows and authentication. Even allowing splits that
+the power-of-two domain cannot realize gives the following minima.
+
+```python
+n = 32768
+for q in [1, 22, 64]:
+    print(q, min((16 * ((n+r-1)//r) + 8*q*r*79, r) for r in range(1, n+1)))
+```
+
+One coset costs at least 36,408 bytes at R = 29 in this relaxation.
+For 64 distinct cosets the minimum is 292,864 bytes at R = 4.
+This calculation only applies when sending both the full response and
+the sampled residue values. A new protocol must change one of those costs.
+
+Repeated draws are collapsed to a local sorted set *before* collecting
+paths. There is no peer-supplied position list. This implementation calls
+the striped backend's single-row API for each member of a quartet. The
+backend recomputes the quartet on each call, so the measured opening time
+includes that work. Coalescing those calls could reduce prover time without
+changing the bytes or the gate counts.

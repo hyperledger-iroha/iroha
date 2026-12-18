@@ -109,9 +109,46 @@ pub fn sync_file_ordered(file: &File) -> io::Result<()> {
     platform::sync_file_ordered(file)
 }
 
-/// Order the contents of a staged file before its rename in the same directory.
-/// The caller must sync that directory durably after renaming and before acknowledging publication.
-/// On Apple a device write barrier followed by that full directory sync needs only one cache flush.
+/// Make one open file's data and metadata durable.
+///
+/// Inside a [`durable_commit`] the sync only has to be ordered: the end of the commit makes it
+/// durable.
+///
+/// # Errors
+/// Returns the native sync error; the durability of this file's writes is then unknown.
+pub fn sync_file(file: &File) -> io::Result<()> {
+    platform::sync_file(file)
+}
+
+/// Run `work`, a sequence of publications that must reach storage in order but that nothing
+/// outside may rely on before the last one, as one durable commit.
+///
+/// Every sync that `work` makes on this thread through this crate, by [`sync_file`] or a directory
+/// owner, keeps its place in the sequence. A power failure during `work` therefore leaves a prefix
+/// of the sequence, the same states that separately durable steps leave. When this function
+/// returns, also with an error, everything synced by `work` is durable. On Apple the steps are
+/// ordered with write barriers and one `F_FULLFSYNC` per device ends the commit, where each step
+/// would otherwise flush the device's whole cache. Elsewhere every step is durable by itself.
+///
+/// `work` must not sign, send or acknowledge anything that requires its earlier steps to be
+/// durable. A nested commit joins the outermost one of its thread.
+///
+/// # Errors
+/// Returns the error of `work`, or else `flush_error` of the native error of the final flush; the
+/// durability of everything `work` synced is then unknown.
+pub fn durable_commit<T, E>(
+    work: impl FnOnce() -> Result<T, E>,
+    flush_error: impl FnOnce(io::Error) -> E,
+) -> Result<T, E> {
+    platform::durable_commit(work, flush_error)
+}
+
+/// Order an open file before the durable sync of a directory on the same device.
+///
+/// This serves the contents of a staged file before its rename, and every directory but the last
+/// of a publication that spans several. The caller must durably sync that last directory before
+/// acknowledging the publication. On Apple a device write barrier followed by that full directory
+/// sync needs only one cache flush.
 ///
 /// # Errors
 /// Returns the I/O failure if the file contents cannot be ordered before publication.
@@ -1506,11 +1543,13 @@ impl OwnerDirectory {
 
     /// Remove one safe single-link regular file through this retained owner directory.
     ///
-    /// Existing read permissions are preserved; private files still use [`Self::remove_private`].
+    /// Returns the native identity from the validated removal itself, or `None` if
+    /// absent at admission. A later file at the same name is a separate object.
+    /// Existing read permissions are preserved. Private files use [`Self::remove_private`].
     ///
     /// # Errors
     /// Refuses unsafe or changed files/ancestors and native removal/durability errors.
-    pub fn remove_regular(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
+    pub fn remove_regular(&self, name: impl AsRef<OsStr>) -> io::Result<Option<FileIdentity>> {
         let name = checked_name(name.as_ref())?;
         self.revalidate()?;
         let result = self.inner.remove_regular_native(name);

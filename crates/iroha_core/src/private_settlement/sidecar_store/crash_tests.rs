@@ -2,7 +2,7 @@ use Event::{CleanStaging, CreateChild, OpenLock, OpenRoot, Publish, Remove, Sync
 use PrivateSettlementSidecarLifecycleV1 as Phase;
 use PrivateSettlementSidecarStoreErrorV1 as Error;
 use SidecarInventorySlotV1::{Creating, Held, Vacant};
-use fault_tests::{Event, cut};
+use fault_tests::{Event, cut, cut_flush};
 
 /// Each run gets a fresh namespace. A prefix of length n cuts before call n+1.
 /// The last iteration admits all calls and reopens the acknowledged result.
@@ -141,10 +141,9 @@ fn commit_then_prune(
     Ok(())
 }
 
-fn check_six_reservations(store: &PrivateSettlementFileSidecarStoreV1, digest: Hash) {
+fn check_five_reservations(store: &PrivateSettlementFileSidecarStoreV1, digest: Hash) {
     let state = store.state.lock().unwrap();
     let keys = state.index[&digest].reservations.as_ref().unwrap();
-    assert_eq!(state.pool_reservations.get(&keys.pool_head), Some(&digest));
     assert_eq!(keys.nullifiers.len(), 2);
     for key in &keys.nullifiers {
         assert_eq!(state.nullifier_reservations.get(key), Some(&digest));
@@ -160,7 +159,31 @@ fn promote_audit_prepare_certify_finalize_and_prune_survive_every_write_cut() {
     let fixture = sidecar_fixture();
     let digest = fixture.sidecar.payload_digest();
     let receipt = global_receipt_fixture(&fixture);
-    let other = sidecar_fixture_with_threshold_and_ordinal(1, 1);
+    // Keep another payment live on the same committed anchor through every durable cut.
+    let other = restricted_fixture_from(aps_sidecar_material_fixture_for_payment_v1(
+        1,
+        0,
+        ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+        iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1::KiB16,
+        0x10,
+    ));
+    let first = &fixture.sidecar.payload.statement;
+    let second = &other.sidecar.payload.statement;
+    assert_eq!(
+        (
+            first.route,
+            first.pool_id,
+            first.anchor_epoch,
+            first.anchor_root
+        ),
+        (
+            second.route,
+            second.pool_id,
+            second.anchor_epoch,
+            second.anchor_root
+        )
+    );
+    assert_ne!(first.bundle_id, second.bundle_id);
     let other_digest = other.sidecar.payload_digest();
     every_prefix(
         |root| {
@@ -188,7 +211,7 @@ fn promote_audit_prepare_certify_finalize_and_prune_survive_every_write_cut() {
             let store = open_inventory_test_store(root);
             stage_fixture(&store, &other, other_digest);
             let original = store.staged_lock_evidence_v1().unwrap();
-            assert_eq!(original.counts.total, 6);
+            assert_eq!(original.counts.total, 5);
             interrupt(completed, events, || {
                 commit_then_prune(&store, &fixture, &receipt)
             });
@@ -209,7 +232,7 @@ fn promote_audit_prepare_certify_finalize_and_prune_survive_every_write_cut() {
             );
 
             let reopened = open_inventory_test_store(root);
-            check_six_reservations(&reopened, other_digest);
+            check_five_reservations(&reopened, other_digest);
             let phase = match completed {
                 0..=4 | 14 => None,
                 5..=7 => Some(Phase::Collecting),
@@ -238,8 +261,8 @@ fn promote_audit_prepare_certify_finalize_and_prune_survive_every_write_cut() {
                 assert_eq!(slot_on_disk(root, 1), Some(slot));
             }
             if matches!(phase, Some(Phase::Prepared | Phase::CommitCertified)) {
-                check_six_reservations(&reopened, digest);
-                assert_eq!(reopened.staged_lock_evidence_v1().unwrap().counts.total, 12);
+                check_five_reservations(&reopened, digest);
+                assert_eq!(reopened.staged_lock_evidence_v1().unwrap().counts.total, 10);
             } else {
                 assert_eq!(reopened.staged_lock_evidence_v1().unwrap(), original);
             }
@@ -311,7 +334,7 @@ fn interrupted_promotion_recovery_survives_a_second_cut_at_every_io() {
 
                 let reopened = open_inventory_test_store(root);
                 assert_eq!(reopened.staged_lock_evidence_v1().unwrap(), original);
-                check_six_reservations(&reopened, other_digest);
+                check_five_reservations(&reopened, other_digest);
                 assert!(!staged.exists());
                 let state = reopened.state.lock().unwrap();
                 assert_eq!(
@@ -323,6 +346,53 @@ fn interrupted_promotion_recovery_survives_a_second_cut_at_every_io() {
                     (stopped_before >= 5).then_some(Phase::Collecting)
                 );
             },
+        );
+    }
+}
+
+#[test]
+fn a_failed_final_flush_stops_the_store_until_it_is_reopened() {
+    let fixture = sidecar_fixture();
+    let digest = fixture.sidecar.payload_digest();
+    let expiry = fixture.sidecar.manifest.expiry_height + 1;
+    let tmp = tempfile::tempdir().unwrap();
+    for terminal in [false, true] {
+        let root = tmp.path().join(format!("terminal-{terminal}"));
+        let store = open_inventory_test_store(&root);
+        let run = |store: &PrivateSettlementFileSidecarStoreV1| {
+            if terminal {
+                store
+                    .reconcile_terminal_state(digest, None, None, expiry)
+                    .map(|_| ())
+            } else {
+                store.store(fixture.sidecar.clone()).map(|_| ())
+            }
+        };
+        if terminal {
+            stage_fixture(&store, &fixture, digest);
+        }
+        assert_eq!(
+            cut_flush(1, || run(&store)),
+            (Err(Error::Backend), 1),
+            "terminal {terminal}"
+        );
+        assert!(store.state.lock().unwrap().poisoned);
+        assert_eq!(run(&store), Err(Error::Backend));
+        drop(store);
+
+        let reopened = open_inventory_test_store(&root);
+        assert!(!reopened.state.lock().unwrap().poisoned);
+        assert_eq!(
+            reopened.read_record_v1(digest).unwrap().lifecycle,
+            if terminal {
+                Phase::Expired
+            } else {
+                Phase::Collecting
+            }
+        );
+        assert_eq!(
+            slot_zero(&reopened),
+            if terminal { Vacant } else { Held(digest) }
         );
     }
 }
@@ -375,7 +445,7 @@ fn abort_and_height_expiry_survive_each_terminal_write_cut() {
                 if completed == 0 {
                     assert_eq!(row.lifecycle, Phase::Prepared);
                     assert_eq!(reopened.staged_lock_evidence_v1().unwrap(), original);
-                    check_six_reservations(&reopened, digest);
+                    check_five_reservations(&reopened, digest);
                 } else {
                     assert_eq!(row.lifecycle, terminal);
                     assert!(row.terminal_evidence_digest.is_some());

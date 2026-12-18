@@ -1,8 +1,10 @@
 //! Block-local CPU preparation for the state-independent portion of native transfers.
 
+mod accounts;
 use super::{
     Hash, PoseidonDigestScratch, TransferDeltaTranscript, append_transfer_fields, halo2_poseidon,
 };
+use accounts::Accounts;
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_data_model::{
     asset::instructions::TransferAsset,
@@ -12,12 +14,12 @@ use iroha_data_model::{
 use rayon::{ThreadPool, prelude::*};
 use std::sync::LazyLock;
 
-// This optional scratch has its own process-wide bound. Competing attempts or an
-// allocator refusal simply hash inline. Scratch never consumes State execution credits.
-const MAX_PAYMENTS: usize = 2048;
+// Cover a full large proposal. The separate process-wide scratch pool fits two
+// concurrent 20,000-payment plans without consuming State execution credits.
+const MAX_PAYMENTS: usize = 32_768;
 const MAX_WORDS: usize = 40;
 static PREPARATION_BUDGET: LazyLock<AllocationBudget> =
-    LazyLock::new(|| AllocationBudget::new(4 * MAX_PAYMENTS * size_of::<PaymentDigest>()));
+    LazyLock::new(|| AllocationBudget::new(16 * 1024 * 1024));
 
 struct PaymentDigest {
     call: Hash,
@@ -29,44 +31,78 @@ struct PaymentDigest {
 impl PaymentDigest {
     // A 32-byte call hash and the byte delimiter occupy the last five words.
     // Rounding down to a whole sponge block also works for unaligned fields.
-    fn prefix(&self) -> &[u64] {
-        let end = self.len.saturating_sub(5) & !1;
-        &self.words[..end]
+    fn prefix(&self) -> &[[u64; 2]] {
+        self.words[..self.len.saturating_sub(5)].as_chunks::<2>().0
     }
 }
 
-// In lexicographic order all rows sharing a prefix are contiguous. Keep the
-// sponge states down the previous row's path; only the new branch needs work.
-fn hash_payment_chunk(rows: &mut [PaymentDigest]) {
+// Walk a compressed radix tree over sorted pairs, without allocating nodes.
+// The first and last rows determine the common prefix of the entire slice.
+// Absorb it once before distributing branches, even across worker boundaries.
+fn hash_payment_chunk(
+    rows: &mut [PaymentDigest],
+    state: halo2_poseidon::PoseidonWordPrefix,
+    depth: usize,
+    grain: usize,
+) {
+    // A singleton has no more shared work. Finish directly from the
+    // inherited state without comparing its remaining pairs to themselves.
     if let [row] = rows {
-        row.digest = Some(Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
-            &row.words[..row.len],
-        )));
+        row.digest = Some(Hash::prehashed(
+            state.hash_suffix(&row.words[2 * depth..row.len]),
+        ));
         return;
     }
-    let mut previous = &[][..];
-    let mut states = [halo2_poseidon::PoseidonWordPrefix::new(&[]); MAX_WORDS / 2 + 1];
-    for row in rows {
-        let prefix_len = row.prefix().len();
-        let (pairs, _) = row.words[..prefix_len].as_chunks::<2>();
-        let shared = pairs
-            .iter()
-            .zip(previous)
-            .take_while(|(a, b)| a == b)
-            .count();
-        for i in shared..pairs.len() {
-            states[i + 1] = states[i].extend(std::slice::from_ref(&pairs[i]));
+    let Some((first, last)) = rows.first().zip(rows.last()) else {
+        return;
+    };
+    let first = &first.prefix()[depth..];
+    let last = &last.prefix()[depth..];
+    let common = first.iter().zip(last).take_while(|(a, b)| a == b).count();
+    let state = state.extend(&first[..common]);
+    let shared = depth + common;
+    if common == first.len() && common == last.len() {
+        let start = 2 * shared;
+        let finish = |row: &mut PaymentDigest| {
+            row.digest = Some(Hash::prehashed(
+                state.hash_suffix(&row.words[start..row.len]),
+            ));
+        };
+        if rows.len() > grain {
+            rows.par_chunks_mut(grain)
+                .for_each(|chunk| chunk.iter_mut().for_each(finish));
+        } else {
+            rows.iter_mut().for_each(finish);
         }
-        row.digest = Some(Hash::prehashed(
-            states[pairs.len()].hash_suffix(&row.words[prefix_len..row.len]),
-        ));
-        previous = pairs;
+        return;
+    }
+    // None groups the rows that end here. Every other child shares at least
+    // one more pair, so recursion is bounded by the packed preimage width.
+    let same_branch =
+        |a: &PaymentDigest, b: &PaymentDigest| a.prefix().get(shared) == b.prefix().get(shared);
+    let branch = |chunk: &mut [PaymentDigest]| hash_payment_chunk(chunk, state, shared, grain);
+    if rows.len() > grain {
+        rows.par_chunk_by_mut(same_branch).for_each(branch);
+    } else {
+        rows.chunk_by_mut(same_branch).for_each(branch);
+    }
+}
+
+fn hash_payments(rows: &mut [PaymentDigest], pool: Option<&ThreadPool>) {
+    rows.sort_unstable_by(|left, right| left.prefix().cmp(right.prefix()));
+    let initial = halo2_poseidon::PoseidonWordPrefix::new(&[]);
+    match pool {
+        Some(pool) if rows.len() > 1 && pool.current_num_threads() > 1 => {
+            let grain = rows.len().div_ceil(pool.current_num_threads()).clamp(1, 32);
+            pool.install(|| hash_payment_chunk(rows, initial, 0, grain));
+        }
+        _ => hash_payment_chunk(rows, initial, 0, usize::MAX),
     }
 }
 
 /// Locally computed hashes, retained only through validation of the original block.
 #[derive(Default)]
-pub(crate) struct PreparedTransferDigests(Option<ChargedBuffer<PaymentDigest>>);
+pub(crate) struct PreparedTransferDigests(Option<ChargedBuffer<PaymentDigest>>, Accounts);
 
 impl PreparedTransferDigests {
     /// Pack admitted signed payments on the caller's thread, then hash independent
@@ -75,6 +111,7 @@ impl PreparedTransferDigests {
         sources: impl Iterator<Item = (Hash, &'a SignedTransaction)>,
         pool: Option<&ThreadPool>,
     ) -> Self {
+        let mut accounts = Accounts::new(sources.size_hint().1.unwrap_or(0), &PREPARATION_BUDGET);
         let payments = sources.filter_map(|(call, signed)| {
             let Executable::Instructions(instructions) = signed.instructions() else {
                 return None;
@@ -100,7 +137,10 @@ impl PreparedTransferDigests {
                 && !payment.object.is_zero())
             .then_some((call, payment))
         });
-        Self::prepare(payments, pool, &PREPARATION_BUDGET)
+        let payments = payments.inspect(|(_, payment)| accounts.observe(payment.source.account()));
+        let mut plan = Self::prepare(payments, pool, &PREPARATION_BUDGET);
+        plan.1 = accounts;
+        plan
     }
 
     fn prepare<'a>(
@@ -108,15 +148,23 @@ impl PreparedTransferDigests {
         pool: Option<&ThreadPool>,
         budget: &AllocationBudget,
     ) -> Self {
-        let mut payments = payments.take(MAX_PAYMENTS).peekable();
+        let mut payments = payments.peekable();
         if payments.peek().is_none() {
             return Self::default();
         }
+        // Size a partial plan under contention. This observation is only a hint:
+        // ChargedBuffer still admits the entire backing before allocation. A race
+        // or a missed row takes the ordinary exact scalar path at both consumers.
+        let available = budget.limit_bytes().saturating_sub(budget.reserved_bytes());
         let capacity = payments
             .size_hint()
             .1
             .unwrap_or(MAX_PAYMENTS)
-            .min(MAX_PAYMENTS);
+            .min(MAX_PAYMENTS)
+            .min(available / size_of::<PaymentDigest>());
+        if capacity == 0 {
+            return Self::default();
+        }
         let Ok(mut rows) = ChargedBuffer::new(capacity, budget) else {
             return Self::default();
         };
@@ -124,7 +172,7 @@ impl PreparedTransferDigests {
         if scratch.try_reserve_exact(MAX_WORDS).is_err() {
             return Self::default();
         }
-        for (call, transfer) in payments {
+        for (call, transfer) in payments.take(capacity) {
             scratch.clear();
             append_transfer_fields(
                 &mut scratch,
@@ -149,24 +197,9 @@ impl PreparedTransferDigests {
                 break;
             }
         }
-        let rows_slice = rows.as_mut_slice();
-        rows_slice.sort_unstable_by(|left, right| left.prefix().cmp(right.prefix()));
-        match pool {
-            Some(pool) if rows_slice.len() > 1 => {
-                let chunk_len = rows_slice
-                    .len()
-                    .div_ceil(pool.current_num_threads())
-                    .clamp(1, 32);
-                pool.install(|| {
-                    rows_slice
-                        .par_chunks_mut(chunk_len)
-                        .for_each(hash_payment_chunk)
-                });
-            }
-            _ => hash_payment_chunk(rows_slice),
-        }
+        hash_payments(rows.as_mut_slice(), pool);
         rows.as_mut_slice().sort_unstable_by_key(|row| row.call);
-        Self(Some(rows))
+        Self(Some(rows), Accounts::default())
     }
 
     /// Check every packed word of the actual occurrence, including the call and
@@ -326,8 +359,7 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        rows.sort_unstable_by(|a, b| a.prefix().cmp(b.prefix()));
-        hash_payment_chunk(&mut rows);
+        hash_payments(&mut rows, None);
         for row in rows {
             assert_eq!(
                 row.digest,
@@ -335,6 +367,48 @@ mod tests {
                     &row.words[..row.len]
                 )))
             );
+        }
+    }
+
+    #[test]
+    fn nested_ragged_and_repeated_prefixes_match_scalar_across_workers() {
+        // One prefix ends at each possible depth. The largest sibling group
+        // spans several worker chunks and differs only in its private suffix.
+        let mut rows = (0..97_usize)
+            .rev()
+            .map(|index| {
+                let mut words = [7; MAX_WORDS];
+                let len = 5 + index.min(MAX_WORDS - 5);
+                words[len - 1] = index as u64;
+                if index >= 80 {
+                    words[21] = (index % 3) as u64;
+                }
+                PaymentDigest {
+                    call: Hash::new(index.to_le_bytes()),
+                    words,
+                    len,
+                    digest: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        for workers in [1, 2, 5] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            hash_payments(&mut [], Some(&pool));
+            rows.rotate_left(37);
+            hash_payments(&mut rows, Some(&pool));
+            for row in &mut rows {
+                assert_eq!(
+                    row.digest.take(),
+                    Some(Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
+                        &row.words[..row.len]
+                    ))),
+                    "length {} on {workers} workers",
+                    row.len
+                );
+            }
         }
     }
 
@@ -390,6 +464,64 @@ mod tests {
                 hints.lookup(&calls[1], scratch.pack(&delta, &calls[0])),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn full_block_preparation_covers_the_tail_and_releases_its_charge() {
+        let (payment, delta) = payment();
+        let count = 20_000_usize;
+        let row_bytes = size_of::<PaymentDigest>();
+        assert!(2 * count * row_bytes <= PREPARATION_BUDGET.limit_bytes());
+        let budget = AllocationBudget::new(count * row_bytes);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let call = |index: usize| Hash::new(index.to_le_bytes());
+        let hints = PreparedTransferDigests::prepare(
+            (0..count).map(|index| (call(index), &payment)),
+            Some(&pool),
+            &budget,
+        );
+        assert_eq!(budget.reserved_bytes(), count * row_bytes);
+        let mut scratch = PoseidonDigestScratch::default();
+        for index in [0, 2_047, 2_048, 4_096, count - 1] {
+            let hash = call(index);
+            assert_eq!(
+                hints.lookup(&hash, scratch.pack(&delta, &hash)),
+                Some(poseidon_preimage_digest(&delta, &hash))
+            );
+        }
+        drop(hints);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn partial_plan_under_contention_hashes_unprepared_calls_inline() {
+        let (payment, delta) = payment();
+        let calls = [
+            Hash::new(b"first"),
+            Hash::new(b"second"),
+            Hash::new(b"third"),
+        ];
+        let budget = AllocationBudget::new(3 * size_of::<PaymentDigest>());
+        let competing = ChargedBuffer::<PaymentDigest>::new(1, &budget).unwrap();
+        let hints = PreparedTransferDigests::prepare(
+            calls.into_iter().map(|hash| (hash, &payment)),
+            None,
+            &budget,
+        );
+        assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
+        drop(competing);
+        let mut scratch = PoseidonDigestScratch::default();
+        for (index, hash) in calls.iter().enumerate() {
+            let expected = poseidon_preimage_digest(&delta, hash);
+            assert_eq!(
+                hints.lookup(hash, scratch.pack(&delta, hash)),
+                (index < 2).then_some(expected)
+            );
+            assert_eq!(hints.digest(&delta, hash, &mut scratch), expected);
         }
     }
 

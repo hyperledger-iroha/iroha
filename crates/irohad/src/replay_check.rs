@@ -11,6 +11,8 @@
 //! the configured upgrade checkpoint. Every later block is re-executed and its execution result
 //! compared with the stored certificate ([`iroha_core::sumeragi::node::replay_check`]). The
 //! tiered-state backend stays detached and runtime-provider credentials are never opened.
+//! For signed NPoS PqV1 epochs the PQ launcher also reads bounded public ceremony
+//! frames from its stopped validator's home. It never opens beacon custody or publishes.
 //! Ordinary configuration parsing still reads its configured node key files; replay uses only
 //! their public identities. Progress goes to standard error; standard output ends with the
 //! one-line JSON report. A matched nonempty replay also observes the unchanged native SoraFS
@@ -344,13 +346,25 @@ fn check_replay_with_owner(
     config: &Config,
     on_matched: impl FnOnce(MatchedReplay<'_>, &Arc<State>) -> ReportResult<(), MainError>,
 ) -> ReportResult<ReplayCheckReportV1, MainError> {
-    check_replay_observed(config, |_, _| {}, on_matched)
+    check_replay_observed(config, false, |_, _| {}, on_matched)
+}
+
+// Do not initialize the live publisher. Its commissioning path creates
+// directories and opens local custody, neither of which belongs in a check.
+fn attach_public_beacon_frames(state: &State) -> std::io::Result<()> {
+    let root = iroha_fs::OwnerDirectory::open(std::env::current_dir()?)?
+        .open_private_child("pq-finality")?;
+    state.attach_pq_beacon_replay(
+        root.open_child("beacon-inbox")?,
+        root.open_child("beacon-committed")?,
+    )
 }
 
 // A point-in-time observer may detach bounded evidence on the temporary
 // State. No evidence is released until the entire ordinary replay succeeds.
 fn check_replay_observed(
     config: &Config,
+    pq_launcher: bool,
     mut observe: impl FnMut(&State, u64),
     on_matched: impl FnOnce(MatchedReplay<'_>, &Arc<State>) -> ReportResult<(), MainError>,
 ) -> ReportResult<ReplayCheckReportV1, MainError> {
@@ -423,7 +437,7 @@ fn check_replay_observed(
         },
     )
     .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
-    // Everything below reads only the copy: release the original store's lock.
+    // Further Kura reads use the copy. Release the original store's lock.
     drop(source);
     eprintln!(
         "check-replay: copied the store into {} ({} s)",
@@ -476,6 +490,20 @@ fn check_replay_observed(
     };
     configure_state(&mut state, config, from_snapshot, &lane_manifests)?;
     let state: Arc<State> = Arc::from(state);
+    if pq_launcher
+        && consensus_mode == iroha_data_model::block::consensus::ConsensusMode::Npos
+        && context.root_scope == iroha_data_model::block::consensus::SumeragiRootScope::Global
+        && network_id.as_bytes() != &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
+    {
+        let (epoch, _) = iroha_data_model::sumeragi_finality::authenticated_genesis(genesis)
+            .map_err(|error| failure(error.to_string()))?
+            .into_parts();
+        if epoch.authorization.beacon
+            == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1
+        {
+            attach_public_beacon_frames(&state).change_context(MainError::CheckReplay)?;
+        }
+    }
     match state.committed_height() {
         0 => eprintln!("check-replay: re-executing signed genesis"),
         height => eprintln!("check-replay: starting from the snapshot at height {height}"),
@@ -838,8 +866,12 @@ mod sponsor_stage_tests {
 ///
 /// [`MainError::CheckReplay`] when the check could not run, or after printing a report whose
 /// replay diverged or lacks history.
-pub fn run_check_replay(config: &Config) -> ReportResult<(), MainError> {
-    let report = check_replay(config)?;
+pub fn run_check_replay(config: &Config, pq_launcher: bool) -> ReportResult<(), MainError> {
+    let report = if pq_launcher {
+        check_replay_observed(config, true, |_, _| {}, |_, _| Ok(()))?
+    } else {
+        check_replay(config)?
+    };
     let json = norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?;
     println!("{json}");
     if report.is_ok() {

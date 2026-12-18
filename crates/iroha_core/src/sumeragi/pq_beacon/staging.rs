@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct BeaconStaging {
+    pub(super) custody: std::sync::OnceLock<Box<super::live::Custody>>,
     pub(super) inbox: std::sync::OnceLock<Box<super::inbox::Inbox>>,
     candidate: Mutex<Option<Arc<PublicCandidate>>>,
     election: Mutex<Option<Arc<StagedElection>>>,

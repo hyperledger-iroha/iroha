@@ -64,6 +64,22 @@ fn fixture_with_effects(
     fixture_with_effects_in_root(pipeline_transfer, fee_and_protocol, None)
 }
 
+fn pipeline_gas(body: &[InstructionBox], index: usize) -> u64 {
+    let instructions = crate::gas::meter_instructions(body, &crate::gas::DEFAULT_ZK_GAS)
+        .expect("gas quote must complete for this fixture");
+    // Both inputs use Alice. Only the successful first input records her controller.
+    if index == 0 {
+        instructions
+            + crate::gas::account_controller_record_gas(
+                &iroha_data_model::account::AccountController::single(
+                    ALICE_KEYPAIR.public_key().clone(),
+                ),
+            )
+    } else {
+        instructions
+    }
+}
+
 fn fixture_with_effects_in_root(
     pipeline_transfer: bool,
     fee_and_protocol: bool,
@@ -429,8 +445,7 @@ fn fixture_with_effects_in_root(
         ))],
         vec![Unregister::trigger("owned_inventory_absent".parse().unwrap()).into()],
     ] {
-        let gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
-            .expect("gas quote must complete for this fixture");
+        let gas = pipeline_gas(&body, contexts.len());
         let mut tx = TransactionBuilder::new(
             state.network_id,
             ALICE_ID.clone(),
@@ -708,10 +723,7 @@ fn known_rejected_call_capture_and_typed_protocol_extra_remain_owned() {
         let Executable::Instructions(body) = transaction.instructions() else {
             panic!("instruction fee fixture")
         };
-        Quantity::from(
-            crate::gas::meter_instructions(body.as_ref(), &crate::gas::DEFAULT_ZK_GAS)
-                .expect("gas quote must complete for this fixture"),
-        )
+        Quantity::from(pipeline_gas(body.as_ref(), index))
     };
     let success_fee = gas_fee(0);
     let rejected_fee = gas_fee(1);

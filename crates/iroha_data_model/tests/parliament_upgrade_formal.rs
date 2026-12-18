@@ -1,4 +1,6 @@
-//! Replay Lean's Parliament ballot, validator support, frozen notice and receipt custody decisions.
+//! Replay Lean's Parliament ballot, validator support, frozen windows and receipt custody decisions.
+
+use std::num::NonZeroU64;
 
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, PublicKey};
 use iroha_data_model::{
@@ -18,8 +20,7 @@ use iroha_data_model::{
         definition::SelectionId,
         lifecycle::{
             ChangeSetId, ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1, RootScopeV1,
-            RuntimeNoticeV1, SignedSupportAttestationV1, SupportAttestationV1, committee_digest,
-            committee_supports,
+            RuntimeNoticeV1, SignedSupportAttestationV1, SupportAttestationV1, committee_supports,
         },
     },
 };
@@ -30,6 +31,7 @@ struct Vectors {
     ballots: Vec<Ballot>,
     support: Vec<Support>,
     notices: Vec<Notice>,
+    windows: Vec<Window>,
     receipt_traces: Vec<ReceiptTrace>,
 }
 
@@ -62,7 +64,6 @@ struct Support {
 struct Witness {
     validator: u8,
     signer: u8,
-    bound_members: Vec<u8>,
     change: u8,
     valid_from: u64,
     valid_until: u64,
@@ -76,6 +77,16 @@ struct Notice {
     cushion: u64,
     now: u64,
     elapsed: bool,
+}
+
+#[derive(Debug, JsonDeserialize)]
+struct Window {
+    effective: u64,
+    blocks: NonZeroU64,
+    valid_from: u64,
+    valid_until: u64,
+    end: Option<u64>,
+    covers: bool,
 }
 
 #[derive(JsonDeserialize)]
@@ -180,7 +191,6 @@ impl Witness {
             change_set: ChangeSetId([self.change; 32]),
             predecessor: SelectionId([2; 32]),
             successor: SelectionId([3; 32]),
-            committee: committee_digest(&committee(&self.bound_members)).unwrap(),
             tested_checkpoint: 90,
             valid_from: self.valid_from,
             valid_until: self.valid_until,
@@ -208,32 +218,63 @@ fn signed_committee_support_matches_lean() {
     }
 }
 
+fn scheduled(effective_height: u64, support_window_blocks: NonZeroU64) -> ChangeSetRecordV1 {
+    ChangeSetRecordV1 {
+        change_set: ChangeSetV1 {
+            network: network(),
+            root: RootScopeV1::Universal,
+            predecessor: SelectionId([2; 32]),
+            successor: SelectionId([3; 32]),
+            effective_height,
+            publish: Vec::new(),
+            transitions: Vec::new(),
+            qualification: [0; 32],
+        },
+        status: ChangeSetStatusV1::Scheduled,
+        proposed_ms: 0,
+        approved_height: 1,
+        approved_ms: 0,
+        notice: RuntimeNoticeV1 {
+            blocks: 0,
+            ms: 0,
+            approval_cushion_ms: 0,
+        },
+        support_window_blocks,
+        attestations: Vec::new(),
+    }
+}
+
 #[test]
 fn frozen_notice_matches_lean() {
     for case in vectors().notices {
-        let record = ChangeSetRecordV1 {
-            change_set: ChangeSetV1 {
-                network: network(),
-                root: RootScopeV1::Universal,
-                predecessor: SelectionId([2; 32]),
-                successor: SelectionId([3; 32]),
-                effective_height: 100,
-                publish: Vec::new(),
-                transitions: Vec::new(),
-                qualification: [0; 32],
-            },
-            status: ChangeSetStatusV1::Scheduled,
-            proposed_ms: case.proposed,
-            approved_height: 1,
-            approved_ms: case.approved,
-            notice: RuntimeNoticeV1 {
-                blocks: 0,
-                ms: case.delay,
-                approval_cushion_ms: case.cushion,
-            },
-            attestations: Vec::new(),
-        };
+        let mut record = scheduled(100, NonZeroU64::MIN);
+        record.proposed_ms = case.proposed;
+        record.approved_ms = case.approved;
+        record.notice.ms = case.delay;
+        record.notice.approval_cushion_ms = case.cushion;
         assert_eq!(record.notice_elapsed(case.now), case.elapsed, "{case:?}");
+    }
+}
+
+#[test]
+fn checked_window_and_signed_coverage_match_lean() {
+    for case in vectors().windows {
+        let record = scheduled(case.effective, case.blocks);
+        let end = record.support_window_end();
+        assert_eq!(end, case.end, "{case:?}");
+        let vote = Witness {
+            validator: 1,
+            signer: 1,
+            change: 7,
+            valid_from: case.valid_from,
+            valid_until: case.valid_until,
+        }
+        .signed();
+        let covers = end.is_some_and(|end| {
+            vote.attestation
+                .covers(ChangeSetId([7; 32]), case.effective, end)
+        });
+        assert_eq!(covers, case.covers, "{case:?}");
     }
 }
 

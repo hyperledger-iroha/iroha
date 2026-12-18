@@ -13,8 +13,52 @@
 
 use super::*;
 use crate::queue::RoutingDecision;
+use crate::state::output_publication::{ExternalEventSeal, FinalizedPublicationSurface};
 use crate::sumeragi::block_store::{AppendedWireIdentity, can_reuse_publication_wire};
 use iroha_data_model::block::SharedSignedBlock;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEASURED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Remeasure the retained rows independently of the producer's byte counter.
+/// Nonnegative checked sums are independent of grouping. On any refusal, replay
+/// the immutable rows in order so the original first error is preserved.
+pub(super) fn retained_row_bytes(
+    rows: &[ExecutionOutputV1],
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<u64, String> {
+    use rayon::prelude::*;
+
+    let measure = |chunk: &[ExecutionOutputV1]| {
+        chunk.iter().try_fold(0_u64, |total, row| {
+            #[cfg(test)]
+            MEASURED_ROWS.set(MEASURED_ROWS.get() + 1);
+            let bytes = norito::canonical_frame_len(row).map_err(|error| error.to_string())?;
+            total
+                .checked_add(u64::try_from(bytes).map_err(|_| "row length exceeds u64")?)
+                .ok_or_else(|| "retained row bytes overflow".to_owned())
+        })
+    };
+    if rows.len() >= 256
+        && norito::core::unmetered_encode_root()
+        && let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1)
+        && let Some(total) = pool.install(|| {
+            rows.par_chunks(64)
+                .map(|chunk| {
+                    if !norito::core::unmetered_encode_root() {
+                        return None;
+                    }
+                    measure(chunk).ok()
+                })
+                .try_reduce(|| 0_u64, u64::checked_add)
+        })
+    {
+        return Ok(total);
+    }
+    measure(rows)
+}
 
 /// Block validation supplies the actual fragment count before attachment.
 /// Rows, sources, receipts, transcripts and applying policy remain State-owned.
@@ -138,6 +182,15 @@ impl<'block> MeasuredOutputAttachment<'block> {
         })
     }
 
+    fn from_valid(valid: &'block crate::block::ValidBlock) -> Option<Self> {
+        let (block, (wire_bytes, wire_hash)) = valid.measured_execution_wire()?;
+        Some(Self {
+            block,
+            wire_bytes,
+            wire_hash,
+        })
+    }
+
     fn after_append(
         block: &'block SharedSignedBlock,
         appended: Option<AppendedWireIdentity<'_>>,
@@ -200,6 +253,16 @@ impl<'block> VerifiedExecutionOutput<'block> {
 }
 
 impl StateBlock<'_> {
+    /// Reuse the original attachment only after rejoining this State's seal.
+    pub(crate) fn verified_valid_execution_output<'block>(
+        &self,
+        valid: &'block crate::block::ValidBlock,
+    ) -> Result<VerifiedExecutionOutput<'block>, String> {
+        MeasuredOutputAttachment::from_valid(valid)
+            .and_then(|attachment| self.verified_attachment(attachment))
+            .unwrap_or_else(|| self.verified_execution_output(valid.as_ref()))
+    }
+
     /// Rejoin the original header and attachment after checking the complete output seal.
     pub(crate) fn verified_execution_output<'block>(
         &self,
@@ -232,7 +295,13 @@ impl StateBlock<'_> {
         if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
             return None;
         }
-        let attachment = MeasuredOutputAttachment::measure(block).ok()?;
+        self.verified_attachment(MeasuredOutputAttachment::measure(block).ok()?)
+    }
+
+    fn verified_attachment<'block>(
+        &self,
+        attachment: MeasuredOutputAttachment<'block>,
+    ) -> Option<Result<VerifiedExecutionOutput<'block>, String>> {
         let sealed = self.bound_seal(&attachment)?;
         Some(
             self.verify_measured_output_seal(sealed, &attachment)
@@ -273,10 +342,30 @@ impl StateBlock<'_> {
         &mut self,
         witness: &iroha_data_model::block::consensus::ExecWitness,
     ) -> Result<(), String> {
+        self.bind_publication_witness(PublicationWitness::Borrowed(witness), None)
+    }
+
+    /// The recorder has already hashed this immutable witness during retention.
+    pub(in crate::state) fn bind_captured_execution_output_witness(
+        &mut self,
+        witness: &crate::state::CapturedExecWitness,
+        prepared_events: Option<ExternalEventSeal>,
+    ) -> Result<(), String> {
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return self.bind_execution_output_witness(witness.wire());
+        }
+        self.bind_publication_witness(PublicationWitness::Captured(witness), prepared_events)
+    }
+
+    fn bind_publication_witness(
+        &mut self,
+        witness: PublicationWitness<'_>,
+        prepared_events: Option<ExternalEventSeal>,
+    ) -> Result<(), String> {
         if self.execution_output_plan.is_none() {
             return Ok(());
         }
-        let surface = crate::state::output_publication::FinalizedPublicationSurface::capture(self)?;
+        let surface = FinalizedPublicationSurface::capture_against(self, None, prepared_events)?;
         let Some(plan) = self
             .fields
             .as_mut()
@@ -289,7 +378,7 @@ impl StateBlock<'_> {
         let ExecutionOutputPlanState::Sealed(sealed) = plan else {
             return Err("witness capture requires completed execution outputs".into());
         };
-        let hash = HashOf::new(witness);
+        let hash = witness.hash();
         match sealed.witness_hash {
             Some(previous) if previous != hash => {
                 Err("captured execution witness changed after sealing".into())
@@ -305,6 +394,23 @@ impl StateBlock<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// Compare the original captured witness using the same attachment that was
+    /// checked at execution. The State seal and publication surface are still live checks.
+    pub(crate) fn verify_valid_execution_witness(
+        &self,
+        valid: &crate::block::ValidBlock,
+        witness: &crate::state::CapturedExecWitness,
+    ) -> Result<(u64, Hash), String> {
+        let Some(measured) = MeasuredOutputAttachment::from_valid(valid) else {
+            return self.verify_captured_execution_witness(valid.as_ref(), witness);
+        };
+        self.verify_publication_witness(
+            valid.as_ref(),
+            PublicationWitness::Captured(witness),
+            || Ok(measured),
+        )
     }
 
     /// Check the retained original witness owner against the exact original sealed
@@ -640,6 +746,7 @@ impl StateBlock<'_> {
         ) -> Result<ExecutionOutputSealMetadata, E>,
     ) -> Result<(), ExecutionOutputSealError<E>> {
         self.execute_and_seal_ordinary_outputs_with_amx(block, genesis, finalize, None)
+            .map(drop)
     }
 
     pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>(
@@ -651,10 +758,11 @@ impl StateBlock<'_> {
             &SignedBlock,
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
-        amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
-    ) -> Result<(), ExecutionOutputSealError<E>> {
+        mut amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
+    ) -> Result<Option<(u64, Hash)>, ExecutionOutputSealError<E>> {
         self.reserve_ordinary_execution_outputs(block)?;
-        let execution = self.execute_ordinary_output_plan_with_amx(block, genesis, amx_legs);
+        let execution =
+            self.execute_ordinary_output_plan_with_amx(block, genesis, amx_legs.as_deref_mut());
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
         execution?;
@@ -677,15 +785,22 @@ impl StateBlock<'_> {
                 return Err(ExecutionOutputSealError::RejectedGenesis(rejection));
             }
         }
-        let attachment = self.attach_execution_outputs(block, finalize)?;
+        // The unmerged native execution owner still holds the original funded wire.
+        // Output attachment checks it against the entire live proposal before borrowing.
+        let proposal_wire = amx_legs.and_then(|bank| bank.proposal_wire());
+        let attachment = self.attach_execution_outputs(block, finalize, proposal_wire)?;
         // The seal was just minted from this very attachment, under the same immutable
         // borrow, after `set_execution_outputs` accepted it (`bound_seal`).
-        let sealed = match self.bound_seal(&attachment) {
+        let bound = self.bound_seal(&attachment);
+        let sealed = match bound {
             Some(sealed) => sealed,
             None => self.validated_output_seal(attachment.block)?,
         };
         self.verify_measured_output_seal(sealed, &attachment)?;
-        Ok(())
+        Ok(
+            (bound.is_some() && attachment.block.commit_certificate().is_none())
+                .then_some((attachment.wire_bytes, attachment.wire_hash)),
+        )
     }
 
     /// Exercise the attachment in isolation before a fixture runs its own checks.
@@ -699,7 +814,8 @@ impl StateBlock<'_> {
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
     ) -> Result<(), ExecutionOutputSealError<E>> {
-        self.attach_execution_outputs(block, finalize).map(drop)
+        self.attach_execution_outputs(block, finalize, None)
+            .map(drop)
     }
 
     /// Consume completed execution and bind its final metadata to the borrowed block.
@@ -713,6 +829,7 @@ impl StateBlock<'_> {
             &SignedBlock,
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
+        proposal_wire: Option<&[u8]>,
     ) -> Result<MeasuredOutputAttachment<'block>, ExecutionOutputSealError<E>> {
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
@@ -737,7 +854,7 @@ impl StateBlock<'_> {
         let result = (|block: &'block mut SignedBlock| {
             // Reauthenticate auxiliary proposal bodies before any finalizer work;
             // equal headers and Network roots alone do not bind those bytes.
-            let input_root = checked_proposal_input_root(block)?();
+            let input_root = ExecutionSource::checked(block)?.input_root();
             if retained.proposal != block.hash()
                 || block.header() != state._curr_block
                 || retained.input_root != input_root
@@ -800,12 +917,8 @@ impl StateBlock<'_> {
                         other => ExecutionOutputSealError::Owner(other.to_string()),
                     })?;
             }
-            let tx_set = iroha_data_model::nexus::axt_ordered_transaction_set_digest_v1(
-                (0..block.network_entrypoint_count()).map(|index| {
-                    block
-                        .network_entrypoint_at(index)
-                        .expect("immutable Network count and source positions agree")
-                }),
+            let tx_set = iroha_data_model::nexus::axt_ordered_transaction_slice_digest_v1(
+                block.external_entrypoints_slice(),
             )
             .map_err(|error| error.to_string())?;
             state.set_fastpq_tx_set_hash(tx_set.into());
@@ -819,12 +932,10 @@ impl StateBlock<'_> {
             let policy = state.axt_policy_snapshot();
             let transitions = state.axt_authorization_transitioned().clone();
             let limits = state.frozen_output_capacity()?.policy.limits();
-            let measured = retained.rows.iter().try_fold(0_u64, |total, row| {
-                let bytes = norito::canonical_frame_len(row).map_err(|error| error.to_string())?;
-                total
-                    .checked_add(u64::try_from(bytes).map_err(|_| "row length exceeds u64")?)
-                    .ok_or_else(|| "retained row bytes overflow".to_owned())
-            })?;
+            let measured = retained_row_bytes(
+                &retained.rows,
+                state.state_ref.pipeline_parallelism().pool().as_deref(),
+            )?;
             if measured != retained.row_bytes {
                 return Err("retained rows differ from their consumed output budget".into());
             }
@@ -880,6 +991,7 @@ impl StateBlock<'_> {
                     policy,
                     transitions,
                     &limits,
+                    proposal_wire,
                 )
                 .map_err(|error| error.to_string())?;
             if let Some(ledgers) = retained.lifecycle_custody {

@@ -16,8 +16,9 @@
 //! [`crate::encryption::Cipher`]. [`crate::encryption::ChaCha20Poly1305`] is the only one,
 //! as it is the only one used by the Iroha p2p transport protocol.
 //!
-//! Every encryptor method runs the cipher through the two [`crate::encryption::Cipher`]
-//! kernels. They are monomorphic functions of this crate, so a consumer executes the code
+//! The portable [`crate::encryption::Cipher`] kernels are monomorphic functions of this
+//! crate. With `p2p-accel`, [`SymmetricEncryptor::new_for_transport`] uses the TLS
+//! provider's in-place implementation of the same algorithm. A consumer executes the code
 //! this crate generates for the cipher whatever its own build profile is. A generic
 //! [`aead::AeadInOut`] call is instead instantiated in the crate that makes it: a node built
 //! without optimization then seals and opens every transport frame with an unoptimized
@@ -73,8 +74,16 @@ fn nonce_from_slice<E: AeadCore>(bytes: &[u8]) -> Result<aead::Nonce<E>, Error> 
 }
 mod sealed {
     /// Only this crate names the algorithms whose kernels it compiles.
-    pub trait Sealed {}
-    impl Sealed for super::ChaCha20Poly1305 {}
+    pub trait Sealed {
+        /// Native implementation of exactly this cipher, including nonce and tag sizes.
+        #[cfg(feature = "p2p-accel")]
+        const TRANSPORT_ALGORITHM: &'static aws_lc_rs::aead::Algorithm;
+    }
+    impl Sealed for super::ChaCha20Poly1305 {
+        #[cfg(feature = "p2p-accel")]
+        const TRANSPORT_ALGORITHM: &'static aws_lc_rs::aead::Algorithm =
+            &aws_lc_rs::aead::CHACHA20_POLY1305;
+    }
 }
 /// An AEAD algorithm whose detached seal and open kernels this crate compiles.
 ///
@@ -137,6 +146,65 @@ fn split_tag<E: AeadCore>(body: &mut [u8]) -> Option<(&mut [u8], &mut [u8])> {
         TagPosition::Postfix => body.split_at_mut(message_len),
     })
 }
+// One key owner per encryptor. Cloning a transport handle shares its immutable
+// native key context. Neither backend changes nonce generation or framing.
+#[derive(Debug, Clone)]
+enum Backend<E> {
+    Portable(E),
+    #[cfg(feature = "p2p-accel")]
+    Transport(std::sync::Arc<aws_lc_rs::aead::LessSafeKey>),
+}
+
+impl<E: Cipher> Backend<E> {
+    fn seal_detached(
+        &self,
+        nonce: &aead::Nonce<E>,
+        aad: &[u8],
+        message: &mut [u8],
+    ) -> Result<aead::Tag<E>, aead::Error> {
+        match self {
+            Self::Portable(cipher) => cipher.seal_detached(nonce, aad, message),
+            #[cfg(feature = "p2p-accel")]
+            Self::Transport(key) => {
+                use aws_lc_rs::aead::{Aad, Nonce};
+                let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| aead::Error)?;
+                let tag = key
+                    .seal_in_place_separate_tag(nonce, Aad::from(aad), message)
+                    .map_err(|_| aead::Error)?;
+                aead::Tag::<E>::try_from(tag.as_ref()).map_err(|_| aead::Error)
+            }
+        }
+    }
+
+    fn open_detached(
+        &self,
+        nonce: &aead::Nonce<E>,
+        aad: &[u8],
+        message: &mut [u8],
+        tag: &aead::Tag<E>,
+    ) -> Result<(), aead::Error> {
+        match self {
+            Self::Portable(cipher) => cipher.open_detached(nonce, aad, message, tag),
+            #[cfg(feature = "p2p-accel")]
+            Self::Transport(key) => {
+                use aws_lc_rs::aead::{Aad, Nonce};
+                use zeroize::Zeroize;
+                let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| aead::Error)?;
+                if key
+                    .open_in_place_separate_tag(nonce, Aad::from(aad), tag, message)
+                    .is_err()
+                {
+                    // The fused kernel may have overwritten the ciphertext before
+                    // checking the tag. Never expose unauthenticated plaintext.
+                    message.zeroize();
+                    return Err(aead::Error);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Helper wrapper around a [`Cipher`] that provides convenience helpers for nonce
 /// management and envelope layout.
 #[derive(Debug, Clone)]
@@ -144,7 +212,7 @@ pub struct SymmetricEncryptor<E>
 where
     E: Cipher,
 {
-    encryptor: E,
+    encryptor: Backend<E>,
 }
 impl<E> SymmetricEncryptor<E>
 where
@@ -152,7 +220,35 @@ where
 {
     /// Create a new [`SymmetricEncryptor`] using the provided `encryptor`
     pub fn new(encryptor: E) -> Self {
-        Self { encryptor }
+        Self {
+            encryptor: Backend::Portable(encryptor),
+        }
+    }
+
+    /// Prepare a peer session key for repeated in-place record operations.
+    ///
+    /// With `p2p-accel` the TLS provider selects a native kernel for the host.
+    /// The portable implementation uses the same key, nonce, AAD and tag layout.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKeyLength`] for a wrong key size or
+    /// [`Error::Encryption`] if the provider cannot initialize the key.
+    pub fn new_for_transport(key: &[u8]) -> Result<Self, Error> {
+        #[cfg(feature = "p2p-accel")]
+        {
+            use aws_lc_rs::aead::{LessSafeKey, UnboundKey};
+            let algorithm = E::TRANSPORT_ALGORITHM;
+            if key.len() != algorithm.key_len() {
+                return Err(Error::InvalidKeyLength);
+            }
+            let key =
+                UnboundKey::new(algorithm, key).map_err(|_| Error::Encryption(aead::Error))?;
+            Ok(Self {
+                encryptor: Backend::Transport(LessSafeKey::new(key).into()),
+            })
+        }
+        #[cfg(not(feature = "p2p-accel"))]
+        Self::new_with_key(key)
     }
     /// Create a new [`SymmetricEncryptor`] from a [`SessionKey`]
     ///

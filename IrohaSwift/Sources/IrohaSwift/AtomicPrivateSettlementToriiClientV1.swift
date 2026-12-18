@@ -26,7 +26,7 @@ public enum AtomicPrivateSettlementAuthV1: String, Sendable, CaseIterable {
     case `public` = "PUBLIC"
 }
 
-/// Closed mutation catalog for atomic private settlement V1.
+/// Closed prepared-request catalog for atomic private settlement V1.
 public enum AtomicPrivateSettlementOperationV1: String, Sendable, CaseIterable {
     case availabilityShare = "AVAILABILITY_SHARE"
     case prepareVote = "PREPARE_VOTE"
@@ -34,6 +34,8 @@ public enum AtomicPrivateSettlementOperationV1: String, Sendable, CaseIterable {
     case phaseCertificate = "PHASE_CERTIFICATE"
     case legUpload = "LEG_UPLOAD"
     case auditorCapsule = "AUDITOR_CAPSULE"
+    case retainedProof = "RETAINED_PROOF"
+    case retainedCapsule = "RETAINED_CAPSULE"
     case auditApproval = "AUDIT_APPROVAL"
     case bundleSubmit = "BUNDLE_SUBMIT"
 
@@ -50,6 +52,10 @@ public enum AtomicPrivateSettlementOperationV1: String, Sendable, CaseIterable {
             return "/v1/nexus/private-settlements/phases/certificates"
         case .legUpload:
             return "/v1/nexus/private-settlements/legs"
+        case .retainedProof:
+            return "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof"
+        case .retainedCapsule:
+            return "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule"
         case .auditorCapsule:
             return "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule"
         case .auditApproval:
@@ -62,7 +68,7 @@ public enum AtomicPrivateSettlementOperationV1: String, Sendable, CaseIterable {
     /// Exact identity class required by this operation.
     public var auth: AtomicPrivateSettlementAuthV1 {
         switch self {
-        case .auditorCapsule, .auditApproval: return .roleIdentity
+        case .auditorCapsule, .auditApproval, .retainedProof, .retainedCapsule: return .roleIdentity
         default: return .sponsor
         }
     }
@@ -75,6 +81,8 @@ public enum AtomicPrivateSettlementOperationV1: String, Sendable, CaseIterable {
         case .phaseCertificate: return ["manifest", "payload_digest", "certificate"]
         case .legUpload:
             return ["manifest", "audit_policy", "committee_authority", "payload"]
+        case .retainedProof: return ["manifest", "availability"]
+        case .retainedCapsule: return ["manifest", "availability", "audit_policy"]
         case .auditorCapsule: return ["audit_policy"]
         case .auditApproval: return ["audit_policy", "approval"]
         case .bundleSubmit: return ["transaction"]
@@ -88,6 +96,8 @@ public enum AtomicPrivateSettlementOperationV1: String, Sendable, CaseIterable {
             return 8 * 1024 * 1024
         case .auditorCapsule: return 1024 * 1024
         case .auditApproval: return 2 * 1024 * 1024
+        case .retainedProof, .retainedCapsule:
+            return AtomicPrivateSettlementNativeResponseVerifierV1.maximumRetainedRequestBytes
         }
     }
 }
@@ -213,7 +223,7 @@ public final class AtomicPrivateSettlementPreparedRequestV1: @unchecked Sendable
     private let lock = NSLock()
     private var storage: Data?
 
-    /// Validate strict UTF-8 JSON and bind it to exactly one mutation route.
+    /// Validate strict UTF-8 JSON and bind it to exactly one operation.
     public init(
         operation: AtomicPrivateSettlementOperationV1,
         nativePreparedJSON: Data
@@ -316,6 +326,11 @@ public final class AtomicPrivateSettlementJSONResponseV1: @unchecked Sendable,
 public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
     private enum NativeResponseVerificationV1 {
         case committeeProof(AtomicPrivateSettlementIdentifierV1)
+        case retainedRead(
+            AtomicPrivateSettlementOperationV1,
+            AtomicPrivateSettlementIdentifierV1,
+            requestJSON: Data
+        )
         case auditorCapsule(
             AtomicPrivateSettlementIdentifierV1,
             requestJSON: Data,
@@ -520,6 +535,49 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
         }
     }
 
+    /// Read the proof bytes held by a committee validator under the requested availability certificate.
+    public func getRetainedProof(
+        payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        request: AtomicPrivateSettlementPreparedRequestV1,
+        validatorSigningContext: ToriiOperatorSigningContext
+    ) async throws -> AtomicPrivateSettlementJSONResponseV1 {
+        try await retainedRead(.retainedProof, payloadDigest, request, validatorSigningContext)
+    }
+
+    /// Read the retained encrypted capsule under the current governed auditor policy.
+    public func getRetainedCapsule(
+        payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        request: AtomicPrivateSettlementPreparedRequestV1,
+        auditorSigningContext: ToriiOperatorSigningContext
+    ) async throws -> AtomicPrivateSettlementJSONResponseV1 {
+        try await retainedRead(.retainedCapsule, payloadDigest, request, auditorSigningContext)
+    }
+
+    private func retainedRead(
+        _ operation: AtomicPrivateSettlementOperationV1,
+        _ payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        _ request: AtomicPrivateSettlementPreparedRequestV1,
+        _ signer: ToriiOperatorSigningContext
+    ) async throws -> AtomicPrivateSettlementJSONResponseV1 {
+        guard signer.networkId == localSigningContext.networkId else {
+            throw AtomicPrivateSettlementClientErrorV1.invalidPreparedRequest
+        }
+        guard request.operation == operation else {
+            throw AtomicPrivateSettlementClientErrorV1.operationSubstitution
+        }
+        let body = try request.bytes()
+        let path = operation.path.replacingOccurrences(of: "{payload_digest}", with: payloadDigest.pathComponent)
+        return try await mutation(
+            path: path,
+            body: body,
+            expectedIdentifier: payloadDigest,
+            expectedIdentifierField: nil,
+            nativeVerification: .retainedRead(operation, payloadDigest, requestJSON: body)
+        ) { target in
+            try signer.buildHeaders(method: "POST", url: target, body: body)
+        }
+    }
+
     public func getAuditorCapsule(
         payloadDigest: AtomicPrivateSettlementIdentifierV1,
         request: AtomicPrivateSettlementPreparedRequestV1,
@@ -666,7 +724,11 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
         }
         if nativeVerification != nil {
             do {
-                try responseVerifier.requireAvailable()
+                if case .retainedRead = nativeVerification {
+                    try responseVerifier.requireRetainedReadsAvailable()
+                } else {
+                    try responseVerifier.requireAvailable()
+                }
             } catch {
                 throw AtomicPrivateSettlementClientErrorV1.invalidResponse
             }
@@ -742,6 +804,14 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
             case let .committeeProof(payloadDigest):
                 try responseVerifier.verifyCommitteeProof(
                     responseJSON: data,
+                    expectedNetworkID: localSigningContext.networkId.bytes,
+                    requestedPayloadDigest: payloadDigest.bytes
+                )
+            case let .retainedRead(operation, payloadDigest, requestJSON):
+                try responseVerifier.verifyRetainedRead(
+                    operation: operation,
+                    responseJSON: data,
+                    requestJSON: requestJSON,
                     expectedNetworkID: localSigningContext.networkId.bytes,
                     requestedPayloadDigest: payloadDigest.bytes
                 )
@@ -1086,7 +1156,7 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
               Set(body.keys) == [
                   "version", "network_id", "bundle_id", "leg_ordinal", "route",
                   "auditor_id", "audit_policy_digest", "audit_key_epoch", "statement_digest",
-                  "proof_digest", "capsule_digest", "delta_digest", "old_root", "new_root",
+                  "proof_digest", "capsule_digest", "delta_digest", "anchor_root",
                   "authority_digest", "authority_context_height", "expiry_height",
               ],
               let version = body["version"] as? NSNumber,
@@ -1165,6 +1235,18 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
             return [
                 "bundle_id", "payload_digest", "leg_ordinal", "route", "stored_at_height",
                 "lifecycle_height", "expiry_height", "lifecycle",
+            ]
+        }
+        if route.hasSuffix("/retained-proof") {
+            return [
+                "authoritative_height", "manifest", "audit_policy", "committee_authority",
+                "statement", "proof", "delta", "audit_capsule_digest", "availability",
+            ]
+        }
+        if route.hasSuffix("/retained-capsule") {
+            return [
+                "authoritative_height", "manifest", "audit_policy", "access_audit_policy",
+                "committee_authority", "statement", "delta", "audit_capsule", "availability",
             ]
         }
         if route.hasSuffix("/committee-proof") {

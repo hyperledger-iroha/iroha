@@ -36,6 +36,7 @@ fn notice() -> RuntimeUpgradePolicyV1 {
     RuntimeUpgradePolicyV1 {
         activation: floor,
         disable: floor,
+        support_window_blocks: std::num::NonZeroU64::MIN,
     }
 }
 

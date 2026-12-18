@@ -69,6 +69,25 @@ impl Executor<'_, '_> {
         (at + 1..limit)
             .take(GUARD_WINDOW)
             .find(|i| matches!(self.image.code[*i], Op::Branch { rhs: 0, .. }))
+            .map(|end| {
+                // Meet before an inverted short-circuit test. The ordinary
+                // executor still evaluates the XOR and the branch.
+                if self.segments()
+                    && end > at + 1
+                    && matches!(
+                        self.image.code[end - 1],
+                        Op::Immediate {
+                            op: super::arithmetic::XORI,
+                            imm: 1,
+                            ..
+                        }
+                    )
+                {
+                    end - 1
+                } else {
+                    end
+                }
+            })
     }
 
     fn join_at(
@@ -106,27 +125,16 @@ impl Executor<'_, '_> {
         {
             return None;
         }
-        // As with registers, differing local representations are choices
-        // forced on observation. Both frames must initialize the same slots.
-        let left = &mut a.frames.last_mut()?.words;
-        let right = &mut b.frames.last_mut()?.words;
-        for (offset, x) in left {
-            let y = right.get_mut(offset)?;
-            if x != y {
-                *x = self.join_word(yes, no, x.clone(), y);
-                *y = x.clone();
-            }
-        }
-        if a.frames != b.frames {
-            return None;
-        }
+        self.join_frame(yes, no, &mut a, &mut b)?;
         // Orient the conditional like a positive source guard, even when
         // the instruction tests for zero. Keep all arm-specific facts guarded.
         let skips_arm = self.machine.join_exits
             && matches!(self.image.code[path.at], Op::Branch { rhs: 0, .. })
             && matches!(self.image.code.get(path.at + 1),
                 Some(Op::Jump { link: 0, target: Some(target) }) if *target == end);
-        let flip = skips_arm || matches!(self.machine.arena.formula(yes), FormulaNode::Not(_));
+        let flip = self.segments()
+            || skips_arm
+            || matches!(self.machine.arena.formula(yes), FormulaNode::Not(_));
         let (guard, on, off) = if flip { (no, &b, &a) } else { (yes, &a, &b) };
         let marks = (path.state.path.len(), path.state.commit.len());
         let state =
@@ -145,6 +153,42 @@ impl Executor<'_, '_> {
         b.forks.truncate(path.forks.len());
         self.join_registers(yes, no, a.registers, &mut b.registers);
         Some(b)
+    }
+
+    pub(super) fn join_frame(
+        &mut self,
+        yes: FormulaId,
+        no: FormulaId,
+        a: &mut Path,
+        b: &mut Path,
+    ) -> Option<()> {
+        // As with registers, differing local representations are choices
+        // forced on observation. Both frames must initialize the same slots.
+        let left = &mut a.frames.last_mut()?.words;
+        let right = &mut b.frames.last_mut()?.words;
+        for (offset, x) in left {
+            let y = right.get_mut(offset)?;
+            if x != y {
+                *x = self.join_word(yes, no, x.clone(), y);
+                *y = x.clone();
+            }
+        }
+        if a.frames != b.frames {
+            return None;
+        }
+        Some(())
+    }
+
+    /// Preserve Boolean short-circuit structure across spills and returns.
+    /// A test for zero has the source's true arm on the negative edge.
+    pub(super) fn join_flags(&mut self, no: FormulaId, left: &Word, right: &Word) -> Option<Word> {
+        if !self.segments() {
+            return None;
+        }
+        let x = self.flag(left)?;
+        let y = self.flag(right)?;
+        let test = self.machine.arena.ite_formula(no, y, x);
+        Some(self.truth(test))
     }
 
     fn flag(&mut self, word: &Word) -> Option<FormulaId> {

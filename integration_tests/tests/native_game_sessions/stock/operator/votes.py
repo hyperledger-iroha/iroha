@@ -10,7 +10,7 @@ import sumeragi_pq_relay as relay
 
 
 async def replicate(network, first, last, *paths):
-    if len(paths) != 8 or not 2 <= first <= last <= 64:
+    if len(paths) not in (8, 16) or not 2 <= first <= last <= 64:
         raise ValueError("invalid local vote exchange")
     async with AsyncExitStack() as stack:
         local = [stack.enter_context(relay.directory(Path(p))) for p in paths[::2]]
@@ -35,8 +35,10 @@ async def replicate(network, first, last, *paths):
                     tasks.create_task(relay.follow(archive, replica, origin, first, last))
         for height in range(first, last + 1):
             for slot, archive in enumerate(local):
-                if not relay.read_vote(archive, height):
-                    raise ValueError("missing validator vote")
+                # The first four local archives belong to this height's voters.
+                # During turnover all other processes must replay as observers.
+                if bool(relay.read_vote(archive, height)) != (slot < 4):
+                    raise ValueError("wrong execution signer for this generation")
                 if slot < 3:
                     for source in range(3):
                         actual = relay.read_vote(inputs[slot][source], height)

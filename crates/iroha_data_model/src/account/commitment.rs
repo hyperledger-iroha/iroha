@@ -808,34 +808,50 @@ fn write_frame(sink: &mut impl PreimageSink, bytes: &[u8]) {
 /// leading zero byte. Returns the digits and their count.
 fn base105_digits(bytes: &[u8; ACCOUNT_ID_LEN]) -> ([u8; MAX_ID_DIGITS], usize) {
     let zeros = bytes.iter().take_while(|byte| **byte == 0).count();
-    let mut number = *bytes;
-    let mut start = zeros;
-    let mut reversed = [0_u8; MAX_ID_DIGITS];
-    let mut significant = 0;
-    while start < ACCOUNT_ID_LEN {
-        let mut remainder = 0_u32;
-        for byte in &mut number[start..] {
-            let accumulator = (remainder << 8) | u32::from(*byte);
-            // The quotient is below 256 because the remainder is below 105.
-            let [.., quotient] = (accumulator / I105_BASE).to_be_bytes();
-            *byte = quotient;
-            remainder = accumulator % I105_BASE;
+    // Horner conversion from big-endian 32-bit words into little-endian
+    // groups of four base-105 digits. After each word the groups represent
+    // exactly the consumed prefix. Each step computes (group * 2^32 + carry)
+    // div/rem 105^4. Both group < 105^4 and carry < 2^32, so u64 suffices.
+    const RADIX: u64 = (I105_BASE as u64).pow(4);
+    let mut groups = [0_u32; MAX_ID_DIGITS / 4];
+    let mut used = 0;
+    let (head, words) = bytes.as_rchunks::<4>();
+    let first = head.iter().fold(0_u32, |n, &byte| n << 8 | u32::from(byte));
+    for word in std::iter::once(first).chain(words.iter().copied().map(u32::from_be_bytes)) {
+        let mut carry = u64::from(word);
+        for group in &mut groups[..used] {
+            let value = (u64::from(*group) << 32) | carry;
+            *group = (value % RADIX) as u32;
+            carry = value / RADIX;
         }
-        let [.., digit] = remainder.to_be_bytes();
-        reversed[significant] = digit;
-        significant += 1;
-        while start < ACCOUNT_ID_LEN && number[start] == 0 {
-            start += 1;
+        while carry != 0 {
+            groups[used] = (carry % RADIX) as u32;
+            used += 1;
+            carry /= RADIX;
         }
     }
+
+    // Pad internal groups to four digits, never the most significant one.
+    // Leading zero bytes are a separate part of the spelling, including when
+    // the entire number is zero. Fifty bytes need at most 60 digits.
     let mut digits = [0_u8; MAX_ID_DIGITS];
-    for (slot, digit) in digits[zeros..zeros + significant]
-        .iter_mut()
-        .zip(reversed[..significant].iter().rev())
-    {
-        *slot = *digit;
+    let mut count = zeros;
+    for (i, &group) in groups[..used].iter().rev().enumerate() {
+        let mut group = group;
+        let mut block = [0; 4];
+        for slot in block.iter_mut().rev() {
+            *slot = (group % I105_BASE) as u8;
+            group /= I105_BASE;
+        }
+        let skip = if i == 0 {
+            block.iter().take_while(|&&digit| digit == 0).count()
+        } else {
+            0
+        };
+        digits[count..count + 4 - skip].copy_from_slice(&block[skip..]);
+        count += 4 - skip;
     }
-    (digits, zeros + significant)
+    (digits, count)
 }
 
 /// Bytes of base-105 `digits` (each below 105), with one zero byte per leading
@@ -1871,6 +1887,46 @@ mod tests {
             assert_eq!(rest.len(), ACCOUNT_ID_LEN);
             assert!(matches!(rest[0], 0x02 | 0x03), "header {:#04x}", rest[0]);
             assert!(AccountIdBytes::parse(&rest).is_err());
+        }
+    }
+
+    #[test]
+    fn grouped_i105_digits_preserve_radix_boundaries_and_all_zero_prefixes() {
+        fn check(bytes: [u8; ACCOUNT_ID_LEN]) {
+            let (digits, count) = base105_digits(&bytes);
+            assert!(count <= 60);
+            assert!(
+                digits[..count]
+                    .iter()
+                    .all(|&digit| u32::from(digit) < I105_BASE)
+            );
+            assert_eq!(base105_to_bytes(&digits[..count]).unwrap(), bytes);
+        }
+        // Every transition in significant length, including zero-filled
+        // internal groups and carries through several 32-bit words.
+        for power in 0..60 {
+            let mut digits = [0_u8; 60];
+            digits[0] = 1;
+            let bytes = base105_to_bytes(&digits[..=power]).unwrap();
+            let mut input = [0_u8; ACCOUNT_ID_LEN];
+            input[ACCOUNT_ID_LEN - bytes.len()..].copy_from_slice(&bytes);
+            check(input);
+            if power > 0 {
+                digits[..power].fill((I105_BASE - 1) as u8);
+                let bytes = base105_to_bytes(&digits[..power]).unwrap();
+                let mut below = [0_u8; ACCOUNT_ID_LEN];
+                below[ACCOUNT_ID_LEN - bytes.len()..].copy_from_slice(&bytes);
+                check(below);
+            }
+        }
+        for start in 0..=ACCOUNT_ID_LEN {
+            let mut input = [0_u8; ACCOUNT_ID_LEN];
+            input[start..].fill(0xff);
+            check(input);
+            for (i, byte) in input[start..].iter_mut().enumerate() {
+                *byte = (i as u8).wrapping_mul(113).wrapping_add(71);
+            }
+            check(input);
         }
     }
 

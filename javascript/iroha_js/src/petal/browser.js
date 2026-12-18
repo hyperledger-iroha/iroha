@@ -7,7 +7,7 @@
 import { PetalLuma, rgbaToLumaInto } from "./image.js";
 import { CANVAS, CARD_HEIGHT } from "./layout.js";
 import { petalDrawList, resolvePalette } from "./render.js";
-import { PetalScanSession } from "./session.js";
+import { PetalScanSession, TRACK_WINDOW_MS } from "./session.js";
 
 const TAU = 2 * Math.PI;
 
@@ -92,26 +92,70 @@ function addRoundedSquare(context, x, y, side, corner) {
   context.closePath();
 }
 
-/**
- * Draws the katakana tiles of a draw list: the light tiles filled, then the glyph strokes, ink on
- * light tiles and pink on dark ones (round caps and joins; every stroke lies inside its tile).
- */
-function drawTiles(context, drawList) {
+/** Draw-list marks share their colour objects across a ring or a mirrored pair of rows. */
+function colorGroups(marks, key) {
+  const groups = new Map();
+  for (const mark of marks) {
+    const color = mark[key];
+    const group = groups.get(color);
+    if (group) group.push(mark);
+    else groups.set(color, [mark]);
+  }
+  return groups;
+}
+
+function nativePathType(context) {
+  const { Path2D, CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D } = globalThis;
+  if (typeof Path2D !== "function" || typeof Path2D.prototype?.addPath !== "function") return null;
+  const native =
+    (typeof CanvasRenderingContext2D === "function" && context instanceof CanvasRenderingContext2D) ||
+    (typeof OffscreenCanvasRenderingContext2D === "function" && context instanceof OffscreenCanvasRenderingContext2D);
+  return native ? Path2D : null;
+}
+
+// Appending a rotated ellipse can transform the entire path built so far.
+// Build short runs to bound that cost, then fill once per colour so that
+// overlapping marks share the same antialiasing and winding rule.
+function fillMarks(context, Path, marks, select, add) {
+  if (Path === null) {
+    context.beginPath();
+    for (const mark of marks) {
+      if (select(mark)) add(context, mark);
+    }
+    context.fill();
+    return;
+  }
+  const compound = new Path();
+  let part = new Path();
+  let count = 0;
+  for (const mark of marks) {
+    if (!select(mark)) continue;
+    add(part, mark);
+    count += 1;
+    if (count === 8) {
+      compound.addPath(part);
+      part = new Path();
+      count = 0;
+    }
+  }
+  if (count > 0) compound.addPath(part);
+  context.fill(compound);
+}
+
+/** Fill light tiles, then stroke the glyphs with round caps and joins in their row colours or ink. */
+function drawTiles(context, drawList, Path) {
   const { palette, tile: shape } = drawList;
   context.fillStyle = css(palette.light);
-  context.beginPath();
-  for (const tile of drawList.kanaTiles) {
-    if (tile.light) addRoundedSquare(context, tile.x, tile.y, shape.side, shape.corner);
-  }
-  context.fill();
+  fillMarks(context, Path, drawList.kanaTiles,
+    (tile) => tile.light,
+    (path, tile) => addRoundedSquare(path, tile.x, tile.y, shape.side, shape.corner));
   context.lineWidth = shape.strokeWidth;
   context.lineCap = "round";
   context.lineJoin = "round";
-  for (const light of [true, false]) {
-    context.strokeStyle = css(light ? palette.ink : palette.pink);
+  for (const [ink, tiles] of colorGroups(drawList.kanaTiles, "ink")) {
+    context.strokeStyle = css(ink);
     context.beginPath();
-    for (const tile of drawList.kanaTiles) {
-      if (tile.light !== light) continue;
+    for (const tile of tiles) {
       for (const stroke of shape.glyphs[tile.glyph]) {
         context.moveTo(tile.x + stroke[0][0], tile.y + stroke[0][1]);
         for (let point = 1; point < stroke.length; point += 1) {
@@ -133,7 +177,7 @@ function drawTiles(context, drawList) {
  * petal from one turned by half a turn; the katakana tiles above and below the
  * square are rounded squares of side 25 (corner radius 3), light tiles filled,
  * with their glyphs stroked (width 6.5 * 23 / 32, round caps and joins) in ink
- * on light tiles and pink on dark ones. Everything is antialiased (Canvas 2D
+ * on light tiles and pink through ice on dark ones. Everything is antialiased (Canvas 2D
  * fills and strokes paths antialiased; keep the card at 768 pixels wide or
  * more so the turns and glyphs show).
  *
@@ -150,6 +194,7 @@ export function drawPetalFrame(context, drawList, options = {}) {
     throw new TypeError("draw size must be a positive number");
   }
   const { palette } = drawList;
+  const Path = nativePathType(context);
   const scale = size / drawList.canvas;
   context.save();
   context.translate(x, y);
@@ -174,18 +219,18 @@ export function drawPetalFrame(context, drawList, options = {}) {
   const outline = notchOutline(shape);
   for (const light of [true, false]) {
     context.fillStyle = css(light ? palette.light : palette.pink);
+    fillMarks(context, Path, drawList.petals,
+      (petal) => petal.light === light,
+      (path, petal) => addPetal(path, petal, shape, outline));
+  }
+  // lit ring dots, one path per ring
+  for (const [fill, dots] of colorGroups(drawList.dots, "fill")) {
+    context.fillStyle = css(fill);
     context.beginPath();
-    for (const petal of drawList.petals) {
-      if (petal.light === light) addPetal(context, petal, shape, outline);
-    }
+    for (const dot of dots) addCircle(context, dot);
     context.fill();
   }
-  // lit ring dots
-  context.fillStyle = css(palette.pink);
-  context.beginPath();
-  for (const dot of drawList.dots) addCircle(context, dot);
-  context.fill();
-  // finders: core and petals in the light colour, then the petal notches
+  // finders: core and petals in the light colour, then the petal notches and accents
   context.fillStyle = css(palette.light);
   context.beginPath();
   for (const finder of drawList.finders) {
@@ -199,8 +244,14 @@ export function drawPetalFrame(context, drawList, options = {}) {
     for (const notch of finder.notches) addCircle(context, notch);
   }
   context.fill();
+  context.fillStyle = css(palette.pink);
+  context.beginPath();
+  for (const finder of drawList.finders) {
+    for (const accent of finder.accents) addCircle(context, accent);
+  }
+  context.fill();
   // the katakana bands above and below the square
-  drawTiles(context, drawList);
+  drawTiles(context, drawList, Path);
   context.restore();
 }
 
@@ -271,18 +322,36 @@ function frameScheduler(requestFrame, cancelFrame) {
   };
 }
 
+// Each card lasts five 60 Hz ticks during the first pass and six thereafter.
+// Every fourth card lasts one extra tick, including across the transition,
+// so that a slow camera need not keep sampling the same point in a frame.
+function automaticIndex(elapsedMs, openingFrames) {
+  // A sub-microsecond error from subtracting rAF timestamps must not hold
+  // the old card for an entire extra refresh.
+  const ticks = Math.floor(((elapsedMs + 0.001) * 60) / 1000);
+  const opening = ticks < 5 * openingFrames + Math.floor(openingFrames / 4);
+  // On the recovery timeline the opening cards saved one tick each.
+  // Invert the mean duration, then correct for the fractional tick dropped
+  // by floor(index / 4). The estimate can be at most one frame behind.
+  const adjusted = opening ? ticks : ticks + openingFrames;
+  const duration = opening ? 5 : 6;
+  const index = Math.floor((4 * adjusted) / (4 * duration + 1));
+  const next = index + 1;
+  return duration * next + Math.floor(next / 4) <= adjusted ? next : index;
+}
+
 /**
- * Plays a Petal stream on a Canvas 2D context, advancing frames at `fps`
- * with `requestAnimationFrame`, by default 12 frames per second, of which a
- * 30 fps camera reads practically every frame; a frame must stay up for at
- * least two camera frames, so keep `fps` at or below half the camera frame
- * rate. Every frame is the whole card, the square with its katakana bands
- * (`size` is the card's width; by default the widest card the canvas holds):
- * on a phone, let the card's width fill the screen's width.
+ * Plays a Petal stream on a Canvas 2D context with `requestAnimationFrame`.
+ * By default the first systematic pass runs at up to 12 fps, followed by
+ * fresh recovery frames at up to 10 fps. Every fourth card throughout
+ * playback gets an extra 60 Hz tick to avoid camera phase lock. An explicit
+ * `fps` fixes the rate throughout. Every frame shows the square with its
+ * katakana bands. The card width `size` defaults to the widest the canvas
+ * holds. On a phone, let the card fill the screen's width.
  */
 export class PetalStreamPlayer {
   /**
-   * @param {{encoder: {cells(frame: number): import("./lanes.js").PetalFrameCells},
+   * @param {{encoder: {cells(frame: number): import("./lanes.js").PetalFrameCells, systematicFrames?(): number},
    *   context: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
    *   fps?: number, size?: number, x?: number, y?: number, palette?: object,
    *   startFrame?: number, onFrame?: (frame: number) => void,
@@ -304,6 +373,12 @@ export class PetalStreamPlayer {
     this._context = context;
     this._fps = options.fps ?? 12;
     petalPlayerFrame(0, 0, this._fps);
+    this._openingFrames =
+      options.fps === undefined && typeof encoder.systematicFrames === "function" ? encoder.systematicFrames() : 0;
+    if (!Number.isSafeInteger(this._openingFrames) || this._openingFrames < 0) {
+      throw new TypeError("systematicFrames() must return a non-negative integer");
+    }
+    this._activeMs = 0;
     this._size = options.size;
     this._x = options.x ?? 0;
     this._y = options.y ?? 0;
@@ -350,6 +425,8 @@ export class PetalStreamPlayer {
     this._scheduler = frameScheduler(this._requestFrame, this._cancelFrame);
     this._playing = true;
     this._base = this._frame;
+    this._elapsedAtStart = this._activeMs;
+    this._indexAtStart = automaticIndex(this._activeMs, this._openingFrames);
     this._origin = null;
     this._handle = this._scheduler.request((time) => this._tick(time));
   }
@@ -367,11 +444,17 @@ export class PetalStreamPlayer {
     if (!this._playing) {
       return;
     }
-    const now = typeof time === "number" ? time : defaultNow();
+    const now = Number.isFinite(time) ? time : defaultNow();
     if (this._origin === null) {
       this._origin = now;
     }
-    const frame = petalPlayerFrame(this._base, now - this._origin, this._fps);
+    const elapsed = Math.max(0, now - this._origin);
+    // The opening pass starts once, independently of the starting counter,
+    // wrapping, and time spent paused. Preserve a partly displayed long card.
+    this._activeMs = this._elapsedAtStart + elapsed;
+    const frame = this._openingFrames > 0
+      ? (this._base + automaticIndex(this._activeMs, this._openingFrames) - this._indexAtStart) % 65536
+      : petalPlayerFrame(this._base, elapsed, this._fps);
     if (!this._drawn || frame !== this._frame) {
       this.drawFrame(frame);
     }
@@ -394,6 +477,18 @@ function defaultCanvas(width, height) {
   throw new TypeError("no canvas implementation is available; pass createCanvas in the options");
 }
 
+// On a slow camera the same exposure can span a dozen animation callbacks.
+// currentTime may advance throughout. Only skip reads with a real frame count.
+function playbackFrameCount(video) {
+  try {
+    const count = video.getVideoPlaybackQuality?.()?.totalVideoFrames;
+    return Number.isSafeInteger(count) && count > 0 ? count : null;
+  } catch {
+    // Some browsers do not expose playback statistics for camera streams.
+    return null;
+  }
+}
+
 /**
  * Reads Petal frames from a camera.
  *
@@ -402,7 +497,8 @@ function defaultCanvas(width, height) {
  * downsizes each to at most `maxSide` pixels on the long side on an offscreen
  * canvas, converts it to Rec. 601 luma and feeds a {@link PetalScanSession},
  * which follows the code from frame to frame once it decoded and reads it
- * with one corner blossom hidden. `onProgress` receives each frame's outcome
+ * with one corner blossom hidden. Optional `feedback` elements show framing
+ * guidance and independent atoms received. `onProgress` receives each frame's outcome
  * and the session's counters: `stats.tracked` counts frames read by tracking,
  * and `stats.inferred` grows while a corner blossom is hidden (a hint such as
  * "one corner blossom is hidden" helps the user uncover it). A phone held
@@ -428,6 +524,7 @@ export class PetalCameraScanner {
   /**
    * @param {{video?: HTMLVideoElement, stream?: MediaStream, session?: PetalScanSession,
    *   limits?: object, maxSide?: number, stopOnComplete?: boolean,
+   *   feedback?: {status: HTMLElement, progress: HTMLProgressElement},
    *   onProgress?: (outcome: object, stats: object) => void, onComplete?: (completed: object) => void,
    *   onError?: (error: unknown) => void,
    *   createCanvas?: (width: number, height: number) => {width: number, height: number, getContext: Function},
@@ -451,6 +548,7 @@ export class PetalCameraScanner {
     this._maxSide = options.maxSide ?? 1280;
     petalScanSize(1, 1, this._maxSide);
     this._stopOnComplete = options.stopOnComplete ?? true;
+    this._feedback = options.feedback;
     this._onProgress = options.onProgress;
     this._onComplete = options.onComplete;
     this._onError = options.onError;
@@ -497,7 +595,11 @@ export class PetalCameraScanner {
         // a stop() while playback was starting wins
         if (generation === this._generation && !this._scanning) {
           this._scanning = true;
-          this._schedule();
+          this._lastRead = null;
+          // When play() resolves, the first exposure can already be visible.
+          // Read it on the next paint instead of waiting a full camera period.
+          const canPaint = typeof (this._requestFrame ?? globalThis.requestAnimationFrame) === "function";
+          this._schedule(canPaint && this._video.readyState >= 2);
         }
       },
       (error) => {
@@ -550,28 +652,39 @@ export class PetalCameraScanner {
     }
   }
 
-  _schedule() {
+  _schedule(readReadyFrame = false) {
     if (!this._scanning) {
       return;
     }
     const video = this._video;
-    if (typeof video.requestVideoFrameCallback === "function") {
+    if (!readReadyFrame && typeof video.requestVideoFrameCallback === "function") {
       const handle = video.requestVideoFrameCallback(() => this._onVideoFrame());
       this._pending = { video: true, handle };
     } else {
       const scheduler = frameScheduler(this._requestFrame, this._cancelFrame);
-      const handle = scheduler.request(() => this._onVideoFrame());
+      const handle = scheduler.request((time) => this._onVideoFrame(Number.isFinite(time) ? time : this._now()));
       this._pending = { video: false, handle, scheduler };
     }
   }
 
-  _onVideoFrame() {
+  _onVideoFrame(time) {
+    const polling = this._pending?.video === false;
     this._pending = null;
     if (!this._scanning) {
       return;
     }
     try {
-      this.scanFrame();
+      const count = polling ? playbackFrameCount(this._video) : null;
+      // A browser may freeze a nonzero playback counter on a live stream.
+      // Recheck the image once per tracking window even if it never moves.
+      const last = this._lastRead;
+      if (count === null || count !== last?.count || time < last.at || time - last.at >= TRACK_WINDOW_MS) {
+        const outcome = this.scanFrame();
+        // Leave one more paint for a turn read deferred by the band work.
+        // The session remembers the bands, so the retry cannot defer again.
+        const retry = outcome !== null && !outcome.progress.complete && outcome.kana !== "" && outcome.turned === "";
+        this._lastRead = count === null || outcome === null || retry ? null : { count, at: time };
+      }
     } catch (error) {
       if (typeof this._onError === "function") {
         this._onError(error);
@@ -606,6 +719,17 @@ export class PetalCameraScanner {
     }
     rgbaToLumaInto(pixels.data, width, height, width * 4, this._luma.data);
     const outcome = this._session.push(this._luma, this._now());
+    if (this._feedback) {
+      const { status, progress } = this._feedback;
+      // Avoid repeating unchanged announcements in a live status region.
+      if (status.textContent !== outcome.guidance) status.textContent = outcome.guidance;
+      if (outcome.progress.sourceAtoms === 0) {
+        progress.removeAttribute("value");
+      } else {
+        progress.max = outcome.progress.sourceAtoms;
+        progress.value = outcome.progress.rank;
+      }
+    }
     if (typeof this._onProgress === "function") {
       this._onProgress(outcome, this._session.stats());
     }

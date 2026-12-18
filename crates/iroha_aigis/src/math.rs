@@ -77,6 +77,18 @@ pub(crate) fn row_product(row: &[Poly; L], vector: &[Poly; L]) -> Poly {
     }))
 }
 
+/// Recover one verification row of A·z − c·(2^D t₁) from transformed operands.
+pub(crate) fn verification_row(row: &[Poly; L], z: &[Poly; L], c: &Poly, t: &Poly) -> Poly {
+    // Linearity lets the two products share the inverse transform. All inputs
+    // are residues, so even (L + 1)·(Q − 1)² < 2^47 fits before reduction.
+    inverse_ntt(std::array::from_fn(|i| {
+        let az = (0..L)
+            .map(|j| i64::from(row[j][i]) * i64::from(z[j][i]))
+            .sum::<i64>();
+        (az - i64::from(c[i]) * i64::from(t[i])).rem_euclid(i64::from(Q)) as i32
+    }))
+}
+
 /// Multiply two transformed polynomials, returning ordinary coefficients.
 pub(crate) fn multiply(left: &Poly, right: &Poly) -> Poly {
     inverse_ntt(std::array::from_fn(|i| product(left[i], right[i])))
@@ -124,6 +136,25 @@ mod tests {
         let a = ntt(a);
         assert_eq!(multiply(&a, &x), expected);
         assert_eq!(row_product(&[a, [0; N], [0; N], [0; N]], &[x; L]), expected);
+    }
+
+    #[test]
+    fn verification_row_matches_separate_inverse_transforms() {
+        let max = [Q - 1; N];
+        let zero = [0; N];
+        let check = |row: [Poly; L], z: [Poly; L], c: Poly, t: Poly| {
+            let az = row_product(&row, &z);
+            let ct = multiply(&c, &t);
+            let expected = std::array::from_fn(|i| (az[i] - ct[i]).rem_euclid(Q));
+            assert_eq!(verification_row(&row, &z, &c, &t), expected);
+        };
+        check([max; L], [max; L], zero, zero);
+        check([zero; L], [zero; L], max, max);
+        let row = std::array::from_fn(|j| {
+            std::array::from_fn(|i| (i32::try_from(i + j * N).unwrap() * 51_127) % Q)
+        });
+        let z = row.map(ntt);
+        check(row, z, z[0], z[L - 1]);
     }
 
     #[test]

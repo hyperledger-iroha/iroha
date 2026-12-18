@@ -1134,6 +1134,7 @@ impl CompilerSession {
         if options.bytecode {
             let output = self.build_typed_program_inner(program.clone(), source_name)?;
             crate::verify::validate_bytecode(&program, &output.artifact, options, &mut report);
+            report.compared_artifact = Some(output.artifact);
         }
         Ok(report)
     }
@@ -1145,17 +1146,26 @@ impl CompilerSession {
         source_name: Option<&str>,
         options: &VerificationOptions,
     ) -> Result<crate::verify::CalleeSpecification, DiagnosticBundle> {
-        let options = VerificationOptions {
-            callees: Vec::new(),
-            ..options.clone()
-        };
+        // Earlier inputs can be dependencies of this callee or siblings used by the root.
+        // Only the former belong in this proof. The root checks every supplied source.
+        let called = crate::verify::called_artifacts(&program, &options.callees);
+        let mut options = options.clone();
+        options
+            .callees
+            .retain(|callee| called.contains(&callee.code_hash));
         let report = self.verify_typed_program(program.clone(), source_name, &options)?;
         let output = self.build_typed_program_inner(program.clone(), source_name)?;
         Ok(crate::verify::CalleeSpecification {
             name: report.subject.clone(),
             code_hash: output.report.artifact_hash,
             program: std::sync::Arc::new(program),
+            dependencies: options
+                .callees
+                .iter()
+                .map(|callee| std::sync::Arc::clone(&callee.program))
+                .collect(),
             proved: report.is_proved(),
+            queued_ledger: options.queued_ledger,
             bytecode: report
                 .bytecode
                 .is_some_and(|coverage| coverage.validated == coverage.total),

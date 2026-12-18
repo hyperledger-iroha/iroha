@@ -85,11 +85,12 @@ fn snapshot_reader_refusal_preserves_original_source_and_does_not_call_consumer(
 #[test]
 fn provider_snapshot_publishes_original_current_heads_and_refuses_an_obsolete_cut() {
     use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::{
-        NOW, ProviderAdmissionTestFixtureV1,
+        NOW, ProviderAdmissionTestFixtureV1, enact_for_test,
     };
     use iroha_data_model::{
         sorafs::provider_admission::{
             discovery::{ProviderDiscoveryProofRefV1, ProviderDiscoveryProofV1},
+            governance::ProviderAdmissionGovernanceActionV1 as Action,
             history::AdmissionHistoryRecordV1,
         },
         sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier},
@@ -97,7 +98,6 @@ fn provider_snapshot_publishes_original_current_heads_and_refuses_an_obsolete_cu
     let mut fixture = ProviderAdmissionTestFixtureV1::new();
     fixture.admit();
     let chain = fixture.chain();
-    let tip = chain.committed(chain.height());
     let validators = chain
         .validators()
         .iter()
@@ -114,9 +114,6 @@ fn provider_snapshot_publishes_original_current_heads_and_refuses_an_obsolete_cu
     .unwrap();
     let genesis_proof = crate::sumeragi::finality::build_proof(&chain.state().view(), 1).unwrap();
     verifier.verify(&genesis_proof).unwrap();
-    let proof =
-        crate::sumeragi::finality::build_proof(&chain.state().view(), chain.height()).unwrap();
-    let authenticated = verifier.verify(&proof).unwrap();
     let mut advert: sorafs_manifest::ProviderAdvertV1 =
         norito::decode_from_bytes(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -140,49 +137,86 @@ fn provider_snapshot_publishes_original_current_heads_and_refuses_an_obsolete_cu
     .to_vec();
     let advert = norito::encode_canonical(&advert).unwrap();
     let budget = AllocationBudget::new(32 * 1024 * 1024);
-    let selected = chain
-        .state()
-        .with_native_provider_admission_snapshot_v1(
-            &tip,
-            fixture.provider(),
-            &budget,
-            |originals| {
-                assert_eq!(
-                    tip.commitment().execution.world_state_root,
-                    originals.world.root().unwrap()
-                );
-                assert_eq!(
-                    originals.world.schema_hash,
-                    State::native_world_schema_hash_v1().unwrap()
-                );
-                let head = AdmissionHistoryRecordV1::decode_frame(originals.provider_head).unwrap();
-                assert_eq!(head.owner.as_ref(), Some(originals.owner));
-                assert!(!head.revoked);
-                assert!(originals.provider_predecessor.is_none());
-                assert!(originals.council_predecessor.is_none());
-                let response = ProviderDiscoveryProofRefV1::new(
-                    originals.world,
-                    (originals.council_head, originals.council_predecessor),
-                    (originals.provider_head, originals.provider_predecessor),
-                    originals.owner,
-                    &advert,
-                    originals.stream_token,
-                );
-                norito::encode_canonical(&response).map_err(|e| e.to_string())
-            },
-        )
-        .unwrap();
-    assert_eq!(budget.reserved_bytes(), 0);
-    let selected = ProviderDiscoveryProofV1::decode_frame(&selected).unwrap();
-    selected
-        .verify(
-            chain.network_id(),
-            fixture.provider(),
-            State::native_world_schema_hash_v1().unwrap(),
-            &authenticated,
-            NOW + 1,
-        )
-        .unwrap();
+    for revision in 1..=3 {
+        if revision > 1 {
+            let policy = &mut fixture.policy;
+            policy.predecessor_policy_digest = Some(policy.canonical_digest().unwrap());
+            policy.revision = revision;
+            policy.paused = revision == 2;
+            let action = Action::ConfigureCouncil(norito::encode_canonical(policy).unwrap());
+            fixture.commit(|tx| enact_for_test(&action, tx), true);
+        }
+        let chain = fixture.chain();
+        let tip = chain.committed(chain.height());
+        let proof =
+            crate::sumeragi::finality::build_proof(&chain.state().view(), chain.height()).unwrap();
+        let authenticated = verifier.verify(&proof).unwrap();
+        let encode = |originals: ProviderAdmissionSnapshotOriginalsV1<'_>| {
+            assert_eq!(
+                tip.commitment().execution.world_state_root,
+                originals.world.root().unwrap()
+            );
+            assert_eq!(
+                originals.world.schema_hash,
+                State::native_world_schema_hash_v1().unwrap()
+            );
+            let head = AdmissionHistoryRecordV1::decode_frame(originals.provider_head).unwrap();
+            assert_eq!(head.owner.as_ref(), Some(originals.owner));
+            assert!(!head.revoked);
+            assert!(originals.provider_predecessor.is_none());
+            assert_eq!(originals.council_predecessor.is_none(), revision == 1);
+            let history: Vec<_> = originals
+                .council_history
+                .iter()
+                .map(|bytes| {
+                    AdmissionHistoryRecordV1::decode_frame(bytes)
+                        .unwrap()
+                        .revision
+                })
+                .collect();
+            assert_eq!(
+                history,
+                (1..revision.saturating_sub(1)).rev().collect::<Vec<_>>()
+            );
+            let response = ProviderDiscoveryProofRefV1::new(
+                originals.world,
+                (originals.council_head, originals.council_predecessor),
+                originals.council_history,
+                (originals.provider_head, originals.provider_predecessor),
+                originals.owner,
+                &advert,
+                originals.stream_token,
+            );
+            norito::encode_canonical(&response).map_err(|e| e.to_string())
+        };
+        let state = chain.state();
+        let provider = fixture.provider();
+        let selected = state
+            .with_native_provider_admission_snapshot_v1(&tip, provider, &budget, encode)
+            .unwrap();
+        let retained = state
+            .capture_native_provider_snapshot_v1(tip.height(), provider, &budget)
+            .unwrap();
+        assert_eq!(
+            retained
+                .with_admission(&tip, fixture.envelope().retention_epoch, encode)
+                .unwrap(),
+            selected,
+        );
+        drop(retained);
+        assert_eq!(budget.reserved_bytes(), 0);
+        let selected = ProviderDiscoveryProofV1::decode_frame(&selected).unwrap();
+        selected
+            .verify(
+                chain.network_id(),
+                fixture.provider(),
+                State::native_world_schema_hash_v1().unwrap(),
+                &authenticated,
+                NOW + 1,
+            )
+            .unwrap();
+    }
+    let tip = fixture.chain().committed(fixture.chain().height());
     fixture.revoke();
     let called = Cell::new(false);
     assert!(

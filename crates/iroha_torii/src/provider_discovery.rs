@@ -184,6 +184,7 @@ pub async fn handler(
                 let payload = ProviderDiscoveryProofRefV1::new(
                     originals.world,
                     (originals.council_head, originals.council_predecessor),
+                    originals.council_history,
                     (originals.provider_head, originals.provider_predecessor),
                     originals.owner,
                     &advert,

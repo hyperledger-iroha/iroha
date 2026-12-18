@@ -21,11 +21,11 @@ use iroha_data_model::{
     parameter::runtime_upgrade_policy::RuntimeUpgradePolicyV1,
     runtime::{
         child_admin::{ChildAdminSignatureV1, ChildRuntimeAdminPlanV1, ChildRuntimeAdminPolicyV1},
-        lifecycle::{ChangeSetV1, RuntimeNoticeV1, SupportAttestationV1, committee_digest},
+        lifecycle::{ChangeSetV1, RuntimeNoticeV1, SupportAttestationV1},
     },
     transaction::{Executable, FeePaymentIntent, SignedTransaction, TransactionBuilder},
 };
-use iroha_model_base::{peer::PeerId, topology::DataSpaceId};
+use iroha_model_base::topology::DataSpaceId;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
 
 fn fixture() -> (State, Vec<KeyPair>) {
@@ -99,6 +99,7 @@ fn fixture_with_recipe(include_recipe: bool) -> (State, Vec<KeyPair>) {
         admins: keys.iter().map(|key| key.public_key().clone()).collect(),
         threshold: 2,
         notice: RuntimeUpgradePolicyV1 {
+            support_window_blocks: std::num::NonZeroU64::MIN,
             activation: notice,
             disable: notice,
         },
@@ -409,6 +410,63 @@ fn threshold_schedule_cancel_and_policy_rotation_consume_exact_nonces() {
 }
 
 #[test]
+fn child_schedule_checks_the_signed_policy_width_before_consuming_a_nonce() {
+    let (state, keys) = fixture();
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    bind_scope(&mut tx);
+    let mut policy = tx
+        .world
+        .runtime_child_admin_state
+        .get()
+        .as_ref()
+        .unwrap()
+        .policy
+        .clone();
+    policy.revision += 1;
+    policy.notice.support_window_blocks = NonZeroU64::new(2).unwrap();
+    let rotate = action(
+        &tx,
+        &keys[..2],
+        ChildRuntimeAdminActionV1::RotatePolicy(policy),
+    );
+    execute(&mut tx, rotate.into()).unwrap();
+    let before = tx.world.runtime_child_admin_state.get().clone();
+    for (height, accepted) in [(u64::MAX - 1, false), (u64::MAX - 2, true)] {
+        let change_set = noop(&tx, height);
+        let id = change_set.id().unwrap();
+        let schedule = action(
+            &tx,
+            &keys[..2],
+            ChildRuntimeAdminActionV1::Schedule {
+                change_set,
+                provenance: vec![],
+            },
+        );
+        let result = execute(&mut tx, schedule.into());
+        if accepted {
+            result.unwrap();
+            let row = tx.world.runtime_change_sets.get(&id).unwrap();
+            assert_eq!(row.support_window_blocks.get(), 2);
+            assert_eq!(row.support_window_end(), Some(u64::MAX));
+            assert_eq!(
+                tx.world
+                    .runtime_child_admin_state
+                    .get()
+                    .as_ref()
+                    .unwrap()
+                    .next_nonce,
+                2
+            );
+        } else {
+            assert!(result.is_err());
+            assert!(tx.world.runtime_change_sets.get(&id).is_none());
+            assert_eq!(tx.world.runtime_child_admin_state.get(), &before);
+        }
+    }
+}
+
+#[test]
 fn rejection_preserves_policy_nonce_history_and_original_source_is_one_use() {
     let (state, keys) = fixture();
     let mut block = state.block(header());
@@ -555,17 +613,14 @@ fn direct_source_refuses_substitution_nested_execution_wrong_entry_and_mixed_bod
 #[test]
 fn child_validator_support_is_separate_from_administrator_approval() {
     let (state, admins) = fixture();
-    let mut block = state.block(header());
+    let header = header();
+    let validators = crate::runtime::change_set::test_support::install_support_committee(
+        &state,
+        header.height().get(),
+    );
+    let mut block = state.block(header);
     let mut tx = block.transaction();
     bind_scope(&mut tx);
-    let validators: Vec<_> = (80..84)
-        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
-        .collect();
-    let committee: Vec<_> = validators
-        .iter()
-        .map(|key| key.public_key().clone())
-        .collect();
-    *tx.commit_topology.get_mut() = committee.iter().cloned().map(PeerId::new).collect();
     let change = noop(&tx, 7);
     let id = change.id().unwrap();
     let schedule = action(
@@ -585,7 +640,6 @@ fn child_validator_support_is_separate_from_administrator_approval() {
             predecessor: change.predecessor,
             successor: change.successor,
             validator: key.public_key().clone(),
-            committee: committee_digest(&committee).unwrap(),
             valid_from: 5,
             valid_until: 20,
             release: [7; 32],

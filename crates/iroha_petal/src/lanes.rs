@@ -8,7 +8,7 @@
 //! |------|-------|----------|------|--------|
 //! | `D` dots | 240 ring slots × 1 bit | 30 B | 19 B | 11 B |
 //! | `F0`–`F3` petals | 840 field cells of one sector × 1 bit | 105 B | 83 B | 22 B |
-//! | `T0`–`T3` turns | 360 lit petals of one sector × 2 bits | 90 B | 68 B | 22 B |
+//! | `T0`–`T3` turns | 360–424 lit petals of one sector × 2 bits | 90–106 B | 68 B | 22–38 B |
 //!
 //! The katakana tiles of the bands above and below the square carry four more lanes (see
 //! [`crate::kana`]). Bit order is most-significant-bit first.
@@ -20,18 +20,21 @@ use crate::layout::{
 };
 use crate::prng::Xorshift32;
 use crate::rs::{ReedSolomon, RsError};
-use crate::turns::{TURN_WORD, carrier_order, carrier_position, carriers, turn_label};
+use crate::turns::{
+    TURN_WORD, carrier_order, carrier_position, carriers, extra_parity, physical_carriers,
+    turn_label,
+};
 
 /// Length of an atom in bytes.
 pub const ATOM_LEN: usize = 16;
 /// Bytes of the per-lane header (`tag`, `frame` high, `frame` low).
 pub const LANE_HEADER_LEN: usize = 3;
-/// Atoms carried by lane `D` on frames that do not carry a beacon.
+/// Atoms carried by lane `D` when the rings do not carry a beacon.
 pub const D_ATOMS: usize = 1;
-/// Atoms carried by each field lane.
+/// Atom slots per field lane. One sector uses its last slot for a beacon.
 pub const FIELD_ATOMS: usize = 5;
 /// Most atoms one frame can carry (the four field lanes and lane `D`).
-pub const ATOMS_PER_FRAME: usize = SECTORS * FIELD_ATOMS + D_ATOMS;
+pub const ATOMS_PER_FRAME: usize = SECTORS * FIELD_ATOMS - 1 + D_ATOMS;
 
 /// Codeword length of lane `D` in bytes.
 pub const D_WORD: usize = D_BITS / 8;
@@ -105,7 +108,7 @@ impl Lane {
         self.word_len() - self.parity_len()
     }
 
-    /// Atoms carried (lane `D`: on frames without a beacon).
+    /// Atom slots before reserving space for beacons.
     #[must_use]
     pub const fn atoms(self) -> usize {
         match self {
@@ -256,16 +259,23 @@ impl FrameCells {
             for &cell in carrier_order(sector) {
                 self.turns[cell] = 0;
             }
-            let Some(chosen) = carriers(&self.petals, sector) else {
+            let Some(chosen) = physical_carriers(&self.petals, sector) else {
                 continue;
             };
-            for (index, cell) in chosen.into_iter().enumerate() {
+            let (core, extra) = chosen.split_at(crate::turns::TURN_CARRIERS);
+            for (index, &cell) in core.iter().enumerate() {
                 self.turns[cell] = carrier_position(word, index);
+            }
+            if !extra.is_empty() {
+                let parity = extra_parity(sector as u8, word);
+                for (index, &cell) in extra.iter().enumerate() {
+                    self.turns[cell] = carrier_position(&parity, index);
+                }
             }
         }
     }
 
-    /// Packs the turns of the carriers of sector `sector` into its turn codeword, or `None` when
+    /// Packs the turns of the carriers of sector `sector` into its core turn codeword, or `None` when
     /// the sector has too few lit petals to carry one.
     #[must_use]
     pub fn turn_word(&self, sector: usize) -> Option<[u8; TURN_WORD]> {
@@ -317,7 +327,7 @@ mod tests {
         assert_eq!(D_WORD, 30);
         assert_eq!((D_DATA, FIELD_DATA), (19, 83));
         assert_eq!(SPARE_SECTOR_CELLS, 4);
-        assert_eq!(ATOMS_PER_FRAME, 21);
+        assert_eq!(ATOMS_PER_FRAME, 20);
     }
 
     #[test]

@@ -222,6 +222,53 @@ fn conditionals_and_joined_maps() {
 }
 
 #[test]
+fn witness_instances_connect_the_same_row_and_cannot_supply_a_missing_fact() {
+    use kotodama_verify::search::prove_at_witnesses;
+
+    let mut arena = Arena::new();
+    let m = arena.map_var("balances", Sort::Int, false);
+    let mut nonnegative = |name| {
+        let who = arena.bound(Sort::Int);
+        let coin = arena.bound(Sort::Int);
+        let row = arena.select(name, vec![Poly::term(who), Poly::term(coin)]);
+        let condition = arena.le(&Poly::zero(), &row);
+        arena.forall(vec![who, coin], condition)
+    };
+    let premise = nonnegative(m);
+    let goal = nonnegative(m);
+    let mut request = Obligation {
+        assumptions: vec![premise],
+        goal,
+    };
+    let limits = Limits::default();
+    let proof = prove_at_witnesses(&mut arena, &request, limits).expect("same row");
+    kernel::check(&mut arena, &request, &proof).expect("checked against the original premise");
+    assert!(
+        prove_at_witnesses(
+            &mut arena,
+            &request,
+            Limits {
+                instances: 0,
+                ..limits
+            }
+        )
+        .is_none()
+    );
+    request.assumptions.clear();
+    assert!(prove_at_witnesses(&mut arena, &request, limits).is_none());
+    assert!(kernel::check(&mut arena, &request, &proof).is_err());
+    let other = arena.map_var("another balance", Sort::Int, false);
+    let who = arena.bound(Sort::Int);
+    let coin = arena.bound(Sort::Int);
+    let row = arena.select(other, vec![Poly::term(who), Poly::term(coin)]);
+    let condition = arena.le(&Poly::zero(), &row);
+    request
+        .assumptions
+        .push(arena.forall(vec![who, coin], condition));
+    assert!(prove_at_witnesses(&mut arena, &request, limits).is_none());
+}
+
+#[test]
 fn universal_assumptions_and_goals() {
     let mut a = Arena::new();
     let m = a.map_var("m", Sort::Rat, false);

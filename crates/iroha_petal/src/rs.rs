@@ -35,16 +35,29 @@ const fn make_tables() -> ([u8; 512], [u8; 256]) {
     (exp, log)
 }
 
-static TABLES: ([u8; 512], [u8; 256]) = make_tables();
+const TABLES: ([u8; 512], [u8; 256]) = make_tables();
+
+// Horner evaluation reuses the same multiplier for a whole polynomial.
+// Index one 256-byte row per root, avoiding two dependent logarithm lookups
+// per symbol. The first row and column represent multiplication by zero.
+static PRODUCTS: [[u8; 256]; 256] = {
+    let mut table = [[0; 256]; 256];
+    let mut a = 1;
+    while a < 256 {
+        let mut b = 1;
+        while b < 256 {
+            table[a][b] = TABLES.0[TABLES.1[a] as usize + TABLES.1[b] as usize];
+            b += 1;
+        }
+        a += 1;
+    }
+    table
+};
 
 /// Multiplies two field elements.
 #[must_use]
 pub fn gf_mul(a: u8, b: u8) -> u8 {
-    if a == 0 || b == 0 {
-        0
-    } else {
-        TABLES.0[usize::from(TABLES.1[usize::from(a)]) + usize::from(TABLES.1[usize::from(b)])]
-    }
+    PRODUCTS[usize::from(a)][usize::from(b)]
 }
 
 /// Divides `a` by a non-zero `b`.
@@ -65,7 +78,7 @@ pub fn gf_exp(exponent: usize) -> u8 {
 }
 
 /// Returns the multiplicative inverse of a non-zero element.
-fn gf_inv(a: u8) -> u8 {
+pub(crate) fn gf_inv(a: u8) -> u8 {
     debug_assert!(a != 0, "inverse of zero in GF(256)");
     TABLES.0[255 - usize::from(TABLES.1[usize::from(a)])]
 }
@@ -88,7 +101,7 @@ fn poly_mul(a: &[u8], b: &[u8]) -> Vec<u8> {
 fn poly_eval(poly: &[u8], x: u8) -> u8 {
     let mut acc = 0u8;
     for &coefficient in poly.iter().rev() {
-        acc = gf_mul(acc, x) ^ coefficient;
+        acc = gf_mul(x, acc) ^ coefficient;
     }
     acc
 }
@@ -114,10 +127,9 @@ impl core::fmt::Display for RsError {
 impl std::error::Error for RsError {}
 
 /// A Reed–Solomon code with a fixed number of parity bytes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ReedSolomon {
     nsym: usize,
-    generator: Vec<u8>,
 }
 
 impl ReedSolomon {
@@ -128,18 +140,32 @@ impl ReedSolomon {
     #[must_use]
     pub fn new(nsym: usize) -> Self {
         assert!((1..=254).contains(&nsym), "parity byte count out of range");
-        // Highest-degree-first monic generator.
-        let mut generator = vec![1u8];
-        for i in 0..nsym {
-            let root = gf_exp(i);
-            let mut next = vec![0u8; generator.len() + 1];
-            for (k, &coefficient) in generator.iter().enumerate() {
-                next[k] ^= coefficient;
-                next[k + 1] ^= gf_mul(coefficient, root);
+        Self { nsym }
+    }
+
+    /// The generator depends only on parity length. An encoder reuses the
+    /// feedback products across cards. Decoding does not need a generator.
+    fn feedback_table(&self) -> &'static [u8] {
+        use std::sync::OnceLock;
+        static CACHE: [OnceLock<Box<[u8]>>; 255] = [const { OnceLock::new() }; 255];
+        let n = self.nsym;
+        CACHE[n].get_or_init(|| {
+            let mut generator = vec![0u8; n + 1];
+            generator[0] = 1;
+            for i in 0..n {
+                let root = gf_exp(i);
+                for j in (0..=i).rev() {
+                    generator[j + 1] ^= gf_mul(root, generator[j]);
+                }
             }
-            generator = next;
-        }
-        Self { nsym, generator }
+            let mut table = vec![0u8; n * 256];
+            for (feedback, row) in table.chunks_exact_mut(n).enumerate() {
+                for (out, &coefficient) in row.iter_mut().zip(&generator[1..]) {
+                    *out = gf_mul(feedback as u8, coefficient);
+                }
+            }
+            table.into_boxed_slice()
+        })
     }
 
     /// Number of parity bytes.
@@ -158,21 +184,18 @@ impl ReedSolomon {
             data.len() + self.nsym <= 255,
             "Reed-Solomon codeword longer than 255 bytes"
         );
-        let mut remainder = vec![0u8; self.nsym];
-        for &byte in data {
-            let feedback = byte ^ remainder[0];
-            for j in 0..self.nsym {
-                let next = if j + 1 < self.nsym {
-                    remainder[j + 1]
-                } else {
-                    0
-                };
-                remainder[j] = next ^ gf_mul(feedback, self.generator[j + 1]);
+        let table = self.feedback_table();
+        let mut word = vec![0; data.len() + self.nsym];
+        word[..data.len()].copy_from_slice(data);
+        // Divide in place. The high coefficient cancels at each step.
+        for i in 0..data.len() {
+            let offset = usize::from(word[i]) * self.nsym;
+            let row = &table[offset..offset + self.nsym];
+            for (dst, &v) in word[i + 1..i + 1 + self.nsym].iter_mut().zip(row) {
+                *dst ^= v;
             }
         }
-        let mut word = Vec::with_capacity(data.len() + self.nsym);
-        word.extend_from_slice(data);
-        word.extend_from_slice(&remainder);
+        word[..data.len()].copy_from_slice(data);
         word
     }
 
@@ -180,7 +203,7 @@ impl ReedSolomon {
         (0..self.nsym)
             .map(|j| {
                 let root = gf_exp(j);
-                word.iter().fold(0u8, |acc, &byte| gf_mul(acc, root) ^ byte)
+                word.iter().fold(0u8, |acc, &byte| gf_mul(root, acc) ^ byte)
             })
             .collect()
     }
@@ -270,6 +293,55 @@ impl ReedSolomon {
     }
 }
 
+/// Try an intact word first. Rank confidences only if correction or
+/// the lane-specific integrity check fails. Erasure sets grow monotonically,
+/// so each retry only needs to zero the newly erased bytes.
+pub(crate) fn retry_erasures<T>(
+    word: &[u8],
+    confidence: &[f64],
+    parity: usize,
+    attempt: impl FnMut(&[u8], &[usize]) -> Option<T>,
+) -> Option<T> {
+    retry_counts(
+        word,
+        confidence,
+        &[0, parity / 8, parity / 4, parity / 3, parity / 2],
+        attempt,
+    )
+}
+
+/// Try only the requested erasure counts, in increasing order. A leading
+/// zero permits a clean decode before allocating or sorting anything.
+pub(crate) fn retry_counts<T>(
+    word: &[u8],
+    confidence: &[f64],
+    counts: &[usize],
+    mut attempt: impl FnMut(&[u8], &[usize]) -> Option<T>,
+) -> Option<T> {
+    if counts.first() == Some(&0)
+        && let Some(result) = attempt(word, &[])
+    {
+        return Some(result);
+    }
+    let mut order: Vec<usize> = (0..word.len()).collect();
+    order.sort_by(|&a, &b| confidence[a].total_cmp(&confidence[b]));
+    let mut trial = word.to_vec();
+    let mut previous = 0;
+    for &count in counts {
+        if count == previous {
+            continue;
+        }
+        for &p in &order[previous..count] {
+            trial[p] = 0;
+        }
+        if let Some(result) = attempt(&trial, &order[..count]) {
+            return Some(result);
+        }
+        previous = count;
+    }
+    None
+}
+
 /// Berlekamp–Massey over GF(256); returns the lowest-degree-first locator.
 fn berlekamp_massey(syndromes: &[u8]) -> Vec<u8> {
     let n = syndromes.len();
@@ -330,6 +402,62 @@ mod tests {
         fn below(&mut self, bound: usize) -> usize {
             (self.next() as usize) % bound
         }
+    }
+
+    #[test]
+    fn products_match_polynomial_multiplication() {
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let mut x = u16::from(a);
+                let mut expected = 0;
+                for bit in 0..8 {
+                    if b & (1 << bit) != 0 {
+                        expected ^= x;
+                    }
+                    x <<= 1;
+                    if x & 256 != 0 {
+                        x ^= PRIMITIVE;
+                    }
+                }
+                assert_eq!(u16::from(gf_mul(a, b)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_feedback_produces_codewords_at_every_petal_parity_length() {
+        for parity in [1, 11, 17, 22, 33, 254] {
+            let rs = ReedSolomon::new(parity);
+            let data: Vec<u8> = (0..255 - parity).map(|i| (i * 37 + 123) as u8).collect();
+            let mut word = rs.encode(&data);
+            assert_eq!(&word[..data.len()], &data);
+            assert_eq!(rs.decode(&mut word, &[]), Ok(0));
+            assert!(std::ptr::eq(
+                rs.feedback_table(),
+                ReedSolomon::new(parity).feedback_table()
+            ));
+        }
+    }
+
+    #[test]
+    fn intact_words_skip_sorting_and_retries_zero_exact_prefixes() {
+        let word = [1; 105];
+        assert_eq!(
+            retry_erasures(&word, &[], 22, |w, p| Some((w[0], p.len()))),
+            Some((1, 0))
+        );
+        let mut seen = Vec::new();
+        let mut confidence = [0.5; 105];
+        confidence[90] = 0.1;
+        let result = retry_erasures(&word, &confidence, 22, |w, p| {
+            seen.push(p.len());
+            for (i, &byte) in w.iter().enumerate() {
+                assert_eq!(byte, u8::from(!p.contains(&i)));
+            }
+            (p.len() >= 7).then(|| p.to_vec())
+        });
+        assert_eq!(seen, [0, 2, 5, 7]);
+        assert_eq!(result.unwrap(), [90, 0, 1, 2, 3, 4, 5]);
     }
 
     #[test]

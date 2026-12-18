@@ -8,6 +8,7 @@ use super::super::{AdmittedFrameRead, funded_authority::FundedAuthorityGraph};
 use super::*;
 use iroha_allocation::AllocationBudget;
 use iroha_data_model::block::SharedSignedBlock;
+use iroha_data_model::sumeragi_finality::MeasuredBlockWire;
 use iroha_sumeragi::types::HeightConfig;
 
 /// Private attempt custody, not an imported certificate or a reusable State authority.
@@ -38,7 +39,9 @@ struct Original {
     genesis: HashOf<IrohaHeader>,
 }
 struct Carrier {
-    body: Option<SharedSignedBlock>,
+    // A completed receipt retains its measurements on the same immutable body. The
+    // signed genesis read alone needs no projections.
+    body: Option<MeasuredBlockWire>,
     acquisition: NativeCarrierAcquisition<'static>,
     height: u64,
     hash: HashOf<IrohaHeader>,
@@ -107,7 +110,7 @@ impl Carrier {
         &mut self,
         view: &(impl StateReadOnly + ?Sized),
         budget: &AllocationBudget,
-    ) -> Result<&SharedSignedBlock, ParentServiceError> {
+    ) -> Result<&MeasuredBlockWire, ParentServiceError> {
         if self.body.is_none() {
             if !self
                 .acquisition
@@ -118,7 +121,11 @@ impl Carrier {
                     "parent-service original carrier owner changed",
                 ));
             }
-            self.body = Some(self.acquisition.complete().map_err(source)?);
+            self.body = Some(
+                self.acquisition
+                    .complete_measured_with_parent(Some(view.kura()))
+                    .map_err(source)?,
+            );
         } else {
             self.recheck(view, budget)?;
         }
@@ -147,11 +154,13 @@ impl ReceiptRead {
         scope: iroha_data_model::block::consensus::SumeragiRootScope,
     ) -> Result<&CommittedBlock, ParentServiceError> {
         let height = self.carrier.height;
-        let block = self.carrier.complete(view, budget)?;
+        let frame = self.carrier.complete(view, budget)?;
         if !self.complete {
+            // Keep the graph-bound measurements with the carrier across an initialization
+            // refusal and subsequent adoption. The original slot is rechecked on every lend.
             self.frame
                 .initialize(
-                    block.clone(),
+                    frame.clone(),
                     height,
                     scope,
                     &mut EpochValidationScope::new(),
@@ -205,12 +214,12 @@ impl ParentServicePreparation {
         Ok(Some(parent.clone()))
     }
 
-    /// The native parent body this preparation read, decoded and initialized, with the
+    /// The measured native parent this preparation read, decoded and initialized, with the
     /// acquisition of its original slot, for the successor-context preparation of the same
     /// attempt (`SuccessorContextPreparation::adopt_parent`). `None` until that read completed.
     pub(crate) fn completed_parent(
         &self,
-    ) -> Option<(&NativeCarrierAcquisition<'static>, &SharedSignedBlock)> {
+    ) -> Option<(&NativeCarrierAcquisition<'static>, &MeasuredBlockWire)> {
         let parent = self.parent.as_ref().filter(|parent| parent.complete)?;
         Some((&parent.carrier.acquisition, parent.carrier.body.as_ref()?))
     }
@@ -278,7 +287,8 @@ impl ParentServicePreparation {
             .genesis
             .as_mut()
             .expect("original genesis read")
-            .complete(view, &budget)?;
+            .complete(view, &budget)?
+            .block();
         if self.authenticated.is_none() {
             let (_, instance, scope) =
                 authenticate_genesis(genesis, view.network_id(), view.chain_id())
@@ -665,7 +675,9 @@ impl ParentServicePreparation {
             self.genesis
                 .as_ref()
                 .and_then(|read| read.body.as_ref())
-                .map_or(0, |block| std::ptr::from_ref::<SignedBlock>(block) as usize),
+                .map_or(0, |frame| {
+                    std::ptr::from_ref::<SignedBlock>(frame.block()) as usize
+                }),
             self.predecessor
                 .as_ref()
                 .filter(|read| read.complete)

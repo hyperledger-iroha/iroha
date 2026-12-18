@@ -11,10 +11,10 @@ APIs using the JDK 21 toolchain. Run the Norito consumer suite with:
 ```
 
 Account and public-key admission requires the ABI-34 `connect_norito_bridge`
-native library, including `nativeValidateAccountAddressCanonical`. Address
-construction and parsing use Rust to validate every key and complete multisig
-policy, then require identical canonical bytes. The V1 identity catalog includes
-all eleven algorithms without a process-global curve selector. Missing native
+native library, including `nativeValidateAccountAddressCanonical`. The native
+address parser admits exactly 50 commitment bytes and returns them unchanged.
+Constructing an ID from a key or policy separately validates the supplied keys.
+Parsing an ID alone establishes no control over the account. Missing native
 admission returns `ERR_NATIVE_BRIDGE_UNAVAILABLE`; account literals must be exact
 I105 strings without surrounding whitespace. For host tests, set
 `IROHA_NATIVE_LIBRARY_PATH` to the absolute directory containing the freshly
@@ -845,56 +845,91 @@ newly signed Load transaction with that identity is rejected.
 
 Petal Stream (`org.hyperledger.iroha.sdk.offline.petal`) is the animated
 "streaming QR" used to hand an offline payload such as an `IPM1` peer message
-from one screen to a phone camera. Each frame (format 5) is a portrait card of
+from one screen to a phone camera. Each frame (format 6) is a portrait card of
 1024 × 1668 design units: a square with a band of 306 katakana tiles above and
 below it. The square shows four sakura-blossom finders, a field of 3,376 petals
 on 34 concentric bands cut into four sectors (field lanes `F0`–`F3`, one bit per
 petal; petals inside the SORA `天` are drawn light over a faint `天`, the others
-pink) and three dotted rings (lane `D`). On top of each field lane, the first
+pink) and three dotted rings (lane `D`). Each blossom has a pink centre and
+five pink stamens. The ring dots and glyphs on dark tiles fade from pink to
+ice blue towards the edges of the card. On top of each field lane, the first
 360 of its lit petals (in a fixed shuffled order) are turned by 0°, 45°, 90° or
 135° about their centres: two more bits each, one turn lane per sector
 (`T0`–`T3`) carrying four atoms whose check binds them to their field lane's
-header. Eight tiles of each band are pilots; each of the other 298 shows one bit
-in its polarity (a light tile with its katakana in ink, or a dark one with it in
-pink: lanes `P0`, `P1`, one atom each) and four in its katakana (one of
+header. Up to 64 more lit petals carry extra parity in groups of four. Eight
+tiles of each band are pilots. Each of the other 298 shows one bit
+in its polarity (light or dark tiles, lanes `P0`, `P1`, one atom each)
+and four in its katakana (one of
 イロハニヘトワカレムノケアヒスン: lanes `K0`, `K1`, seven atoms each), bound by a
-CRC-32C to the stream tag, the frame and the lane: up to 53 atoms a frame. Every
-lane is one whitened GF(256) Reed–Solomon codeword carrying fountain-coded
-16-byte atoms, and every fourth frame's lane `D` carries the stream beacon
-(version `0x50`; formats 3, 2 and 1 are refused), so any readable lane of any
-frame helps and lost frames only cost time. The Kotlin port is pure JVM in
-`core-jvm` and follows the normative Rust crate `crates/iroha_petal`; encoding
-and rendering are bit-identical to it.
+CRC-32C to the stream tag, frame and lane. Each lane is a whitened GF(256)
+Reed–Solomon codeword carrying fountain-coded 16-byte atoms.
+
+Every frame carries a checked stream beacon (`0x60`) in the final slot of
+one rotating field sector. The four sectors carry 19 atoms in total. Lane
+`D` repeats the beacon every fourth frame and adds one atom otherwise. With
+turns and both katakana bands, a frame carries up to 52 atoms (832 bytes).
+A receiver can join through any one field sector, even in a mirrored capture
+with the rings obscured.
+
+The pure JVM implementation in `core-jvm` follows the normative Rust
+crate `crates/iroha_petal`. Encoding and rendering are bit-identical to it.
 
 ```kotlin
 // Sender: frame n of the endless stream, drawn natively or in software.
 val encoder = PetalStreamEncoder(payload, kind)
-petalStreamView.setStream(encoder)           // client-android View, 12 fps by default
+petalStreamView.setStream(encoder)           // client-android View with automatic playback
 petalStreamView.start()
 val list = PetalDrawList.of(encoder.cells(n)) // vector shapes for other canvases
 val rgb = PetalRenderer.render(encoder.cells(n), PetalRenderOptions(1024, 3)) // the card, 1668 px tall
 
 // Receiver: camera luma planes into one session; the payload arrives once.
 val session = PetalScanSession()
-val luma = PetalLumaAdapter.fromYPlane(y.buffer, y.rowStride, y.pixelStride, width, height)
-session.push(luma, SystemClock.elapsedRealtime()).completed?.let { deliver(it.payload) }
+val outcome = session.pushPlane(
+    y.buffer, width, height, y.rowStride, y.pixelStride, SystemClock.elapsedRealtime(),
+)
+outcome.completed?.let { deliver(it.payload) }
 ```
+
+`PetalStreamView` shows the first `encoder.systematicFrames` cards at up
+to 12 fps. For 12,182 bytes this takes 39 cards and 204 display ticks at
+60 Hz (3.4 s). The view then sends fresh cards at up to 10 fps to give
+slower cameras time to combine captures. Throughout playback every fourth
+card lasts an extra 1/60 s. This helps a camera avoid repeatedly exposing
+across card changes. The opening pass runs once, even when the 16-bit
+counter wraps.
+Assign `framesPerSecond` to select a fixed rate. Call
+`useAutomaticPlayback()` to return to automatic pacing. Custom players can
+use `encoder.playback.secondsAt(index)` and `encoder.playback.frameAt(seconds)`
+to schedule frames against a monotonic clock.
+
+Use `outcome.phase.guidance` for camera feedback and `outcome.progress.rank`
+out of `outcome.progress.sourceAtoms` for progress. The scanner searches for
+the card, synchronizes on a checked beacon and receives independent atoms.
+After 1.5 seconds without rank growth it suggests reframing. Completion
+requires a verified payload CRC. A new stream restarts the idle and
+absolute timeouts.
 
 `PetalDecoder.decode` locates the finders, tries four rotations and mirrored
 front-camera previews ranked by the ring gates, reads lane `D` first and turns
 low-confidence bytes into Reed–Solomon erasures; a lane is only reported when
 its codeword checks out. Each petal is judged by its brightness against a
-two-means threshold of its sector and colour. A sector the finder levels leave
-unread is read again from *local levels* (every petal rescaled by the darkest
-and brightest petals within 32 units), so shadows, glare, banding and veiling
-light cancel, and while a field lane stays unread the pose is searched for
-radial lens distortion (`PetalDecodedFrame.pose.distortion`). When a thumb, a
-glare or the frame edge hides one corner blossom, three blossoms forming a
-corner still locate the code: the fourth corner is inferred, moved to where the
-dotted rings line up, and reported as `PetalDecodedFrame.inferredCorner`
-(canonical index). `PetalScanSession` reads the frames after a decoded one by
-`PetalDecoder.track`, which follows the last pose and its distortion (at most
-500 ms old) instead of searching the whole image, and counts both in
+two-means threshold of its sector and colour. For unread sectors the decoder
+searches the pose for radial lens distortion (`PetalDecodedFrame.pose.distortion`).
+It compares two ways to compensate for uneven light and blur. One rescales
+each petal using the five darkest and five brightest levels within 32 units.
+It keeps these two groups in order and skips sorting the middle values.
+The other subtracts estimated light from neighbours within 16 units. Only the more
+uniformly separated result gets a second Reed–Solomon search per sector,
+including when captures are averaged. The decoder computes four Reed–Solomon
+syndromes together and delays ranking field bytes until the first attempt
+fails. When a thumb, glare or the frame edge hides one corner blossom, the
+other three still locate the code. The decoder infers the fourth corner,
+moves it to where the dotted rings line up and reports its canonical index
+in `PetalDecodedFrame.inferredCorner`. After decoding a frame, `PetalScanSession`
+uses `PetalDecoder.track` to follow the last pose and distortion for up to
+500 ms. To find each blossom's centre, the tracker follows the edges of
+its circular search area from row to row, testing the boundary pixels
+with the original distance calculation. The session counts tracked frames and inferred corners in
 `stats().tracked` and `stats().inferred`.
 When a capture loses a field lane, the session holds the petal levels of up to
 four captures of each of six shown frames and reads the missing lanes from
@@ -905,70 +940,167 @@ frame counter share evidence; a recovered lane must name that same shown frame.
 `stats().fieldLanes` count single-capture reads). A frame only gains missing
 lanes. Reset and accepted stream metadata replacement drop held evidence;
 learning the first beacon preserves pre-beacon captures.
-Every field lane a capture decodes on its own also lets the session read the
-turn lane on top of it (`PetalTurns.readTurns`): each carrier petal is sampled
-in its own outward frame along a cubic correction of the pose fitted to the
-carriers' centroids, the reader fits the blur that best explains the carriers
-and their lit neighbours (and stops when the camera is too soft to show turns),
-and every carrier takes the turn whose template matches best once its
-neighbours, at their own turns, are subtracted. A turn lane is tried once per
-shown frame: the session remembers the last 24 it tried, and after tries that
-read nothing (a camera too soft or too shaky for the turns) it passes over up
-to eight captures before it tries again, because reading turns costs a slow
-phone core several times a frame's decode. `outcome.turned` names the turn
+Each decoded field lane lets the session read the turn lane on top of it
+(`PetalTurns.readTurns`). The reader samples each carrier petal
+in its own outward frame using a cubic correction fitted to the carriers'
+centroids. It fits the blur against the carriers and their lit neighbours
+and stops when the camera is too soft to show turns. The reader subtracts
+neighbours at their latest turns in carrier order. It caches the exact
+rotations and the rows and columns each neighbour can affect. The selected
+blur reuses initial decisions from the fitting step. Both axes of the cubic
+correction share one matrix solve. The reader keeps each window's weighted
+energy across blur candidates, then finishes a sector's retries before
+reusing its sample buffers for the next sector. Later sectors still use
+the corrected turns of earlier neighbours. Correction ends at the last
+requested sector.
+The session tries a turn lane once per shown frame and remembers the last
+24 attempts. When turns are unreadable it skips up to eight captures before
+trying again, because reading turns costs a slow phone core several times
+a frame's decode. `outcome.turned` names the turn
 lanes of a capture by the digits of their field lanes, and `stats().turnTries`
 and `stats().turnLanes` count the tries and the lanes read. `PetalTurns.observedTurns` reports the fitted
-blur and every carrier's decided turn for diagnostics, and
-`PetalFrameCells.turn`, `withTurns` and `turnWord` expose the turns of a frame.
-The bands are read from every capture whose square decoded
-(`PetalKana.readKana`): the square's pose, extended beyond the square, places
-every tile; each band's pilots are found by a small search around their places,
-an affine correction fitted to their offsets moves every tile, and the pilots
-pick the blur of the glyph templates and the levels that tell light tiles from
-dark ones. Each data tile then takes the polarity its level shows and the
-katakana whose template correlates best, and a lane passes when its check
-matches the square's frame or the frame before or after it (a rolling shutter
-can show a band of a neighbouring frame). The session reads each band once per
-shown frame, with its own back-off, and the bands go first: a capture whose
-bands read a kana lane tries the turn lanes too only when its work and the
-session's last turn try fit a 30 fps camera's frame time
-(`PetalScanSession.CAPTURE_BUDGET_MILLIS`); otherwise that shown frame's turn
-lanes wait for its next capture. The session times its work on the monotonic
-clock, and a `PetalWorkCost` given to its constructor puts a model's costs in
-place of the measured times (tests do). `outcome.kana` names the kana lanes of
+blur and every carrier's decided turn for diagnostics.
+`PetalTurns.carriers` lists the 360 core cells. `PetalTurns.physicalCarriers`
+also includes the complete extra parity bytes. `PetalFrameCells.withTurns`
+places the core and computes this parity, while `turnWord` returns the
+90-byte core. The reader tries the core first. If it fails and extra parity
+is available, the reader retries with up to 38 parity bytes, treating any
+missing suffix as erasures. If the lane still fails, the reader divides its
+sector into four arcs and removes each turn position's mean score per arc
+to compensate for directional blur. A final trial uses stronger neighbour
+subtraction on that sector's saved samples. If score margins are consistent,
+it retries Reed–Solomon once with one low-confidence byte erased per four
+available parity bytes. Every attempt requires the field-bound CRC-32C.
+The band reader (`PetalKana.readKana`) extends the square's pose to place
+every tile. At 5–7.5 camera pixels per glyph it first tries a 6 × 6 grid
+with integer weights. Comparing brightness across tiles of the same polarity
+retains information about strokes even after blur. The reader can reuse
+these samples to estimate local brightness, spill from nearby strokes and
+varying blur. The reader uses Reed–Solomon parity to search for likely glyph
+changes. When optical scores are close, the reader uses the tile's verified
+colour to order alternatives. If no match fits the image, the reader can
+recalibrate the scores and correct for contrast across the band. It then
+ranks changes using pairs of plausible glyphs that differ by the same bits.
+The last ranking estimates light spread from nearby tiles. It tries
+alternatives earlier on weak tiles surrounded by the same colour. It also
+checks for two nearly tied alternatives when the tiles on both sides are
+light. When several combinations of three or four changes fit the remaining
+parity bits, the reader uses the image scores to choose among up to 32
+matches per ranking. It checks all 33 parity bytes and the frame-bound CRC
+on one selected word. The Android reader evaluates two or three signed dot
+products per 64-bit multiply and reuses syndrome calculations across
+erasure trials.
+It allocates the binary solver only when needed. After eliminating 230
+pivots, the solver collects extra changes in batches of 32, stopping on a
+direct match. It uses a lookup table to compute the remaining 26 parity bits
+for each candidate. A shared index lets it check up to four changes outside
+the basis without repeating elimination. Each ranking checks a different
+range of pairs. The spatial pass uses otherwise empty slots in the index
+for pairs farther down the list, keeping its memory limit unchanged.
+Both words must verify for the same frame.
+Otherwise the reader searches near each pilot and fits an affine correction
+to the measured offsets. The pilots also determine the blur of the glyph
+templates and the levels that tell light tiles from dark ones. The reader
+scores eight katakana templates together, preserving each sum's sample order.
+It checks the sample grid's bounds once for tiles entirely inside the
+image. Border tiles retain per-sample clamping. The decoder reuses the
+trial buffers and ranks bytes only when a trial needs erasures.
+Each tile takes the polarity its level shows and the katakana whose template
+correlates best. A lane passes when its check matches the square's frame
+or an immediately adjacent frame, as a rolling shutter can show a band
+from a neighbouring frame. If the pilot threshold fails even
+with 13 erasures, the reader fits a new threshold to visible polarity tiles
+and retries with 0, 7 or 13 erasures. If the glyph lane fails, a verified
+polarity lane selects the light or dark template scores for each tile.
+All 16 glyph scores contribute to a confidence estimate. If the four erasure
+trials fail, the reader can repeat them using the central 8 × 8 samples.
+At the strongest fitted blur it uses a 6 × 6 grid across each tile and
+precomputed templates that downweight light from neighbours. For weak bands
+it reuses these samples to subtract the light predicted by the four adjacent
+tiles' verified polarities. It reuses one band buffer across captures.
+The full-grid reader shares template loads across pairs of tiles without
+changing the order of additions. An upper bound on confidence skips exponential
+calculations only when the full grid cannot pass the uncertainty check.
+All glyph retries require the
+verified polarity frame's CRC-32C. The session reads each band once per
+shown frame, with its own back-off.
+
+After merging, the scanner reads bands first and tries turns whenever no
+kana lane reads. Verification ends any remaining auxiliary work. If the
+bands succeed, the scanner estimates the extra cost from the last turn read
+or twice the work so far on the first attempt. Its baseline budget is
+`PetalScanSession.CAPTURE_BUDGET_MILLIS` (33⅓ ms). On a tracked capture,
+it can use 90% of the shorter of the last two intervals. Three steady
+intervals can raise this to 95% of the shortest of the three minus the
+difference between the longest and shortest. Each interval counts for
+at most 200 ms and the budget stays capped at 180 ms. A pause over
+500 ms or a repeated or reversed timestamp clears the estimate. When
+the budget rises, a turn read can use up to 1.5 budgets if the previous
+capture skipped turns and two base reads plus the turn read fit two budgets.
+
+The session measures work on a monotonic clock. Tests can pass a
+`PetalWorkCost` to substitute modeled costs. `outcome.kana` names the kana lanes of
 a capture (`P0K0P1K1` for all four), `stats().kanaTries` and
 `stats().kanaLanes` count the tries and the lanes read, `stats().spareTurns`
 the captures that had time for the turn lanes too, and `PetalKana.observeBand`
 reports every tile's decision. `PetalFrameCells.kanaGlyph`, `isKanaLight` and
 `withKana` expose the tiles of a frame.
-On a Pixel 6 held to its four Cortex-A55 cores, decoding simulated 720p
-captures, a tracked capture costs about 14 ms, the turn lanes about 75 ms and
-both bands about 36 ms. Read on one capture, turns and bands together took
-longer than a frame is shown at 12 fps, and the session decoded only six camera
-frames a second; with the bands first (no capture there has time to spare
-for the turns as well) it decodes 14–19, and a 12 KB Payment
-shown upright at 12 fps arrives in 1.7–1.9 s on a sharp camera (format 3:
-1.8 s), 1.9–2.1 s on an older one (2.5 s) and 1.8–1.9 s on one too soft for the
-turns (3.1 s). In the reference simulation it takes 1.2, 1.3 and 1.75 s where
-the decoder keeps up with every camera frame, and a fast decoder whose camera
-gives it only 15 frames a second still reads both on one capture (1.2 s on the
-sharp camera, against 1.6 s with the turns always left to a later capture); see
+For the camera budget and simulation methodology, see
 `specs/petal_stream.md` §8.
+
+Before the first beacon the assembler stores one copy of each distinct
+combination of tag, atom ID and bytes. Beacons bind the lane header, lane
+number and metadata with CRC-32C. The tag must match the low payload CRC
+byte and all three reserved bytes must be zero. The assembler consumes a
+field beacon before its atoms, including after a merge. A stream change
+requires consecutive sightings of the new identity on two distinct frames.
+The scanner skips repair lanes when it rejects a checked identity, even
+if the short stream tags match.
 `PetalStreamAssembler` and `PetalScanSession` bound pending atoms, payload
 size (64 KiB by default) and stream lifetime (30 s idle, 180 s absolute), and
 deliver a payload only after its CRC-32C matches the beacon. `client-android`
 adds `PetalStreamView` (the portrait card, as large as the view allows),
-`PetalCanvasRenderer` (one path per colour, every lit petal antialiased, turned
-and notched: the notch tells a petal from one turned by half a turn; the tiles
-rounded and their katakana stroked with round caps) and the dependency-free
+`PetalCanvasRenderer` (one path per colour in the square, every lit petal
+antialiased, turned and notched) and the dependency-free
 `PetalLumaAdapter` (CameraX
 `ImageAnalysis`, Camera2 `ImageReader` and Camera1 NV21 previews); they use
 API 19 or older platform calls.
 
-The tests check every section of `../fixtures/petal/petal_stream_v5.json`
+Give the sender the largest available area. `PetalStreamView` fits the
+whole card inside the padding. In a scrolling layout, a bounded width
+determines the wrap-content height and vice versa. With both axes unbounded
+the intrinsic card is 1024 × 1668 physical pixels. A 320 px wide card has
+only 1.46 px across each katakana stroke. Render directly at display density
+and avoid enlarging a thumbnail.
+
+For cards 256–438 physical pixels wide, `PetalRenderer` and the Android
+canvas use `PetalKanaRaster` to preserve narrow strokes. It samples the same
+rounded tiles and strokes on an 8 × 8 grid per pixel. Keep the canvas
+renderer across frames so it can reuse the coverage tables and two bitmap
+buffers. Scaled, rotated and perspective canvases use vector glyphs. See
+[rendering and qualification](../specs/petal_stream.md#6-rendering) for
+the first-frame cost and heavy-blur results.
+
+Use a single background analyzer and keep the same session across captures.
+With CameraX select `ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST`. With Camera2
+use `acquireLatestImage()`. A slow phone can skip stale frames and still
+collect independent atoms from later cards. `pushPlane` copies the Y plane
+into reusable storage, saving a 921,600-byte allocation per 720p frame after
+the first. It leaves the buffer position unchanged. Close the camera image in
+`finally` after the synchronous call. Use `PetalLumaAdapter` when you need an
+independently owned image.
+
+When locating the four blossoms, the scanner keeps the vertical sum for
+each column and a row of prefix sums. It applies the local brightness
+threshold while labelling components. At 1280×720 the two rows occupy
+10,244 bytes, saving about 4.4 MiB of scratch space compared with storing
+a full integral image and a separate mask. The public `adaptiveBinarize`
+method still returns an independent mask.
+
+The tests check every section of `../fixtures/petal/petal_stream_v6.json`
 (carrier orders, the katakana tiles and glyphs, turn and kana whitening, atom
 ids and both readers' template probes included), decode the golden camera
-captures of `../fixtures/petal/petal_captures_v5.json` with exactly the lanes,
+captures of `../fixtures/petal/petal_captures_v6.json` with exactly the lanes,
 turn lanes, kana lanes, inferred corners, poses and Reed–Solomon corrections the
 reference reads, track its golden frame pairs, recover the missing lanes of its
 noisy merge set, and refuse lanes from mixed-frame captures:
@@ -976,6 +1108,30 @@ noisy merge set, and refuse lanes from mixed-frame captures:
 ```bash
 ./gradlew :core-jvm:test --tests '*Petal*' --console=plain
 ```
+
+To check Android drawing, layout and decoding on a connected device, run
+
+```bash
+./gradlew :client-android:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.package=org.hyperledger.iroha.sdk.offline.petal
+```
+
+`PetalStreamViewTest` checks bounded and scrolling layouts with padding.
+`PetalCanvasRendererTest` decodes both bands from Android bitmap canvases
+at two densities and pixel offsets. It checks fractional placement, palette
+changes, scaled canvases and a separate 8 KiB transfer
+with only the 160 × 160 px central square visible at five captures per second.
+
+`PetalScanReplayTest` feeds changing, rotated cards through a padded
+camera Y plane at simulated capture times of 10 fps at 720p and 5 fps at
+480p. It checks the recovered 8,192 bytes and requires both glyph lanes
+on attempted bands. A second untimed pass checks each reported lane's
+header and bytes. The `PetalReplay` logcat tag lists `P0`, `K0`, `P1` and
+`K1` counts separately alongside first-push and subsequent p50 and p95
+CPU and elapsed times in microseconds. Rendering is outside the timed region.
+These clean images measure decoder work. Optical resolution tests and
+physical camera qualification are described
+in [Petal Stream §8](../specs/petal_stream.md#8-qualification).
 
 ### Fee quotes and sponsorship
 
@@ -1125,6 +1281,30 @@ the first history page in `AccountHistoryStreamListener.onOpen` and
 deduplicating by row id is gap-free. `accountHistorySubscription(...)` returns a
 reconnecting `ToriiEventStreamSubscription.Builder` that calls `onOpen` for
 every connection.
+
+### Payment requests by QR
+
+For account sharing, encode the complete I105 address as UTF-8. For an unsigned
+payment request, use `org.hyperledger.iroha.sdk.client.PaymentQrV1` in
+`core-jvm`. Pass the returned ASCII digits directly to the QR library in
+numeric mode at error correction level M. Keep a four-module quiet zone.
+Use the smallest version that fits starting at version 10. See the
+[payment QR format](../specs/payment_qr.md).
+
+```kotlin
+val digits = PaymentQrV1.encode(
+    networkId, chainDiscriminant, recipientI105,
+    amount = "12.5", assetDefinitionId = tokenDefinition, description = "Coffee",
+)
+val request = PaymentQrV1.decode(scannedDigits, networkId, chainDiscriminant)
+```
+
+Supply both network settings from the wallet configuration. An amount must
+be a positive canonical decimal string and requires a Base58 asset definition.
+Descriptions accept up to 128 UTF-8 bytes. The complete frame is capped at
+512 bytes. The checksum detects accidental edits. Before signing, check the
+asset precision and show the network, recipient, asset, amount and fees to the
+payer for approval. Decoding alone never signs or submits a payment.
 
 ### Native payment workflow
 

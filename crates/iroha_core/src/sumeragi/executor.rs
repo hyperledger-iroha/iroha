@@ -2641,7 +2641,7 @@ impl<'s> Worker<'s> {
         let original = self.finishing.as_mut().unwrap();
         let verified = original
             .overlay
-            .verified_execution_output(original.valid.as_ref())
+            .verified_valid_execution_output(&original.valid)
             .map_err(|error| {
                 let reason = format!("original sealed finality header requires recovery: {error}");
                 self.recovery = Some(reason.clone());
@@ -2707,6 +2707,7 @@ impl<'s> Worker<'s> {
                 original.valid.as_ref(),
                 original.phase.ready().expect("original prepared result"),
                 &original.witness,
+                self.state.pipeline_parallelism().pool().as_deref(),
             )
         })();
         match capture {
@@ -3718,59 +3719,74 @@ impl<'s> Worker<'s> {
             {
                 return Err("State changed while committed archive capture was pending".into());
             }
-            self.context
-                .native_context_archive
-                .publish(&pending.native_contexts)
-                .map_err(|error| {
-                    // The complete original projection was already admitted before State
-                    // publication. This path borrows those bytes and performs only namespace
-                    // and immutable I/O checks; it has no allocation release source to invent.
-                    if self
-                        .context
+            // The context precedes the proof transport that refers to it; one flush then makes
+            // both durable before this height completes.
+            iroha_fs::durable_commit(
+                || -> Result<(), PublicationError> {
+                    self.context
                         .native_context_archive
-                        .retains_isolated_fastpq_source()
+                        .publish(&pending.native_contexts)
+                        .map_err(|error| {
+                            // The complete original projection was already admitted before State
+                            // publication. This path borrows those bytes and performs only namespace
+                            // and immutable I/O checks; it has no allocation release source to invent.
+                            if self
+                                .context
+                                .native_context_archive
+                                .retains_isolated_fastpq_source()
+                            {
+                                PublicationError::Deferred(
+                                    super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
+                                        error,
+                                    ),
+                                )
+                            } else {
+                                PublicationError::from(format!(
+                                    "original native context archive publication failed: {error}"
+                                ))
+                            }
+                        })?;
+                    // Startup replay re-derives already certified history: its optional proof transport
+                    // was captured, or refused, by forward execution. Only an isolated FASTPQ replay
+                    // exists to produce that transport.
+                    let transport = pending.telemetry_origin
+                        != CommitTelemetryOrigin::HistoricalReplay
+                        || self
+                            .context
+                            .native_context_archive
+                            .retains_isolated_fastpq_source();
+                    if transport
+                        && let Err(error) = self
+                            .context
+                            .native_context_archive
+                            .publish_fastpq_source(self.state.kura(), &pending.native_contexts)
                     {
-                        PublicationError::Deferred(
-                            super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
-                                error,
-                            ),
-                        )
-                    } else {
-                        PublicationError::from(format!(
-                            "original native context archive publication failed: {error}"
-                        ))
+                        if self
+                            .context
+                            .native_context_archive
+                            .retains_isolated_fastpq_source()
+                        {
+                            // PendingCommit retains the exact original charged tape. Only
+                            // this isolated destination may defer its local completion.
+                            return Err(PublicationError::Deferred(
+                                super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
+                                    error,
+                                ),
+                            ));
+                        }
+                        // Optional proof transport cannot strand mandatory native publication.
+                        // Missing transport remains unresolved at this exact certified source;
+                        // no outbox cursor or proof acknowledgement is emitted here.
+                        iroha_logger::warn!(%error, height, "FASTPQ source transport remains unresolved");
                     }
-                })?;
-            // Startup replay re-derives already certified history: its optional proof transport
-            // was captured, or refused, by forward execution. Only an isolated FASTPQ replay
-            // exists to produce that transport.
-            let transport = pending.telemetry_origin != CommitTelemetryOrigin::HistoricalReplay
-                || self
-                    .context
-                    .native_context_archive
-                    .retains_isolated_fastpq_source();
-            if transport
-                && let Err(error) = self
-                    .context
-                    .native_context_archive
-                    .publish_fastpq_source(self.state.kura(), &pending.native_contexts)
-            {
-                if self
-                    .context
-                    .native_context_archive
-                    .retains_isolated_fastpq_source()
-                {
-                    // PendingCommit retains the exact original charged tape. Only
-                    // this isolated destination may defer its local completion.
-                    return Err(PublicationError::Deferred(
-                        super::driver::traits::PublicationDeferral::IsolatedSourceTransport(error),
-                    ));
-                }
-                // Optional proof transport cannot strand mandatory native publication.
-                // Missing transport remains unresolved at this exact certified source;
-                // no outbox cursor or proof acknowledgement is emitted here.
-                iroha_logger::warn!(%error, height, "FASTPQ source transport remains unresolved");
-            }
+                    Ok(())
+                },
+                |error| {
+                    PublicationError::from(format!(
+                        "committed native context flush failed: {error}"
+                    ))
+                },
+            )?;
             if let Some(archives) = &self.archives {
                 archives.capture(&view)?;
             }
@@ -3793,7 +3809,7 @@ impl<'s> Worker<'s> {
         self.results
             .retain(|_, (source, _)| source.height() > height);
         if let Some(queue) = &self.queue {
-            queue.remove_committed_hashes(pending.hashes, None);
+            queue.remove_committed_hashes_with_state(pending.hashes, &self.state);
         }
         self.admit_scheduled(height.saturating_add(1));
         self.admit_scheduled(height.saturating_add(2));
@@ -3960,6 +3976,7 @@ impl<'s> Worker<'s> {
                 |height| {
                     current_view
                         .canonical_history()
+                        .for_parent_service()
                         .executed_block(height, |_, _| Ok(()))
                         .map(Some)
                 },
@@ -4030,11 +4047,26 @@ impl<'s> Worker<'s> {
         // One reading governs FIFO filtering, final SCCP recheck and payload assembly.
         // Retries of a retained original never replace its already authenticated time.
         let proposed_time = self.context.time_source.now();
-        let mut selected = match payload::select_with_input_limit(
+        let pending_before = queue.active_len();
+        // Publication and an unapplied parent already exclude a fresh build
+        // above. Avoid probing for growth in a replacement view or while a
+        // competing execution still holds resources on this worker.
+        let replacing = view != 0
+            || self.finishing.is_some()
+            || self.signature_decode.is_some()
+            || self.incoming_lane_reads.is_some()
+            || self.live.as_ref().is_some_and(|live| live.height == height);
+        let input_limit = self.proposal_sizing.packing_limit(
+            exec_budget_ms,
+            pending_before,
+            replacing,
+            merges.transactions,
+        );
+        let fresh = match payload::select_with_input_limit(
             &current_view,
             queue,
             max_bytes.saturating_sub(PAYLOAD_OVERHEAD),
-            self.proposal_sizing.input_limit(exec_budget_ms),
+            input_limit,
             &merges,
             proposed_time,
         ) {
@@ -4048,6 +4080,8 @@ impl<'s> Worker<'s> {
                 return Err(publication);
             }
         };
+        let mut selected = fresh.transactions;
+        let initially_selected = selected.len();
         iroha_logger::debug!(
             height,
             view,
@@ -4152,6 +4186,23 @@ impl<'s> Worker<'s> {
             };
             match block.resultless_proposal_wire_len() {
                 Ok(length) if length <= max_bytes => {
+                    // This records a local build attempt. Only subsequent custody and
+                    // certificate events identify an actual signed or applied proposal.
+                    iroha_logger::debug!(
+                        target: "iroha_core::sumeragi::driver::audit",
+                        height, view, exec_budget_ms, input_limit, pending_before,
+                        slots = fresh.slots,
+                        candidates = fresh.candidates,
+                        inspected = fresh.inspected,
+                        byte_skips = fresh.byte_skips,
+                        selected_bytes = fresh.bytes,
+                        initially_selected,
+                        included = selected.len(),
+                        merged = merges.transactions,
+                        wire_bytes = length,
+                        max_bytes,
+                        "sumeragi fresh proposal packed"
+                    );
                     let source = GlobalPayloadSource {
                         block,
                         pending_inputs,
@@ -4309,10 +4360,7 @@ impl<'s> Worker<'s> {
                 }
             };
         }
-        match job.finish(
-            |source| source.block.resultless_proposal_wire_len(),
-            |source, writer| source.block.write_resultless_proposal_wire(writer),
-        ) {
+        match job.finish_proposal(|source| &source.block) {
             Ok((source, payload)) => {
                 iroha_logger::debug!(
                     height = scope.height,

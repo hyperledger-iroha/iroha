@@ -190,11 +190,15 @@ use iroha_torii_shared::{
     private_settlement_api::{
         PrivateSettlementAuditApprovalRequestV1, PrivateSettlementAuditApprovalResponseV1,
         PrivateSettlementAuditorCapsuleRequestV1, PrivateSettlementAuditorCapsuleResponseV1,
-        PrivateSettlementCommitteeProofResponseV1,
+        PrivateSettlementCommitteeProofResponseV1, PrivateSettlementRetainedCapsuleRequestV1,
+        PrivateSettlementRetainedCapsuleResponseV1, PrivateSettlementRetainedProofRequestV1,
+        PrivateSettlementRetainedProofResponseV1,
         validate_private_settlement_audit_approval_response_v1,
         validate_private_settlement_auditor_capsule_response_v1,
         validate_private_settlement_auditor_identity_v1,
         validate_private_settlement_committee_proof_response_v1,
+        validate_private_settlement_retained_capsule_response_v1,
+        validate_private_settlement_retained_proof_response_v1,
     },
 };
 use iroha_version::codec::{DecodeVersioned, EncodeVersioned};
@@ -16072,6 +16076,7 @@ fn privacy_validate_compiled_profile_catalog_v1_py(archive: &[u8]) -> i32 {
 }
 
 const PRIVATE_SETTLEMENT_RESPONSE_JSON_MAX_BYTES_V1: usize = 32 * 1024 * 1024;
+const PRIVATE_SETTLEMENT_RETAINED_REQUEST_JSON_MAX_BYTES_V1: usize = 12 * 1024 * 1024;
 const PRIVATE_SETTLEMENT_APPROVAL_REQUEST_JSON_MAX_BYTES_V1: usize = 1024 * 1024;
 const PRIVATE_SETTLEMENT_AUDITOR_KEY_MAX_BYTES_V1: usize = 1024;
 
@@ -16132,6 +16137,108 @@ fn private_settlement_verify_committee_proof_response_v1_py(
         .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))?;
     validate_private_settlement_committee_proof_response_v1(&expected_network, requested, &response)
         .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))
+}
+
+fn retained_leg_hash(bytes: &[u8]) -> PyResult<Hash> {
+    bytes
+        .try_into()
+        .ok()
+        .and_then(Hash::from_marked_bytes)
+        .ok_or_else(|| PyValueError::new_err("atomic private settlement identifier is invalid"))
+}
+
+#[pyfunction]
+#[pyo3(name = "private_settlement_verify_retained_proof_response_v1")]
+fn private_settlement_verify_retained_proof_response_v1_py(
+    response_json: &[u8],
+    request_json: &[u8],
+    expected_network_id: &[u8],
+    requested_payload_digest: &[u8],
+) -> PyResult<()> {
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(retained_leg_hash(
+        expected_network_id,
+    )?));
+    let digest = retained_leg_hash(requested_payload_digest)?;
+    let invalid = |_| PyValueError::new_err("atomic private settlement response is invalid");
+    let request: PrivateSettlementRetainedProofRequestV1 =
+        json::from_slice(private_settlement_response_bytes_v1(
+            request_json,
+            PRIVATE_SETTLEMENT_RETAINED_REQUEST_JSON_MAX_BYTES_V1,
+        )?)
+        .map_err(invalid)?;
+    let response: PrivateSettlementRetainedProofResponseV1 =
+        json::from_slice(private_settlement_response_bytes_v1(
+            response_json,
+            PRIVATE_SETTLEMENT_RESPONSE_JSON_MAX_BYTES_V1,
+        )?)
+        .map_err(invalid)?;
+    validate_private_settlement_retained_proof_response_v1(&network, digest, &request, &response)
+        .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))
+}
+
+#[pyfunction]
+#[pyo3(name = "private_settlement_verify_retained_capsule_response_v1")]
+fn private_settlement_verify_retained_capsule_response_v1_py(
+    response_json: &[u8],
+    request_json: &[u8],
+    expected_network_id: &[u8],
+    requested_payload_digest: &[u8],
+) -> PyResult<()> {
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(retained_leg_hash(
+        expected_network_id,
+    )?));
+    let digest = retained_leg_hash(requested_payload_digest)?;
+    let invalid = |_| PyValueError::new_err("atomic private settlement response is invalid");
+    let request: PrivateSettlementRetainedCapsuleRequestV1 =
+        json::from_slice(private_settlement_response_bytes_v1(
+            request_json,
+            PRIVATE_SETTLEMENT_RETAINED_REQUEST_JSON_MAX_BYTES_V1,
+        )?)
+        .map_err(invalid)?;
+    let response: PrivateSettlementRetainedCapsuleResponseV1 =
+        json::from_slice(private_settlement_response_bytes_v1(
+            response_json,
+            PRIVATE_SETTLEMENT_RESPONSE_JSON_MAX_BYTES_V1,
+        )?)
+        .map_err(invalid)?;
+    validate_private_settlement_retained_capsule_response_v1(&network, digest, &request, &response)
+        .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))
+}
+
+#[cfg(test)]
+#[test]
+fn retained_leg_python_verifiers_bind_both_signed_requests() {
+    type Verify = fn(&[u8], &[u8], &[u8], &[u8]) -> PyResult<()>;
+    let vectors: json::Value = json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../fixtures/norito_rpc/atomic_private_settlement_sdk_v1.json"
+    )))
+    .unwrap();
+    let vectors = &vectors["retained_vectors"];
+    let network = hex::decode(vectors["network_hex"].as_str().unwrap()).unwrap();
+    let payload = hex::decode(vectors["payload_hex"].as_str().unwrap()).unwrap();
+    let cases: [(&str, &str, Verify); 2] = [
+        (
+            "proof_request",
+            "proof_response",
+            private_settlement_verify_retained_proof_response_v1_py,
+        ),
+        (
+            "capsule_request",
+            "capsule_response",
+            private_settlement_verify_retained_capsule_response_v1_py,
+        ),
+    ];
+    for (request, response, verify) in cases {
+        let body = json::to_vec(&vectors[request]).unwrap();
+        let received = json::to_vec(&vectors[response]).unwrap();
+        assert!(verify(&received, &body, &network, &payload).is_ok());
+        assert!(verify(&received, b"{}", &network, &payload).is_err());
+        assert!(verify(&received, &body, &payload, &network).is_err());
+        let mut unmarked = payload.clone();
+        unmarked[31] &= !1;
+        assert!(verify(&received, &body, &network, &unmarked).is_err());
+    }
 }
 
 #[pyfunction]
@@ -16618,6 +16725,14 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(
         private_settlement_verify_committee_proof_response_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        private_settlement_verify_retained_proof_response_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        private_settlement_verify_retained_capsule_response_v1_py,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(

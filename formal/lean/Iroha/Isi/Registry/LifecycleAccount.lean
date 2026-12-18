@@ -5,7 +5,7 @@ import Iroha.Isi.Asset.Admission
 UAID, opaque identifiers or retained retail wallet). This is a submodel, so it does not
 register the whole Account variant in the catalog. It includes the AccountCreated event's
 visibility projection; the external event buffer itself is omitted. Previous directory
-entries and additional bindings are read even if the account row is absent. A bare registration
+entries and additional bindings are read even if the account row is absent. A public bare registration
 reveals no controller, so its ID is admitted by its class alone: a single-key ID by the
 clear-curve check, a protocol ID only in the initial genesis, and never a multisig ID; it pays no
 implicit-creation fee and writes no controller record. -/
@@ -83,10 +83,8 @@ def classGuards (s : State) (policy : List Nat) (a : AccountId) : Guards :=
   | .singleKey alg => [(alg.isSome, .malformed), (alg.any policy.contains, .policy)]
   | .multisig => [(false, .policy)]
 
-/-- `precheck_register_account`: the duplicate check precedes the policy read. -/
-def identityGuards (w : World State) (i : Identity) : Guards :=
-  let s := w.fam
-  let policy := crypto s
+/-- `precheck_account_bindings` is also required for a derived contract subject. -/
+def bindingGuards (s : State) (i : Identity) : Guards :=
   let graphResult := precheck s.history i.account
   let graphGuards : Guards := match graphResult with | .ok _ => [] | .error e => [(false,e)]
   let fxGuards : Guards := match s.fx with
@@ -94,13 +92,19 @@ def identityGuards (w : World State) (i : Identity) : Guards :=
     | some (id, rows) =>
       [(id == "iroha:fx_corridor_policies", .malformed), (rows.isSome, .malformed),
        (!(rows.getD []).any (fun r => s.fxEscrow s.network r r.dstDef == i.account), .policy)]
-  [(!reserved i.metadata, .policy), (!w.ledger.account i.account, .alreadyExists),
-    (policy.isSome, .policy)] ++ classGuards s (policy.getD []) i.account ++
-    [(!s.retiredRetail i.account, .policy)] ++
+  [(!s.retiredRetail i.account, .policy)] ++
     graphGuards ++ fxGuards ++ [(!s.sccpEscrows.contains i.account, .policy)] ++
     match i.uaid with
     | none => [(i.opaqueIds.isEmpty, .policy)]
     | some id => [((s.uaidAccounts id).isNone, .alreadyExists)]
+
+/-- `precheck_register_account`: the duplicate check precedes the policy read. -/
+def identityGuards (w : World State) (i : Identity) : Guards :=
+  let s := w.fam
+  let policy := crypto s
+  [(!reserved i.metadata, .policy), (!w.ledger.account i.account, .alreadyExists),
+    (policy.isSome, .policy)] ++ classGuards s (policy.getD []) i.account ++
+    bindingGuards s i
 
 def bare (a : AccountId) (m : Fields) : Identity := ⟨a, m, none, []⟩
 
@@ -109,12 +113,16 @@ def image (s : State) (a : AccountId) : DirectoryEntry :=
   ⟨(0 :: aliases.map Prod.fst).eraseDups,
    (aliases.filterMap fun (ds, d) => d.map (ds, ·)).eraseDups⟩
 
-def insertBare (s : State) (a : AccountId) (m : Fields) : State :=
+def insertRow (s : State) (a : AccountId) (m : Fields) : State :=
+  {s with details := put s.details a (some (bare a m))}
+
+/-- The visibility projection of the AccountCreated event for a bare account. -/
+def notifyCreated (s : State) (a : AccountId) : State :=
   let next := image s a
   let oldKeys := ((s.directory a).getD default).keys
   let dropped := fun k => oldKeys.contains k && !next.keys.contains k
   let added := fun k => !oldKeys.contains k && next.keys.contains k
-  {s with details := put s.details a (some (bare a m)), directory := put s.directory a (some next),
+  {s with directory := put s.directory a (some next),
           scopeAccounts := fun k => if dropped k then put (s.scopeAccounts k) a false
             else if added k then put (s.scopeAccounts k) a true else s.scopeAccounts k,
           scopeCounts := fun k =>
@@ -123,6 +131,9 @@ def insertBare (s : State) (a : AccountId) (m : Fields) : State :=
               if n == 1 then none else some (n-1)
             else if added k && !s.scopeAccounts k a then some ((s.scopeCounts k).getD 0 + 1)
             else s.scopeCounts k}
+
+def insertBare (s : State) (a : AccountId) (m : Fields) : State :=
+  notifyCreated (insertRow s a m) a
 
 /-- This specialization fixes the three optional account extensions and a fresh retail key.
 The Initial and native handlers test the reserved keys independently. -/
@@ -155,6 +166,13 @@ theorem bare_within (who a : AccountId) (m : Fields) :
 theorem bare_permissionless (who a : AccountId) (w : World State) (m : Fields)
     (h : admitted w a m) : ∃ v, (execBare who a m).run w = .ok ((),v) :=
   ⟨_, (bare_ok ..).2 ⟨h,rfl⟩⟩
+
+/-- Only initial genesis may publicly register a controllerless protocol ID. -/
+theorem bare_protocol_requires_genesis {who a m} {u v : World State}
+    (hp : u.fam.accountClass a = .protocol)
+    (h : (execBare who a m).run u = .ok ((),v)) : u.fam.initialGenesis = true := by
+  have guards := ((bare_ok ..).1 h).1.2.1
+  exact guards (u.fam.initialGenesis, .policy) (by simp [identityGuards,bare,classGuards,hp])
 
 theorem bare_no_replay {who a m} {u v : World State} (h : (execBare who a m).run u = .ok ((),v))
     (other : AccountId) (m' : Fields) :

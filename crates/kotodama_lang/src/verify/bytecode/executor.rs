@@ -5,7 +5,14 @@
 //! access or host call outside the model stops the whole function; a path is never dropped.
 
 mod blocks;
+mod loops;
+mod private;
+mod rows;
+mod shape;
+use crate::verify::exec::upper_len;
 mod returns;
+#[cfg(test)]
+mod selector_tests;
 mod stores;
 
 use super::{
@@ -56,6 +63,103 @@ impl Joining {
 
 fn branch_taken(op: u8, holds: bool) -> bool {
     matches!(op, control::BEQ | control::BLT | control::BLTU) == holds
+}
+
+/// A literal selector can steer an entire loop. Keeping its two paths
+/// avoids rediscovering the same choice through arithmetic in each helper.
+/// This is only a scheduling hint. Execute every instruction on both paths.
+fn literal_selector(code: &[Op], at: usize) -> bool {
+    let Some(
+        [
+            Op::Branch {
+                target: Some(left), ..
+            },
+            Op::Jump {
+                link: 0,
+                target: Some(right),
+            },
+            Op::LiteralPointer { rd, .. },
+        ],
+    ) = code.get(at..at + 3)
+    else {
+        return false;
+    };
+    *left == at + 2
+        && matches!(
+            code.get(*right..),
+            Some([Op::LiteralPointer { rd: other, .. },
+                Op::Jump { link: 0, target: Some(end) }, ..])
+                if rd == other && *end == at + 3
+        )
+}
+
+/// A short-circuit branch whose literal arm supplies the next test.
+/// Recognizing a pattern only chooses between two exhaustive schedules.
+fn boolean_selector(code: &[Op], at: usize) -> bool {
+    let Some(
+        [
+            Op::Branch {
+                target: Some(left), ..
+            },
+            Op::Jump {
+                link: 0,
+                target: Some(right),
+            },
+            Op::Immediate {
+                rd,
+                rs1: 0,
+                imm: literal @ (0 | 1),
+                ..
+            },
+            Op::Immediate {
+                rd: out,
+                rs1,
+                imm: 0,
+                ..
+            },
+            Op::Branch { lhs, rhs: 0, .. },
+        ],
+    ) = code.get(at..at + 5)
+    else {
+        return false;
+    };
+    if *left != at + 2 || rd != rs1 || lhs != out || *right <= at + 4 {
+        return false;
+    }
+    let Some(rest) = code.get(*right..) else {
+        return false;
+    };
+    let Some(length) = rest
+        .iter()
+        .take(24)
+        .position(|op| matches!(op,Op::Jump{link:0,target:Some(end)} if *end == at+4))
+    else {
+        return false;
+    };
+    // Keep an equality against a literal, or the head of an OR
+    // containing a call or another short-circuit decision.
+    matches!(
+        code.get(at.saturating_sub(2)..at),
+        Some([
+            Op::LiteralPointer { .. },
+            Op::Syscall(syscalls::SYSCALL_INT_EQ)
+        ])
+    ) || (*literal == 1
+        && (rest[..length]
+            .iter()
+            .any(|op| matches!(op, Op::Jump { link: 1, .. }))
+            || matches!(
+                code.get(at + 6..at + 9),
+                Some([
+                    Op::Immediate {
+                        rs1: 0,
+                        imm: 0 | 1,
+                        ..
+                    },
+                    Op::Immediate { imm: 0, .. },
+                    Op::Branch { .. }
+                ])
+            )))
 }
 
 fn path_limit(paths: usize, rejects: usize, join_reads: bool) -> Option<usize> {
@@ -140,6 +244,8 @@ pub(super) struct Path {
     /// A read whose option layout is awaiting a branch decision. This is a
     /// symbolic value, never a shared machine allocation or a second read.
     pub(super) pending_query: Option<Box<Value>>,
+    /// Maximum fork prefix used only to specialize source replays.
+    replay_at: usize,
     /// Decisions this path has taken.
     forks: Vec<FormulaId>,
 }
@@ -152,7 +258,11 @@ impl Path {
 
     /// A value used by a typed operation, as opposed to a local word copy.
     pub(super) fn observed<'w>(&self, word: &'w Word) -> Stepped<&'w Word> {
-        word.resolve(&self.forks).map_err(Stop::Fork)
+        let word = word.resolve(&self.forks).map_err(Stop::Fork)?;
+        if matches!(word, Word::OpaqueRegister(_)) {
+            return unsupported("a private register is observed outside its proven ABI");
+        }
+        Ok(word)
     }
 
     pub(super) fn get(&self, register: usize) -> Stepped<&Word> {
@@ -169,6 +279,7 @@ impl Path {
     pub(super) fn allocate(&mut self, access: Access, bytes: i64) -> usize {
         self.regions.push(Region {
             access,
+            list: None,
             bytes,
             words: BTreeMap::new(),
         });
@@ -197,16 +308,28 @@ pub(super) struct Run {
     pub(super) checks: Vec<Reached<Check>>,
 }
 
+/// Byte offsets from the caller's stack pointer at a private call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::verify) struct PrivateFrame {
+    pub(in crate::verify) arg_offset: i64,
+    pub(in crate::verify) result_offset: i64,
+    pub(in crate::verify) caller_bytes: i64,
+}
+
 /// Executor of one entry.
 pub(super) struct Executor<'m, 'p> {
     pub(super) machine: &'m mut Machine<'p>,
     pub(super) image: &'m Image,
+    /// Final retry for short-circuit selectors and converging read arms.
+    selectors: bool,
     /// Layouts of the arguments and the result of every callable, as far as they are modelled.
     callables: Vec<Modelled<(Vec<Layout>, Layout)>>,
     by_entry: HashMap<usize, usize>,
     reductions: BTreeMap<(FormulaId, FormulaId), usize>,
     /// Identifier literals of the source: pointer type, canonical payload, value.
     pub(super) identifiers: Vec<(PointerType, Vec<u8>, Poly)>,
+    /// Present only in a standalone proof of a private callable.
+    private_frame: Option<PrivateFrame>,
 }
 
 /// Conversion of a table length.
@@ -237,8 +360,29 @@ impl<'m, 'p> Executor<'m, 'p> {
             callables,
             by_entry,
             reductions: BTreeMap::new(),
+            selectors: false,
             identifiers: Vec::new(),
+            private_frame: None,
         }
+    }
+
+    /// Once a comparison has split this expression, let later tests
+    /// against other constants use the ordinary joins. The monomial
+    /// comparison never implies a branch outcome.
+    fn separate_boolean(&self, path: &Path, formula: FormulaId) -> bool {
+        if !boolean_selector(&self.image.code, path.at) {
+            return false;
+        }
+        let positive = |id| match self.machine.arena.formula(id) {
+            FormulaNode::Not(inner) => self.machine.arena.formula(*inner),
+            node => node,
+        };
+        let FormulaNode::Eq(current) = positive(formula) else {
+            return true;
+        };
+        !path.forks.iter().any(|&id| {
+            matches!(positive(id),FormulaNode::Eq(earlier) if current.monomials().eq(earlier.monomials()))
+        })
     }
 
     /// Execute the entry at `pc` from the source's entry state.
@@ -274,35 +418,84 @@ impl<'m, 'p> Executor<'m, 'p> {
             frames: Vec::new(),
             at: start,
             pending_query: None,
+            replay_at: usize::MAX,
             forks: Vec::new(),
         };
         let mut checks = Vec::new();
         let initial = path;
-        let mut joining = Joining::Separate;
+        // Replay must use the same private return policy as the entry run.
+        let mut joining = if self.machine.source_retry {
+            Joining::Returns
+        } else {
+            Joining::Separate
+        };
         #[cfg(test)]
         if self.machine.guarded_returns {
             joining = Joining::Returns;
             self.machine.join_exits = true;
+            self.selectors |= self.machine.join_deletes;
         }
+        self.selectors |= self.machine.join_effects;
         let mut waiting = vec![(initial.clone(), true)];
         let mut ends = Vec::new();
         let mut rejects = 0;
         let mut steps = 0_usize;
-        while let Some((mut path, root)) = waiting.pop() {
+        let mut meetings = self.row_meetings();
+        let mut held = Vec::new();
+        loop {
+            if waiting.is_empty() && !held.is_empty() {
+                self.gather_rows(std::mem::take(&mut held), &mut waiting);
+                meetings.clear();
+            }
+            let Some((mut path, root)) = waiting.pop() else {
+                break;
+            };
             let join_reads = joining != Joining::Separate;
-            if let Some(limit) = path_limit(waiting.len() + ends.len() + 1, rejects, join_reads) {
+            if let Some(limit) = path_limit(
+                waiting.len() + ends.len() + held.len() + 1,
+                rejects,
+                join_reads,
+            ) {
                 // Separate paths specialize source arithmetic to the exact
                 // operand types and decisions at a fault. Keep that precision
                 // unless enumeration itself is incomplete. Only then restart
                 // the entire entry, adding read joins, short arithmetic,
                 // conditional stores and finally private returns. All attempts share one instruction
                 // budget. Never retry after comparison has begun.
-                if let Some(next) = joining.retry(steps) {
-                    self.machine.guarded_returns =
-                        joining == Joining::Blocks && next == Joining::Returns;
+                // A source retry already starts with private returns.
+                // If that still overflows, try meeting inside a frame as
+                // well. Reuse neither completed paths nor partial checks.
+                let segments = joining == Joining::Returns
+                    && self.machine.source_retry
+                    && !self.machine.guarded_returns
+                    && !self.machine.join_effects;
+                // Short-circuit tests can hide a selector used throughout
+                // a loop. Try separating it at the original test and
+                // meeting the nested reads before their common suffix.
+                let selectors = joining == Joining::Returns
+                    && self.machine.source_retry
+                    && self.machine.guarded_returns
+                    && !self.selectors
+                    && !self.machine.join_breaks;
+                if let Some(next) = joining
+                    .retry(steps)
+                    .or((segments || selectors).then_some(Joining::Returns))
+                {
+                    // If even the store pass overflowed and at most half
+                    // the budget remains, combine the final private calls
+                    // with conditional deletions in this single retry.
+                    self.machine.join_deletes = joining == Joining::Stores
+                        && next == Joining::Returns
+                        && steps >= MAX_STEPS / 2;
+                    self.selectors = selectors || self.machine.join_deletes;
+                    self.machine.guarded_returns = self.selectors
+                        || segments
+                        || (joining == Joining::Blocks && next == Joining::Returns);
                     joining = next;
                     self.machine.join_exits = joining == Joining::Returns;
                     waiting.clear();
+                    held.clear();
+                    meetings = self.row_meetings();
                     checks.clear();
                     ends.clear();
                     rejects = 0;
@@ -323,7 +516,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                     Err(Stop::Unsupported(reason)) => return Err(Unsupported::new(reason)),
                     Err(Stop::Trap(reason)) => {
                         ends.push(Reached {
-                            forks: path.forks,
+                            forks: path.forks[..path.replay_at.min(path.forks.len())].to_vec(),
                             what: End::Trap {
                                 path: path.state.path,
                                 reason,
@@ -334,7 +527,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                     }
                     Err(Stop::Unreachable { reason, facts }) => {
                         ends.push(Reached {
-                            forks: path.forks,
+                            forks: path.forks[..path.replay_at.min(path.forks.len())].to_vec(),
                             what: End::Unreachable {
                                 path: facts,
                                 reason,
@@ -346,6 +539,11 @@ impl<'m, 'p> Executor<'m, 'p> {
                 }
             }
             loop {
+                if meetings.contains_key(&path.at) {
+                    meetings.retain(|pc, _| *pc == path.at);
+                    held.push(path);
+                    break;
+                }
                 steps += 1;
                 if steps > MAX_STEPS {
                     return Err(Unsupported::new(format!(
@@ -362,7 +560,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                 for mut check in self.machine.checks.split_off(known) {
                     check.site = Some(format!("instruction {at}"));
                     checks.push(Reached {
-                        forks: path.forks[..prior_forks].to_vec(),
+                        forks: path.forks[..prior_forks.min(path.replay_at)].to_vec(),
                         what: check,
                     });
                 }
@@ -372,12 +570,45 @@ impl<'m, 'p> Executor<'m, 'p> {
                     Ok(Flow::End(end)) => {
                         rejects += usize::from(matches!(&*end, End::Reject { .. }));
                         ends.push(Reached {
-                            forks: path.forks,
+                            forks: path.forks[..path.replay_at.min(path.forks.len())].to_vec(),
                             what: *end,
                         });
                         break;
                     }
                     Err(Stop::Fork(formula)) => {
+                        // Source traversal has a separate outcome for each
+                        // length. Preserve the same distinction through the
+                        // final iterations instead of merging stores under
+                        // different keys into one conditional map.
+                        if self.machine.track_rows
+                            && let Some(Op::Branch { lhs, rhs, .. }) = self.image.code.get(at)
+                            && let (Ok(Word::Const(_)), Ok(Word::Number(n))) =
+                                (path.get(*lhs), path.get(*rhs))
+                            && upper_len(&self.machine.arena, n).is_some_and(|k| k <= 64)
+                        {
+                            self.split(&path, formula, &mut |path| waiting.push((path, false)));
+                            break;
+                        }
+                        if self.machine.join_breaks
+                            && let Some(joined) = self.join_breaks(
+                                &path,
+                                formula,
+                                &mut steps,
+                                &mut waiting,
+                                &mut checks,
+                            )
+                        {
+                            path = joined;
+                            continue;
+                        }
+                        if self.machine.source_retry
+                            && !self.machine.join_effects
+                            && (literal_selector(&self.image.code, at)
+                                || self.selectors && self.separate_boolean(&path, formula))
+                        {
+                            self.split(&path, formula, &mut |path| waiting.push((path, false)));
+                            break;
+                        }
                         if join_reads
                             && matches!(
                                 self.image.code.get(at),
@@ -421,7 +652,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                     }
                     Err(Stop::Trap(reason)) => {
                         ends.push(Reached {
-                            forks: path.forks,
+                            forks: path.forks[..path.replay_at.min(path.forks.len())].to_vec(),
                             what: End::Trap {
                                 path: path.state.path,
                                 reason,
@@ -432,7 +663,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                     }
                     Err(Stop::Unreachable { reason, facts }) => {
                         ends.push(Reached {
-                            forks: path.forks,
+                            forks: path.forks[..path.replay_at.min(path.forks.len())].to_vec(),
                             what: End::Unreachable {
                                 path: facts,
                                 reason,
@@ -459,6 +690,15 @@ impl<'m, 'p> Executor<'m, 'p> {
         for fact in [negated, formula] {
             let mut next = path.clone();
             next.assume_fork(fact);
+            // Keep leading dispatch choices at calls. A speculative fork
+            // already resolved by a join is not a split. Later decisions
+            // must not specialize terms inside earlier guarded writes.
+            // Every VM check and result retains its full path.
+            if self.machine.track_rows
+                && !matches!(self.image.code.get(path.at), Some(Op::Jump { link: 1, .. }))
+            {
+                next.replay_at = next.replay_at.min(path.forks.len());
+            }
             push(next);
         }
     }
@@ -467,9 +707,20 @@ impl<'m, 'p> Executor<'m, 'p> {
     /// local instructions, decoding, allocation and map deletion, up to
     /// any other effect or call. A trap, another split or a long arm leaves the normal path
     /// explorer in charge. Count speculative instructions against its budget.
-    fn read_arm(&mut self, path: &mut Path, fact: FormulaId, steps: &mut usize) -> Option<()> {
+    fn read_arm(
+        &mut self,
+        path: &mut Path,
+        fact: FormulaId,
+        steps: &mut usize,
+        end: Option<usize>,
+    ) -> Option<()> {
         path.state.path.push(fact);
         for distance in 0..96 {
+            // Do not speculate past the enclosing local join. Both arms
+            // must still agree at exactly the same program counter.
+            if end == Some(path.at) {
+                return (path.state.path.pop() == Some(fact)).then_some(());
+            }
             let op = *self.image.code.get(path.at)?;
             match op {
                 // A private getter may converge at the instruction that
@@ -526,13 +777,43 @@ impl<'m, 'p> Executor<'m, 'p> {
     /// memory outside the current spill slots, frame metadata, facts and
     /// non-map state must agree at the join.
     fn join_read(&mut self, path: &Path, yes: FormulaId, steps: &mut usize) -> Option<Path> {
+        self.join_read_to(path, yes, steps, None).or_else(|| {
+            // A membership lookup can rejoin at the branch consuming
+            // the Boolean tag, before attempting to materialize a payload.
+            if !self.machine.private_lists {
+                return None;
+            }
+            let at = path.at;
+            let branch = (at + 1..at + 10)
+                .find(|pc| matches!(self.image.code.get(*pc), Some(Op::Branch { .. })))?;
+            if !matches!(
+                self.image.code.get(branch - 1),
+                Some(Op::Immediate {
+                    op: arithmetic::XORI,
+                    imm: 1,
+                    ..
+                })
+            ) {
+                return None;
+            }
+            self.join_read_to(path, yes, steps, Some(branch))
+        })
+    }
+
+    fn join_read_to(
+        &mut self,
+        path: &Path,
+        yes: FormulaId,
+        steps: &mut usize,
+        end: Option<usize>,
+    ) -> Option<Path> {
         let no = self.machine.arena.not(yes);
         let mut a = path.clone();
-        self.read_arm(&mut a, yes, steps)?;
+        self.read_arm(&mut a, yes, steps, end)?;
         let mut b = path.clone();
         b.regions
             .extend_from_slice(&a.regions[path.regions.len()..]);
-        self.read_arm(&mut b, no, steps)?;
+        self.read_arm(&mut b, no, steps, end)?;
         if a.at != b.at
             || a.state.path != path.state.path
             || b.state.path != path.state.path
@@ -546,7 +827,8 @@ impl<'m, 'p> Executor<'m, 'p> {
         }
         // Register pressure can put the result in a local stack slot,
         // written by different instructions on the two paths. Select only
-        // initialized, same-type numeric envelopes, as for registers. The
+        // compatible envelopes. When joining effects, retain other choices
+        // until read, exactly as for registers. The
         // final equality also checks for extra slots, caller memory, and
         // writes to protected result tables.
         let left = &mut a.frames.last_mut()?.words;
@@ -554,7 +836,11 @@ impl<'m, 'p> Executor<'m, 'p> {
         for (offset, x) in left {
             let y = right.get_mut(offset)?;
             if x != y {
-                *x = self.select_scalar(yes, x, y)?;
+                *x = if self.machine.join_effects {
+                    self.join_word(yes, no, x.clone(), y)
+                } else {
+                    self.select_scalar(yes, x, y)?
+                };
                 *y = x.clone();
             }
         }
@@ -600,6 +886,12 @@ impl<'m, 'p> Executor<'m, 'p> {
     }
 
     fn join_word(&mut self, yes: FormulaId, no: FormulaId, left: Word, right: &Word) -> Word {
+        if matches!(left, Word::MaybeUnset) || matches!(right, Word::MaybeUnset) {
+            return Word::MaybeUnset;
+        }
+        if let Some(word) = self.join_flags(no, &left, right) {
+            return word;
+        }
         self.select_scalar(yes, &left, right)
             .unwrap_or_else(|| Word::Choice {
                 yes,
@@ -764,6 +1056,23 @@ impl<'m, 'p> Executor<'m, 'p> {
 
     /// Whether a word is below another.
     fn below(&mut self, a: &Word, b: &Word, signed: bool) -> Stepped<FormulaId> {
+        // A nonnegative index at the structural upper bound cannot
+        // enter another iteration. Both words fit in a signed register.
+        if self.machine.track_rows
+            && let (Word::Const(n), Word::Number(len)) = (a, b)
+            && *n <= 64
+            && upper_len(&self.machine.arena, len).is_some_and(|k| k <= *n as usize)
+        {
+            return Ok(self.machine.arena.falsity());
+        }
+        if self.machine.private_lists
+            && let (Word::Number(len), Word::Const(n)) = (a, b)
+            && *n <= 64
+            && upper_len(&self.machine.arena, len).is_some_and(|k| k < *n as usize)
+        {
+            return Ok(self.machine.arena.truth());
+        }
+
         if let (Word::Const(a), Word::Const(b)) = (a, b) {
             let below = if signed {
                 a.cast_signed() < b.cast_signed()
@@ -791,6 +1100,7 @@ impl<'m, 'p> Executor<'m, 'p> {
         };
         if space == Space::Stack && (frame.base..frame.top).contains(&offset) {
             return match frame.words.get(&offset) {
+                Some(Word::MaybeUnset) => unsupported("reading a possibly unset local"),
                 Some(word) => Ok(word.clone()),
                 None => trap("an uninitialized stack word is read"),
             };
@@ -814,6 +1124,9 @@ impl<'m, 'p> Executor<'m, 'p> {
                 if !(0..region.bytes).contains(&offset) {
                     return unsupported("a load outside its allocation");
                 }
+                if region.list.is_some() && offset >= 16 {
+                    return unsupported("a sealed list payload is read");
+                }
                 match region.words.get(&offset) {
                     Some(word) => word.resolve(&path.forks).cloned().map_err(Stop::Fork),
                     None => unsupported("heap memory that was never written is read"),
@@ -830,9 +1143,15 @@ impl<'m, 'p> Executor<'m, 'p> {
                 .rev()
                 .find(|frame| (frame.base..frame.top).contains(&offset))
                 .and_then(|frame| frame.words.get(&offset)),
-            Space::Region(region) => path.regions[region].words.get(&offset),
+            Space::Region(region) => {
+                if path.regions[region].list.is_some() {
+                    return unsupported("a sealed heap is used as a call table");
+                }
+                path.regions[region].words.get(&offset)
+            }
         };
         match word {
+            Some(Word::MaybeUnset) => unsupported("reading a possibly unset argument"),
             Some(word) => word.resolve(&path.forks).cloned().map_err(Stop::Fork),
             None => trap("an uninitialized argument word is read"),
         }
@@ -875,6 +1194,18 @@ impl<'m, 'p> Executor<'m, 'p> {
                 }
                 if !(0..region.bytes).contains(&offset) {
                     return unsupported("a store outside its allocation");
+                }
+                if let Some(shape) = region.list.as_mut() {
+                    let Some(Word::Number(len)) = region.words.get(&0) else {
+                        return unsupported("a sealed list has no length");
+                    };
+                    if offset != 0
+                        || word != Word::Number(len.add(&Poly::int(1)))
+                        || shape.written != shape.fields.len()
+                    {
+                        return unsupported("a sealed length update without a complete next row");
+                    }
+                    shape.written = 0;
                 }
                 region.words.insert(offset, word);
                 Ok(())
@@ -1269,6 +1600,9 @@ impl<'m, 'p> Executor<'m, 'p> {
             };
         };
         let allocation = &path.regions[*region];
+        if allocation.list.is_some() {
+            return unsupported("a sealed list escapes or is read as a sum");
+        }
         if allocation.access != Access::Heap {
             return unsupported("a list outside the heap");
         }
@@ -1323,6 +1657,9 @@ impl<'m, 'p> Executor<'m, 'p> {
             };
         };
         let allocation = &path.regions[*region];
+        if allocation.list.is_some() {
+            return unsupported("a sealed list escapes or is read as a sum");
+        }
         if allocation.access != Access::Heap {
             return unsupported("a sum outside the heap");
         }
@@ -1375,6 +1712,9 @@ impl<'m, 'p> Executor<'m, 'p> {
 
     /// Install the argument and result tables and enter the root activation.
     fn enter_root(&mut self, path: &mut Path, arguments: &[Value]) -> Stepped<()> {
+        if let Some(frame) = self.private_frame {
+            return self.enter_private(path, arguments, frame);
+        }
         let Some(position) = self.by_entry.get(&path.at).copied() else {
             return unsupported("the entry is not a callable");
         };
@@ -1439,7 +1779,7 @@ impl<'m, 'p> Executor<'m, 'p> {
     }
 
     /// Enter a private callable.
-    fn call(&mut self, path: &mut Path, target: usize) -> Stepped<()> {
+    fn call(&mut self, path: &mut Path, target: usize) -> Stepped<Vec<Value>> {
         let Some(position) = self.by_entry.get(&target).copied() else {
             return trap("a call to something that is not callable");
         };
@@ -1495,6 +1835,9 @@ impl<'m, 'p> Executor<'m, 'p> {
         if let Some(table) = arguments {
             for index in 0..table.words {
                 match parent.words.get(&(table.start + index * WORD)) {
+                    Some(Word::MaybeUnset) => {
+                        return unsupported("reading a possibly unset argument");
+                    }
                     Some(word) => words.push(path.observed(word)?.clone()),
                     None => return trap("an argument word is not initialized"),
                 }
@@ -1502,9 +1845,10 @@ impl<'m, 'p> Executor<'m, 'p> {
         }
         // The machine checks the type of every argument word.
         let mut words = words.into_iter();
-        for layout in &layouts {
-            self.decode(path, layout, &mut words)?;
-        }
+        let values = layouts
+            .iter()
+            .map(|layout| self.decode(path, layout, &mut words))
+            .collect::<Stepped<Vec<_>>>()?;
         path.frames.push(Frame {
             callable: position,
             top,
@@ -1516,7 +1860,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             return_to: Some(path.at + 1),
         });
         path.set(1, Word::Return(Some(path.at + 1)));
-        Ok(())
+        Ok(values)
     }
 
     /// Leave the active call.
@@ -1556,8 +1900,23 @@ impl<'m, 'p> Executor<'m, 'p> {
                 None => return trap("a result word is not written"),
             }
         }
-        let value = self.decode(path, &result, &mut words.clone().into_iter())?;
+        let value = if frame.return_to.is_some() && path.regions.iter().any(|r| r.list.is_some()) {
+            self.validate_shape(path, &result, &mut words.clone().into_iter())?;
+            Value::Unit
+        } else {
+            self.decode(path, &result, &mut words.clone().into_iter())?
+        };
         path.frames.pop();
+        if self.private_frame.is_some() && path.frames.len() == 1 {
+            self.check_private_exit(path, &frame)?;
+            // This is the exit of the helper being proved. No synthetic
+            // caller continuation runs or contributes a check.
+            return Ok(Flow::End(Box::new(End::Return {
+                state: Box::new(path.state.clone()),
+                present: path.present.clone(),
+                value,
+            })));
+        }
         match path.frames.last_mut() {
             None => Ok(Flow::End(Box::new(End::Return {
                 state: Box::new(path.state.clone()),
@@ -1591,7 +1950,15 @@ impl<'m, 'p> Executor<'m, 'p> {
             }
             Op::Load { rd, base, offset } => {
                 let (space, address) = effective_address(path.get(base)?, offset, &path.frames)?;
-                let word = self.load(path, space, address)?;
+                let word = if self.machine.track_rows
+                    && let Space::Region(i) = space
+                    && path.regions[i].list.is_some()
+                    && address >= 16
+                {
+                    self.load_slot(path, i, address)?
+                } else {
+                    self.load(path, space, address)?
+                };
                 path.set(rd, word);
                 Ok(Flow::Next)
             }
@@ -1600,6 +1967,12 @@ impl<'m, 'p> Executor<'m, 'p> {
                 base,
                 offset,
             } => {
+                if let Word::Slot(i, len, delta) = path.get(base)?.clone() {
+                    let w = path.get(value)?.clone();
+                    let at = checked_offset(delta, offset)?;
+                    self.write_slot(path, i, len, at, &w)?;
+                    return Ok(Flow::Next);
+                }
                 let (space, address) = effective_address(path.get(base)?, offset, &path.frames)?;
                 // A local spill copies bits without inspecting them. Preserve
                 // both alternatives until a register, call or syscall actually
@@ -1659,7 +2032,25 @@ impl<'m, 'p> Executor<'m, 'p> {
                 match link {
                     0 => {}
                     1 => match target {
-                        Some(target) => self.call(path, target)?,
+                        Some(target) => {
+                            let inputs = self.call(path, target)?;
+                            // Keep the check for failure on this instruction.
+                            // Speculative joins capture it just as they do
+                            // numeric checks, or discard the whole attempt.
+                            // Never summarize a standalone proof's callees.
+                            if self.private_frame.is_none()
+                                && self.machine.is_private_target(target)
+                            {
+                                let frame = self.get_private_frame(path)?;
+                                let value = self.machine.private_call(
+                                    target,
+                                    frame,
+                                    &mut path.state,
+                                    &inputs,
+                                )?;
+                                return self.replay_private(path, target, frame, &value);
+                            }
+                        }
                         None => return trap("a call leaves the instruction stream"),
                     },
                     _ => return trap("a call links through another register"),
@@ -1672,6 +2063,9 @@ impl<'m, 'p> Executor<'m, 'p> {
                 } else {
                     trap("an indirect jump that is not a return")
                 }
+            }
+            Op::Syscall(number) if self.private_frame.is_some() && !private::read_only(number) => {
+                unsupported("a private helper uses an unreviewed host operation")
             }
             Op::Syscall(number) => match self.syscall(path, number)? {
                 None => Ok(Flow::Next),
@@ -1693,34 +2087,83 @@ impl<'m, 'p> Executor<'m, 'p> {
         use arithmetic as a;
         let Rrr { op, rd, rs1, rs2 } = op;
         let (x, y) = (path.get(rs1)?.clone(), path.get(rs2)?.clone());
-        let word = match op {
-            a::SEQ | a::SNE => {
-                let same = self.same(&x, &y)?;
-                let formula = if op == a::SEQ {
-                    same
-                } else {
-                    self.machine.arena.not(same)
+        let word = match (&x, &y, op) {
+            (Word::Number(len), Word::Const(stride), a::MUL)
+                if self.machine.private_lists
+                    && *stride <= 4096
+                    && upper_len(&self.machine.arena, len).is_some_and(|k| k <= 64) =>
+            {
+                Word::Number(len.mul(&Poly::int(*stride as i64)))
+            }
+            (Word::Number(len), Word::Const(1), a::ADD)
+                if self.machine.private_lists
+                    && upper_len(&self.machine.arena, len).is_some_and(|k| k < 64) =>
+            {
+                Word::Number(len.add(&Poly::int(1)))
+            }
+            (Word::Address(Space::Region(i), 0), Word::Number(delta), a::ADD)
+                if path.regions[*i].list.is_some() =>
+            {
+                let r = &path.regions[*i];
+                let Some(Word::Number(len)) = r.words.get(&0) else {
+                    return unsupported("bad list header");
                 };
-                self.truth(formula)
-            }
-            a::SLT | a::SLTU => {
-                let below = self.below(&x, &y, op == a::SLT)?;
-                self.truth(below)
-            }
-            a::CMOV => {
-                let zero = self.same(&y, &Word::Const(0))?;
-                if self.decide(path, zero)? {
-                    return Ok(());
+                if &len.mul(&Poly::int(
+                    (r.list.as_ref().unwrap().fields.len() * 8) as i64,
+                )) != delta
+                {
+                    return unsupported("bad list stride");
                 }
-                x
+                if !upper_len(&self.machine.arena, len).is_some_and(|n| {
+                    n < 64
+                        && n < ((r.bytes - 16) as usize
+                            / (r.list.as_ref().unwrap().fields.len() * 8))
+                }) {
+                    return unsupported("a conditional row exceeds capacity");
+                }
+                Word::Slot(*i, len.clone(), 0)
             }
-            a::AND | a::OR | a::XOR if !matches!((&x, &y), (Word::Const(_), Word::Const(_))) => {
-                self.logic(op, &x, &y)?
+            (Word::Slot(i, len, offset), Word::Const(k), a::ADD) if *k <= 4096 => {
+                let next = checked_offset(*offset, *k as i64)?;
+                let Some(shape) = &path.regions[*i].list else {
+                    return unsupported("a conditional address has no list");
+                };
+                if next > 16 + (shape.fields.len() as i64 - 1) * 8 {
+                    return unsupported("a conditional address leaves its row");
+                }
+                Word::Slot(*i, len.clone(), next)
             }
-            a::ADD => add(&x, &y, &path.frames, &path.regions)?,
-            _ => match (&x, &y) {
-                (Word::Const(x), Word::Const(y)) => Word::Const(compute(op, *x, *y)?),
-                _ => return unsupported("arithmetic on a word that is not constant"),
+            _ => match op {
+                a::SEQ | a::SNE => {
+                    let same = self.same(&x, &y)?;
+                    let formula = if op == a::SEQ {
+                        same
+                    } else {
+                        self.machine.arena.not(same)
+                    };
+                    self.truth(formula)
+                }
+                a::SLT | a::SLTU => {
+                    let below = self.below(&x, &y, op == a::SLT)?;
+                    self.truth(below)
+                }
+                a::CMOV => {
+                    let zero = self.same(&y, &Word::Const(0))?;
+                    if self.decide(path, zero)? {
+                        return Ok(());
+                    }
+                    x
+                }
+                a::AND | a::OR | a::XOR
+                    if !matches!((&x, &y), (Word::Const(_), Word::Const(_))) =>
+                {
+                    self.logic(op, &x, &y)?
+                }
+                a::ADD => add(&x, &y, &path.frames, &path.regions)?,
+                _ => match (&x, &y) {
+                    (Word::Const(x), Word::Const(y)) => Word::Const(compute(op, *x, *y)?),
+                    _ => return unsupported("arithmetic on a word that is not constant"),
+                },
             },
         };
         path.set(rd, word);
@@ -2006,6 +2449,7 @@ mod tests {
         ] {
             let regions = [Region {
                 access,
+                list: None,
                 bytes: 16,
                 words: BTreeMap::new(),
             }];

@@ -29,7 +29,7 @@ fn assert_local_refusal_defers<T>(result: Result<T, ivm::VMError>) {
             ));
         }
         Err(error) => panic!("a local decoder refusal became a deterministic trap: {error:?}"),
-        Ok(_) => panic!("the decode completed inside a zero-allocation scope"),
+        Ok(_) => panic!("the decode completed inside the refusal scope"),
     }
 }
 
@@ -60,17 +60,16 @@ fn local_refusal_json_value<T: norito::json::JsonSerialize>(value: &T) -> norito
 
 #[test]
 fn local_refusal_helpers_keep_refusals_apart_from_verdicts() {
-    use super::decode_refusal::{
-        codec_failure, json_failure, json_reading, norito_failure, norito_reading,
-    };
+    use super::decode_refusal::{json_failure, json_reading, norito_failure, norito_reading};
     let label = LOCAL_REFUSAL_LABEL.to_owned();
     let framed = norito_blob(&label);
     assert_local_refusal_defers(refuse_decode(|| {
-        decode_canonical_norito::<String>(&framed).map_err(codec_failure(VmTrap::NoritoInvalid))
+        decode_canonical_norito::<String>(&framed)
+            .map_err(ivm::error::trap_unless_deferred(VmTrap::NoritoInvalid))
     }));
     assert_completed_trap!(
         decode_canonical_norito::<String>(LOCAL_REFUSAL_MALFORMED)
-            .map_err(codec_failure(VmTrap::NoritoInvalid)),
+            .map_err(ivm::error::trap_unless_deferred(VmTrap::NoritoInvalid)),
         VmTrap::NoritoInvalid
     );
 
@@ -167,8 +166,6 @@ fn local_refusal_register_domain_syscall_defers_without_queueing() {
 
 #[test]
 fn local_refusal_core_query_account_filter_decode_defers() {
-    // The embedded-controller AccountId allocates while decoding; a fixed-width identity would
-    // need the allocator-failure injection instead of the zero-allocation scope.
     let mut vm = IVM::new(u64::MAX);
     let pointer = store_tlv(
         &mut vm,
@@ -176,7 +173,9 @@ fn local_refusal_core_query_account_filter_decode_defers() {
         &norito::encode_canonical(&fixture_account("alice")).unwrap(),
     );
     assert!(CoreQueryAccountFilter::decode(&vm, pointer).is_ok());
-    assert_local_refusal_defers(refuse_decode(|| {
+    // The fixed-size ID is a counted byte sequence even when its decode borrows the bytes.
+    let limits = norito::core::DecodeLimits::new(0, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+    assert_local_refusal_defers(norito::core::with_decode_limits_scope(limits, || {
         CoreQueryAccountFilter::decode(&vm, pointer)
     }));
     let malformed = store_tlv(&mut vm, PointerType::AccountId, LOCAL_REFUSAL_MALFORMED);

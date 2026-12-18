@@ -113,10 +113,9 @@ mod startup_preparation_tests {
         fixture_with_source_account(instructions, None)
     }
 
-    fn fixture_with_source_account(
+    fn isolated_genesis(
         instructions: impl IntoIterator<Item = InstructionBox>,
-        source_only_account: Option<&AccountId>,
-    ) -> (FixtureResources, LocalSemanticGenesisFixture) {
+    ) -> (tempfile::TempDir, LocalSemanticGenesisFixture) {
         let directory = tempfile::tempdir().unwrap();
         let mut fixture = offline_semantic_genesis_fixture(instructions);
         fixture.config.kura.store_dir = WithOrigin::inline(directory.path().join("kura"));
@@ -125,6 +124,14 @@ mod startup_preparation_tests {
         fixture.config.genesis.file = None;
         fixture.config.genesis.manifest_json = None;
         fixture.config.streaming.session_store_dir = directory.path().join("streaming");
+        (directory, fixture)
+    }
+
+    fn fixture_with_source_account(
+        instructions: impl IntoIterator<Item = InstructionBox>,
+        source_only_account: Option<&AccountId>,
+    ) -> (FixtureResources, LocalSemanticGenesisFixture) {
+        let (directory, mut fixture) = isolated_genesis(instructions);
         // Reserve distinct OS-selected fixture endpoints, then release them before startup.
         let network = TcpListener::bind("127.0.0.1:0").unwrap();
         let torii = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -473,6 +480,55 @@ mod startup_preparation_tests {
                 .hash(),
             expected
         );
+    }
+
+    #[test]
+    fn signed_tle_policy_mismatch_survives_fresh_startup_and_strict_replay() {
+        use iroha_core::{
+            block::BlockValidationError,
+            sumeragi::{node::NodeError, startup::StartupError},
+        };
+
+        let _serial = crate::tests::serial_test_guard();
+        let _registry = instruction_registry_test_guard();
+        iroha_genesis::init_instruction_registry();
+        let (_directory, mut fixture) = isolated_genesis([]);
+        seal_startup_genesis(&mut fixture, None);
+        let config = fixture.config;
+        let runtime = runtime();
+        let mut drifted = config.clone();
+        drifted
+            .gov
+            .parliament_tle_key_lifecycle
+            .session_lifetime_blocks += 1;
+        let refuse = |genesis, expected_height| {
+            let report = prepare_with_runtime_deps(&runtime, drifted.clone(), genesis, |_| {
+                panic!("a genesis policy mismatch must precede provider resolution")
+            })
+            .err()
+            .expect("a different TLE policy must refuse startup");
+            let Some(NodeError::Startup(StartupError::InvalidGenesis(cause))) =
+                report.downcast_ref::<NodeError>()
+            else {
+                panic!("retain the native genesis rejection in the startup report: {report:?}");
+            };
+            assert!(matches!(
+                cause.as_ref(),
+                BlockValidationError::GenesisPolicyMismatch {
+                    expected_execution, actual_execution, expected_nexus, actual_nexus, ..
+                } if expected_execution != actual_execution && expected_nexus == actual_nexus
+            ));
+            assert_nts_released(&drifted);
+            let (_kura, count) = reopen(&drifted);
+            assert_eq!(count.0, expected_height);
+        };
+        refuse(Some(fixture.genesis.clone()), 0);
+        let prepared = runtime
+            .block_on(PreparedStartup::prepare(config, Some(fixture.genesis)))
+            .expect("signed policy admits the original genesis");
+        assert_eq!(prepared.native.state.committed_height(), 1);
+        runtime.block_on(prepared.close()).unwrap();
+        refuse(None, 1);
     }
 
     #[test]

@@ -15,6 +15,7 @@ const LIMIT: usize = 128 * 1024 * 1024;
 fn completed_return() -> (IVM, AllocationBudget, EntrypointValueTypeV1) {
     let original = AllocationBudget::new(LIMIT);
     let mut vm = IVM::try_new_with_memory_budget(100_000, &original).unwrap();
+    vm.attach_access_logs();
     let program = kotodama_lang::compiler::Compiler::new()
         .compile_source(
             "seiyaku ReturnAttempt { view fn main() authorize(anyone) -> bool { true } }",

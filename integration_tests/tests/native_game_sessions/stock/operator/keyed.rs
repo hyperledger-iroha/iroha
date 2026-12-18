@@ -2,7 +2,7 @@
 use super::*;
 use iroha_data_model::{
     isi::decode_instruction_from_pair,
-    parameter::{Parameter, RuntimeUpgradePolicyV1},
+    parameter::{CustomParameter, CustomParameters, Parameter, RuntimeUpgradePolicyV1},
     runtime::lifecycle::{ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1},
     sumeragi_finality::MAX_STATE_ROWS_FRAME_BYTES_V1,
 };
@@ -12,6 +12,8 @@ use norito::json;
 mod desktop;
 #[path = "keyed/payout.rs"]
 mod payout;
+#[path = "keyed/pq_beacon.rs"]
+mod pq_beacon;
 
 const HEIGHTS: [u64; 2] = [6, 11];
 const QUALIFICATIONS: [[u8; 32]; 2] = [[0x41; 32], [0x42; 32]];
@@ -20,29 +22,43 @@ const CHECKPOINT: u64 = FIRST + 4;
 
 // Use the same review artifacts that the genesis signer and policy builder
 // consume. No direct mutation of the runtime catalog or World is available.
-fn founding_plan() -> Result<(iroha_data_model::parameter::CustomParameter, [u8; 32])> {
+fn founding_plan(schedule: Schedule) -> Result<(CustomParameter, [u8; 32])> {
     let staging = tempfile::tempdir()?;
     let plan = staging.path().canonicalize()?.join("plan");
-    launch(
-        Command::new(executable("IROHA_STOCK_CLI", "iroha-stock")?)
-            .args([
-                "genesis-plan",
-                "--kernel-height",
-                &HEIGHTS[0].to_string(),
-                "--cutover-height",
-                &HEIGHTS[1].to_string(),
-                "--kernel-qualification",
-                &hex::encode(QUALIFICATIONS[0]),
-                "--cutover-qualification",
-                &hex::encode(QUALIFICATIONS[1]),
-                "--output",
-            ])
-            .arg(&plan),
-    )?;
+    let mut command = Command::new(executable("IROHA_STOCK_CLI", "iroha-stock")?);
+    command
+        .args([
+            "genesis-plan",
+            "--kernel-height",
+            &HEIGHTS[0].to_string(),
+            "--cutover-height",
+            &HEIGHTS[1].to_string(),
+            "--kernel-qualification",
+            &hex::encode(QUALIFICATIONS[0]),
+            "--cutover-qualification",
+            &hex::encode(QUALIFICATIONS[1]),
+            "--output",
+        ])
+        .arg(&plan);
+    if schedule == Schedule::PqNpos {
+        command.arg("--pq-beacon");
+    }
+    launch(&mut command)?;
     let output = PrivateDirectory::open(plan)?;
     let bytes = output.read("parameter.norito", 4096)?;
-    let parameter =
+    let parameter: CustomParameter =
         norito::decode_canonical_with_limits(&bytes, norito::canonical_decode_limits(bytes.len()))?;
+    // The recipe and schema alone do not distinguish the two profiles. Check
+    // the operator's entire custom map against the parameters we will sign.
+    let manifest: CustomParameters = json::from_slice(&output.read("genesis-custom.json", 4096)?)?;
+    let beacon = iroha_data_model::sumeragi_finality::pq_beacon_parameter_v1();
+    let pq = schedule == Schedule::PqNpos;
+    ensure!(
+        manifest.len() == 1 + usize::from(pq)
+            && manifest.get(parameter.id()) == Some(&parameter)
+            && manifest.get(beacon.id()) == pq.then_some(&beacon),
+        "Stock operator genesis plan differs from the selected schedule"
+    );
     let line = output.read("schema.hex", 65)?;
     let mut schema = [0; 32];
     hex::decode_to_slice(
@@ -56,7 +72,13 @@ fn founding_plan() -> Result<(iroha_data_model::parameter::CustomParameter, [u8;
 #[test]
 #[ignore = "requires fresh local iroha3d_pq and iroha-stock executables"]
 fn commissioned_keyed_stock_from_signed_genesis() -> Result<()> {
-    run_game_gate(|| exercise(Mode::Native))
+    run_game_gate(|| exercise(Mode::Native(Schedule::Fixed)))
+}
+
+#[test]
+#[ignore = "requires fresh local iroha3d_pq and iroha-stock with native PQ beacon exchange"]
+fn commissioned_keyed_pq_beacon_from_signed_genesis() -> Result<()> {
+    run_game_gate(|| exercise(Mode::Native(Schedule::PqNpos)))
 }
 
 #[test]
@@ -97,7 +119,7 @@ fn browser_enters_on_commissioned_keyed_state() -> Result<()> {
 }
 
 enum Mode {
-    Native,
+    Native(Schedule),
     Desktop {
         wallet: RelayWallet,
         // Only the issuer's delegate can lift the slot-zero incoming hold.
@@ -131,10 +153,15 @@ async fn exercise(mode: Mode) -> Result<()> {
     let policy = RuntimeUpgradePolicyV1 {
         activation: notice,
         disable: notice,
+        support_window_blocks: std::num::NonZeroU64::MIN,
     }
     .to_custom_parameter()?;
-    let (recipe, schema) = founding_plan()?;
-    let (builder, _profile) = wallet_profile(!matches!(mode, Mode::Native), || {
+    let schedule = match &mode {
+        Mode::Native(schedule) => *schedule,
+        Mode::Desktop { .. } | Mode::Browser(_) => Schedule::Fixed,
+    };
+    let (recipe, schema) = founding_plan(schedule)?;
+    let (builder, _profile) = wallet_profile(!matches!(mode, Mode::Native(_)), || {
         if let Mode::Desktop {
             wallet,
             operator: Some(key),
@@ -149,6 +176,10 @@ async fn exercise(mode: Mode) -> Result<()> {
         entry::browser_transport(builder)?
     } else {
         builder
+    };
+    let builder = match schedule {
+        Schedule::Fixed => builder,
+        Schedule::PqNpos => pq_beacon::configure(builder)?,
     };
     let network = builder
         .with_ml_dsa_validators()
@@ -172,8 +203,8 @@ async fn exercise(mode: Mode) -> Result<()> {
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(policy)))
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(recipe)))
         .build();
-    let mut deployment = Deployment::commission(&network, schema, FIRST)?;
-    if matches!(mode, Mode::Native) {
+    let mut deployment = Deployment::commission(&network, schema, FIRST, schedule)?;
+    if matches!(mode, Mode::Native(_)) {
         deployment = deployment.with_test_mirror()?;
     }
     let result = timeout(Duration::from_mins(30), async {
@@ -213,6 +244,9 @@ async fn exercise(mode: Mode) -> Result<()> {
             deployment.replicate(FIRST, CHECKPOINT).await?;
         }
         deployment.verify(CHECKPOINT, 3)?;
+        if schedule == Schedule::PqNpos {
+            pq_beacon::verify(&deployment, CHECKPOINT)?;
+        }
         let audit = Box::pin(payout::Audit::at_checkpoint(&network, &source)).await?;
 
         let layers: Vec<_> = network
@@ -292,6 +326,9 @@ async fn exercise(mode: Mode) -> Result<()> {
         ensure!(through == CHECKPOINT + 1, "wrong settlement height");
         deployment.replicate(through, through).await?;
         deployment.verify(through, 0)?;
+        if schedule == Schedule::PqNpos {
+            pq_beacon::verify(&deployment, through)?;
+        }
         deployment.publish_race(&settled, &checkpoint_tx, &tx, &recovered)?;
         Ok(())
     })
@@ -430,7 +467,7 @@ enum RowSource<'a> {
 impl Deployment {
     // Only permit the separate native SDK test to retain public files, and
     // only in a new child of a canonical directory under this repo's target.
-    fn with_test_mirror(mut self) -> Result<Self> {
+    pub(super) fn with_test_mirror(mut self) -> Result<Self> {
         if let Some(path) = std::env::var_os("STOCK_KEYED_MIRROR_DIR") {
             let output = PathBuf::from(path);
             let parent = output.parent().ok_or_else(|| eyre!("no output parent"))?;
@@ -449,6 +486,10 @@ impl Deployment {
             let bytes = self
                 .policy
                 .read("policy.norito", StockFinalityPolicyV1::MAX_POLICY_BYTES)?;
+            println!(
+                "\nSTOCK_KEYED_POLICY_SHA256={}",
+                hex::encode(Sha256::digest(bytes.as_slice()))
+            );
             self.public
                 .write_atomic("policy.norito", &bytes, PublishMode::CreateNew)?;
         }

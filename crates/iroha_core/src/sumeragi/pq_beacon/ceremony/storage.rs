@@ -151,6 +151,72 @@ impl<'a> Record<'a> {
     }
 }
 
+// Secret key files live under an independent, private owner. No registered
+// key or dealer vault is exported until both role keys have durable pins.
+// Record's lock and pin also protect the crash window between data and pin.
+fn role_key(
+    keys: &PrivateDirectory,
+    round: &RoundV1,
+    seat: u8,
+    create: bool,
+    role: &str,
+) -> Result<MlKemKeyPair, StorageError> {
+    let suite = super::KEM;
+    let stem = format!("{}-{seat:02}", hex::encode(round.slot()));
+    let mut record = Record::acquire(
+        keys,
+        &format!("{role}-{stem}"),
+        suite.secret_key_len(),
+        !create,
+    )?;
+    record.leaf = format!("{role}-{stem}.mlkem");
+    let secret_key = match record.read(!create)? {
+        Some(original) => original,
+        None if create => {
+            super::generate_keypair()
+                .map_err(CeremonyError::from)?
+                .secret_key
+        }
+        None => return Err(StorageError::Invalid),
+    };
+    let public_key = suite
+        .public_key_from_secret_key(&secret_key)
+        .map_err(|_| StorageError::Invalid)?
+        .to_vec();
+    suite
+        .validate_key_pair(&public_key, &secret_key)
+        .map_err(|_| StorageError::Invalid)?;
+    if create {
+        record.commit(&secret_key)?;
+    }
+    Ok(MlKemKeyPair {
+        public_key,
+        secret_key,
+    })
+}
+
+pub(in crate::sumeragi::pq_beacon) fn restored_recipient(
+    keys: &PrivateDirectory,
+    round: &RoundV1,
+    seat: u8,
+) -> Result<MlKemKeyPair, StorageError> {
+    role_key(keys, round, seat, false, "recipient")
+}
+
+pub(in crate::sumeragi::pq_beacon) fn role_keys(
+    keys: &PrivateDirectory,
+    round: &RoundV1,
+    seat: u8,
+    create: bool,
+) -> Result<(MlKemKeyPair, MlKemKeyPair), StorageError> {
+    let dealer = role_key(keys, round, seat, create, "dealer")?;
+    let recipient = role_key(keys, round, seat, create, "recipient")?;
+    if dealer.public_key() == recipient.public_key() {
+        return Err(StorageError::Invalid);
+    }
+    Ok((dealer, recipient))
+}
+
 #[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha.sumeragi.PqBeaconDealerVaultV1")]
 #[norito(deny_unknown_fields)]

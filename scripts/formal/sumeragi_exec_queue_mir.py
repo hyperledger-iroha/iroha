@@ -1636,7 +1636,7 @@ def generate_all(mir: str) -> tuple[str, str]:
     tags = {
         "Running": debug_tags(fns, "exec::Running"),
         "ExecDone": debug_tags(fns, "ExecDone"),
-        "PublicationError": debug_tags(fns, "driver::traits::PublicationError", "traits.rs:410:10:"),
+        "PublicationError": debug_tags(fns, "driver::traits::PublicationError", "traits.rs:427:10:"),
         "Event": event_tags(),
     }
     exec_layout = aggregate_layout(fns, "ExecSched")

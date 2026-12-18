@@ -47,8 +47,10 @@ theorem certifiedHeight {h : Height} (service : Live h) : ∃ x, Installed h x :
 
 /-- Length of the next contiguous prefix chosen by the per-lane inner loop of
 `merge::propose`. The list ends at the readable certified tip or the first
-absent frame. Each cost is the number of fresh inputs, zero for a stale frame.
-A local storage error defers the whole build and supplies no completed choice. -/
+absent frame. Each cost is the frame's input slots (its fresh inputs or its executed
+bytes in slots, whichever is larger), zero for a stale frame and for one that fits no
+global block. A local storage error defers the whole build and supplies no completed
+choice. -/
 def packed : Nat → Nat → List Nat → Nat
   | 0, _, _ | _, _, [] => 0
   | limit + 1, room, cost :: rest =>
@@ -119,7 +121,7 @@ structure Served (w : Window) (target steps : Nat) : Prop where
     ∀ {x}, Installed (w.core k) x → ∃ used costs, w.selection k x = .rotated used costs
   positiveLimit : ∀ k < steps, 0 < w.maxMerge k
 
-/-- The next original certified frame is readable and fits the whole input
+/-- The next original certified frame is readable and fits the whole input-slot
 budget at each needed first-slot build. The list may stop immediately after
 that frame. Other slots, absent tips, and failed original reads give no such
 guarantee. This availability obligation includes physical store publication

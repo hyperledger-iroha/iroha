@@ -3572,6 +3572,7 @@ mod tests {
     fn schema_prepare_reserves_without_side_effects() {
         let host = CoreHost::new();
         let mut vm = IVM::new(u64::MAX);
+        vm.attach_access_logs();
         let schema: Name = "Order".parse().expect("schema name");
         let json = Json::from_str_norito(&format!(
             r#"{{"qty":9223372036854775807,"side":"{}"}}"#,
@@ -3778,6 +3779,7 @@ mod tests {
             ("stack", Memory::STACK_START),
         ] {
             let mut vm = IVM::new(u64::MAX);
+            vm.attach_access_logs();
             vm.store_bytes(pointer, &json_envelope)
                 .unwrap_or_else(|error| panic!("store {label} JSON envelope: {error:?}"));
             let key_pointer = vm
@@ -3901,6 +3903,7 @@ mod tests {
         let payload = vec![0x5a; gas::HOST_CODEC_MAX_INPUT_BYTES + 1];
         for (number, pointer_type) in generic_codec_input_cap_cases() {
             let mut vm = IVM::new(u64::MAX);
+            vm.attach_access_logs();
             let oversized_pointer = vm
                 .alloc_input_tlv(&make_pointer_tlv(pointer_type, &payload))
                 .expect("allocate oversized codec fixture");
@@ -3939,6 +3942,7 @@ mod tests {
             let literal = make_pointer_tlv(pointer_type, &payload);
             let (program, literal_pointers) = assemble_program_with_literals(&[&literal]);
             let mut vm = IVM::new(u64::MAX);
+            vm.attach_access_logs();
             vm.load_program(&program)
                 .expect("load oversized literal fixture");
             configure_oversized_codec_case(&mut vm, number, literal_pointers[0]);
@@ -4914,6 +4918,7 @@ mod tests {
         ] {
             let mut host = CoreHost::new();
             let mut vm = IVM::new(u64::MAX);
+            vm.attach_access_logs();
             let json = Json::from_str_norito(
                 r#"{"decimal":"-12345678901234567890.125","int":"1606938044258990275541962092341162602522202993782792835301376","quantity":"12345678901234567890.0000000000000000000000000001"}"#,
             )

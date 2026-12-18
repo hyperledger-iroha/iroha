@@ -1245,3 +1245,124 @@ fn drained_storage_leaves_the_commitment_and_populated_storage_cannot() {
         "a row removed in the retiring block still changes the field: {error}"
     );
 }
+
+#[test]
+fn a_cold_check_defers_only_a_local_refusal_and_never_content() {
+    use crate::state::{
+        BlockHashAdmissionError, MembershipAdmissionError, StateAdmissionError,
+        StateStorageAdmissionError,
+    };
+    use iroha_allocation::{AllocationBudget, AllocationRefusal};
+    use ivm::error::ExecutionDeferral;
+    use mv::storage::AdmittedStorageError;
+
+    let pool = AllocationBudget::new(8);
+    let occupied = pool.try_reserve_bytes(8).unwrap();
+    let capacity = || pool.try_reserve_bytes(1).unwrap_err();
+    let admission =
+        |error: StateAdmissionError| WorldStateVerificationError::KeyedAdmission(Box::new(error));
+    // The original pool refusal survives with its release observation.
+    for refused in [
+        WorldStateVerificationError::Acquisition(AdmittedStorageError::Allocation(capacity())),
+        WorldStateVerificationError::KeyedDeferred(capacity().into()),
+        admission(StateAdmissionError::Storage(
+            StateStorageAdmissionError::World(AdmittedStorageError::Allocation(capacity())),
+        )),
+        admission(StateAdmissionError::History(
+            BlockHashAdmissionError::Capacity(capacity()),
+        )),
+        admission(StateAdmissionError::Membership(
+            MembershipAdmissionError::Capacity(capacity()),
+        )),
+    ] {
+        let deferred = refused
+            .into_local_deferral()
+            .expect("a pool refusal defers");
+        assert_eq!(deferred.allocation_refusal(), Some(&capacity()));
+    }
+    // A permanent pool geometry is still a local refusal, never a verdict on the State.
+    let overflow = WorldStateVerificationError::Acquisition(AdmittedStorageError::Allocation(
+        AllocationRefusal::DemandOverflow,
+    ))
+    .into_local_deferral()
+    .unwrap();
+    assert_eq!(
+        overflow.allocation_refusal(),
+        Some(&AllocationRefusal::DemandOverflow)
+    );
+    // The physical allocator and typed history deferrals keep their own category.
+    for (refused, reason) in [
+        (
+            WorldStateVerificationError::Acquisition(AdmittedStorageError::Allocator {
+                layout: std::alloc::Layout::new::<u64>(),
+            }),
+            ExecutionDeferral::AllocationUnavailable,
+        ),
+        (
+            admission(StateAdmissionError::Membership(
+                MembershipAdmissionError::Allocator { requested_bytes: 8 },
+            )),
+            ExecutionDeferral::AllocationUnavailable,
+        ),
+        (
+            WorldStateVerificationError::KeyedDeferred(
+                ExecutionDeferral::CanonicalHistoryUnavailable.into(),
+            ),
+            ExecutionDeferral::CanonicalHistoryUnavailable,
+        ),
+    ] {
+        assert_eq!(refused.into_local_deferral().unwrap().reason(), reason);
+    }
+    // Content, a held writer and a poisoned history are not capacity: they stay errors.
+    for kept in [
+        WorldStateVerificationError::Capture("a canonical value differs".into()),
+        WorldStateVerificationError::Mismatch {
+            stored_root: Hash::new([1]),
+            stored_entries: 1,
+            captured_root: Hash::new([2]),
+            captured_entries: 1,
+        },
+        WorldStateVerificationError::Acquisition(AdmittedStorageError::Poisoned {
+            role: mv::storage::StorageRole::Current,
+        }),
+        admission(StateAdmissionError::History(
+            BlockHashAdmissionError::Poisoned,
+        )),
+    ] {
+        let expected = kept.to_string();
+        let returned = kept
+            .into_local_deferral()
+            .expect_err("not a local deferral");
+        assert_eq!(returned.to_string(), expected);
+    }
+    drop(occupied);
+}
+
+/// A predecessor-only caller gets a structural refusal even if the node cannot afford the audit.
+#[test]
+fn a_world_only_audit_refuses_keyed_state_before_a_cold_checkout() {
+    let mut world = World::new();
+    crate::runtime::keyed_state::install_for_test(&mut world);
+    let state = crate::state::State::new_for_testing(
+        world,
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    let budget = state.ivm_execution_budget();
+    budget.set_limit_bytes(budget.reserved_bytes());
+    // The old entry point proceeded directly to this cold acquisition, whose refusal is local.
+    let stored = state.view().world.state_accumulator.get().clone();
+    assert!(
+        state
+            .world
+            .verify_captured_accumulator(&stored, &budget)
+            .unwrap_err()
+            .into_local_deferral()
+            .is_ok()
+    );
+    let refusal = state.verify_world_state_accumulator().unwrap_err();
+    assert!(
+        matches!(refusal, WorldStateVerificationError::Capture(ref reason)
+        if reason.contains("requires the World-only commitment profile"))
+    );
+}

@@ -7,6 +7,9 @@ use iroha_data_model::sumeragi_finality::{
 #[path = "tests/live.rs"]
 mod live;
 
+#[path = "tests/rotation.rs"]
+mod rotation;
+
 #[test]
 fn encrypted_custody_to_signed_freeze_and_two_recovery_panels() {
     let mut chain = NativeFinalityFixture::start_pq_beacon("sumeragi-pq-beacon");

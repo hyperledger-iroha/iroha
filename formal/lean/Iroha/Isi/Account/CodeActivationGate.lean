@@ -97,13 +97,24 @@ def upgrade (s : Context) (addr old new : Nat) : Check Unit := do
     let later ← admittedInterface s next
     check (compatible before later)
 
+/-- `fetch_contract_lifecycle_binding` never treats an inconsistent retained
+binding or an orphaned active instance as a vacant address. -/
+def fetchSubject (w : World Context) (addr : Nat) : Check (Option Contract.Binding) := do
+  let c := w.fam.core.binding
+  let some b := c.bindings addr | do
+    check ((c.instances addr).isNone)
+    return none
+  check (b.subject == c.subjectId addr && b.lifecycle.valid)
+  check (w.ledger.account b.subject) .notFound
+  check (b.lifecycle.active == c.instances addr)
+  return some b
+
+/-- Activation requires a retained binding, including on reactivation. -/
 def pinSubject (w : World Context) (addr : Nat) : Check (Contract.Binding × Context) := do
   let s := w.fam
-  let b ← need (s.core.binding.bindings addr)
-  check (b.subject == s.core.binding.subjectId addr && b.lifecycle.valid)
-  -- Both callers have ensured the canonical subject exists before entering this specialization.
-  check (w.ledger.account b.subject) .notFound
+  let b ← need (← fetchSubject w addr)
   check ((s.subjectAddresses b.subject).all (· == addr))
+  if (s.subjectAddresses b.subject).isSome then return (b,s)
   let out := {s with subjectAddresses := Code.put s.subjectAddresses b.subject (some addr)}
   return (b,out)
 

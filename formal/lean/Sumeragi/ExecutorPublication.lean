@@ -75,7 +75,9 @@ structure Archive where
   isolated : Bool
   contextError : Option Refusal
   transportError : Option Refusal
-  /-- None also represents an absent optional archive destination. -/
+  /-- None also represents an absent optional archive destination. A failed
+  final flush of the context and its proof transport is also a capture failure:
+  the worker reports it for retry and never completes the height. -/
   captureError : Option Failure
   deriving DecidableEq, Repr
 
@@ -667,59 +669,74 @@ def rustRules : List (String × String) := [
             {
                 return Err("State changed while committed archive capture was pending".into());
             }
-            self.context
-                .native_context_archive
-                .publish(&pending.native_contexts)
-                .map_err(|error| {
-                    // The complete original projection was already admitted before State
-                    // publication. This path borrows those bytes and performs only namespace
-                    // and immutable I/O checks; it has no allocation release source to invent.
-                    if self
-                        .context
+            // The context precedes the proof transport that refers to it; one flush then makes
+            // both durable before this height completes.
+            iroha_fs::durable_commit(
+                || -> Result<(), PublicationError> {
+                    self.context
                         .native_context_archive
-                        .retains_isolated_fastpq_source()
+                        .publish(&pending.native_contexts)
+                        .map_err(|error| {
+                            // The complete original projection was already admitted before State
+                            // publication. This path borrows those bytes and performs only namespace
+                            // and immutable I/O checks; it has no allocation release source to invent.
+                            if self
+                                .context
+                                .native_context_archive
+                                .retains_isolated_fastpq_source()
+                            {
+                                PublicationError::Deferred(
+                                    super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
+                                        error,
+                                    ),
+                                )
+                            } else {
+                                PublicationError::from(format!(
+                                    "original native context archive publication failed: {error}"
+                                ))
+                            }
+                        })?;
+                    // Startup replay re-derives already certified history: its optional proof transport
+                    // was captured, or refused, by forward execution. Only an isolated FASTPQ replay
+                    // exists to produce that transport.
+                    let transport = pending.telemetry_origin
+                        != CommitTelemetryOrigin::HistoricalReplay
+                        || self
+                            .context
+                            .native_context_archive
+                            .retains_isolated_fastpq_source();
+                    if transport
+                        && let Err(error) = self
+                            .context
+                            .native_context_archive
+                            .publish_fastpq_source(self.state.kura(), &pending.native_contexts)
                     {
-                        PublicationError::Deferred(
-                            super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
-                                error,
-                            ),
-                        )
-                    } else {
-                        PublicationError::from(format!(
-                            "original native context archive publication failed: {error}"
-                        ))
+                        if self
+                            .context
+                            .native_context_archive
+                            .retains_isolated_fastpq_source()
+                        {
+                            // PendingCommit retains the exact original charged tape. Only
+                            // this isolated destination may defer its local completion.
+                            return Err(PublicationError::Deferred(
+                                super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
+                                    error,
+                                ),
+                            ));
+                        }
+                        // Optional proof transport cannot strand mandatory native publication.
+                        // Missing transport remains unresolved at this exact certified source;
+                        // no outbox cursor or proof acknowledgement is emitted here.
+                        iroha_logger::warn!(%error, height, "FASTPQ source transport remains unresolved");
                     }
-                })?;
-            // Startup replay re-derives already certified history: its optional proof transport
-            // was captured, or refused, by forward execution. Only an isolated FASTPQ replay
-            // exists to produce that transport.
-            let transport = pending.telemetry_origin != CommitTelemetryOrigin::HistoricalReplay
-                || self
-                    .context
-                    .native_context_archive
-                    .retains_isolated_fastpq_source();
-            if transport
-                && let Err(error) = self
-                    .context
-                    .native_context_archive
-                    .publish_fastpq_source(self.state.kura(), &pending.native_contexts)
-            {
-                if self
-                    .context
-                    .native_context_archive
-                    .retains_isolated_fastpq_source()
-                {
-                    // PendingCommit retains the exact original charged tape. Only
-                    // this isolated destination may defer its local completion.
-                    return Err(PublicationError::Deferred(
-                        super::driver::traits::PublicationDeferral::IsolatedSourceTransport(error),
-                    ));
-                }
-                // Optional proof transport cannot strand mandatory native publication.
-                // Missing transport remains unresolved at this exact certified source;
-                // no outbox cursor or proof acknowledgement is emitted here.
-                iroha_logger::warn!(%error, height, "FASTPQ source transport remains unresolved");
-            }
+                    Ok(())
+                },
+                |error| {
+                    PublicationError::from(format!(
+                        "committed native context flush failed: {error}"
+                    ))
+                },
+            )?;
             if let Some(archives) = &self.archives {
                 archives.capture(&view)?;
             }
@@ -742,7 +759,7 @@ def rustRules : List (String × String) := [
         self.results
             .retain(|_, (source, _)| source.height() > height);
         if let Some(queue) = &self.queue {
-            queue.remove_committed_hashes(pending.hashes, None);
+            queue.remove_committed_hashes_with_state(pending.hashes, &self.state);
         }
         self.admit_scheduled(height.saturating_add(1));
         self.admit_scheduled(height.saturating_add(2));

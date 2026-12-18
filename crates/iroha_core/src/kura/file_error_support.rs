@@ -122,6 +122,19 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
         file.sync_all()
     }
 }
+/// Order a canonical block file before the commit marker, whose final directory sync on the same
+/// device makes both durable. Apple needs one cache flush for that; elsewhere this is the file's
+/// own durable data sync.
+fn order_before_marker(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        iroha_fs::sync_file_before_rename(file)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_data()
+    }
+}
 fn remove_commit_marker_temp_and_sync(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -220,7 +233,7 @@ fn sync_indexed_sidecar_dir(path: &Path) -> std::io::Result<()> {
     sync_indexed_sidecar_dir_handle(&file)
 }
 fn sync_indexed_sidecar_dir_handle(file: &std::fs::File) -> std::io::Result<()> {
-    sync_indexed_sidecar_directory(|| file.sync_all())
+    sync_indexed_sidecar_directory(|| iroha_fs::sync_file(file))
 }
 fn sync_indexed_sidecar_directory(
     sync: impl FnOnce() -> std::io::Result<()>,
@@ -234,7 +247,7 @@ fn sync_indexed_sidecar_directory(
     sync()
 }
 fn sync_progress_sidecar_ancestor_dir_handle(file: &std::fs::File) -> std::io::Result<()> {
-    sync_progress_sidecar_ancestor(|| file.sync_all())
+    sync_progress_sidecar_ancestor(|| iroha_fs::sync_file(file))
 }
 fn sync_progress_sidecar_ancestor(
     sync: impl FnOnce() -> std::io::Result<()>,

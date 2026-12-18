@@ -22,19 +22,26 @@ function requirePositive(value, name) {
  */
 export function sampleLuma(data, width, height, x, y) {
   let fx = x - 0.5;
-  fx = fx < 0 ? 0 : fx > width - 1 ? width - 1 : fx;
   let fy = y - 0.5;
-  fy = fy < 0 ? 0 : fy > height - 1 ? height - 1 : fy;
+  let dx = 1;
+  let dy = width;
+  if (fx < 0) fx = 0;
+  if (fy < 0) fy = 0;
+  if (fx >= width - 1) {
+    fx = width - 1;
+    dx = 0;
+  }
+  if (fy >= height - 1) {
+    fy = height - 1;
+    dy = 0;
+  }
   const x0 = Math.floor(fx);
   const y0 = Math.floor(fy);
-  const x1 = x0 + 1 < width - 1 ? x0 + 1 : width - 1;
-  const y1 = y0 + 1 < height - 1 ? y0 + 1 : height - 1;
   const tx = fx - x0;
   const ty = fy - y0;
-  const row0 = y0 * width;
-  const row1 = y1 * width;
-  const top = data[row0 + x0] * (1 - tx) + data[row0 + x1] * tx;
-  const bottom = data[row1 + x0] * (1 - tx) + data[row1 + x1] * tx;
+  const at = y0 * width + x0;
+  const top = data[at] * (1 - tx) + data[at + dx] * tx;
+  const bottom = data[at + dy] * (1 - tx) + data[at + dy + dx] * tx;
   return top * (1 - ty) + bottom * ty;
 }
 

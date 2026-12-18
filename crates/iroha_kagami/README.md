@@ -372,8 +372,12 @@ into the output directory.
   logs and runtime state. Localnet start scripts retain pidfiles.
 - Generated startup scripts launch each validator from its own node data
   directory (`nodes/peerN`) so relative default stores remain isolated across
-  peers and restarts, and assert fresh validator keys only while
-  `nodes/peerN/state/kura-sumeragi-records` does not exist yet.
+  peers and restarts. They assert a fresh validator key only by consuming the
+  empty one-shot token `nodes/peerN/state/sumeragi-first-boot` that generation
+  writes, before the node's safety records or installation log exist. Missing
+  history alone never asserts freshness: a start without history and without
+  a token refuses and names the two choices, re-anchoring the same key through
+  the one-shot `nodes/peerN/state/sumeragi-reanchor` marker or rotating it.
 - Defaults to `permissioned` unless a perf preset requires `npos`
 
 `kagami sora-network generate`
@@ -422,10 +426,10 @@ into the output directory.
   Keys reach the node as the layout's owner-only files and are never copied or
   rendered inline; state and safety records stay beside them in
   `nodes/peerN/state/`. The container daemon UID must own those files. The
-  launcher runs from `/var/lib/iroha` and, like `start.sh`, asserts fresh
-  validator keys only while `state/kura-sumeragi-records` does not exist; this
-  developer-network rule makes Kagami refuse a `data_dir` bundle with a public
-  chain identity. It also refuses a `data_dir` config that sets an inline key,
+  launcher runs from `/var/lib/iroha` and, like `start.sh`, asserts a fresh
+  validator key only by consuming the bundle's `state/sumeragi-first-boot`
+  token before any history exists, and otherwise refuses an empty history.
+  Kagami refuses a `data_dir` bundle with a public chain identity. It also refuses a `data_dir` config that sets an inline key,
   a key file or a state path outside its node data directory.
 - Byte-exact public policy assets are interned by digest as base64 Compose
   configs and decoded into `/config/runtime` before `iroha3d` starts. For flat

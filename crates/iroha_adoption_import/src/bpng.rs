@@ -17,6 +17,7 @@ use iroha_data_model::{
     account::{AccountController, AccountIdBytes},
     asset::{AssetBalancePolicy, AssetBalanceScope, AssetDefinitionId},
     kagemusha::KagemushaWalletLedgerKeyV1,
+    sumeragi_finality::pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1},
 };
 use iroha_primitives::numeric::Quantity;
 use sha2::{Digest as _, Sha256};
@@ -24,9 +25,10 @@ use thiserror::Error;
 
 use crate::{AccountTable, decode_retired_literal, rekey_controller_id, retired_controller};
 
+mod import;
+pub use import::{BpngImport, PublishedTairaCut};
+
 // Public identities of the 2026-10-22 Taira deployment, independent of either snapshot.
-const CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
-const NETWORK: &str = "4978d0bd15fc32b834672b27bbd8a03653b1df060a1eee7e9374d29af3886d91";
 const PREFIX: u16 = 369;
 const KINA: &str = "5HFTUK41MFWnFdeHo5XySHC7PQun";
 const REGISTRATION: &str = "d63110f8abb7780997da9a71067b2accee56052e25b334e13b9f365155b7aa87";
@@ -71,7 +73,7 @@ pub struct TairaCheckpoint {
 }
 
 /// The asset definition, its provenance and the resolved routing entry.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KinaRoute {
     /// On-chain definition ID.
     pub definition: AssetDefinitionId,
@@ -162,14 +164,17 @@ impl BpngCheckpoint {
         registration: KagemushaWalletLedgerKeyV1,
         source: BpngState<Vec<u8>>,
     ) -> Result<Self, BpngError> {
-        if anchor.chain_id != CHAIN
-            || hex::encode(anchor.network) != NETWORK
-            || anchor.height <= 1
-            || anchor.block_hash == [0; 32]
-            || anchor.world_root == [0; 32]
-        {
-            return Err(BpngError::Checkpoint);
-        }
+        Self::validate(anchor, accounts, authorities, registration, &source)
+    }
+
+    fn validate(
+        anchor: &TairaCheckpoint,
+        accounts: &AccountTable,
+        authorities: &[(&str, &str)],
+        registration: KagemushaWalletLedgerKeyV1,
+        source: &BpngState<Vec<u8>>,
+    ) -> Result<Self, BpngError> {
+        anchor.check_identity()?;
         let mut pins = BTreeMap::new();
         for &(alias, literal) in authorities {
             let retired =
@@ -235,7 +240,7 @@ impl BpngCheckpoint {
         installed: BpngState<AccountIdBytes>,
         controllers: &BTreeMap<AccountIdBytes, AccountController>,
     ) -> Result<(), BpngError> {
-        let observed = Self::read(&self.anchor, installed, |id| Ok(*id))?;
+        let observed = Self::read(&self.anchor, &installed, |id| Ok(*id))?;
         if &self.controllers != controllers || self.owner != observed.owner {
             return Err(BpngError::Controller);
         }
@@ -253,13 +258,13 @@ impl BpngCheckpoint {
 
     fn read<A>(
         anchor: &TairaCheckpoint,
-        state: BpngState<A>,
+        state: &BpngState<A>,
         mut resolve: impl FnMut(&A) -> Result<AccountIdBytes, BpngError>,
     ) -> Result<Self, BpngError> {
         if &state.predecessor != anchor {
             return Err(BpngError::Checkpoint);
         }
-        let route = state.route;
+        let route = &state.route;
         if route.definition.canonical_address() != KINA
             || route.alias != "kina#bpng"
             || hex::encode(route.registration) != REGISTRATION
@@ -272,23 +277,23 @@ impl BpngCheckpoint {
         }
         let owner = resolve(&state.owner)?;
         let mut aliases = BTreeMap::new();
-        for (alias, subject) in state.aliases {
-            if alias.is_empty() || aliases.insert(alias, resolve(&subject)?).is_some() {
+        for (alias, subject) in &state.aliases {
+            if alias.is_empty() || aliases.insert(alias.clone(), resolve(subject)?).is_some() {
                 return Err(BpngError::Authority);
             }
         }
         let mut balances = BTreeMap::new();
         let mut total = Quantity::zero();
-        for (definition, holder, scope, amount) in state.balances {
-            if definition != route.definition
-                || scope != AssetBalanceScope::Global
+        for (definition, holder, scope, amount) in &state.balances {
+            if definition != &route.definition
+                || *scope != AssetBalanceScope::Global
                 || amount.is_zero()
                 || amount.scale() > SCALE
             {
                 return Err(BpngError::Balance);
             }
-            total = total.checked_add(&amount).map_err(|_| BpngError::Supply)?;
-            if balances.insert(resolve(&holder)?, amount).is_some() {
+            total = total.checked_add(amount).map_err(|_| BpngError::Supply)?;
+            if balances.insert(resolve(holder)?, amount.clone()).is_some() {
                 return Err(BpngError::Balance);
             }
         }
@@ -296,13 +301,13 @@ impl BpngCheckpoint {
             return Err(BpngError::Supply);
         }
         let mut wallet = BTreeMap::new();
-        for (key, value) in state.wallet {
-            if value.is_empty() || wallet.insert(key, Sha256::digest(&value).into()).is_some() {
+        for (key, value) in &state.wallet {
+            if value.is_empty() || wallet.insert(*key, Sha256::digest(value).into()).is_some() {
                 return Err(BpngError::Wallet);
             }
         }
         Ok(Self {
-            anchor: state.predecessor,
+            anchor: state.predecessor.clone(),
             owner,
             controllers: BTreeMap::new(),
             balances,

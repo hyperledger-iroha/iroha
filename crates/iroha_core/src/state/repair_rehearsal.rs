@@ -314,7 +314,7 @@ impl State {
         }
         drop(view);
         let input = TransactionEntrypoint::External(signed);
-        let root = MerkleTree::root_from_typed_leaves(std::iter::once(input.hash()));
+        let root = iroha_crypto::MerkleTree::root_from_typed_leaves(std::iter::once(input.hash()));
         let header = BlockHeader::new(height, Some(tip.iroha_hash()), root, execution_time_ms, 0);
         exec_witness::ensure_exec_witness_capture_available()?;
         let attempted = (|| -> Result<_, String> {

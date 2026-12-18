@@ -92,7 +92,6 @@ fn runtime_values() -> Vec<Value> {
         change_set: ChangeSetId([0x32; 32]),
         predecessor: SelectionId([0x33; 32]),
         successor: SelectionId([0x34; 32]),
-        committee: [0x35; 32],
         tested_checkpoint: 10,
         valid_from: 11,
         valid_until: 20,

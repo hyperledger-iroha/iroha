@@ -77,7 +77,9 @@ use iroha_data_model::{
         },
     },
     sumeragi::epoch::{BeaconEpochBindingV1, ValidatorEpochContextV1},
-    sumeragi_finality::{CertifiedResultError, CertifiedResultV1, EpochValidationScope, pq_beacon},
+    sumeragi_finality::{
+        CertifiedResultError, CertifiedResultV1, EpochValidationScope, MeasuredBlockWire, pq_beacon,
+    },
     transaction::TransactionEntrypoint,
 };
 use iroha_sumeragi::{
@@ -548,9 +550,11 @@ fn read_frame_capturing_payload(
     ),
     ExecutionAttemptError<ChainReadError>,
 > {
+    let frame = MeasuredBlockWire::from(block);
     let (header, core_hash, payload) =
-        checked_frame_header_with_payload(&block, height, prepared, capture)?;
-    let certificate = block
+        checked_frame_header_with_payload(&frame, height, prepared, capture)?;
+    let certificate = frame
+        .block()
         .commit_certificate()
         .ok_or(ChainReadError::MissingCertificate { height })?;
     let result = result_of_preimage(certificate.result_preimage())
@@ -561,11 +565,11 @@ fn read_frame_capturing_payload(
         validation,
     )
     .map_err(|error| frame_result_error(height, error))?;
-    validate_frame_result(&block, height, header.as_deref(), &commitment, validation)?;
+    validate_frame_result(&frame, height, header.as_deref(), &commitment, validation)?;
     Ok((
         CommittedBlock {
             height,
-            block,
+            block: frame.into_block(),
             header,
             core_hash,
             result,
@@ -578,16 +582,16 @@ fn read_frame_capturing_payload(
 
 // These three stages retain the original predicate order for both value and placed owners.
 fn checked_frame_header(
-    block: &SignedBlock,
+    frame: &MeasuredBlockWire,
     height: u64,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
 ) -> Result<(Option<PrefixHeader>, Hash32), ExecutionAttemptError<ChainReadError>> {
-    checked_frame_header_with_payload(block, height, prepared, None)
+    checked_frame_header_with_payload(frame, height, prepared, None)
         .map(|(header, hash, _)| (header, hash))
 }
 
 fn checked_frame_header_with_payload(
-    block: &SignedBlock,
+    frame: &MeasuredBlockWire,
     height: u64,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
     capture: Option<(&iroha_allocation::AllocationBudget, usize)>,
@@ -601,6 +605,7 @@ fn checked_frame_header_with_payload(
 > {
     #[cfg(test)]
     relation_counts::frame(height);
+    let block = frame.block();
     let malformed = |reason: String| ChainReadError::Malformed { height, reason };
     // Hashing only: the chain hash `H` needs no admitted key.
     let hasher = BlsCrypto::new();
@@ -622,29 +627,37 @@ fn checked_frame_header_with_payload(
         } else {
             decode_original_header(certificate, height)?
         };
-        let payload_len = block
-            .resultless_proposal_wire_len()
-            .map_err(|error| malformed(error.to_string()))?;
-        let payload = match capture {
-            Some((budget, maximum)) => Some(query_reader::capture_payload(
-                block,
-                payload_len,
-                maximum,
-                budget,
-                height,
-            )?),
-            None => None,
-        };
-        let payload_hash = Hash::new_from_writer(|writer| {
-            writer.write_all(TAG_PAY)?;
-            match payload.as_ref() {
-                Some(original) => writer.write_all(original.as_slice()),
-                None => block
-                    .write_resultless_proposal_wire(writer)
-                    .map_err(std::io::Error::other),
-            }
-        })
-        .map_err(|error| malformed(error.to_string()))?;
+        // A reader that must deliver the actual payload still funds and captures it.
+        // The hash-only path can consume the exact checked image of this allocation.
+        let (payload_len, payload_hash, payload) =
+            if let (None, Some((len, hash))) = (capture, frame.proposal_identity()) {
+                (len, hash, None)
+            } else {
+                let payload_len = block
+                    .resultless_proposal_wire_len()
+                    .map_err(|error| malformed(error.to_string()))?;
+                let payload = match capture {
+                    Some((budget, maximum)) => Some(query_reader::capture_payload(
+                        block,
+                        payload_len,
+                        maximum,
+                        budget,
+                        height,
+                    )?),
+                    None => None,
+                };
+                let payload_hash = Hash::new_from_writer(|writer| {
+                    writer.write_all(TAG_PAY)?;
+                    match payload.as_ref() {
+                        Some(original) => writer.write_all(original.as_slice()),
+                        None => block
+                            .write_resultless_proposal_wire(writer)
+                            .map_err(std::io::Error::other),
+                    }
+                })
+                .map_err(|error| malformed(error.to_string()))?;
+                (payload_len, payload_hash, payload)
+            };
         if certificate.availability().is_empty()
             || header.height != height
             || header.payload_len == 0
@@ -709,13 +722,14 @@ fn frame_result_error(
 }
 
 fn validate_frame_result(
-    block: &SignedBlock,
+    frame: &MeasuredBlockWire,
     height: u64,
     header: Option<&BlockHeader>,
     certified_result: &CertifiedResultV1,
     validation: &mut EpochValidationScope,
 ) -> Result<(), ExecutionAttemptError<ChainReadError>> {
     let malformed = |reason: String| ChainReadError::Malformed { height, reason };
+    let block = frame.block();
     let timestamp_ms = u64::try_from(block.header().creation_time().as_millis())
         .map_err(|_| malformed("block time exceeds u64 milliseconds".into()))?;
     certified_result
@@ -751,8 +765,8 @@ fn validate_frame_result(
             return Err(ChainReadError::HeaderMismatch { height }.into());
         }
     }
-    let (wire_len, wire_hash) = block
-        .executed_block_wire_identity()
+    let (wire_len, wire_hash) = frame
+        .executed_identity()
         .map_err(|error| malformed(error.to_string()))?;
     if commitment.height != height
         || block.header().height().get() != height
@@ -966,7 +980,7 @@ fn initialize_frame_result_admitted(
 fn initialize_frame_admitted(
     original: &mut iroha_allocation::ChargedBuffer<CommittedBlock>,
     result_slot: &mut Option<iroha_allocation::ChargedBuffer<CertifiedResultV1>>,
-    block: iroha_data_model::block::SharedSignedBlock,
+    frame: MeasuredBlockWire,
     coordinates: (u64, iroha_data_model::block::consensus::SumeragiRootScope),
     validation: &mut EpochValidationScope,
     budget: &iroha_allocation::AllocationBudget,
@@ -976,8 +990,9 @@ fn initialize_frame_admitted(
     if !original.as_slice().is_empty() {
         return Ok(());
     }
-    let (header, core_hash) = checked_frame_header(&block, height, prepared)?;
-    let certificate = block
+    let (header, core_hash) = checked_frame_header(&frame, height, prepared)?;
+    let certificate = frame
+        .block()
         .commit_certificate()
         .ok_or(ChainReadError::MissingCertificate { height })?;
     let result = result_of_preimage(certificate.result_preimage())
@@ -994,12 +1009,13 @@ fn initialize_frame_admitted(
         validation,
     )?;
     validate_frame_result(
-        &block,
+        &frame,
         height,
         header.as_deref(),
         &commitment.as_slice()[0],
         validation,
     )?;
+    let block = frame.into_block();
     let pointer = original.spare_capacity_mut()[0].as_mut_ptr();
     let commitment = result_slot.take().expect("complete original result slot");
     // SAFETY: one aligned CommittedBlock slot was prepaid. Every fallible predicate
@@ -1036,7 +1052,7 @@ struct AdmittedFrameRead {
 impl AdmittedFrameRead {
     fn initialize(
         &mut self,
-        block: iroha_data_model::block::SharedSignedBlock,
+        block: impl Into<MeasuredBlockWire>,
         height: u64,
         root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
         validation: &mut EpochValidationScope,
@@ -1047,7 +1063,7 @@ impl AdmittedFrameRead {
 
     fn initialize_prepared(
         &mut self,
-        block: iroha_data_model::block::SharedSignedBlock,
+        block: impl Into<MeasuredBlockWire>,
         height: u64,
         root_scope: SumeragiRootScope,
         validation: &mut EpochValidationScope,
@@ -1066,11 +1082,13 @@ impl AdmittedFrameRead {
         }
         #[cfg(all(test, sumeragi_core_mutation = "HC952"))]
         let _ = &self.budget;
+        let frame = block.into();
+        let block = frame.block();
         // A retained slot binds one exact carrier and scope. A different carrier, even one
         // re-read from Kura with identical bytes, is a local custody fault like a foreign
         // pool: its verdict must never depend on pointer identity.
         let foreign_retained = self.source.as_ref().is_some_and(|original| {
-            !iroha_data_model::block::SharedSignedBlock::ptr_eq(original, &block)
+            !iroha_data_model::block::SharedSignedBlock::ptr_eq(original, block)
         }) || self.scope.is_some_and(|original| original != root_scope);
         #[cfg(all(test, sumeragi_core_mutation = "HC962"))]
         if foreign_retained {
@@ -1097,7 +1115,7 @@ impl AdmittedFrameRead {
                 .as_mut()
                 .expect("original frame slot retained"),
             &mut self.result,
-            block,
+            frame,
             (height, root_scope),
             validation,
             budget,
@@ -1159,7 +1177,7 @@ fn prepaid_verification_slot<T>(
 }
 
 fn read_frame_admitted(
-    block: iroha_data_model::block::SharedSignedBlock,
+    block: impl Into<MeasuredBlockWire>,
     height: u64,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
     validation: &mut EpochValidationScope,
@@ -1178,7 +1196,7 @@ pub(crate) struct AdmittedCommittedBlock(iroha_allocation::ChargedBuffer<Committ
 impl AdmittedCommittedBlock {
     /// Use the existing complete frame decoder and original slot-transfer kernel.
     pub(crate) fn read(
-        block: iroha_data_model::block::SharedSignedBlock,
+        block: impl Into<MeasuredBlockWire>,
         height: u64,
         root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
         validation: &mut EpochValidationScope,
@@ -2220,9 +2238,7 @@ fn verify_availability_source(
             iroha_allocation::AllocatorRefusal::from_vec_reserve(original, layout).into(),
         )
     })?;
-    committed
-        .block
-        .write_resultless_proposal_wire(&mut payload)
+    super::payload::write_reserved_proposal(&committed.block, payload_len, &mut payload)
         .map_err(|error| malformed(error.to_string()))?;
     iroha_data_model::sumeragi_finality::verify_payload_availability_with_admission(
         header.instance,

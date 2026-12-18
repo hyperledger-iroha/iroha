@@ -72,7 +72,7 @@ pub(crate) struct CursorCheckpoint<
     M: MapMode + NodeCloning<K, V>,
 > {
     cursor: &'a mut CursorWrite<K, V, M>,
-    parent: Option<&'a mut CheckpointBuffers<K, V, M>>,
+    parent: M::ParentSlot<&'a mut CheckpointBuffers<K, V, M>>,
     // `None` while a live checkpoint is deferred: it saves the parent root and
     // advances the generation at its first edit. Until then its exclusive borrow
     // keeps the cursor equal to the parent, so reads see the parent and apply or
@@ -97,7 +97,7 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
         cursor.txid = next;
         Some(Self {
             cursor,
-            parent,
+            parent: M::parent_slot(parent),
             saved: Some(saved),
         })
     }
@@ -108,13 +108,14 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
     /// exclusive borrow keeps the cursor unchanged until the first edit, so that
     /// check still holds when the checkpoint opens. Only unfunded cursors may defer:
     /// prepaid planning observes the cursor generation before any edit.
+    #[inline]
     pub(crate) fn new_deferred(cursor: &'a mut CursorWrite<K, V, M>) -> Option<Self> {
         cursor.assert_operable();
         cursor.funding.assert_funding_idle();
         checked_next_generation(cursor.txid)?;
         Some(Self {
             cursor,
-            parent: None,
+            parent: Default::default(),
             saved: None,
         })
     }
@@ -212,7 +213,7 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
                 last: M::empty_retained_buffer(),
             };
         };
-        if let Some(parent) = self.parent.take() {
+        if let Some(parent) = M::take_parent(&mut self.parent) {
             parent.absorb(saved.buffers)
         } else {
             saved.buffers

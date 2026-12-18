@@ -368,6 +368,16 @@ pub enum Error {
         /// Exact network identity advertised and signed by the peer.
         found: iroha_data_model::NetworkId,
     },
+    /// Peer advertised an empty or different signed-genesis execution policy.
+    #[error(
+        "Peer handshake execution policy rejected (expected {expected:02x?}, found {found:02x?})"
+    )]
+    HandshakeExecutionPolicyMismatch {
+        /// Execution policy committed by the local signed genesis.
+        expected: [u8; 32],
+        /// Exact value from the authenticated peer hello.
+        found: [u8; 32],
+    },
     /// Peer consensus handshake mismatch ({reason})
     #[error("Peer consensus handshake mismatch ({reason})")]
     HandshakeConsensusMismatch {
@@ -524,14 +534,11 @@ mod frame_tests {
         );
     }
 }
-/// Optional consensus handshake capabilities exchanged during p2p handshake.
-///
-/// These fields allow peers to gate connections by consensus mode/protocol
-/// and a deterministic fingerprint derived from genesis and parameters.
-#[allow(clippy::struct_excessive_bools)]
+/// Signed genesis identities and supported host profiles carried by every consensus peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 pub struct ConsensusConfigCaps {
-    /// Canonical V1 identity of every boot policy input which can affect execution.
+    /// Nonzero execution-policy digest from the original signed genesis. Activation
+    /// changes the required host profiles independently of this boot identity.
     pub execution_policy_hash: [u8; 32],
     /// Canonical Nexus policy digest, binding loaded policy identities and the
     /// authenticated original signed-genesis fee policy, not current-height fees.
@@ -699,10 +706,9 @@ impl PartialEq for RequiredHostProfiles {
 }
 
 impl Eq for RequiredHostProfiles {}
-/// Optional consensus handshake capabilities exchanged during p2p handshake.
+/// Local requirements for admitting a consensus peer.
 ///
-/// These fields allow peers to gate connections by consensus mode/protocol
-/// and a deterministic fingerprint derived from genesis and parameters.
+/// The daemon supplies these capabilities for every connection, including after a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsensusHandshakeCaps {
     /// Canonical consensus mode.
@@ -711,7 +717,7 @@ pub struct ConsensusHandshakeCaps {
     pub proto_version: u32,
     /// Deterministic consensus fingerprint (blake2b-32 bytes).
     pub consensus_fingerprint: [u8; 32],
-    /// Canonical v2 shared-config fingerprint.
+    /// Required signed policy identities and the host profiles this node supports.
     pub config: ConsensusConfigCaps,
     /// Host profiles the local committed selection activates; a peer must implement each.
     /// `None` requires none (a peer's advertised set must still be canonical).

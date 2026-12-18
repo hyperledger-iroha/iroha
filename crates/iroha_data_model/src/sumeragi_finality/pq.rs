@@ -844,6 +844,38 @@ impl SumeragiPqVerifierV1 {
         ))
     }
 
+    /// Determine whether the next native PQ boundary changes the ordered
+    /// roster. This is a preflight for local assignment selection only. It
+    /// neither advances the prefix nor authenticates an execution decision.
+    ///
+    /// # Errors
+    /// Requires the exact next native decision at a signed PQ boundary
+    /// following an independently verified pulse.
+    pub fn pq_voters_changed(
+        &self,
+        proof: &SumeragiFinalityProof,
+    ) -> Result<bool, FinalityReadError> {
+        let block = self.check_next(proof)?;
+        let schedule = &block.commitment().schedule;
+        need(
+            self.migration.is_none()
+                && schedule.current.authorization.beacon == BeaconEpochBindingV1::PqV1
+                && schedule.current.authorization.last_height == block.height()
+                && self.last_beacon_draw().is_some(),
+            "expected a verified PQ pulse and boundary",
+        )?;
+        let next = &schedule
+            .boundary
+            .as_ref()
+            .ok_or_else(|| malformed("missing PQ boundary"))?
+            .next;
+        Ok(!next.committee.iter().map(|m| &m.validator).eq(schedule
+            .current
+            .committee
+            .iter()
+            .map(|m| &m.validator)))
+    }
+
     fn prepare(
         &self,
         proof: &SumeragiFinalityProof,

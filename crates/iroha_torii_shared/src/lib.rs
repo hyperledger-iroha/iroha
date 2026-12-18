@@ -49,6 +49,8 @@ pub mod parliament_api;
 pub mod prepared_transaction;
 /// Public and restricted DTOs for atomic private cross-dataspace settlement.
 pub mod private_settlement_api;
+/// Typed bindings for the priced private-settlement validator API.
+pub mod private_swap;
 /// Shared QR Code encoder used by Torii and CLI device-handoff flows.
 pub mod qr;
 /// Complete native alias/SNS originals for an existing signed ledger-wide reader.

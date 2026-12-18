@@ -119,11 +119,11 @@ impl PrivateSettlementAvailabilitySignerV1 {
     ///
     /// `recheck` runs last before the write, with the upload's material. The
     /// node passes `recheck_private_settlement_provisional_upload_v1` over a
-    /// fresh committed view, so a receipt or abort of the bundle, a move of
-    /// the pool head the leg extends, or a network mask that excludes the
-    /// class of the leg's audit policy, committed since admission, refuses
-    /// the write and the share; a block committed after that view is the
-    /// residual window that function describes.
+    /// fresh committed view. The write and share are refused if the bundle
+    /// has a receipt or abort, the anchor has left the window, a required
+    /// resource has been consumed, or the network mask excludes the leg's
+    /// audit class. That function describes the residual window for blocks
+    /// committed after the fresh view.
     ///
     /// # Errors
     ///

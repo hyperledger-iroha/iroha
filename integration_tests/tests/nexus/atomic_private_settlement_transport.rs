@@ -73,6 +73,95 @@ struct Rows {
     bad: bool,
 }
 
+/// The current process may have committed a block before its stdout drainer has
+/// flushed the application line. This is the only retryable verification error.
+#[derive(Debug)]
+struct PendingApplication {
+    height: u64,
+    custody: bool,
+    observations: usize,
+}
+
+impl std::fmt::Display for PendingApplication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "missing transport application at height {} (custody={}, matching observations={})",
+            self.height, self.custody, self.observations
+        )
+    }
+}
+
+impl std::error::Error for PendingApplication {}
+
+/// Retain complete lines from a bounded, append-only prefix of the owned live
+/// process log. Keep even a partial final line pinned between reads. A replaced
+/// file, a rewritten prefix or invalid evidence must never trigger a retry.
+#[cfg(unix)]
+pub(super) fn verify_live(
+    path: &Path,
+    expected: &Expected,
+    mut wait_for_flush: impl FnMut() -> bool,
+) -> Result<(Vec<u8>, Verified)> {
+    use std::{
+        fs,
+        io::{Read, Seek},
+        os::unix::fs::MetadataExt as _,
+    };
+
+    let source = fs::symlink_metadata(path)?;
+    ensure!(source.is_file(), "invalid transport log source");
+    let mut file = fs::File::open(path)?;
+    let mut prior = Vec::new();
+    let mut minimum = source.len();
+    loop {
+        let opened = file.metadata()?;
+        let len = opened.len();
+        ensure!(
+            opened.dev() == source.dev()
+                && opened.ino() == source.ino()
+                && len >= minimum
+                && len <= 64 * 1024 * 1024,
+            "transport log replaced, truncated or oversized"
+        );
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.by_ref().take(len).read_to_end(&mut bytes)?;
+        let after = fs::symlink_metadata(path)?;
+        ensure!(
+            after.is_file()
+                && after.dev() == source.dev()
+                && after.ino() == source.ino()
+                && after.len() >= len
+                && bytes.len() as u64 == len
+                && bytes.starts_with(&prior),
+            "transport log source or prefix changed"
+        );
+        minimum = after.len();
+        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        if end > 0 {
+            match verify(&bytes[..end], expected) {
+                Ok(verified) => {
+                    bytes.truncate(end);
+                    return Ok((bytes, verified));
+                }
+                Err(error) if error.is::<PendingApplication>() => {
+                    if !wait_for_flush() {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            ensure!(
+                wait_for_flush(),
+                "no complete transport log line before deadline"
+            );
+        }
+        prior = bytes;
+    }
+}
+
 /// Require actual distinct authenticated row admission, then successful reconstruction,
 /// then the same process applying the independently certified decision. An author may use
 /// its own actual authored codeword. Storage restoration supplies neither observation.
@@ -206,10 +295,15 @@ pub fn verify(log: &[u8], expected: &Expected) -> Result<Verified> {
         ensure!(!custody, "duplicate custody completion");
         custody = true;
     }
-    ensure!(
-        custody && applied == 1,
-        "missing or repeated transport/application observation"
-    );
+    if applied == 0 {
+        return Err(PendingApplication {
+            height: expected.height,
+            custody,
+            observations: audit_lines.len(),
+        }
+        .into());
+    }
+    ensure!(custody && applied == 1, "repeated transport application");
     Ok(Verified {
         admitted_rows: count,
         audit_lines,
@@ -358,5 +452,73 @@ mod tests {
         e.stripes = usize::MAX;
         assert!(verify(valid().as_bytes(), &e).is_err());
         assert!(verify(valid().trim_end().as_bytes(), &expected()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_transport_waits_only_for_the_same_process_to_finish_its_prefix() -> Result<()> {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stdout");
+        let log = valid();
+        let partial = &log[..log.len() - 1];
+        std::fs::write(&path, partial)?;
+        ensure!(
+            verify(
+                &partial.as_bytes()[..partial.rfind('\n').unwrap() + 1],
+                &expected()
+            )
+            .is_err()
+        );
+        let mut attempts = 0;
+        let (bytes, verified) = verify_live(&path, &expected(), || {
+            attempts += 1;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(b"\nunrelated tail in progress").unwrap();
+            attempts == 1
+        })?;
+        ensure!(attempts == 1 && verified.admitted_rows == 4 && bytes == log.as_bytes());
+        for incomplete in ["", "no newline", "starting\n", partial] {
+            std::fs::write(&path, incomplete)?;
+            ensure!(verify_live(&path, &expected(), || false).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_transport_rejects_replacement_truncation_conflict_and_duplicate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stdout");
+        let log = valid();
+        for mode in 0..3 {
+            std::fs::write(&path, &log[..log.len() - 1])?;
+            let mut attempts = 0;
+            let result = verify_live(&path, &expected(), || {
+                attempts += 1;
+                match mode {
+                    0 => {
+                        std::fs::rename(&path, dir.path().join("old")).unwrap();
+                        std::fs::write(&path, &log).unwrap();
+                    }
+                    1 => std::fs::write(&path, "short\n").unwrap(),
+                    _ => std::fs::write(&path, format!("replaced\n{log}")).unwrap(),
+                }
+                attempts == 1
+            });
+            ensure!(result.is_err() && attempts == 1);
+        }
+        for invalid in [
+            format!("{log}{}\n", log.lines().last().unwrap()),
+            log.replace("\"result\":\"r\"", "\"result\":\"other\""),
+            log.replace("\"process_id\":42", "\"process_id\":43"),
+        ] {
+            std::fs::write(&path, invalid)?;
+            ensure!(verify_live(&path, &expected(), || panic!("must fail immediately")).is_err());
+        }
+        Ok(())
     }
 }

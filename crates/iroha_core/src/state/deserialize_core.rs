@@ -1793,10 +1793,14 @@ impl KuraSeed {
                 },
             )
             .map_err(StateRestoreError::from)?;
-        validate_sumeragi_lane_state(
+        // A closing record past retirement is valid only while a registered private-settlement
+        // bundle of the same World cut holds its incarnation.
+        validate_restored_sumeragi_lane_cut(
             network_id,
             committed_height,
             world.sumeragi_lanes.view().get(),
+            &current_world.private_settlement_staged_locks,
+            &current_world.private_settlement_lock_counts,
         )
         .map_err(|message| json::Error::InvalidField {
             field: "world.sumeragi_lanes.blocks".to_owned(),
@@ -1821,10 +1825,12 @@ impl KuraSeed {
                 .map_err(|error| committee_refusal(CURRENT_COMMITTEE, error))?;
         }
         if let Some(previous) = &previous_world {
-            validate_sumeragi_lane_state(
+            validate_restored_sumeragi_lane_cut(
                 network_id,
                 committed_height - 1,
                 previous.sumeragi_lanes(),
+                &*previous.private_settlement_staged_locks,
+                &*previous.private_settlement_lock_counts,
             )
             .map_err(|message| json::Error::InvalidField {
                 field: "world.sumeragi_lanes.revert".to_owned(),

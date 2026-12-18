@@ -149,15 +149,45 @@ voluntarily cross the frozen minimum or rewrite candidate bindings.
 
 The [launcher](../../crates/irohad/src/pq_launcher.rs) attaches a
 [local inbox](../../crates/iroha_core/src/sumeragi/pq_beacon/inbox.rs)
-before recovery. Supply the public freeze and opening as canonical
+before recovery. On a signed `PqV1` genesis, `iroha3d_pq` starts a
+[supervised worker](../../crates/iroha_core/src/sumeragi/pq_beacon/live.rs).
+It waits for native recovery before participating. It checks the current
+Global schedule, local key, applied height and signing status before dealing.
+Direct authenticated peer connections carry recipient registrations,
+encrypted deliveries, signed custody receipts, qualified tables and public
+evidence. Make every incumbent reachable over the native peer network.
+
+The [wire format](../../crates/iroha_core/src/sumeragi/pq_beacon/live/wire.rs)
+uses network message 21 on the restricted transaction gossip route.
+Canonical packets of at most 64 KiB carry the slot, boundary, object kind,
+byte offset, total and body. A request has zero total. Its body is empty
+except when requesting a specific freeze by its exact 48-byte control.
+A peer can return a checked copy of that proposal even after a view change.
+The marker grants no right to release private rows. A response advances a contiguous transfer by at most 48 KiB. Each poll
+requests missing data again. A stalled partial transfer expires after
+eight seconds. The worker authenticates completed objects independently.
+Ciphertexts go only to the registered transport seat. A receipt is counted
+once under its signer after verification against the dealer's own table.
+
+Store the entire private `pq-finality/beacon-custody/` directory on
+owner-only, rollback-protected storage. The `keys/` child contains raw
+ML-KEM secret keys for the dealer and recipient roles. The `deliveries/`
+child holds encrypted originals, registrations and pins. Protect backups
+as signing material. Keep both children away from public mirrors. A lost
+key requires restoration of the original. Restoring a recipient row after
+the freeze is independent of the dealer key. Neither a missing file nor
+a stale backup is permission to deal again. Software pins detect partial
+loss and corruption but cannot detect a rollback of the entire operator.
+
+The worker publishes the public freeze and opening as canonical
 `beacon-{height:020}.norito` files in `pq-finality/beacon-inbox/`.
-Use an atomic owner-only delivery. The filename uses a zero-padded decimal
-height. A checked copy keyed by height and control allows a voter to
-revisit a locked proposal after a view change. The native history cursor
-checks the committed decision from signed genesis. Only then may the
-selected public frame enter `pq-finality/beacon-committed/`. Keep the
-originals for replay and synchronize them before starting a recovering
-node. Replication of proposals and encrypted deals is external.
+Each checked alternative is retained by height and control for view changes.
+Only the native history cursor can authenticate the decision that selects
+the frame in `pq-finality/beacon-committed/`. Keep the originals through
+replay. A running lagging peer can request committed public evidence.
+A cold start needs the original public history locally before native recovery.
+Offline `--check-replay` reads only committed or exact control-pinned frames
+with an isolated Kura copy. It cannot issue signatures or open custody.
 
 The [staging API](../../crates/iroha_core/src/sumeragi/pq_beacon/staging.rs)
 is local to each State. It stores one replaceable candidate and one
@@ -173,8 +203,7 @@ owns a dealer key, authorizes release, or replaces the native decision.
    table and release only the receipted rows it authorizes. Stage a
    complete verified panel with `State::stage_pq_opening`. The producer
    emits the 112-byte draw. Each validator recomputes all three outputs.
-   Neither phase opens an installed threshold session or asks for a BLS
-   partial. Private delivery still needs a separate service.
+   Both phases run without an installed threshold session or BLS partial.
 3. At B, `State::stage_retained_pq_election` reads the B−2 rows
    from the original State undo overlay. Both native tips and the parent
    root must agree. The keyed case needs consecutive authenticated
@@ -213,6 +242,37 @@ from the matching Iroha checkout. The command also expects the sibling
 `iroha-demo-javascript` desktop checkout. It generates fresh artifacts
 for the test and deletes its temporary directories on completion. The
 operator supplies the policy SHA-256 before publishing the mirror.
+
+### Rotation and recovery checks
+
+Run `cargo test --locked -p iroha_core --lib -- sumeragi::pq_beacon::`
+for the ceremony and funded replacement tests. The rotation test uses
+four bonded candidate accounts, four successor readiness signatures,
+fresh operator homes and three epochs on a local certified chain. It
+checks H12 activation, H13 voting by the new seats, the new committee's
+first draw, replay from genesis and reopening both execution signers.
+The retiring publisher waits for a locally authorized assignment at H12.
+The incoming publisher also checks a conditional assignment which did
+not take effect at H6. See the [operator handoff](sumeragi_pq_archive.md#install-operator-pins-and-run).
+
+The separate `npm run test:stock-pq-network` check in Sora Cars targets
+four local daemons, retained authority at H8, cancellation at H16 and
+paid settlement at H17 after restart. It requires matching builds of
+`iroha3d_pq`, `iroha-stock` and the local SDK. It checks two draws in
+the Rust, JavaScript and desktop readers. This scenario keeps the same
+native validators throughout.
+
+Run `npm run test:stock-pq-rotation` in the same environment for the
+[eight-process gate](../../integration_tests/tests/native_game_sessions/stock/operator/rotation.rs).
+Its four incoming operators register bonded candidates at H2–5 and
+sign their readiness at H9–12. Three incumbents install the paired
+assignment after H15. H16 must authorize all four replacements. One
+incoming and one retiring process restart before H17. Only the elected
+operators may vote in the last epoch. Their first freeze and opening
+are H22 and H23. The original and successor archives must agree through
+H24, including on the validators that were observers. The wallet starts
+again at H1 with the independently commissioned H17–24 witness policy.
+The test uses a disposable schema pin for history verification only.
 
 ### Limits of the evidence
 

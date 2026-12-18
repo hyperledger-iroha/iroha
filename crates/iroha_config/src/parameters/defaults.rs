@@ -1094,21 +1094,28 @@ pub mod network {
     }
 
     /// Poll twice per batch of fresh paid transfers so repair traffic has equal headroom.
-    /// The 20k profile keeps its 500-entry wire batch and 100 ms resend horizon.
+    /// Both transfer profiles use a 500-entry wire batch and a resend horizon of at least 100 ms.
     #[must_use]
-    pub fn benchmark_paid_transfer_gossip(cadence_ms: u64) -> (u64, u32) {
-        benchmark_transaction_gossip(
-            cadence_ms / 2,
-            iroha_data_model::parameter::system::BlockParameters::TRANSFER_BENCHMARK_INPUTS,
-        )
+    pub fn benchmark_paid_transfer_gossip(cadence_ms: u64, inputs: NonZeroU32) -> (u64, u32) {
+        benchmark_transaction_gossip(cadence_ms / 2, inputs)
     }
 
     #[cfg(test)]
     #[test]
     fn paid_transfer_gossip_budgets_fresh_and_repair_polls() {
-        assert_eq!(benchmark_paid_transfer_gossip(100), (10, 10));
-        assert_eq!(benchmark_paid_transfer_gossip(0), (1, 100));
-        assert_eq!(benchmark_paid_transfer_gossip(u64::MAX), (100, 1));
+        use iroha_data_model::parameter::system::BlockParameters;
+
+        let short = BlockParameters::TRANSFER_BENCHMARK_INPUTS;
+        assert_eq!(benchmark_paid_transfer_gossip(100, short), (10, 10));
+        assert_eq!(benchmark_paid_transfer_gossip(0, short), (1, 100));
+        assert_eq!(benchmark_paid_transfer_gossip(u64::MAX, short), (100, 1));
+        assert_eq!(
+            benchmark_paid_transfer_gossip(
+                BlockParameters::TRANSFER_ONE_SECOND_CADENCE_MS,
+                BlockParameters::TRANSFER_ONE_SECOND_INPUTS,
+            ),
+            (12, 9)
+        );
     }
 
     #[cfg(test)]
@@ -2532,6 +2539,8 @@ pub mod torii {
     pub const QUERY_FANOUT_MAX_WORKING_SET_BYTES: Bytes = Bytes(48_000_000);
     /// Initial native-finality and completed-anchor working-set ceiling, sharing the fanout pool.
     pub const FINALITY_MAX_WORKING_SET_BYTES: Bytes = Bytes(384_000_000);
+    /// Shared Torii endpoint execution pool, independent of State execution credit.
+    pub const ENDPOINT_EXECUTION_MAX_BYTES: Bytes = Bytes(512 * 1024 * 1024);
     /// Persistent SCCP history-node backing, independent of transient query leases.
     pub const SCCP_HISTORY_CACHE_MAX_BYTES: Bytes = Bytes(8_000_000);
     /// Minimum aggregate V1 query-memory pool for ingress, retained bodies and one fanout.
@@ -4050,8 +4059,12 @@ pub mod pipeline {
     pub const IVM_CACHE_MAX_DECODED_OPS: usize = 8_000_000;
     /// Aggregate IVM preparation/runtime allocation retention budget (0 disables).
     pub const IVM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
-    /// Finite requested allocation credits for active IVM execution (zero denies allocation).
-    pub const IVM_EXECUTION_MAX_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB
+    /// Startup floor for one deepest public VM chain, in requested bytes.
+    /// Core checks this mirror of `ivm::execution_memory::worst_case_transaction_bytes()`
+    /// at compile time so the configuration crate stays independent of IVM.
+    pub const IVM_EXECUTION_MIN_BYTES: usize = 1_889 * 1024 * 1024;
+    /// Local execution pool default rounded up to the next whole GiB.
+    pub const IVM_EXECUTION_MAX_BYTES: usize = (((IVM_EXECUTION_MIN_BYTES - 1) >> 30) + 1) << 30;
     /// Independent local State capture admission, never consensus or allocation limits.
     ///
     /// Defaults select finite service envelopes: sixteen million nested source
@@ -4302,6 +4315,9 @@ pub mod zk {
         pub const PRODUCER_MAX_SOURCE_ENTRIES: std::num::NonZeroU32 = nonzero!(65_536_u32);
         /// Finite admitted canonical nonempty statement count.
         pub const PRODUCER_MAX_SOURCE_STATEMENTS: std::num::NonZeroU32 = nonzero!(16_384_u32);
+        /// Threads that prove and recheck artifacts at background priority (None = as many as
+        /// the process-wide Rayon pool).
+        pub const PRODUCER_WORKER_THREADS: Option<NonZeroUsize> = None;
         /// Default execution mode for the FASTPQ prover (`cpu` or `gpu`).
         pub const EXECUTION_MODE: &str = "cpu";
         /// Default Poseidon pipeline mode (`cpu` or `gpu`).

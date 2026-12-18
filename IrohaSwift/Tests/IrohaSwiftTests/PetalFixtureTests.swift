@@ -2,12 +2,12 @@ import XCTest
 @testable import IrohaSwift
 
 /// Conformance against the shared golden vectors in
-/// `fixtures/petal/petal_stream_v5.json` (every section of the file).
+/// `fixtures/petal/petal_stream_v6.json` (every section of the file).
 final class PetalFixtureTests: XCTestCase {
     private typealias Support = PetalTestSupport
 
     private func fixture() throws -> [String: Any] {
-        try XCTUnwrap(Support.streamFixture, "fixtures/petal/petal_stream_v5.json is missing")
+        try XCTUnwrap(Support.streamFixture, "fixtures/petal/petal_stream_v6.json is missing")
     }
 
     /// A fixture number that the reference wrote from a single-precision constant.
@@ -17,8 +17,8 @@ final class PetalFixtureTests: XCTestCase {
 
     func testConstantsAndLayoutMatch() throws {
         let doc = try fixture()
-        XCTAssertEqual(try Support.integer(doc, "fixture_version"), 5)
-        XCTAssertEqual(try Support.string(doc, "format"), "petal-stream-v5")
+        XCTAssertEqual(try Support.integer(doc, "fixture_version"), 6)
+        XCTAssertEqual(try Support.string(doc, "format"), "petal-stream-v6")
         let constants = try Support.object(doc, "constants")
         XCTAssertEqual(Double(try Support.integer(constants, "canvas")), PetalLayout.canvas)
         XCTAssertEqual(try Support.integer(constants, "atom_len"), PetalLane.atomLength)
@@ -145,6 +145,7 @@ final class PetalFixtureTests: XCTestCase {
         XCTAssertEqual(try color("background"), PetalPalette.standard.background)
         XCTAssertEqual(try color("light"), PetalPalette.standard.light)
         XCTAssertEqual(try color("pink"), PetalPalette.standard.pink)
+        XCTAssertEqual(try color("ice"), PetalPalette.standard.ice)
         XCTAssertEqual(try color("backdrop"), PetalPalette.standard.backdrop)
         XCTAssertEqual(try color("ink"), PetalPalette.standard.ink)
     }

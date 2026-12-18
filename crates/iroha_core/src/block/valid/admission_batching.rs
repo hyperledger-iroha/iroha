@@ -458,6 +458,48 @@ fn presigned_block_with_creation_after_txs(
     );
     SignedBlock::presigned(sig, header, txs)
 }
+#[test]
+fn ragged_entrypoint_root_preserves_order_in_serial_and_pooled_validation() {
+    let (state, authority, network, signer) = setup_world_with_account(Algorithm::Ed25519);
+    let transactions = (0..257)
+        .map(|index| {
+            let tx = TransactionBuilder::new(
+                network,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, format!("entrypoint {index}"))])
+            .sign(signer.private_key());
+            crate::tx::AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(tx))
+        })
+        .collect();
+    let parent = HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"parent"));
+    let block = crate::block::BlockBuilder::new(transactions)
+        .chain_with_parent_hash(0, 1, parent)
+        .into_unsigned_proposal();
+    assert_eq!(
+        block.header().merkle_root(),
+        block.network_input_merkle_tree().root()
+    );
+
+    // Swap leaves across the last subtree boundary and keep the original header.
+    let mut changed: Vec<_> = block.external_transactions().cloned().collect();
+    changed.swap(255, 256);
+    let header = block.header();
+    let signature = BlockSignature::new(
+        0,
+        checked_signature_from_hash(signer.private_key(), header.hash()),
+    );
+    let reordered = SignedBlock::presigned(signature, header, changed);
+    for workers in [Some(1), Some(4)] {
+        validate_admission_with_workers(&block, &state, &authority, false, workers)
+            .expect("canonical entrypoint order");
+        assert!(matches!(
+            validate_admission_with_workers(&reordered, &state, &authority, false, workers),
+            Err(BlockValidationError::MerkleRootMismatch)
+        ));
+    }
+}
 #[cfg(feature = "bls")]
 fn enable_bls_batching(state: &mut iroha_core::state::State) {
     let mut cfg = state.view().pipeline().clone();
@@ -982,6 +1024,121 @@ fn assert_same_metadata_and_hits(state: &Arc<State>, block: &SignedBlock, hits: 
         assert!(cold.equation.is_none());
         assert_eq!(warm.equation.is_some(), *hit);
     }
+}
+
+#[test]
+fn grouped_equations_keep_original_slots_and_skip_existing_evidence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let signers = [
+        checked_random_keypair(),
+        checked_random_keypair(),
+        checked_random_keypair(),
+    ];
+    let parsed = signers.each_ref().map(|pair| {
+        iroha_crypto::ed25519_parse_public_key(pair.public_key().to_bytes().1).unwrap()
+    });
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    // Interleave at least two worker chunks, including a short last run and
+    // failures in different key groups. Compare with the serial strict check.
+    let keys: Vec<_> = (0..257).map(|i| parsed[i % signers.len()]).collect();
+    let messages: Vec<[u8; 32]> = (0..keys.len())
+        .map(|i| {
+            let mut message = [0u8; 32];
+            message[..8].copy_from_slice(&u64::try_from(i).unwrap().to_le_bytes());
+            message
+        })
+        .collect();
+    let signatures: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, message)| {
+            let offset = usize::from(matches!(i, 5 | 73 | 219));
+            iroha_crypto::Signature::try_new(
+                signers[(i + offset) % signers.len()].private_key(),
+                message,
+            )
+            .unwrap()
+        })
+        .collect();
+    let verify =
+        |i: usize| keys[i].verify_equation_for_evidence(&messages[i], signatures[i].payload());
+    let expected: Vec<_> = (0..keys.len()).map(verify).collect();
+    assert_eq!(expected.iter().position(Option::is_none), Some(5));
+    assert_eq!(expected.iter().filter(|e| e.is_none()).count(), 3);
+    for n in [0, 1, 31, 32, 33, 48, 49, 257] {
+        for stride in [1, 4, 257] {
+            let mut result: Vec<_> = (0..n)
+                .map(|i| if i % stride == 0 { expected[i] } else { None })
+                .collect();
+            let pending: Vec<_> = result.iter().map(Option::is_none).collect();
+            let calls: Vec<_> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            ValidBlock::fill_ed25519_equations(&pool, &keys[..n], &mut result, |i| {
+                calls[i].fetch_add(1, Ordering::Relaxed);
+                (messages[i].as_slice(), signatures[i].payload())
+            });
+            assert_eq!(result, expected[..n]);
+            for (count, missing) in calls.iter().zip(pending) {
+                assert_eq!(count.load(Ordering::Relaxed), usize::from(missing));
+            }
+        }
+    }
+}
+
+#[test]
+fn pooled_input_preparation_derives_only_evidence_misses_once() {
+    let _cache = crate::tx::isolate_ed25519_evidence();
+    let (state, authority, signer, txs) = evidence_fixture();
+    let hits = 3;
+    record_local_evidence(&state, &txs[..hits]);
+    let block = presigned_block_with_creation_after_txs(&signer, txs);
+    let checked = ValidBlock::inputs_checked_for_test(&block);
+    let parameters = state.transaction_admission_parameters();
+    let policy = parameters.require_crypto_policy().unwrap();
+    let pool = state.pipeline_parallelism().pool().unwrap();
+    let prepare = || {
+        ValidBlock::prepare_external_transactions(
+            &block,
+            Some(crate::tx::Ed25519EvidenceContext::new(&state, policy)),
+            Some(&pool),
+            Vec::new(),
+            &checked,
+        )
+    };
+    let watch = crate::tx::admission_work::Watch::new(&authority);
+    // Neither metered path may move the caller's work onto workers or reuse local evidence.
+    let decoded =
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), prepare);
+    let encoded = norito::core::with_bounded_encode_work(
+        norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: usize::MAX,
+        },
+        || Ok(prepare()),
+    )
+    .unwrap();
+    for row in decoded.iter().chain(&encoded) {
+        assert!(row.equation.is_none());
+        assert!(row.signed.as_ref().unwrap().derived_identities().is_none());
+    }
+    assert_eq!(watch.work().identity_hashes, 0);
+    assert_eq!(watch.work().evidence_lookups, 0);
+
+    let prepared = prepare();
+    assert_eq!(prepared.len(), checked.len());
+    assert_eq!(watch.work().identity_hashes, checked.len() - hits);
+    for (index, row) in prepared.iter().enumerate() {
+        assert_eq!(row.equation.is_some(), index < hits);
+        let signed = row.signed.as_ref().unwrap();
+        let identities = signed.derived_identities().expect("prepared for replay");
+        assert_eq!(signed.block_input_identities(&checked), Some(&identities));
+    }
+    assert_eq!(watch.work().identity_hashes, checked.len() - hits);
 }
 
 #[test]

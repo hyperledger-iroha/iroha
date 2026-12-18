@@ -144,7 +144,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         genesis: Option<&crate::block::AuthenticatedGenesisOutputSource>,
         receipts: Vec<crate::block::valid::VerifiedSignature>,
     ) -> Result<FrozenNetworkSources<'source>, ExecutionAttemptError<String>> {
-        let source = self.source.0;
+        let source = self.source.block();
         let mut receipts = receipts.into_iter();
         let genesis_account = match (source.header().is_genesis(), genesis) {
             (true, Some(genesis)) if self.state.block_hashes.is_empty() => {
@@ -403,7 +403,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             .network_policy_routes
             .as_ref()
             .ok_or("Network source lost its physical policy owner")?
-            .get(self.source.0, index)?;
+            .get(self.source.block(), index)?;
         if captured_native != routing {
             return Err("Network source changed its captured native route".into());
         }

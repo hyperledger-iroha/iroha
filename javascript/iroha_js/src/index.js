@@ -31,6 +31,7 @@ export {
 } from "./address.js";
 export { normalizeIdentifierInput } from "./normalizers.js";
 export { NetworkId } from "./networkId.js";
+export { encodePaymentQrV1, decodePaymentQrV1 } from "./paymentQr.js";
 export {
   TAIRA_TESTNET_PROFILE,
   createTairaLocalSigningContext,

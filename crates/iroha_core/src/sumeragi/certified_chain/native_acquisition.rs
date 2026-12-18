@@ -11,6 +11,7 @@ use iroha_allocation::{AllocationBudget, AllocationCharge, SharedFromChargeError
 use iroha_data_model::block::{
     PreparedSignedBlockSignaturesDecode, ReservedSharedSignedBlock, SharedSignedBlock,
 };
+use iroha_data_model::sumeragi_finality::{CheckedWire, MeasuredBlockWire};
 
 // The completed body occupies its original prepaid shared shell, never an inline block.
 // Field order destroys that body/control before raw bytes, source and the original pool.
@@ -272,6 +273,58 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
         })
     }
     fn prepare(&mut self) -> Result<(), ExecutionAttemptError<ChainReadError>> {
+        self.read_original()?;
+        self.decode_original_body()
+    }
+
+    /// Deliver a receipt reader's original graph and measurements together. Genesis needs
+    /// no receipt. A previously prepared bare graph cannot regain a checked wire borrow.
+    pub(super) fn complete_measured(
+        &mut self,
+    ) -> Result<MeasuredBlockWire, ExecutionAttemptError<ChainReadError>> {
+        self.complete_measured_with_parent(None)
+    }
+
+    /// A parent service reader has just checked this original owner against
+    /// its State view. A residue of a previous attempt always resumes in place.
+    pub(super) fn complete_measured_with_parent(
+        &mut self,
+        parent: Option<&Kura>,
+    ) -> Result<MeasuredBlockWire, ExecutionAttemptError<ChainReadError>> {
+        if self.index.get() == 1 || self.decoded.is_some() {
+            return self.complete().map(MeasuredBlockWire::from);
+        }
+        let budget = self.budget.clone();
+        budget.with_deferred_refund_notifications(|_| {
+            let initial_read = self.source.is_none();
+            self.read_original()?;
+            if initial_read
+                && let Some(kura) = parent
+                && let Some(resident) = kura.resident_parent(self.index)
+                && resident.hash() == self.expected
+                && resident.header().height().get() == self.index.get() as u64
+                && let Some(body) = kura.parent_frames.reuse_prepared(
+                    resident,
+                    self.bytes
+                        .as_ref()
+                        .expect("complete original frame")
+                        .charged_source(),
+                    &self.budget,
+                )
+            {
+                self.delivered = true;
+                return Ok(body);
+            }
+            let body = self.decode_into(|checked, shell| match parent {
+                Some(kura) => checked.into_measured_parent(shell, &kura.parent_frames),
+                None => checked.into_measured(shell),
+            })?;
+            self.delivered = true;
+            Ok(body)
+        })
+    }
+
+    fn read_original(&mut self) -> Result<(), ExecutionAttemptError<ChainReadError>> {
         if self.delivered {
             return Err(self.unavailable().into());
         }
@@ -286,18 +339,25 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
                     .ok_or_else(|| self.unavailable())?,
             );
         }
-        self.decode_original_body()?;
         Ok(())
     }
+    fn decode_original_body(&mut self) -> Result<(), ExecutionAttemptError<ChainReadError>> {
+        if self.decoded.is_none() {
+            self.decoded =
+                Some(self.decode_into(|checked, shell| shell.initialize(checked.into_block()))?);
+        }
+        Ok(())
+    }
+
     // Reserve the original shell before the sole canonical body decoder. This phase
     // is shared by retained and initial reads. Store the original model decoder before
     // entering it, so all persistent callers retain its partial prepared children.
     // TODO: Ordinary nested body/result/evidence leaves still require their own
     // retained funding; raw destination custody is not full-graph custody.
-    fn decode_original_body(&mut self) -> Result<(), ExecutionAttemptError<ChainReadError>> {
-        if self.decoded.is_some() {
-            return Ok(());
-        }
+    fn decode_into<T>(
+        &mut self,
+        finish: impl FnOnce(CheckedWire<'_>, ReservedSharedSignedBlock) -> T,
+    ) -> Result<T, ExecutionAttemptError<ChainReadError>> {
         let height = self.index.get() as u64;
         if self.shell.is_none() {
             if self.shell_charge.is_none() {
@@ -352,27 +412,22 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
             .as_ref()
             .expect("original complete native frame")
             .charged_source();
-        let result = self
-            .decoder
-            .as_mut()
-            .expect("original retained model decoder")
-            .decode(
-                source,
-                norito::core::SequenceSpan {
-                    start: 0,
-                    end: source.as_slice().len(),
-                },
-                norito::canonical_decode_limits(source.as_slice().len()),
-            );
+        let result = CheckedWire::decode_prepared(
+            self.decoder
+                .as_mut()
+                .expect("original retained model decoder"),
+            source,
+        );
         #[cfg(all(test, sumeragi_core_mutation = "HC467"))]
         if result.is_err() {
             self.decoder = None;
         }
-        let block = result.map_err(|error| {
+        let checked = result.map_err(|error| {
             crate::execution_attempt::prepared_signature_block_attempt_error(error, |_| {
                 ChainReadError::NotInView { height }
             })
         })?;
+        let block = checked.block();
         if block.hash() != self.expected || block.header().height().get() != height {
             return Err(self.unavailable().into());
         }
@@ -380,13 +435,10 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
         // fail or invoke callbacks, and no fallible work separates this move from delivery.
         // Keeping its small handle avoids embedding a complete SignedBlock in every moved
         // target/gap acquisition while preserving the exact original graph and charge.
-        self.decoded = Some(
-            self.shell
-                .take()
-                .expect("original admitted control")
-                .initialize(block),
-        );
-        Ok(())
+        Ok(finish(
+            checked,
+            self.shell.take().expect("original admitted control"),
+        ))
     }
     fn deliver(&mut self) -> SharedSignedBlock {
         self.delivered = true;

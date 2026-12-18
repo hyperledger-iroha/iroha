@@ -106,7 +106,7 @@ impl RecipientV1 {
             .map_err(|_| BeaconError::Frame)
     }
 
-    fn verify(&self, round: &RoundV1) -> Result<(), CeremonyError> {
+    pub(super) fn verify(&self, round: &RoundV1) -> Result<(), CeremonyError> {
         KEM.validate_public_key(&self.public_key)
             .map_err(|_| CeremonyError::RecipientKey)?;
         let message = round.recipient_message(self.seat, &self.public_key)?;

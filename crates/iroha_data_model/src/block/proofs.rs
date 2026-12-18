@@ -33,10 +33,7 @@ pub const AUTHENTICATED_BLOCK_PROOFS_MAX_BLOCK_WIRE_BYTES_V1: usize = 32 * 1024 
 #[must_use]
 pub fn fastpq_authority_digest_v1(authority: &crate::account::AccountId) -> Hash {
     const DOMAIN: &[u8] = b"iroha:fastpq:v1:authority|";
-    let mut payload = Vec::with_capacity(DOMAIN.len() + 96);
-    payload.extend_from_slice(DOMAIN);
-    payload.extend_from_slice(&authority.encode());
-    Hash::new(payload)
+    Hash::new_from_chunks(&[DOMAIN, &authority.encode()])
 }
 /// Merkle inclusion proof for a transaction entrypoint under an authenticated
 /// root-and-count commitment.
@@ -557,6 +554,17 @@ mod tests {
             Hash::prehashed([0x15; Hash::LENGTH]),
         ))
     }
+    #[test]
+    fn fastpq_authority_digest_matches_the_complete_bare_preimage() {
+        let authority = AccountId::new(checked_random_keypair().public_key().clone());
+        let mut preimage = b"iroha:fastpq:v1:authority|".to_vec();
+        preimage.extend_from_slice(&authority.encode());
+        let expected = Hash::new(preimage);
+        assert_eq!(fastpq_authority_digest_v1(&authority), expected);
+        let _layout = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Dense);
+        assert_eq!(fastpq_authority_digest_v1(&authority), expected);
+    }
+
     #[test]
     fn block_receipt_proof_verifies_against_merkle_root() {
         let hash = sample_entrypoint_hash();

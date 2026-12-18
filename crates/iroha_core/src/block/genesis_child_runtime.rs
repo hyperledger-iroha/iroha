@@ -1,4 +1,4 @@
-//! Child runtime foundation selected solely from the original signed-genesis recipe.
+//! Child or universal runtime foundation selected solely from the original signed-genesis recipe.
 //!
 //! Ordinary parameter writes never enter this module. Source validation and candidate construction
 //! finish before the combined genesis installer mutates its pristine unpublished overlay.
@@ -25,26 +25,40 @@ use iroha_data_model::{
 use super::{AuthenticatedGenesisOutputSource, BlockValidationError, InvalidGenesisError};
 use crate::state::{State, StateBlock};
 
+#[derive(Debug, PartialEq, Eq)]
+enum Recipe {
+    Child(ChildRuntimeFoundationV1),
+    PrivateSwap(SelectionId),
+}
+
+impl Recipe {
+    fn selection(&self) -> SelectionId {
+        match self {
+            Self::Child(child) => child.selection,
+            Self::PrivateSwap(selection) => *selection,
+        }
+    }
+}
+
 /// Private selection of the exact original signed recipe, retained through genesis execution.
 #[derive(Debug)]
-pub(crate) struct GenesisChildRuntime {
+pub(crate) struct GenesisRuntimeFoundation {
     header: BlockHeader,
     coordinate: (usize, usize),
     parameter: CustomParameter,
-    recipe: ChildRuntimeFoundationV1,
+    recipe: Recipe,
     scope: SumeragiRootScope,
 }
 
 /// Candidate prepared before the first pristine-overlay write. It exposes no public constructor.
-pub(super) struct PreparedChildRuntime {
+pub(super) struct PreparedRuntimeFoundation {
     selection: RootSelectionV1,
     definitions: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
-    authority: ChildRuntimeAdminStateV1,
+    authority: Option<ChildRuntimeAdminStateV1>,
 }
 
 fn invalid(message: impl Into<String>) -> BlockValidationError {
-    InvalidGenesisError::CryptoPolicy(format!("child runtime foundation: {}", message.into()))
-        .into()
+    InvalidGenesisError::CryptoPolicy(format!("runtime foundation: {}", message.into())).into()
 }
 
 fn decoding(error: norito::core::DecodeAttemptError) -> BlockValidationError {
@@ -135,11 +149,11 @@ fn selection_identity(selection: &RootSelectionV1) -> Result<SelectionId, BlockV
 }
 
 impl AuthenticatedGenesisOutputSource {
-    /// Select an optional new-child recipe after configured-root signature authentication.
-    pub(super) fn initial_child_runtime(
+    /// Select an optional founding recipe after configured-root signature authentication.
+    pub(super) fn initial_runtime_foundation(
         &self,
         block: &SignedBlock,
-    ) -> Result<Option<GenesisChildRuntime>, BlockValidationError> {
+    ) -> Result<Option<GenesisRuntimeFoundation>, BlockValidationError> {
         self.account_for(block).map_err(invalid)?;
         let mut selected = None;
         for (tx_index, transaction) in block.external_transactions().enumerate() {
@@ -153,7 +167,10 @@ impl AuthenticatedGenesisOutputSource {
                 let Parameter::Custom(custom) = set.inner() else {
                     continue;
                 };
-                if custom.id() != ChildRuntimeFoundationV1::parameter_id() {
+                if custom.id() != ChildRuntimeFoundationV1::parameter_id()
+                    && custom.id().name().as_ref()
+                        != crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                {
                     continue;
                 }
                 if selected.is_some() {
@@ -165,15 +182,29 @@ impl AuthenticatedGenesisOutputSource {
         let Some((coordinate, parameter)) = selected else {
             return Ok(None);
         };
-        let recipe = ChildRuntimeFoundationV1::from_custom_parameter(parameter)
-            .map_err(child_admin_error)?;
         let scope = signed_scope(block)?;
-        if !matches!(scope, SumeragiRootScope::Dataspace { .. }) {
-            return Err(invalid(
-                "a global genesis cannot select child administrator authority",
-            ));
-        }
-        Ok(Some(GenesisChildRuntime {
+        let recipe = if parameter.id() == ChildRuntimeFoundationV1::parameter_id() {
+            if !matches!(scope, SumeragiRootScope::Dataspace { .. }) {
+                return Err(invalid(
+                    "a global genesis cannot select child administrator authority",
+                ));
+            }
+            Recipe::Child(
+                ChildRuntimeFoundationV1::from_custom_parameter(parameter)
+                    .map_err(child_admin_error)?,
+            )
+        } else {
+            let foundation = crate::runtime::release_catalog()
+                .and_then(|catalog| catalog.private_swap_foundation())
+                .map_err(|error| invalid(error.to_string()))?;
+            if scope != SumeragiRootScope::Global || parameter != &foundation.parameter {
+                return Err(invalid(
+                    "private swap requires the exact signed global foundation",
+                ));
+            }
+            Recipe::PrivateSwap(foundation.identity)
+        };
+        Ok(Some(GenesisRuntimeFoundation {
             header: block.header(),
             coordinate,
             parameter: parameter.clone(),
@@ -183,7 +214,7 @@ impl AuthenticatedGenesisOutputSource {
     }
 }
 
-impl GenesisChildRuntime {
+impl GenesisRuntimeFoundation {
     /// Admit only the unchanged parameter in its original authenticated genesis transaction.
     /// The installed authority and scoped transaction capability must still share this source.
     pub(crate) fn require_parameter(
@@ -201,8 +232,21 @@ impl GenesisChildRuntime {
                 .and_then(|scope| scope.for_transaction(state))
                 != Some(self.scope)
         {
-            return Err("child foundation parameter lost its original signed transaction".into());
+            return Err("runtime foundation parameter lost its original signed transaction".into());
         }
+        let Recipe::Child(recipe) = &self.recipe else {
+            let foundation = crate::runtime::release_catalog()
+                .and_then(|catalog| catalog.private_swap_foundation())
+                .map_err(|e| e.to_string())?;
+            if state.network_id != NetworkId::from_genesis_hash(self.header.hash())
+                || state.world.runtime_child_admin_state.get().is_some()
+                || state.world.runtime_selection.get() != &foundation.selection
+                || parameter != &foundation.parameter
+            {
+                return Err("private swap foundation lost its installed selection".into());
+            }
+            return Ok(());
+        };
         let Some(authority) = state.world.runtime_child_admin_state.get().as_ref() else {
             return Err("child foundation parameter has no installed initial authority".into());
         };
@@ -219,7 +263,7 @@ impl GenesisChildRuntime {
             || authority.root.network != NetworkId::from_genesis_hash(self.header.hash())
             || authority.root.scope() != self.scope
             || authority.root.instance != instance
-            || authority.policy != self.recipe.policy
+            || authority.policy != recipe.policy
             || authority.next_nonce != 0
         {
             return Err("child foundation parameter differs from its installed authority".into());
@@ -261,7 +305,7 @@ impl GenesisChildRuntime {
         state: &StateBlock<'_>,
         original: &State,
         generation: u64,
-    ) -> Result<PreparedChildRuntime, BlockValidationError> {
+    ) -> Result<PreparedRuntimeFoundation, BlockValidationError> {
         block.validate_proposal_commitments().map_err(invalid)?;
         state
             .require_original_execution_recorder()
@@ -276,7 +320,7 @@ impl GenesisChildRuntime {
             || state.world.runtime_child_admin_state.get().is_some()
         {
             return Err(invalid(
-                "source, pristine child identity or empty authority changed",
+                "source, pristine network identity or empty authority changed",
             ));
         }
         let source = block
@@ -298,21 +342,40 @@ impl GenesisChildRuntime {
                 "foundation cannot replace an already selected runtime",
             ));
         }
-        let (selection, definitions) = catalog
-            .child_foundation()
-            .map_err(|error| invalid(error.to_string()))?;
-        if selection_identity(&selection)? != self.recipe.selection {
+        let (selection, definitions, authority) = match &self.recipe {
+            Recipe::Child(recipe) => {
+                let (selection, definitions) = catalog
+                    .child_foundation()
+                    .map_err(|error| invalid(error.to_string()))?;
+                let authority = ChildRuntimeAdminStateV1 {
+                    root: self.root(state)?,
+                    policy: recipe.policy.clone(),
+                    next_nonce: 0,
+                };
+                authority.validate().map_err(child_admin_error)?;
+                (selection, definitions, Some(authority))
+            }
+            Recipe::PrivateSwap(_) => {
+                let foundation = catalog
+                    .private_swap_foundation()
+                    .map_err(|error| invalid(error.to_string()))?;
+                if self.scope != SumeragiRootScope::Global || self.parameter != foundation.parameter
+                {
+                    return Err(invalid("wrong scope or private swap selection"));
+                }
+                (
+                    foundation.selection.clone(),
+                    foundation.definitions.clone(),
+                    None,
+                )
+            }
+        };
+        if selection_identity(&selection)? != self.recipe.selection() {
             return Err(invalid(
                 "signed foundation selection differs from the compiled recipe",
             ));
         }
-        let authority = ChildRuntimeAdminStateV1 {
-            root: self.root(state)?,
-            policy: self.recipe.policy.clone(),
-            next_nonce: 0,
-        };
-        authority.validate().map_err(child_admin_error)?;
-        Ok(PreparedChildRuntime {
+        Ok(PreparedRuntimeFoundation {
             selection,
             definitions,
             authority,
@@ -324,38 +387,43 @@ impl GenesisChildRuntime {
         &self,
         state: &StateBlock<'_>,
     ) -> Result<(), BlockValidationError> {
+        let authority = match &self.recipe {
+            Recipe::Child(child) => Some(ChildRuntimeAdminStateV1 {
+                root: self.root(state)?,
+                policy: child.policy.clone(),
+                next_nonce: 0,
+            }),
+            Recipe::PrivateSwap(_) => None,
+        };
         if state._curr_block != self.header
-            || selection_identity(state.world.runtime_selection.get())? != self.recipe.selection
-            || state.world.runtime_child_admin_state.get().as_ref()
-                != Some(&ChildRuntimeAdminStateV1 {
-                    root: self.root(state)?,
-                    policy: self.recipe.policy.clone(),
-                    next_nonce: 0,
-                })
+            || selection_identity(state.world.runtime_selection.get())? != self.recipe.selection()
+            || state.world.runtime_child_admin_state.get() != &authority
             || state
                 .world
                 .parameters
                 .get()
                 .custom()
-                .get(ChildRuntimeFoundationV1::parameter_id())
+                .get(self.parameter.id())
                 != Some(&self.parameter)
         {
             return Err(invalid(
-                "executed genesis changed its signed child foundation",
+                "executed genesis changed its signed runtime foundation",
             ));
         }
         Ok(())
     }
 }
 
-impl PreparedChildRuntime {
+impl PreparedRuntimeFoundation {
     /// Publish only the already authenticated and fully checked pristine candidate.
     pub(super) fn install(self, state: &mut StateBlock<'_>) {
         for (id, descriptor) in self.definitions {
             state.world.runtime_definitions.insert(id, descriptor);
         }
         *state.world.runtime_selection.get_mut() = self.selection;
-        *state.world.runtime_child_admin_state.get_mut() = Some(self.authority);
+        if let Some(authority) = self.authority {
+            *state.world.runtime_child_admin_state.get_mut() = Some(authority);
+        }
     }
 }
 

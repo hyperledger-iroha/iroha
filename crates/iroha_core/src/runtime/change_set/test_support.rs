@@ -322,6 +322,7 @@ pub fn short_policy(blocks: u64) -> RuntimeUpgradePolicyV1 {
         approval_cushion_ms: 0,
     };
     RuntimeUpgradePolicyV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         activation: notice,
         disable: notice,
     }
@@ -338,6 +339,71 @@ pub fn commit_policy(
             policy.to_custom_parameter().expect("valid policy"),
         ))
         .expect("commit the runtime upgrade policy");
+}
+
+/// The BLS signers of the signed genesis fixture, in canonical validator order.
+pub(crate) fn support_validators() -> Vec<KeyPair> {
+    let mut validators: Vec<_> = (1..=4)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal))
+        .collect();
+    validators.sort_by(|a, b| a.public_key().cmp(b.public_key()));
+    validators
+}
+
+/// Install a ready three-height window from signed fixture genesis and return its signing keys.
+/// Leave the published commit topology untouched so these fixtures exercise scheduled authority.
+pub(crate) fn install_support_committee(state: &crate::state::State, first: u64) -> Vec<KeyPair> {
+    use crate::{
+        state::WorldReadOnly as _,
+        sumeragi::{
+            epoch::{authenticated_genesis, tests::genesis_fixture_with_scope},
+            lanes::routing::read_committed_root_scope,
+            schedule::{
+                ChainParamsRecord, ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig,
+                ScheduledSlot,
+            },
+        },
+    };
+    use iroha_data_model::{
+        block::consensus::SumeragiRootScope, parameter::system::SumeragiConsensusMode,
+    };
+
+    let world = state.world.view();
+    let scope = read_committed_root_scope(&world)
+        .expect("fixture root scope")
+        .unwrap_or(SumeragiRootScope::Global);
+    let params = ChainParamsRecord::from_parameters(world.parameters().sumeragi());
+    drop(world);
+    let signed = genesis_fixture_with_scope(SumeragiConsensusMode::Permissioned, 10, false, scope);
+    let epoch = authenticated_genesis(&signed)
+        .expect("authenticated fixture genesis")
+        .into_parts()
+        .0;
+    let validators = support_validators();
+    assert!(
+        epoch
+            .committee
+            .iter()
+            .map(|member| member.validator.public_key())
+            .eq(validators.iter().map(KeyPair::public_key))
+    );
+    let graph = ConsensusSchedule::from_owned_entries(
+        (first..first + 3)
+            .map(|height| {
+                ScheduledSlot::Ready(ScheduledConfig {
+                    height,
+                    epoch: epoch.clone(),
+                    params,
+                })
+            })
+            .collect(),
+    )
+    .expect("ready fixture schedule");
+    let mut schedule = state.world.consensus_schedule.block();
+    *schedule.get_mut() = RetainedConsensusSchedule::admit(&graph, &state.ivm_execution_budget())
+        .expect("retain fixture schedule");
+    schedule.commit();
+    validators
 }
 
 /// `count` release signers, sorted by public key as a provenance policy lists them.
@@ -381,7 +447,6 @@ pub fn attest_instruction() -> AttestRuntimeSupportV1 {
         change_set: ChangeSetId([1; 32]),
         predecessor: SelectionId([2; 32]),
         successor: SelectionId([3; 32]),
-        committee: [4; 32],
         tested_checkpoint: 10,
         valid_from: 11,
         valid_until: 20,

@@ -915,7 +915,7 @@ CORE_MONETARY_AUTHORITY_STAGES = (("exact signed staking and reward monetary aut
     'smartcontracts::isi::staking::tests::genesis_monetary_scope_requires_exact_height_without_npos_parameters',
     'smartcontracts::isi::staking::tests::prepared_optional_npos_removal_preserves_monetary_owners_and_exact_genesis_scope',
     'executor::opaque_monetary_tests::raw_ivm_staking_trigger_requires_signed_monetary_plan',
-    'executor::opaque_monetary_tests::supplied_proved_staking_effects_require_signed_monetary_plan',
+    'executor::tests::proved_refusal::block_carrying_ivm_proved_is_valid_and_commits_the_same_rejection',
     'smartcontracts::isi::multisig::tests::proposal_attempt::live_multisig_proposal_decode_refusal_retries_original_signed_xor_transfer',
     'smartcontracts::isi::multisig::tests::proposal_attempt::live_multisig_proposal_missing_malformed_and_rebound_state_are_not_deferrals',
     'smartcontracts::isi::multisig::tests::proposal_attempt::live_multisig_proposal_body_binding_rolls_back_original_signed_xor_transfer',
@@ -1041,32 +1041,31 @@ MODEL_MONETARY_CODEC_STAGES = (('canonical monetary authority payload schemas an
 )),)
 DATA_MODEL_STAGES += MODEL_MONETARY_CODEC_STAGES
 
-# AMX legs now carry fixed account commitments. Check the wire identity and
-# authority witness separately from the leg's own diagnostic and retry paths.
-DATA_MODEL_STAGES += (("fixed account commitments and multisig witness validation", (
+# AMX legs carry fixed-width account commitments. Check the wire identity and
+# the separately supplied multisig authority witness (members and threshold)
+# apart from the leg's own diagnostic and retry paths.
+DATA_MODEL_STAGES += (("fixed account commitments and multisig authority witnesses", (
     "account::commitment_codec_tests::the_payload_is_that_of_a_byte_vector_in_every_layout",
     "account::commitment_codec_tests::retired_layouts_and_other_counts_are_refused",
     "account::controller::canonical_decode::tests::borrowed_account_payload_matches_the_owned_decoder_without_allocation",
     "account::controller::canonical_decode::tests::multisig_direct_decode_validation_preserves_errors_and_recovers_across_layouts",
+    "account::witness::codec_tests::multisig_payload_is_pinned",
     "account::witness::codec_tests::multisig_structure_failures",
 )),)
 
-DATA_MODEL_STAGES += (("native AMX canonical diagnostic ordering", (
-    "sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_canonical_header_error_order_without_crc_preview",
-    "sumeragi_amx::native::leg_decode::tests::funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_without_preview",
-)),)
-
-DATA_MODEL_STAGES += (('native AMX retained partial decode and borrowed validation', (
+DATA_MODEL_STAGES += (('native AMX fixed account decoding and borrowed validation', (
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_original_root_depth_field_and_source_context',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_rejects_original_malformed_frames_flags_and_payload_bound',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_matches_ordinary_canonical_single_multisig_uuid_scope_and_digits',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_without_preview',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_canonical_header_error_order_without_crc_preview',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_destination_reset_retains_backing_and_rechecks_original_frame',
     'sumeragi_amx::native::leg_decode::tests::partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry',
     'sumeragi_amx::native::leg_decode::tests::partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_original_backing',
+    'sumeragi_amx::native::leg_decode::tests::completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund',
     'account::controller::borrowed_validation_tests::borrowed_member_validation_preserves_constructor_causes_and_original_key',
     'account::controller::borrowed_validation_tests::borrowed_policy_validation_preserves_canonical_causes_and_member_storage',
-    'sumeragi_amx::native::leg_decode::tests::completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund',
 )),)
 
 NORITO_RETAINED_SEQUENCE_STAGES = (('retained canonical sequence custody', (
@@ -2572,6 +2571,7 @@ CONCREAD_STAGES = (
         'internals::bptree::cursor::checkpoint::tests::public_untracked_checkpoint_reads_saved_values_and_applies_without_allocation',
         'internals::bptree::cursor::checkpoint::tests::caught_untracked_insert_remove_and_mutable_clone_panics_fail_the_original_cursor',
         'internals::bptree::cursor::checkpoint::tests::untracked_checkpoint_retains_only_live_rollback_metadata',
+        'internals::bptree::cursor::checkpoint::tests::generation_successor_matches_checked_arithmetic_at_both_bounds',
         'internals::bptree::cursor::checkpoint::tests::deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit',
         'internals::bptree::cursor::checkpoint::tests::untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer',
         'internals::bptree::cursor::checkpoint::tests::deferred_checkpoint_edits_nesting_apply_and_abort_match_an_eager_checkpoint',

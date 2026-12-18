@@ -97,13 +97,14 @@ pub const PRIVATE_NOTE_PROFILE_CONSTRAINT_DEGREE_V1: u8 =
     PROOF_MANAGED_NOTE_MAX_CONSTRAINT_DEGREE_V1;
 const PROFILE_AUX_VM_CARRY_BRIDGE: usize = 0;
 /// Relation-local descriptor combined with the shared proof-driver geometry.
-pub const IVM_PRIVATE_NOTE_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-ivm-private-note-stark-v1:relation=proof-managed-note:wire=IPS1-v1:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:vm=16x8:ciphertext=IPNE-v1:fee=separate:legacy=unrepresentable:governance=typed-lifecycle";
+pub const IVM_PRIVATE_NOTE_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-ivm-private-note-stark-v1:relation=proof-managed-note:wire=IPS1-v1:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:vm=16x8:ciphertext=IPNE-v1:fee=separate:legacy=unrepresentable:governance=typed-lifecycle";
 /// Exact first-release proof ceiling enforced by the private-note verifier.
 pub const IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1: usize = 8 * 1024 * 1024;
 const PRIVATE_NOTE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
         proof_magic: *b"IPS1",
-        quotient_mask_domain: None,
+        // Adjacent quotient blocks are randomized by private boundary polynomials (ZK-AUDIT-37).
+        quotient_mask_domain: Some(b"iroha.privacy.ivm-private-note.quotient-boundary-masks.v1"),
         proof_version: 1,
         fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
         security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -143,7 +144,7 @@ pub const PRIVATE_NOTE_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
         fri_beta_label: b"ivm-private-note-stark-fri-beta-v1",
         query_seed: b"ivm-private-note-stark-query-seed-v1",
     };
-fn private_note_protocol_v1() -> ProofManagedNoteStarkProtocolV1 {
+pub(in crate::privacy_engines) fn private_note_protocol_v1() -> ProofManagedNoteStarkProtocolV1 {
     ProofManagedNoteStarkProtocolV1 {
         parameters: PRIVATE_NOTE_PARAMETERS_V1,
         domains: PRIVATE_NOTE_DOMAINS_V1,
@@ -539,9 +540,12 @@ const COPY_WIDTH: usize = PRIVATE_NOTE_COPY_WIDTH_V1;
 const DISTINCT_RIGHT_BITS_OFFSET: usize = SCRATCH_VM_DIFFERENCE_BITS_OFFSET;
 const VM_DIFFERENCE_BITS_OFFSET: usize = SCRATCH_VM_DIFFERENCE_BITS_OFFSET;
 include!("../shared_note_profile_constraints.rs");
+// APX1 appends two equations to this row. Leave space before writing any
+// private residues so extending the row never reallocates live witness data.
+// The private-note relation still emits exactly its declared constraint count.
 define_note_profile_constraint_residues_v1!(
     private_note_shared_constraint_residues_v1,
-    PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1
+    PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1 + 2
 );
 
 fn private_note_profile_constraint_residues_inner_v1(
@@ -671,10 +675,10 @@ pub(super) struct PrivateNoteStarkAdapterV1<'a> {
     consensus_binding: &'a PrivacyNativeConsensusBindingV1,
     consensus_limits: &'a PrivacyConsensusLimitsV1,
     relation_profile: PrivateNoteRelationProfileV1,
-    /// Test-only: prove with the masked quotient split of the settlement wire (APZ1). The AIR,
-    /// fixed columns and copy schedule are unchanged.
+    /// Test-only protocol for the account AIR controls. The private-note adapter's
+    /// public input, fixed columns and copy schedule are unchanged.
     #[cfg(test)]
-    masked_quotient: bool,
+    test_protocol: Option<&'a ProofManagedNoteStarkProtocolV1>,
 }
 impl<'a> PrivateNoteStarkAdapterV1<'a> {
     pub(super) const fn new(
@@ -688,7 +692,7 @@ impl<'a> PrivateNoteStarkAdapterV1<'a> {
             consensus_limits,
             relation_profile: PrivateNoteRelationProfileV1::IVM_PRIVATE_NOTE,
             #[cfg(test)]
-            masked_quotient: false,
+            test_protocol: None,
         }
     }
     #[cfg(test)]
@@ -703,13 +707,8 @@ impl<'a> PrivateNoteStarkAdapterV1<'a> {
             consensus_binding,
             consensus_limits,
             relation_profile,
-            masked_quotient: false,
+            test_protocol: None,
         }
-    }
-    #[cfg(test)]
-    const fn with_masked_quotient_v1(mut self) -> Self {
-        self.masked_quotient = true;
-        self
     }
 
     const fn relation_v1(&self) -> PrivateNoteStarkRelationV1<'a> {
@@ -737,10 +736,8 @@ impl ProofManagedNoteStarkAdapterV1 for PrivateNoteStarkAdapterV1<'_> {
     type ProfileChallenges = ();
     fn protocol_v1(&self) -> ProofManagedNoteStarkProtocolV1 {
         #[cfg(test)]
-        if self.masked_quotient {
-            let mut protocol = private_note_protocol_v1();
-            protocol.parameters.proof_magic = *b"APZ1";
-            return protocol;
+        if let Some(protocol) = self.test_protocol {
+            return *protocol;
         }
         private_note_protocol_v1()
     }
@@ -860,7 +857,7 @@ mod tests {
     use super::*;
     use crate::privacy_engines::ivm_private_note::test_fixtures::{fixture, three_output_fixture};
     use crate::privacy_engines::proof_managed_note_stark::{
-        fixed_query_audit, prove_forged_proof_managed_note_stark_v1_with_rng,
+        fixed_query_audit, prove_forged_proof_managed_note_stark_v1_with_rng, quotient_mask_audit,
     };
     use iroha_data_model::privacy::{
         PrivacyActionDigestV1, PrivacyEngineManifestDigestV1,
@@ -1079,6 +1076,38 @@ mod tests {
     }
 
     #[test]
+    fn private_note_descriptor_names_the_masked_quotient_geometry() {
+        let value = fixture();
+        let (binding, limits) = consensus_material(&value.statement);
+        let adapter = PrivateNoteStarkAdapterV1::new(&value.statement, &binding, &limits);
+        quotient_mask_audit::assert_descriptor_names_masked_geometry_v1(&adapter);
+        assert_eq!(
+            quotient_mask_audit::quotient_geometry_v1(&adapter),
+            (18_432, 18_294, 138)
+        );
+    }
+
+    #[test]
+    #[ignore = "release gate: generates and verifies full-domain IVM private-note proofs"]
+    fn private_note_masked_quotient_proofs_verify_and_reject_tampered_or_unmasked_openings() {
+        let value = fixture();
+        let (binding, limits) = consensus_material(&value.statement);
+        let adapter = PrivateNoteStarkAdapterV1::new(&value.statement, &binding, &limits);
+        let columns = compile_private_note_prover_columns_v1(&value.statement, &value.witness)
+            .expect("fixture prover columns");
+        quotient_mask_audit::assert_masked_quotient_openings_v1(&adapter, &columns);
+    }
+
+    #[test]
+    #[ignore = "isolated programmable-oracle privacy experiment"]
+    fn private_note_full_transcript_model_replay() {
+        let value = fixture();
+        let (binding, limits) = consensus_material(&value.statement);
+        let adapter = PrivateNoteStarkAdapterV1::new(&value.statement, &binding, &limits);
+        quotient_mask_audit::assert_public_only_simulation_v1(&adapter, "IPS1");
+    }
+
+    #[test]
     fn public_input_digest_commits_the_typed_consensus_binding_on_every_axis() {
         let value = fixture();
         let (binding, limits) = consensus_material(&value.statement);
@@ -1166,7 +1195,7 @@ mod tests {
         .expect("canonical IVM private-note profile digest");
         assert_ne!(profile_digest, PrivacyOuterDigestV1::default());
         let expected_descriptor = format!(
-            "iroha-ivm-private-note-stark-v1:relation=proof-managed-note:wire=IPS1-v1:trace=2^{PRIVATE_NOTE_TRACE_LOG2_V1}:base={PRIVATE_NOTE_BASE_WIDTH_V1}:profile-aux={PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1}:profile-fixed={PRIVATE_NOTE_PROFILE_FIXED_WIDTH_V1}:profile-constraints={PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1}:constraint-degree={PRIVATE_NOTE_PROFILE_CONSTRAINT_DEGREE_V1}:max-proof={IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1}:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:vm=16x8:ciphertext=IPNE-v1:fee=separate:legacy=unrepresentable:governance=typed-lifecycle",
+            "iroha-ivm-private-note-stark-v1:relation=proof-managed-note:wire=IPS1-v1:trace=2^{PRIVATE_NOTE_TRACE_LOG2_V1}:base={PRIVATE_NOTE_BASE_WIDTH_V1}:profile-aux={PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1}:profile-fixed={PRIVATE_NOTE_PROFILE_FIXED_WIDTH_V1}:profile-constraints={PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1}:constraint-degree={PRIVATE_NOTE_PROFILE_CONSTRAINT_DEGREE_V1}:max-proof={IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1}:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:vm=16x8:ciphertext=IPNE-v1:fee=separate:legacy=unrepresentable:governance=typed-lifecycle",
         );
         assert_eq!(
             IVM_PRIVATE_NOTE_STARK_PROFILE_DESCRIPTOR_V1,
@@ -1384,11 +1413,11 @@ mod tests {
             .expect("three-output seam candidate")
             .verify_into_bytes_v1(&adapter)
             .expect("verified three-output seam proof");
-        // Known answer for this fixture and seed, recorded with the dense FFT
-        // and schoolbook extension-field multiplication.
+        // Seed 0xB7 repeated 32 times, using the masked IPS1 quotient
+        // and the three-output relation on the private-note adapter.
         assert_eq!(
             hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&proof)),
-            "636438b8bfdce27b075923c1909de59db620266ecd61c07c9a89f2c0300da4f8",
+            "7a1e89d010fc3b55b4487ed8a86991dbd288f2b970a90865941d4e4761d79212",
             "seeded three-output proof wire changed"
         );
         verify_proof_managed_note_stark_v1(&adapter, &proof)
@@ -1719,12 +1748,18 @@ mod tests {
     #[test]
     #[ignore = "release gate: proves forged account-bridge traces without the prover's native pre-check"]
     fn verifier_refuses_proofs_of_forged_account_principals() {
-        for masked in [false, true] {
-            let split = if masked {
-                "masked quotient (APZ1)"
-            } else {
-                "unmasked quotient (IPS1)"
-            };
+        use crate::privacy_engines::atomic_private_settlement::stark::settlement_protocol_v1;
+
+        // Both production profiles now require masks. Preserve the unmasked
+        // comparison only under the driver's reserved test prefix.
+        let mut control = private_note_protocol_v1();
+        control.parameters.proof_magic = quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1;
+        control.parameters.quotient_mask_domain = None;
+        for (split, protocol) in [
+            ("masked quotient (IPS1)", private_note_protocol_v1()),
+            ("masked quotient (APZ1)", settlement_protocol_v1()),
+            ("unmasked control (REF1)", control),
+        ] {
             // Control: the dishonest prover on the honest trace is the honest prover.
             let honest = AccountLegV1::honest();
             let (binding, limits) = consensus_material(&honest.statement);
@@ -1734,9 +1769,7 @@ mod tests {
                 &limits,
                 honest.account(),
             );
-            if masked {
-                adapter = adapter.with_masked_quotient_v1();
-            }
+            adapter.test_protocol = Some(&protocol);
             let columns = private_note_base_columns_v1(&honest.forged_trace())
                 .expect("honest forged columns");
             let (forged_bytes, verdict) = forge_and_verify_v1(&adapter, &columns, 0xC1);
@@ -1761,9 +1794,7 @@ mod tests {
                     &limits,
                     leg.account(),
                 );
-                if masked {
-                    adapter = adapter.with_masked_quotient_v1();
-                }
+                adapter.test_protocol = Some(&protocol);
                 let columns =
                     private_note_base_columns_v1(&leg.forged_trace()).expect("forged columns");
                 let seed = 0xD0 + u8::try_from(index).expect("few cases");

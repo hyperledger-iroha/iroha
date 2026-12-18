@@ -139,17 +139,76 @@ final class PetalStreamTests: XCTestCase {
 
     // MARK: - Stream
 
+    func testPlaybackUsesTheSystematicPassThenFreshCountersAtRecoveryRate() throws {
+        let automatic = try PetalStreamEncoder(payload: PetalTestSupport.payload(12_182, seed: 3), kind: 2).playback
+        let small = try PetalStreamEncoder(payload: [8], kind: 0).playback
+        XCTAssertEqual(automatic.openingFrames, 39)
+        XCTAssertEqual(PetalPlayback.openingFPS, 12)
+        XCTAssertEqual(PetalPlayback.recoveryFPS, 10)
+        XCTAssertEqual(automatic.seconds(at: 3), 15.0 / 60)
+        XCTAssertEqual(automatic.frame(at: 20.0 / 60), 3)
+        XCTAssertEqual(automatic.seconds(at: 4), 21.0 / 60)
+        XCTAssertEqual(automatic.seconds(at: 39), 204.0 / 60)
+        XCTAssertEqual(automatic.frame(at: 203.0 / 60), 38)
+        XCTAssertEqual(automatic.frame(at: 204.0 / 60), 39)
+        XCTAssertEqual(automatic.frame(at: 210.0 / 60), 39)
+        XCTAssertEqual(automatic.seconds(at: 40), 211.0 / 60)
+        XCTAssertEqual(automatic.seconds(at: 43), 229.0 / 60)
+        XCTAssertEqual(automatic.seconds(at: 247), 1504.0 / 60)
+        XCTAssertEqual(automatic.counter(at: 39, startFrame: 65_530), 33)
+        XCTAssertEqual(automatic.counter(at: 65_536), 0)
+        XCTAssertEqual(small.openingFrames, 1)
+        XCTAssertEqual(small.seconds(at: 1), 5.0 / 60)
+        XCTAssertEqual(small.seconds(at: 4), 24.0 / 60)
+        let group = try PetalStreamEncoder(payload: PetalTestSupport.payload(4_800, seed: 2), kind: 1).playback
+        XCTAssertEqual(group.openingFrames, 16)
+        XCTAssertEqual(group.seconds(at: 16), 84.0 / 60)
+        XCTAssertEqual(group.frame(at: 89.0 / 60), 16)
+        XCTAssertEqual(PetalPlayback.fixed(12).frame(at: 3), 36)
+        XCTAssertEqual(PetalPlayback.fixed(20).frame(at: 3), 60)
+        XCTAssertEqual(PetalPlayback.fixed(30).frame(at: 32.0 / 60), 16)
+        for plan in [automatic, small, group, PetalPlayback.fixed(30)] {
+            for index in 1...65_550 {
+                let boundary = plan.seconds(at: index)
+                XCTAssertEqual(plan.frame(at: boundary), index)
+                XCTAssertEqual(plan.frame(at: boundary.nextDown), index - 1)
+            }
+        }
+    }
+
+    func testWholeAtomEncodingMatchesBytewiseMasksAcrossPartialWords() throws {
+        for length in [1, 7, 8, 9, 15, 16, 17, 511, 512, 513, 1_031] {
+            let bytes = PetalTestSupport.payload(length, seed: 13)
+            let source = PetalFountain.splitPayload(bytes)
+            let encoder = try PetalStreamEncoder(payload: bytes, kind: 2)
+            let fields = encoder.laneData(frame: 0).fields
+            for id: UInt32 in [0, UInt32(source.count - 1), UInt32(source.count), 0x8000_0000, .max] {
+                let mask = PetalFountain.maskWords(sourceAtoms: source.count, crc: encoder.meta.crc, id: id)
+                var expected = [UInt8](repeating: 0, count: PetalLane.atomLength)
+                for (i, atom) in source.enumerated() where (mask[i / 32] >> (i % 32)) & 1 == 1 {
+                    for byte in atom.indices { expected[byte] ^= atom[byte] }
+                }
+                let actual = try PetalFountain.encodeAtom(source: source, crc: encoder.meta.crc, id: id)
+                XCTAssertEqual(actual, expected)
+                if id < 5 {
+                    let first = PetalLane.headerLength + Int(id) * PetalLane.atomLength
+                    XCTAssertEqual(Array(fields[0][first..<(first + PetalLane.atomLength)]), expected)
+                }
+            }
+        }
+    }
+
     func testAtomIDsAreContiguousAcrossFrames() {
         var expected: UInt32 = 0
         for frame in UInt16(0)...70 {
             XCTAssertEqual(PetalStream.firstAtomID(frame: frame), expected, "frame \(frame)")
             expected += UInt32(PetalStream.atomsInFrame(frame))
         }
-        XCTAssertEqual(PetalStream.atomsInFrame(0), 20)
-        XCTAssertEqual(PetalStream.atomsInFrame(1), 21)
+        XCTAssertEqual(PetalStream.atomsInFrame(0), 19)
+        XCTAssertEqual(PetalStream.atomsInFrame(1), 20)
         XCTAssertEqual(PetalStream.laneFirstID(.field(0), frame: 4), PetalStream.firstAtomID(frame: 4))
         XCTAssertEqual(PetalStream.laneFirstID(.field(3), frame: 5), PetalStream.firstAtomID(frame: 5) + 15)
-        XCTAssertEqual(PetalStream.laneFirstID(.d, frame: 5), PetalStream.firstAtomID(frame: 5) + 20)
+        XCTAssertEqual(PetalStream.laneFirstID(.d, frame: 5), PetalStream.firstAtomID(frame: 5) + 19)
         // the frame counter wraps on a beacon frame, so ids repeat cleanly
         XCTAssertTrue(PetalStream.isBeaconFrame(0))
         XCTAssertEqual(65_536 % Int(PetalStream.beaconInterval), 0)
@@ -169,12 +228,11 @@ final class PetalStreamTests: XCTestCase {
         XCTAssertNil(assembler.takeCompleted(), "a payload is delivered exactly once")
     }
 
-    func testAnySingleLaneIsEnoughGivenABeacon() throws {
+    func testAnySingleLaneCanSynchronizeAndComplete() throws {
         let data = PetalTestSupport.payload(400, seed: 22)
         let encoder = try PetalStreamEncoder(payload: data, kind: 1)
         for lane in PetalLane.decodeOrder {
             var assembler = PetalStreamAssembler()
-            try PetalTestSupport.feed(&assembler, encoder, frame: 0, lanes: [.d])
             for frame in UInt16(0)..<400 {
                 try PetalTestSupport.feed(&assembler, encoder, frame: frame, lanes: [lane])
                 if assembler.progress.complete { break }
@@ -187,9 +245,10 @@ final class PetalStreamTests: XCTestCase {
         let data = PetalTestSupport.payload(300, seed: 23)
         let encoder = try PetalStreamEncoder(payload: data, kind: 1)
         var assembler = PetalStreamAssembler()
-        // frames 1..3: no beacon among them until frame 4
+        // Lose the rotating sector until frame 4.
         for frame in UInt16(1)..<4 {
-            try PetalTestSupport.feed(&assembler, encoder, frame: frame, lanes: PetalLane.decodeOrder)
+            let lanes = PetalLane.decodeOrder.filter { $0 != .field(PetalStream.fieldBeaconSector(frame)) }
+            try PetalTestSupport.feed(&assembler, encoder, frame: frame, lanes: lanes)
         }
         XCTAssertNil(assembler.progress.meta)
         for frame in UInt16(4)..<UInt16(encoder.systematicFrames + 4) {
@@ -245,11 +304,7 @@ final class PetalStreamTests: XCTestCase {
             let budget = 40 + 8 * (UInt32(length) / 13 + 2) * 100 / (100 - lossPercent)
             while !assembler.progress.complete {
                 if rng.nextUInt32() % 100 >= lossPercent {
-                    // only lane D carries the beacon, so a receiver must read it at
-                    // least once; offer it on beacon frames whatever else is readable
-                    var readable = lanes
-                    if PetalStream.isBeaconFrame(frame) && !readable.contains(.d) { readable.append(.d) }
-                    try PetalTestSupport.feed(&assembler, encoder, frame: frame, lanes: readable)
+                    try PetalTestSupport.feed(&assembler, encoder, frame: frame, lanes: lanes)
                 }
                 frame = frame &+ 1
                 shown += 1
@@ -283,7 +338,7 @@ final class PetalStreamTests: XCTestCase {
         var assembler = PetalStreamAssembler()
         try PetalTestSupport.feed(&assembler, first, frame: 0, lanes: [.d])
         XCTAssertEqual(assembler.progress.meta, first.meta)
-        try PetalTestSupport.feed(&assembler, second, frame: 0, lanes: [.d])
+        try PetalTestSupport.feed(&assembler, second, frame: 0, lanes: [.d, .field(3), .d])
         XCTAssertEqual(assembler.progress.meta, first.meta)
         try PetalTestSupport.feed(&assembler, second, frame: 4, lanes: [.d])
         XCTAssertEqual(assembler.progress.meta, second.meta)
@@ -316,9 +371,10 @@ final class PetalStreamTests: XCTestCase {
         let data = PetalTestSupport.payload(700, seed: 6)
         let encoder = try PetalStreamEncoder(payload: data, kind: 1)
         var assembler = PetalStreamAssembler(limits: PetalAssemblerLimits(maximumPendingAtoms: 5))
-        // frames 1..3 without a beacon: 63 atoms, only the newest five are kept
+        // Without the rotating sector only the newest five of 48 atoms are kept.
         for frame in UInt16(1)..<4 {
-            try PetalTestSupport.feed(&assembler, encoder, frame: frame, lanes: PetalLane.decodeOrder)
+            let lanes = PetalLane.decodeOrder.filter { $0 != .field(PetalStream.fieldBeaconSector(frame)) }
+            try PetalTestSupport.feed(&assembler, encoder, frame: frame, lanes: lanes)
         }
         try PetalTestSupport.feed(&assembler, encoder, frame: 4, lanes: [.d])
         let progress = assembler.progress
@@ -327,12 +383,43 @@ final class PetalStreamTests: XCTestCase {
         XCTAssertEqual(progress.rank, 5)
     }
 
+    func testRepeatedCaptureBeforeBeaconPreservesDistinctAtoms() throws {
+        let data = PetalTestSupport.payload(160, seed: 41)
+        let encoder = try PetalStreamEncoder(payload: data, kind: 1)
+        var assembler = PetalStreamAssembler(limits: PetalAssemblerLimits(maximumPendingAtoms: 10))
+        try PetalTestSupport.feed(&assembler, encoder, frame: 0, lanes: [.field(0), .field(1), .field(1), .d])
+        XCTAssertEqual(assembler.progress.atomsReceived, 10)
+        XCTAssertEqual(assembler.takeCompleted()?.payload, Data(data))
+    }
+
+    func testPendingDeduplicationUsesTagIDAndBytesOnlyUntilBeacon() throws {
+        let encoder = try PetalStreamEncoder(payload: PetalTestSupport.payload(160, seed: 7), kind: 1)
+        var assembler = PetalStreamAssembler()
+        let tag = encoder.meta.tag
+        func packet(_ tag: UInt8, _ id: UInt32, _ byte: UInt8) -> PetalAtomPacket {
+            PetalAtomPacket(
+                header: PetalLaneHeader(tag: tag, frame: 0), firstID: id,
+                atoms: [[UInt8](repeating: byte, count: 16)]
+            )
+        }
+        let first = packet(tag, 0, 1)
+        for entry in [packet(tag ^ 1, 0, 1), first, first, packet(tag, 0, 2), packet(tag, 1, 1)] {
+            assembler.push(atoms: entry)
+        }
+        try PetalTestSupport.feed(&assembler, encoder, frame: 0, lanes: [.d])
+        XCTAssertEqual(assembler.progress.atomsReceived, 3)
+        XCTAssertEqual(assembler.progress.rank, 2)
+        assembler.push(atoms: first)
+        XCTAssertEqual(assembler.progress.atomsReceived, 4)
+    }
+
     func testAZeroPendingLimitBuffersNothing() throws {
         let encoder = try PetalStreamEncoder(payload: PetalTestSupport.payload(300, seed: 41), kind: 1)
         var assembler = PetalStreamAssembler(limits: PetalAssemblerLimits(maximumPendingAtoms: 0))
         // atoms before any beacon are dropped, not buffered
         for frame in UInt16(1)..<4 {
-            try PetalTestSupport.feed(&assembler, encoder, frame: frame, lanes: PetalLane.decodeOrder)
+            let lanes = PetalLane.decodeOrder.filter { $0 != .field(PetalStream.fieldBeaconSector(frame)) }
+            try PetalTestSupport.feed(&assembler, encoder, frame: frame, lanes: lanes)
         }
         try PetalTestSupport.feed(&assembler, encoder, frame: 4, lanes: [.d])
         XCTAssertEqual(assembler.progress.rank, 0)
@@ -411,6 +498,36 @@ final class PetalStreamTests: XCTestCase {
         }
     }
 
+    func testRotatingFieldBeaconChecksHeaderSectorMetadataAndPadding() throws {
+        let encoder = try PetalStreamEncoder(payload: PetalTestSupport.payload(1_024, seed: 9), kind: 3)
+        let sectors = [3, 2, 1, 0, 2, 3, 0, 1, 1, 0, 3, 2, 0, 1, 2, 3]
+        for (index, sector) in sectors.enumerated() {
+            let frame = UInt16(index)
+            XCTAssertEqual(PetalStream.fieldBeaconSector(frame), sector)
+            let fields = encoder.laneData(frame: frame).fields
+            var nextID = PetalStream.firstAtomID(frame: frame)
+            for (i, field) in fields.enumerated() {
+                let packet = try XCTUnwrap(PetalStream.parseAtomLane(.field(i), data: field))
+                XCTAssertEqual(packet.firstID, nextID)
+                XCTAssertEqual(packet.beacon?.meta, i == sector ? encoder.meta : nil)
+                XCTAssertEqual(packet.atoms.count, i == sector ? 4 : 5)
+                nextID += UInt32(packet.atoms.count)
+            }
+            XCTAssertEqual(nextID, PetalStream.laneFirstID(.d, frame: frame))
+        }
+        let data = encoder.laneData(frame: 0)
+        let field = data.fields[3]
+        let body = field.count - PetalLane.atomLength
+        for index in [0, 1] + Array(body..<field.count) {
+            var damaged = field
+            damaged[index] ^= 1
+            XCTAssertNil(PetalStream.parseAtomLane(.field(3), data: damaged))
+        }
+        var transplanted = field
+        transplanted.replaceSubrange(body..., with: data.d.suffix(PetalLane.atomLength))
+        XCTAssertNil(PetalStream.parseAtomLane(.field(3), data: transplanted))
+    }
+
     func testBeaconRoundtripThroughLaneD() throws {
         let encoder = try PetalStreamEncoder(payload: PetalTestSupport.payload(77, seed: 9), kind: 3)
         let d = encoder.laneData(frame: 512).d
@@ -420,12 +537,16 @@ final class PetalStreamTests: XCTestCase {
         XCTAssertEqual(beacon.meta, encoder.meta)
         XCTAssertEqual(beacon.header.frame, 512)
         XCTAssertNil(PetalStream.parseDLane(Array(d[..<11])))
-        // the retired formats 1 (katakana tiles), 2 (unturned petals) and 3 (no bands) are refused
-        XCTAssertEqual(d[3], 0x50)
-        for retired: UInt8 in [0x10, 0x20, 0x30] {
+        XCTAssertEqual(d[3], 0x60)
+        for retired: UInt8 in [0x10, 0x20, 0x30, 0x40, 0x50] {
             var bad = d
             bad[3] = retired
             XCTAssertNil(PetalStream.parseDLane(bad), "version \(retired)")
+        }
+        for index in d.indices where index != 2 {
+            var bad = d
+            bad[index] ^= 1
+            XCTAssertNil(PetalStream.parseDLane(bad), "noncanonical beacon byte \(index)")
         }
         var empty = d
         empty[5] = 0

@@ -6,7 +6,7 @@
 
 use super::{
     admitted::admit,
-    block::TransactionTouches,
+    block::TransactionChanges,
     touches::{PreparedTouch, SortedTouches},
     *,
 };
@@ -15,7 +15,7 @@ use concread::bptree::{
 };
 use iroha_allocation::AllocationBudget;
 
-// Keep this as the LAST Transaction field, after both checkpoints and touches.
+// Inside the last Transaction field, this guard follows the owned touches.
 // Transaction::drop records whether unwinding began before field cleanup. The
 // original checkpoints can still roll back a failed ordinary child. A new cleanup
 // panic poisons the parent; an already armed edit/apply failure stays sticky.
@@ -105,13 +105,15 @@ where
         Ok(Transaction {
             blocks: Some(blocks),
             revert: Some(revert),
-            touched: TransactionTouches::Admitted(SortedTouches::new()),
             parent_dirty: &mut self.dirty,
             parent_applied_transactions: &mut self.applied_transactions,
             dirty,
             failed: false,
             allocation: Some(allocation),
-            parent_failure: Some(ParentFailure::new(&mut self.failed)),
+            changes: TransactionChanges::Admitted(
+                SortedTouches::new(),
+                ParentFailure::new(&mut self.failed),
+            ),
         })
     }
 }
@@ -163,11 +165,7 @@ where
             "admitted transaction edit unwound; abandon the parent block"
         );
         assert!(
-            !self
-                .parent_failure
-                .as_ref()
-                .expect("original admitted parent")
-                .is_failed(),
+            !self.changes.parent_failed(),
             "admitted parent block is unusable"
         );
         self.blocks
@@ -182,18 +180,12 @@ where
 
     pub(super) fn arm(&mut self) {
         self.failed = true;
-        self.parent_failure
-            .as_mut()
-            .expect("original admitted parent")
-            .arm();
+        self.changes.admitted_parent_mut().arm();
     }
 
     pub(super) fn resolve(&mut self) {
         self.failed = false;
-        self.parent_failure
-            .as_mut()
-            .expect("original admitted parent")
-            .resolve();
+        self.changes.admitted_parent_mut().resolve();
     }
 
     /// Insert through both original checkpoints and retain one ordered touch.
@@ -216,7 +208,7 @@ where
         let mut prepared = None;
         let current = self.blocks.as_mut().expect("original current checkpoint");
         let undo = self.revert.as_mut().expect("original undo checkpoint");
-        let touches = self.touched.admitted_mut();
+        let touches = self.changes.admitted_mut();
         let prepared_slot = &mut prepared;
         let result = current
             .try_insert_with_undo_admitted(undo, key, value, move |pair, key| {
@@ -262,7 +254,7 @@ where
         let mut prepared = None;
         let current = self.blocks.as_mut().expect("original current checkpoint");
         let undo = self.revert.as_mut().expect("original undo checkpoint");
-        let touches = self.touched.admitted_mut();
+        let touches = self.changes.admitted_mut();
         let prepared_slot = &mut prepared;
         let result = current
             .try_remove_with_undo_admitted(undo, key, move |pair, key| {
@@ -335,7 +327,7 @@ where
     ) -> impl DoubleEndedIterator<Item = TouchedEntry<'_, K, V>> + ExactSizeIterator {
         self.assert_admitted_operable();
         let current = self.blocks.as_ref().expect("original current checkpoint");
-        self.touched.admitted().iter().map(move |key| TouchedEntry {
+        self.changes.admitted().iter().map(move |key| TouchedEntry {
             key,
             before: current.get_before(key),
             after: current.get(key),
@@ -369,8 +361,8 @@ where
         self.assert_admitted_operable();
         self.arm();
         drop(core::mem::replace(
-            &mut self.touched,
-            TransactionTouches::Admitted(SortedTouches::new()),
+            self.changes.admitted_mut(),
+            SortedTouches::new(),
         ));
         let current_retirement = self
             .blocks

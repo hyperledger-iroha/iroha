@@ -7,13 +7,13 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 /// <summary>Shared helpers of the Petal Stream tests.</summary>
 internal static class PetalTestSupport
 {
-    private static readonly Lazy<JsonDocument> StreamFixture = new(() => Load("petal_stream_v5.json"));
-    private static readonly Lazy<JsonDocument> CaptureFixture = new(() => Load("petal_captures_v5.json"));
+    private static readonly Lazy<JsonDocument> StreamFixture = new(() => Load("petal_stream_v6.json"));
+    private static readonly Lazy<JsonDocument> CaptureFixture = new(() => Load("petal_captures_v6.json"));
 
-    /// <summary><c>fixtures/petal/petal_stream_v5.json</c>.</summary>
+    /// <summary><c>fixtures/petal/petal_stream_v6.json</c>.</summary>
     public static JsonElement Stream => StreamFixture.Value.RootElement;
 
-    /// <summary><c>fixtures/petal/petal_captures_v5.json</c>.</summary>
+    /// <summary><c>fixtures/petal/petal_captures_v6.json</c>.</summary>
     public static JsonElement Captures => CaptureFixture.Value.RootElement;
 
     /// <summary>Deterministic payload from xorshift32, as the Rust tests build it.</summary>

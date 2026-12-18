@@ -9,15 +9,15 @@ import java.nio.ByteBuffer
  *
  * Dependency-free: the SDK does not ship CameraX, so apps call this from
  * whichever camera API they use. Petal decoding is rotation and mirror
- * invariant, so pass `rotationDegrees = 0` (the default) unless an upright
- * image is needed for something else; rotating costs a second copy.
+ * invariant. For live scanning use [PetalScanSession.pushPlane] to reuse
+ * one pixel buffer. Use this adapter to make an independent image, for
+ * example when it must outlive the camera callback. Rotation costs a second copy.
  *
  * Camera setup (`specs/petal_stream.md` §8):
  * - Resolution: request about 1280×720 analysis frames wherever the device
  *   sustains at least 5 decoded frames per second, and fall back to 640×480
- *   only when it cannot. At 720p (about 7.5 px per petal) every lane reads; a
- *   sharp 480p preview (about 4.7 px) reads every lane too, but blur and hand
- *   shake cost it the petal field first and lane `D` last.
+ *   only when it cannot. At 720p (about 7.5 px per petal) the camera can
+ *   tolerate more blur and hand shake than at 480p (about 4.7 px per petal).
  * - Exposure: automatic exposure over-exposes a mostly black screen. Set the
  *   exposure compensation to about −1 EV (about −2 EV on old cameras) where the
  *   camera API offers it, or lock exposure once the code is seen. The decoder
@@ -25,15 +25,20 @@ import java.nio.ByteBuffer
  *   corner blossoms and re-reads a shadowed sector against its neighbours), but
  *   it should not be asked to.
  *
- * CameraX `ImageAnalysis` (YUV_420_888, requested at about 1280×720, see the
- * camera setup above):
+ * Use a single background analyzer and keep only the latest capture so a
+ * slow decoder can skip stale frames. Keep the camera buffer valid through
+ * the synchronous scan. For CameraX with YUV_420_888 use
  * ```kotlin
  * val session = PetalScanSession()
+ * val imageAnalysis = ImageAnalysis.Builder()
+ *     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+ *     .build()
  * imageAnalysis.setAnalyzer(executor) { proxy ->
  *     try {
  *         val y = proxy.planes[0]
- *         val luma = PetalLumaAdapter.fromYPlane(y.buffer, y.rowStride, y.pixelStride, proxy.width, proxy.height)
- *         val outcome = session.push(luma, SystemClock.elapsedRealtime())
+ *         val outcome = session.pushPlane(
+ *             y.buffer, proxy.width, proxy.height, y.rowStride, y.pixelStride, SystemClock.elapsedRealtime(),
+ *         )
  *         outcome.completed?.let { done -> deliver(done.payload) }
  *     } finally {
  *         proxy.close()
@@ -45,17 +50,19 @@ import java.nio.ByteBuffer
  * format, whose first `width * height` bytes are the Y plane:
  * ```kotlin
  * val size = camera.parameters.previewSize
- * val luma = PetalLumaAdapter.fromNv21(data, size.width, size.height)
- * val outcome = session.push(luma, SystemClock.elapsedRealtime())
- * camera.addCallbackBuffer(data)
+ * try {
+ *     val outcome = session.pushPlane(
+ *         ByteBuffer.wrap(data), size.width, size.height, size.width, 1, SystemClock.elapsedRealtime(),
+ *     )
+ *     outcome.completed?.let { done -> deliver(done.payload) }
+ * } finally {
+ *     camera.addCallbackBuffer(data)
+ * }
  * ```
  *
- * Camera2 `ImageReader` images in `YUV_420_888` go through [fromImage].
- * Decode on a background thread. The reference decoder needs about 5 ms for a
- * full search of a 1280×720 frame and under 1 ms to track it, and its turn
- * reader 2 to 7 ms for the first capture of each shown frame whose field lanes
- * decode; measure the target device and fall back to 640×480 only when it
- * decodes fewer than 5 frames per second at 720p.
+ * For Camera2 use `ImageReader.acquireLatestImage()` with room for at least
+ * two outstanding images. Pass plane 0 of a YUV_420_888 image as above and
+ * close the image in `finally`.
  *
  * Push every analysed frame into the same [PetalScanSession]: after a frame
  * decodes, the session tracks the code from its pose (about a tenth of the

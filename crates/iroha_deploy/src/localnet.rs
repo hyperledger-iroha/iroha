@@ -123,6 +123,8 @@ pub enum LocalnetPerfProfile {
     Throughput10kNpos,
     /// Permissioned transfer benchmark with 2,048 input slots per 100 ms block.
     Transfer20k,
+    /// Permissioned transfer benchmark with 20,000 input slots per one-second block.
+    Transfer20kOneSecond,
 }
 
 impl LocalnetPerfProfile {
@@ -132,13 +134,25 @@ impl LocalnetPerfProfile {
                 BlockParameters::LOG_BENCHMARK_INPUTS
             }
             Self::Transfer20k => BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+            Self::Transfer20kOneSecond => BlockParameters::TRANSFER_ONE_SECOND_INPUTS,
         }
+    }
+
+    fn cadence_ms(self) -> u64 {
+        match self {
+            Self::Transfer20kOneSecond => BlockParameters::TRANSFER_ONE_SECOND_CADENCE_MS,
+            _ => BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS,
+        }
+    }
+
+    fn is_transfer(self) -> bool {
+        matches!(self, Self::Transfer20k | Self::Transfer20kOneSecond)
     }
 
     /// Consensus mode required by this throughput preset.
     pub fn consensus_mode(self) -> SumeragiConsensusMode {
         match self {
-            Self::Throughput10kPermissioned | Self::Transfer20k => {
+            Self::Throughput10kPermissioned | Self::Transfer20k | Self::Transfer20kOneSecond => {
                 SumeragiConsensusMode::Permissioned
             }
             Self::Throughput10kNpos => SumeragiConsensusMode::Npos,
@@ -535,11 +549,8 @@ impl<'a> Request<'a> {
             bind_host,
             public_host,
             block_cadence_ms: opts.block_cadence_ms.unwrap_or_else(|| {
-                if opts.perf_profile.is_some() {
-                    BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
-                } else {
-                    DEFAULT_BLOCK_CADENCE_MS
-                }
+                opts.perf_profile
+                    .map_or(DEFAULT_BLOCK_CADENCE_MS, LocalnetPerfProfile::cadence_ms)
             }),
             mode,
         })

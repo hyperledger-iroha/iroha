@@ -9,6 +9,7 @@ pub use super::epoch_election::{BoundaryCaptureError, PqElectionV1};
 pub mod ceremony;
 mod handoff;
 mod inbox;
+pub mod live;
 pub use handoff::{HandoffError, PulseProposalV1};
 mod staging;
 pub(crate) use staging::BeaconStaging;

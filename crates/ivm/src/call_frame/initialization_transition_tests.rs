@@ -74,6 +74,7 @@ fn absolute_cell_masks_match_native_shifted_region_bitmaps_and_partial_writes() 
 #[test]
 fn successful_memory_stores_initialize_exact_bytes_and_failed_stores_leave_no_mask_or_log() {
     let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+    memory.attach_access_logs();
     memory
         .call_frames
         .enter_root(TOP, &callable(128, 2), tables(ARG, RESULT, 2), TOP)
@@ -136,9 +137,28 @@ fn successful_memory_stores_initialize_exact_bytes_and_failed_stores_leave_no_ma
 }
 
 #[test]
+fn unobserved_funded_store_initializes_the_result_without_reserving_an_access_row() {
+    let budget = AllocationBudget::new(64 * 1024 * 1024);
+    let mut memory = Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap();
+    memory
+        .call_frames
+        .enter_root(TOP, &callable(128, 1), tables(ARG, RESULT, 1), TOP)
+        .unwrap();
+    let reserved = budget.reserved_bytes();
+    budget.set_limit_bytes(reserved);
+    memory.store_u64(RESULT, 7).unwrap();
+    assert_eq!(top_mask(&memory.call_frames, RESULT & !15), 0xff00);
+    assert_eq!(memory.active_call_result(0).unwrap(), (RESULT, 7));
+    assert!(memory.try_read_log_snapshot().unwrap().is_empty());
+    assert!(memory.try_write_log_snapshot().unwrap().is_empty());
+    assert_eq!(budget.reserved_bytes(), reserved);
+}
+
+#[test]
 fn write_tracking_allocation_refusal_precedes_memory_and_initialization_mutation() {
     let budget = AllocationBudget::new(128 * 1024 * 1024);
     let mut memory = Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap();
+    memory.attach_access_logs();
     memory
         .call_frames
         .enter_root(TOP, &callable(128, 1), tables(ARG, RESULT, 1), TOP)

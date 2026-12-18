@@ -13,7 +13,7 @@ elimination; lost frames cost nothing but time.
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 from .lanes import ATOM_LEN
 
@@ -100,15 +100,82 @@ def _mask_int(words: Sequence[int]) -> int:
     return value
 
 
+_ATOM_BITS = 8 * ATOM_LEN
+_ATOM_MASK = (1 << _ATOM_BITS) - 1
+_WORD_BYTES = 32 * ATOM_LEN
+# A mask byte selects eight adjacent atoms. Expand each bit to a whole
+# atom of ones, so a single AND selects eight 128-bit values at once.
+_SELECT = tuple(
+    sum(_ATOM_MASK << (bit * _ATOM_BITS) for bit in range(8) if byte & (1 << bit))
+    for byte in range(256)
+)
+
+
+def _pack_word(data: bytes) -> Tuple[int, ...]:
+    """Pack up to 32 atoms into four groups, padding a partial final word with zeros."""
+    group = 8 * ATOM_LEN
+    return tuple(
+        int.from_bytes(data[i : i + group], "little") for i in range(0, _WORD_BYTES, group)
+    )
+
+
+def _repair(words: Sequence[int], blocks: Iterable[Tuple[int, ...]]) -> bytes:
+    """XOR the selected sources in eight parallel slots, then fold the slots."""
+    result = 0
+    # Both inputs have one item per 32 source atoms, including a partial tail.
+    for word, (a, b, c, d) in zip(words, blocks):
+        result ^= (
+            (a & _SELECT[word & 255])
+            ^ (b & _SELECT[(word >> 8) & 255])
+            ^ (c & _SELECT[(word >> 16) & 255])
+            ^ (d & _SELECT[word >> 24])
+        )
+    result ^= result >> (4 * _ATOM_BITS)
+    result ^= result >> (2 * _ATOM_BITS)
+    result ^= result >> _ATOM_BITS
+    return (result & _ATOM_MASK).to_bytes(ATOM_LEN, "little")
+
+
+class _PackedSource:
+    """One packed copy per stream. Every integer holds at most eight atoms."""
+
+    __slots__ = ("_blocks", "_k")
+
+    def __init__(self, payload: bytes) -> None:
+        self._k = (len(payload) + ATOM_LEN - 1) // ATOM_LEN
+        self._blocks = tuple(
+            _pack_word(payload[i : i + _WORD_BYTES]) for i in range(0, len(payload), _WORD_BYTES)
+        )
+
+    def __len__(self) -> int:
+        return self._k
+
+    def encode_atom(self, crc: int, atom_id: int) -> bytes:
+        """Extract a systematic atom directly or select a repair combination."""
+        if 0 <= atom_id < self._k:
+            group = self._blocks[atom_id // 32][(atom_id // 8) % 4]
+            value = (group >> ((atom_id % 8) * _ATOM_BITS)) & _ATOM_MASK
+            return value.to_bytes(ATOM_LEN, "little")
+        return _repair(mask_words(self._k, crc, atom_id), self._blocks)
+
+
 def encode_atom(source: Sequence[bytes], crc: int, atom_id: int) -> bytes:
-    """Encode atom ``atom_id`` from the source atoms."""
-    bits = _mask_int(mask_words(len(source), crc, atom_id))
-    out = 0
-    while bits:
-        low = bits & -bits
-        out ^= int.from_bytes(source[low.bit_length() - 1], "big")
-        bits ^= low
-    return out.to_bytes(ATOM_LEN, "big")
+    """Encode one atom from a sequence of 16-byte sources.
+
+    A one-off call packs only one mask word at a time. For repeated use,
+    :class:`~iroha_petal.stream.StreamEncoder` packs the payload once.
+    """
+    k = len(source)
+    if 0 <= atom_id < k:
+        atom = source[atom_id]
+        if len(atom) != ATOM_LEN:
+            raise ValueError("a fountain atom is 16 bytes")
+        return bytes(atom)
+    # A short atom would shift every following selection in its packed word.
+    if any(len(atom) != ATOM_LEN for atom in source):
+        raise ValueError("a fountain atom is 16 bytes")
+    blocks = (_pack_word(b"".join(source[i : i + 32])) for i in range(0, k, 32))
+    return _repair(mask_words(k, crc, atom_id), blocks)
 
 
 class FountainDecoder:

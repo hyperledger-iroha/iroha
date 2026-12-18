@@ -169,8 +169,8 @@ def continuation (c : Material) (s : CarrierState) : Bool :=
 def withLocks (s : CarrierState) (rows : List (Resource × Lock)) : CarrierState :=
   {s with
     staged := rows
-    lockedHeads := rows.filterMap (fun (k,_) => match k with
-      | .poolHead key _ _ => some key
+    registeredPools := rows.filterMap (fun (k,_) => match k with
+      | .output key _ => some key
       | _ => none)}
 
 def removeLocks (s : CarrierState) (ks : List Resource) : CarrierState :=
