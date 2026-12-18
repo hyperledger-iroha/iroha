@@ -351,7 +351,7 @@ fn funded_slash_amount_matches_shared_arithmetic_and_deduplicates_without_new_gr
     let (peer, validator, amount) = source();
     let pool = AllocationBudget::new(1 << 20);
     for bps in [0, 1, 3_333, 10_000, u16::MAX] {
-        let actual = slash_amount(&amount, bps, &pool).unwrap();
+        let actual = slash_amount(QuantityAccumulator::from_quantity(&amount), bps, &pool).unwrap();
         let expected = crate::smartcontracts::isi::staking::max_slash_amount(&amount, bps).unwrap();
         assert_eq!(actual.get(), &expected);
     }

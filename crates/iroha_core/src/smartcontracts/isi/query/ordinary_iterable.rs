@@ -1643,13 +1643,15 @@ mod tests {
         let (state, query, expected, scope_original) = escrow_scope_fixture(1, 0);
         let params = one_scope_query_params();
         let budget = super::super::QueryExecutionBudget::from_weighted_limit(256 * 1024, 1, 1);
-        // A complete scope includes retained nested records, not merely its index row.
+        // A complete scope includes retained nested records, not merely its index row:
+        // 512 bytes hold the index row but not the scope with its record.
+        assert!(scope_original.len() < 512);
         assert!(matches!(
             asset_escrow_scope::collect(
                 &query,
                 &params,
                 OrdinaryCursorMode::Ephemeral,
-                escrow_scope_test_limits(1_024, budget),
+                escrow_scope_test_limits(512, budget),
                 &state.view()
             ),
             Err(QueryAttemptError::Rejected(Error::CapacityLimit))
@@ -1909,8 +1911,8 @@ mod tests {
                 uid: [7; 32],
             },
         );
-        // Ten members are the most that one 1 KiB source row admits.
-        for members in [1, 10] {
+        // Fourteen members are the most that one 1 KiB source row admits.
+        for members in [1, 14] {
             asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(members));
             let member = get(&tx, &query);
             assert!(member.binding.is_some() && member.policy.is_some());
@@ -1924,7 +1926,7 @@ mod tests {
                 "a populated context exceeds one name-ID source item"
             );
         }
-        asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(11));
+        asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(15));
         assert!(
             matches!(
                 asset_fi_context::collect(
@@ -1948,8 +1950,9 @@ mod tests {
                     page_geometry_test_limits(1, source_bytes),
                     &tx
                 ),
-                Err(QueryAttemptError::Deferred(_))
+                Err(QueryAttemptError::Rejected(Error::CapacityLimit))
             ),
+            // A one-member snapshot is larger than a one-item row: no retry can fit it.
             "the FI row never exceeds the page that the policy reserves"
         );
         tx.world.smart_contract_state.remove(policy_key);
@@ -2216,8 +2219,9 @@ mod tests {
         assert!(rows.next().is_none(), "exact lookup has no continuation");
         let source_bytes = super::super::ORDINARY_NAME_ID_SOURCE_BYTES;
         assert!(
-            norito::encode_canonical(&original).unwrap().len() > source_bytes as usize,
-            "a receipt frame exceeds one name-ID source item"
+            norito::encode_canonical(&original).unwrap().len() as u64
+                <= composite_row_bytes(limits).unwrap(),
+            "a receipt frame fits the composite row the policy reserves"
         );
         assert_eq!(
             composite_row_bytes(limits).unwrap(),

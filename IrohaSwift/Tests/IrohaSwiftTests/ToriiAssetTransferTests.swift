@@ -962,6 +962,29 @@ final class ToriiAssetTransferTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testRejectedTimeSampleDoesNotUpdateCreationTimeFromDateHeader() async throws {
+        let now: UInt64 = 1_700_000_000_000
+        let client = makeClient(baseURL: URL(string: "https://clock-rejected.example")!, now: now)
+        AssetTransferStubURLProtocol.handler = { request in
+            let headers = [
+                "Content-Type": "application/json",
+                "Date": "Tue, 14 Nov 2023 22:13:10 GMT",
+            ]
+            return (
+                HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: headers)!,
+                Data("{}".utf8)
+            )
+        }
+        do {
+            _ = try await client.getTimeNow()
+            XCTFail("A clock endpoint failure cannot establish a timestamp")
+        } catch ToriiClientError.api(let error) {
+            XCTAssertEqual(error.status, 503)
+        }
+        XCTAssertEqual(client.recommendedCreationTimeMs(safetyMarginMs: 0), now)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testTimeNowBodyCorrectsLargeClockSkewForTransferValidation() async throws {
         let cases: [(local: UInt64, server: UInt64, host: String)] = [
             (1_900_000_000_000, 1_700_000_000_000, "clock-ahead.example"),
@@ -1179,6 +1202,57 @@ final class ToriiAssetTransferTests: XCTestCase {
                     return XCTFail("unexpected cause \(error.cause)")
                 }
                 XCTAssertEqual(apiError.status, code)
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testPrecancelledDetachedSubmissionDoesNotDispatchOrReportUncertainDelivery() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        AssetTransferStubURLProtocol.handler = { _ in
+            XCTFail("A pre-cancelled transfer must not dispatch")
+            throw URLError(.unsupportedURL)
+        }
+        let submission = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = try await fixture.client.submitFinalizedDetachedAssetTransfer(evidence)
+        }
+        do {
+            try await submission.value
+            XCTFail("A cancelled submission cannot succeed")
+        } catch is CancellationError {}
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testDetachedPostPreservesEvidenceForMisroutedOrContradictoryResponses() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        let body = try JSONSerialization.data(withJSONObject: submittedResponseObject(evidence: evidence))
+        for (code, misrouted) in [(200, true), (400, true), (200, false)] {
+            AssetTransferStubURLProtocol.handler = { request in
+                XCTAssertEqual(request.url?.path, "/v1/assets/transfer")
+                var headers = ["Content-Type": "application/json"]
+                if !misrouted { headers["X-Iroha-Reject-Code"] = "rejected" }
+                let url = misrouted ? URL(string: "https://other.example/v1/assets/transfer")! : request.url!
+                return (
+                    HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!,
+                    body
+                )
+            }
+            do {
+                _ = try await fixture.client.submitFinalizedDetachedAssetTransfer(evidence)
+                XCTFail("A contradictory reply cannot confirm submission")
+            } catch let error as ToriiDetachedAssetTransferSubmissionUncertainError {
+                XCTAssertEqual(error.evidence, evidence)
+                guard case .invalidPayload(let reason) = error.cause else {
+                    return XCTFail("Unexpected cause \(error.cause)")
+                }
+                XCTAssertTrue(reason.contains(misrouted ? "response URL" : "rejection header"))
             }
         }
     }
@@ -1799,6 +1873,94 @@ final class ToriiAssetTransferTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testRecoveryRequiresClockConfidenceInsideCreationWindowBeforePosting() async throws {
+        let fixture = try await makeDraftFixture(transactionTtlMs: ToriiAssetTransferRequest.maximumTransactionTtlMs)
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        let created = evidence.submittedRequest.creationTimeMs
+        let earliest = created - ToriiAssetTransferRequest.maximumFutureSkewMs
+        let latest = created + ToriiAssetTransferRequest.maximumCreationAgeMs
+        // The clock fixture reports one millisecond of uncertainty in either direction.
+        for (now, expectedPosts) in [(earliest, 0), (earliest + 1, 1), (latest - 1, 1), (latest, 0)] {
+            var statusCalls = 0
+            var postCalls = 0
+            AssetTransferStubURLProtocol.handler = { request in
+                switch request.url?.path {
+                case "/v1/pipeline/transactions/status":
+                    statusCalls += 1
+                    if statusCalls == 1 {
+                        return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
+                    }
+                    return (
+                        HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                        headerFields: ["Content-Type": "application/json"])!,
+                        try JSONSerialization.data(withJSONObject: self.pipelineStatusObject(hash: evidence.transactionHashHex))
+                    )
+                case "/v1/time/now":
+                    return try self.timeNowResponse(request: request, now: now)
+                case "/v1/assets/transfer":
+                    postCalls += 1
+                    return (
+                        HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                        headerFields: ["Content-Type": "application/json"])!,
+                        try JSONSerialization.data(withJSONObject: self.submittedResponseObject(evidence: evidence))
+                    )
+                default:
+                    throw URLError(.unsupportedURL)
+                }
+            }
+            let status = try await fixture.client.recoverDetachedAssetTransferSubmission(
+                evidence, pollOptions: .init(pollInterval: 0, timeout: 1, maxAttempts: 1)
+            )
+            XCTAssertTrue(status.isApplied)
+            XCTAssertEqual(statusCalls, 2)
+            XCTAssertEqual(postCalls, expectedPosts, "clock midpoint \(now)")
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testRecoveryRejectsMisroutedOrContradictoryClockBeforeReplay() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        for defect in ["response URL", "rejection header", "Content-Type", "byte limit"] {
+            var paths = [String]()
+            AssetTransferStubURLProtocol.handler = { request in
+                paths.append(request.url!.path)
+                switch request.url?.path {
+                case "/v1/pipeline/transactions/status":
+                    return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
+                case "/v1/time/now":
+                    let (_, data) = try self.timeNowResponse(request: request, now: evidence.submittedRequest.creationTimeMs)
+                    var body = try XCTUnwrap(data)
+                    var headers = ["Content-Type": "application/json"]
+                    var url = request.url!
+                    switch defect {
+                    case "response URL": url = URL(string: "https://other.example/v1/time/now")!
+                    case "rejection header": headers["X-Iroha-Reject-Code"] = ""
+                    case "Content-Type": headers["Content-Type"] = "text/plain"
+                    default: body.append(Data(repeating: 0x20, count: 64 * 1_024))
+                    }
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, body)
+                default:
+                    throw URLError(.unsupportedURL)
+                }
+            }
+            do {
+                _ = try await fixture.client.recoverDetachedAssetTransferSubmission(
+                    evidence, pollOptions: .init(pollInterval: 0, timeout: 1, maxAttempts: 1)
+                )
+                XCTFail("An inconsistent clock must stop recovery")
+            } catch ToriiClientError.invalidPayload(let reason) {
+                XCTAssertTrue(reason.contains(defect))
+            }
+            XCTAssertEqual(paths, ["/v1/pipeline/transactions/status", "/v1/time/now"])
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testRecoveryRejectsAmbiguousAndPartialClockBeforeExpiryOrReplay() async throws {
         let fixture = try await makeDraftFixture()
         let evidence = try fixture.client.finalizeDetachedAssetTransfer(
@@ -2091,7 +2253,8 @@ final class ToriiAssetTransferTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     private func makeDraftFixture(
         now: UInt64 = 1_700_000_000_000,
-        amount: String = "1.25"
+        amount: String = "1.25",
+        transactionTtlMs: UInt64 = 120_000
     ) async throws -> (
         client: ToriiClient,
         draft: ToriiAssetTransferDraft,
@@ -2101,7 +2264,8 @@ final class ToriiAssetTransferTests: XCTestCase {
             amount: amount,
             memo: nil,
             feePayment: .authority(chargeLimits: [], gasLimit: nil),
-            creationTimeMs: now
+            creationTimeMs: now,
+            transactionTtlMs: transactionTtlMs
         )
         let transactionPayload = try CanonicalUnsignedTransactionTestSupport.assetPayload(
             request: request,

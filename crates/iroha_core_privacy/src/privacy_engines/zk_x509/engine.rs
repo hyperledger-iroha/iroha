@@ -104,12 +104,13 @@ const SHA_DISCLOSURE_SHAPE_COUNT_V1: usize = 5;
 // strict-DER signature-scalar parse joined to each P-256 binding sink, which
 // a7d5eaa2 lacked; it also reaches this pin only through field 9. So are the
 // digests of every other verifier-derived fixed table in fields 29 to 35,
-// which 82e3b93f lacked; 82e3b93f is exactly this manifest's first 29 fields.
+// which 82e3b93f lacked. CRL entry counts and sibling order change field 9 of e8688e55.
+// Field 14 now names the actual 36 MAIN key openings in the CA descriptor.
 // Fixed-width account commitments change only field 33 of 694620f9. The
 // Projection rows bind both the statement digest and the encoded wallet.
 const ZK_X509_COMPILED_PROFILE_DIGEST_V1: Option<[u8; 32]> = Some([
-    0xe8, 0x68, 0x8e, 0x55, 0xba, 0x38, 0xb8, 0xd2, 0xf5, 0xf4, 0x2f, 0x53, 0xea, 0xfc, 0x5d, 0xb0,
-    0xad, 0xd1, 0x65, 0xfe, 0x8d, 0x35, 0x94, 0xd1, 0x10, 0x0a, 0x26, 0xc2, 0x55, 0x0d, 0xb2, 0x25,
+    0xbc, 0xec, 0x5f, 0x69, 0x23, 0x0c, 0x04, 0x30, 0x33, 0x76, 0x29, 0xe4, 0x93, 0x44, 0x58, 0x53,
+    0x6d, 0x39, 0xac, 0x37, 0x02, 0x2d, 0xec, 0x2c, 0x3e, 0xb6, 0xd1, 0x03, 0x4c, 0x5a, 0x23, 0xfc,
 ]);
 /// Exact algebraic-schedule-bearing profile required by MAIN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -695,13 +696,62 @@ mod tests {
     /// Every profile up to and including 82e3b93f had exactly the first 29
     /// fields; the verifier-fixed table digests came after it.
     const PRE_BINDING_FIELD_COUNT_V1: usize = 29;
-    /// The current manifest's first 29 fields, the frame of every historical
-    /// rejection fixture.
-    fn pre_binding_fields_v1(fields: &[&[u8]]) -> Vec<Vec<u8>> {
-        fields[..PRE_BINDING_FIELD_COUNT_V1]
+    /// Reconstruct the rejection fixture preceding DER sibling binding.
+    fn pre_sibling_order_fields_v1(fields: &[&[u8]]) -> Vec<Vec<u8>> {
+        let mut previous = fields
             .iter()
             .map(|field| field.to_vec())
-            .collect()
+            .collect::<Vec<_>>();
+        let ordinal = "domain93-crl-entry-multiplicity-equals-census-omit-empty-list-domain95-child-start-content-end-contiguous-sibling-order-";
+        let profile = core::str::from_utf8(fields[9]).unwrap();
+        assert_eq!(profile.matches(ordinal).count(), 1);
+        previous[9] = profile.replace(ordinal, "").into_bytes();
+        previous[14] =
+            hex::decode("1dab24a7dd4c6061bb38e15865dfdf5be701671697a7ba669455c778ddc14605")
+                .unwrap();
+        previous
+    }
+
+    /// Exact first 29 fields of the pre-binding rejection fixtures.
+    fn pre_binding_fields_v1(fields: &[&[u8]]) -> Vec<Vec<u8>> {
+        let mut previous = pre_sibling_order_fields_v1(fields);
+        previous.truncate(PRE_BINDING_FIELD_COUNT_V1);
+        previous
+    }
+
+    #[test]
+    fn compiled_profile_rejects_unordered_der_siblings() {
+        let (sha, p256, binding) = compiled_profile_schedule_digests_v1().unwrap();
+        let fields = compiled_profile_fields_v1(&sha, &p256, &binding);
+        for descriptor in [
+            fields[9],
+            super::super::rfc5280_stark::ZK_X509_RFC5280_STARK_DESCRIPTOR_V1,
+            super::super::stark::ZK_X509_SEGMENTED_STARK_DESCRIPTOR_V1,
+        ] {
+            assert!(
+                core::str::from_utf8(descriptor)
+                    .unwrap()
+                    .contains("domain93-crl-entry-multiplicity-equals-census-omit-empty-list-domain95-child-start-content-end-contiguous-sibling-order")
+            );
+        }
+        let previous = pre_sibling_order_fields_v1(&fields);
+        let borrowed = previous.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let old = independent_compiled_profile_digest_v1(&borrowed);
+        assert_eq!(
+            hex::encode(old),
+            "e8688e55ba38b8d2f5f42f53eafc5db0add165fe8d3594d1100a26c2550db225"
+        );
+        let current = independent_compiled_profile_digest_v1(&fields);
+        assert_eq!(Some(current), ZK_X509_COMPILED_PROFILE_DIGEST_V1);
+        for i in [9, 14] {
+            let mut changed = fields;
+            changed[i] = &previous[i];
+            assert_ne!(independent_compiled_profile_digest_v1(&changed), current);
+        }
+        let mut supplied =
+            super::super::stark::construct_zk_x509_main_verifier_profile_v1().unwrap();
+        supplied.compiled_profile_digest = old;
+        assert!(super::super::stark::validate_zk_x509_main_verifier_profile_v1(supplied).is_err());
     }
     #[test]
     fn compiled_profile_manifest_has_the_exact_36_field_order() {
@@ -1000,7 +1050,7 @@ mod tests {
         let current = independent_compiled_profile_digest_v1(&fields);
         assert_eq!(fields[29], ZK_X509_VERIFIER_FIXED_BINDING_DESCRIPTOR_V1);
         assert!(fields[30..].iter().all(|digest| digest.len() == 48));
-        // 82e3b93f is exactly the current first 29 fields: nothing else changed.
+        // 82e3b93f is exactly the first 29 fields of the pre-sibling manifest.
         let predecessor = pre_binding_fields_v1(&fields);
         let borrowed = predecessor.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let old = independent_compiled_profile_digest_v1(&borrowed);
@@ -1018,9 +1068,10 @@ mod tests {
     #[test]
     fn compiled_profile_rejects_the_pre_commitment_wallet_projection() {
         let (sha, p256, binding) = compiled_profile_schedule_digests_v1().unwrap();
-        let mut fields = compiled_profile_fields_v1(&sha, &p256, &binding);
-        // Replacing just the five-shape Projection digest must reconstruct the
-        // entire previous manifest. All other schedule commitments are unchanged.
+        let fields = compiled_profile_fields_v1(&sha, &p256, &binding);
+        let pre_order = pre_sibling_order_fields_v1(&fields);
+        let mut fields = pre_order.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        // In that profile, only the five-shape Projection digest changed.
         let previous = hex::decode(concat!(
             "f60b479c5fda8b4b6768b50f82d1170dd0a0ec38e88b6204",
             "6ed73ce608231e8992be87d0ac5439d2b484803266ee6690",

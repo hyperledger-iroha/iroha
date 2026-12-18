@@ -46,8 +46,7 @@ use super::{
         P256_ARITHMETIC_BASE_WIDTH_V1, P256_ARITHMETIC_ROWS_PER_OPERATION_V1,
         P256_ARITHMETIC_STARK_AUX_WIDTH_V1, P256_ARITHMETIC_STARK_CONSTRAINT_COUNT_V1,
         P256_ARITHMETIC_STARK_FIXED_WIDTH_V1, P256ArithmeticStarkFixedProviderV1,
-        ZkX509P256AirErrorV1, ZkX509P256ArithmeticTopologyV1,
-        evaluate_p256_arithmetic_stark_residues_over_field_v1,
+        ZkX509P256AirErrorV1, ZkX509P256ArithmeticTopologyV1, arithmetic_residues_and_operands_v1,
         p256_arithmetic_opened_operand_limbs_v1, p256_arithmetic_opened_scalar_source_bits_v1,
     },
     p256_cross_trace_bus::{
@@ -2693,7 +2692,7 @@ pub fn evaluate_p256_arithmetic_aggregate_residues_over_field_v1<A: PolynomialAi
         [..P256_ARITHMETIC_STARK_FIXED_WIDTH_V1]
         .try_into()
         .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
-    let mut residues = evaluate_p256_arithmetic_stark_residues_over_field_v1(
+    let (mut residues, copy_sources) = arithmetic_residues_and_operands_v1(
         current,
         next,
         current_native,
@@ -2721,7 +2720,6 @@ pub fn evaluate_p256_arithmetic_aggregate_residues_over_field_v1<A: PolynomialAi
         decode_arithmetic_copy_event_v1(&fixed[start..start + ARITHMETIC_COPY_EVENT_FIXED_WIDTH])
     });
     let copy_boundary = decode_boundary_v1(&fixed[ARITHMETIC_VALUE_COPY_BOUNDARY_FIXED..]);
-    let copy_sources = p256_arithmetic_opened_operand_limbs_v1(current, native_fixed);
     residues.extend(evaluate_compact_arithmetic_copy_residues_v1(
         &copy_events,
         &copy_sources,

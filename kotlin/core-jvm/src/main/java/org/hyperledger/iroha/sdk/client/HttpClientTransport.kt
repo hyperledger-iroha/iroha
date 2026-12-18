@@ -2262,12 +2262,17 @@ class HttpClientTransport private constructor(
             val configuredMaxAttempts = options.maxAttempts
             val statusCode = response.statusCode
             response.requireTransactionRead(request.uri, "Pipeline status")
+            if (statusCode == 200 || statusCode == 404) {
+                val contentType = response.headers["content-type"]?.singleOrNull()
+                check(contentType != null && isUnambiguousApplicationJson(contentType)) {
+                    "Pipeline status HTTP $statusCode must use application/json"
+                }
+            }
             val body = response.body
             if (statusCode == 404) {
-                val contentType = response.headers["content-type"]?.singleOrNull()
-                check(contentType != null && isUnambiguousApplicationJson(contentType) &&
-                    PipelineStatusExtractor.isGlobalStatusMiss(body, hashHex)
-                ) { "Pipeline status HTTP 404 must identify the requested transaction hash and global scope" }
+                check(PipelineStatusExtractor.isGlobalStatusMiss(body, hashHex)) {
+                    "Pipeline status HTTP 404 must identify the requested transaction hash and global scope"
+                }
             }
             val clientResponse = ClientResponse(statusCode, body, response.message, null, extractRejectCode(response))
             notifyResponse(request, clientResponse)

@@ -53,12 +53,13 @@ jobs:
       - name: Reconcile scenario and seed counts
         if: ${{ !cancelled() }}
         run: python3 scripts/sumeragi_simulator_receipt.py sumeragi-simulator.log --inventory sumeragi-inventory.txt
-      - name: Check the durable signer controls
+      - name: Check durable signing and signed RS16 refusal
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           env -u RUST_TEST_NOCAPTURE cargo test --locked -p iroha_sumeragi --release --features sim --lib -- \
-            machine::tests::signing:: --show-output | tee sumeragi-signing.log
+            machine::tests::signing:: availability::artifact::tests::det_signing_refusal_ --show-output \
+            | tee sumeragi-signing.log
           python3 scripts/sumeragi_simulator_receipt.py sumeragi-signing.log --inventory sumeragi-inventory.txt --signing
       - name: Check the full idle interval
         if: ${{ !cancelled() }}

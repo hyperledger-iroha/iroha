@@ -2,6 +2,7 @@
 
 mod actions;
 mod driver;
+pub(crate) use driver::{read_attempt, sortition_intent};
 mod journal;
 mod keepalive;
 mod wallet;

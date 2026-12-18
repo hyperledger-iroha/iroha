@@ -18407,6 +18407,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     private static let feeSponsorProgramResponseMaximumBytes = 64 * 1024
     private static let contractCallResponseMaximumBytes = 32 * 1_024 * 1_024
     private static let assetTransferResponseMaximumBytes = 32 * 1_024 * 1_024
+    private static let timeNowResponseMaximumBytes = 64 * 1_024
     private static let accountOnboardingCurrentStateResponseMaximumBytes = 4 * 1_024
 
     public init(baseURL: URL,
@@ -21640,7 +21641,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let (data, response) = try await sendBoundedResponse(
             request,
             context: "contract call",
-            maximumBytes: Self.contractCallResponseMaximumBytes
+            maximumBytes: Self.contractCallResponseMaximumBytes,
+            requireDirectTransactionResponse: true
         )
         try ensureStatus(response, equals: 200, responseBody: data)
         try ensureResponseMediaType(response, equals: "application/json")
@@ -21966,6 +21968,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let request = try makeDetachedAssetTransferRequest(evidence.submittedRequest)
         try validateDetachedAssetTransferTransport(request)
+        // Before dispatch, cancellation does not imply an ambiguous delivery.
+        try Task.checkCancellation()
         do {
             var response = try await sendDetachedAssetTransferRequest(request)
             do {
@@ -22029,6 +22033,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     ) async throws -> ToriiPipelineTransactionStatus {
         try pollOptions.validate()
         try validateDetachedAssetTransferEvidence(evidence)
+        try Task.checkCancellation()
         if let status = try await getTransactionStatus(hashHex: evidence.transactionHashHex) {
             return try await resolveDetachedAssetTransferRecoveryStatus(
                 status,
@@ -22063,9 +22068,12 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
 
         do {
-            _ = try evidence.submittedRequest.revalidatedSignedSubmission(
-                nowMilliseconds: authoritativeNowMs
-            )
+            // Both inclusive creation windows must hold throughout the clock
+            // interval. The health and expiry checks bound both operations.
+            for boundary in [authoritativeNowMs - clock.confidence_ms,
+                             authoritativeNowMs + clock.confidence_ms] {
+                _ = try evidence.submittedRequest.revalidatedSignedSubmission(nowMilliseconds: boundary)
+            }
         } catch {
             // The exact request may have been admitted elsewhere and can still
             // finalize until its TTL elapses. Poll only; never replace or alter it.
@@ -22080,6 +22088,9 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 evidence,
                 validationTimeMs: authoritativeNowMs
             )
+        } catch is CancellationError {
+            // The pre-dispatch cancellation check ran before the replay POST.
+            throw CancellationError()
         } catch is ToriiDetachedAssetTransferSubmissionUncertainError {
             return try await reconcileValidatedDetachedAssetTransferEvidence(
                 evidence,
@@ -22238,7 +22249,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let (data, response) = try await sendBoundedResponse(
             request,
             context: "asset transfer",
-            maximumBytes: Self.assetTransferResponseMaximumBytes
+            maximumBytes: Self.assetTransferResponseMaximumBytes,
+            requireDirectTransactionResponse: true
         )
         try ensureStatus(response, equals: 200, responseBody: data)
         try ensureResponseMediaType(response, equals: "application/json")
@@ -23929,7 +23941,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         _ request: URLRequest,
         context: String,
         maximumBytes: Int,
-        requireDirectTransactionResponse: Bool = false
+        requireDirectTransactionResponse: Bool = false,
+        observeHTTPDate: Bool = true
     ) async throws -> (Data, HTTPURLResponse) {
         precondition(maximumBytes > 0)
         if let url = request.url,
@@ -23967,7 +23980,9 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                         throw ToriiClientError.invalidPayload("\(context) success carries a rejection header")
                     }
                 }
-                recordObservedServerClock(from: http, observedAtLocalMs: observedAtLocalMs)
+                if observeHTTPDate {
+                    recordObservedServerClock(from: http, observedAtLocalMs: observedAtLocalMs)
+                }
                 declaredLength = try Self.validatedContentLength(
                     http,
                     context: context,
@@ -24230,8 +24245,17 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             headers: ["Accept": "application/json", "Cache-Control": "no-cache, no-store"]
         )
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, response) = try await send(request)
+        // Only the accepted sample below can update the client clock. An HTTP
+        // Date header on an invalid or unhealthy sample is not a time source.
+        let (data, response) = try await sendBoundedResponse(
+            request,
+            context: "time/now",
+            maximumBytes: Self.timeNowResponseMaximumBytes,
+            requireDirectTransactionResponse: true,
+            observeHTTPDate: false
+        )
         try ensureStatus(response, equals: 200, responseBody: data)
+        try ensureResponseMediaType(response, equals: "application/json")
         try rejectDuplicateJSONKeys(data, context: "time/now response", requireAllNumbersInteger: true)
         let snapshot = try decodeJSON(ToriiTimeSnapshot.self, from: data)
         guard snapshot.healthyLowerBoundMs != nil else {

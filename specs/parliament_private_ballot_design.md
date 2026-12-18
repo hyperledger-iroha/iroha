@@ -1469,7 +1469,11 @@ sequence also needs the exact preceding attempt under the same proposal and
 purpose. That attempt must already have ended before its successor began,
 and the successor inherits its final redraw count without increasing the
 ceiling. An initial request cannot precede the end of qualification. Capacity
-evidence must agree with its block's time. The first Confirmation request
+evidence must agree with its block's time. Rejection ends the attempt at
+its exact pass position. No later item or registration in the rejection
+block can belong to that attempt. Each invitation close occupies its own
+position and the first exhausted close rejects immediately. A failed draw
+can still end several elections at once. The first Confirmation request
 must have at least three disjoint candidates. A smaller electorate can produce
 evidence on a later retry. A local failure to encode the Confirmation snapshot
 defers the operation. Only a verified capacity
@@ -1658,8 +1662,8 @@ recorded once per epoch.
 
 **What the ballot provides to SCCP:**
 
-- the 32-byte `GovernanceCertificateId::derive_v1` and the certificate's
-  `effect_preimage_hash`;
+- the 32-byte certificate ID from `checked_anonymous_governance_certificate_id_v1`
+  and the certificate's `effect_preimage_hash`;
 - deterministic, rollback-isolated block-start enactment, calling
   `sccp::governance::enact(certificate_id, effect_hash, s0, proposal)`. Here
   `s0` is the `GovernanceAnchorV1` of the approving Policy Jury ballot;
@@ -1705,6 +1709,24 @@ returns a bound. While it returns `None` the lower bound is deferred, not
 zero. Binding SCCP activation requires a finite qualified bound and a hold at
 least that long. Longer outages are covered by renewing the fast pause before
 it lapses, which has no cooldown.
+
+**Release and service checks.** Core builds the release catalog only if the
+production pin, separately pinned Ed25519 owner key and release files are all
+absent or together verify. The signature covers the 64-byte record digest.
+The verifier checks the canonical Norito frame, profile, security tuple,
+parameter envelope and exact SHA3-512 digests of the schemas, implementation
+manifest, evidence manifest and security statement. Independent review must
+establish that the supplied manifests describe the reviewed implementation.
+
+The optional signed service statement uses `PARL/SCCP/SERVICE/v1` framing
+in `schedule/latency.rs`. It commits to the service evidence digest, worst
+useful-block, registration and pass delays, the committed clock, pulse and
+block limits, both encoded policies and the computed bound. Each admission
+checks the active NPoS schedule and recomputes the bound with checked
+arithmetic. The service evidence must cover an honest keeper, every exact
+pulse, changes in eligibility needed for retries, bounded inclusion under
+saturation and progress of every ready pass item under competing work.
+Merely choosing numbers for those assumptions establishes no guarantee.
 
 The standing panel does not make binding ballots ready for mainnet.
 
@@ -2426,10 +2448,11 @@ the candidate on its own signed schedule. Binding production use stays disabled
     values.
     Priority by stamp work and the exact-payload verification cache are not
     implemented. Ballot ingress is isolated (slice 5 below).
-  - Capacity rule (section 3.6): the reserved ballot slots and wire bytes are
-    not subtracted from the block's ordinary input-count and wire limits, and
-    an update of `gov.parliament_ballot` is not validated against
-    outstanding capacity commitments.
+  - Capacity rule (section 3.6). Admission, parameter publication and
+    restore check outstanding slots and frozen window commitments at the
+    actual cadence, including effective input, output and scheduled wire
+    limits. Reservation against competing ordinary proposals and mandatory
+    certified merges under saturation still requires qualification.
   - A root whose family a change set retires while ballots are pending: the
     route follows the parent's selection, the pass the block's.
 

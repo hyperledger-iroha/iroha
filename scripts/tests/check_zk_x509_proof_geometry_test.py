@@ -94,7 +94,18 @@ def test_joint_conditional_work_budget_and_hiding_terms() -> None:
     n = 2**19
     local = 43 * n**4 + (3 * n)**4 + (2**18)**4 + 2 * (2**15)**4
     assert 64 * Fraction(local, d**4) < Fraction(1, 2**164)
+    # DER stack, SET, input, node and distinct comparator denominators.
+    parser, comparator = 65_536, 262_144
+    lookup_degree = parser + 2 * comparator - 1
+    assert lookup_degree == 589_823
+    assert 3 * parser**4 + comparator**4 + lookup_degree**4 <= 4 * n**4 + (3 * n)**4
     assert 64 * 25 * Fraction(2**20 - 1, d)**4 < Fraction(1, 2**165)
+    copied = 14_828 * 48
+    value = copied + 850 * 16 + 5 * 32
+    external = 111_808 + 128 * 272 * 3 + 16 + 32 + 64 + 16
+    assert (copied, value, external) == (711_744, 725_504, 216_384)
+    p256 = 5 * (value**4 + copied**4 + 2 * 512**4) + 4 * external**4 + (external + 32)**4
+    assert 64 * Fraction(p256, d**4) < Fraction(1, 2**168)
     sha = 2 * Fraction(1_316_240, d)**4 + Fraction(10_088 + 3647, d)**4 + Fraction(440, d)**3
     assert 64 * sha < Fraction(1, 2**158)
     excluded = 1 + 741 * (n + 2**22) + 110 * (2**12 + 2**16)
@@ -114,7 +125,13 @@ def test_joint_conditional_work_budget_and_hiding_terms() -> None:
     assert sum(Fraction(1, 2**b) for b in allowances) < Fraction(1, 2**157)
 
     fields = 2 * (49 * 65535 + 350) + 2 * 272 + 1363 + 11728 + 108 + 1758 + 1 + 18
-    assert 17 * fields + 2 * 136 * 256 + 28 * 2**23 + 2**20 < 2**29
+    plans = 2 * (193 + 30 + 123) + 240 + 2 * 241
+    ordinary = 10 + 9 + 2 + 2 + 2 + 1 + 2 + 20 + 2
+    assert (plans, ordinary) == (1414, 50)
+    assert 2 * (ordinary + plans) + 2 + 1 + 2 + 4 + 2 + 2 + 2 < 2**20
+    # Even duplicate, conflicting openings can each cost a leaf hash.
+    assert 26 * (136 + 2**22 - 1) + 2 * (512 + 511) <= 28 * 2**23
+    assert 17 * fields + 2 * 136 * 256 + 28 * 2**23 + 2**20 == 345_456_282 < 2**29
     attempts = 2**64
     entries = 2**31 * attempts
     slots = 2**19 + (2**32 - 1) * (8 + 2**64 - 1)
@@ -128,6 +145,24 @@ def test_joint_conditional_work_budget_and_hiding_terms() -> None:
     hidden = 2 * Fraction(1, p**8) + 4 * Fraction(1, p**4) + Fraction(4, 2**384)
     first_hit = attempts * (Fraction(1, 2**256) + (2**22 + 2**16) * hidden)
     assert first_hit < Fraction(1, 2**160)
+
+
+def test_joint_serial_hiding_ideal_attempt_budget() -> None:
+    """Evaluate only the explicit ideal terms, including failures and retries."""
+    p = 2**64 - 2**32 + 1
+    masks = 5831 * 1816 + 823 * 2100 + 4 * ((5 + 3) * 137 + 589823 + 9215)
+    assert masks == 14_717_932
+    assert masks * Fraction(2**64 - p, 2**64)**16 < Fraction(1, 2**488)
+    # An illustrative budget, with no claim about actual entropy or visible failures.
+    m, a, frames = 2**32, 2**64, 2**66
+    assert 2 * 2**64 + 2**29 < frames
+    scopes = Fraction(m * a + m * (m - 1) // 2, 2**256)
+    labels = Fraction(frames * (frames - 1), 2 * 2**384)
+    health = 2 * Fraction(1, 2**248) + Fraction(1, 2**256)
+    hidden = 2 * Fraction(1, p**8) + 4 * Fraction(1, p**4) + Fraction(4, 2**384)
+    explicit = scopes + m * (labels + health + Fraction(1, 2**488))
+    explicit += m * a * (2**22 + 2**16) * hidden
+    assert Fraction(1, 2**136) < explicit < Fraction(1, 2**135)
 
 
 def test_closed_frontier_bound_matches_exhaustive_small_trees() -> None:

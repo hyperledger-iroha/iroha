@@ -72,7 +72,7 @@ fn indexed_exposure_borrows_ordered_rows_and_skips_consumed_share() {
             &keys
         )
         .unwrap(),
-        Quantity::from(150_u64)
+        QuantityAccumulator::from_quantity(&Quantity::from(150_u64))
     );
     assert_eq!(
         indexed_slashable_validator_exposure(
@@ -84,7 +84,7 @@ fn indexed_exposure_borrows_ordered_rows_and_skips_consumed_share() {
             &keys
         )
         .unwrap(),
-        Quantity::from(120_u64)
+        QuantityAccumulator::from_quantity(&Quantity::from(120_u64))
     );
 
     let mut reversed = keys.clone();
@@ -138,7 +138,7 @@ fn indexed_exposure_borrows_ordered_rows_and_skips_consumed_share() {
             &keys,
         )
         .unwrap(),
-        Quantity::from(100_u64)
+        QuantityAccumulator::from_quantity(&Quantity::from(100_u64))
     );
 }
 
@@ -205,16 +205,38 @@ fn slash_first_loss_and_proportional_delegation_preserve_late_and_released_lots(
             Some(cut),
         )
         .unwrap();
-        assert_eq!(exposure, Quantity::from(expected));
+        assert_eq!(
+            exposure,
+            QuantityAccumulator::from_quantity(&Quantity::from(expected))
+        );
     }
+    // Allow exactly four concurrent magnitudes (operator, delegated
+    // loss, denominator, cumulative numerator). Refuse before the first edit
+    // by leaving less than one magnitude, then retry on the same original pool.
+    let layout = QuantityAccumulator::from_quantity(&Quantity::from(10u64))
+        .admission_layout()
+        .unwrap();
+    let budget = AllocationBudget::new(layout.size() * 4);
+    let held = budget.try_reserve_bytes(layout.size() * 3 + 1).unwrap();
+    let before = shares.clone();
+    let expected = budget.try_reserve(layout).unwrap_err();
+    assert!(matches!(
+        slash_shares(&mut shares, &validator, &50u64.into(), &130u64.into(), Some(5), &budget),
+        Err(Attempt::Deferred(original)) if original.allocation_refusal() == Some(&expected)
+    ));
+    assert_eq!(shares, before);
+    assert_eq!(budget.reserved_bytes(), layout.size() * 3 + 1);
+    drop(held);
     let (bonded, own) = slash_shares(
         &mut shares,
         &validator,
         &50u64.into(),
         &130u64.into(),
         Some(5),
+        &budget,
     )
     .unwrap();
+    assert_eq!(budget.reserved_bytes(), 0);
     assert_eq!(bonded, Quantity::from(20u64));
     assert_eq!(own, Quantity::from(10u64));
     for (key, row) in shares {
@@ -238,6 +260,54 @@ fn slash_first_loss_and_proportional_delegation_preserve_late_and_released_lots(
 }
 
 #[test]
+fn delegated_slash_rejects_a_wide_cumulative_quotient_before_differencing() {
+    use iroha_primitives::bigint::BigInt;
+    // With principal [2A, 1, 1] and loss A+1, cumulative losses are
+    // [A, A+0.5, A+1]. Every individual loss fits, but the second quotient
+    // needs a mantissa of 10A+5, outside the signed 512-bit domain.
+    let mut bytes = [0u8; 64];
+    bytes[63] = 0x20;
+    let a = Quantity::try_from_numeric(Numeric::new(BigInt::from_twos_bytes(&bytes).unwrap(), 0))
+        .unwrap();
+    let half: Quantity = "0.5".parse().unwrap();
+    let loss = a.checked_add(&Quantity::one()).unwrap();
+    let total = loss.checked_add(&loss).unwrap();
+    assert!(a.checked_add(&half).is_err());
+    assert!(loss.checked_sub(&half).is_err());
+    let validator = stake_index_demand_account(1);
+    let mut rows = [2, 3, 4].map(|seed| {
+        stake_index_demand_row(
+            LaneId::SINGLE,
+            &validator,
+            &stake_index_demand_account(seed),
+        )
+    });
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows[0].1.bonded = a.checked_add(&a).unwrap();
+    rows[0].1.lots = [(1, rows[0].1.bonded.clone())].into();
+    let budget = AllocationBudget::new(1 << 20);
+    assert!(matches!(
+        slash_shares(&mut rows, &validator, &loss, &total, Some(1), &budget),
+        Err(Attempt::Rejected(Error::Math(MathError::Overflow)))
+    ));
+    // Mutations are confined to the private draft. The first quotient fits.
+    assert_eq!(rows[0].1.bonded, a);
+    assert_eq!(rows[1].1.bonded, Quantity::one());
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    let mut invalid = rows[1].1.clone();
+    invalid.bonded = loss.clone();
+    invalid.lots = [(1, a), (2, half.clone()), (3, half.clone())].into();
+    assert!(invalid.validate_lots().is_err());
+    let mut lots = [(1, half)].into();
+    let mut remaining = loss;
+    assert!(matches!(
+        slash_lots(&mut lots, &mut remaining, Some(1)),
+        Err(Error::Math(MathError::Overflow))
+    ));
+}
+
+#[test]
 fn fractional_delegated_loss_conserves_the_last_nano_xor() {
     let validator = stake_index_demand_account(1);
     let mut rows = [2, 3, 4].map(|seed| {
@@ -254,6 +324,7 @@ fn fractional_delegated_loss_conserves_the_last_nano_xor() {
         &Quantity::one(),
         &3u64.into(),
         Some(1),
+        &AllocationBudget::new(1 << 20),
     )
     .unwrap();
     assert_eq!(bonded, Quantity::one());

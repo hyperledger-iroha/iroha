@@ -318,7 +318,11 @@ pub(super) fn wait_frozen_obligation(
                 Ok::<_, eyre::Report>(true)
             }.await;
             match attempt {
-                Ok(true) => return Ok(()),
+                Ok(true) => return amx::require_timely_approval(
+                    deadline,
+                    last_acquisition.take(),
+                    "original unresolved escrow proof deadline",
+                ),
                 Ok(false) => {},
                 Err(error) => {
                     if !amx::proofs::retryable_approval_error(&error) {
@@ -337,6 +341,18 @@ pub(super) fn wait_frozen_obligation(
         result.map_err(|error| amx::proofs::approval_deadline_error(last_acquisition,
             format!("original unresolved escrow proof deadline: {error}")))?
     })
+}
+
+#[tokio::test]
+async fn frozen_escrow_rejects_a_ready_proof_after_the_original_deadline() -> Result<()> {
+    let context = "original unresolved escrow proof deadline";
+    let deadline = tokio::time::Instant::now();
+    // Model the final ready poll after the synchronous Prepare verification.
+    let verified = tokio::time::timeout_at(deadline, std::future::ready(true)).await?;
+    assert!(verified);
+    let late = amx::require_timely_approval(deadline, None, context).unwrap_err();
+    assert_eq!(late.to_string(), context);
+    amx::require_timely_approval(tokio::time::Instant::now() + WAIT, None, context)
 }
 
 pub(super) struct PendingCarrier {

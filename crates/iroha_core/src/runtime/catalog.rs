@@ -626,6 +626,12 @@ impl ReleaseCatalog {
         additions: &[Addition],
         migrations: &[MigrationAddition],
     ) -> Result<Self, CatalogError> {
+        crate::governance::parliament_anonymous::qualification::validate_release().map_err(
+            |reason| CatalogError::Addition {
+                module: additions::PARLIAMENT_ANONYMOUS.module.into(),
+                reason: reason.into(),
+            },
+        )?;
         let claimed = Claimed::of(additions)?;
         let mut catalog = Self {
             definitions: BTreeMap::new(),

@@ -216,6 +216,7 @@ import {
 } from "./toriiErrors.js";
 import {
   assertPipelineTransactionStatusMiss,
+  captureTransactionWaiter,
   followAbortSignal,
   PIPELINE_STATUS_MISS_MAX_BYTES,
   pollPipelineTransactionStatus,
@@ -5615,21 +5616,21 @@ export class ToriiClient {
       options,
       "submitTransactionAndWait options",
     );
-    const { hashHex, captureRejection = false, ...pollOptions } = record;
+    const { hashHex, captureRejection = false, ...poll } = record;
     if (typeof captureRejection !== "boolean") {
       throw new TypeError("submitTransactionAndWait options.captureRejection must be boolean");
     }
-    ToriiClient._normalizeTransactionStatusPollOptions(
-      pollOptions,
+    const pollOptions = ToriiClient._normalizeTransactionStatusPollOptions(
+      poll,
       "submitTransactionAndWait options",
     );
     const asserted =
       hashHex === undefined
         ? undefined
         : requireCanonicalTransactionHashString(hashHex, "options.hashHex");
-    // Opening the rejection stream yields to the caller before submission.
-    // Hash and submit the same snapshot even if the caller reuses the buffer.
-    const signedBytes = captureRejection ? Buffer.from(toBuffer(payload)) : payload;
+    throwIfAborted(pollOptions.signal);
+    // Resolving a delegate or opening the rejection stream can recycle the input.
+    const signedBytes = Buffer.from(toBuffer(payload));
     const transactionHash = this.#signedTransactionHashHex(signedBytes);
     if (asserted !== undefined) {
       if (asserted !== transactionHash) {
@@ -5640,6 +5641,10 @@ export class ToriiClient {
         );
       }
     }
+    const wait = ToriiClient._captureTransactionWaiter(this);
+    const submit = this.submitTransaction;
+    if (typeof submit !== "function") throw new TypeError("submitTransaction is required");
+    throwIfAborted(pollOptions.signal);
     const observer = captureRejection
       ? await observeTransactionRejection((signal, onOpen) => decodeEventFrames(
         this._streamSse("/v1/events/sse", {
@@ -5654,12 +5659,16 @@ export class ToriiClient {
       : null;
     try {
       try {
-        await this.submitTransaction(signedBytes, { signal: pollOptions.signal });
+        throwIfAborted(pollOptions.signal);
+        await waitForPromiseWithSignal(
+          Reflect.apply(submit, this, [signedBytes, { signal: pollOptions.signal }]),
+          pollOptions.signal,
+        );
       } catch (error) {
         // The exact signed bytes may already be queued or committed.
         if (!isIdempotentSubmissionRejection(error, transactionHash)) throw error;
       }
-      return await this.waitForTransactionStatus(transactionHash, pollOptions);
+      return await wait(transactionHash, pollOptions);
     } catch (error) {
       if (observer && error instanceof TransactionStatusError && error.status === "Rejected") {
         const details = await observer.read();
@@ -11215,6 +11224,14 @@ export class ToriiClient {
 
 
 
+  static _captureTransactionWaiter(client) {
+    return captureTransactionWaiter(client, builtInTransactionWaiter, subscribeAbort,
+      (hash, timeoutMs) => new TransactionTimeoutError(
+        `Transaction ${hash} did not reach state-resolved Applied finality within ${timeoutMs}ms`,
+        hash, 0, null,
+      ));
+  }
+
   static _normalizeTransactionStatusPollOptions(options, context = "transaction status options") {
     if (options === undefined || options === null) {
       return {
@@ -11841,6 +11858,8 @@ export class ToriiClient {
     return Math.floor(numeric);
   }
 }
+
+const builtInTransactionWaiter = ToriiClient.prototype.waitForTransactionStatus;
 
 function normalizeUint64DecimalString(value, name, options = {}) {
   const allowZero = options.allowZero !== false;
@@ -16386,7 +16405,7 @@ function delay(ms, signal) {
     const onAbort = () => {
       cancelDelay();
       removeSignalAbortListener(signal, onAbort);
-      reject(signalAbortReason(signal) ?? createAbortError());
+      reject(abortReasonOrDefault(signal));
     };
     const cancelDelay = scheduleTransportTimeout(() => {
       if (signal) removeSignalAbortListener(signal, onAbort);
@@ -16399,7 +16418,9 @@ function delay(ms, signal) {
   });
 }
 
-function createAbortError() {
+function abortReasonOrDefault(signal) {
+  const reason = signalAbortReason(signal);
+  if (reason !== undefined) return reason;
   if (typeof DOMException === JS_TYPE_FUNCTION) {
     return new DOMException("The operation was aborted", "AbortError");
   }
@@ -16410,7 +16431,7 @@ function createAbortError() {
 
 function subscribeAbort(signal, interrupt) {
   throwIfAborted(signal);
-  const abort = () => interrupt(signalAbortReason(signal) ?? createAbortError());
+  const abort = () => interrupt(abortReasonOrDefault(signal));
   addSignalAbortListener(signal, abort);
   return () => removeSignalAbortListener(signal, abort);
 }
@@ -16420,7 +16441,7 @@ function throwIfAborted(signal) {
     return;
   }
   if (signalIsAborted(signal)) {
-    throw signalAbortReason(signal) ?? createAbortError();
+    throw abortReasonOrDefault(signal);
   }
 }
 
@@ -16438,7 +16459,7 @@ function waitForPromiseWithSignal(promise, signal) {
       removeSignalAbortListener(signal, onAbort);
       callback(value);
     };
-    const onAbort = () => finish(reject, signalAbortReason(signal) ?? createAbortError());
+    const onAbort = () => finish(reject, abortReasonOrDefault(signal));
     addSignalAbortListener(signal, onAbort);
     if (signalIsAborted(signal)) onAbort();
     Promise.resolve(promise).then(
@@ -24295,14 +24316,14 @@ function classifyPipelineTransactionStatusResolution(
       `${context}.resolved_from`,
     );
   }
-  if (kind === "Applied" && (resolvedFrom === "state" || status.block_height !== undefined)) {
+  if (status.block_height !== undefined || (kind === "Applied" && resolvedFrom === "state")) {
     if (
       !numberIsSafeInteger(status.block_height) ||
       status.block_height <= 0
     ) {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
-        `${context} Applied status must have a positive block height`,
+        `${context} ${kind} status must have a positive block height`,
         `${context}.status`,
       );
     }

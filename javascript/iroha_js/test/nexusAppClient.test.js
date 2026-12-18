@@ -2358,6 +2358,103 @@ test("NexusAppClient snapshots a custom finalizer and preserves its receiver", a
   assert.equal(submissions, 0);
 });
 
+test("NexusAppClient cancels a pending wallet request before any second prompt", async () => {
+  const controller = new AbortController();
+  const reason = new Error("wallet closed");
+  const signature = Promise.withResolvers();
+  let requests = 0;
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    authority: fixtureAuthority,
+    signingPublicKey: fixturePublicKey,
+    connectTransport: { requestSignature() { requests++; return signature.promise; } },
+  });
+  const session = {
+    sid: "wallet", approvedAccountId: fixtureAuthority, signingPublicKey: fixturePublicKey,
+    appSession: { signTransaction() { requests++; return fixtureWalletSignature; } },
+  };
+  const result = client.requestSignature(session, fixtureSignable(), { signal: controller.signal })
+    .catch((error) => error);
+  assert.equal(requests, 1);
+  controller.abort(reason);
+  const error = await Promise.race([result, new Promise((resolve) => setImmediate(resolve))]);
+  signature.resolve(undefined);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests, 1);
+  assert.equal(error?.code, "operation_aborted");
+  assert.equal(error.submissionState, "not_submitted");
+  assert.equal(error.cause, reason);
+  await assert.rejects(client.requestSignature(session, fixtureSignable(), { signal: controller.signal }),
+    { code: "operation_aborted", cause: reason });
+  assert.equal(requests, 1);
+});
+
+test("NexusAppClient preserves the local hash when cancellation interrupts an unacknowledged submission", async () => {
+  for (const outcome of ["resolve", "reject"]) {
+    const controller = new AbortController();
+    const pending = Promise.withResolvers();
+    const reason = new Error("stop waiting for admission");
+    const { client, calls } = finalizationHarness({
+      signedTransaction: fixtureSignedTransaction, hashHex: fixtureSignedTransactionHashHex,
+    }, () => pending.promise);
+    const result = client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, {
+      signal: controller.signal,
+    }).catch((error) => error);
+    assert.equal(calls.submitted, 1);
+    controller.abort(reason);
+    const error = await Promise.race([result, new Promise((resolve) => setImmediate(resolve))]);
+    assert.equal(error?.code, "submission_outcome_unknown");
+    assert.equal(error.submissionState, "unknown");
+    assert.equal(error.phase, "submission");
+    assert.equal(error.signedTransactionHashHex, fixtureSignedTransactionHashHex);
+    assert.equal(error.cause, reason);
+    pending[outcome]({ accepted: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, { finalized: 1, submitted: 1, waited: 0 });
+  }
+});
+
+test("NexusAppClient snapshots admission and finality in the first response callback", async () => {
+  for (const phase of ["admission", "status"]) {
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const { client, calls } = finalizationHarness({
+      signedTransaction: fixtureSignedTransaction, hashHex: fixtureSignedTransactionHashHex,
+    });
+    const receipt = { accepted: false };
+    const observation = authoritativeAppliedStatus();
+    observation.status.kind = "Rejected";
+    const toriiClient = {
+      submitTransaction() {
+        calls.submitted++;
+        if (phase === "status") return { accepted: true };
+        started.resolve();
+        return pending.promise;
+      },
+      waitForTransactionStatus() {
+        calls.waited++;
+        started.resolve();
+        return phase === "status" ? pending.promise : authoritativeAppliedStatus();
+      },
+    };
+    const result = client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, {
+      toriiClient, signal: new AbortController().signal,
+    });
+    await started.promise;
+    pending.resolve(phase === "admission" ? receipt : observation);
+    queueMicrotask(() => {
+      receipt.accepted = true;
+      observation.status.kind = "Applied";
+    });
+    await assert.rejects(result, {
+      code: phase === "admission" ? "invalid_submission_response" : "status_wait_non_applied",
+      submissionState: "submitted", signedTransactionHashHex: fixtureSignedTransactionHashHex,
+    });
+    assert.equal(calls.submitted, 1);
+    assert.equal(calls.waited, phase === "status" ? 1 : 0);
+  }
+});
+
 test("NexusAppClient reports cancellation during submission as already submitted", async () => {
   const controller = new AbortController();
   const reason = new Error("cancelled while Torii accepted the transaction");

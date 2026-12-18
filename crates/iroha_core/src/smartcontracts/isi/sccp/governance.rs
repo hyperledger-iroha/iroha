@@ -39,6 +39,7 @@ use iroha_data_model::{
     bridge::SccpNetworkV1,
     governance::{
         GovernanceAnchorV1,
+        anonymous_ballot::{Digest512, PARLIAMENT_BALLOT_QUALIFICATION_V1, framing::frame_digest},
         types::{ProposalKind, SccpRouteGovernanceProposal},
     },
     parameter::{CustomParameter, sccp_operator},
@@ -59,31 +60,60 @@ fn refuse(reason: impl core::fmt::Display) -> Error {
     Error::InvariantViolation(format!("SCCP governance: {reason}").into())
 }
 
-/// Whether all authenticated quarantine reconciliation paths are implemented (§10.2).
-///
-/// Rank three uses Parliament's positioned pass. TODO: qualify the accounting and
-/// the complete authenticated pass together, including its original remaining
-/// budget. A local close or an operator enactment cannot establish this authority.
-#[must_use]
-pub const fn sccp_reconciliation_available() -> bool {
-    false
+/// A separate release decision on the original shared-pass accounting (§10.2).
+/// TODO: pin the independent review and replay evidence with the qualified ballot it covers.
+/// Neither a successfully closed local window nor operator history supplies that evidence.
+const RECONCILIATION_REVIEW: Option<(Digest512, &[u8])> = None;
+
+fn reviewed_reconciliation(
+    qualification: Option<Digest512>,
+    review: Option<(Digest512, &[u8])>,
+) -> bool {
+    let (Some(ballot), Some((pin, evidence))) = (qualification, review) else {
+        return false;
+    };
+    !evidence.is_empty()
+        && frame_digest(b"SCCP/RECONCILIATION/v1", &[ballot.as_bytes(), evidence]) == Ok(pin)
+}
+
+/// Only the selected accounting definitions and the original, unrestricted pass can
+/// finish quarantined revisions. A review cannot carry across a ballot replacement.
+pub(crate) fn sccp_reconciliation_available(
+    world: &impl WorldReadOnly,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<Error>> {
+    use iroha_data_model::isi::{sccp::FundSccpReconciliationV1, wire_id_of};
+    static REVIEWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*REVIEWED.get_or_init(|| {
+        reviewed_reconciliation(PARLIAMENT_BALLOT_QUALIFICATION_V1, RECONCILIATION_REVIEW)
+    }) {
+        return Ok(false);
+    }
+    let selection = world.runtime_selection();
+    Ok(super::risk::selected(selection)
+        && super::risk::permits_reconciliation(world)
+        && wire_id_of::<FundSccpReconciliationV1>()
+            .is_some_and(|wire| super::risk::executable(selection, wire, u64::MAX))
+        && super::parliament_iface::shared_pass_active(world)?)
 }
 
 /// A stored proposal is data, including after restore. Each Parliament attempt
 /// needs current binding authority and a hold covering its entire service bound.
 /// The immediate genesis-operator path has no Parliament attempt.
-pub(in crate::smartcontracts::isi) fn require_parliament_attempt(
-    world: &(impl WorldReadOnly + ?Sized),
+pub(crate) fn require_parliament_attempt(
+    state: &mut StateTransaction<'_, '_>,
 ) -> Result<(), Error> {
-    if !super::parliament_iface::parliament_binding_ballot_available() {
+    let world = &*state.world;
+    if !super::parliament_iface::parliament_binding_ballot_available(world)
+        .map_err(|error| state.world.attempt_error_to_instruction_error(error))?
+    {
         return Err(Error::InvariantViolation(
             "ParliamentBallotUnavailable".into(),
         ));
     }
-    require_attempt_hold(
-        world,
-        super::parliament_iface::parliament_sccp_attempt_latency_ms(),
-    )
+    let latency =
+        super::parliament_iface::parliament_sccp_attempt_latency_ms(world, state.block_height())
+            .map_err(|error| state.world.attempt_error_to_instruction_error(error))?;
+    require_attempt_hold(world, latency)
 }
 
 fn require_attempt_hold(
@@ -149,7 +179,7 @@ pub fn preflight_attempt(
     preflight_parliament(
         state_transaction,
         proposal,
-        super::parliament_iface::parliament_sccp_attempt_latency_ms(),
+        super::parliament_iface::release_latency_floor_ms(),
     )
 }
 
@@ -244,7 +274,7 @@ pub(super) fn preflight_rejection_in(
 ) -> Option<PreflightRejection> {
     shared_rejection_in(world, proposal).or_else(|| {
         (ton_initializations(proposal).next().is_some()
-            && super::parliament_iface::parliament_sccp_attempt_latency_ms()
+            && super::parliament_iface::release_latency_floor_ms()
                 .is_none_or(|ms| ms == 0 || ms == u64::MAX))
         .then_some(PreflightRejection::TonLatencyUnavailable)
     })
@@ -660,11 +690,24 @@ fn register_route(
     }
     ensure_word_unused(world, &register.deployment)?;
     registration::validate_available(state_transaction, register)?;
-    let gates = (
-        super::parliament_iface::parliament_binding_ballot_available(),
-        sccp_reconciliation_available(),
-        super::parliament_iface::parliament_sccp_attempt_latency_ms(),
-    );
+    let gates = if enactor == Enactor::Parliament {
+        let refusal = |error| {
+            state_transaction
+                .world
+                .attempt_error_to_instruction_error(error)
+        };
+        (
+            super::parliament_iface::parliament_binding_ballot_available(world).map_err(refusal)?,
+            sccp_reconciliation_available(world).map_err(refusal)?,
+            super::parliament_iface::parliament_sccp_attempt_latency_ms(
+                world,
+                state_transaction.block_height(),
+            )
+            .map_err(refusal)?,
+        )
+    } else {
+        (false, false, None)
+    };
     // Only module unit tests can exercise installation before the owners open P0.
     #[cfg(test)]
     let gates = tests::LAUNCH_GATES.with(|override_| override_.get().unwrap_or(gates));

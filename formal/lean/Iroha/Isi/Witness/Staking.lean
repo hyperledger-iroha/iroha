@@ -73,7 +73,22 @@ theorem missing_terms_refused : (bond ⟨7⟩ ⟨shareKey, 10 * Q, 0, bondPlan�
 
 /-- Only the surviving lots liable at the original height can absorb a debit. -/
 theorem slash_ignores_later_deposits :
-    debitLots 10 (4 * Q) [(10, 2 * Q),(11, 7 * Q)] = ([(11,7 * Q)], 2 * Q) := by
+    (match debitLots 10 (4 * Q) [(10, 2 * Q),(11, 7 * Q)] with
+      | .ok result => result == ([(11,7 * Q)], 2 * Q)
+      | .error _ => false) = true := by
+  decide +kernel
+
+/-- A and A+1 whole units fit. A+0.5 cannot be represented, even though the
+adjacent losses on each side of that cumulative quotient are both 0.5. -/
+theorem slash_cumulative_overflow :
+    let unit := 10 ^ 28
+    let a := 2 ^ 509 * unit
+    let half := unit / 2
+    let middle := cumulativeLoss (a + unit) (2 * a + unit) (2 * a + 2 * unit)
+    middle = a + half ∧ representable a = true ∧ representable (a + unit) = true ∧
+      representable half = true ∧ representable middle = false ∧
+      validLots [(1,a),(2,half),(3,half)] (a + unit) = false ∧
+      remainingAfterLots [(1,half)] (a + unit) = none := by
   decide +kernel
 
 /-- Splitting five minor units across three equal positions must conserve the remainder. -/

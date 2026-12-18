@@ -7,6 +7,11 @@ map to both validation passes, with separate observations for external services.
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_height_v1(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn validate_sccp_proposals(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn restore_attempt_refusal(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn validate_runtime_enactments(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn restore_digest_refusal(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_parameters(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn election_credentials(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn derived_due_index(
 
@@ -141,6 +146,9 @@ structure WorldChecks (A : Type) where
   terminal : A → Bool
   /-- The retry validator observes the exact predecessor in the same immutable map. -/
   retry : List (Nat × A) → A → Bool
+  /-- Observations of the same cut's live budgets, due index and proposal projection. -/
+  capacity : List (Nat × A) → List (Nat × List Nat) → Bool
+  sccpProposals : Nat → List (Nat × A) → Bool
   enactments : Nat → List (Nat × A) → List (Nat × Nat) → Bool
   chain : Nat
   purpose : A → Option BootstrapId
@@ -197,7 +205,8 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&
     w.due == derivedDue w attempts &&
-    w.enactments cut attempts w.receipts &&
+    ((w.installed.any fun has => !has 0 || w.capacity attempts w.due) &&
+      w.sccpProposals network attempts && w.enactments cut attempts w.receipts) &&
     (w.registrations.all fun pair => accepted.contains pair.1) &&
     sourcePositionsAdmitted w &&
     (w.boards.all fun b => boardAdmitted cut (fun id => attempts.any (fun pair => pair.1 == id)) b) &&

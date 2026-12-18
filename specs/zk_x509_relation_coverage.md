@@ -184,10 +184,10 @@ not yet committed.
   translate, or profile construction fails. No constraint, column, opening
   or proof byte changed in that step. The fixed-width wallet commitment
   subsequently changed only field 33, moving the pin to `e8688e55`.
-  The rejection fixtures cover both `694620f9` and the first 29 fields
-  (`82e3b93f`). The following tests check these bindings.
+  After restoring fields 9 and 14, the rejection fixtures
+  cover both `694620f9` and the first 29 fields of `e8688e55` (`82e3b93f`). The following tests check these bindings.
   - `compiled_profile_rejects_the_pre_commitment_wallet_projection`
-    restores only the previous Projection digest and rejects the resulting profile.
+    restores the previous Projection digest on that manifest and rejects the resulting profile.
   - `every_verifier_fixed_source_is_bound_by_a_compiled_profile_field`, a
     census that matches every evaluator kind `prepare_main_deep_fixed_v1`
     uses, exhaustively, to the field that binds it, so a new fixed source
@@ -208,46 +208,16 @@ not yet committed.
 
 ## Open gaps
 
-5. **An empty `revokedCertificates` sequence is accepted** by the grammar
-   rules and rejected by the native parser. The CRL is digest-bound to the
-   governed record.
 6. **Block time on a quiet chain.** Consensus checks the executing block second
    against the window and the governed CRL, but a proposer can backdate a block
    after an idle period. This is the open quiet-chain item of task X.6.
 
-Found by the second read:
+## Source changes
 
-8. **Child ordinals are not tied to DER sibling order.** Found on 2026-11-11
-   and confirmed. A node's role and instance follow from its `BASE_CHILD`
-   ordinal through the grammar rule lookup, but the ordinal product (domain
-   95) pairs `(document, parent, child, count)` on `SourceNode` rows with the
-   grammar ordinal table and carries no node ordinal or start, and no node
-   residue relates `BASE_CHILD` to position. The product only forces the
-   ordinals of each parent's children to be the set 0 to `count − 1`, so
-   siblings with the same tag can exchange ordinals and roles: issuer and
-   subject, notBefore and notAfter, the extensions, CRL entries, RDNs and
-   attributes, EKU OIDs. The span-derived ordinal check in
-   `validate_zk_x509_rfc5280_provenance_v1` runs only in the prover. The
-   reference relation parses positionally, requires the fixed extension order
-   and requires CRL serials strictly increasing in DER order. Exploiting it
-   needs a document outside the closed profile that a governed CA signed: for
-   example a leaf whose subject equals the issuing CA's Name and whose issuer
-   field is another Name X passes name chaining after the swap, and its
-   disclosed attributes are X's. The time slots of the CRL are pinned by the
-   authoritative time blocks, the disclosed attribute is selected by its
-   anchored OID and the value adjacent to it, and every CRL entry is still
-   compared with the leaf, so revocation cannot be bypassed.
+Profile `bcec5f69` addresses gaps 5 and 8 in the verifier.
+The release gate stays closed. Each change requires a fresh proof.
 
-By severity: gap 7, open to any holder of an in-profile credential, and gaps
-3, 4 and 10 are closed in source above, gap 9 with gap 3. Of the open gaps, 8
-needs a nonconforming document signed by a governed CA; gap 5 is a mismatch
-without a forgery. Gap 6 is the separate quiet-chain item of task X.6. Gap 10
-affected release integrity, the pin's claim to name one relation, and allowed
-no forgery against any one build.
-
-## Fix proposals awaiting approval
-
-The proposals for gaps 3, 4, 7 and 10 are applied; the others are not. Each changes the relation and
+The changes for gaps 3, 4, 5, 7, 8 and 10 affect the relation and
 the profile identity, so the affected segment and profile descriptors, the
 compiled-profile pin and the fixtures are regenerated from the compilers and
 the maximum proof rerun. Proof sizes below are source-derived from the framing
@@ -473,19 +443,198 @@ count. Choices made within it:
   5280 columns: the 184 SHA public columns in the same schedule are already
   bound by fields 22 to 26. Its saving is unmeasured.
 
-### Gaps 8 and 9: sketches
+### Sibling order
 
-Not worked out to the same precision.
+Gap 8 concerned the missing link between a non-root node's semantic
+ordinal and its DER position. The old domain-95 multiset of document,
+parent, child and count admitted a permutation. Two same-tag siblings
+could exchange roles without changing their positions. Validating
+provenance in the builder could not establish order for an arbitrary
+commitment.
 
-- **Gap 8.** Add each child's start and end to the domain 95 tuple on both
-  sides, and give the grammar ordinal table rows a carried span: the first
-  child of a group starts at the parent's content start, read by a node query
-  on the group's first row, each next child starts where the previous one
-  ends, and the last ends at the parent's content end. The children's spans
-  then tile the parent in ordinal order, so the ordinal is the DER position.
-  This reuses free tuple slots and generic columns, adds a node query to the
-  existing domain 92 lookup and some RFC residues, and needs no column,
-  opening or X5M1 field; the ledger is unchanged.
+The new factor in `rfc5280_stark.rs` uses two previously zero coordinates
+for start and exclusive end. The ordinal table reuses the same columns
+inside its existing retained prefix. The sort scratch holds the source
+node ID in place of a separately recomputed count. The base builder
+copies count and span from that node. The scalar column oracle and the
+batch replay check both endpoints.
+
+At an active ordinal row let N indicate an active successor in this
+family and E indicate N and an equal parent key. Both are constrained
+Boolean. The old group-end checks used disjoint gates N−E and 1−N on
+the same count equation. Their union is 1−E. Using one count equation
+leaves a slot for `E · (next.start − end)`. Both multiply the active
+ordinal selector. This keeps degree four and 34 ordinal residues.
+The rule-table check below uses the same slot on disjoint fixed rows.
+Neither new equation adds a query, column, challenge or private opening.
+
+Work on the fixed native schedules with all local residues zero. Assume exact
+multiset equality for DER stack push/pop, the DER-to-RFC node join and RFC
+domain 95. The byte join additionally identifies the consumed bytes with the
+RFC byte table. Exact domain 94 is needed to bind the parent's own child count
+and role metadata. These are statements outside the first-move collision
+events, before any batching error. No property of a witness constructor enters
+the lemma.
+
+**Positive TLV intervals.** In `der_stark.rs`,
+`evaluate_zk_x509_der_stark_base_residues_into_v1` enforces a nonempty parser
+prefix within 65,536 slots. The first parser row has document, node count,
+offset and depth zero, an empty frame and identifier-first phase. A root
+boundary with a successor advances the document by one and resets the other
+fields. The constant five-bit final document and its slack sum to 18. Thus
+document indices are in 0 through 18. Boolean one-hot selectors, the packed
+phase and the phase transitions give the following successors to phases
+0 through 6, respectively, while parsing continues.
+
+`{1,2}, {1,2}, {3,4}, {3,4}, {0,5,6}, {5,6}, {0,6}`.
+
+Consequently phase 7 cannot occur in the parser. The offset increases by one
+on identifier, length and primitive-content rows, and is preserved on
+finalization and within-document boundaries. Each header starts at the current
+offset, consumes at least its identifier and first length octets and carries
+its start until finalization. The length octet selects a short length or one
+or two continuation bytes. `remaining_one`, `remaining_two` and the
+`256·accumulator + byte` step give a nonnegative length L at most 65,535
+even without the tighter high-byte checks. At finalization,
+`CONTENT_START = OFFSET` and `CONTENT_END = CONTENT_START + L`.
+All these integer sums are below the field characteristic. Thus the full TLV
+interval [start,end) is strictly positive, including for empty content.
+Finalization emits one `node_tuple_v1` with the current node count and
+increments that count on continuation. No other within-document transition
+changes it. Identifier-first forbids count 2,048 by the inverse test on
+`2048 − NODE_COUNT`. Ordinals are unique per document in 0 through 2,047.
+
+**Frame identity and completion.** Induct on parser transitions with a
+mathematical stack of unfinished constructed nodes. Depth equals its size.
+A constructed finalization pushes its own ordinal, start and end into the
+active frame and increases depth. Its `stack_push_tuple_v1` records the
+previous frame under (document, new node ordinal, prior depth). Primitive
+finalization preserves the frame. Identifier, length and primitive rows
+carry the frame fields. On a constructed boundary depth must be positive.
+The current frame ID is the top ordinal by induction, so
+`stack_pop_tuple_v1` uses exactly the key of that earlier push, with depth
+minus one. No other push can have this key, even later in the trace. Exact
+stack equality therefore forces all eight payload fields to that push's
+saved frame. The next frame restores its parent identity and extent,
+updating the previous-child fields for the just-completed node. A primitive
+boundary uses the current parent frame directly. A root boundary empties
+the stack. This proves the induction without assuming a priori that equal
+push/pop multisets imply last-in-first-out order. In particular every pop
+consumes an earlier distinct push and exact equality leaves no pending push.
+
+A nonempty primitive consumes until the zero test on
+`CONTENT_END − OFFSET − 1` selects its last byte. Empty values go straight
+to a boundary on continuation. A nonempty constructed value starts a child
+at its content start. On each non-root child boundary, `boundary_delta`
+tests the actual parent's end minus the current offset, using
+`FRAME_END` for a primitive and saved payload cell 2 for a constructed
+child. Equality forces a constructed parent boundary at the same offset.
+Inequality starts the next child at that offset. No non-root boundary can
+terminate the parser because `last_parser` forces `root_completion`.
+Every constructed node eventually pops. A nonempty one can only pop after
+the equality test, and an empty one pops at its content start. Hence its
+immediate children concatenate exactly from content start to content end.
+Positive lengths and the nonwrapping offset rule out overshooting and later
+returning to that end. This gives nesting, disjoint siblings, and one root
+covering all consumed bytes per document.
+
+The last-row detail matters. `last_parser` forces `CHECK_IS_ZERO` and
+`root_completion`, without explicitly forcing phase 6. Phases 0–3 cannot
+have this zero flag. A final constructed header would leave an unmatched
+push. The other possibilities besides a root boundary are an empty primitive
+root's finalization and a primitive root's last content byte. In the latter
+case that row consumes the byte at OFFSET, so the exclusive end is OFFSET+1.
+The private `DOCUMENT_LEN` is equated to OFFSET on the final parser row
+and earlier root transitions do not require a zero length discrepancy.
+Use the consumed byte intervals for the statement. Do not assume that
+every private length field is the true extent or that the internal document
+product has a verifier endpoint.
+
+**Transfer and order.** In `rfc5280_stark.rs`, `fixed_row` assigns
+SourceNode slots by (document, ordinal) and marks exactly ordinal zero as
+root. The exact node join in `evaluate_rfc5280_relation_with_context_v1`
+therefore transfers each finalization's parent frame, start, content start
+and end to its unique slot. Domain 95 in `grammar_ordinal_factor_v1`
+transfers exactly the non-root tuples
+`(document, parent, child, G, start, end)` to the ordinal table, using D
+there in place of G. The common nonzero tag 95 fixes scalar association.
+Each child occurs once, including children of root ID zero. The root itself
+is excluded by `FIX_SOURCE_NODE_NON_ROOT`.
+
+`private_geometry_residues_v1` and the required first ordinal row give a
+single active table prefix. On it the key `A = 2048·document + parent` is
+injective on parent identities and at most 38,911. With an active successor
+in the family, B is the next key minus the current one, and
+`push_reused_gated_zero_safe_inverse_v1` forces EQUAL exactly for B zero.
+At a change, `B = 1+C` with C an unsigned 16-bit integer, so a decrease
+modulo p is impossible. Thus each parent forms one group. The first group
+and every new group start at CHILD zero. Within a group CHILD increases by
+one and D is constant. At every group end `1−ORDINAL_EQUAL_CONTINUE`
+forces D equal to the last CHILD plus one, including at a full physical
+table boundary. No count wraps. Domain 94 equates the parent's D-weighted
+tuple to unit queries carrying each child's G. Uniqueness of the parent
+slot and the bounded counts ensure that the parent's D is its actual
+number of children, including zero.
+
+For consecutive rows of one group, the new equation forces the next start
+equal to the current end. Each end strictly exceeds its start, so the
+group is strictly increasing by start. The group is a permutation of all
+actual children by exact domain 95. Its only possible order is their DER
+order. In particular its first and last endpoints are already the parent's
+content endpoints by the partition above. A single child is covered by the
+same argument. `populate_degree_normalization_helpers_v1` and the helper
+residues use CHILD as the non-root grammar ordinal. This establishes the
+sibling-order implication independently of the separate proof that the
+grammar, role instances and all semantic consumers are complete.
+
+Controls include `adversarial_activity_restart_inactive_payload_and_document_count_fail`,
+`adversarial_bus_challenge_shape_and_terminal_mutations_fail_closed`,
+`document_product_has_a_recurrence_but_no_verifier_endpoint`,
+`ordinal_product_binds_both_endpoints_and_rejects_coordinated_sibling_swap`
+and `ordinal_group_end_checks_count_at_key_change_prefix_end_and_physical_boundary`.
+The swap checks the two-factor equality and targeted local residues. It
+does not constitute a full-proof mutation replay.
+
+### Absent revocation list and entry count
+
+Gap 5 concerned the difference between an absent OPTIONAL sequence and a
+present zero-length one. `certificate.rs::parse_revoked_certificates_v1`
+rejects the latter. The old grammar allowed the wrapper with no children.
+Also, counting time slots alone would not count an entry with no children.
+
+For each verifier-fixed grammar rule use its child role r, its domain-93
+multiplicity m in `BASE_A`, and the globally carried entry count n. On
+rule rows only, `BASE_B` now carries a quotient b. Require
+
+```
+(r − CrlEntry) (r + 65536 n − CrlEntries) b = m − n.
+```
+
+The fixed roles fit u16 and the entry census lies in 0 through 64. Thus
+the coefficient is zero for the unique CrlEntry rule and for the unique
+CrlEntries rule at n=0. Then every b forces m=n. Otherwise the builder
+takes the unique quotient, using inverse-or-zero for uniform handling.
+Each rule row is required active. Its fixed selector is disjoint from the
+fixed ordinal selector. Multiplication by just the fixed rule selector
+leaves the combined equation of degree at most four.
+
+Under exact domain-93 equality a present wrapper makes a unit query to
+rule 69. Even all 38,912 node slots together cannot wrap the characteristic.
+There is one CRL root, one CrlTbs position and at most one wrapper there.
+Its CrlEntry children all query rule 71. The equation on that rule
+equates their count with n. If the wrapper were empty, n would be zero,
+forcing wrapper multiplicity zero too. Absence remains possible for n=0.
+For positive n, rules 72–74 admit at most one time per entry. Given exact
+domains 100 and 101, all n distinct entry times are required by the census.
+Each entry must therefore have a time and hence both required children.
+This step relies on the temporal identity and serial census arguments.
+
+`empty_crl_requires_absent_entries_even_with_arbitrary_rule_helper`
+checks both unique rules and the key range, tests arbitrary b at the
+singular points and perturbs the count and quotient separately.
+
+### BIT STRING scope
+
 - **Gap 9.** Closed by masking with gap 3; no DER change was made. A DER
   residue binding `BASE_UNUSED_BITS` to the octet on the first content row of
   a BIT STRING stays available should the grammar ever admit another BIT
@@ -504,15 +653,15 @@ Not worked out to the same precision.
 | Wallet ownership digest and low `s` | verifier-fixed Projection constants, SHA call 11, digest block 4 |
 | CRL number, digests and exact timestamps | profile pattern and the four authoritative blocks |
 | Trust-anchor membership | governed-root producer rows of document `1 + depth bit`, four root links, 104 hash links, public root on a fixed CA row |
-| Projection frames to SHA and public digests | verifier-fixed frame constants and expected digests, four Projection-to-SHA links, subject to gap 7 |
-| Strict DER encoding | minimal identifiers (low or high tag form, no `0x80` lead, at most five octets), the universal tag set and form, no end-of-contents; definite minimal lengths up to `0x4000`; canonical BOOLEAN, NULL, INTEGER, ENUMERATED and OID contents; SET OF order by pair products and a zero-safe byte comparator (`der_stark.rs`); BIT STRING unused bits only through the anchored profile patterns (gap 9) |
+| Projection frames to SHA and public digests | verifier-fixed frame constants and expected digests, four Projection-to-SHA links |
+| Strict DER encoding | minimal identifiers (one initial octet and up to five base-128 tag-number octets, no `0x80` lead), the universal tag set and form, no end-of-contents; definite minimal lengths up to `0x4000`; canonical BOOLEAN, NULL, INTEGER, ENUMERATED and OID contents; SET OF order by pair products and a zero-safe byte comparator (`der_stark.rs`); BIT STRING unused bits only through the anchored profile patterns (gap 9) |
 | DER structure and node table | offset one per consumed byte, frame push and pop products equal at the last row with frame identity the unique node ordinal, so spans nest, siblings are contiguous, parents close exactly and the root covers the document; node ordinals unique per document and every node field in the tuple; document count at most 19 with indices one apart (document lengths are checked on the last document only and never exported) |
 | DER to RFC source tables | the eight DER-to-RFC links equate the byte and node products (multiset equality of `(document, address, byte)` and of node tuples); `SourceNode` rows sit at fixed `(document, ordinal)` with prefix activity, so they equal the DER nodes row for row; `SourceByte` rows fix `(document, address)` below 4,096 per top-level document and are otherwise pinned by the multiset equality |
-| Grammar | role, tag, parent role and count by the rule lookup against the verifier-fixed table and the parent lookup with multiplicity the parent's count; exact ordinals and counts force the required children; `(document, role, instance)` unique because the instance formulas are injective and name ordinals are bounded; which sibling takes which ordinal is gap 8 |
-| Embedded documents | each embedded root is node 0 at start 0, its bytes equal the extension value bytes through the copy census (domain 104, live prefix equal to the span), and a fixed slot map assigns its kind, the extension OID being tied to the instance by an anchored `FixedByte` pattern (gap 8) |
+| Grammar | role, tag, parent role and count by the rule lookup against the verifier-fixed table and the parent lookup with multiplicity the parent's count; exact ordinals and counts force the required children; `(document, role, instance)` unique because the instance formulas are injective and name ordinals are bounded; span adjacency in domain 95 fixes each sibling position |
+| Embedded documents | each embedded root is node 0 at start 0, its bytes equal the extension value bytes through the copy census (domain 104, live prefix equal to the span), and a fixed slot map assigns its kind, the extension OID being tied to the instance by an anchored `FixedByte` pattern in DER sibling order |
 | TBS bytes hashed | the variable-output producer reads `(document, START + i)` for every byte of the `CertificateTbs` span through the byte lookup, authenticates the node through the node lookup, and fixes the count to `CONTENT_END − START` |
 | SHA-256 compression and chaining | evaluated through `evaluate_zk_x509_sha_batch_local_residues_over_field_v1`, the capacity AIR and the inner word AIR (`sha_word_stark.rs`); IV and the 64 round constants verifier-fixed as in FIPS 180-4; σ and Σ as XORs of Boolean rotated bits, Ch and Maj by 8-bit chunks; additions mod 2^32 with three carry bits over range-checked operands, at most 5·2^32 so no wrap; word memory with verifier-fixed addresses and a sorted table; blocks chained through fixed addresses, activity a block prefix, inactive rows zero and event-free |
-| SHA-256 padding, message and digest rows | marker `0x80`, zero fill, word 14 zero and word 15 eight times the exact count in the final block, at most one marker; message bytes a prefix with exact count; RFC calls through the SHA union with the carried 13-bit length; Projection calls through the shared products (512 words, length, digest); frame-prefix bytes by fixed masks; eight digest rows forced active at `active_blocks·680 + j`, read by every join on the call's fixed final rows; subject to gap 7 |
+| SHA-256 padding, message and digest rows | marker `0x80`, zero fill, word 14 zero and word 15 eight times the exact count in the final block, at most one marker; message bytes a prefix with exact count; RFC calls through the SHA union with the carried 13-bit length; Projection calls through the shared products (512 words, length, digest); frame-prefix bytes by fixed masks; eight digest rows forced active at `active_blocks·680 + j`, read by every join on the call's fixed final rows |
 | SHA union endpoints | the 24 union links close the SHA, RFC-role and Projection products at verifier-fixed points (see Observations); calls 13 to 15 are computed but no join reads them |
 | P-256 field and group arithmetic | 16-bit limbs; every operand and result below the selected modulus by a borrow chain; `a·b = c + q·m` and `a ± b = c ± q·m` as exact integer identities with row residues below 2^41; complete Renes–Costello–Batina formulas for a = −3; one-hot window selection with constant Boolean bits, verifier-fixed generator table kG for k ≤ 15; `Z·Z⁻¹ = 1`, so R is not the identity; digest and `x(R)` reduced mod n with the result below n; strict low-s for the wallet; Q on the curve (`p256_air.rs`, `p256_group_air.rs`, `p256_window_air.rs`, `p256_reduction_air.rs`) |
 | ECDSA equation and P-256 buses | complete schedule in `constrain_p256_ecdsa_from_source_v1`: `r·r⁻¹` and `s·s⁻¹` asserted equal to a pinned 1 with canonical operands, so `1 ≤ r, s < n`; e from the joined digest bytes as bits2int, reduced mod n; `u1 = e·s⁻¹`, `u2 = r·s⁻¹`; the 256 bits of each joined to the window bits by the scalar-bit bus; `x(R) mod n` asserted equal to r; value bus with verifier-fixed ids, limbs and access kinds and `EQUAL_NEXT` chains; cross-trace chain writer to window to reductions to low-s to sink, both ends one; every link per signature; optional sink 2 selects the dummy only when its Boolean activity, joined to the RFC, is zero; sinks 0 to 3 take `r` and `s` from the document's strict-DER `signatureValue` through the `SignatureScalar` family and key blocks 11 to 14 (gap 4) |
@@ -653,7 +802,6 @@ validation. A relation change alters the profile identity, so descriptors,
 pins and fixtures are regenerated from the actual compiler and the maximum
 proof is rerun.
 
-TODO(X.3): as the owner approves it, close gap 8; add forged-proof controls
-for gaps 1, 2, 3, 4 and 7 and for each new closure; read the parts listed
-under [Not yet read](#not-yet-read); then repeat this read against the
-changed relation.
+TODO(X.3) Add full forged-proof controls for gaps 1, 2, 3, 4, 5, 7 and 8.
+Read the parts listed under [Not yet read](#not-yet-read) and repeat this
+read against the changed relation.

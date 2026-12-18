@@ -32,8 +32,9 @@
 //! against it, at creation and at every restore.
 //!
 //! Runtime proposals use the distinct original-signed creator in `runtime_upgrade`; generic
-//! creation cannot supply their notice or admission time. Runtime-only G3 is connected behind
-//! the certificate owner. TODO(design §12.3, slice 5): qualify production ballot authority and
+//! creation cannot supply their notice or admission time. SCCP additionally requires a
+//! qualified ballot and the exact proposal retained by its own admission owner.
+//! TODO(design §12.3, slice 5): qualify production ballot authority and
 //! implement other proposal effects. This release creates candidate-testing attempts, and
 //! production runtime-upgrade attempts only under Taira's activated network-bootstrap
 //! certificate (`runtime::taira_parliament_bootstrap`) while the G3 result owner is selected.
@@ -189,8 +190,13 @@ fn committed_purpose(
 ) -> Result<ParliamentBallotPurposeV1, Error> {
     let candidate = committed_candidate(state)?;
     let bootstrap = committed_bootstrap(state)?;
-    ParliamentBallotPurposeV1::select_v1(bootstrap.as_ref(), candidate.as_ref(), proposal)
-        .map_err(refused)
+    let purpose =
+        ParliamentBallotPurposeV1::select_v1(bootstrap.as_ref(), candidate.as_ref(), proposal)
+            .map_err(refused)?;
+    if matches!(purpose, ParliamentBallotPurposeV1::Qualified(_)) {
+        require_recorded_purpose(&purpose, proposal, state)?;
+    }
+    Ok(purpose)
 }
 
 /// Require that the authority `purpose` was recorded under still holds for `proposal`: the
@@ -208,7 +214,10 @@ pub(crate) fn require_recorded_purpose(
         ParliamentBallotPurposeV1::CandidateTesting(policy) => {
             committed_candidate(state)? == Some(*policy)
         }
-        ParliamentBallotPurposeV1::Qualified(_) => true,
+        ParliamentBallotPurposeV1::Qualified(digest) => {
+            crate::governance::parliament_anonymous::qualification::qualified_record().is_some()
+                && Some(*digest) == iroha_data_model::governance::anonymous_ballot::PARLIAMENT_BALLOT_QUALIFICATION_V1
+        },
         ParliamentBallotPurposeV1::NetworkBootstrap(bootstrap) => {
             committed_bootstrap(state)? == Some(*bootstrap)
         }
@@ -225,7 +234,7 @@ pub(crate) fn require_recorded_purpose(
 /// The protocol-defined pipeline of `proposal` in the anonymous family, with its risk tier: the
 /// baseline's bodies for the proposal kind, followed by the conditional Confirmation Jury of a
 /// binding pipeline. The caller cannot choose either.
-fn anonymous_pipeline_v1(proposal: &ProposalKind) -> (RiskTierV1, Vec<ParliamentBody>) {
+pub(crate) fn anonymous_pipeline_v1(proposal: &ProposalKind) -> (RiskTierV1, Vec<ParliamentBody>) {
     let (risk_tier, required) =
         crate::governance::parliament::parliament_attempt_policy_v1(proposal);
     let mut bodies: Vec<ParliamentBody> = required.iter().map(|body| body.body).collect();
@@ -305,7 +314,7 @@ fn create_attempt(
     if matches!(&request.proposal, ProposalKind::SccpRouteGovernance(_)) {
         // Neither generic attempt creation nor a retry may substitute a candidate
         // ballot or a runtime-only bootstrap for the binding SCCP ballot.
-        super::sccp::governance::require_parliament_attempt(&*state.world)?;
+        super::sccp::governance::require_parliament_attempt(state)?;
     }
     if let Some(reason) = request
         .proposal
@@ -339,8 +348,8 @@ fn create_attempt(
         return Err(refused("the anonymous Parliament attempt already exists"));
     }
     // Both the spent units and the ceiling belong to the proposal lineage (§8.1).
-    let (inherited, randomness_redraws_before_attempt) = match previous_id {
-        None => (None, 0),
+    let (inherited, randomness_redraws_before_attempt, previous_status) = match previous_id {
+        None => (None, 0, crate::state::GovernanceProposalStatus::Proposed),
         Some(previous) => {
             let predecessor = attempts.get(&previous).ok_or_else(|| {
                 refused("an anonymous Parliament retry requires its exact predecessor")
@@ -359,7 +368,13 @@ fn create_attempt(
             let used = predecessor
                 .randomness_redraws_used()
                 .map_err(|error| refused(format!("predecessor redraw count: {error}")))?;
-            (Some((*predecessor.purpose(), ceiling)), used)
+            (
+                Some((*predecessor.purpose(), ceiling)),
+                used,
+                crate::state::GovernanceProposalStatus::from_attempt_status(
+                    predecessor.attempt().status,
+                ),
+            )
         }
     };
     let purpose = if let Some((purpose, _)) = inherited {
@@ -377,10 +392,7 @@ fn create_attempt(
             .world
             .governance_proposals
             .get(content.as_bytes())
-            .is_none_or(|row| {
-                row.kind != request.proposal
-                    || row.status != crate::state::GovernanceProposalStatus::Proposed
-            })
+            .is_none_or(|row| row.kind != request.proposal || row.status != previous_status)
         {
             return Err(refused("SCCP requires the exact open governance proposal"));
         }
@@ -442,6 +454,22 @@ fn create_attempt(
         },
     )
     .map_err(|error| anonymous_refusal(&error, state))?;
+    if previous_id.is_some() && matches!(attempt.proposal(), ProposalKind::SccpRouteGovernance(_)) {
+        // Reopen only after the exact predecessor, retained proposal, live heads, current
+        // qualification and casting capacity all passed admission in this same child.
+        let mut proposal = crate::state::parliament_anonymous_tables::sccp_proposal(
+            &*state.world,
+            &attempt,
+            state.network_id(),
+        )
+        .map_err(refused)?
+        .clone();
+        proposal.status = crate::state::GovernanceProposalStatus::Proposed;
+        state
+            .world
+            .put_governance_proposal(*content.as_bytes(), proposal)
+            .map_err(refused)?;
+    }
     store_attempt(&mut state.world, id, attempt);
     Ok(())
 }
@@ -462,6 +490,20 @@ impl Execute for SubmitAnonymousParliamentTransitionV1 {
                 | Transition::CloseQualificationEarly
                 | Transition::ClosePhaseEarly(_)
         ) {
+            if state
+                .world
+                .parliament_anonymous_attempts
+                .get(&id)
+                .is_some_and(|attempt| {
+                    matches!(attempt.proposal(), ProposalKind::SccpRouteGovernance(_))
+                })
+            {
+                // SCCP has no clerk. The risk is fixed by its constitutional pipeline and
+                // the pass advances its windows without a discretionary early close.
+                return Err(refused(
+                    "SCCP risk and lifecycle deadlines are core-derived",
+                ));
+            }
             require_parliament_manager(authority, state)?;
         }
         let now_ms = block_time_ms(state)?;

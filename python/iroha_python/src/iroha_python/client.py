@@ -11675,6 +11675,47 @@ class TransactionStatusError(RuntimeError):
         super().__init__(f"transaction {hash_hex} reported failure status {status_repr}")
 
 
+def _wait_for_submitted_transaction(
+    waiter: Callable[..., Any],
+    hash_hex: str,
+    *,
+    timeout: Optional[float],
+    **options: Any,
+) -> Dict[str, Any]:
+    """Require a timely, matching global result even when the waiter is delegated."""
+    deadline = None if timeout is None else time.monotonic() + float(timeout)
+
+    def check_deadline(cause: Optional[Exception] = None) -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"transaction {hash_hex} did not reach finality within {timeout} seconds"
+            ) from cause
+
+    try:
+        try:
+            observation = waiter(hash_hex, timeout=timeout, **options)
+            check_deadline()
+            status = _normalize_public_pipeline_status(observation, hash_hex)
+        except TimeoutError:
+            # The built-in poller can report a more specific deadline or attempt limit.
+            raise
+        except Exception as error:
+            check_deadline(error)
+            raise
+        check_deadline()
+        kind = status["status"]["kind"]
+        if status["scope"] == "global" and status["resolved_from"] == "state":
+            if kind == "Applied":
+                return status
+            if kind in {"Rejected", "Expired"}:
+                raise TransactionStatusError(hash_hex, kind, status)
+        raise ValueError(f"transaction {hash_hex} requires global state-resolved Applied finality")
+    except BaseException as exc:
+        # Propagate the original error or interruption with the identity to reconcile.
+        exc.__dict__["signed_transaction_hash_hex"] = hash_hex
+        raise
+
+
 class DataModelMismatchError(RuntimeError):
     """Raised when the node data model version does not match the SDK."""
 
@@ -12252,23 +12293,24 @@ class ToriiClient(
                 stream=True,
             )
             return self._read_transaction_acknowledgment(response, endpoint, hash_hex, crypto)
-        except (
-            requests.Timeout,
-            requests.ConnectionError,
-            requests.exceptions.ChunkedEncodingError,
-            TimeoutError,
-        ) as exc:
+        except BaseException as exc:
             if (
-                not return_pending_on_timeout
-                or isinstance(exc, requests.ConnectTimeout)
-                or (response is not None and response.status_code != 202)
+                return_pending_on_timeout
+                and isinstance(exc, (
+                    requests.Timeout, requests.ConnectionError,
+                    requests.exceptions.ChunkedEncodingError, TimeoutError,
+                ))
+                and not isinstance(exc, requests.ConnectTimeout)
+                and (response is None or response.status_code == 202)
             ):
-                raise
-            return {
-                "ok": False,
-                "status": "submission_timeout_pending_status",
-                "error": str(exc),
-            }
+                return {
+                    "ok": False,
+                    "status": "submission_timeout_pending_status",
+                    "error": str(exc),
+                }
+            # Only the validated wire hash is authoritative after dispatch starts.
+            exc.__dict__["signed_transaction_hash_hex"] = hash_hex
+            raise
 
     def _read_transaction_acknowledgment(
         self, response: requests.Response, endpoint: str, hash_hex: str, crypto: ModuleType
@@ -12782,9 +12824,11 @@ class ToriiClient(
             interval=interval, timeout=timeout, max_attempts=max_attempts,
             on_status=on_status, submitting=True,
         )
+        waiter = self._submission_waiter()
         self._submit_signed_transaction(envelope.signed_transaction_versioned, hash_hex)
 
-        return self.wait_for_transaction_status(
+        return _wait_for_submitted_transaction(
+            waiter,
             hash_hex,
             interval=interval,
             timeout=timeout,
@@ -16301,6 +16345,13 @@ class ToriiClient(
             "trigger_completions": list(trigger_completions),
         }
 
+    def _submission_waiter(self) -> Callable[..., Any]:
+        """Bind the wait implementation before a POST can change client state."""
+        waiter = getattr(self, "wait_for_transaction_status", None)
+        if not callable(waiter):
+            raise TypeError("submission requires a callable wait_for_transaction_status")
+        return waiter
+
     def wait_for_transaction_status(
         self,
         hash_hex: str,
@@ -16366,7 +16417,11 @@ class ToriiClient(
             # the requested hash and snapshot it before notifying the observer.
             payload = None
             if observation is not None:
-                payload = _normalize_public_pipeline_status(observation, normalized_hash)
+                try:
+                    payload = _normalize_public_pipeline_status(observation, normalized_hash)
+                except Exception:
+                    remaining_seconds()
+                    raise
                 if payload["scope"] != "global":
                     raise ValueError(
                         "transaction status response.scope must be exactly global while waiting"
@@ -16503,11 +16558,13 @@ class ToriiClient(
         max_attempts: Optional[int] = None,
         on_status: Optional[Callable[[Optional[str], Any, int], None]] = None,
     ) -> Mapping[str, Any]:
+        waiter = None
         if wait:
             _validate_transaction_wait_options(
                 interval=interval, timeout=timeout, max_attempts=max_attempts,
                 on_status=on_status, submitting=True,
             )
+            waiter = self._submission_waiter()
         envelope = self._sign_transaction_draft(
             draft,
             private_key=private_key,
@@ -16522,8 +16579,9 @@ class ToriiClient(
             "hash": hash_hex,
             "submission": status,
         }
-        if wait:
-            result["terminal"] = self.wait_for_transaction_status(
+        if waiter is not None:
+            result["terminal"] = _wait_for_submitted_transaction(
+                waiter,
                 hash_hex,
                 interval=interval,
                 timeout=timeout,
@@ -19000,7 +19058,8 @@ class ToriiClient(
                         normalized_status,
                     )
             final_payloads.append(
-                self.wait_for_transaction_status(
+                _wait_for_submitted_transaction(
+                    self._submission_waiter(),
                     tx_hash,
                     interval=interval,
                     timeout=None if timeout_ms is None else timeout_ms / 1000.0,

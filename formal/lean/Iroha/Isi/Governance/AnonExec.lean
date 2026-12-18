@@ -266,8 +266,10 @@ isi "iroha.governance.parliament.anonymous.attempt.create.v1" where
     "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn require_parliament_attempt(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available()", "crates/iroha_core/src/governance/parliament_anonymous.rs::fn validate_bindings(", "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt("]
+    "crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_successor(",
+    "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::pub(crate) fn require_recorded_purpose(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn require_parliament_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub(crate) fn parliament_binding_ballot_available(", "crates/iroha_core/src/governance/parliament_anonymous.rs::fn validate_bindings(", "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

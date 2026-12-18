@@ -1187,6 +1187,45 @@ fn adversarial_bus_challenge_shape_and_terminal_mutations_fail_closed() {
     assert!(residues.iter().any(|residue| *residue != F::ZERO));
 }
 #[test]
+fn document_product_has_a_recurrence_but_no_verifier_endpoint() {
+    let challenges = challenges();
+    let base = build_zk_x509_der_stark_base_v1(&[&[0x30, 0x02, 0x05, 0x00]]).unwrap();
+    let trace = build_zk_x509_der_stark_trace_v1(base, &challenges).unwrap();
+    let schedule = compile_zk_x509_der_stark_fixed_schedule_v1(ZkX509DerStarkShapeV1);
+    let last = ZK_X509_DER_STARK_TRACE_SIZE_V1 - 1;
+    let aux = zk_x509_der_stark_aggregate_aux_row_v1(&trace, last).unwrap();
+    let evaluate = |row: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1]| {
+        evaluate_zk_x509_der_stark_local_residues_v1(
+            &zk_x509_der_stark_aggregate_base_row_v1(&trace.base, last).unwrap(),
+            &zk_x509_der_stark_aggregate_base_row_v1(&trace.base, 0).unwrap(),
+            row,
+            &zk_x509_der_stark_aggregate_aux_row_v1(&trace, 0).unwrap(),
+            &schedule.fixed_row(last).unwrap(),
+            &schedule.fixed_row(0).unwrap(),
+            &challenges,
+            ZkX509DerStarkPublicTerminalsV1,
+        )
+        .unwrap()
+    };
+    let baseline = evaluate(&aux);
+    assert_eq!(baseline, vec![F::ZERO; 670 + 4 * 55]);
+    assert_eq!(zk_x509_der_terminal_columns_v1().len(), 8);
+    for lane in 0..ZK_X509_DER_STARK_BUS_LANES_V1 {
+        let before = AUX_DOCUMENT_BEFORE + lane;
+        let after = AUX_DOCUMENT_AFTER + lane;
+        assert!(!zk_x509_der_terminal_columns_v1().contains(&after));
+        let mut changed = aux;
+        changed[after] = changed[after].add(F::ONE);
+        let mut expected = baseline.clone();
+        expected[670 + 55 * lane + 2 * 3] = F::ONE;
+        assert_eq!(evaluate(&changed), expected);
+        // This is a local last-row check. The previous row still constrains the carry.
+        changed[before] = changed[before].add(F::ONE);
+        assert_eq!(evaluate(&changed), baseline);
+    }
+}
+
+#[test]
 fn hiding_der_stack_after_values_have_independent_current_residues() {
     let evaluate = |aux: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1],
                     next_aux: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1]| {

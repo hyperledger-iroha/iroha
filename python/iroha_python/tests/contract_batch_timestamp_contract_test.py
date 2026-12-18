@@ -7,8 +7,11 @@ These checks do not qualify the native encoder, cryptography, or a live transact
 from __future__ import annotations
 
 import ast
+import hmac
 import math
+import re
 import sys
+import time
 import types
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,15 +92,20 @@ def boundary(monkeypatch):
     client_module = types.ModuleType(f"{PACKAGE}.client")
     client_module.__package__ = PACKAGE
     client_module.__dict__.update(
-        Mapping=Mapping, requests=requests, math=math,
+        Mapping=Mapping, requests=requests, math=math, time=time, hmac=hmac, re=re,
+        _PIPELINE_STATUS_KINDS=frozenset({"Applied"}),
         _require_crypto=lambda: tx,
         _require_exact_non_empty_string=tx._require_exact_non_empty_string,
         _normalize_contract_call_metadata=lambda metadata, **kwargs: dict(metadata or {}),
-        _extract_pipeline_status_kind=lambda value: value["kind"],
     )
-    _load_source(client_module, "torii_client_pipeline_status.py", {"_validate_transaction_wait_options"})
-    _load_source(client_module, "client.py", set(), {"ToriiClient": {
-        "_transaction_draft", "_submit_transaction_draft_result", "_sign_transaction_draft",
+    _load_source(client_module, "torii_client_pipeline_status.py", {
+        "_validate_transaction_wait_options", "_extract_pipeline_status_kind",
+    })
+    _load_source(client_module, "client.py", {
+        "_wait_for_submitted_transaction", "_normalize_public_pipeline_status",
+        "_require_exact_pipeline_transaction_hash",
+    }, {"ToriiClient": {
+        "_transaction_draft", "_submit_transaction_draft_result", "_sign_transaction_draft", "_submission_waiter",
         "call_contract_batch_and_wait", "_require_chain_discriminant", "submit_transaction_envelope_and_wait",
         "submit_transaction_draft_and_wait", "build_and_submit_transaction",
     }})
@@ -116,7 +124,13 @@ def boundary(monkeypatch):
 
     client._submit_signed_transaction = submit
     polls = []
-    client.wait_for_transaction_status = lambda hash_hex, **kwargs: polls.append(hash_hex) or {"kind": "Applied"}
+    def wait(hash_hex, **kwargs):
+        polls.append(hash_hex)
+        return {
+            "hash": hash_hex, "status": {"kind": "Applied", "block_height": 1},
+            "scope": "global", "resolved_from": "state",
+        }
+    client.wait_for_transaction_status = wait
     instruction = Instruction()
     binding = {"version": 1, "items": [{"index": 0, "kind": "instruction"}]}
     client.prepare_contract_call_batch = lambda entries: types.SimpleNamespace(

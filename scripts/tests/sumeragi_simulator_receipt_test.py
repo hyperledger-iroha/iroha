@@ -47,10 +47,21 @@ def transcript(signing=False, *, omit=None):
     "sim::tests::f24_restored_keys_lose_local_provenance_before_instance_installation",
     "sim::tests::f24_two_deleted_records_reanchor_with_only_five_responders",
     "sim::tests::f01_demoted_successor_withholds_its_own_votes",
+    "sim::world::clock_guard::tests::clock_guard_committed_parent_wait_retains_work_until_clock_recovery",
+    "sim::world::clock_guard::tests::clock_guard_completed_payload_waits_after_build_latency_backstep",
+    "sim::world::clock_guard::tests::clock_guard_fresh_proposal_waits_after_authored_queue_backstep",
+    "sim::world::clock_guard::tests::det_ct1_world_retained_execution_rechecks_rewind_before_first_prepare",
+    "sim::world::clock_guard::tests::det_ct5_world_retained_execution_rechecks_clock_at_first_prepare",
+    "sim::world::clock_guard::tests::f33_hidden_prepareqc_due_work_block_commits_after_lag",
+    "sim::tests::amx_final_payment::amx_final_payment_client_expiry_uses_the_certified_wall_epoch",
+    "sim::tests::amx_final_payment::amx_final_payment_silent_participant_requires_actionable_abort",
+    "sim::tests::amx_final_payment::amx_final_payment_certified_abort_delivery_rebuilds_after_relayer_restart",
     "machine::tests::signing::det_prepare_context_restart_reservation_alone_is_uncertified",
+    "availability::artifact::tests::det_signing_refusal_manifest_retains_original_request",
+    "availability::artifact::tests::det_signing_refusal_row_retains_completed_signatures",
 ])
 def test_discovery_cannot_omit_required_regressions(name):
-    signing = name.startswith(receipt.SIGNING)
+    signing = not name.startswith("sim::")
     lines, inventory = transcript(signing, omit=name)
     with pytest.raises(SystemExit, match=name):
         receipt.check_receipt("\n".join(lines), inventory, signing)
@@ -64,6 +75,7 @@ def test_nightly_success(signing, capsys):
     assert ("420000" in output) == (not signing)
     workflow = (ROOT / ".github/workflows/nightly_sumeragi.yml").read_text()
     assert "sim:: --show-output" in workflow
+    assert "machine::tests::signing:: availability::artifact::tests::det_signing_refusal_ --show-output" in workflow
     assert "sumeragi-signing.log --inventory sumeragi-inventory.txt --signing" in workflow
     assert "sim::tests::f22_idle_chain_100k_intervals" in workflow
     assert "sumeragi-idle.log --inventory sumeragi-inventory.txt --idle" in workflow
@@ -169,6 +181,15 @@ def test_nightly_seed_receipt(fault):
     "det_signing_refusal_prepare_preserves_reservation_without_pooling",
     "det_signing_refusal_commit_preserves_lock_without_pooling",
     "det_signing_refusal_timeout_preserves_original_high_qc_on_retry",
+    "det_signing_refusal_current_timeout_retries_with_prior_timeout_retained",
+    "det_signing_retry_retains_restored_proposal_until_delayed_body_arrives",
+    "det_signing_refusal_echo_does_not_consume_rate_limit",
+    "det_signing_refusal_worker_event_is_only_local_telemetry",
+    "det_aggregation_refusal_retains_verified_votes_without_certificates",
+    "det_prepare_context_uses_later_authenticated_qc_with_cached_valid_result",
+    "det_ct3_successful_proposal_signature_is_durable_before_publication",
+    "det_ct3_restore_authenticates_stored_successful_proposal_signature",
+    "det_ct5_successful_prepare_signature_is_exact_durable_and_authenticated_on_restart",
     "det_ct5_signer_resource_retry_rechecks_freshness_and_genuine_pqc_exempts",
     "det_ct5_cached_execution_waits_for_stage_and_checks_actual_first_signing_time",
 ])

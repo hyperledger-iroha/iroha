@@ -39,13 +39,19 @@ use iroha_data_model::{
             BallotScopeV1, ParliamentBallotBoardRecordV1, ParliamentBallotParametersV1,
             ParliamentBallotPurposeV1, ParliamentCredentialRecordV1,
         },
-        types::{AssignmentId, GovernanceAttemptId},
+        types::{
+            AssignmentId, GovernanceAttemptId, GovernanceAttemptStatusV1, ProposalContentId,
+            ProposalKind,
+        },
     },
 };
 use iroha_primitives::numeric::Quantity;
 use mv::storage::StorageReadOnly;
 
-use super::{CitizenshipRecord, WorldReadOnly, WorldTransaction};
+use super::{
+    CitizenshipRecord, GovernanceProposalRecord, GovernanceProposalStatus, WorldReadOnly,
+    WorldTransaction,
+};
 use crate::governance::parliament_anonymous::{
     AnonymousElectionCredentialsV1, AnonymousParliamentAttemptStateV1, AnonymousParliamentErrorV1,
 };
@@ -183,8 +189,131 @@ pub(crate) enum AnonymousTablesRestoreError {
     Invalid(String),
     /// The node could not rebuild a seal or board: a local failure, never a verdict.
     Local(AnonymousParliamentErrorV1),
-    /// The node could not read the original activated certificate or root scope.
+    /// The original local refusal while reading or recomputing authenticated state.
     Authority(crate::execution_attempt::ExecutionDeferred),
+}
+
+/// Preserve a typed codec refusal before collapsing other local verifier failures.
+fn restore_attempt_refusal(
+    id: &GovernanceAttemptId,
+    error: AnonymousParliamentErrorV1,
+) -> AnonymousTablesRestoreError {
+    if let Some(original) = error.original_codec_refusal() {
+        AnonymousTablesRestoreError::Authority(original.clone().into())
+    } else if error.is_local() {
+        AnonymousTablesRestoreError::Local(error)
+    } else {
+        AnonymousTablesRestoreError::Invalid(format!(
+            "anonymous Parliament attempt {id:?}: {error}"
+        ))
+    }
+}
+
+/// Failure to recompute a receipt under local allocation pressure is retryable.
+fn restore_digest_refusal(
+    id: &GovernanceAttemptId,
+    error: iroha_data_model::governance::anonymous_ballot::AnonymousBallotCodecErrorV1,
+) -> AnonymousTablesRestoreError {
+    use iroha_data_model::governance::anonymous_ballot::AnonymousBallotCodecErrorV1;
+
+    match error {
+        AnonymousBallotCodecErrorV1::DecodeUnavailable(original) => {
+            AnonymousTablesRestoreError::Authority(original.into())
+        }
+        other => AnonymousTablesRestoreError::Invalid(format!(
+            "runtime enactment receipt {id:?}: attempt State digest: {other}"
+        )),
+    }
+}
+
+/// Join the stored SCCP proposal to this network and its exact, qualified Parliament
+/// attempt. A candidate-testing or bootstrap attempt cannot own a production proposal.
+pub(crate) fn sccp_proposal<'a>(
+    world: &'a (impl WorldReadOnly + ?Sized),
+    attempt: &AnonymousParliamentAttemptStateV1,
+    network_id: &NetworkId,
+) -> Result<&'a GovernanceProposalRecord, &'static str> {
+    let ProposalKind::SccpRouteGovernance(payload) = attempt.proposal() else {
+        return Err("SCCP attempt names another proposal kind");
+    };
+    let (risk, pipeline) =
+        crate::smartcontracts::isi::parliament_anonymous::anonymous_pipeline_v1(attempt.proposal());
+    if payload.proposal.network_id != *network_id
+        || attempt.attempt().risk_tier != risk
+        || !attempt
+            .policy()
+            .required_bodies
+            .iter()
+            .map(|entry| entry.body)
+            .eq(pipeline)
+    {
+        return Err("SCCP attempt names another network, risk tier or body pipeline");
+    }
+    if !matches!(attempt.purpose(), ParliamentBallotPurposeV1::Qualified(_))
+        || attempt.purpose().require_production().is_err()
+    {
+        return Err("SCCP attempt lacks a qualified binding ballot");
+    }
+    world
+        .governance_proposals()
+        .get(attempt.attempt().proposal_content_id.as_bytes())
+        .filter(|row| &row.kind == attempt.proposal())
+        .ok_or("SCCP attempt does not match the original governance proposal")
+}
+
+/// Proposal status is the projection of the most recent attempt, independent of the
+/// storage order of attempt identifiers. Only restore scans the retained history.
+pub(crate) fn latest_sccp_attempts(
+    world: &impl WorldReadOnly,
+) -> BTreeMap<ProposalContentId, (u32, GovernanceAttemptStatusV1)> {
+    let mut latest = BTreeMap::new();
+    for (_, attempt) in world.parliament_anonymous_attempts().iter() {
+        if matches!(attempt.proposal(), ProposalKind::SccpRouteGovernance(_)) {
+            let record = attempt.attempt();
+            let current = latest
+                .entry(record.proposal_content_id)
+                .or_insert((record.sequence, record.status));
+            if record.sequence > current.0 {
+                *current = (record.sequence, record.status);
+            }
+        }
+    }
+    latest
+}
+
+fn validate_sccp_proposals(
+    cut: &impl WorldReadOnly,
+    network_id: &NetworkId,
+) -> Result<(), AnonymousTablesRestoreError> {
+    use AnonymousTablesRestoreError::Invalid;
+    let latest = latest_sccp_attempts(cut);
+    for (_, attempt) in cut.parliament_anonymous_attempts().iter() {
+        if matches!(attempt.proposal(), ProposalKind::SccpRouteGovernance(_)) {
+            sccp_proposal(cut, attempt, network_id).map_err(|reason| Invalid(reason.into()))?;
+        }
+    }
+    for (id, proposal) in cut.governance_proposals().iter() {
+        if matches!(proposal.kind, ProposalKind::SccpRouteGovernance(_)) {
+            let expected = latest
+                .get(&ProposalContentId::new(*id))
+                .map_or(GovernanceProposalStatus::Proposed, |(_, status)| {
+                    GovernanceProposalStatus::from_attempt_status(*status)
+                });
+            if proposal.status != expected {
+                return Err(Invalid(
+                    "SCCP proposal differs from its latest anonymous attempt".into(),
+                ));
+            }
+        }
+    }
+    if cut.parliament_attempts().iter().any(|(_, baseline)| {
+        cut.governance_proposals()
+            .get(baseline.proposal_content_id().as_bytes())
+            .is_some_and(|row| matches!(row.kind, ProposalKind::SccpRouteGovernance(_)))
+    }) {
+        return Err(Invalid("a timed-OVN attempt cannot govern SCCP".into()));
+    }
+    Ok(())
 }
 
 /// Check the anonymous Parliament tables of `cut`, a cut at committed `height` on the network
@@ -268,6 +397,16 @@ pub(crate) fn validate_cut(
                 .to_owned(),
         ));
     }
+    if !uninstalled.contains(&"parliament_anonymous_attempts") {
+        use crate::governance::parliament_anonymous::{
+            ballot_capacity, world_pass::AnonymousPassWorldErrorV1 as PassError,
+        };
+        ballot_capacity::validated_parameters(cut).map_err(|error| match error {
+            PassError::Execution(original) => AnonymousTablesRestoreError::Authority(original),
+            other => Invalid(other.to_string()),
+        })?;
+    }
+    validate_sccp_proposals(cut, network_id)?;
     validate_runtime_enactments(cut, height)?;
     if let Some((assignment, _)) = registrations
         .iter()
@@ -327,13 +466,7 @@ pub(crate) fn validate_cut(
 
     let mut authority = None;
     for (id, attempt) in attempts.iter() {
-        let refuse = |error: AnonymousParliamentErrorV1| {
-            if error.is_local() {
-                AnonymousTablesRestoreError::Local(error)
-            } else {
-                Invalid(format!("anonymous Parliament attempt {id:?}: {error}"))
-            }
-        };
+        let refuse = |error| restore_attempt_refusal(id, error);
         attempt.validate(network_id).map_err(refuse)?;
         attempt
             .validate_restored_retry_v1(|previous| attempts.get(previous))
@@ -411,11 +544,7 @@ fn validate_runtime_enactments(
             iroha_data_model::governance::anonymous_ballot::digests::attempt_state_digest_v1(
                 attempt,
             )
-            .map_err(|error| {
-                Invalid(format!(
-                    "runtime enactment receipt {id:?}: attempt State digest: {error}"
-                ))
-            })?;
+            .map_err(|error| restore_digest_refusal(id, error))?;
         if executed.at != receipt.anchor
             || attempt.attempt().status != receipt.status
             || attempt.attempt().stage != receipt.stage
@@ -435,4 +564,37 @@ fn validate_runtime_enactments(
         )));
     }
     Ok(())
+}
+
+#[test]
+fn parliament_restore_preserves_original_attempt_and_receipt_codec_refusals() {
+    use iroha_data_model::governance::anonymous_ballot::AnonymousBallotCodecErrorV1;
+
+    let id = GovernanceAttemptId::new([0x51; 32]);
+    let refusal = norito::core::with_decode_limits_scope(
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || norito::core::classify_decode_attempt(|| norito::core::reserve_decode_allocation(1)),
+    )
+    .unwrap_err();
+    let original = refusal.local_refusal().unwrap();
+    for classified in [
+        restore_attempt_refusal(&id, refusal.into()),
+        restore_digest_refusal(
+            &id,
+            AnonymousBallotCodecErrorV1::DecodeUnavailable(original.clone()),
+        ),
+    ] {
+        let AnonymousTablesRestoreError::Authority(deferred) = classified else {
+            panic!("restore must defer with the original owner");
+        };
+        assert_eq!(deferred.decode_refusal(), Some(&original));
+    }
+    assert!(matches!(
+        restore_attempt_refusal(&id, AnonymousParliamentErrorV1::StaleItem),
+        AnonymousTablesRestoreError::Invalid(_)
+    ));
+    assert!(matches!(
+        restore_digest_refusal(&id, AnonymousBallotCodecErrorV1::InvalidTag),
+        AnonymousTablesRestoreError::Invalid(_)
+    ));
 }

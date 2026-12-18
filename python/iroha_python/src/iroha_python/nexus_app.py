@@ -546,11 +546,15 @@ _TRANSACTION_WAIT_OPTION_FIELDS = frozenset(
         "on_status",
     }
 )
+# Match iroha_data_model::transaction::DEFAULT_TRANSACTION_TIME_TO_LIVE.
+_DEFAULT_TRANSACTION_TTL_MS = 100_000
 
 
 def _transaction_wait_options(
     value: Optional[Mapping[str, Any]], *, wait: bool,
 ) -> dict[str, Any]:
+    if type(wait) is not bool:
+        raise NexusAppError("invalid_wait_options", "wait must be a boolean")
     if value is None:
         return {}
     if not isinstance(value, Mapping):
@@ -563,11 +567,12 @@ def _transaction_wait_options(
             "wait_options contains unsupported fields: "
             + ", ".join(sorted(repr(key) for key in unsupported)),
         )
-    if wait:
-        try:
-            _validate_transaction_wait_options(**options, submitting=True)
-        except (TypeError, ValueError) as exc:
-            raise NexusAppError("invalid_wait_options", str(exc)) from exc
+    if not wait and options:
+        raise NexusAppError("invalid_wait_options", "wait_options require wait=True")
+    try:
+        _validate_transaction_wait_options(**options, submitting=True)
+    except (TypeError, ValueError) as exc:
+        raise NexusAppError("invalid_wait_options", str(exc)) from exc
     return options
 
 
@@ -1225,9 +1230,9 @@ class NexusAppClient:
         return NexusApprovedAccount(account, bytes(signing_public_key_bytes), updated)
 
     def build_transfer_draft(self, input: NexusTransferInput) -> NexusTransferDraft:
-        """Build a canonical signable transfer payload."""
+        """Build a signable transfer and retain its resolved timing and JSON inputs."""
 
-        from .tx import _normalize_quantity
+        from .tx import TransactionConfig, _ensure_creation_time_ms, _normalize_quantity, _thaw_json
 
         if self.config.authority is not None:
             _exact_account_id_for_chain(
@@ -1262,6 +1267,27 @@ class NexusAppClient:
             quantity = _normalize_quantity(input.quantity)
         except (TypeError, ValueError) as exc:
             raise NexusAppError("invalid_quantity", str(exc)) from exc
+        # Stage the same validated inputs for the native and delegated codecs.
+        # Keep the reusable draft separate from both caller and codec storage.
+        config = TransactionConfig(
+            network_id=self.config.network_id,
+            chain_discriminant=self.config.account_chain_discriminant,
+            authority=authority,
+            fee_payment=input.fee_payment,
+            metadata=input.metadata,
+            creation_time_ms=input.creation_time_ms,
+            ttl_ms=_DEFAULT_TRANSACTION_TTL_MS if input.ttl_ms is None else input.ttl_ms,
+            nonce=input.nonce,
+        )
+        resolved = replace(
+            input,
+            authority=authority,
+            quantity=quantity,
+            fee_payment=_thaw_json(config.fee_payment),
+            metadata=_thaw_json(config.metadata),
+            creation_time_ms=_ensure_creation_time_ms(config),
+            ttl_ms=config.ttl_ms,
+        )
         payload_input = {
             "network_id": self.config.network_id,
             "account_chain_discriminant": self.config.account_chain_discriminant,
@@ -1269,11 +1295,11 @@ class NexusAppClient:
             "source_asset_id": input.source_asset_id,
             "quantity": quantity,
             "destination_account_id": destination,
-            "fee_payment": input.fee_payment,
-            "metadata": input.metadata,
-            "creation_time_ms": input.creation_time_ms,
-            "ttl_ms": input.ttl_ms,
-            "nonce": input.nonce,
+            "fee_payment": _thaw_json(config.fee_payment),
+            "metadata": _thaw_json(config.metadata),
+            "creation_time_ms": resolved.creation_time_ms,
+            "ttl_ms": config.ttl_ms,
+            "nonce": config.nonce,
         }
         signing_public_key = _resolve_signing_public_key(
             authority,
@@ -1322,10 +1348,7 @@ class NexusAppClient:
             signature_algorithm=_single_key_account(authority, self.config.account_chain_discriminant)[0],
             native=native,
         )
-        return NexusTransferDraft(
-            replace(input, authority=authority, quantity=quantity),
-            signable,
-        )
+        return NexusTransferDraft(resolved, signable)
 
     def request_signature(
         self,
@@ -1437,7 +1460,7 @@ class NexusAppClient:
             "transaction finalizer hash_hex",
         )
 
-        from .client import ToriiClient, _normalize_public_pipeline_status
+        from asyncio import CancelledError
 
         torii = self.torii_client
         if torii is None:
@@ -1458,6 +1481,25 @@ class NexusAppClient:
                     "status_wait_unavailable",
                     "wait=True requires a callable Torii transaction status waiter",
                 )
+
+        try:
+            return self._submit_once(torii, signed_transaction, hash_hex, waiter, options)
+        except (KeyboardInterrupt, CancelledError) as exc:
+            # An interrupt can arrive after POST and before a receipt exists.
+            # Preserve cancellation semantics and the identity needed to reconcile.
+            exc.signed_transaction_hash_hex = hash_hex
+            raise
+
+    @staticmethod
+    def _submit_once(
+        torii: Any,
+        signed_transaction: bytes,
+        hash_hex: str,
+        waiter: Optional[Callable[..., Any]],
+        options: Mapping[str, Any],
+    ) -> NexusTransferReceipt:
+        """Dispatch once and reconcile only the original transaction hash."""
+        from .client import ToriiClient, _normalize_public_pipeline_status
 
         try:
             if isinstance(torii, ToriiClient):

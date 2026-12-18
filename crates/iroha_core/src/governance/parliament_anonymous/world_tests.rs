@@ -345,6 +345,18 @@ fn restore_bounds_nonterminal_attempts_even_when_the_due_index_matches() {
     crate::state::parliament_anonymous_tables::seed_due_index(&mut block);
     assert_eq!(block.parliament_anonymous_due.len(), usize::from(limit));
     validate_cut(&block, &chain(), &network(), CREATED_HEIGHT).expect("the exact ceiling restores");
+    block
+        .set_parameter_for_testing(Parameter::Custom(
+            ParliamentBallotParametersV1::default()
+                .to_custom_parameter()
+                .unwrap(),
+        ))
+        .expect("install a smaller committed cap directly into the cut");
+    assert!(matches!(
+        validate_cut(&block, &chain(), &network(), CREATED_HEIGHT),
+        Err(AnonymousTablesRestoreError::Invalid(reason))
+            if reason.contains("below the number of live attempts")
+    ));
     let extra = attempt(limit);
     block
         .parliament_anonymous_attempts

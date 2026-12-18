@@ -1392,10 +1392,16 @@ For crash recovery, persist the evidence from `finalizeDetachedAssetTransfer`
 before calling `submitFinalizedDetachedAssetTransfer`. If the response is lost
 or ambiguous, pass that same evidence to `recoverDetachedAssetTransferSubmission`
 on the original network. Recovery checks the exact global hash and can replay
-only the saved signed request. While the clock's confidence interval touches
-expiry, recovery polls without posting. It reports expiry only after a fresh
-global lookup confirms absence beyond that interval. Keep the evidence across
-timeouts and lookup failures.
+only the saved signed request. The entire clock confidence interval must fit
+the five-minute creation age and thirty-second future skew limits and end
+before expiry. Otherwise recovery polls without posting. It reports expiry
+only after a fresh global lookup confirms absence beyond that interval.
+
+Detached transfers and clock reads require a direct response from the requested
+URL. A success carrying a rejection code cannot confirm a transfer or supply
+the clock for a replay. The client accepts a healthy `application/json` sample
+of at most 64 KiB from `/v1/time/now` and ignores that endpoint's HTTP `Date`
+header. Keep the evidence across timeouts, cancellations and lookup failures.
 
 For a locally assembled transaction, give `quoteFees` or `quoteAndApplyFees`
 the witness you will attach when signing. For example, for Ed25519 use the
@@ -1466,6 +1472,9 @@ throwing `ToriiContractStateQuery` with one typed target (`.address` or
 non-canonical base64, selector/target substitution, invalid pagination, and the
 retired per-entry `decode_error` shape. A Torii JSON decode failure is instead a
 top-level `ToriiClientError.api` carrying Torii's stable error envelope.
+
+Both phases of a detached contract call require a response from the requested
+URL. An HTTP success carrying a rejection code cannot confirm the call.
 
 Wallets must use the two-step detached call flow when the signing key is held by
 the client. Build the invocation from a trusted contract artifact and argument
@@ -1950,9 +1959,13 @@ may omit the receipt. Once acknowledged, a cancelled status wait reports
 `CancellationError`.
 
 Custom `NexusToriiSubmitting` implementations must conform to `Sendable` and
-should stop in-flight reads on task cancellation. The client cancels the wait
-at the deadline and ignores late replies, even if the transport is still
-finishing a read. A timeout of zero keeps the wait cancellable without a deadline.
+should check cancellation before dispatching a queued POST. The client
+forwards cancellation synchronously to the submitter. Cancellation while awaiting the
+acknowledgement returns `submit_failed` with `.unknown`, even when final status
+polling was disabled. The transport may still complete the POST. The client
+ignores late replies and never submits a second time. The polling deadline
+starts after acknowledgement. A timeout of zero leaves polling cancellable
+without a deadline.
 
 ### Caller-managed transaction archive
 

@@ -1000,7 +1000,9 @@ solves the `scrypt-leading-zero-bits-v1` proof of work with `node:crypto`,
 binds the claim with the native claim hash, prepares it, authenticates the
 faucet-signed envelope natively against the policy (`options.policy`, else the
 advertised policy of the selected network), submits the envelope verbatim and
-waits for global state-resolved `Applied`. Stale anchors and solutions
+waits for global state-resolved `Applied` for that exact transaction. The client
+captures the caller's policy and validates the wait options before the first
+request. The polling timeout starts after submission. Stale anchors and solutions
 invalidated by an adaptive difficulty increase refetch the puzzle. It returns
 `{ hash, blockHeight }`. `faucetPowChallenge` and `faucetPowDigest` expose the
 challenge and scrypt digest for reconciliation with wallet vectors; puzzles
@@ -1098,13 +1100,21 @@ must match the local hash. A malformed conflict remains
 an HTTP error even when its diagnostic text mentions a duplicate. The
 `submitSignedTransaction` helper follows the same rule with `waitForCommit: true`
 and returns `submission: null` when the duplicate response supplied no new receipt.
-Without a wait, the helper propagates the HTTP error.
+Without a wait, the helper propagates the HTTP error. All three helpers
+snapshot the signed bytes and capture the waiter before submitting when a
+wait is requested. The SDK enforces the polling timeout and caller cancellation
+even if a custom waiter ignores its signal. A delegated
+waiter must return global state-resolved `Applied` for the local hash with a
+positive block height. If the waiter returns an inconsistent result, the
+error includes `hashHex` for reconciliation.
 
 Node, `ToriiBrowserClient` and the built-in Nexus browser transport use
 a monotonic deadline across status reads, callbacks and delays. An interval of zero
 still yields to the event loop between attempts so cancellation can run.
-An attempt limit can end a wait before its deadline. Node and Nexus pass
-`onStatus` a copy so edits cannot alter the final response or error details.
+An attempt limit can end a wait before its deadline. Each poll snapshots
+its result before classification. A timeout retains only the last response
+validated within the deadline, even if a custom reader reuses its response
+object. Node and Nexus pass `onStatus` a separate copy.
 Transaction waits and the Node rejection subscription observe cancellation
 even if another listener stops propagation on the caller's signal. The
 browser clients use `AbortSignal.any` for cancellation and timeouts. Cancelling a wait
@@ -1587,13 +1597,21 @@ and signing key to a copy of that session.
 
 `transferWithWallet` snapshots and checks polling options before requesting a
 signature. Cancellation before the wallet request prevents the prompt.
+Both `transferWithWallet` and `requestSignature(session, signable, { signal })`
+stop waiting for a wallet that does not respond. A late signature cannot
+restart a cancelled transfer or trigger a second wallet prompt. The wallet
+may still display a prompt it already received.
 An injected Torii submitter may return a minimal acknowledgement. Returning
 `false` or a record with an `accepted` field other than `true` stops the
 transfer with `invalid_submission_response` before polling.
 With `finalizeAndSubmit(..., { wait: true, signal })`, an already-aborted signal
 is rejected before finalization, and the signal is checked again after
 finalization and capability capture but before Torii submission. Wait-enabled
-injected Torii clients must provide `waitForTransactionStatus`. The deadline
+injected Torii clients must provide `waitForTransactionStatus`. The submitter
+receives a cancellation signal when the caller supplied one. Cancelling
+while admission is unresolved returns `submission_outcome_unknown` with
+the local transaction hash. If an acknowledgement is already available,
+the error retains it and reports `submitted`. The polling deadline
 includes synchronous work inside that method and validation of its result.
 The waiter receives a signal that aborts on caller cancellation or expiry of
 the local deadline. A zero timeout skips the waiter after submission and

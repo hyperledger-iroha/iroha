@@ -22,7 +22,11 @@ use iroha_data_model::{
 use mv::storage::StorageReadOnly as _;
 
 /// Ordinary execution uses the same height and restriction predicate as runtime dispatch.
-pub(super) fn executable(selection: &RootSelectionV1, wire: &str, height: u64) -> bool {
+pub(in crate::smartcontracts::isi::sccp) fn executable(
+    selection: &RootSelectionV1,
+    wire: &str,
+    height: u64,
+) -> bool {
     let Ok(index) = selection
         .bindings
         .binary_search_by(|b| b.wire_id.as_str().cmp(wire))

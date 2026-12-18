@@ -331,7 +331,10 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   Snapshot restore rejects native proof arrays above the wire cap before
   allocating the frame. Slash planning and application charge the exact
   live share array to the execution pool, skipping rows already exhausted by
-  an earlier ordered penalty. The evidence table funds current and undo nodes
+  an earlier ordered penalty. The planner sums bonded and pending principal
+  separately in bounded arithmetic at the original liability height. The
+  debit retains the exact charge for the combined exposure through movement
+  binding. The evidence table funds current and undo nodes
   from the original execution pool. Its values share the immutable proof and
   copy only lifecycle fields. Refusal while pruning, admitting a report or
   marking it applied survives child rollback. Snapshot recovery streams both
@@ -340,6 +343,8 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   mandatory prune. The prune plan reserves backing only for keys due on
   that cut. An evidence-free successor can release obsolete lane reads
   after publication without waiting for the cache or cancelling a current read.
+  Penalty and proposal capture first reclaim obsolete reads so that their
+  own allocations can make progress when the preparation pool is full.
   Staking and asset storage, semantic proof decoding,
   nested history, share contents and remaining slash arithmetic still need
   original-pool coverage.

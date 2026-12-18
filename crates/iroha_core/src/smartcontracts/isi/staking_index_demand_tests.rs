@@ -626,14 +626,21 @@ fn stake_index_exposure_preserves_bonded_and_complete_pending_grouping() {
         election_exit_height: None,
         deactivation_height: None,
     };
-    assert_eq!(
-        slashable_exposure_from_shares(
+    // Sub-nano precision is not needed to exercise a full-width intermediate.
+    // No magnitude should be materialized for any of the four aggregates.
+    let expected = QuantityAccumulator::from_quantity(&max);
+    let allocations = crate::test_allocations::allocations_during(|| {
+        let actual = slashable_exposure_from_shares(
             &record,
             rows.iter().map(|(key, share)| Ok((key, share))),
-            Some(1)
+            Some(1),
         )
-        .unwrap(),
-        max
+        .unwrap();
+        assert_eq!(actual, expected);
+    });
+    assert_eq!(
+        allocations, 0,
+        "offence exposure must remain inline through the original cut"
     );
     assert!(
         max.checked_sub(&Quantity::one())

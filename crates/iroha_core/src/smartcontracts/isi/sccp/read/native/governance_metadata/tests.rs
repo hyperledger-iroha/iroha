@@ -217,11 +217,19 @@ fn original_pool_release_is_required_for_retry_and_cancellation_keeps_source_int
 
 #[test]
 fn proposal_diagnostics_preserve_frozen_heads_and_ordered_activation_intents() {
-    use crate::governance::parliament::{ParliamentAttemptStateV1, parliament_attempt_policy_v1};
+    use crate::{
+        governance::parliament_anonymous::{
+            AnonymousAttemptOriginV1, AnonymousParliamentAttemptStateV1,
+        },
+        smartcontracts::isi::parliament_anonymous::anonymous_pipeline_v1,
+    };
     use iroha_data_model::{
-        governance::types::{
-            GovernanceAttemptId, GovernanceAttemptStatusV1, GovernanceExpectedHeadPresentV1,
-            GovernanceExpectedHeadV1, GovernanceStageV1,
+        governance::{
+            anonymous_ballot::{
+                FrozenParliamentAttemptPolicyV1, ParliamentBallotPurposeV1,
+                ParliamentCandidateTestingPolicyV1,
+            },
+            types::{GovernanceExpectedHeadPresentV1, GovernanceExpectedHeadV1},
         },
         sccp::{
             governance::{
@@ -280,31 +288,37 @@ fn proposal_diagnostics_preserve_frozen_heads_and_ordered_activation_intents() {
         proposal: Box::new(body),
     });
     let content = ProposalContentId::new(kind.fingerprint());
-    let (risk_tier, required) = parliament_attempt_policy_v1(&kind);
+    let (risk_tier, required) = anonymous_pipeline_v1(&kind);
     let frozen = GovernanceExpectedHeadV1::Present(GovernanceExpectedHeadPresentV1 {
         subject_id: kind.governed_subject_id_v1().unwrap(),
         version: 77,
         head_root: [0x35; 32],
     });
-    let attempt = GovernanceAttemptV1 {
-        id: GovernanceAttemptId::derive_v1(content, 0),
-        proposal_content_id: content,
-        sequence: 0,
-        risk_tier,
-        stage: GovernanceStageV1::Qualification,
-        status: GovernanceAttemptStatusV1::Active,
-    };
-    let original = ParliamentAttemptStateV1::try_new(
-        attempt,
-        1,
-        1,
-        3,
-        kind.effect_preimage_hash_v1(),
-        frozen,
-        required,
+    let attempt = AnonymousGovernanceAttemptV1::new_v1(content, 0, risk_tier);
+    let policy = FrozenParliamentAttemptPolicyV1::freeze_v1(
+        &required,
+        &Default::default(),
+        Some(&Default::default()),
+        1_000,
+        20,
     )
     .unwrap();
-    stx.world.parliament_attempts.insert(attempt.id, original);
+    // An isolated diagnostic fixture cannot establish launch authority.
+    let original = AnonymousParliamentAttemptStateV1::try_new(
+        ParliamentBallotPurposeV1::CandidateTesting(
+            ParliamentCandidateTestingPolicyV1::CANDIDATE_V1,
+        ),
+        attempt,
+        policy,
+        kind.clone(),
+        frozen,
+        AnonymousAttemptOriginV1 {
+            created_at_ms: 17_000,
+            randomness_redraws_before_attempt: 0,
+        },
+    )
+    .unwrap();
+    crate::state::parliament_anonymous_tables::store_attempt(&mut stx.world, attempt.id, original);
     stx.world.governance_proposals.insert(
         *content.as_bytes(),
         GovernanceProposalRecord {
@@ -320,6 +334,11 @@ fn proposal_diagnostics_preserve_frozen_heads_and_ordered_activation_intents() {
     let stop = AtomicBool::new(false);
     let detail = proposal(&stx, *content.as_bytes(), &pool, control(&stop)).unwrap();
     assert_eq!(detail.data().attempts.len(), 1);
+    assert_eq!(detail.data().latest_attempt, Some(attempt));
+    assert_eq!(
+        proposals(&stx, &pool, control(&stop)).unwrap().data().0[0].latest_attempt,
+        Some(attempt)
+    );
     assert_eq!(detail.data().attempts[0].attempt, attempt);
     assert_eq!(detail.data().attempts[0].expected_head, frozen);
     assert_eq!(detail.data().attempts[0].terminal_height, None);
@@ -367,9 +386,12 @@ fn proposal_diagnostics_preserve_frozen_heads_and_ordered_activation_intents() {
     let ready = readiness(&stx, &stx.gov, &pool, control(&stop)).unwrap();
     assert_eq!(ready.data().active_attempts.len(), 1);
     assert_eq!(ready.data().active_attempts[0].attempt, attempt);
-    assert!(!ready.data().active_attempts[0].due_available);
+    assert!(ready.data().active_attempts[0].due_available);
     assert_eq!(ready.data().active_attempts[0].next_due_height, None);
-    assert_eq!(ready.data().active_attempts[0].next_due_timestamp_ms, None);
+    assert_eq!(
+        ready.data().active_attempts[0].next_due_timestamp_ms,
+        Some(17_000)
+    );
     drop((detail, ready));
     assert_eq!(pool.reserved_bytes(), 0);
 }

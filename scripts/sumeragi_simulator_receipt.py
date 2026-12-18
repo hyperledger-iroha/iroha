@@ -17,6 +17,7 @@ from sumeragi_mutation_gate import (
 IDLE = "sim::tests::f22_idle_chain_100k_intervals"
 IGNORED = {IDLE, "sim::tests::report"}
 SIGNING = "machine::tests::signing::"
+AVAILABILITY_SIGNING = "availability::artifact::tests::det_signing_refusal_"
 REGRESSIONS = {
     "sim::tests::f01_crash_rotation_includes_large_committee_and_demoted_slot",
     "sim::tests::f01_demoted_successor_withholds_its_own_votes",
@@ -26,6 +27,15 @@ REGRESSIONS = {
     "sim::scenarios::tests::f24_rotates_record_faults_independently_of_committee_size",
     "sim::tests::f24_restored_keys_lose_local_provenance_before_instance_installation",
     "sim::tests::f24_two_deleted_records_reanchor_with_only_five_responders",
+    "sim::world::clock_guard::tests::clock_guard_committed_parent_wait_retains_work_until_clock_recovery",
+    "sim::world::clock_guard::tests::clock_guard_completed_payload_waits_after_build_latency_backstep",
+    "sim::world::clock_guard::tests::clock_guard_fresh_proposal_waits_after_authored_queue_backstep",
+    "sim::world::clock_guard::tests::det_ct1_world_retained_execution_rechecks_rewind_before_first_prepare",
+    "sim::world::clock_guard::tests::det_ct5_world_retained_execution_rechecks_clock_at_first_prepare",
+    "sim::world::clock_guard::tests::f33_hidden_prepareqc_due_work_block_commits_after_lag",
+    "sim::tests::amx_final_payment::amx_final_payment_client_expiry_uses_the_certified_wall_epoch",
+    "sim::tests::amx_final_payment::amx_final_payment_silent_participant_requires_actionable_abort",
+    "sim::tests::amx_final_payment::amx_final_payment_certified_abort_delivery_rebuilds_after_relayer_restart",
     "sim::tests::amx_final_payment::amx_final_payment_due_job_rebuilds_after_relayer_restart_without_background_work",
     "sim::tests::amx_final_payment::amx_final_payment_recovers_lost_relayer_jobs_without_unrelated_work",
 }
@@ -35,6 +45,15 @@ SIGNER_CONTROLS = {
         "det_signing_refusal_prepare_preserves_reservation_without_pooling",
         "det_signing_refusal_commit_preserves_lock_without_pooling",
         "det_signing_refusal_timeout_preserves_original_high_qc_on_retry",
+        "det_signing_refusal_current_timeout_retries_with_prior_timeout_retained",
+        "det_signing_retry_retains_restored_proposal_until_delayed_body_arrives",
+        "det_signing_refusal_echo_does_not_consume_rate_limit",
+        "det_signing_refusal_worker_event_is_only_local_telemetry",
+        "det_aggregation_refusal_retains_verified_votes_without_certificates",
+        "det_prepare_context_uses_later_authenticated_qc_with_cached_valid_result",
+        "det_ct3_successful_proposal_signature_is_durable_before_publication",
+        "det_ct3_restore_authenticates_stored_successful_proposal_signature",
+        "det_ct5_successful_prepare_signature_is_exact_durable_and_authenticated_on_restart",
         "det_ct3_unsigned_proposal_restart_recovers_original_admission_before_signing",
         "det_ct3_proposal_signing_rechecks_original_clock_after_backend_refusal",
         "det_ct3_genuine_matching_pqc_reproposes_without_fresh_clock_owner",
@@ -43,6 +62,9 @@ SIGNER_CONTROLS = {
         "det_ct5_signer_resource_retry_rechecks_freshness_and_genuine_pqc_exempts",
         "det_prepare_context_restart_reservation_alone_is_uncertified",
     )
+} | {
+    AVAILABILITY_SIGNING + "manifest_retains_original_request",
+    AVAILABILITY_SIGNING + "row_retains_completed_signatures",
 }
 
 
@@ -53,7 +75,7 @@ def check_receipt(text: str, inventory: str, signing: bool = False, *, idle: boo
         selected = {IDLE}.intersection(names)
         required = {IDLE}
     elif signing:
-        selected = {name for name in names if SIGNING in name}
+        selected = {name for name in names if SIGNING in name or AVAILABILITY_SIGNING in name}
         required = SIGNER_CONTROLS
     else:
         selected = {name for name in names if "sim::" in name}

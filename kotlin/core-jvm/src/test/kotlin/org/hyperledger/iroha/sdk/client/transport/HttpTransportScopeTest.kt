@@ -167,7 +167,7 @@ class HttpTransportScopeTest {
     fun scheduledPollHonorsDeadlineWhileRetryOrObserverIsBlocked() {
         val hash = "ab".repeat(32)
         val timeoutMs = 500L
-        val queued = TransportResponse.builder().setStatusCode(200).setBody(
+        val queued = TransportResponse.builder().setStatusCode(200).addHeader("Content-Type", "application/json").setBody(
             """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}""".toByteArray(),
         ).build()
         for (stage in listOf("dispatch", "request", "status", "response", "failure")) {
@@ -259,7 +259,7 @@ class HttpTransportScopeTest {
         HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
             val wait = client.waitForTransactionStatus(hash, PipelineStatusOptions(intervalMillis = 0))
             backend.responses.single().complete(
-                TransportResponse.builder().setStatusCode(200).setBody(
+                TransportResponse.builder().setStatusCode(200).addHeader("Content-Type", "application/json").setBody(
                     """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}""".toByteArray(),
                 ).build(),
             )
@@ -310,6 +310,7 @@ class HttpTransportScopeTest {
                     backend.responses.single().complete(
                         TransportResponse.builder()
                             .setStatusCode(200)
+                            .addHeader("Content-Type", "application/json")
                             .setBody(
                                 """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}"""
                                     .toByteArray(),
@@ -334,6 +335,7 @@ class HttpTransportScopeTest {
             backend.responses.single().complete(
                 TransportResponse.builder()
                     .setStatusCode(200)
+                    .addHeader("Content-Type", "application/json")
                     .setBody(
                         """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"state"}"""
                             .toByteArray(),
@@ -408,6 +410,7 @@ class HttpTransportScopeTest {
             backend.responses.single().complete(
                 TransportResponse.builder()
                     .setStatusCode(200)
+                    .addHeader("Content-Type", "application/json")
                     .setBody(
                         """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"cache"}"""
                             .toByteArray(),

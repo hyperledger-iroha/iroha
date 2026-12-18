@@ -125,7 +125,7 @@ def nanoXor : Nat := 10 ^ 19
 def validLots (lots : Lots) (amount : Nat) :=
   lots.length <= 64 && decide ((lots.map Prod.fst).Pairwise (· < ·)) &&
   lots.all (fun (h,q) => h != 0 && q != 0 && q % nanoXor == 0) &&
-  (lots.map Prod.snd).sum == amount
+  lots.foldlM (init := 0) (fun z lot => checkedAdd z lot.2) == some amount
 
 structure Unbond where
   id : Nat

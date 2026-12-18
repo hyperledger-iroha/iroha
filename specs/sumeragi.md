@@ -4067,6 +4067,11 @@ correspondence remain assumptions.
 - Single-threaded discrete-event scheduler in virtual milliseconds; every random choice comes
   from one seeded PRNG; a failing run is reproduced from `(scenario, seed)`. Seed count via
   `SUMERAGI_SIM_SEEDS` (CI default 200 per scenario; nightly 10 000).
+- Nightly discovery must include the clock-wait and certified re-proposal controls,
+  final-payment recovery after idle periods, and the signer controls. The signer
+  run includes both RS16 authoring refusals (manifest and row) alongside machine
+  signing, retry and restart. A matching transcript that omits a required case
+  from discovery and execution still fails reconciliation.
 - Runs the **unmodified** `Core` (no simulation branches in protocol code) with a fake driver per
   node honouring §12.3: network model (per-link delay distribution, bandwidth, loss, duplication,
   reordering, asymmetric partitions, delay spikes); per-node clock offset and drift; per-node
@@ -4872,6 +4877,7 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC905 | Substitute an equal-limit pool for the SCCP forgery event graph | `smartcontracts::isi::sccp::forgery::execution::event_graph::tests::event_graph_retains_exact_original_layouts_through_publication_and_last_reader` | Event vector, offender backing (each validator a 50-byte ID inline in it), ledger and batch shell stay charged to the captured original pool through publication, rollback and last-reader destruction. |
 | HC906 | Preflight skips the SCCP offender bound | `sumeragi::evidence::record::sccp_record::tests::offender_preflight_rejects_each_oversized_graph_before_nested_decode` | Arrays above the 31-validator maximum are refused by row count before nested decode, without allocation. |
 | HC907 | Allocate a diagnostic while projecting a local SCCP refusal | `smartcontracts::isi::sccp::forgery::execution::tests::exact_local_refusal_survives_instruction_mapping_and_protocol_error_does_not_poison` | Capacity and allocator failures keep their typed sticky source without allocating; the carrier is refused before receipts or apply. |
+| HC908 | Substitute a foreign pool for the slash exposure | `smartcontracts::isi::staking::funded_numeric_tests::slash_exposure_preserves_original_capacity_and_physical_refusal_through_debit` | The debit keeps the admitted digits until the last use. Capacity and allocator refusals retain their original causes. |
 | HC910 | Accept a foreign action backing reservation | `sumeragi::penalties::funded_actions::tests::action_backing_rejects_foreign_reservation_before_allocation` | Original pool identity is checked before any action backing or ledger allocation. |
 | HC911 | Refund an action quantity before graph destruction | `sumeragi::penalties::funded_actions::tests::action_graph_retains_exact_layouts_pointers_and_original_pool_through_moves` | Every native-digit allocation stays charged with the immutable action graph; moves preserve backing pointers. |
 | HC912 | Convert a pending-capture refusal into an empty successful selection | `sumeragi::evidence::tests::observer_pool_is_charged_and_refusal_preserves_original_source` | Selection preserves the exact capacity observation and signed source instead of reporting absent work. |
@@ -4909,6 +4915,7 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC953 | Reuse a stale configuration after a same-epoch parameter activation | `sumeragi::certified_chain::tests::prefix_tests::admitted_prefix_rebuilds_funded_configuration_for_same_epoch_parameter_change` | The funded walk accepts the activation block exactly as the unfunded walk does. |
 | HC954 | Erase the physical admitted-frame allocator cause | `sumeragi::certified_chain::admitted_slot_allocator_refusal_keeps_original_physical_cause` | A physical failure stays typed and local, with no capacity wait. |
 | HC955 | Accept completed metadata from a foreign pool | `sumeragi::certified_chain::artifacts::tests::admitted_prefix_rejects_foreign_completed_metadata_before_frame_allocation` | Foreign completed owners are refused before any slot allocation. |
+| HC956 | Keep obsolete evidence reads until after parent capture | `sumeragi::evidence::admission::tests::due_penalty_retires_obsolete_admission_before_funding_parent_snapshot` | A due penalty can reuse the obsolete generation’s charge even when the preparation pool starts full. |
 | HC957 | Drop the new funded authority on a later scratch refusal | `sumeragi::certified_chain::tests::prefix_tests::admitted_parameter_change_retains_pending_authority_across_later_scratch_refusal` | The pending authority stays in original custody. |
 | HC958 | Prefix authority from an equal-limit substitute pool | `sumeragi::certified_chain::funded_authority::prefix::tests::exact_prefix_authority_retains_material_config_and_pairing_through_last_reader` | The authority is charged to the captured pool. |
 | HC959 | RS16 scratch from an equal-limit substitute pool | `sumeragi::certified_chain::funded_availability::tests::funded_availability_keeps_canonical_relations_admission_order_and_original_release` | The RS16 scratch is charged to the captured pool. |

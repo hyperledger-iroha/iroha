@@ -812,6 +812,16 @@
       "framing": "All SDK, Torii and Core comparisons use canonical SignedTransaction frame bytes. The sole V1 wire counting writer converts through canonical_frame_len_from_wire_len_v1 once; the header replacement is already included in this cap.",
       "enforcement": [
         {
+          "stage": "torii",
+          "path": "crates/iroha_torii/src/private_settlement.rs",
+          "contains": "let reserved = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1( &transaction, register, ) .map_err(|_| invalid())?; if reserved > config.max_carrier_bytes { return Err(invalid()); }"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/private_settlement/carrier.rs",
+          "contains": "binding.required_continuation_bytes = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1( transaction, carrier, )"
+        },
+        {
           "stage": "follower",
           "path": "crates/iroha_core/src/private_settlement/carrier.rs",
           "contains": ".signed_transaction_bytes .max(self.required_continuation_bytes) > max_signed_transaction_bytes"
@@ -834,9 +844,20 @@
         {
           "path": "crates/iroha_core/src/private_settlement/global_state.rs",
           "name": "committed_register_refuses_the_first_byte_beyond_reserved_continuation_capacity"
+        },
+        {
+          "path": "crates/iroha_torii/src/private_settlement.rs",
+          "name": "bundle_submit_enforces_the_register_continuation_reservation",
+          "features": [
+            "app_api"
+          ]
+        },
+        {
+          "path": "crates/iroha_data_model/src/nexus/private_settlement/tests/cleanup_envelope.rs",
+          "name": "original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope"
         }
       ],
-      "test_note": "Exact conservative continuation reservation passes and one byte below refuses in signed Core carrier/State fixtures; proof bytes are explicitly synthetic. P.20 still requires genuine maximum-proof generation and complete network settlement."
+      "test_note": "Core and Torii accept the exact continuation reservation and refuse a cap one byte below it. The signed fixtures use synthetic proof bytes. P.20 still requires genuine maximum-proof generation and complete network settlement."
     },
     {
       "id": "transaction.ivm_bytecode_size",
@@ -4571,7 +4592,7 @@
     {
       "id": "x509.max_crl_entries",
       "group": "x509",
-      "what": "Largest number of revoked-certificate entries of the private DER CRL; every active serial is parsed and compared in the relation.",
+      "what": "Maximum revoked-certificate count in the private DER CRL. The grammar multiplicity for entry nodes must equal the entry census. Zero requires omission of the optional list. Each active serial is parsed and compared in DER order.",
       "unit": "count",
       "value": 64,
       "source": "constant",
@@ -4591,6 +4612,16 @@
         },
         {
           "stage": "follower",
+          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
+          "contains": "let entries_rule = fixed[FIX_GRAMMAR_RULE_TABLE].mul( rule_key .mul(current[BASE_B]) .sub(current[BASE_A]) .add(current[BASE_ENTRY_COUNT]), );"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
+          "contains": "grammar_ordinal_table .mul(current[BASE_ORDINAL_EQUAL_CONTINUE]) .mul(next[BASE_START].sub(current[BASE_CONTENT_END])) .add(entries_rule)"
+        },
+        {
+          "stage": "follower",
           "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/certificate.rs",
           "contains": "if serials.len() >= ZK_X509_MAX_CRL_ENTRIES_V1 {"
         }
@@ -4599,6 +4630,18 @@
         {
           "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation.rs",
           "name": "complete_crl_entry_count_and_revocation_times_are_bounded"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
+          "name": "empty_crl_requires_absent_entries_even_with_arbitrary_rule_helper"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
+          "name": "ordinal_product_binds_both_endpoints_and_rejects_coordinated_sibling_swap"
+        },
+        {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
+          "name": "ordinal_group_end_checks_count_at_key_change_prefix_end_and_physical_boundary"
         },
         {
           "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/release_fixture.rs",
@@ -12560,6 +12603,11 @@
           "stage": "follower",
           "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
           "contains": "if max_transaction_bytes.get() < cleanup_frame {"
+        },
+        {
+          "stage": "torii",
+          "path": "crates/iroha_torii/src/private_settlement.rs",
+          "contains": "validate_private_settlement_continuation_context( limits.max_tx_bytes(), limits.max_signatures(), &config, ) .map_err(|_| invalid())?;"
         }
       ],
       "tests": [
@@ -12664,6 +12712,11 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/private_settlement/carrier.rs",
+          "contains": "transaction.signature_count() > iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1"
+        },
+        {
+          "stage": "torii",
+          "path": "crates/iroha_torii/src/private_settlement.rs",
           "contains": "transaction.signature_count() > iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1"
         }
       ],
@@ -13939,7 +13992,7 @@
     {
       "id": "proof_ceiling_leaves_one_mib_of_context",
       "expr": "transaction.max_tx_bytes - x509.max_proof_bytes == 1048576",
-      "why": "The transaction cap exceeds the proof ceiling by exactly 1 MiB, which holds the required context of a ceiling-proof transaction: up to the committed max_signatures signers of any supported algorithm with their authority, the whole statement with its encrypted outputs (at most 262,144 bytes), the 512-byte envelope allowance, the authority fee intent with its Nexus and PipelineGas charge limits, the lifetime and nonce, the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory, and the Submit and transaction framing. At the defaults, the action ceiling plus the framing allowance and sixteen signer allowances requires 9,899,872 bytes. That leaves 585,888 bytes below the cap. The privacy_action_context_fits_transaction rule checks the bound for committed parameters. Larger multisig member sets and other metadata share the cap with no promise that a ceiling proof fits. These are transport sizes, not native proof catalog widths.",
+      "why": "The transaction cap exceeds the proof ceiling by exactly 1 MiB. That space covers the statement and encrypted outputs, the envelope allowance, the authority and signatures, the fee intent with its Nexus and PipelineGas limits, lifetime, nonce, required sequence and height metadata, and signed transaction framing. The privacy_action_context_fits_transaction rule gives the complete reservation including signed X.509 attachment framing. Larger multisig member sets and additional metadata consume the remaining transaction budget.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"

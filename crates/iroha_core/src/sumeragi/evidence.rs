@@ -915,6 +915,26 @@ fn with_deferred_evidence_refunds<T>(state: &State, operation: impl FnOnce() -> 
         })
 }
 
+/// A published parent invalidates older admission and restoration reads. Reclaim
+/// them before funding even the first parent or local frame descriptor. Waiting
+/// for that allocation to succeed first can strand its own original pool credit.
+pub(super) fn retire_obsolete_admissions(
+    state: &State,
+    generation: u64,
+) -> Result<(), EvidenceAdmissionError> {
+    if cfg!(all(test, sumeragi_core_mutation = "HC956")) {
+        return Ok(());
+    }
+    with_deferred_evidence_refunds(state, || {
+        // An active reader must not block an empty carrier. Recheck publication
+        // under the cache guard, then unlock before either pool wakes waiters.
+        if let Some(mut cache) = state.native_evidence_admission.try_lock() {
+            cache.retain_generation(state, generation)?;
+        }
+        Ok(())
+    })
+}
+
 /// Independently validate a reducer observation and retain only its bounded canonical bytes.
 /// Finalized World and stake remain unchanged. The actual candidate reauthenticates the proof.
 pub fn observe(state: &State, native: &NativeEvidence) -> Result<bool, EvidenceAdmissionError> {
@@ -1032,6 +1052,7 @@ pub fn pending_evidence_admissions(
     height: u64,
     generation: u64,
 ) -> Result<FundedEvidenceAdmissions, EvidenceAdmissionError> {
+    retire_obsolete_admissions(state, generation)?;
     let capture = || -> Result<ChargedBuffer<ChargedBuffer<u8>>, EvidenceAdmissionError> {
         let view = state.view();
         if !crate::state::is_stable_state_view_generation(generation, state.state_view_generation())

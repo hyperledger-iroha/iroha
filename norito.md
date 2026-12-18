@@ -553,19 +553,25 @@ overflow or overlong encodings are rejected.
 
 ## Binary Sequence Span Planning
 
-For an internally planned binary sequence, count admission returns both the
-element count and the width of its prefix from the same slice. The planner
-checks minimum extent before reserving spans and walks the remaining fields
-from that offset. An independently supplied count is checked against the
-declared count first. A zero charge still checks its layer limit and needs
-only a read of the cumulative counter.
+Slice readers for standard collections and prepared sequences parse the count
+once per attempt. They keep the count and prefix width with the original slice
+and layout. Before reserving storage, they check for enough bytes to hold
+one length prefix per framed element or two per map entry. A raw byte
+sequence must have room for the declared byte count.
+A caller-supplied count is checked against the input. A retained plan checks
+its source binding and charges the current scope again on each preparation.
 
-Norito implementations may plan binary sequence payload spans before semantic
-decode. The planner is an internal optimization and does not change the wire
-layout:
+Inspection enforces the per-sequence limit without charging cumulative
+elements. The slice readers for maps, sets, queues, lists and heaps reserve
+the destination before charging cumulative elements. Vector readers validate
+all framed element spans before reserving the destination. A zero charge
+still checks its layer limit.
 
-- Sequences are planned from `[count_u64][len][payload]...`, honoring the
-  header's `COMPACT_LEN` flag for each element length.
+Sequence plans follow the declared layout.
+
+- Minor 0 uses a little-endian `u64` count followed by fixed or compact
+  element lengths. Dense uses a canonical varint for both count and lengths.
+  Raw byte sequences have no per-element length prefixes.
 - The plan returns element byte ranges in original sequence order and the total
   bytes consumed from the sequence payload. Semantic decode and validation still
   happen on CPU and must report failures in original index order.

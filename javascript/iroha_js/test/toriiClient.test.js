@@ -10360,7 +10360,8 @@ test("waitForTransactionStatus keeps queue and cache Applied pending", async () 
       observed.push({ status, payload, attempt }),
   });
 
-  assert.strictEqual(result, resolved);
+  assert.deepEqual(result, resolved);
+  assert.notStrictEqual(result.status, resolved.status);
   assert.deepEqual(
     observed.map(({ status, attempt, payload }) => ({
       status,
@@ -10392,9 +10393,12 @@ test("waitForTransactionStatus retains cached Applied as timeout context", async
         intervalMs: 0,
         maxAttempts: 1,
       }),
-    (error) =>
-      error instanceof TransactionTimeoutError &&
-      error.payload === cached,
+    (error) => {
+      assert.ok(error instanceof TransactionTimeoutError);
+      assert.deepEqual(error.payload, cached);
+      assert.notStrictEqual(error.payload.status, cached.status);
+      return true;
+    },
   );
 });
 
@@ -10599,10 +10603,7 @@ test("submitTransactionAndWait delegates to submitTransaction + waitForTransacti
   const payload = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
   let submittedPayload = null;
   let waitArgs = null;
-  const expectedResult = {
-    kind: "Transaction",
-    content: { hash: finalHash, status: { kind: "Applied", content: null } },
-  };
+  const expectedResult = authoritativePipelineStatus(finalHash, "Applied");
 
   client.submitTransaction = async (body) => {
     submittedPayload = body;
@@ -10614,14 +10615,14 @@ test("submitTransactionAndWait delegates to submitTransaction + waitForTransacti
 
   const result = await client.submitTransactionAndWait(payload, { timeoutMs: 500 });
 
-  assert.strictEqual(submittedPayload, payload);
-  assert.deepEqual(waitArgs, {
-    hashHex: finalHash,
-    pollOptions: {
-      timeoutMs: 500,
-    },
-  });
-  assert.strictEqual(result, expectedResult);
+  assert.deepEqual(submittedPayload, payload);
+  assert.notStrictEqual(submittedPayload, payload);
+  assert.equal(waitArgs.hashHex, finalHash);
+  assert.equal(waitArgs.pollOptions.timeoutMs, 500);
+  assert.equal(waitArgs.pollOptions.intervalMs, 1_000);
+  assert.ok(waitArgs.pollOptions.signal instanceof AbortSignal);
+  assert.deepEqual(result, expectedResult);
+  assert.notStrictEqual(result.status, expectedResult.status);
   await client.submitTransactionAndWait(payload, { hashHex: finalHash });
   assert.equal(waitArgs.hashHex, finalHash, "an asserted hash that matches the bytes is accepted");
 });
@@ -10696,10 +10697,7 @@ test("submitTransactionAndWait treats already committed or enqueued resubmission
       hashSignedTransaction: () => Buffer.from(finalHash, "hex"),
     }),
   });
-  const applied = {
-    kind: "Transaction",
-    content: { hash: finalHash, status: { kind: "Applied", content: null } },
-  };
+  const applied = authoritativePipelineStatus(finalHash, "Applied");
   const queueRejection = (status, code, rejectCode) =>
     client._buildHttpError(
       createResponse({
@@ -10724,13 +10722,13 @@ test("submitTransactionAndWait treats already committed or enqueued resubmission
   ]) {
     rejection = await queueRejection(409, code, rejectCode);
     assert.equal(rejection.rejectCode, rejectCode);
-    assert.strictEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
+    assert.deepEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
     // A proxy that strips the details still forwards the envelope code.
     rejection = await client._buildHttpError(
       createResponse({ status: 409, jsonData: { code, message: code } }),
       [200, 201, 202, 204],
     );
-    assert.strictEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
+    assert.deepEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
   }
   assert.equal(waited, 4);
 

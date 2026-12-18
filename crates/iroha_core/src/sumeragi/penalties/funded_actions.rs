@@ -395,11 +395,10 @@ impl ActionBuilder {
 
 /// Floor the clamped penalty in nano-XOR using bounded stack arithmetic.
 pub(super) fn slash_amount(
-    total: &Quantity,
+    mut amount: QuantityAccumulator,
     max_bps: u16,
     budget: &AllocationBudget,
 ) -> Result<ChargedQuantity, EvidencePreparationError> {
-    let mut amount = QuantityAccumulator::from_quantity(total);
     amount
         .try_scale_xor_basis_points(max_bps.min(10_000))
         .map_err(|_| EvidencePreparationError::Invariant)?;

@@ -3918,7 +3918,10 @@ export async function submitSignedTransaction(
     { intervalMs: pollIntervalMs ?? 500, timeoutMs: timeoutMs ?? 30_000 },
     "submitSignedTransaction options",
   );
-  let txBuffer = toBuffer(signedTransaction);
+  let txBuffer = Buffer.from(toBuffer(signedTransaction));
+  const wait = waitForCommit ? ToriiClient._captureTransactionWaiter(client) : null;
+  const submit = client.submitTransaction;
+  if (typeof submit !== "function") throw new TypeError("submitTransaction is required");
   if (Object.prototype.hasOwnProperty.call(options, "privateKey")) {
     txBuffer = resignSignedTransaction.call(
       this,
@@ -3930,16 +3933,16 @@ export async function submitSignedTransaction(
   const hashHex = hashSignedTransaction.call(this, txBuffer);
   let submission = null;
   try {
-    submission = await client.submitTransaction(txBuffer);
+    submission = await Reflect.apply(submit, client, [txBuffer]);
   } catch (error) {
     if (!waitForCommit || !isIdempotentSubmissionRejection(error, hashHex)) throw error;
   }
 
-  if (!waitForCommit) {
+  if (!wait) {
     return { hash: hashHex, submission };
   }
 
-  const status = await client.waitForTransactionStatus(hashHex, pollOptions);
+  const status = await wait(hashHex, pollOptions);
   return { hash: hashHex, submission, status };
 }
 

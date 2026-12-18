@@ -3308,19 +3308,12 @@ proposal kind on Taira.
    which for SCCP would let one account outside the Parliament decide which
    proposals ever reach the bodies. For `ProposalKind::SccpRouteGovernance`
    they are permissionless and core-derived:
-   `parliament_transition_requires_manager_v1` takes the proposal kind and
-   returns false for SCCP, and each transition is valid only with the canonical
-   content core derives from state. An attempt exists for exactly the
-   `Proposed` SCCP proposal it names, whose `base_revisions` are current;
-   `AdvanceBodyPhase` targets only the next phase once its precondition holds;
-   `EscalateRisk` targets only the policy-derived tier; sortition registration
-   uses only consensus-derived inputs. Where a manager transition carries a
-   parameter that core does not derive today, the SCCP variant fixes it to that
-   canonical value (`TODO:` enumerate each such field in the
-   `SubmitParliamentLifecycleTransitionV1` executor). Ballot casting opens and
-   closes at block start with no transition at all. Nobody chooses the SCCP
-   agenda, and genesis grants `CanManageParliament` to nobody for SCCP. Other
-   proposal kinds keep their manager rule.
+   only the exact open proposal with current `base_revisions` is admissible.
+   The anonymous creator rechecks the production purpose and frozen authority
+   on each retry. The driver requests initial or retry sortition and Core
+   derives the generation. SCCP refuses discretionary early qualification,
+   early phase closure and risk escalation. The shared pass advances phases
+   and opens and closes casting. Other proposal kinds keep their manager rule.
 4. **Parliament driver (optional).** Due transitions run at block start and the
    shared keepalive (§4.7) produces their blocks on an idle chain, so no driver
    ticks, relays ballots or lands transactions at exact heights. `iroha sccp
@@ -3328,11 +3321,10 @@ proposal kind on Taira.
    attempts for `Proposed` SCCP proposals whose `base_revisions` are current,
    oldest first. Each poll checks the network, ballot and covered attempt
    latency. A new registration bundle also waits for reconciliation readiness.
-   The driver submits the permissionless manager-intent transitions as
-   soon as they are valid. It reads `GET /v1/sccp/governance/proposals` and,
-   per active attempt, `GET /v1/gov/parliament/attempts/{id}/plan`, which Core
-   computes over one committed view by trial-applying every permissionless
-   transition at the next candidate height; this is advice, not a reservation.
+   The driver reads `GET /v1/sccp/governance/proposals` and the
+   anonymous attempt for each active ID. It checks the original proposal,
+   snapshot, network and production purpose before deriving a sortition
+   request. An observation cannot reserve a transition.
    Anyone may run a driver, several drivers are harmless (a duplicate
    transition fails and pays its fee), and a driver has no discretion: attempt
    creation is permissionless, so a flood of junk proposals cannot hold a
@@ -6621,7 +6613,7 @@ The Parliament's ballot and certificates are owned by the Parliament workstream
 - the block-start position of each processed item (§4.7.2), recorded for ballot
   openings;
 - `parliament_sccp_attempt_latency_ms()`, the latency of one full-track SCCP
-  attempt including a single sortition-retry generation, for the hold rule
+  attempt including every permitted retry and Confirmation, for the hold rule
   (§4.1), with the Parliament's parameter path re-checking that rule;
 - reuse of the citizen-eligibility predicate and of the governance draw by the
   pause panel;
@@ -6647,18 +6639,16 @@ residual is `2·max_clock_drift_ms` relative to an individual honest clock
 (§4.3; ballot spec §3.4), and because anchors, `s0` included, can be stale by
 the prepare-to-commit lag, a ballot's closure is anchored to the block after
 its opening (§4.7.2 G2b; ballot spec §3.4). The hold rule uses
-`parliament_sccp_attempt_latency_ms()` (§4.1; ballot spec §11). Still open
-(`TODO:`, tracked in §13): (6) the G2 segments that place ballot closures
-(rank 4) and openings (rank 5) after the other transitions, the capacity rule
-of G2c and the positions they give `s0` (§4.7.2), which the ballot spec
-delegates to this revision (ballot spec §8).
+`parliament_sccp_attempt_latency_ms()` (§4.1; ballot spec §11). G2 lists the bounded rank-three prefix from
+the work remaining after G1. Ballot closures and openings keep their own
+segments and the original cursor supplies the opening position of `s0`.
 Item (3) is settled: draws use the epoch-boundary pulse once per term, with a
 7 d default (§4.14.7).
 
 ### 10.2 Launch gate
 
-`RegisterRoute` requires both of the following. Each is a stub that returns
-`false` until its owner lands it (`TODO:`):
+`RegisterRoute` checks both predicates against the executing root after native
+deployment validation. Local policy read refusals preserve their retry owner.
 
 - `parliament_binding_ballot_available()`, provided by the Parliament
   workstream: true once the qualified post-quantum ballot construction is
@@ -6666,6 +6656,23 @@ Item (3) is settled: draws use the epoch-boundary pulse once per term, with a
 - `sccp_reconciliation_available()`, provided by SCCP: true once the implemented
   accounting of quarantined revisions (§4.10) is qualified with the original
   Parliament shared-pass producer, positions and carried remaining work budget.
+
+Both checks require the Global root, the selected anonymous family, its G3
+result owner and unrestricted creation, transition, registration, proposal
+and keepalive paths. The ballot check requires the signed release and
+covered committed policy ([ballot §11](parliament_private_ballot_design.md#11-sccp-boundary)).
+Reconciliation separately checks the selected accounting definitions,
+proof and settlement paths and funding capability. Its release review pin
+is SHA3-512 of `Frame("SCCP/RECONCILIATION/v1"; qualification_digest,
+review_evidence)`. The evidence must cover the exact reviewed accounting
+and pass, including restart, upgrade, exhaustion and rollback. Both
+release approvals are absent.
+
+At G3 Parliament authenticates the open proposal, reconstructs the
+certificate and its original jury boards, and passes the Policy Jury
+opening to the isolated SCCP effect. The selected receipt owner commits
+the terminal outcome and proposal status together. A local refusal
+defers the occurrence. Timed-OVN certificates cannot enact SCCP.
 
 For Parliament governance, while `parliament_binding_ballot_available()` is false:
 
@@ -6680,8 +6687,8 @@ For Parliament governance, while `parliament_binding_ballot_available()` is fals
   and panel draws. Endorsements are refused anyway while no route exists
   (§4.14.7 precondition 1).
 
-Proposal admission, both Parliament attempt creators (including retries from
-stored proposals) and Parliament registration each require a finite, positive qualified attempt
+Proposal admission, anonymous creation and retries from stored proposals,
+and Parliament registration each require a finite, positive qualified attempt
 bound no greater than the current `fast_pause_hold_ms`. Absent latency defers
 the parameter floor at genesis. It supplies no authority to start an attempt.
 The anonymous creator must bind the exact open SCCP proposal. Candidate
@@ -7284,12 +7291,12 @@ still missing is named separately from external authority and audit gates.
 | Frozen-surface golden tests and mutation entries (§11.6) | Implemented native wire/reference goldens and named SCCP/Core/clock mutation controls, including HC400 for both registration gates and HC401 for casting-open anchor propagation. Qualification requires passing current baselines and causal named-test kills; compiler failures are never kills. |
 | Self-contained penalty records, L3 release gate and daemon L1 refusal (§4.8–§4.9) | Implemented forgery evidence, immutable offence ownership, closed penalty records, liability release checks and configuration refusal. Unit tests and the four-peer earlier-generation forgery scenario cover delayed penalty/stake reduction. On the SCCP paths, the forgery event graph, penalty actions and slash amounts, evidence decode bounds, the certified-prefix authority, metadata and RS16 scratch, the BLS pairing scratch and the snapshot evidence index and comparison are charged to the captured original pool; exhaustion and allocator failure are typed local refusals that keep the original source (registered mutation controls in the reserved HC900–HC999 block). Dependency owned by the Sumeragi workstream (`specs/sumeragi_goals.md` S8/H3): original-pool custody of the block carrier for consensus effects, the live World evidence table, the generic staking and asset State tables, the vendored Concread trees and a shared admitted AccountId parser. External gate: liability audit. |
 | Committee generations, anchors, `X`, degradation/resync and pruning (§4.2, §4.5, §4.6, §4.11) | Implemented retained current/undo custody, genesis/key/heartbeat/resync transitions, destination clearance, original-parent anchors and sealed X publication. Tests cover bounded pruning, sparse generations and pending-penalty retention. Current-candidate combined qualification remains required. |
-| Shared Keepalive, `governance_due`, positions and millisecond clock (§4.7) | Implemented SCCP due predicates, quotas, certified-time handling and positioned rank-3 pause/reconciliation consumers, with boundary tests. Rank three and the pause enactments are items of the one positioned pass that Parliament's owner begins (`sccp::governance_clock::SccpPassOwnerV1`): they share its budget and positions with ranks 0–2, and `governance_due` reads Parliament's terms from that owner. A root whose selection does not install the anonymous family has no Parliament term; an observation that cannot be made is never an empty due set. Open: Parliament's due index bounded by `K`, the keeper's next-governance-progress time and K3 for a keepalive justified by Parliament work alone. |
+| Shared Keepalive, `governance_due`, positions and millisecond clock (§4.7) | Implemented SCCP due predicates, quotas, certified-time handling and positioned rank-3 pause/reconciliation consumers, with boundary tests. Rank three and the pause enactments are items of the one positioned pass that Parliament's owner begins (`sccp::governance_clock::SccpPassOwnerV1`): they share its budget and positions with ranks 0–2, and `governance_due` reads Parliament's terms from that owner. A root whose selection does not install the anonymous family has no Parliament term; an observation that cannot be made is never an empty due set. The due index is bounded by `K`. Qualify keeper progress under full admitted load. |
 | Control leaf and fast-pause track (§3.4, §4.14.6–§4.14.7) | Implemented pause-only consumers for funded panels, acceptance/replacement, endorsements, certification, suspension, capacity/nonce checks, enactment, expiry and selective lift. Tests and shared fixtures bind certificate id/effect/s0 and the original pulse. External gates: qualified Parliament eligibility/draw, casting-open authority and shared-pass positions for the complete lifecycle. |
 | Liability clock, L5, evidence and L1 checks (§4.8–§4.9) | Implemented parent-time clamping, generation parameter bounds, keeper L5 progress, forgery floors and release guards, with shared liability fixtures and component tests. External gates: liability audit and ballot-authorized monetary deployment/value qualification. |
 | Per-revision holds, quarantine and reconciliation (§4.10) | Implemented permanent causes, monotone floors, proof-window accounting and bounded due settlement, with forged-mint, reservation and refused-credit tests. External gates: qualified Parliament enactment/shared-pass authority and reconciliation audit. |
-| Launch gates (§10.2) | Implemented fail-closed stubs: both `parliament_binding_ballot_available()` and `sccp_reconciliation_available()` return `false`. Tests refuse proposal/registration without authority. Production genesis omits the §4.14.8 operator, and genesis creates no routes. Opening the Parliament gates requires the external qualified post-quantum ballot and authenticated shared pass. |
-| SCCP-owned governance specification | Implemented contract in this specification and `specs/governance_pipeline.md`: SCCP consumes certificate id, effect hash and source-bound casting-open s0, with no Parliament key or certificate cryptography in SCCP. Full authentic shared-pass integration and qualification remain external. |
+| Launch gates (§10.2) | The root and release checks both return `false` without approved evidence. The separately checked latency is absent. Tests refuse proposal/registration without authority. Production genesis omits the §4.14.8 operator, and genesis creates no routes. Opening the Parliament gates requires the external qualified post-quantum ballot and authenticated shared pass. |
+| SCCP-owned governance specification | Implemented contract in this specification and `specs/governance_pipeline.md`: SCCP consumes certificate id, effect hash and source-bound casting-open s0, with no Parliament key or certificate cryptography in SCCP. The shared pass and G3 adapter require independent qualification. |
 | First-release retirement | Implemented removal of TRON, EIP-712 attestations, attestor rosters, bridge-key files/signature sets and obsolete readers. Live OpenAPI, inventory and test descriptions name native finality. Remaining rejection/removal references, native validator schedules and ordinary EVM signing/recovery serve distinct current purposes. |
 | Parliament post-quantum ballot | External launch dependency. Proof components do not supply the qualified binding ballot, authoritative eligibility/draw/due positions, casting-open anchor or finite attempt-latency contract. Both SCCP launch gates stay false until those authorities are integrated and qualified. |
 
@@ -7369,11 +7376,9 @@ S8/H3 State custody.
 registered mutations with named causal kills, native four-peer targets and
 cross-language replay. The reference, native producers/readers, route
 installation, narrow Parliament consumer interface and destination tooling
-already have source and tests. Parliament's coordinated credential/seal/corpus
-State migration and authenticated shared pass are unfinished internal engineering
-([E2](parliament_ballot_implementation_goals.md)); qualification alone cannot
-replace that implementation. Complete and qualify both without opening either
-gate early. External release work comprises ballot qualification and independent
+already have source and tests. Qualify Parliament's credential, seal and corpus State, shared
+pass and isolated G3 enactment together
+([E2](parliament_ballot_implementation_goals.md)). External release work comprises ballot qualification and independent
 review, EIP-2537 glue, Tolk binding,
 consensus-transcript, X-producer/clock-guard, liability and reconciliation audits;
 provider retention and availability, verified parameters for each future profile
@@ -7398,9 +7403,9 @@ version, since no backward compatibility is required).
 2. **Parliament authority integration.** SCCP consumes the certificate id,
    effect hash and original casting-open `s0` through the implemented narrow
    interface. The Parliament owner must still supply the qualified ballot,
-   eligibility/draw, attempt-latency bound and authenticated G1–G3 shared pass,
-   including the G2 ordering, remaining capacity and positions of §10.1 item 6.
-   The current adapter refuses an unavailable casting-open anchor.
+   standing-panel eligibility and draw, and service evidence for the attempt
+   bound. Qualify G1–G3 ordering, remaining capacity and original positions
+   together. The adapter refuses an unavailable casting-open anchor.
 3. **Reconciliation (launch blocker).** R1–R6 (§4.10) are normative: the
    quarantine's hold on settlement ends when enrollment closes. Registered
    claims settle at fixed rates under R4. Quarantine and outbound refusal

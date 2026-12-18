@@ -556,6 +556,100 @@ fn a_spent_retry_or_redraw_budget_rejects_the_attempt_at_the_failing_close() {
 }
 
 #[test]
+fn restore_stops_at_the_first_terminal_invitation_close() {
+    let mut driver = bounded(16, 0, 40);
+    driver.qualify();
+    driver.register_initial();
+    driver.advance_to_slot();
+    for body in initial_bodies() {
+        driver.answer(body, Answer::Nobody);
+    }
+    assert_eq!(driver.step().len(), 1);
+    driver.assert_restores();
+    let Some(AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion)) =
+        driver.state.rejection()
+    else {
+        panic!("first empty roster must reject");
+    };
+    let end = exhaustion.at;
+    // There is no second terminal item. This includes a forged collision at the
+    // rejection position and a claim that a different body exhausted first.
+    for (first, second) in [
+        (end, end),
+        (end, driver.at(end.position + 1)),
+        (driver.at(end.position + 1), end),
+        (end, anchor(end.height + 1, 0, end.timestamp_ms + 1)),
+    ] {
+        let mut invalid = driver.state.clone();
+        let Some(AnonymousAttemptRejectionV1::SortitionExhausted(reason)) = &mut invalid.rejection
+        else {
+            unreachable!()
+        };
+        reason.at = first;
+        let elections = &mut invalid.generations[0].elections;
+        let closed = elections
+            .iter_mut()
+            .find_map(|e| e.closed.as_mut())
+            .unwrap();
+        closed.at = first;
+        let other = elections.iter_mut().find(|e| e.closed.is_none()).unwrap();
+        other.closed = Some(AnonymousElectionClosedV1 {
+            at: second,
+            no_roster: Some(AnonymousNoRosterKindV1::EmptyRoster),
+        });
+        assert_eq!(
+            invalid.validate(&network()),
+            Err(Error::Restore { field: "rejection" })
+        );
+    }
+
+    // A registration transaction is always after that height's pass.
+    let mut invalid = driver.state.clone();
+    invalid.generations[0].request_height = end.height;
+    assert_eq!(
+        invalid.validate(&network()),
+        Err(Error::Restore { field: "anchors" })
+    );
+}
+
+#[test]
+fn restore_bounds_other_live_items_by_the_rejection_position() {
+    let mut driver = bounded(16, 0, 40);
+    driver.qualify();
+    driver.register_initial();
+    driver.advance_to_slot();
+    let Item::CloseInvitations { body: first, .. } =
+        driver.state.lifecycle_items().unwrap()[0].item
+    else {
+        panic!("invitations are due");
+    };
+    driver.answer(first, Answer::Primaries);
+    driver.step();
+    driver.assert_restores();
+    let Some(AnonymousAttemptRejectionV1::SortitionExhausted(reason)) = driver.state.rejection()
+    else {
+        panic!("one successful seal followed by an empty roster");
+    };
+    let end = reason.at;
+    assert!(driver.state.bodies[&first].sealed_at.position < end.position);
+    for (at, field) in [
+        (end, "rejection"),
+        (driver.at(end.position + 1), "anchors"),
+        (anchor(end.height + 1, 0, end.timestamp_ms + 1), "anchors"),
+    ] {
+        let mut invalid = driver.state.clone();
+        let (generation, election) = invalid.active_election(first).unwrap();
+        invalid.generations[generation].elections[election]
+            .closed
+            .as_mut()
+            .unwrap()
+            .at = at;
+        invalid.bodies.get_mut(&first).unwrap().sealed_at = at;
+        assert_eq!(invalid.validate(&network()), Err(Error::Restore { field }));
+    }
+}
+
+#[test]
 fn capacity_evidence_counts_as_a_generation_and_its_exhaustion_waits_for_the_pass() {
     // Two citizens are below the binding jury's anonymity floor.
     let mut driver = bounded(16, 2, 2);

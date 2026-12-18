@@ -406,6 +406,174 @@ fn the_admission_cap_refuses_an_attempt_beyond_k_nonterminal_ones() {
     );
 }
 
+#[test]
+fn ballot_policy_updates_protect_every_live_attempt_and_its_frozen_window() {
+    use iroha_data_model::isi::SetParameter;
+
+    let state = state(world(true, None));
+    let mut block = state.block(header(HEIGHT, NOW_MS));
+    let mut tx = block.transaction();
+    crate::governance::parliament::seed_npos_sortition_cadence_for_tests(&mut tx, 100);
+    let update = |ballot: ParliamentBallotParametersV1| {
+        SetParameter(Parameter::Custom(
+            ballot.to_custom_parameter().expect("ballot policy"),
+        ))
+    };
+    // Exactly 500 opportunities at two verifications per block.
+    let tight = ParliamentBallotParametersV1 {
+        max_nonterminal_attempts: 1,
+        casting_window_ms: 501_000,
+        ..ParliamentBallotParametersV1::default()
+    };
+    run(&mut tx, &ALICE_ID, update(tight)).expect("exact capacity");
+    run(&mut tx, &ALICE_ID, create(0x31, 0)).expect("one reserved attempt");
+
+    let long = ParliamentBallotParametersV1 {
+        max_nonterminal_attempts: 2,
+        ..ParliamentBallotParametersV1::default()
+    };
+    let before = tx.world.parameters.get().clone();
+    let internal = tx.world.internal_event_buf.len();
+    let external = tx.world.external_event_buf.len();
+    for (proposed, reason) in [
+        (long, "frozen Parliament casting window"),
+        (
+            ParliamentBallotParametersV1 {
+                max_verification_reservations_per_block: 1,
+                ..long
+            },
+            "lose its reserved capacity",
+        ),
+        (
+            ParliamentBallotParametersV1 {
+                max_verifier_input_bytes_per_block: long.max_verifier_input_bytes_per_block - 1,
+                ..long
+            },
+            "lose its reserved capacity",
+        ),
+    ] {
+        proposed
+            .validate(1_000)
+            .expect("valid for new attempts alone");
+        let error = run(&mut tx, &ALICE_ID, update(proposed)).expect_err("live reservation");
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(*tx.world.parameters.get(), before);
+        assert_eq!(tx.world.internal_event_buf.len(), internal);
+        assert_eq!(tx.world.external_event_buf.len(), external);
+    }
+    let doubled = ParliamentBallotParametersV1 {
+        max_verification_reservations_per_block: 4,
+        max_verifier_input_bytes_per_block: 2 * long.max_verifier_input_bytes_per_block,
+        ..long
+    };
+    run(&mut tx, &ALICE_ID, update(doubled)).expect("both windows fit the new cap");
+    run(&mut tx, &ALICE_ID, create(0x32, 0)).expect("second reserved attempt");
+    let error = run(
+        &mut tx,
+        &ALICE_ID,
+        update(ParliamentBallotParametersV1 {
+            max_nonterminal_attempts: 1,
+            ..doubled
+        }),
+    )
+    .expect_err("both reservations remain live");
+    assert!(
+        error.contains("below the number of live attempts"),
+        "{error}"
+    );
+    assert_eq!(
+        super::ballot_capacity::validated_parameters(&*tx.world).unwrap(),
+        doubled
+    );
+}
+
+#[test]
+fn ballot_capacity_cross_checks_input_slots_and_both_effective_wire_caps() {
+    use super::ballot_capacity::validated_successor;
+    use crate::state::WorldReadOnly;
+    use iroha_data_model::{
+        governance::anonymous_ballot::BallotCapacityCommitmentV1,
+        isi::SetParameter,
+        parameter::{
+            BlockParameter, SumeragiParameter, system::BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES,
+        },
+    };
+
+    let state = state(world(true, None));
+    let mut block = state.block(header(HEIGHT, NOW_MS));
+    let mut tx = block.transaction();
+    let slot_limit = |slots| {
+        SetParameter(Parameter::Block(BlockParameter::MaxTransactions(
+            NonZeroU64::new(slots).unwrap(),
+        )))
+    };
+    let error = run(&mut tx, &ALICE_ID, slot_limit(1)).expect_err("two slots by default");
+    assert!(error.contains("effective input cap"), "{error}");
+    run(&mut tx, &ALICE_ID, slot_limit(2)).expect("exactly the reserved two slots");
+    let policy = ParliamentBallotParametersV1::default();
+    let held = BallotCapacityCommitmentV1::from_parameters(&policy, 1_000);
+    let exact = u32::try_from(held.reserved_ballot_wire_bytes_per_block).unwrap()
+        + BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+    let parameters = tx.world.parameters();
+    validated_successor(&*tx.world, parameters, Some(exact)).expect("h+1 wire boundary");
+    assert!(validated_successor(&*tx.world, parameters, Some(exact - 1)).is_err());
+    let block_cap = SetParameter(Parameter::Sumeragi(SumeragiParameter::MaxBlockBytes(
+        (exact - 1).try_into().unwrap(),
+    )));
+    let error = run(&mut tx, &ALICE_ID, block_cap).expect_err("h+2 must also cover ballots");
+    assert!(error.contains("effective wire cap"), "{error}");
+}
+
+#[test]
+fn ballot_policy_publication_rejects_invalid_values_and_defers_local_codec_refusal() {
+    use iroha_data_model::{isi::SetParameter, parameter::CustomParameter};
+    use iroha_primitives::json::Json;
+
+    let state = state(world(true, None));
+    let mut block = state.block(header(HEIGHT, NOW_MS));
+    let mut tx = block.transaction();
+    let before = tx.world.parameters.get().clone();
+    let internal = tx.world.internal_event_buf.len();
+    let external = tx.world.external_event_buf.len();
+    for payload in [
+        Json::from_str_norito("{}").unwrap(),
+        Json::try_new("x".repeat(512)).unwrap(),
+        Json::try_new(ParliamentBallotParametersV1 {
+            casting_window_ms: 500_999,
+            max_nonterminal_attempts: 1,
+            ..ParliamentBallotParametersV1::default()
+        })
+        .unwrap(),
+    ] {
+        let invalid = CustomParameter::new(
+            ParliamentBallotParametersV1::parameter_id().clone(),
+            payload,
+        );
+        let error = run(&mut tx, &ALICE_ID, SetParameter(Parameter::Custom(invalid)))
+            .expect_err("malformed or insufficient policy");
+        assert!(error.contains("InvalidParameter"), "{error}");
+        assert!(!tx.is_execution_deferred());
+    }
+    let custom = ParliamentBallotParametersV1::default()
+        .to_custom_parameter()
+        .unwrap();
+    let valid = SetParameter(Parameter::Custom(custom));
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    norito::with_decode_limits_scope(limits, || run(&mut tx, &ALICE_ID, valid.clone()))
+        .expect_err("local decode budget");
+    assert!(
+        tx.borrow_execution_deferral()
+            .unwrap()
+            .decode_refusal()
+            .is_some()
+    );
+    assert_eq!(*tx.world.parameters.get(), before);
+    assert_eq!(tx.world.internal_event_buf.len(), internal);
+    assert_eq!(tx.world.external_event_buf.len(), external);
+    drop(tx);
+    run(&mut block.transaction(), &ALICE_ID, valid).expect("valid unchanged policy on retry");
+}
+
 /// A World holding `driver`'s attempt, with every driver citizen bonded at the policy's
 /// minimum and one more citizen bonded below it.
 fn world_with(driver: &Driver) -> (World, AccountId) {

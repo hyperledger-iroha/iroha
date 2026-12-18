@@ -577,20 +577,24 @@ source the verifier evaluates to its field, and one changed cell in each
 table moves the pin. Computing the digests takes about 8 s of CPU once per
 process, mostly the five RFC 5280 compiles, and a transient 390 MB.
 
-With fixed-width account commitments, the compiled profile is
+The fixed-width account commitment first entered the compiled profile
 `e8688e55ba38b8d2f5f42f53eafc5db0add165fe8d3594d1100a26c2550db225`.
 The ownership challenge binds the wallet encoding and the statement digest.
 Of the 36 fields captured from both sets of compilers, only field 33 changed.
 It commits to the Projection rows for all five disclosure counts. Restoring
-that field alone reconstructs the rejected `694620f9` profile. The first
-29 fields still give `82e3b93f`. The proof geometry and byte caps are unchanged.
+that field alone reconstructs the rejected `694620f9` profile. Its first
+29 fields give `82e3b93f`. The proof geometry and byte caps are unchanged.
 Prior review and resource measurements remain specific to their original profiles.
 
 ## Round-by-round state function and Fiat–Shamir lift
 
 The review target is X5S1, q136, with the fixed-width wallet commitment
-in profile `e8688e55ba38b8d2f5f42f53eafc5db0add165fe8d3594d1100a26c2550db225`.
-Field 33 changes the public reference table and the transcript context.
+in profile `bcec5f69230c0430337629e4934458536d39ac37022dec2c3eb6d1034c5a23fc`.
+Field 9 now binds [sibling order](zk_x509_relation_coverage.md#sibling-order)
+and the [CRL entry count](zk_x509_relation_coverage.md#absent-revocation-list-and-entry-count).
+Field 14 names all 36 MAIN openings in the compact CA descriptor.
+`compiled_profile_rejects_unordered_der_siblings` restores both predecessor
+fields to reconstruct the rejected `e8688e55` and varies each separately.
 The number and order of moves and degree budgets are unchanged. Check
 `compiled_profile_rejects_the_pre_commitment_wallet_projection` and
 `maximum_carrier_ownership_uses_fixed_width_wallet_commitments` when
@@ -717,6 +721,297 @@ forces the intended tuple. In particular review the DER document running
 product separately from checked equalities and rule out adaptive auxiliary
 gates, proportional factors and unmatched multiplicity cancellation.
 
+### DER first-move lemma
+
+Fix a candidate MAIN base trace before the joint X5B1 move, and suppose
+there exists a completion satisfying every unbatched native constraint and
+every terminal link. Work on the fixed row domains. In particular the argument
+uses the AIR's activity restrictions even for a prover that never calls the
+native witness builder. The lemma charges unequal event multisets and failure
+of byte membership. It does not assert that those events express the complete
+credential relation.
+
+In `der_stark.rs`, `evaluate_zk_x509_der_stark_local_residues_into_v1`
+includes 670 challenge-independent residues and 55 per lane, giving 890.
+The 55 comprise seven product recurrences with initialization and carry
+(21), three gated inverse tests (18), four sums with initialization and
+carry (12), and four local terminal tests. Every product starts at one and
+takes the step `after = before · (1 + gate · (factor − 1))`. Every sum
+starts at zero. All carry through the last row, including inactive padding.
+The terminal tests compare stack products, SET pair products, reciprocal
+sums and singular counts. The first eight links of
+`MainTerminalLinkPlanV1::new_v1` in `stark/main_terminal_links.rs`
+compare four input-byte and four node products at the last native log19
+point. The two definitions of the columns are
+`zk_x509_der_terminal_columns_v1` and `zk_x509_rfc_der_terminal_columns_v1`.
+Hence there are four product equalities and one lookup, with two tests per
+lookup lane.
+
+The seventh product, tag 2 on first identifiers marked document-first,
+has a step, initialization and carry only. Its final value is determined
+for every base and challenge satisfying the gate constraints. It imposes
+no multiset comparison. `build_zk_x509_der_stark_trace_v1` compares it with
+`derive_zk_x509_der_stark_private_document_product_v1` on the producer.
+The verifier has no private shape as input. Any claim about document lengths
+must follow separately from the parser, RFC joins and profile constraints.
+
+#### Fixed gates and multiplicities
+
+`fixed_row` assigns 65,536 parser slots, 262,144 comparator slots and
+196,608 padding slots. `evaluate_zk_x509_der_stark_base_residues_into_v1`
+makes activity Boolean and confines it to prefixes of the two nonpadding
+intervals. In `push_one_hot_projection_residues_v1`, Boolean selectors sum
+to the parser gate and their index-weighted sum is the gated packed phase.
+There are fewer selectors than the characteristic. The index of the unique active selector
+therefore equals the base phase and all selectors vanish off the parser.
+The same argument applies to depth. Constructed, frame-is-SET,
+frame-has-child and document-first are Boolean on parser rows.
+`AUX_PAIR_PRODUCER_EVENT` equals finalize times the two frame flags.
+Comparator cell 28 is Boolean on active comparator rows. RFC
+`private_geometry_residues_v1` makes `BASE_ACTIVE` Boolean and
+`active_family_gate_v1` multiplies it by the fixed family selector.
+Thus every product has at most one factor per side per row, with gate
+and tuple fixed before the challenge.
+
+| Tag | Left events | Right events | Maximum factors on each side |
+|---|---|---|---|
+| 1 | Constructed header finalization | Constructed boundary | 65,536 and 65,536 |
+| 4 | Header finalization with both frame flags | First active row of each comparator run | 65,536 and 262,144 |
+| 6 | Consuming parser phase | RFC SourceByte | 65,536 and 32,768 |
+| 3 | Header finalization | RFC SourceNode | 65,536 and 38,912 |
+
+The bounds use the DER fixed schedule and RFC `FIXED_SOURCE_BYTE_ROWS_V1`
+and `FIXED_SOURCE_NODE_ROWS_V1`, without relying on honest encodings.
+Read the tuples as field vectors from `stack_{push,pop}_tuple_v1`,
+`pair_{producer,consumer}_tuple_v1`, `input_byte_tuple_v1` and
+`node_tuple_v1`. The latter two RFC factors use the same coordinates
+via `zk_x509_der_stark_input_byte_factor_v1` and
+`zk_x509_der_stark_node_factor_v1` in
+`evaluate_rfc5280_relation_with_context_v1`. Within each comparison
+the coefficient of the first challenge variable is the same nonzero tag.
+Thus two associated linear factors have scalar ratio one and identical
+tuples. Unique factorization makes unequal multisets give a nonzero
+difference of degree at most the larger side count, including an empty
+side. Evaluation at a zero factor is included in its root event. No
+division or cancellation of evaluated products is needed.
+
+The tag-5 table has one entry per consuming parser row, keyed by document,
+offset and byte. Each active comparator makes two unit queries with
+`(row[0], row[4]+row[9], row[10])` and
+`(row[0], row[6]+row[9], row[11])`. The table weight
+`BASE_BYTE_LOOKUP_MULTIPLICITY` is a committed field element. An integer
+range check on that cell is unnecessary for membership. An absent key
+with positive query count has count at most 524,288, strictly below p, so
+it cannot have zero discrepancy modulo p. A stronger fact holds for
+consuming rows. Their document and address pairs are unique, as follows.
+
+The first parser row has document and offset zero and phase 0 by the
+document-first condition. The successor equations for phases 0 through 6
+allow respectively `{1,2}, {1,2}, {3,4}, {3,4}, {0,5,6}, {5,6}, {0,6}`.
+These sets follow from the Boolean tag and byte bits, the one-hot remaining
+length count restricted to one or two, the constructed and zero flags and
+the Boolean root-completion expression. Hence phase 7 is unreachable in
+the parser prefix. On continuing parser rows, phases 0, 1, 2, 3 and 5
+advance the offset by one and preserve the document. Phase 4 preserves
+both. Phase 6 preserves both or increments the document and resets the
+offset to zero. Neither counter can wrap in 65,536 rows. Thus for each
+table key there is only one weight, and zero discrepancy forces its
+canonical representative to be the actual integer query count. This
+induction concerns uniqueness only. It does not require a claim about
+the phase at the end of the prefix.
+
+#### Poles and degree
+
+For each distinct field triple t subtract its query count from its table
+weight, taking zero for an absent side. Drop zero discrepancies and write
+the nonempty remaining support as S with weights w(t). The lane denominator
+is `D(t) = b + 5a₀ + a₁doc + a₂addr + a₃byte`. Its coefficient of b
+is one, so distinct keys give nonassociate linear forms.
+`push_gated_zero_safe_inverse_residues_v1` forces the pair (zero, inverse)
+to be (0,0) when inactive, (1,0) at an active pole, and (0,1/D) otherwise.
+Consequently the two terminal tests force
+`Σ_{D(t)≠0} w(t)/D(t) = 0` and `Σ_{D(t)=0} w(t) = 0` in the field.
+
+Consider `P = Σ_{t∈S} w(t) ∏_{u∈S, u≠t} D(u)`. Modulo any D(t) the
+sole surviving summand is nonzero because the quotient is an integral
+domain and the other forms are nonassociate. Thus P is nonzero and its
+degree is at most `65,536 + 2·262,144 − 1 = 589,823`. With no pole in
+S the reciprocal equation forces P to vanish. One pole in S contradicts
+the singular-count equation. With two or more poles in S every summand
+vanishes. Poles outside S cancel in both tests. This covers collisions
+of numerical denominator values without conditioning on their absence.
+
+In the ideal first move `derive_zk_x509_credential_pre_aux_binding_v1`
+binds both base roots before `derive_zk_x509_der_stark_challenges_v1`
+draws twelve coefficients and one shift per lane via `challenge_field`.
+Charge independent uniform nonzero coordinates before duplicate checks
+and reject on exhaustion. Each fixed unequal comparison must vanish
+in four lanes. Union over comparisons sharing these coins, with
+`D = p−1`, costs at most
+`[3·65,536⁴ + 262,144⁴ + 589,823⁴]/D⁴` per fixed candidate pair.
+This fits the existing `[4N⁴ + (3N)⁴]/D⁴` allocation. The list factor,
+the separate RFC buses, the translation from the ideal first move to
+the hash transcript and the credential implication remain outside this
+lemma.
+
+#### Regression evidence
+
+* `transcript_challenge_schedule_is_lane_major_base_bound_and_pinned`,
+  `fixed_schedule_is_exact_over_parser_comparator_and_padding_boundaries`
+  and `adversarial_activity_restart_inactive_payload_and_document_count_fail`
+  cover the schedule and prefix checks.
+* `complete_numeric_trace_closes_stack_set_document_and_byte_buses` and
+  `adversarial_bus_challenge_shape_and_terminal_mutations_fail_closed`
+  exercise producer checks, a forced lookup pole, a singular-count
+  mutation and a standalone test claim. The private-shape mutation
+  exercises the producer only. In
+  `document_product_has_a_recurrence_but_no_verifier_endpoint` moving both
+  document cells on the final padding row leaves all 890 local residues
+  unchanged. Moving only the outgoing cell changes just the step residue
+  in that lane. The incoming cell is still bound by the preceding row.
+* `canonical_plan_covers_192_links_364_replays_and_exact_native_coordinates`
+  and `every_join_uses_authenticated_values_and_preserves_zero_endpoints`
+  exercise the aggregate endpoint plan.
+  `joint_first_round_local_buses_fit_the_configuration_allowance`
+  checks the coarser arithmetic.
+
+### P-256 product lemma for move 1
+
+Fix the base rows of one candidate pair before X5B1. Assume the fixed
+polynomials used at verification restrict to the verifier's native schedules,
+and consider completions satisfying the unbatched local equations and native
+links. This lemma bounds escape of an unequal **field-tuple multiset**.
+The separate obligations include correct interpolation of preprocessing,
+the ECDSA relation, the key and digest block joins and the Fiat–Shamir lift.
+
+`credential_pre_aux.rs::derive_zk_x509_credential_pre_aux_binding_v1`
+absorbs both base commitments before drawing the value, cross-trace, scalar
+and arithmetic-copy families. Each has four lanes. An active factor is the
+dot product of a lane with the tuple below. The first coordinate fixes the
+coefficient of that lane's first indeterminate to one.
+
+| Comparison per signature | Tuple | Factors per side |
+|---|---|---:|
+| Execution vs sorted value memory | (1, id, limb, read/write, modulus, value kind, value) | 725,504 |
+| Execution vs arithmetic copy | (1, address, value) | 711,744 |
+| Arithmetic vs packed arithmetic bits | (1, scalar, window, bit, value) | 512 |
+| Window vs packed window bits | (1, scalar, window, bit, value) | 512 |
+| External sources vs binding sink | (1, endpoint, address, value) | 216,384 certificate/CRL or 216,416 ownership |
+
+#### Sources, padding and multiplicities
+
+* In `p256_value_bus.rs`, `P256ValueBusStarkFixedProviderV1` and
+  `evaluate_p256_value_bus_stark_residues_over_field_v1` use two slots
+  per log19 row. Each of 14,828 operations emits 16 triples (a,b,c).
+  The first 850 segments also write 16 initial limbs each, and five
+  assertions read two limbs at each of 16 positions. This gives
+  `14,828·48 + 850·16 + 5·32 = 725,504` active slots among
+  `(14,828+5)·64 = 949,312` logical slots and 1,048,576 physical slots.
+  The sorted side emits one write and the prescribed reads per (id,limb).
+  `STARK_FIXED_EQUAL_NEXT` chains their values, including across row
+  boundaries. Packed bits bind each value, and padding forces value zero
+  with zero tuple metadata, giving factor one. Check
+  `fixed_algebraic_p256.rs::compile_value_metadata_v1` and its assertions
+  for the topology counts.
+* In `p256_aggregate_adapter.rs`, `value_arithmetic_copy_events_v1` maps
+  the first 48 slots of operation i to addresses `48i+j`.
+  `arithmetic_value_copy_events_v1` maps coefficients k below 16 in
+  each 32-row operation to `48i+3k+s`, s from 0 through 2. The
+  arithmetic provider passes the true logical row bound. Both sets
+  enumerate all `14,828·48` addresses once. The two projections use
+  opened execution values and opened arithmetic operand/result limbs.
+* `arithmetic_scalar_events_v1` takes eight output bits on each of
+  32 rows for operations 13 and 14. In each operation the two halves
+  of the coefficient range select bits 0–7 and 8–15 of each limb.
+  Reversing the resulting 256 bit indices gives 64 windows of four bits.
+  `window_scalar_event_v1` takes the first four rows in each of 128
+  blocks. `p256_scalar_bit_bus.rs` packs the same keys three per row
+  through zero-based row 170 with one inactive slot. It forces the two
+  bit columns equal and Boolean in each slot and zero off schedule.
+  Its local terminal equality follows from this pointwise equality and
+  the two identical product recurrences. Only the two source joins need
+  probabilistic charges.
+* For the external chain, `P256CrossTraceWriterSourceFixedV1::compile_v1`
+  in `p256_cross_trace_bus.rs` counts writer occurrences in the same
+  public binding schedule used by `P256CrossTraceSinkFixedV1`, plus
+  64 selected limbs of Qx, Qy, r and s. Each writer address `16·id+limb`
+  occurs at a single execution write. Exactly 14,240 addresses have
+  positive weight. The writer equations project the active base value,
+  fix powers of its factor L by seven successive squarings, and select
+  `1, L, L², L⁶⁴, L⁶⁴·L, L¹²⁸·L` for the only allowed multiplicities
+  `0,1,2,64,65,129`. The fixed small code m is the multiplicity
+  for 0, 1 and 2. It is zero for 64, 65 and 129, which have separate
+  fixed selectors. The small-code coefficients are `m(2−m)` and
+  `m(m−1)/2`. Thus degree counts repeated occurrences, including at L=0.
+* In certificate/CRL and wallet order, `p256_external_binding_air.rs`
+  fixes 111,808 and 111,824 writer bindings plus 104,496 and 104,512
+  dynamic external cells. The latter comprise 128 blocks of `272·3`
+  window cells, 16 digest reduction outputs, 32 result-X reduction
+  inputs and outputs, and 16 low-S cells for the wallet alone.
+  The digest reduction also supplies 16 separately tagged digest inputs.
+  The sink compares writer and external cells locally, pins constants
+  and uses disjoint selected-input rows. Its even byte rows contribute
+  64 writer and 16 digest-input events via
+  `sink_sources_from_opened_base_v1` using `256·selected + next_selected`.
+  The ordinary writer cell there is forced zero, and both selected
+  bytes are zero at ordinary event rows. Optional signature 2 changes
+  the selected values while retaining every event. This gives
+  `111,808+104,496+80` or `111,824+104,512+80` factors on each side.
+
+#### Endpoint implication and charge
+
+The compact copy, scalar and cross evaluators in
+`p256_aggregate_adapter.rs` force each projected cell to fixed activity
+times its base expression. Inactive metadata are zero. The per-slot
+step multiplies the preceding state by the factor, or by the forced
+writer power. Continuation links rows. A compact terminal column equals
+the last after-state and is constant across rows. The writer terminal
+obeys the same rule. Thus an adaptive auxiliary assignment cannot choose
+a value, activity, multiplicity or terminal independently.
+
+`p256_private_link_columns_v1` and
+`stark/main_terminal_links.rs::MainTerminalLinkPlanV1::new_v1` give
+four ordinary joins per signature, each in four lanes. Both sides start
+at one. Value products meet at the last log19 point, copy terminals at
+one and scalar source terminals meet the packed after-states at
+`ω₈^170`. The packed recurrence ends there before its padding rows.
+The external chain starts its writer at one locally and via a MAIN link.
+At point one each successive source starts at the preceding terminal,
+in order window, digest reduction, result-X reduction and wallet-only
+low-S. The final terminal equals the sink terminal, whose own product
+starts at one. Hence the chain checks a single product equality per lane,
+without division by a prefix. The P-256 link count is
+`5·4·4 + (4·5+6)·4 = 184`, leaving eight DER links in the 192-link plan.
+
+For any unequal comparison the formal product difference is nonzero
+by unique factorization, since associated active forms must agree in
+their first coefficient and hence in every coordinate. Its degree is
+at most the listed count. Zeros of numerical factors are included.
+On independent ideal nonzero draws before vector checks, a fixed degree-d
+difference vanishes in all four lanes with probability at most
+`(d/(p−1))⁴`. Reject on exhaustion or validation failure. The scalar
+joins share coins, as do corresponding comparisons across signatures.
+Union bounding all 25 comparisons over at most 64 candidate pairs costs
+
+`64·[5·(725504⁴+711744⁴+2·512⁴)+4·216384⁴+216416⁴]/(p−1)⁴ < 2⁻¹⁶⁸`.
+
+This fits the allocated 165-bit term. The overall bound stays conditional.
+
+Relevant controls include
+`sorted_adjacency_and_four_lane_permutation_resist_coordinated_values`,
+`sorted_active_extent_is_distinct_from_execution_logical_extent_v1`,
+`every_fixed_source_address_is_injective_complete_and_padded`,
+`arithmetic_copy_products_reject_all_source_aux_padding_and_opening_mutations`,
+`all_compact_cross_and_scalar_adapter_widths_reject_every_committed_mutation`,
+`exact_role_schedules_counts_vertical_shapes_and_multiplicities`,
+`writer_addition_chain_constrains_every_cell_and_exact_multiplicity`,
+`multiplicity_two_accepts_zero_factors_and_still_constrains_selected_power`,
+`every_selected_pair_binds_actual_opened_bytes_in_f_and_fp4_with_optional_selection`,
+`private_link_columns_match_independent_typed_terminal_projections`
+and `every_join_uses_authenticated_values_and_preserves_zero_endpoints`.
+The ignored `every_native_cell_matches_without_materializing_a_width_404_matrix`
+checks the fixed P-256 schedule separately when explicitly executed.
+
 ### The two weighted FRI tails
 
 Apply [Ben-Sasson et al., Proximity Gaps for Reed–Solomon Codes, revision 2,
@@ -791,133 +1086,341 @@ by treating all folds as one move.
 The [round-by-round analysis of Block et al.](https://opencryptology.org/2023/1071.pdf)
 motivates charging one lucky verifier move per attempt. Applying a compiler
 corollary verbatim would skip the split chains and many SHA3 calls per move.
-Here is the precise **conditional** lazy-sampling argument for one output
-proof of the fixed false instance. Model the dynamic 48-byte hash by a
-classical random oracle. Include grinding attempts. Hold the public 32-byte
-profile and statement bindings fixed. Substitution of those inputs or
-a break of the surrounding primitives is outside this game.
+The following proof uses an explicit prefix argument instead. It counts
+distinct oracle entries, with no claim about simulator CPU time. Paths are
+relative to `crates/iroha_core_privacy/src/privacy_engines/`, with credential
+modules under `zk_x509/`. Implementation equivalence of every optimized
+hash path and the interactive hypotheses are required throughout.
 
-The following correspondence hypotheses are needed for this reduction.
+#### Experiment and claim
 
-* **Frames.** On the fixed schedule each use of a digest has unambiguous
-  ordered predecessor bytes, including references inside serialized
-  records. Every edge used to commit or advance a state carries the complete
-  384-bit digest. Include both kinds of `TRANSCRIPT_ABSORB_DOMAIN_V1` input
-  (message hash and accepted challenge digest). Parsing the predecessor,
-  counter, label and role must uniquely recover the required transition.
-  Each oracle request has at most d possible predecessor slots in the union
-  of admissible parses. A malformed request that can later matter must
-  still be counted. This needs a framing audit, including the cached
-  implementations and labels used more than once.
-* **Binding.** Given a table of earlier requests, walk the typed edges of
-  each commitment to extract a partial word. The joined base/aux row order,
-  level, position, paired low/high order, canonical multiproof and terminal
-  reconstruction must coincide with this walk. A missing child cannot be
-  opened later unless its digest is hit. Cuts are prover caches only.
-* **Expansion.** A move has a unique initiating input given its bound
-  ancestors. No additional prover choice intervenes in its scalar sequence,
-  including any public descriptors between blocks. Distinct starts cannot
-  share challenge inputs except by sharing the identical determining prefix
-  or a hash accident. A valid start has a unique local flag determined from
-  that prefix, including in the presence of a partially explored other tail.
+Fix one false statement, genesis, authoritative records and compiled profile.
+Adversary advice must be independent of the table. Charge any preprocessing
+queries against A. The public fixed inputs, including public 32-byte commitments and fixed metadata,
+are independent of the random table for **dynamic scoped frames**. Give the
+classical adversary arbitrary choices of the public 32-byte proof nonce, including
+zero, both grinding nonces and every prover record, A adaptive requests and one
+final proof. Each distinct dynamic request has one independent uniform 384-bit
+answer. The table includes the verifier and private lookahead below. A repeated
+input always returns its original answer. This models the digest interface.
+It proves no concrete property of SHA3, quantum-query bound, extraction,
+multi-proof theorem, adaptive-statement theorem or hiding result.
 
-The frame in `privacy_outer_hash.rs` has a fixed magic and 32-byte catalog,
-four u16-length labels, three u64 coordinates, a u32 field count and
-u64-length fields. Lengths and coordinates are big-endian. Parse the fixed
-profile label with its exact 38-byte scope suffix. Walk the field bytes
-according to their **expected use**. In particular the 110-byte X5B1 root
-record contains full digests at offsets 11 and 62. The local binding also
-carries the final joint challenge state. The auxiliary digest binds that
-state and two roots. The point transcript takes six ordered checkpoint and
-root fields. Each local point message includes the complete sampled state.
-The shared openings digest includes both updated local states and the 132
-values. An ordinary message step hashes the fields under `transcript-message`
-and absorbs that digest with the old state, resetting the counter. An
-accepted challenge absorbs its digest and increments the counter. Identical
-absorb labels need the second digest's actual source role to distinguish
-the two transitions.
-
-Identical inputs may share table entries. For example a paired FRI leaf
-binds the round while an internal node binds its role, level, index and
-ordered children. Walk a shared node once **per expected use**. A leaf
-for the wrong round or position is a hole there. The induction through
-`verify_canonical_multiproof_v1` starts with consistent repeated leaf
-indices. At each level the sibling is at `i XOR 1` or supplied by the
-next frontier entry, ordered by the low bit of i. The parent at `i >> 1`
-binds both bytestrings at level plus one. Duplicate parents reject. Exact
-frontier consumption and a unique root at index zero finish the induction.
-This permits shared paths at different depths without assuming a fresh
-digest for each use.
-
-Fix deterministic budgets A for adversary requests and T for distinct
-dynamic table entries, **including** verifier calls and any speculative
-continuations below. Stop before exceeding either budget. Apply the result
-to an untruncated experiment only if the budgets cover every execution.
-Do not condition on the realized number of queries.
-Bad occurs if a fresh output equals an earlier output or a digest already
-named in an earlier dependency slot for which the required preimage was
-missing. Include a request's own slots to exclude self-reference. A union
-bound on sequential uniform outputs gives
+Set ε = 2^-157. For each determining prefix p fix **one** local event F(p)
+before the first oracle response for that move. It must apply simultaneously
+to every completion and interleaving of the other fork. With no earlier flag
+on the ancestors of p, its probability under independent ideal draws must be
+at most ε, also for partial words, deferred checks and unchecked grinding
+nonces. An impossible prefix can have an empty event. Every accepting false
+pair must incur some event. These are exactly the interactive hypotheses
+used here. A different event for each later choice would not suffice. For deterministic T covering all distinct table entries and d bounding
+possible predecessor slots per input, the claim is
 
 ```
-Pr[Bad] ≤ (T(T−1) + d T(T+1)) / (2 · 2^384).
+Pr[accept false] ≤ min(A + 26, T) ε + [T(T−1) + d T(T+1)] / (2 · 2^384).
 ```
 
-Off Bad, a successful final replay can only use paths whose parents already
-existed when referenced. Induct backwards from each start through the
-state and message hashes. Every bound oracle is then fixed as a partial word,
-since a missing leaf or internal node could not become openable. Earlier
-commitment prefixes cannot merge. An arbitrary order of work on both tails
-is allowed.
+#### Recovering a state, including equal labels
 
-At the first request touching a field move's initial draw, **including a later
-attempt number queried first**, privately evaluate its entire deterministic
-sequence in a lazy table. Return only requested answers. Use the first
-canonical accepted draw at each counter, absorbing the full accepted digest.
-There are at most 16 field attempts. The rejected digests are absent from
-the chain. They need not have been requested by the adversary. Discard
-noncanonical transcript branches while keeping **all** oracle entries,
-including rejected attempts. Return the same digest on every repeat query.
+`privacy_outer_hash.rs` writes fixed magic and catalog,
+four counted labels, then level, index and counter, field count and each counted
+field. Lengths are u16 for labels and u64 for fields, count is u32, and coordinates
+are u64, all big endian. Parse to exact exhaustion. At `transparent_stark.rs`
+the profile is fixed. Its suffix is precisely `\0X5I1`, family 0/1/2 (joint,
+MAIN, CA) and 32 nonce bytes. Do not search for the marker inside arbitrary
+labels or treat the family byte as the local point ordinal. The latter is 0/1
+for MAIN/CA. A prefix clone has consumed through level only. Scalar and cached
+hashes append two coordinates followed by the same counted fields. The final
+field stream writes the same total field count, preceding fields and final
+length before the chunks. Checked remaining length enforces exact concatenation.
+These are byte equalities under the incremental hash contract.
 
-For MQ and CQ start **on insertion of the post-grinding seed**, even if the
-grinding predicate has yet to be checked. Enlarge the game by ignoring
-that predicate. Each domain derives its own seed, shared by all 136
-Fisher–Yates offsets in that domain. The last index can be requested first.
-Expand the entire vector immediately with
-at most 256 attempts per offset, the actual carried counter and decreasing
-range b. Reject raw values at or above `floor(2^64/b)b`. This gives exact
-uniform offsets. Exhaustion rejects. Guessing any offset input before
-the seed requires a hit on its seed slot.
-
-If a necessary digest ancestor is missing, a valid future completion would
-trigger Bad. A previously queried interior field input would require guessing a still
-unknown state, absorbed digest or seed, or returning to an identical start.
-In the latter case reuse the same flag. These implications depend on all
-three hypotheses. Evaluate the fresh continuation with independent coins
-up to the **first** bad event, charging the entire vector's flag under that
-coupling. Do not condition a fresh coin on future absence of collisions.
-A scalar-by-scalar lucky-event estimate after an adaptive prefix of one
-vector would not be justified.
-
-There are at most A adversary starts and 26 additional starts on final
-verification. Consequently, with `epsilon = 2^-157`,
+Write H(role, label, level, index, counter, fields), with context implicit.
+By `transparent_stark.rs`, the only state-producing calls are
 
 ```
-Pr[accept false] ≤ min(A+26,T) epsilon + Pr[Bad].
+I = H(init,initialize,0,0,0,[suite,P,U])                   c' = 0
+S' = H(absorb,l,0,0,c,[S,X])
+    X = H(transcript-message,l,0,0,c,fields)              c' = 0
+ or X = H(challenge-kind,l,0,j,c,[S])                    c' = c+1
 ```
 
-There is a loose slot bound independent of private payload lengths. Under
-the full-digest frame hypothesis every predecessor occupies a contiguous
-48-byte window. Count all windows, including overlapping ones and those
-inside opaque fields. The prefix, coordinates and count fit in `2^19` bytes
-by the four u16 label lengths. The count is u32 and each field has an
-eight-byte length and at most `2^64−1` bytes. Consequently
-`d ≤ 2^19 + (2^32−1)(8+2^64−1) < 2^97`, even before the checked
-`usize` arithmetic in `PrivacyOuterFrameV1::new`. A longer request still
-counts toward T and its output can still collide, but the request itself
-cannot be any valid frame. This argument requires the same literal encoding
-in the cached and paired paths. It would fail for a dependency split across
-fields or encoded using a truncated digest.
+The two challenge kinds are distinct roles for Fp* and Fp4. **X is always a full digest**. The
+challenge value alone is never the predecessor. For the challenge edge the
+selected j is the first accepted attempt in 0 through 15 for this state, label,
+counter and predicate. Rejected hashes never advance the state.
+
+When inserting the i-th distinct input, mark Bad if its output repeats any
+earlier output, or equals a possible dependency slot in any of the first i
+inputs, including itself. Conservatively use every contiguous 48-byte window
+of any input of possible frame length, even unaligned, overlapping or malformed.
+Any longer input cannot be a valid dynamic frame but its answer still counts.
+The length bound `2^19 + (2^32−1)(8+2^64−1) < 2^97` suffices. The actual
+dependency inventory below uses no truncated or split 48-byte edges. Before
+sampling the fresh answer, at most `i−1 + id` forbidden values are determined.
+Sum, without conditioning on future success, to obtain the second term.
+
+Before Bad a referenced digest with no preimage already in the table can
+never acquire one in a successful continuation that stays before Bad. Otherwise
+its insertion hits the earlier slot. A present digest determines one input,
+whose predecessor slots, if openable, have strictly smaller insertion ranks.
+Thus invert S' by lookup, recursively checking S and the source of X. The
+source role distinguishes the alternatives even if label, c and S coincide.
+Check both copies of the label, context and c, the old S inside a challenge
+input, and the inherited counter. A role mismatch or missing required source
+cannot later be repaired. Induction from I recovers the history and next
+counter uniquely. This argument does not require a globally unique phase label.
+For example `main_terminal_links.rs` and `main_sha_union.rs` use the
+same phase for a descriptor, records and then challenges. Uphold first
+acceptance by the lookahead rule below, never by assuming that rejected
+attempts appear in the predecessor chain.
+
+#### Move recognition and coordinate inventory
+
+Invert the determining ancestors and replay the fixed verifier grammar up to
+the requested move. A branch is judged solely from that prefix. Do not require
+a future response or the as-yet unbound part of the other branch. Fixed
+metadata can be checked from the fixed inputs and nonce. In particular the
+X5A1 CA registration ends in a *full* fixed schedule digest
+(`accumulator_stark.rs`). MAIN absorbs the verifier profile and
+layout at `stark.rs`. The 32-byte MAIN profile and consensus
+context in `credential_pre_aux.rs` are fixed parameters. Their
+substitution security is outside this argument.
+
+* **1.** `credential_pre_aux.rs` starts the joint transcript
+  with profile and public digests, then a single 110-byte X5B1 field. Check
+  magic, version, count one and the two kind/index records. Full roots occupy
+  zero-based offsets 11 and 62. The first draw is the base-field SHA call-bus
+  label followed by two big-endian u16 zeros (`sha_call_bus_stark.rs`).
+  The eleven lengths are 28, 48, 28, 20, 52, 16, 4, 28, 16, 20 and 12.
+  The Projection hash bus aliases the first family. It adds no draw. The
+  same final joint state plus all 272 coordinates enters each local binding.
+  The second derivation in `accumulator_joint_verifier.rs` repeats inputs.
+* **Discarded MAIN history.** After local base, X5B1 binding and local auxiliary
+  root, `stark/main_joint.rs` takes the first MAIN alpha pass including
+  terminal, key and SHA-union plans. Process this as a deterministic block with
+  **no flag**. It can precede selection of the CA auxiliary root. Its first
+  label `zk-x509-constraint-alpha-v1` and counter zero recur for the active
+  pass, whose predecessor necessarily includes the additional joint absorb.
+  Interchanging those states would contradict the inversion lemma.
+* **2M and 2C.** `credential_joint.rs` hashes X5B1 state and both auxiliary
+  roots in MAIN/CA order. Each local absorb includes this digest and both
+  roots. Match against the physical roots on both sides at
+  `stark/main_joint.rs` and `accumulator_joint_verifier.rs`.
+  MAIN begins the active pass with `derive_constraint_alphas_v1` and adds
+  terminal, key, SHA-union and cross-link coefficients. CA first absorbs
+  `CaMainPrivateLinkPlanV1::absorb_registration_v1` and begins with
+  `CA_CONSTRAINT_ALPHA_LABEL_V1`. The public linkage records are fixed by
+  layout, authoritative inputs, SHA schedule and already drawn SHA coefficients.
+  No prover message is selectable during either vector.
+* **3.** Both chains absorb composition and FRI-mask roots. The fresh joint
+  Init takes the auxiliary digest and X5B1 state. The next message takes the
+  two checkpoints, two composition roots and two mask roots in that order.
+  Check the roots against each inverted checkpoint. The first and only draw
+  uses `POINT_DOMAIN` with the exact deterministic conjunction in
+  `stark/main_joint.rs`. The extra CA open-time check can reject.
+  It does not resample. `credential_joint.rs` then binds each matching
+  local checkpoint to the family ordinal, full sampled joint state and z.
+* **4M and 4C.** Each branch absorbs the exact DEEP record, groupwise current
+  base, next base, current aux and next aux followed by composition values
+  (`aggregate_stark.rs`). MAIN also absorbs 36 key openings. The joint
+  digest at `credential_joint.rs` receives both states and 4,224 bytes
+  of canonical Fp4 values, 24 MAIN then 108 CA. Each local message includes
+  its literal `main` or `ca` tag and this digest. The first MAIN label is
+  `zk-x509-key-join-deep-mixes-v1`. Draw all 36, then 24 MAIN and 108 unused
+  CA squeezes, then ordinary composition and trace mixes. CA starts with
+  `CA_DEEP_BASE_CURRENT_MIX_LABEL_V1`, finishes its own trace and composition
+  mixes and draws its own 108 translations. See `stark/main_joint.rs`,
+  `stark/main_ca_links.rs`, `accumulator_joint_verifier.rs` and
+  `accumulator_stark.rs`. Supplemental coordinates are determined by
+  the already bound openings and public plans. Neither branch's later coins
+  or openings determine the other's flag.
+* **M1–12 and C1–6.** `aggregate_stark.rs` absorbs lane zero,
+  round and full root before each single local `fri_beta_label` draw. The
+  round in the message and predecessor chain identify repeated labels.
+  The terminal round absorbs a root and has no beta. The verifier checks
+  terminal values early. In the prefix game postpone that check until
+  terminal commitment. This only permits additional prefixes.
+* **MQ and CQ.** After the terminal root, absorb the proposed u64 nonce
+  (`stark.rs`, `accumulator_stark.rs`). Start on the **seed input**
+  `H(query_seed,post-grinding-query-seed,0,log2(L),0,[S])` at
+  `aggregate_stark.rs`. Ignore grinding eligibility for this upper bound.
+  The nonce is still absorbed. The only outgoing seed edges are the local
+  Fisher–Yates offset requests. There are two vectors, each a single move.
+
+The shared-to-local edges above carry full digests. No internal field of a
+challenge vector or scalar z is required to identify an earlier state. Thus
+one input corresponds to at most one *determining* prefix, even if many
+potential final proof pairs share it.
+
+#### Partial-word commitment lemma
+
+For each expected use, descend the **existing** table at the instant the
+root first enters a binding frame. Mark a subtree absent if its digest has
+no prior input, or its input has the wrong type, family, coordinates, widths,
+field count or canonical encoding. At an internal node of height h and index i,
+require phase `binary-merkle-node`, that tree's role, coordinates (h,i,0)
+and the two ordered child digests. Visit the children at height h−1 and
+indices 2i and 2i+1 (`transparent_stark.rs`). At a leaf check the
+expected use again. Never cache successful interpretation by digest alone.
+An internal FRI hash does not have a round coordinate. A shared internal
+hash can have different defined leaves under different expected rounds.
+
+At `aggregate_stark.rs` the leaf grammars are
+
+| Expected use | Coordinates (level,index,counter) | Counted fields in order |
+|---|---|---|
+| MAIN base or auxiliary | (0,i,65535) | u16 65535, u16 total width, current words concatenated in all six layout groups |
+| CA base or auxiliary | (0,i,0) | u16 0, u16 group width, current words of the single group |
+| Composition | (0,i,0) | u16 lane 0, u16 chunk count, canonical Fp4 vector |
+| FRI mask | (0,i,0) | u16 lane 0, canonical Fp4 |
+| FRI at round r, length n | (r,k,0) | u16 lane 0, u16 r, one 64-byte field with Fp4 at k then k+n/2 |
+
+Use the exact phase and role selected by the corresponding verifier arm.
+MAIN is `JoinedCurrent` (`stark.rs`) and CA is `GroupedCurrent`
+(`accumulator_stark.rs`). Neither includes next rows in the trace
+query even though next DEEP evaluations are separately bound. For paired
+FRI use k equal to the index modulo n/2 and carry k to the next round.
+
+`verify_all_merkle_openings_v1` requires each query index to equal its
+rederived position in the ordered vector. `insert_opened_leaf_v1` identifies
+repeated equal digests and rejects conflicts. In
+`verify_canonical_multiproof_v1` a leaf and its sibling (index XOR one, or
+next frontier element) determine the ordered parent at index shifted right
+one, with no duplicate parent. Exact frontier consumption and root equality
+then give a complete chain of *computed* inputs for every opened leaf.
+Invert that chain from the binding frame. Its first hash must already be
+present at root reference, its children used along the opened path present
+earlier still, by descending insertion ranks. Thus accepted openings were
+defined with precisely these values at commitment, regardless of later
+frontier choices. Unopened frontier subtrees need no preimage. Missing
+positions may be completed by zero for analysis while retaining the
+definedness test. The same induction with no frontier applies to
+`fri_tree_v1` on the 1,024 terminal entries paired at distance 512.
+`verify_fri_commitments_v1` also requires degree at most 143. That tree
+is fully determined before a usable query seed, even though a verifier
+can physically construct it before deriving earlier betas. Commitment
+cuts and saved prover rows are absent from this argument.
+
+The same proof and ordered indices enter `verify_deep_query_bindings_v1`.
+Each authenticated current row supplies the ordinary and supplemental
+terms, with the authenticated FRI mask added once. In `verify_fri_query_v1`
+the selected half of the pair must equal this value or the previous fold.
+Both elements feed the fold. At the end the selected terminal element must
+match. Zero completion changes no authenticated symbol on a passing path,
+which proves the partial-word implication used in the weighted game.
+
+#### Lazy expansion and charging
+
+Process fresh requests in insertion order, including the verifier's. At
+the first valid request for **any** attempt j of the first scalar of a
+block, register the determining prefix **before** revealing or sampling
+that answer. The start key omits j. Precompute the canonical sequence
+privately, using the same table for every call. Resolve the triggering
+request too, even if its j is past the first accepted attempt. Store every
+answer actually sampled, rejected and unused alike. Return only requested
+answers. On an exhausted or otherwise rejected branch never reinterpret a
+later attempt as its continuation. Apply the same rule to the discarded
+MAIN block, with zero charge for the interactive flag. Public plan absorbs
+inside blocks are ordinary oracle requests. They are not additional starts.
+At a valid seed request register immediately before sampling the seed
+and privately derive the entire vector. Identical starts reuse the result.
+
+Prefix recognition can be implemented conceptually by lookup and inspection,
+without oracle search. For a proposed first scalar distinguish its move from
+the inverted history, including every required join. Reject wrong-grammar
+histories, without discarding any oracle answers. A missing required state
+or message preimage can only be supplied later by Bad. A missing *tree*
+preimage instead gives a permanently absent subtree. Earlier challenge edges
+need more care, since lower rejected attempts are not hashed into the chain.
+Induct on the rank of each earlier block's first attempted request. Its own
+determining ancestors preceded that request, or successful completion would
+hit Bad. Hence it was already expanded, including all attempts through its
+canonical acceptance or exhaustion. Compare to that stored result. This is
+why a later attempted j requested first and the discarded pass both need
+explicit treatment. Acquiring new answers to attempts beyond the canonical
+one cannot alter the transition.
+
+For freshness, consider the table immediately before a new start, including
+the simulator's private entries. No input for the first scalar's attempts was
+already sampled, since it would have had the same determining prefix and
+initiated expansion. A first request formerly missing a required ancestor
+cannot change to valid before Bad. The accepted digest is fresh up to Bad.
+Its absorb input therefore could not already have been requested, since
+that would have named this digest. The resulting state is fresh for the
+same reason. A descriptor's message hash can be an old deterministic value.
+Its *state transition* nevertheless names the new state. Iterate across
+all absorbs and draws. This deals with repetitions across plans and
+interleaved work on the other branch. For query expansion all offsets name
+the full fresh seed. A prequery, even of the last offset, would make the
+seed insertion Bad. Within that vector the query number and monotonically
+advancing attempt counter distinguish the inputs.
+
+Couple each expansion to independent draws up to the first Bad, finishing
+the ideal tape independently if the coupling stops. The Fp sampler takes
+the first canonical nonzero leading word. Fp4 takes four canonical leading
+words and applies the prescribed predicate. Within the public support,
+each accepted value has the same probability at any fixed first acceptance
+index. Exhaustion rejects. For offsets `transparent_stark.rs` takes
+a u64 less than `floor(2^64/b)b` and reduces modulo b, with b=L−j and up
+to 256 attempts for position j. The sparse map stores the unused suffix
+of a permutation. Replacing the drawn position's entry by that of j and
+advancing j removes exactly the selected value. Hence the ordered vector
+is uniform without replacement on successful ideal sampling. Charge flags
+on ideal vectors **before** duplicate tests or grinding checks. No draw is
+conditioned on future absence of Bad or on eventual acceptance.
+
+Every accepting false proof before Bad supplies a flagged move with zero
+flags on its ancestors, by the interactive hypothesis. The corresponding
+prefix and local event were determined at its start. A speculative start
+can count even if its branch is never used. Given the entire past, the
+probability of its flag before Bad with a clean ancestry is at most ε by
+the coupling. This requires no independence of flags between forks.
+An adversary request initiates at most one new block. Hidden expansion
+stops before a new prover choice, and discarded and active alpha passes
+are distinct. Final verification can add at most 26 charged starts, since
+the repeated X5B1 derivation reuses entries. Index the union bound by the
+potential start number, setting nonexistent indicators to zero. There
+are at most T starts, proving the displayed claim.
+
+#### Counting implementation calls
+
+One can bound the ordinary message count without parsing a prover-supplied
+loop length. In one MAIN pass the terminal descriptor plus 192 records cost
+193 absorbs, the four key plans cost 4+17+5+2+2=30
+(`stark/main_key_joins.rs` and the three `absorb_plan_v1` owners), and
+the SHA union costs 1+6+16+16+64+4+16=123
+(`stark/main_sha_union.rs`). Count both passes. Add MAIN global
+coordinates 108+24+108 (`stark/main_ca_links.rs`) and two registrations
+of 1+108+24+108 (`accumulator_private_links.rs`). This is 1,414
+ordinary absorbs. Each costs two hashes. Outside these plans the MAIN and
+CA setup, local roots and auxiliary bind need 10 and 9 absorbs respectively
+through the masks. Add two for the shared roots and checkpoints, two point
+messages, two DEEP records, one key-opening record, two local opening binds,
+20 FRI roots including terminals and two nonces. Together these are 50
+more absorbs. `aggregate_stark.rs` serializes each layout as a single
+message. The fixed registration loops likewise build single fields.
+The remaining scoped setup calls are two MAIN parameter digests, CA public,
+two X5B1 parameter digests, four initial states, the two joint auxiliary
+and opening digests, two seeds and at most two verifier grinding checks.
+Replays with identical bytes do not increase the distinct-input budget.
+Unscoped fixed metadata belongs to the fixed statement game.
+
+Keep the wider allowance `2^20` for these ordinary dynamic frames. Add
+`17[2(49·65535+350)+2·272+1363+11728+108+1758+1+18]` for draws and
+accepted absorbs, `2·136·256` for offsets and `28·2^23` for trees. The
+tree allowance covers eight private trees, 18 fold inputs and two terminals.
+For a nonterminal tree with N ≤ 2^22 leaves count up to 136 leaf hashes
+**before** merging repeated indices, plus N−1 internal hashes after merging.
+A repeated coordinate with conflicting leaves can consume multiple hashes
+before rejection. Each terminal uses 512 leaf and 511 parent hashes. Cut off failing replays at the first
+structural deviation incompatible with acceptance. The sum is
+345,456,282, below `2^29`. Each individual hidden expansion fits this same allowance.
+The initiating off-canonical request itself counts in A even when outside
+the simulated successful draws. Hence `T ≤ 2^30(A+1)` suffices in this
+experiment. At ε=2^-157 and `1 ≤ A ≤ 2^64` the resulting probability
+**per A** is below 2^-128. The absolute first term near the top of the
+budget can be about 2^-93. No grinding gain is needed.
 
 For a **total** budget of `1 ≤ T ≤ 2^64`, the second term therefore fits
 `3(T²+1)/2^256`. Dividing the whole expression by T gives less than
@@ -926,29 +1429,31 @@ For a **total** budget of `1 ≤ T ≤ 2^64`, the second term therefore fits
 budget the first absolute term can be `2^-93`. A bound on A alone cannot be
 substituted for T.
 
-For the adversary-only budget, stop simulated verification at any deviation
-from the accepting schedule that cannot lead to success. Each adversary
-request can initiate at most one full move expansion, ending at the next
-prover choice. The following conservative inventory also covers a complete
-final replay, under the schedule and role hypotheses.
-
-| Dynamic calls | Upper bound and source |
-|---|---|
-| Field attempts and accepted absorbs | `17[2(49·65535+350)+2·272+1363+11728+108+1758+1+18]`. The registration encoding in `stark.rs` checks each constraint count as u16. Include discarded MAIN history and duplicate pre-auxiliary work. |
-| Offset attempts | `2·136·256` in `transparent_stark.rs`. The verifier checks one proposed grinding nonce per side. |
-| Merkle | `28·2^23`. Charge two sets of four private trees, 18 fold inputs and two terminals, each as a whole binary tree with at most `2^22` leaves. |
-| Other frames | Allow `2^20` for ordinary message and state hashes, fixed metadata on the dynamic paths, descriptors, roots, seeds and grinding checks. In particular count both passes through the 192 terminal, 26 key and 24 union coefficients' plans, both local CA-link registrations, and the global coordinates. |
-
-The sum is below `2^29`. Allowing another factor of two for the initiating
-requests gives `T ≤ 2^30(A+1)`. For `1 ≤ A ≤ 2^64` and `d ≤ 2^97`,
+For `1 ≤ A ≤ 2^64` and `d ≤ 2^97`,
 `T ≤ 2^31 A`, so `Pr[Bad]/A < 2^-161` and the first term divided by A
 is at most `27·2^-157`. The bound after division is increasing in A
 for the substituted Bad term. Check it at the upper endpoint and the
-first term at A=1. Audit the ordinary-frame allowance, malformed-input
-cutoff, dependency encodings, cached and repeated inputs before using this work
-comparison. No grinding gain is credited. The comparison supplies no
-absolute 128-bit bound at the top budget, qROM, multi-proof or concrete
-SHA3 theorem.
+first term at A=1. These work comparisons do not establish absolute 128-bit error for
+2^64 requests, security against quantum queries, or security for an
+adaptively chosen public statement.
+
+#### Implementation controls
+
+Existing falsification controls include `scoped_x509_frames_match_independent_bytes_and_all_stream_owners`,
+`cached_fp4_sequence_matches_scalar_values_state_and_continuation`,
+`sha3_scalar_sampler_rejects_zero_and_noncanonical_without_state_change`,
+`sha3_fp4_sampler_rejects_whole_tuple_and_absorbs_all_accepted_bytes`,
+`sha3_query_sampler_uses_full_u64_rejection_space_and_checked_counter`,
+`every_byte_of_all_272_encoded_challenges_is_locally_bound`,
+`shared_point_binds_every_oracle_and_both_complete_local_transcript_states`,
+`both_complete_deep_states_and_each_original_opening_precede_each_local_mix`,
+`paired_fri_leaf_authenticates_both_values_and_context` and
+`opened_leaf_parallel_verifier_matches_original_on_valid_and_malformed_proofs`.
+
+Run the shared hash, transcript and aggregate controls separately from
+`zk_x509`. Together they exercise finite instances of the framing and
+verification assumptions. In particular, a trace equality on an honest
+sample cannot establish a property for every adaptive oracle query.
 
 ### Hiding the correlated view
 
@@ -1135,12 +1640,152 @@ per attempt. The union cost of offset exhaustion is below
 20 bits fails with probability at most `exp(−2^44)` per side. These bounds
 concern ideal sampling. Reproduce the public failure branches even when
 their ideal probabilities are small.
-This bound still needs charges for any inconsistent programming or repeated
+The single-attempt argument needs charges for any inconsistent programming or repeated
 frames, differences in entropy and rejection sampling, and observer-visible
 failures, retries and side channels. A concrete application must also
 justify the independent coin experiment for these exact shared chains,
 including challenge rejections. No bound on those remaining terms or
 quantum hiding is asserted here.
+
+### Adaptive serial releases under the hiding hypotheses
+
+Fix deterministic bounds m on honest **attempts** (including retries and
+withheld proofs) and A on all classical observer oracle requests. Each
+attempt returns one atomic X5S1 proof or a single failure symbol. Allow requests before, between
+and after calls. The next public instance and valid witness may depend on the
+history, and witnesses may be correlated or repeated. Given that history and
+the chosen inputs, require fresh independent prover bytes. Future choices may
+use past public views and the witnesses but no retained private prover coins,
+partial proofs or unobserved hash inputs. Compare executions with the same
+public leakage policy, including release selection. This does not hide
+equality or differences of identifiers across statements.
+
+Use one programmable classical random oracle for the dynamic frames. Assume
+the frame and transcript correspondence above and the single-proof algebraic
+and hidden-position lemmas **uniformly for each allowed input and history**.
+In particular the eight pivots must work throughout the full evaluators.
+Require honest polynomial identities and degree bounds for all admissible
+coins. Simulate all observable outcomes from public inputs and the simulated
+view, including public rejection checks. Let `δobs` bound the advantage
+from replacing the whole observation process under ideal bytes by this
+interface. Let `δrng` bound replacement of the whole adaptive source by
+independent bytes, including its availability, rollback and reuse behavior.
+Neither cost is established for a deployment.
+
+Write `L=2^22+2^16` and let B be a deterministic bound on distinct dynamic
+frames in one honest attempt and its replay, including private labels.
+The distinguishing advantage from a public-input simulator is at most
+
+```
+δrng + δobs
++ [m A + m(m−1)/2] / 2^256
++ m [2·2^-248 + 2^-256 + 2^-488 + B(B−1)/(2·2^384)]
++ m A L (2p^-8 + 4p^-4 + 4·2^-384).
+```
+
+Cap at one. Comparing two real witness strategies through this simulator
+costs the sum of their two bounds. This is an unconditional experiment
+over success and failure. It gives no such bound after selecting successful
+proofs or a preferred retry. A loose `B=2^66` allows both complete u64
+grinding searches in addition to the preceding frame inventory, provided
+the same input bytes are replayed for cached trees, repeated derivations
+and the final self-check. There is no absolute 128-bit claim for arbitrary
+m and A.
+
+**Entropy coupling.** `engine.rs::prove_zk_x509_credential_proof_observed_v1_with_rng`
+runs preflight and assembly before opening `HealthCheckedTryCryptoRngV1`.
+The first 32 of its initial 64 bytes become the nonce in `proof_instance.rs`.
+The second half starts the mask stream. Couple **before** the initial check
+in `prover_randomness.rs`. Its rejection event is covered by either constant
+half or equal halves. Conditioning on passing it would couple the nonce to
+private randomness. Subsequent reservoir blocks continue the stream without
+rechecking that predicate.
+
+MAIN samples base and auxiliary masks once per column in
+`stark/main_trace_replay.rs::sample_and_commit_joined_v1`. Between those
+calls `accumulator_stages.rs` samples CA base and auxiliary originals via
+`accumulator_retained_columns.rs`. Replay reuses the same masked columns.
+`stark/main_aggregate.rs` and `accumulator_stages.rs` use
+`composition_masking.rs::blind_v1`, directly or via `split_evaluations_v1`.
+The six and four chunks use five and three independent 137-term Fp4
+boundary polynomials, respectively. Both joint provers use
+`aggregate_stark.rs::build_fri_mask_oracles_v1` for the two offsets.
+Together this is 14,717,932 base scalars. In `transparent_stark.rs`
+`random_goldilocks_v1` takes the first canonical little-endian u64,
+including zero, in at most 16 attempts. `random_goldilocks_fp4_v1` repeats
+that four times. Independent raw draws give a uniform value independent
+of the first acceptance index. Couple to unlimited sampling until exhaustion,
+at total cost below `2^-488` per attempt. Fail-fast consumption of only
+a prefix and disposal of an unread reservoir tail preserve freshness of
+the *next* independent source block by conditioning on each finite consumed
+prefix. An injected `TryCryptoRng` alone supplies no such guarantee.
+
+**Oracle coupling.** For the analysis run an uninterrupted simulator that
+never learns it guessed a hidden input. Give each call a fresh local table,
+indexed by its nonce and family. During construction label every node of
+the four private trees on each side independently by its typed position.
+Use the algebraic simulator above in protocol order. For each opened leaf
+and each ancestor assign its one canonical input to the corresponding
+label. Keep shared paths consistent. A frontier node exposes only its
+label. Other private inputs stay unassigned. Compute the public FRI trees
+from the same two sampled batches. On release merge the programmed and
+public entries into the observer's table, keeping the original answer on
+conflict. For each fresh private input its label has the law of a fresh
+oracle answer, even if the input depends on preceding answers. In the
+coupling the omitted inputs are defined using honest masks and witnesses.
+The simulator itself needs neither.
+
+Use fresh uniform answers at distinct public inputs and reuse deliberate
+repeats, including the X5B1 replay. Private frames are unique by family,
+tree role, level and position. FRI leaves additionally bind round. Internal
+FRI nodes shared byte-for-byte reuse the same answer. Distinct challenge
+positions have different predecessor states or contexts by the state
+induction above. On the honest schedule all dependencies are computed
+before use, so an unexpected state merge requires equal outputs at distinct
+inputs, costing at most `B(B−1)/(2·2^384)` within the call. Couple to
+independent challenge tapes until that first divergence. Keep the
+uninterrupted comparison tapes independent if a divergence occurs. Include full
+accepted digests, rejected attempts, duplicate-coordinate checks, the
+first successful grinding nonce in order and the exact offset counters.
+Reject exactly on public validation or sampler exhaustion. Such events
+need no separate loss if simulated, even if more likely than a hidden
+input guess.
+
+A well-framed dynamic request names at most one nonce. The i-th nonce
+matches a prior call with probability at most `(i−1)/2^256`. An earlier
+observer request names that nonce with probability at most `2^-256`.
+On a silent failure discard that call's local table and charge the same
+price for each later request naming its unreleased nonce.
+For this step the simulated failure symbol must reveal no nonce information,
+even jointly with the simulated public history. For example a public
+challenge-check failure can use an independent ideal coin tape in the
+fresh namespace. Pre-entropy failures need no table. Each request and attempt
+pair is charged at most once, before the call or after a silent failure.
+All choices past a first conflict can continue on independent simulated
+tables. The union bound uses no conditioning on prior misses.
+
+Fix one potential attempt, role and position in advance. Assign zero
+hit cost if unreleased or opened. In the uninterrupted simulation the
+later transcript is generated from the simulated public view, fresh
+table answers and the allowed inputs to later calls. Even granting the witnesses, it supplies no further data
+about the hidden mask coordinates. Thus the single-position guess bounds
+apply to every later request, averaged over that session's coins. Sum over
+all positions, trees, attempts and request numbers. This yields the last
+term without assuming that a position selected **after** seeing the coins
+has the fixed-position bound.
+
+**Boundary of the experiment.** `holder/lifecycle.rs` consumes the pending
+proof on release. In `crates/iroha_data_model/src/privacy/zk_x509_interval.rs`,
+`PrivacyZkX509HolderScheduleV1::new` first admits the public window within
+the signed intervals. For admitted inputs the minimum used by
+`presentation_deadline_unix_ms` therefore equals the public end second.
+For fixed phase times, budgets and authenticated State the remaining
+deadline comparison adds no private interval dependence. Actual elapsed
+time, resource failures, accelerator quarantine, private validation errors,
+self-check failure, status detail, retries and selection for submission
+still require a leakage policy or a bound in `δobs`. Atomic release and
+freshness across attempts are hypotheses on the system around the prover.
+This argument provides no concurrent, quantum or concrete SHA3 theorem.
 
 ### Implementation checks and independent review request
 
@@ -1154,7 +1799,7 @@ budgets, with `python3 -m pytest -q scripts/tests/check_zk_x509_proof_geometry_t
 | Move 1, `credential_pre_aux.rs`, local AIRs, `profile/readiness_certificates.rs` | `every_byte_of_every_public_profile_and_base_root_input_is_bound`, `all_eleven_family_positions_are_order_bound`, `every_byte_of_all_272_encoded_challenges_is_locally_bound`, `joint_first_round_local_buses_fit_the_configuration_allowance` | Close the tuple, gate, pole and multiplicity census and [credential coverage](zk_x509_relation_coverage.md) including CRL, ownership and selective disclosure. |
 | Move 1 products and lookups, `rfc5280_stark.rs`, `p256_value_bus.rs`, `sha_call_bus_stark.rs` | `mixed_domain_copy_factors_reject_homogeneous_multiset_alias`, `sorted_adjacency_and_four_lane_permutation_resist_coordinated_values`, `four_lane_collision_inventory_includes_projection_without_certifying_joint_security` | Check that multiset compression is injective as a formal polynomial up to the claimed equivalence and no active event falls outside the budgets. |
 | Moves 2–3, `credential_joint.rs` and both quotient evaluators | `joint_auxiliary_binding_preserves_both_original_roots_and_context`, `shared_point_binds_every_oracle_and_both_complete_local_transcript_states`, `deep_point_census_counts_the_actual_opening_maps` | Check every active independent coefficient, divisor and restored degree against the verifier and the original relation. |
-| Move 4, `stark/main_joint.rs` and `accumulator_joint_verifier.rs` | `both_complete_deep_states_and_each_original_opening_precede_each_local_mix`, `main_batch_counts_active_weights_and_preserves_unused_squeezes`, `actual_ca_joint_fri_binds_every_original_supplemental_opening_and_paired_main_record` | Check both ordered opening maps, the unused draws and the affine offset. Resolve the stale `both-local-DEEP-plus-MAIN31-key` text in the hashed `ZK_X509_ACCUMULATOR_STARK_DESCRIPTOR_V1` against the 36 actual values and field 9. Changing the descriptor changes the profile. |
+| Move 4, `stark/main_joint.rs` and `accumulator_joint_verifier.rs` | `both_complete_deep_states_and_each_original_opening_precede_each_local_mix`, `main_batch_counts_active_weights_and_preserves_unused_squeezes`, `actual_ca_joint_fri_binds_every_original_supplemental_opening_and_paired_main_record` | Check both ordered opening maps, the unused draws and the affine offset. Check the 36 values against both descriptors with `compact_ca_descriptor_pin_names_the_exact_dedicated_prover_and_verifier` and `compiled_profile_rejects_unjoined_signature_scalars`. |
 | Weighted tails, `aggregate_stark.rs` and `profile.rs` | `joint_weighted_fri_bounds_cover_every_fold_and_explicit_terminal`, `zk_x509_weighted_paths_count_original_indices_at_both_terminal_depths`, `paired_fri_leaf_authenticates_both_values_and_context`, `streaming_fri_replay_rejects_material_and_query_substitution`, `noncanonical_fields_and_terminal_high_degree_reject` | Check the weighted theorem hypotheses, squared cosets, index order, terminal reconstruction and authentication of partial words. |
 | Classical reduction, `transparent_stark.rs`, `privacy_outer_hash.rs` and Merkle owners | `sha3_fp4_sampler_rejects_whole_tuple_and_absorbs_all_accepted_bytes`, `sha3_query_sampler_uses_full_u64_rejection_space_and_checked_counter`, `scoped_x509_frames_match_independent_bytes_and_all_stream_owners`, `original_joint_capabilities_reject_foreign_nonce_and_swapped_families_before_mutation` | Audit parses, roots and every dependency, challenge start, speculative work and shared prefix, including acceleration. Resolve quantum and composition scope. |
 | Hiding, `main_key_joins.rs`, `accumulator_private_links_tests.rs`, `composition_masking.rs` and entropy owners | `translated_point_census_bounds_actual_per_column_mask_coordinates`, `complete_key_and_digest_opening_plan_has_sufficient_conditional_trace_masks`, `adjacent_masks_cancel_in_every_coefficient_with_distinct_private_randomness` | Check the actual masked support, oracle coupling, aborts, entropy health, repeated proofs and side channels. |
@@ -1172,12 +1817,14 @@ include `zk_x509_construction_refusal_preserves_exact_immutable_profile_binding`
 `consensus_entry_point_reports_the_missing_joint_security_reduction` and
 `x509_policy_cannot_replace_missing_joint_security_construction`.
 
-**TODO for [V.4](zk_delivery_plan.md#v4-independent-security-and-hardware-evidence).**
-Request independent cryptographic findings for each row above and separate
-platform findings for the maximum prover. Bind each finding to exact source
-and local changes, compiled profile, artifact digest, attack or assumption,
-and reproducer. The earlier bounded source15 review does not cover this
-candidate. This is a local review request. Independent acceptance remains
-outstanding. Retain the typed refusal until the actual construction and
+**[V.4 review scope](zk_delivery_plan.md#v4-independent-security-and-hardware-evidence).**
+Separate source reads covered the conditional classical reduction, native
+DER and P-256 census and the RFC ordinal equation. They identified the
+need to count conflicting leaf hashes before merging, to use a single
+event per prefix across both forks, and to compare the count of CRL entry
+nodes directly with the time census. Check each finding against the
+candidate's source changes, compiled profile and actual executable.
+TODO(X.3) Complete the remaining checks above and the platform review.
+This review does not establish the hypotheses for every allowed statement. Retain the typed refusal until the actual construction and
 correspondence are established. A signature or resource receipt cannot
 replace them.

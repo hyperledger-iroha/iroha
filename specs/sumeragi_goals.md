@@ -84,9 +84,12 @@ penalty and the original certified carriers of terminal rows removed at this
 height. A terminal record cannot survive its first mandatory prune. The prune
 plan reserves only the hashes due on the original cut. A carrier with no
 evidence can retire stale acquisitions without waiting for the cache. A stale
-caller cannot discard newer work. Evidence refunds notify waiters after queue
-and cache unlock. Semantic proof
-and nested header decoding and mutable State graphs remain open.
+caller cannot discard newer work. Retire obsolete reads before funding parent
+and pending frame arrays so a full pool can recover. Evidence refunds notify
+waiters after queue and cache unlock. Root, lane and SCCP penalties sum liable
+principal inline and charge the final slash exposure to the execution pool
+through debit verification. Semantic proof and nested header decoding and
+mutable State graphs remain open.
 
 ### Current validation contract (2026-10-12)
 

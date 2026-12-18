@@ -10455,6 +10455,7 @@ fn parse_world_for_chain(
         }
         validate_tle_ovn_persistence(&world)?;
         validate_global_beacon_persistence(&world)?;
+        let sccp_attempts = super::parliament_anonymous_tables::latest_sccp_attempts(&world.view());
         for (proposal_id, proposal) in governance_proposals_view.iter() {
             if let Some(reason) = proposal.first_release_exact_json_u64_invariant_error() {
                 return Err(json::Error::InvalidField {
@@ -10498,6 +10499,29 @@ fn parse_world_for_chain(
                 .get(&proposal_content_id)
                 .cloned()
                 .unwrap_or_default();
+            if matches!(
+                proposal.kind,
+                iroha_data_model::governance::types::ProposalKind::SccpRouteGovernance(_)
+            ) {
+                // Only the anonymous family may govern this proposal. Its full history,
+                // including retry lineage, boards and receipts, is checked on both cuts.
+                if !proposal_attempts.is_empty()
+                    || !proposal_status_matches_latest_attempt_v1(
+                        proposal.status,
+                        sccp_attempts
+                            .get(&proposal_content_id)
+                            .map(|(_, status)| *status),
+                    )
+                {
+                    return Err(json::Error::InvalidField {
+                        field: "governance_proposals".into(),
+                        message: "SCCP proposal requires its exact anonymous Parliament outcome"
+                            .into(),
+                    }
+                    .into());
+                }
+                continue;
+            }
             proposal_attempts.sort_unstable_by_key(|attempt| attempt.attempt().sequence);
             crate::governance::parliament::validate_parliament_randomness_redraw_lineage_v1(
                 proposal_attempts.iter().copied(),

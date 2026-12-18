@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from asyncio import CancelledError
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -12,6 +13,7 @@ import requests
 from iroha_torii_client.errors import ToriiError
 
 from iroha_python import ToriiClient
+from iroha_python.client import TransactionStatusError
 from iroha_python.nexus_app import NexusAppError, _snapshot_submission
 
 from .helpers import (
@@ -73,6 +75,159 @@ def test_transaction_submission_polls_the_authenticated_hash_after_acceptance(mo
     assert client.submit_transaction_envelope_and_wait(envelope, max_attempts=1) == applied
     assert [call.args[0] for call in request.call_args_list] == ["POST", "GET"]
     assert request.call_args.kwargs["params"] == {"hash": HASH, "scope": "global"}
+
+
+@pytest.mark.parametrize("route", ["envelope", "draft"])
+@pytest.mark.parametrize("outcome", ["missing", "replaced", "lost", "failure", "mismatch", "cache", "local", "rejected"])
+def test_submission_binds_waiter_and_requires_authoritative_finality(monkeypatch, route, outcome):
+    client, session = _client(_response(), monkeypatch)
+    envelope = SimpleNamespace(signed_transaction_versioned=WIRE, hash=HASH)
+    draft = SimpleNamespace(sign=lambda _key: envelope)
+    observed = {
+        "hash": OTHER_HASH if outcome == "mismatch" else HASH,
+        "status": {"kind": "Rejected" if outcome == "rejected" else "Applied", "block_height": 8},
+        "scope": "local" if outcome == "local" else "global",
+        "resolved_from": "cache" if outcome == "cache" else "state",
+    }
+    failed = requests.ReadTimeout("poll interrupted")
+    waiter = Mock(return_value=observed, side_effect=failed if outcome == "failure" else None)
+    monkeypatch.setattr(client, "wait_for_transaction_status", None if outcome == "missing" else waiter)
+
+    def acknowledge(*_args, **_kwargs):
+        if outcome == "lost":
+            raise failed
+        if outcome == "replaced":
+            client.wait_for_transaction_status = None
+        return _response()
+
+    request = Mock(side_effect=acknowledge)
+    monkeypatch.setattr(session, "request", request)
+
+    def submit():
+        if route == "draft":
+            return client._submit_transaction_draft_result(draft, private_key=b"test")["terminal"]
+        return client.submit_transaction_envelope_and_wait(envelope)
+
+    if outcome == "missing":
+        with pytest.raises(TypeError, match="wait_for_transaction_status"):
+            submit()
+        request.assert_not_called()
+        return
+    if outcome == "replaced":
+        terminal = submit()
+        assert terminal == observed
+        observed["status"].clear()
+        assert terminal["status"]["kind"] == "Applied"
+    else:
+        expected = {
+            "rejected": TransactionStatusError, "failure": requests.ReadTimeout, "lost": requests.ReadTimeout,
+        }.get(outcome, ValueError)
+        with pytest.raises(expected) as exc:
+            submit()
+        if outcome in ("failure", "lost"):
+            assert exc.value is failed
+        assert exc.value.signed_transaction_hash_hex == HASH
+    assert [call.args[0] for call in request.call_args_list] == ["POST"]
+    if outcome == "lost":
+        waiter.assert_not_called()
+        return
+    waiter.assert_called_once()
+    assert waiter.call_args.args == (HASH,)
+
+
+def test_contract_finality_rechecks_each_delegated_transaction(monkeypatch):
+    client, _ = _client(_response(), monkeypatch)
+    applied = {
+        "hash": HASH,
+        "status": {"kind": "Applied", "block_height": 8},
+        "scope": "global",
+        "resolved_from": "state",
+    }
+    waiter = Mock(return_value=applied)
+    monkeypatch.setattr(client, "wait_for_transaction_status", waiter)
+    with pytest.raises(ValueError, match="hash") as exc:
+        client._wait_for_contract_response(
+            {"tx_hash_hex": OTHER_HASH}, timeout_ms=1000, interval=0,
+        )
+    assert exc.value.signed_transaction_hash_hex == OTHER_HASH
+    waiter.assert_called_once_with(OTHER_HASH, timeout=1.0, interval=0)
+
+
+def test_delegated_contract_waiter_cannot_succeed_after_deadline(monkeypatch):
+    client, _ = _client(_response(), monkeypatch)
+    now = 0.0
+    monkeypatch.setattr("iroha_python.client.time", SimpleNamespace(monotonic=lambda: now))
+
+    def wait(tx_hash, **_options):
+        nonlocal now
+        now = 1.0
+        return {
+            "hash": tx_hash, "status": {"kind": "Applied", "block_height": 8},
+            "scope": "global", "resolved_from": "state",
+        }
+
+    monkeypatch.setattr(client, "wait_for_transaction_status", wait)
+    with pytest.raises(TimeoutError) as exc:
+        client._wait_for_contract_response({"tx_hash_hex": HASH}, timeout_ms=1000, interval=0)
+    assert exc.value.signed_transaction_hash_hex == HASH
+
+
+@pytest.mark.parametrize("stage", ["wait", "malformed", "snapshot"])
+@pytest.mark.parametrize("elapsed", [0.5, 1.0, 1.5])
+def test_delegated_wait_deadline_covers_waiter_and_snapshot_errors(monkeypatch, stage, elapsed):
+    client, _ = _client(_response(), monkeypatch)
+    now = 0.0
+    monkeypatch.setattr("iroha_python.client.time", SimpleNamespace(monotonic=lambda: now))
+    failure = RuntimeError("failed to read status")
+    inspected = False
+
+    class Observation(dict):
+        def __iter__(self):
+            nonlocal inspected, now
+            inspected = True
+            if stage == "snapshot":
+                now = elapsed
+                raise failure
+            return super().__iter__()
+
+    def wait(*_args, **_options):
+        nonlocal now
+        if stage != "snapshot":
+            now = elapsed
+        if stage == "wait":
+            raise failure
+        return Observation()
+
+    monkeypatch.setattr(client, "wait_for_transaction_status", wait)
+    expected = ValueError if stage == "malformed" else RuntimeError
+    with pytest.raises(TimeoutError if elapsed >= 1 else expected) as exc:
+        client._wait_for_contract_response({"tx_hash_hex": HASH}, timeout_ms=1000, interval=0)
+    assert exc.value.signed_transaction_hash_hex == HASH
+    assert inspected == (stage == "snapshot" or (stage == "malformed" and elapsed < 1))
+    if stage != "malformed":
+        if elapsed >= 1:
+            assert exc.value.__cause__ is failure
+        else:
+            assert exc.value is failure
+
+
+@pytest.mark.parametrize("failure_type", [TimeoutError, KeyboardInterrupt, CancelledError])
+def test_delegated_wait_retains_timeout_diagnostics_and_interruptions(monkeypatch, failure_type):
+    client, _ = _client(_response(), monkeypatch)
+    now = 0.0
+    monkeypatch.setattr("iroha_python.client.time", SimpleNamespace(monotonic=lambda: now))
+    failure = failure_type("poll ended after one attempt")
+
+    def wait(*_args, **_options):
+        nonlocal now
+        now = 1.0
+        raise failure
+
+    monkeypatch.setattr(client, "wait_for_transaction_status", wait)
+    with pytest.raises(failure_type) as exc:
+        client._wait_for_contract_response({"tx_hash_hex": HASH}, timeout_ms=1000, interval=0)
+    assert exc.value is failure
+    assert exc.value.signed_transaction_hash_hex == HASH
 
 
 @pytest.mark.parametrize("minimal", [False, True])

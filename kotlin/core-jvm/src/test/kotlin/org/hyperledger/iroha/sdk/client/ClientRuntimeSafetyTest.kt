@@ -139,6 +139,7 @@ class ClientRuntimeSafetyTest {
         }
         assertEquals(1, assertIs<TransactionTimeoutException>(absent.cause).attempts)
         TransactionFinality.requireApplied(read(200, applied), hash)
+        TransactionFinality.requireApplied(read(200, applied, listOf("application/json; charset=utf-8")), hash)
         for (code in listOf("capacity", "")) {
             val conflict = assertFailsWith<CompletionException> { read(200, applied, rejectCode = code) }
             assertIs<IllegalStateException>(conflict.cause)
@@ -156,11 +157,14 @@ class ClientRuntimeSafetyTest {
             val error = assertFailsWith<CompletionException> { read(404, invalid) }
             assertIs<IllegalStateException>(error.cause)
         }
-        for (types in listOf(emptyList(), listOf("text/plain"), listOf("application/json", "application/json"))) {
-            val error = assertFailsWith<CompletionException> { read(404, miss, types) }
-            assertIs<IllegalStateException>(error.cause)
-        }
         for ((code, body) in listOf(404 to miss, 200 to applied)) {
+            for (types in listOf(
+                emptyList(), listOf("text/plain"), listOf("application/x-norito"),
+                listOf("application/json", "application/json"), listOf("application/json, text/html"),
+            )) {
+                val error = assertFailsWith<CompletionException> { read(code, body, types) }
+                assertIs<IllegalStateException>(error.cause)
+            }
             val redirected = assertFailsWith<CompletionException> { read(code, body, redirected = true) }
             assertIs<IllegalStateException>(redirected.cause)
             val changed = assertFailsWith<CompletionException> { read(code, body, changeScope = true) }
@@ -251,6 +255,7 @@ class ClientRuntimeSafetyTest {
                 } else {
                     TransportResponse.builder()
                         .setStatusCode(200)
+                        .addHeader("Content-Type", "application/json")
                         .setBody(
                             """{"hash":"$hash","status":{"kind":"Applied","block_height":5},"scope":"global","resolved_from":"state"}"""
                                 .toByteArray(StandardCharsets.UTF_8),

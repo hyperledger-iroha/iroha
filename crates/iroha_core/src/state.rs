@@ -39217,6 +39217,8 @@ pub(crate) fn consensus_owned_custom_parameter_ids()
         iroha_data_model::parameter::sccp_operator::parameter_id().clone(),
         iroha_data_model::governance::anonymous_ballot::ParliamentCandidateTestingPolicyV1::parameter_id()
             .clone(),
+        iroha_data_model::parameter::ParliamentBallotParametersV1::parameter_id().clone(),
+        iroha_data_model::parameter::ParliamentLifecycleParametersV1::parameter_id().clone(),
         ReputationFinalizedArchiveRetentionRequestV1::parameter_id(),
         iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id().clone(),
     ];
@@ -39268,6 +39270,8 @@ pub(crate) fn is_consensus_owned_custom_parameter(
             PublicLaneStakingPolicy::PARAMETER_ID_STR,
             iroha_data_model::parameter::sccp_operator::PARAMETER_ID_STR,
             "parliament_candidate_testing_v1",
+            iroha_data_model::parameter::ParliamentBallotParametersV1::PARAMETER_ID_STR,
+            iroha_data_model::parameter::ParliamentLifecycleParametersV1::PARAMETER_ID_STR,
             "private_settlement_policy_v1",
             iroha_data_model::sorafs::reputation::REPUTATION_FINALIZED_ARCHIVE_RETENTION_REQUEST_PARAMETER_ID_V1,
         ].contains(&name)
@@ -39333,6 +39337,8 @@ mod consensus_owned_parameter_tests {
             "nexus_dataspace_retirement_v1",
             "nexus_dataspace_retirements_v1",
             "parliament_candidate_testing_v1",
+            "parliament_ballot_v1",
+            "parliament_lifecycle_v1",
         ] {
             let id: CustomParameterId = name.parse().expect("parameter identifier");
             assert!(is_consensus_owned_custom_parameter(&id), "{name}");
@@ -41592,7 +41598,7 @@ impl<'state> StateBlock<'state> {
     /// # Errors
     /// Returns an error for a latched storage refusal, staged block-level effects,
     /// failed AXT incarnation or counter finalization, or failed World accumulator
-    /// preparation.
+    /// preparation under the World-only commitment profile.
     pub fn commit_world_overlay_for_testing(self) -> Result<(), TransactionsBlockError> {
         self.require_storage_admission()
             .map_err(TransactionsBlockError::LocalStateStorage)?;
@@ -41623,11 +41629,14 @@ impl<'state> StateBlock<'state> {
             current_axt_slot,
             this.nexus.axt.replay_retention_slots.get(),
         );
-        // Fixture World edits stay inside the complete World state commitment.
-        let genesis = this._curr_block.is_genesis();
-        this.world
-            .advance_state_accumulator(genesis)
-            .map_err(|_| TransactionsBlockError::WorldCommitPreparation)?;
+        // Fixture World edits stay inside the complete World state commitment. As in block
+        // publication, a root that selects keyed State has no World-only accumulator to advance.
+        if !crate::runtime::keyed_state::selected(this.world.runtime_selection.get()) {
+            let genesis = this._curr_block.is_genesis();
+            this.world
+                .advance_state_accumulator(genesis)
+                .map_err(|_| TransactionsBlockError::WorldCommitPreparation)?;
+        }
         let _state_commit_lock = commit_fence.lock();
         let _state_write_lock = write_fence.lock();
         this.world.prepare_publication();

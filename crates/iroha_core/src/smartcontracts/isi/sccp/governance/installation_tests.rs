@@ -324,11 +324,30 @@ fn registration_and_earlier_subject_increment_roll_back_when_a_later_counter_ove
 }
 
 #[test]
+fn reconciliation_review_binds_the_original_pass_evidence_and_ballot() {
+    use iroha_data_model::governance::anonymous_ballot::{Digest512, framing::frame_digest};
+    let ballot = Digest512::new([7; 64]);
+    let evidence = b"test pass replay".as_slice();
+    let digest = frame_digest(b"SCCP/RECONCILIATION/v1", &[ballot.as_bytes(), evidence]).unwrap();
+    let review = Some((digest, evidence));
+    assert!(reviewed_reconciliation(Some(ballot), review));
+    assert!(!reviewed_reconciliation(None, review));
+    assert!(!reviewed_reconciliation(Some(ballot), None));
+    assert!(!reviewed_reconciliation(Some(digest), review));
+    assert!(!reviewed_reconciliation(
+        Some(ballot),
+        Some((digest, b"other"))
+    ));
+}
+
+#[test]
 fn registration_with_real_launch_gates_fails_closed_without_state_or_events() {
-    assert!(!super::super::parliament_iface::parliament_binding_ballot_available());
-    assert!(!sccp_reconciliation_available());
     let (chain, header) = chain_and_header();
     let mut block = chain.state().block(header);
+    assert!(
+        !super::super::parliament_iface::parliament_binding_ballot_available(&block.world).unwrap()
+    );
+    assert!(!sccp_reconciliation_available(&block.world).unwrap());
     let mut stx = block.transaction_for_callback_testing();
     let register = initialize(&mut stx, chain.instance().0);
     let proposal = proposal(&stx, &register);
@@ -475,10 +494,12 @@ fn only_the_genesis_operator_bypasses_the_parliament() {
 
 #[test]
 fn the_operator_registers_a_route_while_the_launch_gates_stay_closed() {
-    assert!(!super::super::parliament_iface::parliament_binding_ballot_available());
-    assert!(!sccp_reconciliation_available());
     let (chain, header) = chain_and_header_with_operator(Some(&authority(9)));
     let mut block = chain.state().block(header);
+    assert!(
+        !super::super::parliament_iface::parliament_binding_ballot_available(&block.world).unwrap()
+    );
+    assert!(!sccp_reconciliation_available(&block.world).unwrap());
     let operator = authority(9);
     let (register, proposal) = {
         let mut stx = block.transaction_for_callback_testing();

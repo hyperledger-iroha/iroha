@@ -24,7 +24,7 @@ use iroha_primitives::numeric::QuantityAccumulator;
 use mv::storage::StorageReadOnly as _;
 
 mod continuity;
-pub(super) use continuity::permits_reconciliation;
+pub(super) use continuity::{executable, permits_reconciliation};
 
 type Key = (SccpNetworkV1, u32);
 /// Liability-day length shared by release admission and snapshot validation.

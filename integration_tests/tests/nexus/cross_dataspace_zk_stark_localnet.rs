@@ -685,10 +685,14 @@ async fn wait_for_route_probe(
     // A restricted submitter does not have to receive ledger events. Use
     // the original ledger reader and bind the state-resolved finality result
     // to the same input, committed route and output in its Global carrier.
+    // Verification can span several views after signed custody. Use the
+    // submitter's original finality budget, independently of the shorter
+    // observation window for already-applied public proof records.
+    let timeout = submitter.transaction_status_timeout();
     let reader = ledger_reader.clone();
     read_on_dedicated_thread(move || {
         let options = iroha::client::TransactionWaitOptions {
-            timeout: STATUS_WAIT_TIMEOUT,
+            timeout,
             poll_interval: STATUS_POLL_INTERVAL,
         };
         let (height, applied) = match reader.wait_for_transaction_applied(hash, options) {

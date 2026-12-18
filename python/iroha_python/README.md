@@ -1550,11 +1550,21 @@ must carry that same identity in both checksummed `hash:…#…` fields. The cli
 checks the receipt structure and transaction identity. To verify a receipt against
 a trusted signer, use `verify_transaction_submission_receipt_v1` with its Norito bytes.
 If the response is lost or invalid, check global status by the local hash before
-submitting again. `NexusAppClient` retains the local transaction identifier on
+submitting again. After a signed dispatch starts, `ToriiClient` attaches
+`signed_transaction_hash_hex` to errors from the dispatch, acknowledgment or
+subsequent wait. This also applies to interrupted submissions.
+`NexusAppClient` retains the local transaction identifier on
 `NexusAppError.signed_transaction_hash_hex` when submission or receipt validation
 fails. This identifies the transaction to reconcile without proving dispatch or
 admission. The facade snapshots the receipt before waiting so a delegated waiter
-cannot change the validated result.
+cannot change the validated result. A `KeyboardInterrupt` or `asyncio.CancelledError`
+propagates with the same hash and does not trigger another submission.
+
+`NexusAppClient.build_transfer_draft` records the resolved creation time and
+the 100,000 ms default lifetime in `draft.input`. The input keeps independent
+copies of the fee selection and metadata. Rebuild from it on the same client
+to reproduce the signing bytes. The `wait` option takes a boolean and
+nonempty `wait_options` require `wait=True`.
 
 When a draft helper runs with `wait=False`, a lost POST acknowledgment can leave
 the result uncertain. The helper retains the signed envelope and hash with
@@ -1567,7 +1577,11 @@ canonical hash, closed status kind, optional positive 64-bit unsigned block heig
 and resolution source. It rejects retired rejection, diagnostic, trigger, and batch fields.
 Raw reads may explicitly select `local` or `global`. Every wait, submit-and-wait, and
 contract-and-wait helper is fixed to `global`. Only an exact `Applied` status resolved from
-`state` at a positive block height succeeds. With `wait=True`, `NexusAppClient` raises `status_wait_unavailable`
+`state` at a positive block height succeeds. Signed submit-and-wait helpers
+bind their waiter before dispatch and validate its result against the original
+hash, including when the waiter is supplied by the caller. The wait deadline
+also covers validation. A late failure is retained as the timeout's cause.
+With `wait=True`, `NexusAppClient` raises `status_wait_unavailable`
 before submitting if the custom Torii client has no waiter. If the waiter returns an
 invalid response or fails to confirm finality for the submitted hash, the error is
 `status_wait_non_applied`. An exception from the waiter produces `status_wait_failed`.

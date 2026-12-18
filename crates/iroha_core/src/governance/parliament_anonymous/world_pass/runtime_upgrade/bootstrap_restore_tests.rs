@@ -209,6 +209,20 @@ fn scheduled_addition(
     let mut tx = block.transaction();
     store_attempt(&mut tx.world, id, driver.state);
     store_board(&mut tx.world, scope, ballot.record());
+    // A real closed board authenticates its original opening independently of the
+    // proposal kind. This runtime-only purpose can never authorize an SCCP action.
+    let attempt = stored_attempt(&tx, id).unwrap();
+    let certificate = attempt.certificate().unwrap();
+    let original = ballot.record().opening.unwrap();
+    assert_eq!(
+        sccp::policy_opening(&tx, &attempt, certificate).unwrap(),
+        original
+    );
+    let mut wrong = ballot.record();
+    wrong.opening.as_mut().unwrap().position += 1;
+    store_board(&mut tx.world, scope, wrong);
+    assert!(sccp::policy_opening(&tx, &attempt, certificate).is_err());
+    store_board(&mut tx.world, scope, ballot.record());
     tx.apply();
     block.commit_world_overlay_for_testing().unwrap();
 

@@ -156,6 +156,41 @@ test("browser Nexus runtime does not depend on a global Buffer shim", async () =
   assert.deepEqual(submittedBody, signed);
 });
 
+test("browser Nexus cancellation reaches an in-flight submission without starting a status read", async () => {
+  const controller = new AbortController();
+  const started = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const calls = [];
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    networkId: fixtureNetworkId,
+    toriiBaseUrl: "https://torii.example",
+    fetchImpl(_url, init) {
+      calls.push(init.method);
+      init.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+      started.resolve(init.signal);
+      return pending.promise;
+    },
+  });
+  const reason = new Error("stop waiting");
+  const result = client.finalizeAndSubmit(fixtureSignable(), hexBytes(fixture.expected.wallet_signature_hex),
+    { signal: controller.signal });
+  const signal = await started.promise;
+  controller.abort(reason);
+  await assert.rejects(result, {
+    code: "submission_outcome_unknown", submissionState: "unknown", cause: reason,
+    signedTransactionHashHex: fixtureTransactionHash,
+  });
+  assert.equal(signal.aborted, true);
+  let cancellations = 0;
+  pending.resolve(new Response(new ReadableStream({
+    cancel() { cancellations++; },
+  }), { status: 202, headers: receiptHeaders }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cancellations, 1);
+  assert.deepEqual(calls, ["POST"]);
+});
+
 test("browser Nexus default Torii transport submits exact signed bytes", async () => {
   const calls = [];
   const client = new NexusAppClient({
@@ -803,6 +838,46 @@ test("browser Nexus snapshots wait options before the wallet can change them", a
   };
   client.finalizeAndSubmit = async (_signable, _signature, received) => ({ ...received });
   assert.deepEqual(await client.transferWithWallet(null, {}, options), { intervalMs: 5, maxAttempts: 2 });
+});
+
+test("browser Nexus leaves a stalled wallet without finalizing a late signature", async () => {
+  const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+  for (const outcome of ["resolve", "reject"]) {
+    const controller = new AbortController();
+    const signature = Promise.withResolvers();
+    let finalizations = 0;
+    client.buildTransferDraft = () => ({ signable: {} });
+    client.requestSignature = () => signature.promise;
+    client.finalizeAndSubmit = () => { finalizations++; };
+    const result = client.transferWithWallet(null, {}, { signal: controller.signal }).catch((error) => error);
+    controller.abort(null);
+    const error = await Promise.race([result, new Promise((resolve) => setImmediate(resolve))]);
+    assert.equal(error?.code, "operation_aborted");
+    assert.equal(error.submissionState, "not_submitted");
+    assert.equal(error.cause, null);
+    signature[outcome]("late wallet response");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(finalizations, 0);
+  }
+});
+
+test("browser Nexus rechecks cancellation after resolving wallet and finalization methods", async () => {
+  for (const key of ["requestSignature", "finalizeAndSubmit"]) {
+    const controller = new AbortController();
+    const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+    client.buildTransferDraft = () => ({ signable: {} });
+    client.requestSignature = async () => ({});
+    let calls = 0;
+    Object.defineProperty(client, key, {
+      get() {
+        controller.abort(false);
+        return () => { calls++; };
+      },
+    });
+    await assert.rejects(client.transferWithWallet(null, {}, { signal: controller.signal }),
+      { code: "operation_aborted", submissionState: "not_submitted", cause: false });
+    assert.equal(calls, 0);
+  }
 });
 
 test("browser Nexus raw status reads allow only explicit diagnostic scopes", async () => {

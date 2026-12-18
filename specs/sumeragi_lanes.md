@@ -999,7 +999,11 @@ preflight through the last scheduled drain sample and finish. Each sample must
 meet the collector's timing bounds and retain the same four distinct process
 identities and pinned executable across both sides of the observation.
 The collector awaits the account-bound SDK's signed parameter and baseline
-queries before starting its clock. After drain it reads each signer's account
+queries before starting its clock. When a signed request is due and both
+submission and observation capacity are available, the collector dispatches
+it before processing unrelated status results or preparing later requests.
+At capacity it processes ready completions first. Dispatch checks the actual
+time against the original slot and lag bound. After drain it reads each signer's account
 again, one at a time, and compares the complete canonical account with the
 expected effects. A failed read leaves the run unqualified.
 The probe requests JSON from `/status` and `text/plain` from `/metrics`.
@@ -1011,3 +1015,9 @@ within the original sample, up to 32 attempts. The absolute deadline, wire
 budget and process identity bracket cover every attempt. Only a fresh success
 can supply the queue size. An exhausted refusal, any other HTTP failure or an
 unavailable Kura observation leaves the sample incomplete.
+
+The restricted-route STARK fixture waits for execution of the original signed
+hash within the submitter's transaction finality budget. Signed custody can
+precede execution by several views. The separate public response checks begin
+after the observer has applied the carrier. They require the exact proof record
+or a complete absence response from all three routes.

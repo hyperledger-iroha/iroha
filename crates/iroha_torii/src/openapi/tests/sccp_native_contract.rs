@@ -900,9 +900,9 @@ fn sccp_governance_schema_uses_native_pin_and_current_parameters() {
 
 #[test]
 fn sccp_governance_readiness_schema_preserves_unavailable_and_exact_native_fields() {
-    use iroha_data_model::governance::types::{
-        GovernanceAttemptId, GovernanceAttemptStatusV1, GovernanceAttemptV1, GovernanceStageV1,
-        ProposalContentId, RiskTierV1,
+    use iroha_data_model::governance::{
+        anonymous_ballot::AnonymousGovernanceAttemptV1,
+        types::{ProposalContentId, RiskTierV1},
     };
     use iroha_sccp::api::{
         SccpGovernanceActiveAttemptV1, SccpGovernanceBodySizesV1, SccpGovernanceReadinessV1,
@@ -924,14 +924,7 @@ fn sccp_governance_readiness_schema_preserves_unavailable_and_exact_native_field
     };
     let content = ProposalContentId::new([3; 32]);
     let active = SccpGovernanceActiveAttemptV1 {
-        attempt: GovernanceAttemptV1 {
-            id: GovernanceAttemptId::derive_v1(content, 0),
-            proposal_content_id: content,
-            sequence: 0,
-            risk_tier: RiskTierV1::Standard,
-            stage: GovernanceStageV1::Qualification,
-            status: GovernanceAttemptStatusV1::Active,
-        },
+        attempt: AnonymousGovernanceAttemptV1::new_v1(content, 0, RiskTierV1::Constitutional),
         due_available: false,
         next_due_height: None,
         next_due_timestamp_ms: None,

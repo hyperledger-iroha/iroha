@@ -1030,6 +1030,8 @@ test("dedicated browser declarations compile without ambient Node types", () => 
         "const nexusDraft = nexusClient.buildTransferDraft(nexusInput);",
         "const nexusTiming: [number, number] = [nexusDraft.input.creationTimeMs, nexusDraft.input.ttlMs];",
         "void nexusTiming; void nexusClient.buildTransferDraft(nexusDraft.input);",
+        "declare const nexusSession: Parameters<NexusAppClient['requestSignature']>[0];",
+        "void nexusClient.requestSignature(nexusSession, nexusDraft.signable, { signal: new AbortController().signal });",
         "void computeIvmArtifactHashes(bytes);",
         'void canonicalQueryString(new URLSearchParams({ browser: "true" }));',
         'void compileKotodamaProgram("CREATE DOMAIN browser");',

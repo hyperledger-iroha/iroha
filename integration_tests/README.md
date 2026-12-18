@@ -420,8 +420,26 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   `APS_N16_SURVIVOR_V1` observations, six `APS_N16_FINALIZED_V1` records and
   a successful terminal result after the destination scans all six receipts.
   Each pair shares the existing payment deadline. This exercise uses separate
-  registration blocks. The four-validator pool-head test covers registration
-  in a single block.
+  registration blocks.
+- For same-block registration use the ordinary `iroha3d` built from the same
+  source. Set `TEST_NETWORK_BIN_IROHAD` to its absolute path,
+  `IROHA_TEST_REQUIRE_NETWORK=1`, `IROHA_TEST_SKIP_BUILD=1` and
+  `IROHA_TEST_NETWORK_START_ATTEMPTS=1`. Run
+  `cargo test --locked --release -p integration_tests --test nexus_and_streaming --features atomic-private-settlement-smoke nexus::atomic_private_settlement_localnet::atomic_private_settlement_padding_class_cases::pool_head::disjoint_spends_share_one_registration_block -- --ignored --exact --nocapture --test-threads=1`.
+  Four Global validators and two four-voter committees run in 12 processes.
+  All five bundles use the same two pools at epoch 1. Each voter must serve
+  the original audited proof for its leg. Send the same signed batch once
+  to each Global validator and require four full ordered acknowledgements.
+  Require four distinct successful registration carriers in one certified
+  block and four later finalizations using the original proofs. At each of
+  the five heights, every process must return both complete frontiers under
+  the same certified World root. Check
+  the ordered receipt prefix, exact spent and output keys, and unchanged
+  surviving locks as their count falls from 68 to 51, 34, 17 and zero.
+  The fifth bundle shares one positive input. Require zero verified Prepare
+  votes and four explicit refusals while the input is locked and again after
+  it is spent. The committee redacts its reason. The test independently checks
+  `ReplayConflict` against the certified winner's spent keys.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon

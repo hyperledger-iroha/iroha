@@ -1969,10 +1969,12 @@ fn sequence_decoders_reject_zero_length_header_for_nonempty_element() {
         ));
         let mut decoded = Vec::new();
         assert!(matches!(
-            decode_sequence_elements::<(String, Vec<u8>), _>(&payload, |value| {
-                decoded.push(value);
-                Ok(())
-            }),
+            SequenceHeader::read(&payload)
+                .unwrap()
+                .decode_elements::<(String, Vec<u8>)>(|value| {
+                    decoded.push(value);
+                    Ok(())
+                }),
             Err(Error::LengthMismatch)
         ));
         assert!(decoded.is_empty(), "rejected elements must not be emitted");
@@ -2505,21 +2507,32 @@ fn signed_primitive_roundtrip() {
     assert_eq!(value, decoded);
 }
 #[test]
-fn btreemap_entry_slices_returns_expected_windows() {
-    let keys = [1u8, 2, 3, 4];
-    let values = [10u8, 11, 12];
-    let (key_slice, value_slice) =
-        super::btreemap_entry_slices(&keys, &values, 1, 3, 0, 2, 0).expect("slices");
-    assert_eq!(key_slice, &[2, 3]);
-    assert_eq!(value_slice, &[10, 11]);
-}
-#[test]
-fn btreemap_entry_slices_detects_out_of_bounds() {
-    let keys = [1u8, 2];
-    let values = [3u8, 4];
-    let err = super::btreemap_entry_slices(&keys, &values, 0, 3, 0, 1, 0)
-        .expect_err("slice bounds check");
-    assert!(matches!(err, Error::LengthMismatch));
+fn map_entry_visitor_decodes_exact_key_and_value_windows() {
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        let mut bytes = Vec::new();
+        write_seq_len(&mut bytes, 1).unwrap();
+        for field in [[2, 3], [10, 11]] {
+            write_len(&mut bytes, 2).unwrap();
+            bytes.extend_from_slice(&field);
+        }
+        let end = bytes.len();
+        bytes.push(0xff);
+        let mut entries = Vec::new();
+        let result = decode_map_entries::<u16, u16, _>(&bytes, |key, value| {
+            entries.push((key.to_le_bytes(), value.to_le_bytes()));
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), (1, end));
+        assert_eq!(entries, [([2, 3], [10, 11])]);
+
+        for truncated in 0..end {
+            let result = decode_map_entries::<u16, u16, _>(&bytes[..truncated], |_, _| {
+                panic!("cannot emit a partial entry")
+            });
+            assert!(matches!(result, Err(Error::LengthMismatch)));
+        }
+    }
 }
 #[test]
 fn collection_decoders_handle_u8_element_sequences_directly() {

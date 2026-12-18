@@ -394,6 +394,27 @@ def test_relation_values_are_the_recorded_arithmetic() -> None:
     assert evaluate("ceil_div(7, 2) == 4 and max(1, 2) == 2", values, "test") is True
 
 
+def test_privacy_action_context_reserves_the_complete_signed_x509_frame() -> None:
+    """Exercise the recorded inequality at the same boundaries as the chain policy."""
+    values = {item["id"]: item["value"] for item in CONTRACT["bounds"]}
+    rule = relation(CONTRACT, "privacy_action_context_fits_transaction")
+    assert rule["expect"] == {"today": "holds", "x2_target": "holds"}
+    # The four-validator test fixes this minimum independently of the contract.
+    minimum = 9_900_189
+    assert values["transaction.max_signatures"] == 16
+    assert values["transaction.max_signer_bytes"] == 11_884
+    assert values["transaction.maximal_action_framing_bytes"] == 9_888 + 317
+    for cap, signers, fits in (
+        (minimum - 317, 16, False),  # Omitting the signed attachment.
+        (minimum - 1, 16, False),
+        (minimum, 16, True),
+        (values["transaction.max_tx_bytes"], 65, True),
+        (values["transaction.max_tx_bytes"], 66, False),
+    ):
+        probe = {**values, "transaction.max_tx_bytes": cap, "transaction.max_signatures": signers}
+        assert CHECKER["evaluate_relation"](rule["expr"], probe, rule["id"]) is fits, (cap, signers)
+
+
 def test_node_local_validity_bounds_are_defects_owned_by_a_task() -> None:
     defects = {
         item["id"]: item["defect"]["owner"]
@@ -2145,7 +2166,7 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
         assert item["source"] == "committed" and "defect" not in item
     carrier = bound(CONTRACT, "transaction.private_settlement_max_carrier_bytes")
     assert carrier["value"] == 4 * MIB
-    assert {site["stage"] for site in carrier["enforcement"]} >= {"follower"}
+    assert {site["stage"] for site in carrier["enforcement"]} >= {"follower", "torii"}
     includable = relation(CONTRACT, "private_settlement_carrier_within_includable_transaction")
     assert includable["expect"] == {"today": "holds", "x2_target": "holds"}
     assert "open" not in includable and includable["enforcement"]
@@ -3257,6 +3278,22 @@ def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> Non
     # Fifteen committed-policy sites (including both callers of the shared policy
     # check) and one global-packing site are mutated below.
     assert len(cases) == 16
+    # Both admission paths must reserve the continuation before accepting a
+    # Register. The signed frame alone can fit when the continuation cannot.
+    carrier = bound(CONTRACT, "transaction.private_settlement_max_carrier_bytes")
+    assert {
+        site["stage"] for site in carrier["enforcement"]
+        if "private_settlement_required_continuation_bytes_v1(" in site["contains"]
+    } == {"follower", "torii"}
+    for record in (
+        carrier,
+        bound(CONTRACT, "transaction.private_settlement_cleanup_frame_bytes"),
+        bound(CONTRACT, "transaction.private_settlement_max_carrier_signers"),
+        bound(CONTRACT, "transaction.max_signer_bytes"),
+        bound(CONTRACT, "transaction.maximal_action_framing_bytes"),
+        relation(CONTRACT, "privacy_action_context_fits_transaction"),
+    ):
+        cases.extend((record["id"], site) for site in record["enforcement"])
     assert len(
         {(owner, site["path"], CHECKER["normalize"](site["contains"])) for owner, site in cases}
     ) == len(cases)

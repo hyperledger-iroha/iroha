@@ -204,6 +204,84 @@ final class NexusAppClientTests: XCTestCase {
         XCTAssertNotNil(torii.submittedHash)
     }
 
+    func testCancellationReachesQueuedSubmitterBeforeCancelReturns() async throws {
+        let queued = expectation(description: "Waiting to start the POST")
+        let stopped = expectation(description: "Cancelled before POST")
+        let cancellation = DispatchSemaphore(value: 0)
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let torii = FakeToriiSubmitter()
+        torii.beforeDispatch = {
+            await withTaskCancellationHandler {
+                queued.fulfill()
+                await Task {
+                    var iterator = gate.makeAsyncIterator()
+                    _ = await iterator.next()
+                }.value
+            } onCancel: {
+                cancellation.signal()
+            }
+            defer { stopped.fulfill() }
+            try Task.checkCancellation()
+            XCTFail("A cancelled worker must not start the POST")
+        }
+        let client = makePollingClient(torii: torii)
+        let session = try await client.startConnect()
+        let input = sampleInput()
+        let transfer = Task {
+            try await client.transferWithWallet(session: session, input: input)
+        }
+        await fulfillment(of: [queued], timeout: 2)
+        transfer.cancel()
+        XCTAssertEqual(cancellation.wait(timeout: .now()), .success)
+        release.finish()
+        await fulfillment(of: [stopped], timeout: 2)
+        let error = await expectNexusErrorAsync { _ = try await transfer.value }
+        XCTAssertEqual(error.code, "submit_failed")
+        XCTAssertNil(torii.submittedHash)
+        XCTAssertEqual(torii.waitCount, 0)
+    }
+
+    func testCancellationBeforeAcknowledgementRetainsHashWithoutWaitingForSubmitter() async throws {
+        for wait in [true, false] {
+            let started = expectation(description: "Signed transaction dispatched")
+            let returned = expectation(description: "Cancelled caller released")
+            let stopped = expectation(description: "Late submitter finished")
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            let torii = FakeToriiSubmitter()
+            torii.minimalAcknowledgement = !wait
+            torii.beforeAcknowledgement = {
+                started.fulfill()
+                // The transport continues the POST despite cancellation.
+                await Task {
+                    var iterator = gate.makeAsyncIterator()
+                    _ = await iterator.next()
+                }.value
+                XCTAssertTrue(Task.isCancelled)
+                stopped.fulfill()
+            }
+            let client = makePollingClient(torii: torii)
+            let session = try await client.startConnect()
+            let input = sampleInput()
+            let transfer = Task {
+                defer { returned.fulfill() }
+                return try await client.transferWithWallet(
+                    session: session, input: input,
+                    options: NexusFinalizeOptions(waitForFinalStatus: wait)
+                )
+            }
+            await fulfillment(of: [started], timeout: 2)
+            transfer.cancel()
+            await fulfillment(of: [returned], timeout: 2)
+            release.finish()
+            await fulfillment(of: [stopped], timeout: 2)
+            let error = await expectNexusErrorAsync { _ = try await transfer.value }
+            XCTAssertEqual(error.code, "submit_failed")
+            XCTAssertEqual(error.submissionState, .unknown(transactionHashHex: try XCTUnwrap(torii.submittedHash)))
+            XCTAssertEqual(torii.submitCount, 1)
+            XCTAssertEqual(torii.waitCount, 0)
+        }
+    }
+
     func testPrecancelledTransferSkipsSigningAndSubmission() async throws {
         let connect = FakeConnect()
         let torii = FakeToriiSubmitter()
@@ -1359,6 +1437,8 @@ final class NexusAppClientTests: XCTestCase {
         private(set) var waitCount = 0
         var receiptSignedHash: (String) -> String? = { $0 }
         var minimalAcknowledgement = false
+        var beforeDispatch: (() async throws -> Void)?
+        var beforeAcknowledgement: (() async -> Void)?
         var beforeReturningStatus: (() async -> Void)?
         private let responseHash: String?
         private let submitError: Error?
@@ -1376,8 +1456,10 @@ final class NexusAppClientTests: XCTestCase {
         }
 
         func submitNexusTransaction(_ envelope: SignedTransactionEnvelope) async throws -> ToriiSubmitTransactionResponse? {
+            try await beforeDispatch?()
             submitCount += 1
             submittedHash = envelope.hashHex
+            await beforeAcknowledgement?()
             if let submitError {
                 throw submitError
             }

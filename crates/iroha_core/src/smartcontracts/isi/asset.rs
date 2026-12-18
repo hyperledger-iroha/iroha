@@ -5037,7 +5037,7 @@ pub mod isi {
                     "staking slash capability has no retained validator record".into(),
                 )
             })?;
-        if slashable_exposure < amount
+        if slashable_exposure.get() < &amount
             || !crate::smartcontracts::isi::staking::is_retained_staking_slash_movement(
                 state_transaction,
                 lane_id,
@@ -5061,7 +5061,7 @@ pub mod isi {
             source: &source_id,
             destination: &destination_id,
             amount: &amount,
-            exposure: &slashable_exposure,
+            exposure: slashable_exposure.get(),
             _alignment: [],
         })?;
         drop(slashable_exposure);

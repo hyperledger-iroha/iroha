@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from asyncio import CancelledError
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -512,6 +513,75 @@ def test_nexus_app_default_codec_matches_shared_fixture():
     assert draft.signable.payload_hash_hex == expected["payload_hash_hex"]
 
 
+def test_nexus_draft_rebuild_retains_native_timing_and_nested_inputs(monkeypatch):
+    from types import SimpleNamespace
+
+    now = 1_700_000_000
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr("iroha_python.tx.time", clock)
+    client = NexusAppClient(
+        NexusAppConfig(
+            network_id=FIXTURE_NETWORK_ID,
+            account_chain_discriminant=FIXTURE_CHAIN_DISCRIMINANT,
+            authority=FIXTURE_ACCOUNT_ID,
+            signing_public_key=FIXTURE_PUBLIC_KEY,
+        ),
+        transaction_codec=DefaultNexusTransactionCodec(),
+    )
+    fee = {"payer": "authority", "value": {"charge_limits": [], "gas_limit": None}}
+    metadata = {"details": {"memo": ["invoice"]}}
+    transfer = NexusTransferInput(
+        source_asset_id=FIXTURE_SOURCE_ASSET_ID,
+        quantity="1.25",
+        destination_account_id=FIXTURE_DESTINATION_ACCOUNT_ID,
+        fee_payment=fee,
+        metadata=metadata,
+    )
+    draft = client.build_transfer_draft(transfer)
+    explicit = client.build_transfer_draft(replace(transfer, creation_time_ms=now * 1000, ttl_ms=100_000))
+    assert draft.signable.payload_bytes == explicit.signable.payload_bytes
+    now += 10
+    metadata["details"]["memo"].append("later")
+    fee["value"]["gas_limit"] = 17
+    rebuilt = client.build_transfer_draft(draft.input)
+    assert rebuilt.signable.payload_bytes == draft.signable.payload_bytes
+    assert rebuilt.signable.payload_hash_hex == draft.signable.payload_hash_hex
+    assert draft.input.creation_time_ms == 1_700_000_000_000
+    assert draft.input.ttl_ms == 100_000
+    assert transfer.creation_time_ms is None and transfer.ttl_ms is None
+
+
+def test_nexus_draft_keeps_resolved_input_separate_from_the_custom_codec(monkeypatch):
+    client, draft, _ = _client_for_finalized_result({})
+    codec = client.transaction_codec
+    seen = []
+
+    def record(payload):
+        seen.append((payload["creation_time_ms"], payload["ttl_ms"], payload["nonce"]))
+        payload["fee_payment"]["value"]["charge_limits"].append("later")
+        payload["metadata"]["memo"].clear()
+        return FIXTURE_PAYLOAD
+
+    monkeypatch.setattr(codec, "build_transfer_payload", record)
+    transfer = replace(
+        draft.input, creation_time_ms=0, ttl_ms=None, nonce=7, metadata={"memo": ["invoice"]},
+        fee_payment={"payer": "authority", "value": {"charge_limits": [], "gas_limit": None}},
+    )
+    result = client.build_transfer_draft(transfer)
+    assert seen == [(0, 100_000, 7)]
+    for value in (transfer, result.input):
+        assert not value.fee_payment["value"]["charge_limits"]
+        assert list(value.metadata["memo"]) == ["invoice"]
+
+
+@pytest.mark.parametrize("timing", [{"ttl_ms": 0}, {"nonce": 0}, {"nonce": 1 << 32}, {"creation_time_ms": -1}])
+def test_nexus_draft_validates_timing_before_a_custom_codec(timing):
+    client, draft, _ = _client_for_finalized_result({})
+    with pytest.raises((ValueError, NexusAppError)):
+        client.build_transfer_draft(replace(draft.input, **timing))
+    assert len(client.transaction_codec.built) == 1
+
+
 def test_nexus_app_rejects_wrong_chain_transfer_and_approval_accounts():
     transfer = FIXTURE["transfer_input"]
     wrong_chain_destination = AccountAddress.from_i105(
@@ -924,6 +994,61 @@ def test_wallet_transfer_rejects_impossible_wait_before_requesting_a_signature(m
         client.transfer_with_wallet(session, draft.input, wait_options={"timeout": 0})
     assert excinfo.value.code == "invalid_wait_options"
     assert torii.submitted == []
+
+
+@pytest.mark.parametrize("options", [
+    {"wait": "false"}, {"wait": None}, {"wait": 0},
+    {"wait": False, "wait_options": {"timeout": 10}},
+])
+def test_nexus_rejects_ambiguous_wait_mode_before_submission(options):
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": b"signed", "hash_hex": "d" * 64}
+    )
+    with pytest.raises(NexusAppError) as exc:
+        client.finalize_and_submit(
+            draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"), **options,
+        )
+    assert exc.value.code == "invalid_wait_options"
+    assert torii.submitted == []
+    assert torii.waited == []
+
+
+@pytest.mark.parametrize("interrupt", [CancelledError, KeyboardInterrupt])
+@pytest.mark.parametrize("stage", ["dispatch", "receipt", "wait"])
+def test_nexus_interruption_preserves_local_hash_and_original_exception(monkeypatch, interrupt, stage):
+    wire, hash_hex = signed_transaction_fixture()
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex}
+    )
+    interrupted = interrupt("interrupted")
+
+    class Receipt(dict):
+        def keys(self):
+            raise interrupted
+
+        def __iter__(self):
+            raise interrupted
+
+    def submit(payload):
+        torii.submitted.append(payload)
+        if stage == "dispatch":
+            raise interrupted
+        if stage == "receipt":
+            return Receipt(transaction_receipt_fixture()["receipt"])
+        return None
+
+    def wait(transaction_hash):
+        torii.waited.append(transaction_hash)
+        raise interrupted
+
+    monkeypatch.setattr(torii, "submit_transaction", submit)
+    monkeypatch.setattr(torii, "wait_for_transaction_status", wait)
+    with pytest.raises(interrupt) as exc:
+        client.finalize_and_submit(draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"))
+    assert exc.value is interrupted
+    assert exc.value.signed_transaction_hash_hex == hash_hex
+    assert torii.submitted == [wire]
+    assert torii.waited == ([hash_hex] if stage == "wait" else [])
 
 
 def test_nexus_app_forwards_only_current_transaction_wait_options():

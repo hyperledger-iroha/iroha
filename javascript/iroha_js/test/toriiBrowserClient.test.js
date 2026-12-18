@@ -1591,12 +1591,67 @@ test("ToriiBrowserClient submits strict JSON multisig payloads to registered rou
   }
 });
 
+test("ToriiBrowserClient captures the finality waiter before dispatch and checks its hash", async () => {
+  const signed = compactHashSignedTransactionFixture();
+  const hash = browserSignedTransactionHashHex(signed, 753);
+  let posts = 0;
+  const client = new ToriiBrowserClient("https://torii.example", {
+    networkPrefix: 753,
+    fetchImpl: async () => {
+      posts++;
+      client.waitForTransactionStatus = undefined;
+      return jsonResponse({ code: "already_committed", message: "duplicate" }, { status: 409 });
+    },
+  });
+  client.waitForTransactionStatus = undefined;
+  await assert.rejects(client.submitTransactionAndWait(signed), /waitForTransactionStatus/u);
+  assert.equal(posts, 0);
+  client.waitForTransactionStatus = async () => ({
+    hash: "cd".repeat(32), scope: "global", resolved_from: "state",
+    status: { kind: "Applied", block_height: 7 },
+  });
+  await assert.rejects(client.submitTransactionAndWait(signed),
+    (error) => error.hashHex === hash && /Applied/u.test(error.message));
+  assert.equal(posts, 1);
+});
+
+test("ToriiBrowserClient interrupts a delegated wait and preserves the local hash on expiry", async (t) => {
+  const signed = compactHashSignedTransactionFixture();
+  const hash = browserSignedTransactionHashHex(signed, 753);
+  const client = new ToriiBrowserClient("https://torii.example", {
+    networkPrefix: 753,
+    fetchImpl: async () => assert.fail("unexpected fetch"),
+  });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  client.submitTransaction = async () => {};
+  let waiterSignal;
+  client.waitForTransactionStatus = async (_, { signal }) => {
+    waiterSignal = signal;
+    now += 100;
+    throw new Error("late response");
+  };
+  await assert.rejects(client.submitTransactionAndWait(signed, { timeoutMs: 100 }), {
+    name: "ToriiBrowserTransactionTimeoutError", hashHex: hash,
+  });
+  assert.equal(waiterSignal.aborted, true);
+
+  const controller = new AbortController();
+  client.submitTransaction = async (_, { signal }) => {
+    signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+    controller.abort(null);
+    return new Promise(() => {});
+  };
+  await assert.rejects(client.submitTransactionAndWait(signed, { signal: controller.signal }),
+    (reason) => reason === null);
+});
+
 test("ToriiBrowserClient resubmission of already committed or enqueued bytes waits for finality", async () => {
   const signedTransaction = compactHashSignedTransactionFixture();
   const entrypointHash = browserSignedTransactionHashHex(signedTransaction, 753);
   const applied = {
-    kind: "Transaction",
-    content: { hash: entrypointHash, status: { kind: "Applied", content: null } },
+    hash: entrypointHash, scope: "global", resolved_from: "state",
+    status: { kind: "Applied", block_height: 7 },
   };
   for (const [status, body, idempotent] of [
     [409, { code: "already_committed", message: "m", details: { reject_code: "PRTRY:ALREADY_COMMITTED" } }, true],
@@ -1615,7 +1670,7 @@ test("ToriiBrowserClient resubmission of already committed or enqueued bytes wai
       return applied;
     };
     if (idempotent) {
-      assert.strictEqual(await client.submitTransactionAndWait(signedTransaction), applied);
+      assert.deepEqual(await client.submitTransactionAndWait(signedTransaction), applied);
       assert.equal(waited, entrypointHash);
     } else {
       await assert.rejects(
@@ -2398,8 +2453,9 @@ test("browser submit validates and snapshots polling controls before sending sig
   }
   assert.equal(submissions, 0);
   const options = { intervalMs: 0, timeoutMs: 1000, maxAttempts: 2 };
-  client.waitForTransactionStatus = async (_hash, pollOptions) => {
+  client.waitForTransactionStatus = async (hash, pollOptions) => {
     assert.equal(pollOptions.maxAttempts, 2);
+    return { hash, scope: "global", resolved_from: "state", status: { kind: "Applied", block_height: 7 } };
   };
   const pending = client.submitTransactionAndWait(signed, options);
   options.maxAttempts = 0;

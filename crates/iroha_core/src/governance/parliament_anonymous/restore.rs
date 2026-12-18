@@ -260,18 +260,37 @@ impl AnonymousParliamentAttemptStateV1 {
             .values()
             .filter_map(|binding| binding.ballot().map(|ballot| &ballot.closure))
             .collect();
-        match &self.rejection {
+        let terminal = match &self.rejection {
             Some(
                 AnonymousAttemptRejectionV1::Ballot(closure)
                 | AnonymousAttemptRejectionV1::ConfirmationCapacityUnavailable(closure),
-            ) => closures.push(&**closure),
-            Some(AnonymousAttemptRejectionV1::PublicFinding(failure)) => checked.push(failure.at),
+            ) => {
+                closures.push(&**closure);
+                Some(closure.closure_anchor)
+            }
+            Some(AnonymousAttemptRejectionV1::PublicFinding(failure)) => {
+                checked.push(failure.at);
+                Some(failure.at)
+            }
             Some(AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion)) => {
                 checked.push(exhaustion.at);
+                Some(exhaustion.at)
             }
-            None => {}
-        }
+            None => None,
+        };
         checked.extend(closures.iter().map(|closure| closure.closure_anchor));
+        // Rejection lapses every later pass item, including the rest of that block.
+        // Signed registrations follow the pass. Automatic Confirmation is registered
+        // only by a successful Policy closure and cannot itself fail in that block.
+        if let Some(end) = terminal
+            && (checked.iter().any(|at| follows(*at, end))
+                || self
+                    .generations
+                    .iter()
+                    .any(|g| g.request_height >= end.height))
+        {
+            return Err(restore("anchors"));
+        }
         if checked
             .iter()
             .any(|anchor| self.check_anchor(*anchor).is_err())
@@ -1009,6 +1028,25 @@ impl AnonymousParliamentAttemptStateV1 {
                 AnonymousGenerationStatusV1::Drawn(_),
                 AnonymousNoRosterKindV1::EmptyRoster | AnonymousNoRosterKindV1::InsufficientRoster,
             ) => {
+                // An invitation failure rejects immediately, one body per item. The
+                // final redraw/space limit applies only after the last registration.
+                // Earlier failures may have been retried in that very block.
+                let last = self
+                    .generations
+                    .last()
+                    .ok_or_else(|| restore("generations"))?;
+                for entry in self.generations.iter().flat_map(|g| &g.elections) {
+                    let Some(closed) = entry.closed else { continue };
+                    if entry.id() == election.id() {
+                        continue;
+                    }
+                    let spent = entry.sequence
+                        >= self.policy.sortition_policy.max_sortition_retries
+                        || (closed.at.height > last.request_height && entry.sequence >= limit);
+                    if closed.at == exhaustion.at || (closed.no_roster.is_some() && spent) {
+                        return Err(restore("rejection"));
+                    }
+                }
                 election.closed.map(|closed| closed.at) == Some(exhaustion.at)
                     && exhausted_bodies.contains(&exhaustion.body)
             }

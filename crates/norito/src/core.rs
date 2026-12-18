@@ -91,10 +91,7 @@ pub use decode_attempt::{
 pub use decode_attempt::{classify_decode_attempt, decode_nested_attempt};
 mod byte_sequence;
 #[doc(hidden)]
-pub use byte_sequence::{
-    decode_byte_element_sequence_into, inspect_framed_byte_elements,
-    visit_binary_sequence_with_count,
-};
+pub use byte_sequence::{decode_byte_element_sequence_into, inspect_framed_byte_elements};
 mod sequence_length;
 pub use sequence_length::SequencePayloadLength;
 mod payload_ref;
@@ -1855,44 +1852,6 @@ pub fn payload_slice<T: ?Sized>(archived: &Archived<T>) -> Result<&[u8], Error> 
 pub fn payload_range<T: ?Sized>(archived: &Archived<T>, len: usize) -> Result<&[u8], Error> {
     DECODE.with(|tls| tls.payload_range(archived, len))
 }
-#[cfg(test)]
-#[inline]
-fn btreemap_entry_slices<'a>(
-    key_bytes: &'a [u8],
-    value_bytes: &'a [u8],
-    ks: usize,
-    ke: usize,
-    vs: usize,
-    ve: usize,
-    index: usize,
-) -> Result<(&'a [u8], &'a [u8]), Error> {
-    let Some(key_slice) = key_bytes.get(ks..ke) else {
-        #[cfg(debug_assertions)]
-        eprintln!(
-            "norito: BTreeMap slice_oob key i={index} ks={ks} ke={ke} len={}",
-            key_bytes.len()
-        );
-        return Err(Error::LengthMismatch);
-    };
-    let Some(value_slice) = value_bytes.get(vs..ve) else {
-        #[cfg(debug_assertions)]
-        eprintln!(
-            "norito: BTreeMap slice_oob val i={index} vs={vs} ve={ve} len={}",
-            value_bytes.len()
-        );
-        return Err(Error::LengthMismatch);
-    };
-    if crate::debug_trace_enabled() {
-        eprintln!(
-            "norito: BTreeMap entry[{index}] ks={ks} ke={ke} vs={vs} ve={ve} key_len={} val_len={}",
-            key_slice.len(),
-            value_slice.len()
-        );
-    }
-    record_slice_access(key_slice, key_slice.len());
-    record_slice_access(value_slice, value_slice.len());
-    Ok((key_slice, value_slice))
-}
 /// Allocate a raw buffer for `layout` without invoking the process-wide OOM handler.
 ///
 /// Returns a pair of `(ptr, needs_dealloc)` where `needs_dealloc` indicates whether
@@ -2156,82 +2115,135 @@ pub struct SequencePlan {
 pub fn plan_binary_sequence(bytes: &[u8], flags: u8) -> Result<SequencePlan, Error> {
     validate_layout_code(flags)?;
     require_context_layout(flags)?;
-    let (count, offset) = read_seq_len_slice(bytes)?;
-    plan_binary_sequence_with_count(bytes, flags, count, offset)
+    SequenceHeader::checked(bytes, flags, read_seq_len_slice(bytes)?, 1)?.plan()
 }
-/// Plan from the count and width admitted together on this exact slice.
-/// No field decoder runs between count admission and span construction.
-fn plan_binary_sequence_with_count(
+
+/// Visit every length-prefixed element span of a sequence with a known count.
+///
+/// Returns the total sequence payload length consumed from the front of `bytes`.
+/// The caller obtains `count` through the original sequence admission kernel and
+/// retains the advertised layout/decode context. This allocates no span or element graph.
+/// A containing field must still require complete consumption and decode each element
+/// with its canonical leaf kernel. This traversal authenticates no application value.
+///
+/// # Errors
+/// Preserves the original count, advertised layout, span, field and cumulative refusal.
+#[doc(hidden)]
+pub fn visit_binary_sequence_with_count(
     bytes: &[u8],
     flags: u8,
     count: usize,
-    offset: usize,
-) -> Result<SequencePlan, Error> {
-    validate_layout_code(flags)?;
-    check_sequence_prefix_extent(bytes, flags, count, offset)?;
-    let mut spans = try_decode_vec_with_capacity(count)?;
-    require_context_layout(flags)?;
-    let used = byte_sequence::visit_reserved_sequence(bytes, flags, count, offset, |span| {
-        spans.push(span);
-        Ok(())
-    })?;
-    note_payload_access(bytes, used);
-    Ok(SequencePlan { spans, used })
-}
-/// Recheck a caller-supplied count against the original input. Return the
-/// checked offset so the visitor can begin directly at the first prefix.
-fn validate_binary_sequence_reservation(
-    bytes: &[u8],
-    flags: u8,
-    count: usize,
+    visit: impl FnMut(SequenceSpan) -> Result<(), Error>,
 ) -> Result<usize, Error> {
-    let (declared_count, offset) = inspect_seq_len_slice_with_flags(bytes, flags)?;
-    if declared_count != count {
+    validate_layout_code(flags)?;
+    require_context_layout(flags)?;
+    let header = SequenceHeader::checked(bytes, flags, inspect_seq_len_slice(bytes)?, 1)?;
+    if header.count != count {
         return Err(Error::LengthMismatch);
     }
-    check_sequence_prefix_extent(bytes, flags, count, offset)?;
-    Ok(offset)
+    header.visit(visit)
 }
-fn check_sequence_prefix_extent(
-    bytes: &[u8],
+
+/// The declared count and the position immediately after it belong to this
+/// slice and layout. Only the minimum extent has been checked at this point.
+struct SequenceHeader<'a> {
+    bytes: &'a [u8],
     flags: u8,
     count: usize,
     offset: usize,
-) -> Result<(), Error> {
-    // Even an empty element needs a prefix. A dense raw byte instead
-    // occupies the same one-byte minimum as a dense length prefix.
-    let minimum = len_prefix_len_with_flags(0, flags);
-    let remaining = bytes
-        .len()
-        .checked_sub(offset)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    if count > remaining / minimum {
-        return Err(Error::LengthMismatch);
+}
+
+impl<'a> SequenceHeader<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::checked(
+            bytes,
+            effective_layout_flags(),
+            read_seq_len_slice(bytes)?,
+            1,
+        )
     }
-    Ok(())
+
+    /// Check the per-sequence ceiling. Collections charge cumulative work
+    /// after reserving their destination, while inspection never charges it.
+    fn inspect(bytes: &'a [u8], fields_per_entry: usize) -> Result<Self, Error> {
+        Self::checked(
+            bytes,
+            effective_layout_flags(),
+            inspect_seq_len_slice(bytes)?,
+            fields_per_entry,
+        )
+    }
+
+    fn checked(
+        bytes: &'a [u8],
+        flags: u8,
+        (count, offset): (usize, usize),
+        fields_per_entry: usize,
+    ) -> Result<Self, Error> {
+        validate_layout_code(flags)?;
+        // Each empty field still needs a prefix. A dense raw byte has the
+        // same one-byte minimum. Maps need both a key and a value prefix.
+        let minimum = fields_per_entry * len_prefix_len_with_flags(0, flags);
+        if count > (bytes.len() - offset) / minimum {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(Self {
+            bytes,
+            flags,
+            count,
+            offset,
+        })
+    }
+
+    fn charge_count(&self) -> Result<(), Error> {
+        enforce_decode_sequence_length(self.count as u64)
+    }
+
+    /// Dense byte sequences have exactly one body byte per admitted element.
+    /// The minimum extent check already proved that this range fits.
+    fn raw_bytes(&self) -> (&'a [u8], usize) {
+        let end = self.offset + self.count;
+        (&self.bytes[self.offset..end], end)
+    }
+
+    fn plan(&self) -> Result<SequencePlan, Error> {
+        let mut spans = try_decode_vec_with_capacity(self.count)?;
+        let used = self.visit(|span| {
+            spans.push(span);
+            Ok(())
+        })?;
+        note_payload_access(self.bytes, used);
+        Ok(SequencePlan { spans, used })
+    }
+
+    /// Walk each field in wire order, preserving its length and allocation checks.
+    fn visit(
+        &self,
+        mut visit: impl FnMut(SequenceSpan) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        require_context_layout(self.flags)?;
+        let mut offset = self.offset;
+        for _ in 0..self.count {
+            let (len, width) = read_len_from_slice_with_flags(&self.bytes[offset..], self.flags)?;
+            let start = offset + width;
+            let end = start.checked_add(len).ok_or(Error::LengthMismatch)?;
+            if end > self.bytes.len() {
+                return Err(Error::LengthMismatch);
+            }
+            visit(SequenceSpan { start, end })?;
+            offset = end;
+        }
+        Ok(offset)
+    }
 }
 
-/// Check the count and minimum extent once before reserving the destination.
-/// The subsequent decode charges the cumulative element and allocation budgets.
-fn inspect_collection_count(bytes: &[u8]) -> Result<usize, Error> {
-    let (count, offset) = inspect_seq_len_slice(bytes)?;
-    check_sequence_prefix_extent(bytes, effective_layout_flags(), count, offset)?;
-    Ok(count)
-}
-
-fn inspect_map_count(bytes: &[u8]) -> Result<usize, Error> {
-    let (count, offset) = inspect_seq_len_slice(bytes)?;
-    let fields = count.checked_mul(2).ok_or_else(|| Error::LengthMismatch)?;
-    check_sequence_prefix_extent(bytes, effective_layout_flags(), fields, offset)?;
-    Ok(count)
-}
 /// Check the complete minimum map framing before a caller allocates entry backing.
 ///
 /// # Errors
 /// Rejects a mismatched count, arithmetic overflow or truncated entry prefixes.
 #[doc(hidden)]
 pub fn validate_current_map_reservation(bytes: &[u8], count: usize) -> Result<(), Error> {
-    if inspect_map_count(bytes)? != count {
+    if SequenceHeader::inspect(bytes, 2)?.count != count {
         return Err(Error::LengthMismatch);
     }
     Ok(())
@@ -3005,7 +3017,9 @@ pub fn read_len_dyn_slice(bytes: &[u8]) -> Result<(usize, usize), Error> {
 /// Read a sequence count (dense varint or minor-0 little-endian `u64`).
 /// Returns (value, bytes consumed).
 pub fn read_seq_len_slice(bytes: &[u8]) -> Result<(usize, usize), Error> {
-    read_seq_len_slice_impl(bytes, true)
+    let (count, width) = read_raw_seq_len_slice(bytes)?;
+    enforce_decode_sequence_length(count)?;
+    Ok((len_u64_to_usize(count)?, width))
 }
 /// Inspect a sequence count without charging cumulative elements or an allocation.
 ///
@@ -3013,7 +3027,9 @@ pub fn read_seq_len_slice(bytes: &[u8]) -> Result<(usize, usize), Error> {
 /// byte sequence. The per-sequence element limit is still enforced.
 #[doc(hidden)]
 pub fn inspect_seq_len_slice(bytes: &[u8]) -> Result<(usize, usize), Error> {
-    read_seq_len_slice_impl(bytes, false)
+    let (count, width) = read_raw_seq_len_slice(bytes)?;
+    check_decode_sequence_length(count)?;
+    Ok((len_u64_to_usize(count)?, width))
 }
 /// Inspect only the advertised sequence count for a caller-bounded shape plan.
 ///
@@ -3036,38 +3052,12 @@ pub fn inspect_raw_seq_len_slice(bytes: &[u8]) -> Result<(usize, usize), Error> 
 /// Read one sequence count: a fixed little-endian `u64` in minor-0 layouts, a
 /// canonical varint in the dense layout. Returns the count and its width.
 fn read_raw_seq_len_slice(bytes: &[u8]) -> Result<(u64, usize), Error> {
-    read_raw_seq_len_slice_with_flags(bytes, effective_layout_flags())
-}
-/// [`read_raw_seq_len_slice`] under an explicit layout code.
-fn read_raw_seq_len_slice_with_flags(bytes: &[u8], flags: u8) -> Result<(u64, usize), Error> {
-    DECODE.with(|tls| tls.read_prefix(bytes, is_dense_layout_code(flags)))
+    DECODE.with(|tls| {
+        let flags = tls.effective_flags().unwrap_or_else(default_encode_flags);
+        tls.read_prefix(bytes, is_dense_layout_code(flags))
+    })
 }
 
-fn read_seq_len_slice_impl(bytes: &[u8], account: bool) -> Result<(usize, usize), Error> {
-    read_seq_len_slice_impl_with_flags(bytes, effective_layout_flags(), account)
-}
-/// Inspect a sequence count under an explicit layout code, like
-/// [`inspect_seq_len_slice`], for callers that already hold the layout.
-pub(crate) fn inspect_seq_len_slice_with_flags(
-    bytes: &[u8],
-    flags: u8,
-) -> Result<(usize, usize), Error> {
-    read_seq_len_slice_impl_with_flags(bytes, flags, false)
-}
-fn read_seq_len_slice_impl_with_flags(
-    bytes: &[u8],
-    flags: u8,
-    account: bool,
-) -> Result<(usize, usize), Error> {
-    let (raw_len, used) = read_raw_seq_len_slice_with_flags(bytes, flags)?;
-    if account {
-        enforce_decode_sequence_length(raw_len)?;
-    } else {
-        check_decode_sequence_length(raw_len)?;
-    }
-    let len = len_u64_to_usize(raw_len)?;
-    Ok((len, used))
-}
 #[inline]
 fn encode_varint(mut value: u64, out: &mut [u8; MAX_VARINT_BYTES]) -> usize {
     let mut i = 0;
@@ -3189,16 +3179,22 @@ where
 fn trace_sequence_decode(type_name: &'static str, len: usize) {
     eprintln!("Vec::<{type_name}>::decode len={len}");
 }
-fn decode_framed_sequence<T>(bytes: &[u8]) -> Result<(Vec<T>, usize), Error>
+fn decode_framed_sequence<T>(bytes: &[u8], byte_elements: bool) -> Result<(Vec<T>, usize), Error>
 where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
 {
-    let (len, offset) = read_seq_len_slice(bytes)?;
+    let prefix = read_seq_len_slice(bytes)?;
     if crate::debug_trace_enabled() {
-        trace_sequence_decode(core::any::type_name::<T>(), len);
+        trace_sequence_decode(core::any::type_name::<T>(), prefix.0);
+    }
+    let header = SequenceHeader::checked(bytes, effective_layout_flags(), prefix, 1)?;
+    if byte_elements
+        && let Some(decoded) = byte_sequence::decode_byte_element_sequence::<T>(&header)?
+    {
+        return Ok(decoded);
     }
     // Validate all spans before charging for the destination.
-    let plan = plan_binary_sequence_with_count(bytes, effective_layout_flags(), len, offset)?;
+    let plan = header.plan()?;
     let mut out = try_decode_vec_with_capacity(plan.spans.len())?;
     let used = visit_sequence_plan(bytes, &plan, |value| {
         out.push(value);
@@ -3218,12 +3214,12 @@ pub fn decode_element_sequence_from_slice_serial<'a, T>(
 where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
 {
-    if <T as DeserializePayload<'a>>::__norito_from_byte_elements(Vec::new()).is_ok()
-        && let Some(decoded) = byte_sequence::decode_byte_element_sequence::<T>(bytes)?
-    {
-        return Ok(decoded);
+    let byte_elements =
+        <T as DeserializePayload<'a>>::__norito_from_byte_elements(Vec::new()).is_ok();
+    if byte_elements && dense_layout_active() {
+        return byte_sequence::decode_raw_byte_sequence(bytes);
     }
-    decode_framed_sequence(bytes)
+    decode_framed_sequence(bytes, byte_elements)
 }
 
 /// Decode an element-framed `[u8; N]` value: canonical framing in one pass, otherwise the
@@ -3284,7 +3280,7 @@ where
     if T::__norito_byte_elements(&[]).is_some() {
         return byte_sequence::decode_raw_byte_sequence::<T>(bytes);
     }
-    decode_framed_sequence(bytes)
+    decode_framed_sequence(bytes, false)
 }
 impl<'a, T> DecodeFromSlice<'a> for Vec<T>
 where
@@ -3294,17 +3290,19 @@ where
         decode_vec_from_slice_serial::<T>(bytes)
     }
 }
-fn decode_sequence_elements<'a, T, F>(bytes: &'a [u8], on_value: F) -> Result<usize, Error>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload,
-    F: FnMut(T) -> Result<(), Error>,
-{
-    let (len, offset) = read_seq_len_slice(bytes)?;
-    if byte_sequence::is_dense_byte_sequence::<T>() {
-        return byte_sequence::visit_raw_bytes(bytes, offset, len, on_value);
+impl SequenceHeader<'_> {
+    fn decode_elements<T>(
+        &self,
+        on_value: impl FnMut(T) -> Result<(), Error>,
+    ) -> Result<usize, Error>
+    where
+        T: for<'de> DeserializePayload<'de> + SerializePayload,
+    {
+        if byte_sequence::is_dense_byte_sequence::<T>() {
+            return byte_sequence::visit_raw_bytes(self, on_value);
+        }
+        visit_sequence_plan(self.bytes, &self.plan()?, on_value)
     }
-    let plan = plan_binary_sequence_with_count(bytes, effective_layout_flags(), len, offset)?;
-    visit_sequence_plan(bytes, &plan, on_value)
 }
 impl<'a> DecodeFromSlice<'a> for &'a [u8] {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
@@ -3407,20 +3405,34 @@ where
 #[doc(hidden)]
 pub fn decode_map_entries<'a, K, V, F>(
     bytes: &'a [u8],
-    mut on_entry: F,
+    on_entry: F,
 ) -> Result<(usize, usize), Error>
 where
     K: for<'de> DeserializePayload<'de> + SerializePayload,
     V: for<'de> DeserializePayload<'de> + SerializePayload,
     F: FnMut(K, V) -> Result<(), Error>,
 {
-    let (len, mut offset) = read_seq_len_slice(bytes)?;
-    for _ in 0..len {
+    let (count, offset) = read_seq_len_slice(bytes)?;
+    let used = visit_map_entries(bytes, count, offset, on_entry)?;
+    Ok((count, used))
+}
+
+fn visit_map_entries<K, V>(
+    bytes: &[u8],
+    count: usize,
+    mut offset: usize,
+    mut on_entry: impl FnMut(K, V) -> Result<(), Error>,
+) -> Result<usize, Error>
+where
+    K: for<'de> DeserializePayload<'de> + SerializePayload,
+    V: for<'de> DeserializePayload<'de> + SerializePayload,
+{
+    for _ in 0..count {
         let key = decode_map_field(bytes, &mut offset)?;
         let value = decode_map_field(bytes, &mut offset)?;
         on_entry(key, value)?;
     }
-    Ok((len, offset))
+    Ok(offset)
 }
 impl<'a, K, V> DecodeFromSlice<'a> for BTreeMap<K, V>
 where
@@ -5665,18 +5677,17 @@ where
     }
     fn try_deserialize(archived: &'a Archived<BinaryHeap<T>>) -> Result<Self, Error> {
         let payload = payload_slice(archived)?;
-        let (len, hdr) = read_seq_len_slice(payload)?;
-        check_sequence_prefix_extent(payload, effective_layout_flags(), len, hdr)?;
-        let mut out = Self::reserve_output(len)?;
+        let header = SequenceHeader::read(payload)?;
+        let mut out = Self::reserve_output(header.count)?;
         if byte_sequence::is_dense_byte_sequence::<T>() {
-            byte_sequence::visit_raw_bytes(payload, hdr, len, |value| {
+            byte_sequence::visit_raw_bytes(&header, |value| {
                 out.push(value);
                 Ok(())
             })?;
             return Ok(out);
         }
-        let mut offset = hdr;
-        for _ in 0..len {
+        let mut offset = header.offset;
+        for _ in 0..header.count {
             let (field, end) = take_charged_field(payload, offset)?;
             let _depth = DecodeDepthGuard::enter()?;
             // Each element is borrowed in place under its own exact context.

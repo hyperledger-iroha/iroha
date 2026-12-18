@@ -228,6 +228,65 @@ fn retain_settlement_at(proved: &mut Option<Hash>, context: Hash) -> bool {
     proved.is_some()
 }
 
+/// Check the original approval deadline after synchronous verification, receipt
+/// construction and custody writes, even when a ready future wins `timeout_at`.
+pub(crate) fn require_timely_approval(
+    deadline: tokio::time::Instant,
+    last_acquisition: Option<eyre::Report>,
+    context: &'static str,
+) -> Result<()> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(proofs::approval_deadline_error(
+            last_acquisition,
+            context.into(),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn late_settlement_receipt_preserves_the_last_typed_approval_refusal() -> Result<()> {
+    use iroha_torii_shared::amx_approval_read::{
+        AmxApprovalReadFailureV1, AmxApprovalReadReasonV1,
+    };
+
+    let refusal = AmxApprovalReadFailureV1 {
+        approval_hash: Hash::new(b"original approval"),
+        relay_header_hash: Hash::new(b"original relay"),
+        requested_height: 3,
+        reason: AmxApprovalReadReasonV1::Capacity,
+        observed_height: None,
+        retry_after_ms: Some(250),
+    };
+    let context = "independent settlement evidence deadline";
+    require_timely_approval(
+        tokio::time::Instant::now() + Duration::from_secs(240),
+        Some(refusal.into()),
+        context,
+    )?;
+    let late = require_timely_approval(tokio::time::Instant::now(), Some(refusal.into()), context)
+        .unwrap_err();
+    assert_eq!(late.to_string(), context);
+    assert_eq!(
+        late.downcast_ref::<AmxApprovalReadFailureV1>(),
+        Some(&refusal)
+    );
+    Ok(())
+}
+
+#[test]
+fn first_escrow_balance_must_finish_within_its_observation_deadline() -> Result<()> {
+    let context = "escrow acquisition deadline";
+    require_timely_approval(
+        tokio::time::Instant::now() + Duration::from_secs(90),
+        None,
+        context,
+    )?;
+    let late = require_timely_approval(tokio::time::Instant::now(), None, context).unwrap_err();
+    assert_eq!(late.to_string(), context);
+    Ok(())
+}
+
 #[test]
 fn settlement_proof_is_reusable_only_for_the_same_authenticated_bank_cut() {
     let first = Hash::new(b"bank A settlement");
@@ -638,7 +697,7 @@ impl Exchange {
                         .enumerate()
                         .all(|(bank, context)| !required_banks[bank] || context.is_some())
                     {
-                        return Ok(ExchangeReceipt {
+                        let receipt = ExchangeReceipt {
                             preparations: std::array::from_fn(|bank| observers[bank].preparation),
                             deliveries: std::array::from_fn(|bank| observers[bank].delivery),
                             decisions: std::array::from_fn(|bank| {
@@ -646,7 +705,13 @@ impl Exchange {
                             }),
                             results: std::array::from_fn(|bank| observers[bank].delivery_result),
                             fees: std::array::from_fn(|bank| observers[bank].delivery_fee.clone()),
-                        });
+                        };
+                        require_timely_approval(
+                            deadline,
+                            last_acquisition.take(),
+                            "independent settlement evidence deadline",
+                        )?;
+                        return Ok(receipt);
                     }
                     tokio::time::sleep_until(
                         tokio::time::Instant::now()
@@ -690,7 +755,11 @@ impl Exchange {
                                 [PRINCIPAL - LEG_AMOUNTS[0], 0, LEG_AMOUNTS[0]],
                                 &[[PRINCIPAL, 0, 0]],
                             )? {
-                                return Ok(());
+                                return require_timely_approval(
+                                    deadline,
+                                    last_acquisition.take(),
+                                    "escrow acquisition deadline",
+                                );
                             }
                             unavailable = "authenticated pre-Prepare principal cut".into();
                         }

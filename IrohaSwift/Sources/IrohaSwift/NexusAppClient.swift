@@ -293,6 +293,7 @@ public protocol NexusTransactionCodec: Sendable {
 public protocol NexusToriiSubmitting: AnyObject, Sendable {
     /// Return nil for a successful minimal acknowledgement. An ordinary receipt
     /// must bind both the entrypoint and signed transaction to the local hash.
+    /// Cancellation after dispatch leaves the outcome unknown until reconciled.
     func submitNexusTransaction(_ envelope: SignedTransactionEnvelope) async throws -> ToriiSubmitTransactionResponse?
     /// Cooperate with task cancellation so the caller can stop an in-flight read at the deadline.
     func waitForNexusTransactionStatus(hashHex: String,
@@ -300,25 +301,30 @@ public protocol NexusToriiSubmitting: AnyObject, Sendable {
 }
 
 private extension NexusToriiSubmitting {
-    func waitForStatusUntilDeadline(hashHex: String,
-                                    options: PipelineStatusPollOptions,
-                                    deadline: DispatchTime) async throws -> String? {
+    func waitForResponse<Value: Sendable>(
+        deadline: DispatchTime = .distantFuture,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value? {
+        try Task.checkCancellation()
         // Joining a task group would block the caller if a custom transport ignored cancellation.
         // The first result closes the stream, so a late response cannot publish a receipt.
-        let (results, continuation) = AsyncThrowingStream<String, Error>.makeStream()
+        let (results, continuation) = AsyncThrowingStream<Value, Error>.makeStream()
+        // Do not start a POST before the caller's cancellation handler is installed.
+        let (start, permit) = AsyncStream<Void>.makeStream()
         let waiter = Task {
             do {
+                var pending = start.makeAsyncIterator()
+                guard await pending.next() != nil else { return }
                 try Task.checkCancellation()
-                let status = try await self.waitForNexusTransactionStatus(hashHex: hashHex, options: options)
+                let response = try await operation()
                 try Task.checkCancellation()
-                continuation.yield(status)
+                continuation.yield(response)
                 continuation.finish()
             } catch {
                 continuation.finish(throwing: error)
             }
         }
-        let timer = Task {
-            guard deadline != .distantFuture else { return }
+        let timer = deadline == .distantFuture ? nil : Task {
             let now = DispatchTime.now().uptimeNanoseconds
             if now < deadline.uptimeNanoseconds {
                 do {
@@ -331,10 +337,20 @@ private extension NexusToriiSubmitting {
         }
         defer {
             waiter.cancel()
-            timer.cancel()
+            timer?.cancel()
+            permit.finish()
         }
-        var iterator = results.makeAsyncIterator()
-        return try await iterator.next()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            permit.yield()
+            var iterator = results.makeAsyncIterator()
+            return try await iterator.next()
+        } onCancel: {
+            // The worker is unstructured. Cancel it synchronously, even if
+            // this caller has not resumed from the response stream yet.
+            waiter.cancel()
+            timer?.cancel()
+        }
     }
 }
 
@@ -644,7 +660,12 @@ public final class NexusAppClient {
         let hash = envelope.hashHex
         let submission: ToriiSubmitTransactionResponse?
         do {
-            submission = try await toriiSubmitter.submitNexusTransaction(envelope)
+            // A nil receipt is a valid acknowledgement. A stream that ended
+            // without yielding even that acknowledgement means cancellation.
+            guard let acknowledgement = try await toriiSubmitter.waitForResponse(operation: {
+                try await toriiSubmitter.submitNexusTransaction(envelope)
+            }) else { throw CancellationError() }
+            submission = acknowledgement
         } catch {
             throw NexusAppError(code: "submit_failed",
                                 message: "Torii submission outcome is unknown: \(error.localizedDescription)",
@@ -667,11 +688,11 @@ public final class NexusAppClient {
             let deadline = timeout > 0 ? DispatchTime.now() + timeout : .distantFuture
             let observedStatus: String?
             do {
-                observedStatus = try await toriiSubmitter.waitForStatusUntilDeadline(
-                    hashHex: hash,
-                    options: options.pipelineStatusPollOptions,
-                    deadline: deadline
-                )
+                observedStatus = try await toriiSubmitter.waitForResponse(deadline: deadline) {
+                    try await toriiSubmitter.waitForNexusTransactionStatus(
+                        hashHex: hash, options: options.pipelineStatusPollOptions
+                    )
+                }
             } catch {
                 if Task.isCancelled || error is CancellationError { throw cancelled }
                 throw NexusAppError(code: "status_wait_failed",

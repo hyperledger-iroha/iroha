@@ -166,7 +166,7 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
     /// no edits or rollback owners, but still counts as one applied child.
     #[inline(always)]
     pub fn apply(self) {
-        if let journal @ Some(_) = self.journal {
+        if let Some(journal) = self.journal {
             return Self::apply_initialized(journal);
         }
         let parent = self.parent.expect("original deferred map parent");
@@ -174,11 +174,13 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
         advance_unopened(&mut parent.failed, &mut parent.applied_transactions);
     }
 
-    // Pass the consumed slot as one nullable pointer. Moving the transaction
-    // out of the box here keeps its stack space out of the wide World caller.
     #[inline(never)]
-    fn apply_initialized(journal: Option<Box<Transaction<'_, K, V>>>) {
-        journal.expect("initialized map journal").apply();
+    #[expect(
+        clippy::boxed_local,
+        reason = "move the journal out of its box here to keep it off the inlined World caller's stack"
+    )]
+    fn apply_initialized(journal: Box<Transaction<'_, K, V>>) {
+        journal.apply();
     }
 }
 

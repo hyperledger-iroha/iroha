@@ -456,7 +456,8 @@ internal fun submitNexusTransaction(
     val submission = clientOperation(
         transactionHashHex, "submit_failed", "failed to submit signed transfer to Torii",
     ) {
-        val response = checkNotNull(submit().join()) { "Torii returned no submission response" }
+        checkNexusInterruption()
+        val response = checkNotNull(awaitNexusResult(submit())) { "Torii returned no submission response" }
         check(response.statusCode == 202 && response.rejectCode == null) {
             "Torii did not acknowledge admission (HTTP ${response.statusCode})"
         }
@@ -478,6 +479,8 @@ internal fun submitNexusTransaction(
         ?.let(TimeUnit.MILLISECONDS::toNanos)
     val started = System.nanoTime()
     fun remainingNanos(): Long? {
+        // A completed future can return immediately despite a pending interrupt.
+        checkNexusInterruption()
         if (timeout == null) return null
         val remaining = timeout - (System.nanoTime() - started)
         if (remaining <= 0) throw TimeoutException("transaction status deadline elapsed")
@@ -487,18 +490,7 @@ internal fun submitNexusTransaction(
         transactionHashHex, "status_wait_failed", "failed while waiting for Torii pipeline status",
     ) {
         remainingNanos()
-        val pending = waitForStatus()
-        val observation = try {
-            val remaining = remainingNanos()
-            if (remaining == null) pending.get() else pending.get(remaining, TimeUnit.NANOSECONDS)
-        } catch (error: TimeoutException) {
-            pending.cancel(false)
-            throw error
-        } catch (error: InterruptedException) {
-            pending.cancel(false)
-            Thread.currentThread().interrupt()
-            throw error
-        }
+        val observation = awaitNexusResult(waitForStatus(), ::remainingNanos)
         remainingNanos()
         val snapshot = try {
             TransactionFinality.appliedSnapshot(observation, transactionHashHex)
@@ -517,10 +509,35 @@ internal fun submitNexusTransaction(
     return submission to finalStatus
 }
 
+private fun checkNexusInterruption() {
+    if (Thread.currentThread().isInterrupted) throw InterruptedException("Nexus transaction interrupted")
+}
+
+/** Stop this wait only. Cancelling a future cannot undo a dispatched transaction. */
+private fun <T> awaitNexusResult(
+    pending: CompletableFuture<T>,
+    remainingNanos: () -> Long? = { null },
+): T {
+    try {
+        val remaining = remainingNanos()
+        return if (remaining == null) pending.get() else pending.get(remaining, TimeUnit.NANOSECONDS)
+    } catch (failure: Exception) {
+        if (failure is InterruptedException || failure is TimeoutException) {
+            try {
+                pending.cancel(false)
+            } catch (cleanup: Exception) {
+                if (cleanup !== failure) failure.addSuppressed(cleanup)
+            }
+        }
+        throw failure
+    }
+}
+
 private fun <T> clientOperation(hash: String, code: String, message: String, block: () -> T): T {
     try {
         return block()
     } catch (ex: Exception) {
+        if (ex is InterruptedException) Thread.currentThread().interrupt()
         if (ex is NexusAppError && ex.transactionHashHex == hash) throw ex
         val cause = if (ex is CompletionException || ex is ExecutionException) ex.cause ?: ex else ex
         throw NexusAppError(code, "$message: ${cause.message ?: cause.javaClass.simpleName}", cause, hash)

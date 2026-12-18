@@ -3456,7 +3456,7 @@ pub mod isi {
                     InstructionExecutionError::InvariantViolation(error.to_string().into())
                 })?;
             if !cfg!(all(test, sumeragi_core_mutation = "HC284")) {
-                super::sccp::governance::require_parliament_attempt(&*state_transaction.world)?;
+                super::sccp::governance::require_parliament_attempt(state_transaction)?;
             }
             super::sccp::governance::preflight_attempt(state_transaction, &self.proposal)?;
             record_sccp_route_governance_proposal(self.proposal, authority, state_transaction)
@@ -8691,27 +8691,11 @@ pub mod isi {
                         format!("certified SCCP Parliament certificate is invalid: {error}").into(),
                     )
                 })?;
-                let certificate_id =
-                    *iroha_data_model::governance::types::GovernanceCertificateId::derive_v1(
-                        certificate,
-                    )
-                    .as_bytes();
-                // TODO: obtain the source-bound casting-open anchor from the qualified
-                // Parliament ballot. The current certificate/attempt records do not carry
-                // its shared-pass position; certification or enactment times cannot replace s0.
-                let s0 =
-                    None::<iroha_data_model::governance::GovernanceAnchorV1>.ok_or_else(|| {
-                        InstructionExecutionError::InvariantViolation(
-                            "SCCP Policy Jury casting-open source is unavailable".into(),
-                        )
-                    })?;
-                crate::smartcontracts::isi::sccp::governance::enact(
-                    state_transaction,
-                    certificate_id,
-                    certificate.effect_preimage_hash,
-                    s0,
-                    &payload.proposal,
-                )
+                // A timed-OVN certificate lacks the authenticated Policy Jury opening.
+                // The anonymous G3 owner alone can deliver a Parliament SCCP effect.
+                Err(InstructionExecutionError::InvariantViolation(
+                    "SCCP Policy Jury casting-open source is unavailable".into(),
+                ))
             }
             ProposalKind::SorafsProviderGovernance(payload) => {
                 if super::sorafs::apply_governed_provider_owner_action(
@@ -9419,15 +9403,14 @@ pub mod isi {
             )
             .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
         }
-        if let Some(ProposalKind::SccpRouteGovernance(payload)) = host.baseline_kind() {
-            // A proposal retained across a restore or upgrade confers no ballot authority.
-            crate::smartcontracts::isi::sccp::governance::require_parliament_attempt(
-                &*state_transaction.world,
-            )?;
-            crate::smartcontracts::isi::sccp::governance::preflight_attempt(
-                state_transaction,
-                &payload.proposal,
-            )?;
+        if matches!(
+            host.baseline_kind(),
+            Some(ProposalKind::SccpRouteGovernance(_))
+        ) {
+            // Only the anonymous family owns the authenticated Policy Jury opening.
+            return Err(InstructionExecutionError::InvariantViolation(
+                "ParliamentBallotUnavailable".into(),
+            ));
         }
 
         let governance_attempt_id =
@@ -18108,19 +18091,22 @@ pub mod isi {
                     drift,
                 ) = change
                 {
-                    super::sccp::keepalive::clock_parameters(&*state_transaction.world)
-                        .and_then(|clock| {
-                            clock.validate(
-                                *drift,
-                                state_transaction
-                                    .world
-                                    .parameters
-                                    .get()
-                                    .sumeragi()
-                                    .block_cadence_ms
-                                    .get(),
-                            )
-                        })
+                    super::sccp::keepalive::checked_clock_parameters(&*state_transaction.world)
+                        .map_err(|error| {
+                            state_transaction
+                                .world
+                                .attempt_error_to_instruction_error(error)
+                        })?
+                        .validate(
+                            *drift,
+                            state_transaction
+                                .world
+                                .parameters
+                                .get()
+                                .sumeragi()
+                                .block_cadence_ms
+                                .get(),
+                        )
                         .map_err(invalid_smart_contract_parameter)?;
                 }
                 if !state_transaction._curr_block.is_genesis()
@@ -18190,14 +18176,16 @@ pub mod isi {
                 }
                 if custom.id() == GovernanceClockParametersV1::parameter_id() {
                     let current = state_transaction.world.parameters.get().sumeragi();
-                    GovernanceClockParametersV1::from_custom_parameter(custom)
-                        .and_then(|clock| {
-                            clock.validate(
-                                current.max_clock_drift_ms(),
-                                current.block_cadence_ms.get(),
-                            )
-                        })
-                        .map_err(invalid_smart_contract_parameter)?;
+                    crate::runtime::change_set::anonymous::policy::<GovernanceClockParametersV1>(
+                        custom, 256,
+                    )
+                    .map_err(|error| {
+                        state_transaction
+                            .world
+                            .attempt_error_to_instruction_error(error)
+                    })?
+                    .validate(current.max_clock_drift_ms(), current.block_cadence_ms.get())
+                    .map_err(invalid_smart_contract_parameter)?;
                 }
                 // A root commits only runtime policies its lifecycle can read (§6, §7.1): the
                 // change-set notice, the change-set provenance and the emergency panel.

@@ -499,7 +499,8 @@ pub struct SccpGovernanceProposalStatusV1 {
     pub admissible: bool,
     /// The newest Parliament attempt, if any.
     #[norito(required)]
-    pub latest_attempt: Option<iroha_data_model::governance::types::GovernanceAttemptV1>,
+    pub latest_attempt:
+        Option<iroha_data_model::governance::anonymous_ballot::AnonymousGovernanceAttemptV1>,
 }
 
 /// The light-client profile one source chain runs under for the next Taira block (§4.13.2, §6).

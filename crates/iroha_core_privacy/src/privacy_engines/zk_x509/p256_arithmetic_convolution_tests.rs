@@ -30,6 +30,31 @@ fn extension<const N: usize>(seed: u64) -> [E; N] {
 }
 
 #[test]
+fn copied_operands_follow_range_slots_even_when_low_slots_differ() {
+    let current = words(7);
+    let next = words(8);
+    let aux = words(9);
+    let next_aux = words(10);
+    for limb in 0..LIMBS {
+        let mut fixed = words(11);
+        fixed[STARK_RANGE_SLOT_START..STARK_RANGE_SLOT_START + LIMBS].fill(F::ZERO);
+        fixed[STARK_RANGE_SLOT_START + limb] = F(17);
+        fixed[STARK_LOW_SLOT_START..STARK_LOW_SLOT_START + LIMBS].fill(F::ONE);
+        let (residues, operands) =
+            arithmetic_residues_and_operands_v1(&current, &next, &aux, &next_aux, &fixed).unwrap();
+        assert_eq!(
+            operands,
+            [A_START, B_START, C_START].map(|start| current[start + limb].mul(F(17)))
+        );
+        assert_eq!(
+            residues,
+            arithmetic_residues_original_for_test_v1(&current, &next, &aux, &next_aux, &fixed)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
 fn arithmetic_convolution_complete_native_and_fp4_residues_match_original() {
     for seed in 0..64 {
         let current = words(seed * 5);

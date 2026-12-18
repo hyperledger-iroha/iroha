@@ -479,6 +479,7 @@ const STATUS_WAIT_OPTION_FIELDS = Object.freeze([
   "signal",
 ]);
 const STATUS_READ_OPTION_FIELDS = new Set(["scope", "signal"]);
+const SIGNATURE_OPTION_FIELDS = new Set(["signal"]);
 const CONNECT_OPTION_FIELDS = new Set([
   "sid",
   "networkId",
@@ -1596,22 +1597,20 @@ function classifyPipelineStatus(payload, expectedHash, context) {
   if (!PIPELINE_STATUS_SOURCES.has(resolvedFrom)) {
     throw new TypeError(`${context}.resolved_from is unsupported`);
   }
-  if (kind === "Applied" && (resolvedFrom === "state" || payload.status.block_height !== undefined)) {
+  if (payload.status.block_height !== undefined || (kind === "Applied" && resolvedFrom === "state")) {
     if (
       !Number.isSafeInteger(payload.status.block_height) ||
       payload.status.block_height <= 0
     ) {
       throw new TypeError(
-        `${context} Applied status must have a positive block height`,
+        `${context} ${kind} status must have a positive block height`,
       );
     }
   }
   return { kind, resolvedFrom };
 }
 
-function requireAuthoritativeAppliedStatus(payload, expectedHash, context) {
-  // Delegated waiters can reuse their response objects after returning.
-  const snapshot = structuredClone(payload);
+function requireAuthoritativeAppliedStatus(snapshot, expectedHash, context) {
   const { kind, resolvedFrom } = classifyPipelineStatus(
     snapshot,
     expectedHash,
@@ -1627,8 +1626,8 @@ function requireAuthoritativeAppliedStatus(payload, expectedHash, context) {
 }
 
 function awaitStatusWithGuards(value, statusOptions, startedAt) {
-  const { signal, timeoutMs } = statusOptions;
-  if (signal === null && timeoutMs === null) return Promise.resolve(value);
+  const { signal, timeoutMs, snapshot, discard, preferReady } = statusOptions;
+  if (!snapshot && signal === null && timeoutMs === null) return Promise.resolve(value);
   return new Promise((resolve, reject) => {
     let settled = false;
     let timeout = null;
@@ -1637,7 +1636,7 @@ function awaitStatusWithGuards(value, statusOptions, startedAt) {
       if (timeout !== null) clearTimeout(timeout);
       if (signal !== null) {
         try {
-          removeAbortSignalListener(signal, onAbort);
+          removeAbortSignalListener(signal, listener);
         } catch {
           // Listener cleanup is best-effort after the wait has settled.
         }
@@ -1657,22 +1656,38 @@ function awaitStatusWithGuards(value, statusOptions, startedAt) {
         finish(reject, error);
       }
     };
+    const listener = preferReady ? () => queueMicrotask(onAbort) : onAbort;
     const expire = () => finish(reject, BrowserTransactionStatusTimeoutError.elapsed(timeoutMs));
     // Observe the underlying promise before any synchronous abort path can
     // settle this guard. A late rejection must never become unhandled merely
     // because cancellation won the race.
     Promise.resolve(value).then(
       (result) => {
-        // A fulfilled promise can run before an overdue timer.
+        if (settled) {
+          discard?.(result);
+          return;
+        }
+        // Snapshot in the first reaction, before a transport can recycle the
+        // record. Keep validation errors distinct from transport failures.
         if (deadline !== null && performance.now() >= deadline) expire();
-        else finish(resolve, result);
+        else if (!snapshot) finish(resolve, result);
+        else {
+          try {
+            finish(resolve, { original: result, value: snapshot(result) });
+          } catch (error) {
+            finish(resolve, { original: result, error });
+          }
+        }
       },
       (error) => finish(reject, error),
     );
     if (signal !== null) {
       try {
-        addAbortSignalListener(signal, onAbort);
-        throwIfAbortSignalAborted(signal);
+        // An already returned acknowledgement still counts if the submitter
+        // cancelled synchronously. A pending dispatch remains uncertain.
+        addAbortSignalListener(signal, listener);
+        if (preferReady && abortSignalState(signal).aborted) listener();
+        else throwIfAbortSignalAborted(signal);
       } catch (error) {
         finish(reject, error);
         return;
@@ -1745,7 +1760,7 @@ class BrowserToriiPipelineClient {
           // Fetch listeners must not suppress the response deadline.
           signal: followAbortSignal(signal),
         }),
-        { signal, timeoutMs: null },
+        { signal, timeoutMs: null, discard: (late) => { void cancelResponseBody(late, signal); } },
       );
       if (!response || !Number.isInteger(response.status)) {
         throw new Error("Torii fetch returned an invalid response");
@@ -1775,7 +1790,7 @@ class BrowserToriiPipelineClient {
     }
   }
 
-  async submitTransaction(payload) {
+  async submitTransaction(payload, { signal } = {}) {
     const signedTransaction = toBuffer(payload, "signed transaction", {
       maxBytes: MAX_SIGNED_TRANSACTION_BYTES,
     });
@@ -1792,6 +1807,7 @@ class BrowserToriiPipelineClient {
         },
         body: Buffer.from(signedTransaction),
       },
+      signal,
     );
     try {
       const { response, signal } = request;
@@ -2460,7 +2476,12 @@ export class NexusAppClient {
     };
   }
 
-  async requestSignature(session, signable) {
+  async requestSignature(session, signable, options = {}) {
+    const { signal = null } = snapshotDataFields(
+      options, SIGNATURE_OPTION_FIELDS, "signature options", "invalid_signature_options",
+    );
+    const guard = { signal: followAbortSignal(signal), timeoutMs: null };
+    throwIfStatusWaitAborted(guard, true);
     const chainDiscriminant = this.requireAccountChainDiscriminant();
     const normalizedSession = normalizeConnectSession(session);
     const configuredAuthority = normalizeAliasFamily(
@@ -2544,20 +2565,23 @@ export class NexusAppClient {
     try {
       const connect = this.connect;
       const requestSignature = connect?.requestSignature;
-      injected = await maybeInvoke(
+      throwIfStatusWaitAborted(guard, true);
+      injected = await awaitStatusWithGuards(maybeInvoke(
         requestSignature,
         connect,
         normalizedSession,
         copyValidatedSignable(canonicalSignable),
         this.config,
-      );
+      ), guard);
     } catch (error) {
+      throwIfStatusWaitAborted(guard, true);
       throw new NexusAppError(
         "wallet_signature_failed",
         "wallet signature request failed",
         error,
       );
     }
+    throwIfStatusWaitAborted(guard, true);
     if (injected !== undefined) {
       return validateTransactionSignature(canonicalSignable, normalizeSignature(injected, canonicalSignable.signatureAlgorithm));
     }
@@ -2580,16 +2604,19 @@ export class NexusAppClient {
     }
     let signature;
     try {
-      signature = await Reflect.apply(signTransaction, appSession, [
+      throwIfStatusWaitAborted(guard, true);
+      signature = await awaitStatusWithGuards(Reflect.apply(signTransaction, appSession, [
         Buffer.from(canonicalSignable.payloadBytes),
-      ]);
+      ]), guard);
     } catch (error) {
+      throwIfStatusWaitAborted(guard, true);
       throw new NexusAppError(
         "wallet_signature_failed",
         "Connect wallet signature request failed",
         error,
       );
     }
+    throwIfStatusWaitAborted(guard, true);
     return validateTransactionSignature(canonicalSignable, normalizeSignature(signature, canonicalSignable.signatureAlgorithm));
   }
 
@@ -2779,11 +2806,14 @@ export class NexusAppClient {
       );
     }
     throwIfStatusWaitAborted(statusOptions, shouldWait);
-    let submission;
+    let acknowledgement;
     try {
-      submission = await Reflect.apply(submitTransaction, toriiClient, [
-        Buffer.from(finalized.signedTransaction),
-      ]);
+      const signal = statusOptions?.signal ?? null;
+      const args = [Buffer.from(finalized.signedTransaction)];
+      if (signal) args.push({ signal: followAbortSignal(signal) });
+      acknowledgement = await awaitStatusWithGuards(Reflect.apply(submitTransaction, toriiClient, args), {
+        signal, timeoutMs: null, snapshot: snapshotSubmission, preferReady: true,
+      });
     } catch (error) {
       throw new NexusAppError(
         "submission_outcome_unknown",
@@ -2796,6 +2826,7 @@ export class NexusAppClient {
         },
       );
     }
+    const { original: submission, value: receipt } = acknowledgement;
     const submittedContext = {
       phase: "submission",
       submissionState: "submitted",
@@ -2803,9 +2834,8 @@ export class NexusAppClient {
       submission,
     };
     let submittedHashHex;
-    let receipt;
     try {
-      receipt = snapshotSubmission(submission);
+      if (Object.hasOwn(acknowledgement, "error")) throw acknowledgement.error;
       submittedHashHex = submissionHashHex(receipt, finalized.hashHex);
     } catch (error) {
       throw new NexusAppError(
@@ -2855,14 +2885,15 @@ export class NexusAppClient {
         ...statusOptions,
         signal: signals.length ? AbortSignal.any(signals) : null,
       });
+      let observation;
       try {
         const pendingStatus = Reflect.apply(waitForTransactionStatus, toriiClient, [
           finalized.hashHex,
           waiterOptions,
         ]);
-        status = await awaitStatusWithGuards(
+        observation = await awaitStatusWithGuards(
           pendingStatus,
-          statusOptions,
+          { ...statusOptions, snapshot: structuredClone },
           startedAt,
         );
       } catch (error) {
@@ -2900,8 +2931,9 @@ export class NexusAppClient {
       }
       checkWait();
       try {
+        if (Object.hasOwn(observation, "error")) throw observation.error;
         status = requireAuthoritativeAppliedStatus(
-          status,
+          observation.value,
           finalized.hashHex,
           "Torii status waiter response",
         );
@@ -2911,7 +2943,7 @@ export class NexusAppClient {
           "status_wait_non_applied",
           "Torii status waiter returned before exact Applied execution finality",
           error,
-          { ...waitContext, status },
+          { ...waitContext, status: observation.value ?? observation.original },
         );
       }
       checkWait();
@@ -3000,8 +3032,22 @@ export class NexusAppClient {
       signingPublicKey,
     });
     throwIfStatusWaitAborted(statusOptions, shouldWait);
-    const signature = await this.requestSignature(normalizedSession, draft.signable);
-    return this.finalizeAndSubmit(draft.signable, signature, options);
+    const signal = statusOptions?.signal ?? null;
+    const signable = draft.signable;
+    let signature;
+    try {
+      const sign = this.requestSignature;
+      throwIfStatusWaitAborted(statusOptions, shouldWait);
+      const pending = Reflect.apply(sign, this, [normalizedSession, signable, { signal: followAbortSignal(signal) }]);
+      signature = await awaitStatusWithGuards(pending, { signal, timeoutMs: null });
+    } catch (error) {
+      throwIfStatusWaitAborted(statusOptions, shouldWait);
+      throw error;
+    }
+    throwIfStatusWaitAborted(statusOptions, shouldWait);
+    const finalize = this.finalizeAndSubmit;
+    throwIfStatusWaitAborted(statusOptions, shouldWait);
+    return Reflect.apply(finalize, this, [signable, signature, options]);
   }
 }
 

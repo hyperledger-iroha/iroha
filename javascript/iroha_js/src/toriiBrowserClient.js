@@ -41,6 +41,7 @@ import {
 } from "./sccpRead.js";
 import {
   assertPipelineTransactionStatusMiss,
+  captureTransactionWaiter,
   followAbortSignal,
   PIPELINE_STATUS_MISS_MAX_BYTES,
   pollPipelineTransactionStatus,
@@ -634,8 +635,8 @@ function classifyGlobalPipelineStatusEnvelope(value, requestedHash, context) {
     rejectError(`${context}${TEXT_RESOLVED_FROM_IS_NOT_A_CURRENT_STATUS_SOURCE}`);
   }
   const kind = value.status.kind;
-  if (kind === PIPELINE_SUCCESS_STATUS &&
-      (value.resolved_from === "state" || value.status.block_height !== undefined)) {
+  if (value.status.block_height !== undefined ||
+      (kind === PIPELINE_SUCCESS_STATUS && value.resolved_from === "state")) {
     const blockHeight = value.status.block_height;
     if (!Number.isSafeInteger(blockHeight) || blockHeight < 1) {
       rejectError(`${context}${TEXT_STATUS_BLOCK_HEIGHT_MUST_BE_A_POSITIVE_SAFE_INTEGER}`);
@@ -2401,19 +2402,8 @@ export class ToriiBrowserClient {
         error.payload = payload;
         return error;
       },
-      timeoutError: (attempts, payload, attemptsExhausted) => {
-        const limit = attemptsExhausted
-          ? `after ${attempts} ${attempts === 1 ? "attempt" : "attempts"}`
-          : `within ${pollOptions.timeoutMs}ms`;
-        const error = new Error(
-          `Transaction ${hash} did not reach global state-resolved Applied finality ${limit}`,
-        );
-        error.name = "ToriiBrowserTransactionTimeoutError";
-        error.hashHex = hash;
-        error.attempts = attempts;
-        error.payload = payload;
-        return error;
-      },
+      timeoutError: (attempts, payload, exhausted) =>
+        transactionTimeoutError(hash, pollOptions.timeoutMs, attempts, payload, exhausted),
     });
   }
 
@@ -2443,11 +2433,17 @@ export class ToriiBrowserClient {
         rejectError((TEXT_SUBMIT_TRANSACTION_AND_WAIT + "options.hashHex does not match signedTransaction"));
       }
     }
+    const wait = captureTransactionWaiter(
+      this, builtInTransactionWaiter, subscribeAbort, transactionTimeoutError,
+    );
+    const submit = this.submitTransaction;
+    if (typeof submit !== "function") rejectType("submitTransaction is required");
+    throwIfAborted(pollOptions.signal);
     try {
-      await this.submitTransaction(body, {
-        signal: pollOptions.signal,
+      await awaitWithSignal(Reflect.apply(submit, this, [body, {
+        signal: followAbortSignal(pollOptions.signal),
         headers: pollOptions.headers,
-      });
+      }]), pollOptions.signal);
     } catch (error) {
       // The hash is derived from the exact signed bytes, so a node that already
       // queued or committed this transaction only needs the finality wait.
@@ -2455,7 +2451,7 @@ export class ToriiBrowserClient {
         throw error;
       }
     }
-    return this.waitForTransactionStatus(hashHex, pollOptions);
+    return wait(hashHex, pollOptions);
   }
 
   /**
@@ -3066,4 +3062,20 @@ export class ToriiBrowserClient {
     }).then(normalizeBrowserKaigiHealth);
   }
 
+}
+
+const builtInTransactionWaiter = ToriiBrowserClient.prototype.waitForTransactionStatus;
+
+function transactionTimeoutError(hash, timeoutMs, attempts = 0, payload = null, attemptsExhausted = false) {
+  const limit = attemptsExhausted
+    ? `after ${attempts} ${attempts === 1 ? "attempt" : "attempts"}`
+    : `within ${timeoutMs}ms`;
+  const error = new Error(
+    `Transaction ${hash} did not reach global state-resolved Applied finality ${limit}`,
+  );
+  error.name = "ToriiBrowserTransactionTimeoutError";
+  error.hashHex = hash;
+  error.attempts = attempts;
+  error.payload = payload;
+  return error;
 }

@@ -157,6 +157,16 @@ RULES = {
                 .to_owned(),
         ));
     }
+    if !uninstalled.contains(&"parliament_anonymous_attempts") {
+        use crate::governance::parliament_anonymous::{
+            ballot_capacity, world_pass::AnonymousPassWorldErrorV1 as PassError,
+        };
+        ballot_capacity::validated_parameters(cut).map_err(|error| match error {
+            PassError::Execution(original) => AnonymousTablesRestoreError::Authority(original),
+            other => Invalid(other.to_string()),
+        })?;
+    }
+    validate_sccp_proposals(cut, network_id)?;
     validate_runtime_enactments(cut, height)?;
     if let Some((assignment, _)) = registrations
         .iter()
@@ -216,13 +226,7 @@ RULES = {
 
     let mut authority = None;
     for (id, attempt) in attempts.iter() {
-        let refuse = |error: AnonymousParliamentErrorV1| {
-            if error.is_local() {
-                AnonymousTablesRestoreError::Local(error)
-            } else {
-                Invalid(format!("anonymous Parliament attempt {id:?}: {error}"))
-            }
-        };
+        let refuse = |error| restore_attempt_refusal(id, error);
         attempt.validate(network_id).map_err(refuse)?;
         attempt
             .validate_restored_retry_v1(|previous| attempts.get(previous))
@@ -338,6 +342,11 @@ map to both validation passes, with separate observations for external services.
 -- Rust: {ATTEMPT}::pub(crate) fn validate_restored_height_v1(
 -- Rust: {ATTEMPT}::pub(crate) fn validate_restored_retry_v1<
 -- Rust: {WORLD}::pub(crate) fn validate_cut(
+-- Rust: {WORLD}::fn validate_sccp_proposals(
+-- Rust: {WORLD}::fn restore_attempt_refusal(
+-- Rust: {WORLD}::fn validate_runtime_enactments(
+-- Rust: {WORLD}::fn restore_digest_refusal(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_parameters(
 -- Rust: {WORLD}::pub(crate) fn election_credentials(
 -- Rust: {WORLD}::pub(crate) fn derived_due_index(
 
@@ -472,6 +481,9 @@ structure WorldChecks (A : Type) where
   terminal : A → Bool
   /-- The retry validator observes the exact predecessor in the same immutable map. -/
   retry : List (Nat × A) → A → Bool
+  /-- Observations of the same cut's live budgets, due index and proposal projection. -/
+  capacity : List (Nat × A) → List (Nat × List Nat) → Bool
+  sccpProposals : Nat → List (Nat × A) → Bool
   enactments : Nat → List (Nat × A) → List (Nat × Nat) → Bool
   chain : Nat
   purpose : A → Option BootstrapId
@@ -528,7 +540,8 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&
     w.due == derivedDue w attempts &&
-    w.enactments cut attempts w.receipts &&
+    ((w.installed.any fun has => !has 0 || w.capacity attempts w.due) &&
+      w.sccpProposals network attempts && w.enactments cut attempts w.receipts) &&
     (w.registrations.all fun pair => accepted.contains pair.1) &&
     sourcePositionsAdmitted w &&
     (w.boards.all fun b => boardAdmitted cut (fun id => attempts.any (fun pair => pair.1 == id)) b) &&

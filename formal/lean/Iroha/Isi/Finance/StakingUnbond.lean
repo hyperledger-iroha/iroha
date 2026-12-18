@@ -45,6 +45,14 @@ def addQuantity (a b : Nat) := get (checkedAdd a b) .arithmetic
 def selfAfterUnbond (v : Validator) (k : VKey) (staker : AccountId) (amount : Nat) : Except Err Nat :=
   if staker == k.2 || staker == v.stakeAccount then subQuantity v.selfStake amount else pure v.selfStake
 
+/-- Reconcile every intermediate amount, including a partial lot's residual.
+A representable total does not imply representable intermediate differences. -/
+def remainingAfterLots (lots : Lots) (amount : Nat) : Option Nat :=
+  lots.foldlM (init := amount) fun left lot =>
+    if left == 0 then some 0
+    else if lot.2 <= left then checkedSub left lot.2
+    else (checkedSub lot.2 left).map fun _ => 0
+
 /-- Oldest lots move first. The caller checks the exact requested amount. -/
 def takeLots : Lots → Nat → Lots × Lots
   | [], _ => ([],[])
@@ -98,7 +106,7 @@ def prepareUnbond (s : State) (l : Ledger) (a : AccountId) (x : UnbondRequest) :
   frozen s v
   let bonded ← subQuantity share.bonded x.amount
   if x.key.2.1 != x.key.2.2 then nominationFloor s bonded
-  check (validLots share.lots share.bonded)
+  check (validLots share.lots share.bonded && remainingAfterLots share.lots x.amount == some 0)
   let (taken,kept) := takeLots share.lots x.amount
   let u : Unbond := ⟨x.id,x.amount,x.atMs,through,release,taken⟩
   let pending := (share.pending ++ [(x.id,u)]).mergeSort (fun a b => a.1 <= b.1)

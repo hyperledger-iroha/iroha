@@ -596,6 +596,10 @@ and retains the same global, state-resolved `Applied` observation. The polling
 budget starts after admission and includes time spent inside the delegated
 waiter. The facade cancels a pending future on timeout and discards a late
 result if the waiter blocked before returning its future.
+An interrupted caller skips dispatch if the interrupt is already set. During
+an admission or status wait, interruption stops the local wait and preserves
+the thread's interrupt flag. A submission may already have reached Torii.
+Reconcile the local hash before deciding whether to submit again.
 
 If `submitTransaction` cannot obtain an authoritative admission result, it fails with
 `AmbiguousTransactionSubmissionException`. Use its `hashHex` or `reconcileWith(client)` to query
@@ -637,7 +641,8 @@ kinds, and noncanonical metadata. Status scope is exactly `local` or `global`. T
 `auto`, and `waitForTransactionStatus(...)` always requests `global`. Transaction-hash request values,
 status responses, and Torii receipt headers are never trimmed, case-folded, prefix-stripped, or
 decoded from byte-shaped values. Status reads reject redirects and conflicting response URIs.
-Polling rejects HTTP `200` status observations carrying `x-iroha-reject-code`.
+Polling requires one `application/json` content type on HTTP `200` responses
+and rejects observations carrying `x-iroha-reject-code` on that status.
 An HTTP `404` counts as a pending observation
 only for an `application/json` error envelope of at most 4,096 bytes with code
 `pipeline_transaction_status_not_found` and matching `hash` and `global` scope in

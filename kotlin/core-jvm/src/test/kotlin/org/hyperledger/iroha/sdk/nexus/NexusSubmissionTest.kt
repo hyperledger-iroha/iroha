@@ -2,6 +2,8 @@ package org.hyperledger.iroha.sdk.nexus
 
 import java.io.IOException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -130,6 +132,100 @@ class NexusSubmissionTest {
             assertEquals(1, submissions)
             assertEquals(if (phase == "status") 1 else 0, waits)
         }
+    }
+
+    @Test
+    fun `interruption before dispatch or between stages prevents further work`() {
+        for (phase in listOf("before", "submitted", "observed")) {
+            var dispatches = 0
+            var waits = 0
+            val failure = try {
+                if (phase == "before") Thread.currentThread().interrupt()
+                assertFailsWith<NexusAppError> {
+                    submitNexusTransaction(
+                        hash, NexusFinalizeOptions(),
+                        submit = {
+                            dispatches++
+                            if (phase == "submitted") Thread.currentThread().interrupt()
+                            CompletableFuture.completedFuture(accepted)
+                        },
+                        waitForStatus = {
+                            waits++
+                            Thread.currentThread().interrupt()
+                            CompletableFuture.completedFuture(applied)
+                        },
+                    )
+                }.also { assertTrue(Thread.currentThread().isInterrupted) }
+            } finally {
+                Thread.interrupted()
+            }
+            assertIs<InterruptedException>(failure.cause)
+            assertEquals(hash, failure.transactionHashHex)
+            assertEquals(if (phase == "before") 0 else 1, dispatches)
+            assertEquals(if (phase == "observed") 1 else 0, waits)
+        }
+    }
+
+    @Test
+    fun `interrupted submission releases the caller while retaining the local hash`() {
+        val entered = CountDownLatch(1)
+        val pending = CompletableFuture<ClientResponse>()
+        val outcome = CompletableFuture<Pair<Throwable?, Boolean>>()
+        val caller = Thread {
+            val error = runCatching {
+                submitNexusTransaction(
+                    hash, NexusFinalizeOptions(),
+                    submit = {
+                        entered.countDown()
+                        pending
+                    },
+                    waitForStatus = { error("interrupted submission cannot start polling") },
+                )
+            }.exceptionOrNull()
+            outcome.complete(error to Thread.currentThread().isInterrupted)
+        }
+        caller.start()
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            caller.interrupt()
+            val (error, interrupted) = outcome.get(3, TimeUnit.SECONDS)
+            val failure = assertIs<NexusAppError>(error)
+            assertEquals("submit_failed", failure.code)
+            assertEquals(hash, failure.transactionHashHex)
+            assertIs<InterruptedException>(failure.cause)
+            assertTrue(interrupted)
+            assertTrue(pending.isCancelled)
+        } finally {
+            pending.complete(accepted)
+            caller.join(3_000)
+        }
+    }
+
+    @Test
+    fun `cancellation failure cannot replace an interrupted status read`() {
+        val cleanup = IllegalStateException("cleanup failed")
+        val pending = object : CompletableFuture<Map<String, Any>>() {
+            override fun cancel(mayInterruptIfRunning: Boolean): Boolean = throw cleanup
+        }
+        val failure = try {
+            assertFailsWith<NexusAppError> {
+                submitNexusTransaction(
+                    hash, NexusFinalizeOptions(pipelineStatusOptions = PipelineStatusOptions(timeoutMillis = null)),
+                    submit = { CompletableFuture.completedFuture(accepted) },
+                    waitForStatus = {
+                        Thread.currentThread().interrupt()
+                        pending
+                    },
+                )
+            }.also { assertTrue(Thread.currentThread().isInterrupted) }
+        } finally {
+            Thread.interrupted()
+            pending.complete(applied)
+        }
+        assertEquals("status_wait_failed", failure.code)
+        assertEquals(hash, failure.transactionHashHex)
+        assertIs<InterruptedException>(failure.cause)
+        assertSame(cleanup, failure.cause!!.suppressed.single())
     }
 
     @Test

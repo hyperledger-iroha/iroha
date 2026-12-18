@@ -200,3 +200,54 @@ fn numeric_comparison_and_difference_need_no_allocator_scratch() {
         0
     );
 }
+
+#[test]
+fn slash_exposure_preserves_original_capacity_and_physical_refusal_through_debit() {
+    let value: Quantity = "18446744073709551616.25".parse().unwrap();
+    let exposure = QuantityAccumulator::from_quantity(&value);
+    let layout = exposure.admission_layout().unwrap();
+    let pool = AllocationBudget::new(layout.size());
+    let occupied = pool.try_reserve_bytes(1).unwrap();
+    let expected = pool.try_reserve(layout).unwrap_err();
+    assert!(
+        matches!(funded_slash_exposure(exposure, &pool),
+            Err(Attempt::Deferred(original)) if original.allocation_refusal() == Some(&expected)),
+        "HC908 slash exposure must defer on the original execution pool"
+    );
+    drop(occupied);
+    let (result, refused) =
+        refuse_one_layout_during(layout, || funded_slash_exposure(exposure, &pool));
+    assert!(refused);
+    let Err(Attempt::Deferred(original)) = result else {
+        panic!("physical refusal must defer the exact slash");
+    };
+    assert!(original.allocation_refusal().is_none());
+    assert!(matches!(
+        original.allocator_refusal().and_then(|cause| cause.buffer_error()),
+        Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes })
+            if *requested_bytes == layout.size()
+    ));
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    let funded = funded_slash_exposure(exposure, &pool).unwrap();
+    let validator = iroha_test_samples::ALICE_ID.clone();
+    let asset = AssetDefinitionId::derive_from_components(
+        iroha_model_base::domain::DomainId::try_new("stake", "universal").unwrap(),
+        "bond".parse().unwrap(),
+    );
+    let debit = VerifiedStakingSlashDebit::new(
+        LaneId::SINGLE,
+        validator.clone(),
+        Hash::new(b"exact slash exposure"),
+        AssetId::new(asset.clone(), validator),
+        AssetId::new(asset, iroha_test_samples::BOB_ID.clone()),
+        Quantity::one(),
+        funded,
+    );
+    assert_eq!(pool.reserved_bytes(), layout.size());
+    let (_, _, _, _, _, _, retained) = debit.into_parts();
+    assert!(retained.belongs_to(&pool));
+    assert_eq!(retained.get(), &value);
+    drop(retained);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

@@ -818,6 +818,36 @@ final class ToriiContractAPITests: XCTestCase {
         XCTAssertEqual(calls, 1)
     }
 
+    func testDetachedContractCallRejectsMisroutedOrContradictoryAcknowledgement() async throws {
+        for (code, misrouted) in [(200, true), (400, true), (200, false)] {
+            var calls = 0
+            StubURLProtocol.handler = { request in
+                calls += 1
+                if calls == 1 {
+                    return try self.response(for: request, json: self.contractCallResponse(submitted: false))
+                }
+                var headers = ["Content-Type": "application/json"]
+                if !misrouted { headers["X-Iroha-Reject-Code"] = "rejected" }
+                let url = misrouted ? URL(string: "https://other.example/v1/contracts/call")! : request.url!
+                return (
+                    HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!,
+                    try JSONSerialization.data(withJSONObject: self.contractCallResponse(submitted: true))
+                )
+            }
+            let client = makeClient()
+            let draft = try await client.prepareDetachedContractCall(detachedRequest())
+            do {
+                _ = try await client.submitDetachedContractCall(
+                    draft, publicKeyHex: signingPublicKeyHex, signatureB64: try detachedSignatureB64()
+                )
+                XCTFail("An inconsistent reply cannot confirm a detached contract call")
+            } catch ToriiClientError.invalidPayload(let message) {
+                XCTAssertTrue(message.contains(misrouted ? "response URL" : "rejection header"))
+            }
+            XCTAssertEqual(calls, 2)
+        }
+    }
+
     func testDetachedSubmitRejectsTamperedReceiptAndPipelineBindings() async throws {
         let mutations: [(inout [String: Any]) -> Void] = [
             {

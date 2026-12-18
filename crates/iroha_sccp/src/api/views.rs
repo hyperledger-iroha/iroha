@@ -17,7 +17,7 @@
 use iroha_data_model::{
     account::AccountId,
     bridge::SccpNetworkV1,
-    governance::types::{GovernanceAttemptV1, ProposalContentId},
+    governance::{anonymous_ballot::AnonymousGovernanceAttemptV1, types::ProposalContentId},
     sccp::{
         control::SccpControlRecordV1,
         governance::SccpGovernanceProposalV1,
@@ -597,7 +597,7 @@ pub struct SccpGovernanceProposalDetailV1 {
     pub admissible: bool,
     /// The newest Parliament attempt, if any.
     #[norito(required)]
-    pub latest_attempt: Option<GovernanceAttemptV1>,
+    pub latest_attempt: Option<AnonymousGovernanceAttemptV1>,
     /// Every retained attempt with its frozen head and terminal outcome, in retry order.
     pub attempts: Vec<super::SccpGovernanceAttemptViewV1>,
     /// Current parameters when the proposal contains `SetParameters`; proposed values

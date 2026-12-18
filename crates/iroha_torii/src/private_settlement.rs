@@ -52,6 +52,7 @@ use iroha_data_model::{
         PrivateSettlementAuditApprovalV1, PrivateSettlementAuditorViewAttestationBodyV1,
         PrivateSettlementAuditorViewDigestMaterialV1, PrivateSettlementPhaseV1,
     },
+    parameter::system::resource_coherence::validate_private_settlement_continuation_context,
     transaction::{Executable, SignedTransaction},
 };
 use iroha_futures::supervisor::ShutdownSignal;
@@ -3462,6 +3463,15 @@ pub async fn handler_bundle_submit(
                     PrivateSettlementManifestStageV1::Certified,
                 )
                 .map_err(|_| invalid())?;
+                // Register creates a lock. Even the first lock must leave room
+                // for cleanup under the generic limits Core checks at commit.
+                let limits = view.world().parameters().transaction();
+                validate_private_settlement_continuation_context(
+                    limits.max_tx_bytes(),
+                    limits.max_signatures(),
+                    &config,
+                )
+                .map_err(|_| invalid())?;
                 let reserved =
                     iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                         &transaction,
@@ -3980,6 +3990,8 @@ mod tests {
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn bundle_submit_enforces_the_register_continuation_reservation() {
+        use std::num::NonZeroU64;
+
         use crate::tests_runtime_handlers::{
             mk_native_app_state_for_tests_with_world, world_with_account,
         };
@@ -3991,8 +4003,11 @@ mod tests {
                 PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseCertificateV1,
                 private_settlement_required_continuation_bytes_v1,
             },
-            parameter::Parameter,
-            privacy::PrivateSettlementPolicyV1,
+            parameter::{Parameter, system::TransactionParameter},
+            privacy::{
+                PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
+                PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1, PrivateSettlementPolicyV1,
+            },
             transaction::TransactionBuilder,
         };
         use iroha_test_samples::private_settlement::{
@@ -4100,14 +4115,35 @@ mod tests {
                 }),
             )
         };
-        assert!(matches!(
-            submit(reserved - 1).await,
-            Err(crate::Error::AppQueryValidation {
-                code: "private_settlement_invalid_carrier",
-                ..
-            })
-        ));
-        assert_eq!(app.queue.active_len(), 0);
+        // The single-key Register itself fits every case. Vary just one
+        // continuation constraint at a time and keep the queue empty on refusal.
+        let cleanup = PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1;
+        let slots = PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 as u64;
+        assert!(reserved < cleanup);
+        let set_limits = |bytes, signatures| {
+            install(Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                NonZeroU64::new(bytes).unwrap(),
+            )));
+            install(Parameter::Transaction(TransactionParameter::MaxSignatures(
+                NonZeroU64::new(signatures).unwrap(),
+            )));
+        };
+        for (bytes, signatures, carrier) in [
+            (cleanup, slots - 1, reserved),
+            (cleanup - 1, slots, reserved),
+            (cleanup, slots, reserved - 1),
+        ] {
+            set_limits(bytes, signatures);
+            assert!(matches!(
+                submit(carrier).await,
+                Err(crate::Error::AppQueryValidation {
+                    code: "private_settlement_invalid_carrier",
+                    ..
+                })
+            ));
+            assert_eq!(app.queue.active_len(), 0);
+        }
+        set_limits(cleanup, slots);
         let accepted = submit(reserved).await.expect("exact reservation");
         assert_eq!(accepted.status(), StatusCode::ACCEPTED);
         assert_eq!(app.queue.active_len(), 1);

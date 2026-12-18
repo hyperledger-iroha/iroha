@@ -287,7 +287,7 @@ pub(super) fn capabilities(
         statuses,
         active.policy_hash(),
         path_templates,
-    );
+    )?;
     super::native::deadline_check(control)?;
     Ok(super::native::SccpNativeDataV1 {
         data,

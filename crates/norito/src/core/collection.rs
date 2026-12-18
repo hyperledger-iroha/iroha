@@ -126,8 +126,10 @@ where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
     C: DecodeCollection<T>,
 {
-    let mut output = C::reserve_output(inspect_collection_count(bytes)?)?;
-    let used = decode_sequence_elements(bytes, |item| output.push_decoded(item))?;
+    let header = SequenceHeader::inspect(bytes, 1)?;
+    let mut output = C::reserve_output(header.count)?;
+    header.charge_count()?;
+    let used = header.decode_elements(|item| output.push_decoded(item))?;
     Ok((output, used))
 }
 
@@ -137,7 +139,61 @@ where
     V: for<'de> DeserializePayload<'de> + SerializePayload,
     C: DecodeCollection<(K, V)>,
 {
-    let mut output = C::reserve_output(inspect_map_count(bytes)?)?;
-    let (_, used) = decode_map_entries(bytes, |k, v| output.push_decoded((k, v)))?;
+    let header = SequenceHeader::inspect(bytes, 2)?;
+    let mut output = C::reserve_output(header.count)?;
+    header.charge_count()?;
+    let used = visit_map_entries(bytes, header.count, header.offset, |k, v| {
+        output.push_decoded((k, v))
+    })?;
     Ok((output, used))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_extent_precedes_storage_and_storage_precedes_cumulative_count() {
+        for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+            let _layout = DecodeFlagsGuard::enter(flags);
+            let mut bytes = Vec::new();
+            write_seq_len(&mut bytes, 2).unwrap();
+            let offset = bytes.len();
+            let width = len_prefix_len_with_flags(0, flags);
+            let limits = DecodeLimits::new(2, 0, 0, 0, 0);
+            let sequence = |bytes: &[u8]| VecDeque::<u16>::decode_from_slice(bytes).map(drop);
+            let map = |bytes: &[u8]| BTreeMap::<u8, u8>::decode_from_slice(bytes).map(drop);
+            let tree = owned_btree_allocation_bytes::<u8, u8>(2).unwrap();
+            for (fields, storage, decode) in [
+                (2, 4, sequence as fn(&[u8]) -> Result<(), Error>),
+                (4, tree, map),
+            ] {
+                bytes.resize(offset + fields * width - 1, 0);
+                let (result, usage) = with_decode_limits_measured(limits, || decode(&bytes));
+                assert!(matches!(result, Err(Error::LengthMismatch)));
+                assert_eq!(usage, DecodeAllocationUsage::default());
+
+                bytes.push(0);
+                let (result, usage) = with_decode_limits_measured(limits, || decode(&bytes));
+                assert!(matches!(
+                    result,
+                    Err(Error::TotalAllocationExceeded { attempted, limit: 0 })
+                        if attempted == storage as u64
+                ));
+                assert_eq!(usage, DecodeAllocationUsage::default());
+
+                let limits = DecodeLimits::new(2, 0, 0, storage, 0);
+                let (result, usage) = with_decode_limits_measured(limits, || decode(&bytes));
+                assert!(matches!(
+                    result,
+                    Err(Error::TotalElementsExceeded {
+                        attempted: 2,
+                        limit: 0
+                    })
+                ));
+                assert_eq!(usage.total_allocated_bytes(), storage);
+                assert_eq!(usage.total_elements(), 0);
+            }
+        }
+    }
 }

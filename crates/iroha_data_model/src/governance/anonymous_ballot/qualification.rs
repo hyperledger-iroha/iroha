@@ -273,6 +273,14 @@ pub struct BallotQualificationRecordV1 {
 }
 
 impl BallotQualificationRecordV1 {
+    /// SHA3-512 of the exact bytes of a release manifest or statement.
+    /// Only the record itself uses the domain-separated qualification frame.
+    #[must_use]
+    pub fn artifact_digest(bytes: &[u8]) -> Digest512 {
+        use sha3::{Digest as _, Sha3_512};
+        Digest512::new(Sha3_512::digest(bytes).into())
+    }
+
     /// `H(Frame("PARL/QUALIFICATION/v1"; Enc(record)))`, the value
     /// [`PARLIAMENT_BALLOT_QUALIFICATION_V1`] would name. The owner's detached Ed25519
     /// signature signs exactly these 64 digest bytes; signing and keys are outside the data
@@ -328,6 +336,18 @@ mod tests {
             },
             service_contract: None,
         }
+    }
+
+    #[test]
+    fn qualification_artifacts_hash_the_original_bytes() {
+        use sha3::{Digest as _, Sha3_512};
+        let bytes = b"manifest\n";
+        let digest = BallotQualificationRecordV1::artifact_digest(bytes);
+        assert_eq!(digest, Digest512::new(Sha3_512::digest(bytes).into()));
+        assert_ne!(
+            digest,
+            BallotQualificationRecordV1::artifact_digest(b"manifest")
+        );
     }
 
     #[test]

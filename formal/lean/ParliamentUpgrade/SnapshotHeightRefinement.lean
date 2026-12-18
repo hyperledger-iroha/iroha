@@ -5,6 +5,8 @@ result rows, retained certificate rows and execution. Future pulses of pending e
 are permitted. The height ceiling concerns the block component of governance anchors. -/
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_height_v1(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn latest_sccp_attempts(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_successor(
 
 namespace ParliamentUpgrade.SnapshotHeight
 open RestoreRust (Row)
@@ -141,6 +143,19 @@ theorem world_bounds {A : Type} {cut network heights structural} {w : WorldCheck
   · exact of_decide_eq_true pass.1.1.1.1.1.1.1.2
   · simpa only [sourcePositionsAdmitted, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
       using pass.1.1.2
+
+/-- Successful restoration checks the obligations of the installed family, the SCCP
+proposal join and enactment receipts against exactly the attempts admitted at this cut.
+Their native predicates are observations outside the height projection. -/
+theorem world_owners {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts} (pass : validateWorldCut cut network heights structural w attempts = true) :
+    (∀ has, w.installed = some has → has 0 = true → w.capacity attempts w.due = true) ∧
+      w.sccpProposals network attempts = true ∧ w.enactments cut attempts w.receipts = true := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  obtain ⟨⟨capacity, proposals⟩, receipts⟩ := pass.1.1.1.1.2
+  refine ⟨?_, proposals, receipts⟩
+  intro has selected active
+  simpa [selected, active] using capacity
 
 /-- Successful restoration runs the retry check against this same cut. The native
 lineage predicate itself is an observation outside the height projection. -/

@@ -531,7 +531,7 @@ def test_wait_for_transaction_status_rejects_late_terminal_observation(
     assert observed == ([] if deadline_during == "read" else [kind])
 
 
-@pytest.mark.parametrize("source", ["read", "callback"])
+@pytest.mark.parametrize("source", ["read", "snapshot", "callback"])
 @pytest.mark.parametrize("elapsed", [0.5, 1.0, 1.5])
 def test_wait_deadline_takes_precedence_over_late_read_and_callback_errors(
     monkeypatch: pytest.MonkeyPatch, poll_clock: Mock, source: str, elapsed: float
@@ -543,7 +543,12 @@ def test_wait_deadline_takes_precedence_over_late_read_and_callback_errors(
         poll_clock.monotonic.return_value += elapsed
         raise failure
 
-    reader = Mock(side_effect=fail) if source == "read" else Mock(return_value=APPLIED_STATUS)
+    class DelayedStatus(dict):
+        def get(self, key, default=None):
+            fail()
+
+    observation = DelayedStatus(APPLIED_STATUS) if source == "snapshot" else APPLIED_STATUS
+    reader = Mock(side_effect=fail) if source == "read" else Mock(return_value=observation)
     monkeypatch.setattr(client, "get_transaction_status", reader)
     observer = Mock(side_effect=fail)
     with pytest.raises(TimeoutError if elapsed >= 1 else RuntimeError) as exc:

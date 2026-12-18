@@ -313,7 +313,7 @@ isi "iroha.sccp.fund_reconciliation.v1" where
     "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn execute_fund(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn require_funding_selected(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn require_recovery_wire(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn executable(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(in crate::smartcontracts::isi::sccp) fn executable(",
     "crates/iroha_core/src/runtime.rs::pub(crate) fn blocking_restriction(",
     "crates/iroha_core/src/state/sccp_snapshot_state.rs::fn minimum_reserve(",
     "crates/iroha_core/src/state/sccp_snapshot_state.rs::fn validate_risk_windows(",

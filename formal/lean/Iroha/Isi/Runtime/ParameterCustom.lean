@@ -17,10 +17,11 @@ def candidateId : String := "parliament_candidate_testing_v1"
 def checkpointId : String := "runtime_checkpoint_policy_v1"
 def operatorId : String := "sccp_test_network_operator"
 
-/-- Runtime policies and other typed values whose payload alone decides admission. -/
+/-- Policies with a strict payload schema. `typedOk` additionally checks the proposed
+ballot budgets at the signed cadence against the retained live casting windows. -/
 def policyIds : List String :=
   ["runtime_upgrade_policy_v1", "runtime_provenance_policy_v1", "runtime_emergency_panel_v1",
-   "parliament_lifecycle_v1", "private_dataspace_admission_v1"]
+   "parliament_lifecycle_v1", "parliament_ballot_v1", "private_dataspace_admission_v1"]
 
 /-- Never written by SetParameter. -/
 def reservedIds : List String :=

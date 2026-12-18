@@ -444,7 +444,7 @@ mod tests {
         // The Parliament latency is unavailable: the lower bound of the hold is deferred, so
         // the smallest hold the other rules admit passes.
         assert_eq!(
-            super::super::parliament_iface::parliament_sccp_attempt_latency_ms(),
+            super::super::parliament_iface::release_latency_floor_ms(),
             None
         );
         let mut short_hold = defaults;

@@ -1388,13 +1388,18 @@ gap and masks the BIT STRING unused-bit gap (profile `a7d5eaa2`, whose
 diagnostic proofs verified likewise in 340 s and 456 s). Four key-plan blocks
 then join each certificate's and the CRL's `r` and `s`, parsed in the RFC
 adapter from the document's strict-DER `signatureValue`, to their P-256
-binding sinks; the compiled profile is now `82e3b93f`, with `a7d5eaa2`,
+binding sinks in profile `82e3b93f`, with `a7d5eaa2`,
 `dd803a10` and `cbf1bd12` as rejection fixtures, and its maximum proof is
 9,436,144 bytes; its diagnostic proofs verify likewise in 336 s and 330 s.
 Profile `694620f9` bound every verifier-derived fixed table by digest.
-The fixed-width wallet commitment changes only the Projection table digest
-in the [current profile](zk_x509_joint_private_relation.md#verifier-derived-fixed-tables-bound-by-digest)
-(`e8688e55`). Unconstrained sibling ordinals and forged-proof controls remain open.
+The fixed-width wallet commitment changed only the Projection table digest
+in `e8688e55`. The [current profile](zk_x509_joint_private_relation.md#round-by-round-state-function-and-fiatshamir-lift)
+(`bcec5f69`) ties sibling ordinals to exact DER spans, counts the actual
+CRL entry nodes against the time census and forbids an empty optional
+list. It corrects the CA descriptor to name all 36 MAIN openings.
+The ordinal and grammar-rule gates share a quartic residue on disjoint
+fixed rows. The proof and work budgets are unchanged. Full forged-proof
+controls and current platform qualification remain open.
 
 The public presentation window has one definition, recorded in the
 [interval contract](zk_x509_presentation_interval.md): it starts at or after the
@@ -1472,9 +1477,10 @@ remain open. Conditional classical-ROM/masking derivations do not establish
 adaptive shared-transcript simulation, quantum hiding, complete relation
 correspondence or resource compliance. The [X.3 argument](zk_x509_joint_private_relation.md#round-by-round-state-function-and-fiatshamir-lift)
 tracks weighted agreement through the two explicit terminals and gives a
-conditional classical reduction. Checking the full bus census, concrete hash
-dependencies, correlated opening privacy, failure channels and independent
-applicability remains open. X509 consensus use returns the typed
+conditional classical reduction. It includes DER and P-256 multiplicities,
+partial commitments and a conditional serial hiding bound. Completing the
+bus census, checking concrete hash paths, establishing correlated opening
+privacy and bounding observable failures remain open. X509 consensus use returns the typed
 `JointSecurityReductionIncomplete` failure. Component error arithmetic alone is insufficient.
 Reviewer signatures, soundness/resource capture pins and unrelated protocol
 qualification are not runtime validity authority. Fixed parameters, current

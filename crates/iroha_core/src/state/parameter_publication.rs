@@ -183,6 +183,61 @@ impl StateTransaction<'_, '_> {
         let parameters = ParameterIngressAttemptError::observe(|| {
             current.prepare_parameter_with_cadence(next, cadence, pool)
         })?;
+        {
+            use super::WorldReadOnly;
+            use crate::governance::parliament_anonymous::{
+                ballot_capacity, world_pass::AnonymousPassWorldErrorV1 as PassError,
+            };
+            use iroha_data_model::parameter::{
+                BlockParameter, ParliamentBallotParametersV1, SumeragiParameter,
+            };
+
+            // Genesis may install a signed cadence after the ballot policy. In either
+            // order, check the exact successor graph before preparing its notification.
+            let changes_limits = cadence.is_some()
+                || matches!(
+                    next,
+                    Parameter::Block(
+                        BlockParameter::MaxTransactions(_)
+                            | BlockParameter::FastpqSource(_)
+                            | BlockParameter::ExecutionOutput(_)
+                    ) | Parameter::Sumeragi(SumeragiParameter::MaxBlockBytes(_))
+                );
+            if matches!(next, Parameter::Custom(custom)
+                if custom.id().name().as_ref() == ParliamentBallotParametersV1::PARAMETER_ID_STR)
+                || (changes_limits
+                    && (current
+                        .custom()
+                        .contains_key(ParliamentBallotParametersV1::parameter_id())
+                        || crate::runtime::parliament_anonymous_installed(
+                            self.world.runtime_selection(),
+                        )
+                        .map_err(|_| {
+                            ParameterChangeError::Deferred(
+                                ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+                            )
+                        })?))
+            {
+                let height = self.block_height();
+                let next_bytes = height
+                    .checked_add(1)
+                    .filter(|_| height > 1)
+                    .and_then(|next| self.world.consensus_schedule().get(next))
+                    .map(|slot| slot.params().max_block_bytes);
+                ballot_capacity::validated_successor(
+                    &*self.world,
+                    parameters.successor(),
+                    next_bytes,
+                )
+                .map_err(|error| match error {
+                    PassError::Execution(original) => ParameterChangeError::Deferred(original),
+                    PassError::Policy(reason) => ParameterChangeError::Invalid(reason),
+                    _ => ParameterChangeError::Deferred(
+                        ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+                    ),
+                })?;
+            }
+        }
         if let Parameter::Custom(custom) = next {
             if custom.id().name().as_ref()
                 == iroha_data_model::zk_validity_policy::ZkValidityPolicyV1::PARAMETER_ID_STR

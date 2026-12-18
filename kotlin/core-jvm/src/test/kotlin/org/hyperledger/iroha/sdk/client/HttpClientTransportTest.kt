@@ -4736,6 +4736,7 @@ class HttpClientTransportTest {
             val hash = "ab".repeat(32)
             val executor = StubResponseExecutor(
                 statusCode = 200,
+                contentType = "application/json",
                 body = """{"hash":"$hash","status":{"kind":"$kind"},"scope":"global","resolved_from":"state"}"""
                     .toByteArray(StandardCharsets.UTF_8),
             )
@@ -4767,6 +4768,7 @@ class HttpClientTransportTest {
                 val hash = "ab".repeat(32)
                 val executor = StubResponseExecutor(
                     statusCode = 200,
+                    contentType = "application/json",
                     body =
                         """{"hash":"$hash","status":{"kind":"$kind"$statusFields},"scope":"global","resolved_from":"$source"}"""
                             .toByteArray(StandardCharsets.UTF_8),
@@ -4856,7 +4858,7 @@ class HttpClientTransportTest {
             assertContains(error.message.orEmpty(), "height")
         }
         val body = """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}"""
-        val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray())
+        val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray(), contentType = "application/json")
         HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
             val error = assertFailsWith<CompletionException> {
                 client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1)).join()
@@ -4894,7 +4896,7 @@ class HttpClientTransportTest {
         val hash = "ab".repeat(32)
         fun observe(height: String, source: String = "state"): Map<String, Any> {
             val body = """{"hash":"$hash","status":{"kind":"Applied","block_height":$height},"scope":"global","resolved_from":"$source"}"""
-            val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray())
+            val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray(), contentType = "application/json")
             return HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
                 client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1)).join()
             }
@@ -5038,6 +5040,7 @@ class HttpClientTransportTest {
         val hash = "fd".repeat(32)
         val executor = StubResponseExecutor(
             statusCode = 200,
+            contentType = "application/json",
             body = """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}"""
                 .toByteArray(StandardCharsets.UTF_8),
         )
@@ -6392,6 +6395,7 @@ class HttpClientTransportTest {
             return CompletableFuture.completedFuture(
                 TransportResponse.builder()
                     .setStatusCode(statusCode)
+                    .apply { if (body.isNotEmpty()) addHeader("Content-Type", "application/json") }
                     .setBody(body.toByteArray(StandardCharsets.UTF_8))
                     .build(),
             )
@@ -6436,6 +6440,7 @@ class HttpClientTransportTest {
                 return CompletableFuture.completedFuture(
                     TransportResponse.builder()
                         .setStatusCode(200)
+                        .addHeader("Content-Type", "application/json")
                         .setBody(
                             """{"hash":"$expectedHash","status":{"kind":"$kind"${if (kind == "Applied") ",\"block_height\":7" else ""}},"scope":"global","resolved_from":"${if (kind == "Applied") "state" else "cache"}"}"""
                                 .toByteArray(StandardCharsets.UTF_8),

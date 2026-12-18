@@ -668,15 +668,18 @@ impl<'a> PenaltyApplier<'a> {
                 std::thread::yield_now();
                 continue;
             }
-            let view = self.state.view();
-            let result = Self::parent_snapshot(
-                &view,
-                block_header.height().get(),
-                self.state.evidence_preparation_budget(),
-                self.state.stake_index_budget(),
-            )
-            .and_then(|snapshot| {
-                drop(view);
+            let snapshot =
+                super::evidence::retire_obsolete_admissions(self.state, generation_before)
+                    .map_err(selection_report)
+                    .and_then(|()| {
+                        Self::parent_snapshot(
+                            &self.state.view(),
+                            block_header.height().get(),
+                            self.state.evidence_preparation_budget(),
+                            self.state.stake_index_budget(),
+                        )
+                    });
+            let result = snapshot.and_then(|snapshot| {
                 let admissions = if include_admissions {
                     super::evidence::pending_evidence_admissions(
                         self.state,
@@ -818,13 +821,13 @@ impl<'a> PenaltyApplier<'a> {
                         })?;
                         let original_exposure =
                             original_slashable_exposure(&snapshot.stake_index, lane_id, validator)?;
-                        if &current_exposure > original_exposure {
+                        if current_exposure.cmp_quantity(original_exposure).is_gt() {
                             return Err(eyre!(
                                 "slashable exposure increased while planning one penalty bundle"
                             ));
                         }
                         let amount = funded_actions::slash_amount(
-                            &current_exposure,
+                            current_exposure,
                             snapshot.max_slash_bps,
                             actions.budget(),
                         )?;

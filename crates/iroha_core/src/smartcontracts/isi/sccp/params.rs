@@ -98,8 +98,7 @@ pub fn validate_staking_policy(
         return Err(SccpPolicyError::ZeroSlashRate);
     }
     parameters.validate_against(&SccpParameterContextV1 {
-        parliament_sccp_attempt_latency_ms:
-            super::parliament_iface::parliament_sccp_attempt_latency_ms(),
+        parliament_sccp_attempt_latency_ms: super::parliament_iface::release_latency_floor_ms(),
         unbonding_delay_ms,
     })?;
     for (generation, owner) in world.sccp_committee_generations().iter() {

@@ -18,7 +18,7 @@ const applied = {
   status: { kind: "Applied", block_height: 1 },
 };
 
-function fixture() {
+function fixture(input = wire) {
   const calls = [];
   const api = _createTransactionApi(createNativeRuntime({
     signTransaction() {
@@ -41,7 +41,7 @@ function fixture() {
     calls.push({ id, intervalMs, timeoutMs });
     return applied;
   };
-  return { calls, client, submit: (options) => api.submitSignedTransaction(client, wire, options) };
+  return { calls, client, submit: (options) => api.submitSignedTransaction(client, input, options) };
 }
 
 test("submitSignedTransaction checks wait options before signing, hashing or submission", async () => {
@@ -70,6 +70,34 @@ test("submitSignedTransaction retains the original wait options across the POST"
   Object.assign(options, { waitForCommit: false, pollIntervalMs: -1, timeoutMs: -1 });
   assert.deepEqual(await pending, { hash, submission: { accepted: true }, status: applied });
   assert.deepEqual(calls, ["hash", "submit", { id: hash, intervalMs: 0, timeoutMs: 1200 }]);
+});
+
+test("submitSignedTransaction checks and retains its waiter before dispatch", async () => {
+  const { client, calls, submit } = fixture();
+  const wait = client.waitForTransactionStatus;
+  client.waitForTransactionStatus = undefined;
+  await assert.rejects(submit({ waitForCommit: true }), /waitForTransactionStatus/u);
+  assert.deepEqual(calls, []);
+  assert.equal((await submit({ waitForCommit: false })).hash, hash);
+  client.waitForTransactionStatus = wait;
+  client.submitTransaction = async () => { client.waitForTransactionStatus = undefined; };
+  assert.deepEqual((await submit({ waitForCommit: true })).status, applied);
+});
+
+test("submitSignedTransaction validates delegated finality after duplicate admission", async () => {
+  const { client, submit } = fixture();
+  client.submitTransaction = async () => {
+    throw new ToriiHttpError({ status: 409, expected: [202], envelopeCode: "already_committed" });
+  };
+  for (const status of [
+    undefined, { ...applied, hash: "cd".repeat(32) }, { ...applied, scope: "local" },
+    { ...applied, resolved_from: "cache" }, { ...applied, status: { kind: "Rejected" } },
+    { ...applied, status: { kind: "Applied", block_height: 0 } },
+  ]) {
+    client.waitForTransactionStatus = async () => status;
+    await assert.rejects(submit({ waitForCommit: true }),
+      (error) => error.hashHex === hash && /Applied/u.test(error.message));
+  }
 });
 
 test("submitSignedTransaction polls the local hash after typed duplicate responses only when waiting", async () => {
@@ -153,4 +181,18 @@ test("Node and browser 409 decoding requires a duplicate envelope and consistent
       },
     );
   }
+});
+
+test("submitSignedTransaction takes ownership of the bytes before consulting a delegate", async () => {
+  const input = Buffer.from(wire);
+  const { client, submit } = fixture(input);
+  const wait = client.waitForTransactionStatus;
+  Object.defineProperty(client, "waitForTransactionStatus", {
+    get() {
+      input.fill(0);
+      return wait;
+    },
+  });
+  client.submitTransaction = async (sent) => assert.deepEqual(sent, wire);
+  assert.deepEqual((await submit({ waitForCommit: true })).status, applied);
 });

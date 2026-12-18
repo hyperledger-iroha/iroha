@@ -97,6 +97,7 @@ use norito::{
     derive::{JsonDeserialize, JsonSerialize},
 };
 
+pub(crate) mod ballot_capacity;
 pub(crate) mod ballot_input;
 pub mod ballot_lifecycle;
 mod capacity;
@@ -105,6 +106,7 @@ pub mod credentials;
 pub mod deliberation;
 pub mod election;
 pub(crate) mod pass;
+pub(crate) mod qualification;
 mod restore;
 pub mod schedule;
 pub(crate) mod world_pass;

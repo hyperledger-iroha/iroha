@@ -41,17 +41,16 @@ def exposure (s : State) (v : Validator) (h : Nat) : Except Err (List (ShareKey 
   return (rows,← addQuantity eligible p)
 
 /-- At an offence height the eligible lots form a prefix in the canonical height order. -/
-def debitLots (h loss : Nat) (lots : Lots) : Lots × Nat :=
-  let liable := ((lots.takeWhile (·.1 <= h)).map Prod.snd).sum
-  let part := min liable loss
-  ((takeLots lots part).2, loss - part)
+def debitLots (h loss : Nat) (lots : Lots) : Except Err (Lots × Nat) := do
+  let left ← get (remainingAfterLots (lots.takeWhile (·.1 <= h)) loss) .arithmetic
+  return ((takeLots lots (loss - left)).2, left)
 
 def debitPending (h : Nat) (rs : List (Nat × Unbond)) (remaining : Nat) :
     Except Err (List (Nat × Unbond)) := do
   let (rev,n) ← rs.foldlM (init := ([],remaining)) fun (acc,n) (id,u) => do
     if n == 0 || h > u.slashThrough then pure ((id,u)::acc,n) else
-      let (lots,left) := debitLots h n u.lots
-      let amount ← subQuantity u.amount (n-left)
+      let (lots,left) ← debitLots h n u.lots
+      let amount ← subQuantity u.amount (← subQuantity n left)
       pure (if amount == 0 then acc else (id,{u with amount, lots})::acc,left)
   check (n == 0)
   return rev.reverse
@@ -81,9 +80,11 @@ def debitShares (rows : List (ShareKey × Share)) (v : Validator) (h amount expo
       let cumulative ← addQuantity d.cumulative (← shareExposure h sh)
       check (total > 0) .arithmetic
       let allocated := cumulativeLoss loss cumulative total
+      -- The rounded quotient must fit before subtracting the previous quotient.
+      check (representable allocated) .arithmetic
       let part ← subQuantity allocated d.allocated
       pure (part,{d with cumulative, allocated})
-    let (lots,left) := debitLots h part sh.lots
+    let (lots,left) ← debitLots h part sh.lots
     let delta ← subQuantity part left
     let bonded ← subQuantity sh.bonded delta
     let pending ← debitPending h sh.pending left

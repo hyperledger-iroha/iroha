@@ -1,6 +1,7 @@
 //! Drive an attempt from its committed reducer and the public casting board.
 
 mod decision;
+pub(crate) use decision::sortition_intent;
 mod plan;
 mod policy_votes;
 pub use plan::Plan;
@@ -31,7 +32,7 @@ use super::{actions, journal, keepalive, wallet};
 use crate::{Run, RunContext};
 
 /// Read and validate the node's complete committed record against the selected network.
-pub(super) fn read_attempt(client: &Client, id: &GovernanceAttemptId) -> Result<Attempt> {
+pub(crate) fn read_attempt(client: &Client, id: &GovernanceAttemptId) -> Result<Attempt> {
     let bytes = client.anonymous_parliament_attempt(id)?;
     let state: Attempt =
         norito::decode_from_bytes(&bytes).wrap_err("invalid Parliament attempt frame")?;

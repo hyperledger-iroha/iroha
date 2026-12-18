@@ -138,7 +138,7 @@ isi "iroha.runtime.contain.v1" where
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(crate) fn preserves_obligations(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn required(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn supports(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn executable(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(in crate::smartcontracts::isi::sccp) fn executable(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn preserves("]
   model := contain
   characterization := [contain_ok]
