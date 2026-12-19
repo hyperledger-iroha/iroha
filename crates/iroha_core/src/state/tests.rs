@@ -1580,8 +1580,6 @@ ledger::nft::create_for_all_users();
         iroha_genesis::GENESIS_DOMAIN_ID.clone(),
         Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&contract_authority),
     );
-    Register::account(Account::new(contract_authority.clone()))
-        .execute(&authority, &mut state_transaction).expect("register exact native-network contract subject");
     let_row! { entrypoint_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanUseContractPermission {
         contract: contract_address.clone(), permission: "CanInvokeContractEntrypoint".parse().expect("valid contract permission name"),
     }.into() };
@@ -28095,9 +28093,6 @@ state_test! { sync raw_ivm_trigger_enforces_entrypoint_authorization_before_argu
         Register::account(new_sample_account(&ALICE_ID))
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-        Register::account(Account::new(contract_subject.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register raw trigger contract subject");
         stx.world.bind_inactive_contract_subject_for_testing(
             contract_address.clone(),
             ALICE_ID.clone(),
@@ -28588,9 +28583,6 @@ state_test! { sync contract_call_trigger_enforces_entrypoint_and_hold_before_arg
         Register::account(new_sample_account(&ALICE_ID))
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-        Register::account(Account::new(contract_subject.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register ContractCall trigger contract subject");
         stx.world.bind_inactive_contract_subject_for_testing(
             contract_address.clone(),
             ALICE_ID.clone(),
@@ -28905,9 +28897,6 @@ state_test! { sync execute_data_trigger_supports_alias_resolve_and_json_amount_t
         Register::account(new_sample_account(&BOB_ID))
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-        Register::account(Account::new(contract_subject.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register alias-transfer callback contract subject");
         stx.world.bind_inactive_contract_subject_for_testing(
             contract_address.clone(),
             ALICE_ID.clone(),
