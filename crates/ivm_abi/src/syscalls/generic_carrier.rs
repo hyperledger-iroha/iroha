@@ -5,7 +5,7 @@
 
 use super::{AbiSurfaceError, append_abi_field, build_abi_surface_descriptor};
 
-/// Named restricted carrier host; the engine and root selection must select this exact identity.
+/// The restricted carrier host requires this exact identity in the root selection.
 pub const GENERIC_CARRIER_HOST_PROFILE: &str = "iroha.ivm.generic_carrier.v1";
 
 pub(super) const SYSCALLS: &[u32] = &[
@@ -40,19 +40,14 @@ pub(super) fn descriptor() -> Result<Vec<u8>, AbiSurfaceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{IvmEngine, IvmProfileId, SyscallPolicy, pointer_abi::PointerType};
+    use crate::{IvmProfileId, SyscallPolicy, pointer_abi::PointerType};
 
     #[test]
     fn carrier_profile_is_exact_separate_and_has_only_its_closed_surface() {
         let policy = SyscallPolicy::AbiV1GenericCarrier;
         let profile = IvmProfileId::C10_GENERIC_CARRIER;
         assert_eq!(profile.policy(), policy);
-        assert_eq!(profile.engine(), IvmEngine::C10);
         assert_eq!(IvmProfileId::of_policy(policy), profile);
-        assert_eq!(
-            IvmProfileId::of_engine_policy(IvmEngine::Baseline, policy),
-            None
-        );
         assert_eq!(
             IvmProfileId::of_abi_hash(&profile.abi_hash()),
             Some(profile)
@@ -62,7 +57,6 @@ mod tests {
             Some(policy)
         );
         for previous in [
-            IvmProfileId::BASELINE_ABI_V1,
             IvmProfileId::C10_ABI_V1,
             IvmProfileId::C10_RUNTIME_LIFECYCLE,
         ] {

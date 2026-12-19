@@ -154,17 +154,19 @@ fn shape(transaction: &SignedTransaction) -> Result<(usize, usize)> {
         transaction.nonce().is_none(),
         "sizing and workflow signing must retain the fixture's fixed absent-nonce geometry"
     );
-    let frame = norito::encode_canonical(transaction)?;
+    // Count the canonical serializer independently of the actual V1 HTTP wire.
+    // The exact/first-over test below also materializes both full Norito frames.
+    let frame = transaction.canonical_frame_len()?;
     let wire = transaction.encode_wire_v1()?;
     let align = norito::core::archived_payload_align::<SignedTransaction>();
     let padding = (align - norito::core::Header::SIZE % align) % align;
     ensure!(norito::core::Header::SIZE == 40);
     ensure!(wire.first() == Some(&1));
     ensure!(
-        frame.len() == wire.len() - 1 + 40 + padding,
+        frame == wire.len() - 1 + 40 + padding,
         "committed signed-frame and V1 HTTP extents must not be conflated"
     );
-    Ok((frame.len(), wire.len()))
+    Ok((frame, wire.len()))
 }
 
 fn sized_request(
@@ -261,6 +263,7 @@ fn native_payment_exact_fixed_frame_and_first_excess_byte_use_real_signed_terms(
             SIGNED_FRAME_CAP + extra,
         )?;
         let (frame, wire) = shape(&transaction)?;
+        ensure!(frame == norito::encode_canonical(&transaction)?.len());
         ensure!(frame == SIGNED_FRAME_CAP + extra && wire < frame);
         ensure!(
             parameters
@@ -429,6 +432,84 @@ fn exact_payment(
     Ok(payload)
 }
 
+// Only independent, read-only validator checks may overlap. Each verifier still
+// walks its own prefix in order. No shared SDK journal is opened in these workers.
+fn read_pairs<P: Sync, T: Send>(
+    peers: &[P],
+    deadline: Instant,
+    read: impl Fn(usize, &P) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+    let chain = chain_discriminant();
+    let mut results = Vec::with_capacity(peers.len());
+    for pair in peers.chunks(2) {
+        let start = results.len();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::with_capacity(pair.len());
+            for (offset, peer) in pair.iter().enumerate() {
+                let read = &read;
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = ChainDiscriminantGuard::enter(chain);
+                    ensure!(Instant::now() < deadline, "validator read deadline elapsed");
+                    read(start + offset, peer)
+                })?);
+            }
+            // Reap both workers before propagating the first error in validator order.
+            let joined: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+            for result in joined {
+                results.push(result.map_err(|_| eyre!("validator read panicked"))??);
+            }
+            ensure!(Instant::now() < deadline, "validator read deadline elapsed");
+            Ok(())
+        })?;
+    }
+    Ok(results)
+}
+
+#[test]
+fn native_payment_validator_reads_preserve_context_order_and_deadline() -> Result<()> {
+    use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    let _guard = ChainDiscriminantGuard::enter(73);
+    let deadline = Instant::now() + CASE_TIMEOUT;
+    let (ready, receive) = mpsc::channel();
+    let receive = Mutex::new(receive);
+    let count = AtomicUsize::new(0);
+    let rows = read_pairs(&[9, 8, 7, 6], deadline, |i, peer| {
+        assert_eq!(chain_discriminant(), 73);
+        assert_eq!(count.fetch_add(1, Ordering::SeqCst) / 2, i / 2);
+        if i % 2 == 0 {
+            assert_eq!(
+                receive
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))?,
+                i + 1
+            );
+        } else {
+            ready.send(i)?;
+        }
+        Ok((i, *peer))
+    })?;
+    assert_eq!(rows, [(0, 9), (1, 8), (2, 7), (3, 6)]);
+    let expired = read_pairs(&[1], Instant::now(), |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(expired.is_err());
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+    let refused = read_pairs::<_, ()>(&[1, 2, 3], deadline, |i, _| {
+        assert!(i < 2);
+        Err(eyre!("refused {i}"))
+    });
+    assert_eq!(refused.unwrap_err().to_string(), "refused 0");
+    Ok(())
+}
+
 fn check_balances(
     network: &Network,
     payer: &AccountId,
@@ -438,7 +519,7 @@ fn check_balances(
     deadline: Instant,
 ) -> Result<()> {
     ensure!(matches!((attempts, transferred), (0 | 1, 0) | (2, 250_000)));
-    for peer in network.validators() {
+    read_pairs(network.validators(), deadline, |_, peer| {
         let payer_client = peer
             .client_for(payer, key(0x76).private_key().clone())
             .with_request_deadline(deadline)?;
@@ -479,8 +560,8 @@ fn check_balances(
             account_snapshot(&system, &ALICE_ID)?.get(&AssetId::of(fee_asset(), ALICE_ID.clone()))
                 == Some(&Quantity::from(100_u32))
         );
-        ensure!(Instant::now() < deadline);
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -510,8 +591,11 @@ fn submit_maximum_payments(
     recipient: &AccountId,
     deadline: Instant,
 ) -> Result<MaximumPayments> {
+    let start = deadline - CASE_TIMEOUT;
     ensure!(network.validators().len() == 4);
     let (wire, selected) = pins(network)?;
+    let initial = verifier(&wire, &selected)?;
+    ensure!(initial.authenticated_height().is_none());
     let gateway = network.validators()[0]
         .client_for(payer, key(0x76).private_key().clone())
         .with_request_deadline(deadline)?;
@@ -551,6 +635,10 @@ fn submit_maximum_payments(
         ensure!(bounded(rt, deadline, peer.status())??.blocks == 1);
     }
     check_balances(network, payer, recipient, 0, 0, deadline)?;
+    eprintln!(
+        "native_payment_elapsed_ms ingress={}",
+        start.elapsed().as_millis()
+    );
     let stores = network.env_dir().join("maximum-payment-workflows");
     let options = NativePaymentRunOptions {
         workflow: WorkflowRunOptions {
@@ -576,7 +664,7 @@ fn submit_maximum_payments(
             stores.join("rejected"),
         )?),
         payment_finality(stores.join("rejected-finality"))?,
-        verifier(&wire, &selected)?,
+        initial.clone(),
     )?;
     let failed = bounded(
         rt,
@@ -593,6 +681,10 @@ fn submit_maximum_payments(
         rejected_payment::authenticate_rejection(network, &wire, &selected, &rejected, identity, 2),
     )??;
     check_balances(network, payer, recipient, 1, 0, deadline)?;
+    eprintln!(
+        "native_payment_elapsed_ms rejection={}",
+        start.elapsed().as_millis()
+    );
     let (request, _) = sized_request(
         gateway.account_client(),
         network.network_id(),
@@ -606,9 +698,13 @@ fn submit_maximum_payments(
         request.clone(),
         Arc::new(FileWorkflowStorage::open_or_create(stores.join("success"))?),
         payment_finality(stores.join("success-finality"))?,
-        verifier(&wire, &selected)?,
+        initial.clone(),
     )?;
     let completed = bounded(rt, deadline, operation.submit(&options))??;
+    eprintln!(
+        "native_payment_elapsed_ms applied={}",
+        start.elapsed().as_millis()
+    );
     ensure!(completed.receipt.settlement().block_height == 3);
     ensure!(completed.receipt.settlement().metadata == request.intent().metadata);
     ensure!(
@@ -634,11 +730,10 @@ fn submit_maximum_payments(
     );
     bounded(rt, deadline, network.ensure_blocks(3))??;
     bounded(rt, deadline, wait_for_applied_height(network, 3))??;
-    let mut decisions = [None; 2];
-    let mut histories = Vec::with_capacity(network.validators().len());
-    for (index, peer) in network.validators().iter().enumerate() {
+    let observations = read_pairs(network.validators(), deadline, |index, peer| {
         let client = peer.client().with_request_deadline(deadline)?;
-        let mut trusted = verifier(&wire, &selected)?;
+        let mut trusted = initial.clone();
+        let mut decisions = [None; 2];
         // A fresh verifier admits only the height after its prefix: this peer's
         // genesis decision is authenticated before either payment.
         for (height, hash) in [(1, None), (2, Some(rejected_hash)), (3, Some(success_hash))] {
@@ -654,12 +749,7 @@ fn submit_maximum_payments(
             };
             let payload_len = exact_payment(&verified, hash)?;
             let decision = (verified.context_id(), verified.header());
-            let expected = &mut decisions[usize::try_from(height - 2)?];
-            ensure!(
-                expected.is_none_or(|previous| previous == decision),
-                "validators disagree on certified decision"
-            );
-            *expected = Some(decision);
+            decisions[usize::try_from(height - 2)?] = Some(decision);
             if height == 3 {
                 ensure!(verified.context_id() == success_context);
             }
@@ -672,9 +762,23 @@ fn submit_maximum_payments(
                 deadline,
             )?;
         }
+        Ok((trusted, decisions))
+    })?;
+    let decisions = observations[0].1;
+    let mut histories = Vec::with_capacity(observations.len());
+    for (trusted, observed) in observations {
+        ensure!(
+            observed == decisions,
+            "validators disagree on certified decision"
+        );
         histories.push(trusted);
     }
+    ensure!(initial.authenticated_height().is_none());
     check_balances(network, payer, recipient, 2, 250_000, deadline)?;
+    eprintln!(
+        "native_payment_elapsed_ms live={}",
+        start.elapsed().as_millis()
+    );
     drop(inbox);
     drop(completed);
     drop(operation);
@@ -689,6 +793,10 @@ fn submit_maximum_payments(
         decisions.map(|value| value.expect("each independently verified maximum block")),
         deadline,
     )?;
+    eprintln!(
+        "native_payment_elapsed_ms cold={}",
+        start.elapsed().as_millis()
+    );
     Ok(MaximumPayments {
         wire,
         selected,
@@ -704,6 +812,22 @@ fn submit_maximum_payments(
         customer,
         destination,
     })
+}
+
+// Walk each journal once per validator, without competing for the same
+// validator's finality capacity or opening the same journal twice at once.
+fn recovery_pairs<T>(clients: &[T]) -> Result<impl Iterator<Item = (&T, &T)>> {
+    ensure!(clients.len() >= 2, "recovery needs distinct validators");
+    Ok(clients.iter().zip(clients.iter().cycle().skip(1)))
+}
+
+#[test]
+fn native_payment_recovery_visits_each_validator_once_per_journal() -> Result<()> {
+    assert!(recovery_pairs(&[0]).is_err());
+    let clients = [0, 1, 2, 3];
+    let pairs: Vec<_> = recovery_pairs(&clients)?.map(|(&a, &b)| (a, b)).collect();
+    assert_eq!(pairs, [(0, 1), (1, 2), (2, 3), (3, 0)]);
+    Ok(())
 }
 
 #[inline(never)]
@@ -723,6 +847,11 @@ fn recover_maximum_payments(
     )??;
     bounded(rt, deadline, network.ensure_blocks(3))??;
     bounded(rt, deadline, wait_for_applied_height(network, 3))??;
+    let start = deadline - CASE_TIMEOUT;
+    eprintln!(
+        "native_payment_elapsed_ms restarted={}",
+        start.elapsed().as_millis()
+    );
     let restarted_pids = transport::processes(network, rt, deadline)?;
     ensure!(
         restarted_pids
@@ -730,7 +859,11 @@ fn recover_maximum_payments(
             .zip(&case.original_pids)
             .all(|(now, old)| now != old)
     );
-    for (peer, history) in network.validators().iter().zip(&case.histories) {
+    let initial = verifier(&case.wire, &case.selected)?;
+    ensure!(initial.authenticated_height().is_none());
+    ensure!(network.validators().len() == case.histories.len());
+    let clients = read_pairs(network.validators(), deadline, |index, peer| {
+        let history = &case.histories[index];
         let resumed = peer
             .client_for(payer, key(0x76).private_key().clone())
             .with_request_deadline(deadline)?;
@@ -750,13 +883,35 @@ fn recover_maximum_payments(
             ensure!(tip.height() == 3 && tip.context_id() == case.success_context);
             exact_payment(&tip, case.success_hash)?;
         }
+        Ok(resumed)
+    })?;
+    eprintln!(
+        "native_payment_elapsed_ms challenged={}",
+        start.elapsed().as_millis()
+    );
+    for (resumed, rejected) in recovery_pairs(&clients)? {
         let success = resumed.account_client().native_payment(
             case.request.clone(),
             Arc::new(FileWorkflowStorage::open_or_create(stores.join("success"))?),
             payment_finality(stores.join("success-finality"))?,
-            verifier(&case.wire, &case.selected)?,
+            initial.clone(),
         )?;
-        let receipt = bounded(rt, deadline, success.recover(&case.options))??
+        let failure = rejected.account_client().native_payment(
+            case.rejected.clone(),
+            Arc::new(FileWorkflowStorage::open_or_create(
+                stores.join("rejected"),
+            )?),
+            payment_finality(stores.join("rejected-finality"))?,
+            initial.clone(),
+        )?;
+        // Both calls finish before either store is reopened by the next pair.
+        let (paid, refused) = bounded(rt, deadline, async {
+            tokio::join!(
+                success.recover(&case.options),
+                failure.recover(&case.options)
+            )
+        })?;
+        let receipt = paid?
             .receipt
             .ok_or_else(|| eyre!("maximum receipt absent after restart"))?;
         ensure!(
@@ -774,15 +929,7 @@ fn recover_maximum_payments(
                     notification_pending: true
                 }
         );
-        let failure = resumed.account_client().native_payment(
-            case.rejected.clone(),
-            Arc::new(FileWorkflowStorage::open_or_create(
-                stores.join("rejected"),
-            )?),
-            payment_finality(stores.join("rejected-finality"))?,
-            verifier(&case.wire, &case.selected)?,
-        )?;
-        let recovery = bounded(rt, deadline, failure.recover(&case.options))??;
+        let recovery = refused?;
         ensure!(recovery.receipt.is_none());
         let recovered_carrier = recovery
             .carrier
@@ -790,6 +937,8 @@ fn recover_maximum_payments(
             .ok_or_else(|| eyre!("rejected carrier missing"))?;
         let recovered_identity = rejected_payment::rejected_identity(recovered_carrier)?;
         ensure!(recovered_identity == case.identity);
+    }
+    for resumed in clients {
         ensure!(bounded(rt, deadline, resumed.client().status().get())??.blocks == 3);
     }
     check_balances(network, payer, recipient, 2, 250_000, deadline)?;
@@ -812,7 +961,8 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
         stringify!(fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recovery),
     )?
     .ok_or_else(|| eyre!("required fixed-cap network must not skip"))?;
-    let deadline = Instant::now() + CASE_TIMEOUT;
+    let start = Instant::now();
+    let deadline = start + CASE_TIMEOUT;
     let result = (|| -> Result<()> {
         let case = submit_maximum_payments(&network, &rt, &payer, &recipient, deadline)?;
         let replay = || {
@@ -828,9 +978,21 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
             )
         };
         let checked = replay()?;
+        eprintln!(
+            "native_payment_elapsed_ms first_replay={}",
+            start.elapsed().as_millis()
+        );
         checked.report(allowance::Phase::BeforeRestart, &network);
         recover_maximum_payments(&network, &rt, &payer, &recipient, &case, deadline)?;
+        eprintln!(
+            "native_payment_elapsed_ms recovered={}",
+            start.elapsed().as_millis()
+        );
         let restored = replay()?;
+        eprintln!(
+            "native_payment_elapsed_ms second_replay={}",
+            start.elapsed().as_millis()
+        );
         ensure!(
             restored == checked,
             "maximum payment state changed on restart"

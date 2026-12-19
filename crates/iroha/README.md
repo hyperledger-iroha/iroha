@@ -608,10 +608,14 @@ cold restart can continue beyond one proof-read allowance. It remains bound to
 the original genesis, payment and exact carrier. Encrypted bytes alone grant
 no outcome authority. Within a single read, identical
 complete checkpoints may share one verified block. Each carrier and business
-pin still has its identity and outcome checked independently. An enclosing
-decoder budget retains every original verification charge. A rejected duplicate
-carrier remains
-rejected even when original business success is recovered. Status-only expiry,
+pin still has its identity and outcome checked independently. For the next
+height, the SDK retains the original HTTP proof with its decoded proposal until
+the selected verifier authenticates the parent, committee, schedule and
+availability. Only a successful checkpoint write advances shared progress.
+Same-height proofs still require independent certificate verification. An
+enclosing decoder budget retains every original verification charge. A rejected
+duplicate carrier remains rejected even when original business success is
+recovered. Status-only expiry,
 local read limits and failed reads never authorize a new payment identity.
 Before signing or dispatching restored bytes, the operation checks their exact
 payment and fee authorization against the retained request; journal digests alone

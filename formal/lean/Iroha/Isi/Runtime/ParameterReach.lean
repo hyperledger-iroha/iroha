@@ -169,6 +169,8 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_alias_dataspace_bootstrap_grant(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_hijiri_parameters(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_da_ingest_admission_policy(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn preserve_sccp_service(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn check_continuity(",
     "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events("]
   model := setCustom
   characterization := [setCustom_ok]

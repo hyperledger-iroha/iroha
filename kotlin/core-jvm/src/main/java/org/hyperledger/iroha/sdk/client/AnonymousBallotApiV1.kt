@@ -16,9 +16,9 @@ import org.hyperledger.iroha.sdk.client.transport.TransportResponse
  * (`specs/parliament_private_ballot_design.md` sections 6 and 12.3, slice 5): the account- and
  * session-free ballot submission and the two public whole-record reads.
  *
- * The SDK only transports and reads. It does not prove, stamp, decode or verify a ballot: a
- * native wallet produces the canonical envelope frame, and the board and attempt records are
- * returned as their canonical Norito bytes. Send the requests with [AnonymousBallotToriiClientV1].
+ * [AnonymousBallotWalletV1] prepares the canonical envelope locally. The transport returns
+ * the board and attempt as whole canonical Norito records. Send the requests with
+ * [AnonymousBallotToriiClientV1].
  */
 object AnonymousBallotApiV1 {
     /** Account- and session-free submission route (`governance.anonymous_ballot.submit`). */

@@ -29,7 +29,7 @@ SPEC.loader.exec_module(validator)
 WALLET_JNI_SYMBOLS = [
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_" + method
     for method in (
-        "revision", "openBeginWithAccountKey__J_3B_3B_3B_3B_3B", "openFinishWithAccountKey__J_3B_3B", "openCancel", "close", "activity",
+        "revision", "finalityBounds", "openBeginWithAccountKey__J_3B_3B_3B_3B_3B", "openFinishWithAccountKey__J_3B_3B", "openCancel", "close", "activity",
         "beginExchange", "endExchange", "call", "setup", "enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B",
         "enrollmentRefusal", "execute", "snapshot", "suffixUnloadStatus",
         "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload",
@@ -52,9 +52,9 @@ LOAD_ORIGINAL_JNI_SYMBOLS = [
 SPARTAN_JNI_SYMBOLS = [
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_" + method
     for method in (
-        "install", "beginAccountWithAccountKey__J_3B_3B_3B_3B_3B", "authorizeAccountWithAccountKey__J_3B_3B", "prepare", "creditStatus",
+        "install", "beginAccountWithAccountKey__J_3B_3B_3B_3B_3B", "authorizeAccountWithAccountKey__J_3B_3B", "prepare", "preparePq", "creditStatus",
         "epoch", "activationSettlement", "unloadSettlement", "issueOpenRequest",
-        "installBlacklist", "confirm", "time", "execute", "output", "verifyPayment",
+        "installBlacklist", "confirm", "time", "execute", "output", "verifyPayment", "verifyPqPayment",
         "discard",
     )
 ]
@@ -87,7 +87,12 @@ PRIVACY_JNI_SYMBOLS = [
         "nativeValidateExact12FixtureBundle",
     )
 ]
+PARLIAMENT_JNI_SYMBOLS = [
+    "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_" + method
+    for method in ("revision", "register", "registrationFrame", "disclosure", "vote", "finish", "cancel", "close")
+]
 REQUIRED_JNI_SYMBOLS = [
+    *PARLIAMENT_JNI_SYMBOLS,
     *KAGEMUSHA_JNI_SYMBOLS,
     *PRIVACY_JNI_SYMBOLS,
     "Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeBridgeAbiVersion",
@@ -299,6 +304,20 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         )
         self.assertIn('index(symbol, "connect_norito_kagemusha_") == 1', checker)
 
+    def test_parliament_wallet_symbols_match_swift_and_kotlin_consumers(self) -> None:
+        swift = (REPOSITORY_ROOT / "IrohaSwift/Sources/IrohaSwift/AnonymousBallotWalletV1.swift").read_text()
+        kotlin = (REPOSITORY_ROOT / "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AnonymousBallotWalletV1.kt").read_text()
+        names = re.findall(r'"(connect_norito_parliament_wallet_\w+_v1)"', swift)
+        self.assertEqual(len(names), 8)
+        self.assertCountEqual(names, [
+            symbol for symbol in validator.EXPECTED_REQUIRED_SYMBOLS
+            if symbol.startswith("connect_norito_parliament_wallet_")
+        ])
+        self.assertCountEqual(PARLIAMENT_JNI_SYMBOLS, [
+            "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_" + method
+            for method in re.findall(r"external fun (\w+)\(", kotlin)
+        ])
+
     def test_current_mobile_protocol_inventory_matches_required_bridge_exports(self) -> None:
         checker = (ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text(
             encoding="utf-8"
@@ -418,7 +437,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "iroha_privacy_validate_exact12_submit_proof_construction_v1",
             *(
                 symbol for symbol in current
-                if symbol.startswith("connect_norito_kagemusha_wallet_")
+                if symbol.startswith(("connect_norito_kagemusha_wallet_", "connect_norito_parliament_wallet_"))
             ),
         ):
             for mode in ("apple", "elf"):

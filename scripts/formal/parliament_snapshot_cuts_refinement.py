@@ -18,7 +18,7 @@ CUTS = """
         network: &iroha_data_model::NetworkId, height: u64,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<(), MergeLedgerCommitError> {
-        use super::parliament_anonymous_tables::{AnonymousTablesRestoreError, validate_cut};
+        use super::parliament_anonymous_tables::{AnonymousTablesRestoreError, validate_cut, validate_runtime_enactment_blocks,};
         let refused = |cut: &'static str| {
             move |error| match error {
                 AnonymousTablesRestoreError::Invalid(reason) => {
@@ -39,9 +39,15 @@ CUTS = """
                 }
             }
         };
-        validate_cut(&world.view(), chain, network, height).map_err(refused($current:literal))?;
+        {
+            let current = world.view();
+            validate_runtime_enactment_blocks(&current, budget)
+                .and_then(|()| validate_cut(&current, chain, network, height))
+                .map_err(refused($current:literal))?;
+        }
         let previous = world.try_block_and_revert(budget).map_err(StateStorageAdmissionError::World)?;
-        validate_cut(&previous, chain, network, height.saturating_sub($step:literal))
+        validate_runtime_enactment_blocks(&previous, budget)
+            .and_then(|()| validate_cut(&previous, chain, network, height.saturating_sub($step:literal)))
             .map_err(refused($predecessor:literal))
     }
 """
@@ -203,6 +209,8 @@ def generate(items):
     return f'''/-! Generated from the restored World validation in Core. The common cut type projects
 the current read view and the replacement overlay to the same World observations. -/
 -- Rust: {RESTORE}::pub(crate) fn validate_parliament_anonymous_tables(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(super) fn validate_runtime_enactment_blocks(
+-- Rust: crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs::pub fn validate_ordered(
 -- Rust: {RESTORE}::fn build_state(
 -- Rust: {STATE}::pub fn try_block_and_revert(
 
@@ -227,7 +235,9 @@ def refused (unavailable : D) (cut : String) : CutFault D L → Failure D E
   | .local _ => .executionDeferred unavailable
 
 /-- `rollback` denotes the admitted replacement overlay of `world` under its original
-budget. Each check sees the chain and network that came with this snapshot. Nat subtraction
+budget. Each `check` denotes receipt admission on this cut under the same original
+budget followed on success by its attempt and board checks. Both see the chain and
+network that came with this snapshot. Nat subtraction
 on projected u64 heights gives Rust's saturation at genesis. -/
 def validate (view : W → C) (rollback : W → B → Except E C)
     (check : C → Chain → Network → Nat → Except (CutFault D L) Unit)

@@ -632,6 +632,34 @@ fn heap_tie_key_arena_rejects_ignored_second_pass_growth_and_refunds() {
 }
 
 #[test]
+fn heap_tie_keys_must_fill_the_original_destination() {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Redirect;
+
+    impl SerializePayload for Redirect {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            if writer.is_counting() {
+                writer.write_all(&[7])?;
+                return Ok(());
+            }
+            // A serializer can replace the encoder. Give the replacement a
+            // one-byte exact child so its own offset matches the measurement.
+            // Sink is zero-sized and owns no resources.
+            *writer = Encoder::new(Box::leak(Box::new(std::io::sink())));
+            write_len_prefixed(writer, &7_u8)
+        }
+    }
+
+    let heap = BinaryHeap::from([Redirect, Redirect]);
+    let mut out = Vec::new();
+    assert!(matches!(
+        serialize_to_buffer(&heap, &mut out),
+        Err(Error::LengthMismatch)
+    ));
+    assert!(out.is_empty());
+}
+
+#[test]
 fn heap_tie_real_nested_count_work_remains_finitely_bounded() {
     // Key measurement visits each four-byte payload once. Constructing each
     // real key also measures its two one-byte child fields. Incorporating the
@@ -660,6 +688,88 @@ fn heap_tie_real_nested_count_work_remains_finitely_bounded() {
         );
         drop(heap);
         owner.finish();
+    }
+}
+
+#[test]
+fn byte_heap_ties_preserve_framing_and_allocation_by_layout() {
+    let heap = BinaryHeap::from([255_u8, 0, 255, 1, 0]);
+    let sorted = [0_u8, 0, 1, 255, 255];
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let mut expected = Vec::new();
+        write_element_sequence::<u8, _>(&mut Encoder::new(&mut expected), sorted).unwrap();
+        let mut scratch = heap.len() * size_of::<&u8>();
+        if layout != WireLayout::Dense {
+            scratch += 4 * (size_of::<[usize; 3]>() + 1);
+        }
+        let owner = context(scratch);
+        let mut actual = Vec::with_capacity(expected.len());
+        owner
+            .with(|| serialize_to_buffer(&heap, &mut actual))
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(owner.consumed_allocated_bytes(), scratch as u64);
+    }
+}
+
+#[test]
+fn adjacent_heap_ties_sort_by_payload_without_crossing_priority_boundaries() {
+    const PAYLOADS: [&[u8]; 5] = [&[], &[1; 128], &[2; 127], &[3], &[4]];
+
+    thread_local! {
+        static SERIALIZING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct Variable(PriorityTaggedHeapItem);
+
+    impl PartialOrd for Variable {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Variable {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            assert!(
+                !SERIALIZING.get(),
+                "priorities must be settled before encoding"
+            );
+            self.0.cmp(&other.0)
+        }
+    }
+
+    impl SerializePayload for Variable {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            SERIALIZING.set(true);
+            writer.write_all(PAYLOADS[usize::from(self.0.tag)])?;
+            Ok(())
+        }
+    }
+
+    // A long payload starting with 1 precedes the shorter payload starting
+    // with 2. The empty payload belongs to the second tie group only.
+    let input = [(1, 2), (2, 4), (0, 3), (1, 1), (3, 4), (2, 0), (2, 4)];
+    let heap = BinaryHeap::from(
+        input.map(|(priority, tag)| Variable(PriorityTaggedHeapItem { priority, tag })),
+    );
+    let scratch = heap.len() * size_of::<&Variable>() + 5 * size_of::<[usize; 3]>() + 128 + 127 + 2;
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let mut expected = Vec::new();
+        write_seq_len(&mut expected, heap.len() as u64).unwrap();
+        for tag in [3, 1, 2, 0, 4, 4, 4] {
+            let bytes = PAYLOADS[tag];
+            write_len(&mut expected, bytes.len() as u64).unwrap();
+            expected.extend_from_slice(bytes);
+        }
+        let owner = context(scratch);
+        let mut out = Vec::with_capacity(expected.len());
+        SERIALIZING.set(false);
+        owner.with(|| serialize_to_buffer(&heap, &mut out)).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(owner.consumed_allocated_bytes(), scratch as u64);
     }
 }
 

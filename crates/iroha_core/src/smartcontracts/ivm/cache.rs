@@ -205,8 +205,8 @@ impl PreparedContractCache {
 
     /// Original State-owned pool shared by roots and nested runtime preparation.
     ///
-    /// Every checkout reserves its VM, runtime template and idle-runtime row here,
-    /// and a refusal defers the transaction instead of rejecting it.
+    /// Each VM draws from this pool. Checkouts eligible for reuse also fund
+    /// a runtime template and attempt to reserve an optional idle-runtime row.
     /// The configuration floor covers the active runtime chain. Prepared
     /// artifacts and concurrent State users need additional capacity.
     /// TODO: Host scratch (TLV copies, decoded values, ISI and query containers)
@@ -295,7 +295,7 @@ impl PreparedContractCache {
         let key = SummaryKey::for_profile(profile, code_hash);
         let cached = self.with_store(|store| {
             loop {
-                if let Some((resident, contract)) = store.entry_or_same_engine_foreign(key) {
+                if let Some((resident, contract)) = store.entry_for_profile_or_mismatch(key) {
                     store.stats.hits = store.stats.hits.saturating_add(1);
                     store.touch(resident);
                     return Some(contract);
@@ -309,8 +309,7 @@ impl PreparedContractCache {
             }
         });
         if let Some(contract) = cached {
-            // Only the entry of exactly this profile is a result. An entry of the same engine
-            // under another named policy reports the mismatch its header check would report.
+            // A different profile must report the same mismatch as a cold header check.
             require_prepared_profile(&contract, profile)?;
             return Ok((contract, false));
         }
@@ -414,7 +413,7 @@ impl PreparedContractCache {
             return Ok(PreparedRuntimeLease {
                 cache: self.clone(),
                 key,
-                baseline,
+                baseline: Some(baseline),
                 vm: Some(vm),
                 backing: Some(backing),
             });
@@ -424,12 +423,20 @@ impl PreparedContractCache {
         vm.set_heap_max_limit(heap_limit)?;
         vm.load_prepared(contract)?;
         vm.set_gas_limit(gas_limit);
-        self.with_store(|store| {
+        let eligible = self.with_store(|store| {
             store.stats.runtime_prepared_loads =
                 store.stats.runtime_prepared_loads.saturating_add(1);
-            store.stats.runtime_template_builds =
-                store.stats.runtime_template_builds.saturating_add(1);
+            store.can_return_runtime(key)
         });
+        if !eligible || ivm::cache_memory::memory_stats().limit_bytes == 0 {
+            return Ok(PreparedRuntimeLease {
+                cache: self.clone(),
+                key,
+                baseline: None,
+                vm: Some(vm),
+                backing: None,
+            });
+        }
         // A cold template admits its image, registers and tracking from this
         // VM's State pool. Only a rooted image needs tree storage in its copy.
         // Keep that fallible allocation
@@ -437,6 +444,8 @@ impl PreparedContractCache {
         // resolve or return a prepared artifact while it is being built.
         let baseline = vm.try_runtime_template()?;
         let cacheable = self.with_store(|store| {
+            store.stats.runtime_template_builds =
+                store.stats.runtime_template_builds.saturating_add(1);
             // The artifact may have been evicted while the template was built.
             // Cache admission uses the current store, never the earlier lookup.
             let cacheable = store.capacity != 0 && store.entries.contains_key(&key.summary_key());
@@ -460,7 +469,7 @@ impl PreparedContractCache {
         Ok(PreparedRuntimeLease {
             cache: self.clone(),
             key,
-            baseline,
+            baseline: Some(baseline),
             vm: Some(vm),
             backing,
         })
@@ -592,19 +601,15 @@ impl PreparedContractStore {
         }
     }
 
-    /// The entry prepared for exactly the profile of `key`; failing that, an entry of the same
-    /// code hash under another named policy of the same engine, returned with its own key.
-    ///
-    /// The second is never a result. Policies of one engine share a fixed-header layout and a
-    /// header carries one ABI hash, so that entry proves the requested policy's own header
-    /// check refuses the artifact; the caller reports that mismatch without re-reading bytes.
-    /// Entries of another engine prove nothing about this one and are not consulted.
-    fn entry_or_same_engine_foreign(
+    /// Look up the requested profile first. If this hash is resident under another
+    /// policy, its authenticated header proves an ABI mismatch. The caller can report
+    /// that refusal without reading the bytes again.
+    fn entry_for_profile_or_mismatch(
         &self,
         key: SummaryKey,
     ) -> Option<(SummaryKey, ivm::PreparedContract)> {
         std::iter::once(key)
-            .chain(key.same_engine_foreign())
+            .chain(key.other_profiles())
             .find_map(|candidate| Some((candidate, self.entries.get(&candidate)?.clone())))
     }
     /// The first resident entry of `code_hash` in the fixed order of implemented profiles.
@@ -622,7 +627,9 @@ impl PreparedContractStore {
         self.retain_index_or_clear();
     }
     fn insert(&mut self, key: SummaryKey, contract: ivm::PreparedContract) {
-        if self.capacity == 0 {
+        // Eviction can free retention credit, but cannot make a partial
+        // measurement complete. Leave unrelated artifacts and runtimes warm.
+        if self.capacity == 0 || !contract.has_measured_metadata() {
             return;
         }
         while !contract.try_retain_allocations() {
@@ -698,18 +705,16 @@ impl SummaryKey {
     fn for_profile(profile: ivm::IvmProfileId, code_hash: Hash) -> Self {
         Self { code_hash, profile }
     }
-    /// Key under the profile of the first-release interfaces, for tests of baseline programs.
+    /// Key for the ordinary ABI V1 profile.
     #[cfg(test)]
     fn new(code_hash: Hash) -> Self {
         Self::for_profile(generic_program_profile(), code_hash)
     }
-    /// Keys of the same code hash under every other named policy of this key's engine.
-    fn same_engine_foreign(self) -> impl Iterator<Item = Self> {
+    /// Keys of the same code hash under every other named policy.
+    fn other_profiles(self) -> impl Iterator<Item = Self> {
         ivm::IvmProfileId::IMPLEMENTED
             .into_iter()
-            .filter(move |profile| {
-                profile.engine() == self.profile.engine() && *profile != self.profile
-            })
+            .filter(move |profile| *profile != self.profile)
             .map(move |profile| Self::for_profile(profile, self.code_hash))
     }
     /// The key of `code_hash` under every implemented profile, in their fixed order.
@@ -742,7 +747,7 @@ impl RuntimeKey {
             profile,
         }
     }
-    /// Key under the profile of the first-release interfaces, for tests of baseline programs.
+    /// Key for the ordinary ABI V1 profile.
     #[cfg(test)]
     fn new(code_hash: Hash, stack_limit: u64, heap_limit: u64) -> Self {
         Self::for_profile(
@@ -830,10 +835,6 @@ impl GenericProgramSummary {
     pub fn shared_program(&self) -> ivm::cache_memory::SharedAllocation<u8> {
         self.program.clone()
     }
-    /// Profile this program was validated under and executes under.
-    pub(crate) fn profile(&self) -> super::profile::ResolvedIvmProfile {
-        super::profile::ResolvedIvmProfile::of_id(self.profile)
-    }
 }
 /// Admission result for either a self-describing contract or a generic IVM program.
 #[derive(Clone, Debug)]
@@ -876,14 +877,6 @@ impl ExecutableProgramSummary {
             Self::Generic(summary) => summary.abi_hash,
         }
     }
-    /// Return the profile the program was resolved and prepared under.
-    #[must_use]
-    pub(crate) fn profile(&self) -> crate::smartcontracts::ivm::profile::ResolvedIvmProfile {
-        match self {
-            Self::Contract(summary) => summary.profile(),
-            Self::Generic(summary) => summary.profile(),
-        }
-    }
 }
 impl ProgramSummary {
     /// Prepare and summarize one complete deployable contract artifact.
@@ -902,13 +895,6 @@ impl ProgramSummary {
     pub fn prepared_contract(&self) -> &ivm::PreparedContract {
         &self.prepared
     }
-    /// Profile the contract was admitted and prepared under.
-    ///
-    /// Every later check of this summary (execution policy, restrictions, fault projection) is
-    /// keyed by it; none re-derives a profile from the artifact.
-    pub(crate) fn profile(&self) -> super::profile::ResolvedIvmProfile {
-        super::profile::ResolvedIvmProfile::of_id(self.prepared.profile_id())
-    }
     /// Return the shared bounded cache used for nested contract preparation.
     #[must_use]
     pub fn prepared_contract_cache(&self) -> PreparedContractCache {
@@ -917,7 +903,7 @@ impl ProgramSummary {
     /// Check out a warmed runtime backed by the shared prepared-artifact pool.
     ///
     /// The owned lease does not hold the cache mutex while guest code runs. Dropping it on any
-    /// success, error, or unwind path restores dirty memory chunks and returns the VM to the pool.
+    /// success, error, or unwind path resets a reusable VM or discards a one-use VM.
     ///
     /// # Errors
     /// Returns [`ivm::VMError`] if a cold runtime cannot load the validated
@@ -950,12 +936,11 @@ impl std::fmt::Debug for SharedRuntimePool {
             .finish()
     }
 }
-/// Checked-out nested-call runtime returned to the shared prepared cache on
-/// every success, error, and unwind path.
+/// Nested-call runtime returned to the shared prepared cache when eligible.
 pub struct PreparedRuntimeLease {
     cache: PreparedContractCache,
     key: RuntimeKey,
-    baseline: ivm::RuntimeTemplate,
+    baseline: Option<ivm::RuntimeTemplate>,
     vm: Option<ivm::IVM>,
     backing: Option<IdleRuntimeBacking>,
 }
@@ -976,21 +961,21 @@ impl DerefMut for PreparedRuntimeLease {
 }
 impl Drop for PreparedRuntimeLease {
     fn drop(&mut self) {
-        if let Some(vm) = self.vm.take() {
+        if let (Some(vm), Some(baseline)) = (self.vm.take(), self.baseline.take()) {
             self.cache
-                .return_runtime(self.key, self.baseline.clone(), vm, self.backing.take());
+                .return_runtime(self.key, baseline, vm, self.backing.take());
         }
     }
 }
-/// Checked-out warmed runtime that automatically returns to its cache.
+/// Checked-out runtime that automatically returns to its cache when eligible.
 ///
-/// Dropping the lease restores only dirty memory chunks and makes the same VM
-/// available to the next invocation. This avoids cloning the VM's complete
+/// Dropping a reusable lease restores only dirty memory chunks and makes the same
+/// VM available to the next invocation. This avoids cloning the VM's complete
 /// stack, heap, code image, and Merkle tree on cache hits.
 pub struct RuntimeLease<'a> {
     cache: &'a mut IvmCache,
     key: RuntimeKey,
-    baseline: ivm::RuntimeTemplate,
+    baseline: Option<ivm::RuntimeTemplate>,
     vm: Option<ivm::IVM>,
     backing: Option<IdleRuntimeBacking>,
 }
@@ -1007,9 +992,9 @@ impl DerefMut for RuntimeLease<'_> {
 }
 impl Drop for RuntimeLease<'_> {
     fn drop(&mut self) {
-        if let Some(vm) = self.vm.take() {
+        if let (Some(vm), Some(baseline)) = (self.vm.take(), self.baseline.take()) {
             self.cache
-                .return_runtime(self.key, self.baseline.clone(), vm, self.backing.take());
+                .return_runtime(self.key, baseline, vm, self.backing.take());
         }
     }
 }
@@ -1402,12 +1387,11 @@ impl IvmCache {
     ) -> Result<Option<ProgramSummary>, ivm::VMError> {
         let key = SummaryKey::for_profile(profile, code_hash);
         let Some((resident, hit)) =
-            self.with_local(|local| local.summary_or_same_engine_foreign(key))
+            self.with_local(|local| local.summary_for_profile_or_mismatch(key))
         else {
             return Ok(None);
         };
-        // Only the summary of exactly this profile is a result; another named policy of the
-        // same engine reports the mismatch its header check would report.
+        // A different profile must report the same mismatch as a cold header check.
         require_prepared_profile(&hit.prepared, profile)?;
         self.prepared_contracts.publish(hit.prepared.clone())?;
         self.stats.metadata_hits = self.stats.metadata_hits.saturating_add(1);
@@ -1489,8 +1473,8 @@ impl IvmCache {
     }
     /// Check out a warmed runtime for `summary.code_hash`, loading it if needed.
     ///
-    /// The returned lease restores and returns the VM automatically on every
-    /// exit path. Callers should attach a fresh host before execution.
+    /// The lease restores and returns a reusable VM or discards a one-use VM
+    /// on every exit path. Callers should attach a fresh host before execution.
     ///
     /// # Errors
     /// Propagates [`ivm::VMError`] when loading the runtime or applying the
@@ -1543,7 +1527,7 @@ impl IvmCache {
             self.touch_runtime(key);
             vm.activate_cached_runtime();
             vm.set_gas_limit(gas_limit);
-            (baseline, vm, Some(backing))
+            (Some(baseline), vm, Some(backing))
         } else {
             self.stats.runtime_misses = self.stats.runtime_misses.saturating_add(1);
             let mut vm = ivm::IVM::try_new_with_memory_budget(
@@ -1555,18 +1539,7 @@ impl IvmCache {
             vm.load_program_for_profile(summary.program(), summary.profile)?;
             self.stats.prepared_loads = self.stats.prepared_loads.saturating_add(1);
             vm.set_gas_limit(gas_limit);
-            self.stats.template_builds = self.stats.template_builds.saturating_add(1);
-            let baseline = vm.try_runtime_template()?;
-            let pool_missing = self.with_local(|local| !local.runtime_templates.contains_key(&key));
-            if pool_missing {
-                self.insert_runtime_pool(
-                    key,
-                    RuntimePool {
-                        available: IdleRuntimeSlot::empty(),
-                    },
-                );
-            }
-            let backing = self.prepare_runtime_backing(key);
+            let (baseline, backing) = self.prepare_runtime_return(key, &mut vm)?;
             (baseline, vm, backing)
         };
         Ok(RuntimeLease {
@@ -1585,7 +1558,7 @@ impl IvmCache {
     ) -> Result<
         (
             RuntimeKey,
-            ivm::RuntimeTemplate,
+            Option<ivm::RuntimeTemplate>,
             ivm::IVM,
             Option<IdleRuntimeBacking>,
         ),
@@ -1612,7 +1585,7 @@ impl IvmCache {
             self.touch_runtime(key);
             vm.activate_cached_runtime();
             vm.set_gas_limit(gas_limit);
-            return Ok((key, baseline, vm, Some(backing)));
+            return Ok((key, Some(baseline), vm, Some(backing)));
         }
         self.stats.runtime_misses = self.stats.runtime_misses.saturating_add(1);
         let mut vm = ivm::IVM::try_new_with_memory_budget(
@@ -1626,29 +1599,42 @@ impl IvmCache {
         if gas_limit > 0 {
             vm.set_gas_limit(gas_limit);
         }
-        self.stats.template_builds = self.stats.template_builds.saturating_add(1);
-        let baseline = vm.try_runtime_template()?;
-        let pool_missing = self.with_local(|local| !local.runtime_templates.contains_key(&key));
-        if pool_missing {
-            self.insert_runtime_pool(
-                key,
-                RuntimePool {
-                    available: IdleRuntimeSlot::empty(),
-                },
-            );
-        }
-        let backing = self.prepare_runtime_backing(key);
+        let (baseline, backing) = self.prepare_runtime_return(key, &mut vm)?;
         Ok((key, baseline, vm, backing))
     }
-    fn prepare_runtime_backing(&self, key: RuntimeKey) -> Option<IdleRuntimeBacking> {
+    fn prepare_runtime_return(
+        &mut self,
+        key: RuntimeKey,
+        vm: &mut ivm::IVM,
+    ) -> Result<(Option<ivm::RuntimeTemplate>, Option<IdleRuntimeBacking>), ivm::VMError> {
+        // A snapshot is used exclusively for reuse. Check membership before
+        // copying the guest image, then recheck after the fallible copy.
         if self.capacity == 0
             || ivm::cache_memory::memory_stats().limit_bytes == 0
             || !self.with_local(|local| local.can_return_runtime(key))
         {
-            return None;
+            return Ok((None, None));
         }
+        let baseline = vm.try_runtime_template()?;
+        self.stats.template_builds = self.stats.template_builds.saturating_add(1);
+        let cacheable = self.with_local(|local| {
+            if local.can_return_runtime(key) && !local.runtime_templates.contains_key(&key) {
+                local.insert_runtime_pool(
+                    key,
+                    RuntimePool {
+                        available: IdleRuntimeSlot::empty(),
+                    },
+                );
+            }
+            local.can_return_runtime(key)
+        });
         // No internal store guard is held while the exact original-pool row is allocated.
-        IdleRuntimeBacking::try_new(self.prepared_contracts.execution_budget()).ok()
+        let backing = if cacheable && ivm::cache_memory::memory_stats().limit_bytes != 0 {
+            IdleRuntimeBacking::try_new(self.prepared_contracts.execution_budget()).ok()
+        } else {
+            None
+        };
+        Ok((Some(baseline), backing))
     }
     /// Return a snapshot of cache counters.
     #[must_use]
@@ -1706,9 +1692,6 @@ impl IvmCache {
     fn insert_analysis(&mut self, key: SummaryKey, analysis: &ProgramAnalysis) {
         self.with_local(|local| local.insert_analysis(key, analysis));
     }
-    fn insert_runtime_pool(&mut self, key: RuntimeKey, pool: RuntimePool) {
-        self.with_local(|local| local.insert_runtime_pool(key, pool));
-    }
     fn touch_summary(&mut self, key: SummaryKey) {
         self.with_local(|local| {
             local.touch_summary(key);
@@ -1723,15 +1706,14 @@ impl IvmCache {
     }
 }
 impl LocalCacheStore {
-    /// The summary of exactly the profile of `key`; failing that, a summary of the same code
-    /// hash under another named policy of the same engine, returned with its own key. The
-    /// second is never a result (see `PreparedContractStore::entry_or_same_engine_foreign`).
-    fn summary_or_same_engine_foreign(
+    /// Prefer the exact profile. A summary under another policy supplies only
+    /// evidence of an ABI mismatch, as in `PreparedContractStore::entry_for_profile_or_mismatch`.
+    fn summary_for_profile_or_mismatch(
         &self,
         key: SummaryKey,
     ) -> Option<(SummaryKey, ProgramSummary)> {
         std::iter::once(key)
-            .chain(key.same_engine_foreign())
+            .chain(key.other_profiles())
             .find_map(|candidate| Some((candidate, self.summaries.get(&candidate)?.clone())))
     }
     /// The first resident summary of `code_hash` in the fixed order of implemented profiles.
@@ -2029,14 +2011,15 @@ mod tests {
             &format!("iroha-core-cache-tests-{variant}"),
         )
     }
-    /// The same contract declaring the cycle budget `max_cycles`.
+    /// A ZK contract declaring a trace bound.
     fn minimal_program_with_max_cycles(max_cycles: u64) -> Vec<u8> {
         minimal_program_with(
             ivm::ProgramMetadata {
+                mode: ivm::ivm_mode::ZK,
                 max_cycles,
                 ..ivm::ProgramMetadata::default()
             },
-            0,
+            ivm_abi::metadata::CONTRACT_FEATURE_BIT_ZK,
             "iroha-core-cache-tests",
         )
     }
@@ -2045,7 +2028,7 @@ mod tests {
         features_bitmap: u64,
         compiler_fingerprint: &str,
     ) -> Vec<u8> {
-        let mut program = crate::ivm_test_support::baseline_header(header);
+        let mut program = header.encode();
         let interface = ivm::EmbeddedContractInterfaceV1 {
             events: Vec::new(),
             enum_types: Vec::new(),
@@ -2084,14 +2067,11 @@ mod tests {
             states: Vec::new(),
         };
         program.extend_from_slice(&interface.encode_section());
-        program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+        program.extend_from_slice(&crate::ivm_test_support::unit_return());
         program
     }
     pub(super) fn minimal_generic_program() -> Vec<u8> {
-        crate::ivm_test_support::baseline_program(
-            10_000,
-            &[ivm_abi::baseline::encoding::wide::encode_halt()],
-        )
+        crate::ivm_test_support::program(&[ivm_abi::encoding::wide::encode_halt()])
     }
     #[test]
     fn executable_summary_distinguishes_contracts_from_generic_programs() {
@@ -2122,7 +2102,7 @@ mod tests {
         let summary = cache
             .summarize_generic_program(&program)
             .expect("generic summary");
-        let first_allocation = {
+        let (first_allocation, first_cold_only) = {
             let mut runtime = cache
                 .checkout_generic_runtime(&summary, GAS_LIMIT, GOVERNED_HEAP_LIMIT)
                 .expect("generic runtime");
@@ -2135,7 +2115,7 @@ mod tests {
                 .as_ptr();
             runtime.set_register(3, 77);
             runtime.run().expect("generic HALT program");
-            allocation
+            (allocation, runtime.baseline.is_none())
         };
         let runtime = cache
             .checkout_generic_runtime(&summary, GAS_LIMIT, GOVERNED_HEAP_LIMIT)
@@ -2148,11 +2128,12 @@ mod tests {
             .load_region(0, 1)
             .expect("generic code memory")
             .as_ptr();
+        let cold_only = u64::from(first_cold_only) + u64::from(runtime.baseline.is_none());
         drop(runtime);
         let stats = cache.stats();
         assert_eq!(stats.runtime_hits + stats.runtime_misses, 2);
         assert_eq!(stats.prepared_loads, stats.runtime_misses);
-        assert_eq!(stats.template_builds, stats.runtime_misses);
+        assert_eq!(stats.template_builds + cold_only, stats.runtime_misses);
         if stats.runtime_hits == 1 {
             assert_eq!(second_allocation, first_allocation);
         } else {
@@ -2215,13 +2196,10 @@ mod tests {
     }
     #[test]
     fn generic_summary_rejects_disallowed_syscalls_during_preparation() {
-        let program = crate::ivm_test_support::baseline_program(
-            10_000,
-            &[
-                crate::ivm_test_support::baseline_syscall(0x00ff_ffff),
-                ivm_abi::baseline::encoding::wide::encode_halt(),
-            ],
-        );
+        let program = crate::ivm_test_support::program(&[
+            ivm::encoding::wide::encode_scall(0x00ff_ffff),
+            ivm_abi::encoding::wide::encode_halt(),
+        ]);
         assert!(
             IvmCache::new().summarize_generic_program(&program).is_err(),
             "unknown generic-program syscalls must fail before execution"
@@ -2250,13 +2228,10 @@ mod tests {
             ivm::syscalls::SYSCALL_SYSVAR_CONTRACT_SUBJECT,
             ivm::syscalls::SYSCALL_SYSVAR_ENTRYPOINT,
         ] {
-            let program = crate::ivm_test_support::baseline_program(
-                10_000,
-                &[
-                    crate::ivm_test_support::baseline_syscall(syscall),
-                    ivm_abi::baseline::encoding::wide::encode_halt(),
-                ],
-            );
+            let program = crate::ivm_test_support::program(&[
+                ivm::encoding::wide::encode_scall(syscall),
+                ivm_abi::encoding::wide::encode_halt(),
+            ]);
             let error = IvmCache::new()
                 .summarize_generic_program(&program)
                 .expect_err("generic syscall profile must reject contract-only calls");
@@ -2274,13 +2249,10 @@ mod tests {
             ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL,
             ivm::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
         ] {
-            let program = crate::ivm_test_support::baseline_program(
-                10_000,
-                &[
-                    crate::ivm_test_support::baseline_syscall(syscall),
-                    ivm_abi::baseline::encoding::wide::encode_halt(),
-                ],
-            );
+            let program = crate::ivm_test_support::program(&[
+                ivm::encoding::wide::encode_scall(syscall),
+                ivm_abi::encoding::wide::encode_halt(),
+            ]);
             IvmCache::new()
                 .summarize_generic_program(&program)
                 .expect("system trigger syscall belongs to the generic V1 profile");
@@ -2568,7 +2540,7 @@ mod tests {
         let first = first_worker
             .summarize_program_with_hash(code_hash, &program)
             .expect("first worker preparation");
-        let (allocation, loaded_code_hash) = {
+        let (allocation, loaded_code_hash, first_cold_only) = {
             let runtime = first
                 .checkout_runtime(GAS_LIMIT, HEAP_LIMIT)
                 .expect("first runtime");
@@ -2579,6 +2551,7 @@ mod tests {
                     .expect("code memory")
                     .as_ptr(),
                 runtime.code_hash(),
+                runtime.baseline.is_none(),
             )
         };
         // The second worker has no local summary. It can reuse the shared owner
@@ -2598,7 +2571,11 @@ mod tests {
         let stats = shared.stats();
         assert_eq!(stats.runtime_hits + stats.runtime_misses, 2);
         assert_eq!(stats.runtime_prepared_loads, stats.runtime_misses);
-        assert_eq!(stats.runtime_template_builds, stats.runtime_misses);
+        let cold_only = u64::from(first_cold_only) + u64::from(runtime.baseline.is_none());
+        assert_eq!(
+            stats.runtime_template_builds + cold_only,
+            stats.runtime_misses
+        );
         if stats.runtime_hits == 1 {
             assert_eq!(second_allocation, allocation);
         } else {
@@ -2804,6 +2781,7 @@ mod tests {
     #[test]
     fn cold_nested_template_refuses_when_only_vm_backing_fits() {
         const GAS_LIMIT: u64 = 10_000;
+        let _retention = default_retention();
         let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
         let cache = PreparedContractCache::with_execution_budget(1, budget.clone());
         let program = minimal_program();
@@ -2827,6 +2805,7 @@ mod tests {
             prepared_bytes,
             "failed template destroys its unpublished VM; the artifact stays borrowed"
         );
+        assert_eq!(cache.stats().runtime_template_builds, 0);
         budget.set_limit_bytes(64 * 1024 * 1024);
         let runtime = cache
             .checkout_runtime(&prepared, GAS_LIMIT, HEAP_LIMIT)
@@ -2919,7 +2898,7 @@ mod tests {
         let first = cache
             .checkout_runtime(prepared.as_ref(), GAS_LIMIT, GOVERNED_HEAP_LIMIT)
             .expect("first cold nested runtime");
-        let (second_allocation, loaded_code_hash, code_byte) = {
+        let (second_allocation, loaded_code_hash, code_byte, second_cold_only) = {
             let mut second = cache
                 .checkout_runtime(prepared.as_ref(), GAS_LIMIT, GOVERNED_HEAP_LIMIT)
                 .expect("overlapping cold nested runtime");
@@ -2930,7 +2909,12 @@ mod tests {
                 .memory
                 .preload_input(0, &[0xA5])
                 .expect("dirty second input");
-            (allocation, second.code_hash(), code_byte)
+            (
+                allocation,
+                second.code_hash(),
+                code_byte,
+                second.baseline.is_none(),
+            )
         };
         let third = cache
             .checkout_runtime(prepared.as_ref(), GAS_LIMIT, GOVERNED_HEAP_LIMIT)
@@ -2949,7 +2933,13 @@ mod tests {
         let stats = cache.stats();
         assert_eq!(stats.runtime_hits + stats.runtime_misses, 3);
         assert_eq!(stats.runtime_prepared_loads, stats.runtime_misses);
-        assert_eq!(stats.runtime_template_builds, stats.runtime_misses);
+        let cold_only = u64::from(first.baseline.is_none())
+            + u64::from(second_cold_only)
+            + u64::from(third.baseline.is_none());
+        assert_eq!(
+            stats.runtime_template_builds + cold_only,
+            stats.runtime_misses
+        );
         assert!(stats.runtime_dirty_resets <= 1);
         if stats.runtime_hits == 1 {
             assert_eq!(third_allocation, second_allocation);
@@ -3207,10 +3197,8 @@ mod range_tests;
 #[path = "cache/profile_key_tests.rs"]
 mod profile_key_tests;
 
-/// Cache ownership is independent of root admission; exact requested policy remains mandatory.
-/// Accept a prepared object only under exactly the requested profile. Another profile reports
-/// the ABI hash mismatch of the two profiles, which names their engines as well as their
-/// policies.
+/// Report the same ABI hash mismatch as a cold header check when the cached
+/// object's profile differs from the requested host policy.
 fn require_prepared_profile(
     contract: &ivm::PreparedContract,
     profile: ivm::IvmProfileId,
@@ -3263,7 +3251,7 @@ impl IvmCache {
         world: &impl crate::state::WorldReadOnly,
         bytes: &[u8],
     ) -> Result<ExecutableProgramSummary, ivm::VMError> {
-        let profile = super::profile::resolve_raw_artifact(world, bytes);
+        let profile = super::profile::resolve_artifact(world, bytes);
         self.summarize_executable_for_profile(bytes, profile.id())
     }
     /// Prepare a public query using the service's own summary cache.
@@ -3472,9 +3460,12 @@ mod named_profile_tests {
         summaries
             .summarize_program_with_hash_in_world(&selected.view(), hash, &bytes)
             .unwrap();
-        // The interface profile runs the baseline engine, so the lifecycle (C10) summary is not
-        // one of its candidates: the content-address lookup finds nothing rather than borrowing it.
-        assert!(summaries.cached_program_summary(hash).unwrap().is_none());
+        // An explicit interface lookup reports the authenticated ABI mismatch. A
+        // root-only lookup must miss so the caller checks that root's stored bytes.
+        assert!(matches!(
+            summaries.cached_program_summary(hash),
+            Err(ivm::VMError::Trap(VmTrap::ArtifactAbiHashMismatch { .. }))
+        ));
         assert!(
             summaries
                 .cached_program_summary_in_world(&baseline.view(), hash)
@@ -3505,7 +3496,7 @@ mod named_profile_tests {
         );
         assert_eq!(
             super::super::artifact_profile(&selected.view(), b"short"),
-            ivm::IvmProfileId::BASELINE_ABI_V1
+            ivm::IvmProfileId::C10_ABI_V1
         );
     }
 }

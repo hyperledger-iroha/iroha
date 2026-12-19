@@ -192,15 +192,19 @@ The Ironwood qualification preceding the certified C10 addition recorded
 its opaque instruction roots do not bind the privacy payload registry. It differs from
 `8c6e5380…` because covered wire roots changed since, among them the execution commitment's
 World roots becoming `KeyedStateRoot` (`sumeragi.md` §16.6): LtHash roots keep their bytes, but
-a reader built before that change refuses a keyed root whose marker bit is clear. IVM ABI V1 (the interface profile, the frozen
-baseline engine) is `9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623`.
-The candidate with certified C10 outputs has wire identity
+a reader built before that change refuses a keyed root whose marker bit is clear. The first-release IVM ABI V1 hash is
+`53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5`.
+The recorded rollout pin for certified C10 outputs is
 `89515a0cd3212939c24bbd048a38ceb464e45623d5e6aca0d3318b0fded6479b`. It extends the approved
 C10 identity `f06b6d0e…` with the DA proof scheme's corrected label (tag 0 `SorafsPorBlake3`,
 formerly `MerkleSha256`) and the exact BLAKE3 commitment `chunk_root`; the stored pin-intent
 types keep the frozen baseline layout. The new closure includes
-the tag-7 C10 result with its original rejection, receipts, emissions and source. The installed
-Taira selection, baseline ABI and Ironwood fixture bytes retain their recorded identities.
+the tag-7 C10 result with its original rejection, receipts, emissions and source. The current build computes
+`439e0a6d3fdb4903439046be0c04cc49a20851bfed34ec1e227ba1aa2eb4b975`
+with the single IVM ABI and pending Sumeragi wire changes. Core's release,
+snapshot and trigger tests pin this compiled identity. Deployment still
+requires coordinated decoder qualification. Recompile and re-sign contracts
+for the selected host profile before activation.
 Before C10 activation the rollout also covers BPNG and CBSI consumers of certified block
 output and transaction proofs. The opt-in event subprotocol `iroha.events.c10.norito.v1`
 uses a single `EventSubscriptionC10V1` and sends `EventMessageC10V1` for matching certified

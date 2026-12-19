@@ -212,6 +212,68 @@ test("ISO waits snapshot a reusable status object before calling an asynchronous
   assert.deepEqual(result, rejected);
 });
 
+for (const deferred of [true, false]) {
+  test(`ISO waits retain a ${deferred ? "promised" : "synchronous"} rejection when a reader recycles its record`, async () => {
+    for (const signal of [undefined, new AbortController().signal]) {
+      const { client } = createClientWithStatusSequence([]);
+      const record = { message_id: "payment", ...isoStatus("Rejected", "tx", "RJCT") };
+      const response = Promise.withResolvers();
+      client.getIsoMessageStatus = () => deferred ? response.promise : record;
+      const observations = [];
+      const wait = client.waitForIsoMessageStatus("payment", {
+        signal, maxAttempts: 1, onPoll: ({ status }) => observations.push(status.status),
+      });
+      const recycle = () => Object.assign(record, isoStatus("Accepted", "tx", "ACSC"));
+      if (deferred) {
+        response.resolve(record);
+        queueMicrotask(recycle);
+      } else {
+        recycle();
+      }
+      assert.equal((await wait).status, "Rejected");
+      assert.deepEqual(observations, ["Rejected"]);
+    }
+  });
+}
+
+test("ISO waits stop before dispatch when resolving the status reader cancels the call", async () => {
+  const { client } = createClientWithStatusSequence([]);
+  const controller = new AbortController();
+  let reads = 0;
+  Object.defineProperty(client, "getIsoMessageStatus", {
+    get() {
+      controller.abort(null);
+      return () => { reads += 1; };
+    },
+  });
+  await assert.rejects(client.waitForIsoMessageStatus("payment", {
+    signal: controller.signal, maxAttempts: 1,
+  }), (reason) => reason === null);
+  assert.equal(reads, 0);
+});
+
+test("ISO waits suppress observation and success when copying the response triggers cancellation", async () => {
+  for (const observe of [false, true]) {
+    const { client } = createClientWithStatusSequence([]);
+    const controller = new AbortController();
+    const reason = new Error("cancel while reading the status");
+    let observations = 0;
+    client.getIsoMessageStatus = async (messageId) => ({
+      message_id: messageId,
+      get status() {
+        controller.abort(reason);
+        return "Accepted";
+      },
+      pacs002_code: "ACSC",
+    });
+    await assert.rejects(client.waitForIsoMessageStatus("payment", {
+      signal: controller.signal, maxAttempts: 1,
+      onPoll: observe ? () => { observations += 1; } : undefined,
+    }), (error) => error === reason);
+    assert.equal(observations, 0);
+  }
+});
+
 test("ISO waits validate message identity and lifecycle even for delegated status reads", async () => {
   const { client } = createClientWithStatusSequence([]);
   for (const [record, pattern] of [

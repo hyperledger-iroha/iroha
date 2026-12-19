@@ -570,3 +570,112 @@ def test_iso_profiles_require_exact_catalog_identifiers(profile: str) -> None:
     with pytest.raises(ValueError, match="canonical lowercase profile id"):
         client.submit_iso_pacs008(b"<xml/>", profile=profile)
     assert session.calls == []
+
+
+@pytest.mark.parametrize("issue", ["params", "hooks", "normalized_adapter"])
+@pytest.mark.parametrize("during_signing", [False, True])
+def test_iso_submissions_recheck_one_shot_session_before_dispatch(
+    issue: str, during_signing: bool
+) -> None:
+    session = RecordingSession([response(202, {"message_id": "pay", "status": "Accepted"})])
+    signed = []
+
+    def change_session() -> None:
+        if issue == "params":
+            session.params["profile"] = "different"
+        elif issue == "hooks":
+            session.hooks["response"].append(lambda reply, **_: reply)
+        else:
+            session.mount("https://torii.example:443/v1/", HTTPAdapter(max_retries=2))
+
+    class Signer:
+        public_key_multihash = KEY_PAIR.public_key_multihash
+
+        def sign(self, message: bytes) -> bytes:
+            signed.append(message)
+            if during_signing:
+                change_session()
+            return KEY_PAIR.sign(message)
+
+    client = ToriiClient(
+        "https://torii.example:00443",
+        session=session,
+        operator_signing_context=OperatorSigningContext(NETWORK_ID, Signer()),
+        chain_discriminant=753,
+    )
+    if not during_signing:
+        change_session()
+    with pytest.raises(ValueError, match="params|hooks|retries"):
+        client.submit_iso_pacs008(b"<Document/>", profile="swift-cbpr-plus")
+    assert len(signed) == int(during_signing)
+    assert session.calls == []
+
+
+@pytest.mark.parametrize("message_id", [".", ".."])
+def test_iso_status_refuses_a_message_id_that_requests_rewrites(message_id: str) -> None:
+    session = RecordingSession([response(200, {"message_id": message_id, "status": "Accepted"})])
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    with pytest.raises(ValueError, match="request (target|path)"):
+        client.get_iso_message_status(message_id)
+    assert session.calls == []
+
+
+@pytest.mark.parametrize("route", ["pacs008", "pacs009", "messages/pay"])
+@pytest.mark.parametrize("issue", ["redirect", "endpoint", "refusal", "misrouted_error"])
+def test_iso_rejects_ambiguous_replies_before_polling_or_observation(
+    route: str, issue: str
+) -> None:
+    read = route == "messages/pay"
+    payload = {"message_id": "pay", "status": "Accepted", "pacs002_code": "ACSC"}
+    reply = response(200 if read else 202, payload)
+    reply.url = "https://torii.example/v1/iso20022/" + route
+    if not read:
+        reply.url += "?profile=swift-cbpr-plus"
+    if issue == "redirect":
+        reply.history = [response(302)]
+    elif issue == "refusal":
+        reply.headers["x-iroha-reject-code"] = "refused"
+    else:
+        reply.url += "&other=1" if not read else "?other=1"
+        if issue == "misrouted_error":
+            reply.status_code = 503
+    closed = []
+    reply.close = lambda: closed.append(True)
+    session = RecordingSession([reply, response(200, payload)])
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    observed = []
+    wait = {"max_attempts": 1, "on_poll": lambda value, _: observed.append(value)}
+    with pytest.raises(RuntimeError, match="endpoint|reject-code"):
+        if read:
+            client.wait_for_iso_message_status("pay", **wait)
+        else:
+            submit = getattr(client, f"submit_iso_{route}_and_wait")
+            submit(b"<Document/>", profile="swift-cbpr-plus", wait=wait)
+    assert len(session.calls) == 1
+    assert observed == []
+    assert closed == [True]
+
+
+def test_iso_compares_the_prepared_endpoint_with_encoded_message_id() -> None:
+    message_id = "A/B #1"
+    reply = response(200, {"message_id": message_id, "status": "Rejected", "pacs002_code": "RJCT"})
+    reply.url = "https://torii.example:443/v1/iso20022/messages/A%2FB%20%231"
+    session = RecordingSession([reply])
+    client = ToriiClient(
+        "https://TORII.EXAMPLE:00443",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    assert client.wait_for_iso_message_status(message_id, max_attempts=1).status == "Rejected"
+    assert len(session.calls) == 1

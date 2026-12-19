@@ -460,12 +460,10 @@ pub struct Queue {
     /// of the ballot partition (`specs/parliament_private_ballot_design.md` §3.6). Claimed
     /// after a ballot verified and released when its carrier leaves the queue.
     pending_ballots: parking_lot::Mutex<anonymous_ballots::PendingBallotIndexV1>,
-    /// Ballot proofs being verified now, bounded by the partition's verifier concurrency.
-    ballot_verifications: AtomicUsize,
+    /// Bounded in-flight and completed ballot proofs, rate and retry preference.
+    ballot_verifiers: anonymous_ballots::BallotVerifiers,
     /// Node-local bounds of the ballot partition (`[queue.anonymous_ballots]`).
     ballot_bounds: iroha_config::parameters::actual::QueueAnonymousBallots,
-    /// The verification-rate bucket of the ballot partition, filled at its first use.
-    ballot_verification_rate: parking_lot::Mutex<Option<anonymous_ballots::VerificationRateV1>>,
     /// Node-wide SCCP forgery repeat cache (pairings in flight and refused signatures) and
     /// pairing bucket, shared by every ingress handle.
     forgery_ingress: parking_lot::Mutex<Option<forgery_ingress::ForgeryIngressState>>,
@@ -769,6 +767,8 @@ impl Default for BackpressureState {
 /// the exact canonical entrypoint frame the queue already holds.
 #[derive(Clone, Debug)]
 pub struct GossipBatchEntry {
+    /// Local admission identity. A later admission of the same hash is different.
+    pub(crate) incarnation: u64,
     /// Canonical entrypoint identity of the queued transaction.
     pub hash: EntrypointHash,
     /// Lane/dataspace routing decision resolved for this gossip sample.
@@ -1385,6 +1385,11 @@ trait QueueAdmissionStateAccess {
     /// Original allocation pool retained by this exact committed observation.
     fn execution_budget(&self) -> iroha_allocation::AllocationBudget;
     fn authority_exists(&mut self, authority: &AccountId) -> bool;
+    /// Check private carrier capacity on the same committed view as ordinary admission.
+    fn check_private_settlement_carrier(
+        &self,
+        transaction: &SignedTransaction,
+    ) -> Result<(), Error>;
     /// Verification gas schedule of the committed ZK validity policy the admission view holds.
     /// It prices the proposal gas of proof-bearing native instructions.
     fn verification_gas(&mut self) -> ConfidentialGas;
@@ -1502,6 +1507,68 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
     }
     fn authority_exists(&mut self, authority: &AccountId) -> bool {
         self.view.world().accounts().get(authority).is_some()
+    }
+    fn check_private_settlement_carrier(
+        &self,
+        transaction: &SignedTransaction,
+    ) -> Result<(), Error> {
+        use crate::{
+            execution_attempt::ExecutionAttemptError,
+            private_settlement::{carrier::signed_private_settlement_carrier_binding_v1, policy},
+        };
+        use iroha_data_model::{
+            parameter::system::resource_coherence::validate_private_settlement_continuation_context,
+            privacy::{
+                PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1, PrivacyProtocolPolicyKeyV1,
+                PrivacyRuntimeProtocolIdV1,
+            },
+        };
+
+        // Only an exact carrier needs policy or capacity checks. Execution will
+        // derive its own one-shot binding against the candidate block.
+        let reject = |reason| Error::UnsupportedTransactionAdmission { reason };
+        let Some(binding) = signed_private_settlement_carrier_binding_v1(transaction).map_err(
+            |error| match error {
+                ExecutionAttemptError::Deferred(original) => Error::Deferred(original),
+                ExecutionAttemptError::Rejected(
+                    iroha_data_model::ValidationFail::InternalError(reason),
+                ) => Error::AdmissionInvariant { reason },
+                ExecutionAttemptError::Rejected(error) => reject(error.to_string()),
+            },
+        )?
+        else {
+            return Ok(());
+        };
+        let limit = if binding.is_continuation() {
+            // A later Register policy cannot take away an existing lock's cleanup.
+            PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1
+        } else {
+            let world = self.view.world();
+            let parameters = world.parameters();
+            let key = PrivacyProtocolPolicyKeyV1::new(
+                PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            );
+            let policy = policy::read(
+                parameters,
+                world.privacy_protocol_policies().get(&key),
+                state_view_height_for_routing(self.view),
+            )
+            .map_err(|error| match error {
+                ExecutionAttemptError::Deferred(original) => Error::Deferred(original),
+                ExecutionAttemptError::Rejected(reason) => reject(reason),
+            })?;
+            let limits = parameters.transaction();
+            validate_private_settlement_continuation_context(
+                limits.max_tx_bytes(),
+                limits.max_signatures(),
+                &policy.current_limits,
+            )
+            .map_err(|error| reject(error.to_string()))?;
+            policy.current_limits.max_carrier_bytes
+        };
+        binding
+            .check_size(limit)
+            .map_err(|error| reject(error.to_string()))
     }
     fn verification_gas(&mut self) -> ConfidentialGas {
         self.view.zk.gas
@@ -3273,9 +3340,8 @@ impl Queue {
                 pending_ballots: parking_lot::Mutex::new(
                     anonymous_ballots::PendingBallotIndexV1::default(),
                 ),
-                ballot_verifications: AtomicUsize::new(0),
+                ballot_verifiers: anonymous_ballots::BallotVerifiers::default(),
                 ballot_bounds: anonymous_ballots,
-                ballot_verification_rate: parking_lot::Mutex::new(None),
                 forgery_ingress: parking_lot::Mutex::new(None),
                 txs_per_user: DashMap::new(),
                 routing_plans: DashMap::new(),
@@ -4137,6 +4203,7 @@ impl Queue {
                         }
                     };
                     batch.push(GossipBatchEntry {
+                        incarnation,
                         hash,
                         routing: routing_plan.coordinator_route(),
                         routing_plan,
@@ -4550,6 +4617,42 @@ impl Queue {
                     && !self.anonymous_ballot_decided(&hash, &view)
             })
     }
+    /// Authorize a prepared frame at one instant under the Queue mutation fence.
+    /// Route, visibility and committee decisions must all belong to the publication
+    /// sampled before selection. Release the fence before entering the transport.
+    pub(crate) fn gossip_dispatch_current(
+        &self,
+        state: &State,
+        generation: u64,
+        admissions: &[(EntrypointHash, u64)],
+    ) -> bool {
+        let Some(_guard) = self.begin_selection() else {
+            return false;
+        };
+        let now = self.time_source.get_unix_time();
+        !admissions.is_empty()
+            && admissions.iter().all(|(hash, incarnation)| {
+                self.txs.get(hash).is_some_and(|tx| {
+                    (cfg!(all(test, sumeragi_core_mutation = "HC1001"))
+                        || tx.incarnation() == *incarnation)
+                        && !self.is_expired_at(tx.as_accepted(), now)
+                })
+            })
+            && (cfg!(all(test, sumeragi_core_mutation = "HC1000"))
+                || crate::state::is_stable_state_view_generation(
+                    generation,
+                    state.state_view_generation(),
+                ))
+    }
+
+    /// Release delayed sends only to their original, non-reusable FIFO positions.
+    pub(crate) fn requeue_gossip_admissions(&self, admissions: Vec<u64>) {
+        let mut pending = self.pending_order.lock();
+        for incarnation in admissions {
+            pending.schedule_gossip(incarnation);
+        }
+    }
+
     /// Return transactions back to the gossip backlog by their hashes.
     pub fn requeue_gossip_hashes(&self, hashes: impl IntoIterator<Item = EntrypointHash>) {
         for hash in hashes {
@@ -4873,6 +4976,9 @@ impl Queue {
                 if let Some(refusal) = refusal {
                     return Err(Self::refused(refusal, checked));
                 }
+            }
+            if let Err(error) = state_access.check_private_settlement_carrier(transaction) {
+                return Err(Self::refused(error, checked));
             }
         }
         // SCCP exemption checks use this exact committed view; there is no inherited queue authority.

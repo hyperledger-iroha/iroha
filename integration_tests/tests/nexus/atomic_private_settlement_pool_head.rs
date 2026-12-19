@@ -147,6 +147,9 @@ impl FundedPool {
 }
 
 struct Payments {
+    // Common batch origin precedes the first authenticated read, including proving,
+    // audit and the competing bundle. Pool activation is setup.
+    started: Instant,
     winners: Vec<FaultPreparedBundleV1>,
     conflict: FaultPreparedBundleV1,
     frontiers: Vec<ProofManagedFrontierPartsV1>,
@@ -179,6 +182,7 @@ fn prepare_payments(
         })
         .collect::<Result<Vec<_>>>()?;
     let height = submit_pool_activations(case.sponsor, &governed, activations, expiry)?;
+    let started = Instant::now();
     let cuts = pools
         .iter()
         .map(|p| read_cut(case, chain, p.key()))
@@ -237,6 +241,7 @@ fn prepare_payments(
     }
     let conflict = winners.pop().ok_or_else(|| eyre!("no competing payment"))?;
     Ok(Payments {
+        started,
         winners,
         conflict,
         frontiers,
@@ -723,7 +728,35 @@ fn check_replicas(
     Ok(locks)
 }
 
-fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()> {
+/// Cumulative monotonic offsets. Each bundle settles once in each shared pool.
+/// Public receipt agreement precedes authentication of the complete replica cut.
+struct BatchTiming {
+    prepared: Duration,
+    registered: Duration,
+    completions: Vec<(u64, Duration, Duration)>,
+}
+
+impl BatchTiming {
+    fn verify(&self, registration: u64) -> Result<()> {
+        ensure!(
+            !self.prepared.is_zero()
+                && self.prepared < self.registered
+                && self.completions.len() == usize::from(WINNERS),
+            "missing or invalid batch milestone"
+        );
+        let mut previous = (registration, self.registered);
+        for &(height, agreed, verified) in &self.completions {
+            ensure!(
+                height > previous.0 && previous.1 < agreed && agreed < verified,
+                "out-of-order batch completion"
+            );
+            previous = (height, verified);
+        }
+        Ok(())
+    }
+}
+
+fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<BatchTiming> {
     let started = Instant::now();
     let start = committed_height(case.sponsor)?;
     let mut chain = QualificationChain::new(case.network)?;
@@ -744,11 +777,17 @@ fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()
         })
         .collect::<Result<Vec<_>>>()?;
     let prepared_at = started.elapsed();
+    let prepared = payments.started.elapsed();
     let registration = register_together(case, &barriers)?;
     let registered = registration.height().get();
     let mut last = registered;
     let mut receipts = Vec::new();
     let mut locks = check_replicas(case, &mut chain, &payments, &registration, &receipts, None)?;
+    let mut timing = BatchTiming {
+        prepared,
+        registered: payments.started.elapsed(),
+        completions: Vec::with_capacity(usize::from(WINNERS)),
+    };
     require_prepare_refusals(case, &payments.conflict, registered)?;
     // Only the original barriers and their pinned proof digests enter this loop.
     // Each subsequent Commit round starts after the preceding append was verified.
@@ -761,6 +800,7 @@ fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()
             barrier.clone(),
             commits.clone(),
         )?;
+        let agreed = payments.started.elapsed();
         ensure!(
             receipt.finalized_height > last,
             "expected a new finalization after height {last}"
@@ -797,6 +837,9 @@ fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()
             &receipts,
             Some(&locks),
         )?;
+        timing
+            .completions
+            .push((last, agreed, payments.started.elapsed()));
         if receipts.len() == 1 {
             check_conflict(case, &payments.conflict, &receipts[0])?;
         }
@@ -809,6 +852,7 @@ fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()
         heights.len() == usize::from(WINNERS),
         "some registered bundles did not finalize"
     );
+    timing.verify(registered)?;
     println!(
         "pool-head validators=4 processes={} bundles={} registration_blocks=1 registered_height={registered} \
         finalization_blocks={} finalized_heights={heights:?} blocks_since_setup={} elapsed_ms={} prepared_ms={} \
@@ -820,23 +864,25 @@ fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()
         started.elapsed().as_millis(),
         prepared_at.as_millis()
     );
-    Ok(())
+    Ok(timing)
 }
 
-fn run_network() -> Result<()> {
+fn run_network(name: &'static str, cadence: Duration) -> Result<()> {
     let shape = TopologyShape::new(POOLS);
     shape.validate()?;
-    let name = "disjoint_spends_share_one_registration_block";
-    let started = sandbox::start_network_blocking_or_skip(
-        localnet_builder(shape).with_config_layer(|layer| {
-            layer.write(["logger", "filter"],
-                "iroha_torii::queue_plan_admission=debug,iroha_core::sumeragi::driver::audit=debug");
-        }).with_base_seed(format!(
+    let builder = localnet_builder_with_cadence(shape, cadence)
+        .with_config_layer(|layer| {
+            layer.write(
+                ["logger", "filter"],
+                "iroha_torii::queue_plan_admission=debug,iroha_core::sumeragi::driver::audit=debug",
+            );
+        })
+        .with_base_seed(format!(
             "{name}-{}",
             hex::encode(rand::random::<[u8; 16]>())
-        )),
-        name,
-    )?;
+        ));
+    ensure!(builder.configured_block_cadence() == Some(cadence));
+    let started = sandbox::start_network_blocking_or_skip(builder, name)?;
     let Some((network, runtime)) = sandbox::enforce_network_start_requirement(started, name)?
     else {
         return Err(eyre!("required four-validator network was skipped"));
@@ -883,20 +929,92 @@ fn run_network() -> Result<()> {
             "validator still running"
         );
     }
-    result
+    let timing = result?;
+    if cadence == REAL_PROCESS_BENCHMARK_BLOCK_CADENCE {
+        // A failed run, including failed shutdown, cannot emit a sample.
+        for (index, (height, agreed, verified)) in timing.completions.iter().enumerate() {
+            println!(
+                "pool-head-timing cadence_ms={} pools={POOLS} completed={} height={height} prepared_ns={} registered_ns={} receipt_ns={} verified_ns={}",
+                cadence.as_millis(),
+                index + 1,
+                timing.prepared.as_nanos(),
+                timing.registered.as_nanos(),
+                agreed.as_nanos(),
+                verified.as_nanos(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_case(name: &'static str, cadence: Duration) -> Result<()> {
+    let handle = thread::Builder::new()
+        .name("pool-head".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(move || run_network(name, cadence))?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 #[test]
 #[ignore = "starts four Global validators and two four-member committees, proves ten native legs"]
 fn disjoint_spends_share_one_registration_block() -> Result<()> {
-    let handle = thread::Builder::new()
-        .name("pool-head".to_owned())
-        .stack_size(TEST_STACK_BYTES)
-        .spawn(run_network)?;
-    match handle.join() {
-        Ok(result) => result,
-        Err(panic) => std::panic::resume_unwind(panic),
+    run_case(
+        "disjoint_spends_share_one_registration_block",
+        REAL_PROCESS_BLOCK_CADENCE,
+    )
+}
+
+#[test]
+#[ignore = "exploratory: four same-pool completions at the signed one-second cadence"]
+fn same_block_pool_completion_times() -> Result<()> {
+    run_case(
+        "same_block_pool_completion_times",
+        REAL_PROCESS_BENCHMARK_BLOCK_CADENCE,
+    )
+}
+
+#[test]
+fn batch_clock_requires_four_ordered_authenticated_completions() {
+    let ns = Duration::from_nanos;
+    let valid = || BatchTiming {
+        prepared: ns(1),
+        registered: ns(2),
+        completions: (0..4)
+            .map(|i| (7 + i, ns(3 + 2 * i), ns(4 + 2 * i)))
+            .collect(),
+    };
+    valid().verify(6).unwrap();
+    for broken in [
+        BatchTiming {
+            prepared: Duration::ZERO,
+            ..valid()
+        },
+        BatchTiming {
+            registered: ns(1),
+            ..valid()
+        },
+    ] {
+        assert!(broken.verify(6).is_err());
     }
+    for bad in [
+        (7, ns(5), ns(6)),
+        (8, ns(4), ns(6)),
+        (8, ns(5), ns(5)),
+        (8, ns(6), ns(5)),
+    ] {
+        let mut changed = valid();
+        changed.completions[1] = bad;
+        assert!(changed.verify(6).is_err());
+    }
+    let mut incomplete = valid();
+    incomplete.completions.pop();
+    assert!(incomplete.verify(6).is_err());
+    let mut extra = valid();
+    extra.completions.push((11, ns(11), ns(12)));
+    assert!(extra.verify(6).is_err());
 }
 
 #[test]

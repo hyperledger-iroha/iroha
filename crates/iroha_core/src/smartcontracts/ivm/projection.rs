@@ -1,41 +1,17 @@
 //! Projection of internal VM failures onto the wire error types.
 //!
-//! `ivm::VMError` is an internal value. The wire types (`IvmAdmissionError` here, the fault
-//! kinds through [`ivm::IvmEngine::fault_kind`]) belong to published definitions, and the
-//! engine that raised a failure owns its projection onto them. A caller names that engine: the
-//! engine of its resolved profile, or of the VM that ran. An engine added later supplies its
-//! own projection onto its own wire types and never widens the values of this one.
+//! The selected result service determines the wire representation.
 
 use iroha_crypto::Hash;
 use iroha_data_model::{
     executor::{ArtifactAbiHashMismatchInfo, IvmAdmissionError, UnsupportedVersionInfo},
     ivm_c10::IvmAdmissionErrorC10V1,
 };
-use ivm::IvmEngine;
 use ivm_abi::error::{VmErrorRef, VmTrap};
 
-/// Project a deterministic preparation failure raised by `engine` onto its admission error.
+/// Project a deterministic preparation failure onto the executor admission error.
 #[must_use]
-pub(crate) fn admission_error(engine: IvmEngine, error: ivm::VMError) -> IvmAdmissionError {
-    match engine {
-        IvmEngine::C10 => c10_admission_error(error),
-        IvmEngine::Baseline => baseline_admission_error(error),
-    }
-}
-
-/// Admission projection of the frozen baseline engine: the anchor Core's
-/// `admission_reason_from_vm_error`, onto the restored original enum and tags.
-fn baseline_admission_error(error: ivm::VMError) -> IvmAdmissionError {
-    ivm_abi::baseline::admission_reason(error)
-}
-
-/// Admission projection of the consolidated (C10) engine onto the baseline wire enum.
-///
-/// The wire enum is the baseline's. A C10 header rule it cannot name (a trace bound without the
-/// ZK bit) is carried by its text. C10's own family is [`c10_admission_error_v1`].
-/// This parent remains the runtime-lifecycle profile's published result. The selected C10
-/// service captures the original admission cause in the transaction before ISI projection.
-fn c10_admission_error(error: ivm::VMError) -> IvmAdmissionError {
+pub(crate) fn admission_error(error: ivm::VMError) -> IvmAdmissionError {
     match error {
         ivm::VMError::Trap(VmTrap::UnsupportedProgramVersion { major, minor }) => {
             IvmAdmissionError::UnsupportedVersion(UnsupportedVersionInfo { major, minor })
@@ -60,7 +36,7 @@ fn c10_admission_error(error: ivm::VMError) -> IvmAdmissionError {
     }
 }
 
-/// Project a deterministic preparation failure of the C10 engine onto C10's own admission
+/// Project a deterministic preparation failure onto the governed C10 admission
 /// family ([`IvmAdmissionErrorC10V1`], the family of the `iroha.runtime.ivm_c10.v1` addition).
 ///
 /// This is C10's admission rule exactly as C10 defined it: a trace bound without the ZK bit has
@@ -102,10 +78,9 @@ pub(crate) fn c10_admission_error_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_data_model::executor::{MaxCyclesExceedsFuelInfo, VectorLengthTooLargeInfo};
     use ivm_abi::error::VmTrap;
 
-    /// Every preparation failure with its own admission reason in both engines, written out
+    /// Every preparation failure with an admission reason in both wire families, written out
     /// independently of the projection.
     fn structured_cases() -> Vec<(ivm::VMError, IvmAdmissionError)> {
         vec![
@@ -160,24 +135,24 @@ mod tests {
     #[test]
     fn c10_projection_reproduces_every_admission_reason() {
         for (error, expected) in structured_cases() {
-            assert_eq!(admission_error(IvmEngine::C10, error), expected);
+            assert_eq!(admission_error(error), expected);
         }
         assert_eq!(
-            admission_error(IvmEngine::C10, ivm::VMError::Trap(VmTrap::MissingMaxCycles)),
+            admission_error(ivm::VMError::Trap(VmTrap::MissingMaxCycles)),
             IvmAdmissionError::MissingMaxCycles
         );
         for error in unstructured_cases() {
             let text = error.to_string();
             assert_eq!(
-                admission_error(IvmEngine::C10, error),
+                admission_error(error),
                 IvmAdmissionError::BytecodeDecodingFailed(text)
             );
         }
-        // The baseline wire enum has no `MaxCyclesWithoutZk`; C10 carries it by its text.
+        // The executor wire enum carries `MaxCyclesWithoutZk` by its text.
         let error = ivm::VMError::Trap(VmTrap::MaxCyclesWithoutZk { max_cycles: 5 });
         let text = error.to_string();
         assert_eq!(
-            admission_error(IvmEngine::C10, error),
+            admission_error(error),
             IvmAdmissionError::BytecodeDecodingFailed(text)
         );
     }
@@ -209,7 +184,7 @@ mod tests {
             c10_admission_error_v1(ivm::VMError::Trap(VmTrap::MissingMaxCycles)),
             C10::MissingMaxCycles
         );
-        // The trace-bound rule the baseline family cannot name is structured here.
+        // This wire family gives the trace-bound rule its own variant.
         assert_eq!(
             c10_admission_error_v1(ivm::VMError::Trap(VmTrap::MaxCyclesWithoutZk {
                 max_cycles: 5
@@ -223,7 +198,7 @@ mod tests {
                 C10::BytecodeDecodingFailed(text)
             );
         }
-        // Its wire tag is C10's (6), distinct from the baseline's tag 6
+        // Its wire tag is C10's (6), distinct from the executor's tag 6
         // (`MaxCyclesExceedsUpperBound`).
         assert_eq!(
             norito::codec::Encode::encode(&C10::MaxCyclesWithoutZk(5))[0],
@@ -232,75 +207,26 @@ mod tests {
     }
 
     #[test]
-    fn baseline_projection_is_the_anchor_admission_reason() {
-        for (error, expected) in structured_cases() {
-            assert_eq!(admission_error(IvmEngine::Baseline, error), expected);
-        }
-        assert_eq!(
-            admission_error(
-                IvmEngine::Baseline,
-                ivm::VMError::Trap(VmTrap::ProgramVectorLengthTooLarge {
-                    vector_length: 65,
-                    max_allowed: 64,
-                })
-            ),
-            IvmAdmissionError::VectorLengthTooLarge(VectorLengthTooLargeInfo {
-                vector_length: 65,
-                max_allowed: 64,
-            })
-        );
-        assert_eq!(
-            admission_error(
-                IvmEngine::Baseline,
-                ivm::VMError::Trap(VmTrap::InvalidMetadata)
-            ),
-            IvmAdmissionError::BytecodeDecodingFailed("invalid program metadata".to_owned())
-        );
-        // The anchor had no structured `MissingMaxCycles` VM error; its text is carried.
-        assert!(matches!(
-            admission_error(
-                IvmEngine::Baseline,
-                ivm::VMError::Trap(VmTrap::MissingMaxCycles)
-            ),
-            IvmAdmissionError::BytecodeDecodingFailed(_)
-        ));
-        // The fuel rule is a Core header rule, not a VM error; its wire value is restored.
-        let fuel = IvmAdmissionError::MaxCyclesExceedsFuel(MaxCyclesExceedsFuelInfo {
-            max_cycles: 2,
-            fuel_limit: 1,
-        });
-        assert_eq!(norito::codec::Encode::encode(&fuel)[0], 7);
-    }
-
-    #[test]
-    fn retained_unkeyed_wrappers_are_the_interface_engine_projection() {
-        let interface = super::super::profile::ResolvedIvmProfile::interface_default().engine();
-        assert_eq!(interface, IvmEngine::Baseline);
-        for (error, expected) in structured_cases() {
-            assert_eq!(
-                super::super::admission_reason_from_vm_error(error),
-                expected
-            );
-        }
+    fn program_rejections_preserve_the_admission_reason() {
         for (error, expected) in structured_cases() {
             assert_eq!(
                 super::super::program_admission_error(error),
                 iroha_data_model::ValidationFail::IvmAdmission(expected)
             );
         }
-        for (keyed, unkeyed) in unstructured_cases().into_iter().zip(unstructured_cases()) {
+        for error in unstructured_cases() {
+            let expected = IvmAdmissionError::BytecodeDecodingFailed(error.to_string());
             assert_eq!(
-                admission_error(interface, keyed),
-                super::super::admission_reason_from_vm_error(unkeyed)
+                super::super::program_admission_error(error),
+                iroha_data_model::ValidationFail::IvmAdmission(expected)
             );
         }
     }
 
     #[test]
-    fn execution_failures_are_projected_by_the_engine_of_the_vm_that_ran() {
+    fn execution_failures_preserve_the_wire_fault_kind() {
         use iroha_data_model::{ValidationFail, executor::fault::IvmFaultKindV1};
         let vm = ivm::IVM::try_new(100).expect("allocate a VM");
-        assert_eq!(vm.engine(), IvmEngine::C10);
         for (error, kind) in [
             (
                 ivm::VMError::Trap(VmTrap::OutOfGas),
@@ -311,7 +237,7 @@ mod tests {
                 IvmFaultKindV1::AssertionFailed,
             ),
         ] {
-            assert_eq!(vm.engine().fault_kind(&error), Some(kind));
+            assert_eq!(error.fault_kind(), Some(kind));
             let rejection = crate::execution_attempt::expect_completed_rejection(
                 super::super::map_vm_error_with_context_to_validation(&vm, error),
             );
@@ -320,14 +246,13 @@ mod tests {
                 "the wire fault keeps the engine's kind"
             );
         }
-        // A C10 fault the baseline wire enum cannot name has no fault value yet.
+        // A C10 fault the executor wire enum cannot name has no fault value yet.
         assert_eq!(
-            vm.engine()
-                .fault_kind(&ivm::VMError::Trap(VmTrap::ControlFlowViolation)),
+            ivm::VMError::Trap(VmTrap::ControlFlowViolation).fault_kind(),
             None
         );
         // A preparation failure that reaches the execution mapping has no fault value and
-        // takes the same engine's admission projection.
+        // takes the admission projection.
         let rejection = crate::execution_attempt::expect_completed_rejection(
             super::super::map_vm_error_with_context_to_validation(
                 &vm,

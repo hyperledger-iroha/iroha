@@ -52,7 +52,6 @@ impl ReleaseCatalog {
                 reference_closure: reference_closure(),
             },
             None,
-            None,
             // Only the family's own handlers touch its tables.
             false,
         )?;
@@ -613,7 +612,7 @@ pub(crate) mod tests {
         // The merged lifecycle verifier independently checks the second owner.
         assert_eq!(
             hex::encode(catalog.baseline.id().unwrap().0),
-            "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
+            "65da3500a8b7d850c0f6b302c592c29ae86e731cd244356bbacf5261539af291"
         );
         for (selection, pinned) in [
             (

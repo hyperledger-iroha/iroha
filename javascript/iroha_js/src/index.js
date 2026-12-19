@@ -1,4 +1,5 @@
 export { AnonymousBallotClientV1, AnonymousBallotRefusal } from "./anonymousBallot.js";
+export { AnonymousBallotWalletV1 } from "./anonymousBallotWallet.js";
 /**
  * Entry point for the Iroha JavaScript SDK.
  *
@@ -549,7 +550,7 @@ export {
   repoIntentHashes,
 } from "./settlementIntents.js";
 export { planDomainLease, SNS_DOMAIN_SUFFIX_ID } from "./domainLease.js";
-export { claimFaucet, faucetPowChallenge, faucetPowDigest } from "./accountFaucet.js";
+export { claimFaucet, FaucetClaimError, faucetPowChallenge, faucetPowDigest } from "./accountFaucet.js";
 export {
   BOND_CASHFLOW_KINDS,
   BOND_COUPON_FREQUENCIES,

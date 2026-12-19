@@ -124,12 +124,31 @@ and accepts notifications only from the owner's canonical wallet. A rejected
 burn restores the wallet balance. Frozen-range voids consume their bounded range
 atomically without minting.
 
+A wallet forwards the whole value of a burn or transfer, and no wallet step
+releases TON the wallet holds. When the minter refuses a burn or a peer wallet
+refuses a transfer, the bounce therefore carries the owner's unspent TON back,
+and the wallet's bounce handler sends it on to the owner: 256 bounced bits
+cannot carry the request's response address, and the owner is the only sender
+a wallet accepts either request from. The handler commits the restored tokens
+before it builds the return, and the return ignores send errors, so custody
+never depends on it. It first reserves the greater of the wallet's balance
+before the bounce and its five-year storage minimum, so a bounce pays out only
+value it carried. Validators clear the bounced flag of every outgoing message,
+so a bounce reaches a wallet only for a message that wallet sent; the reserve
+holds even without that. A bounced ACK is still kept (see above).
+
 ## Value and validation
 
 The fee model computes verification, callback, forwarding and storage allowances
 from the current TON price configuration before starting work. Minter entry
 operations fund the step and any floor deficit; burns and bucket replies retain
-the prior balance without charging that deficit. `raw_reserve` mode 2 retains
+the prior balance without charging that deficit. `burn_required_value` has a
+line for the wallet's 6,000-gas bounce step, so a burn the minter refuses can
+always restore its tokens: a refusal costs the minter at most its 48,000-gas
+step and sends neither the event nor the excess, whose forward fees cover the
+bounce and the return (one lump price each). That holds at any price
+configuration that does not change in flight; an accepted burn returns the
+line with the excess. `raw_reserve` mode 2 retains
 the minter's funded `MINTER_FLOOR` and prior balance within the admitted step budget;
 buckets reserve the greater of `BUCKET_FLOOR` and their prior balance. Quotes
 include seven days of storage grace. Maximum custody is prepaid for 100 years
@@ -147,7 +166,8 @@ The emulator suite covers native BLS verification and rotation, checkpoint
 retention/latching, controls, deadline/cap boundaries (including duplicates in
 flight at the cap and a consume the cap undoes), canonical cells, replay,
 stranger dispatch/confirmation/deletion at both destinations, bounces, value
-returned by racing retries and bounces, retry accounting, burns and required
+returned by racing retries and bounces, the value of a refused burn or
+transfer returned to the wallet's owner, retry accounting, burns and required
 value. The Rust pure verification and wallet suites exercise the same
 certificate/proof relations and exact contract encodings.
 

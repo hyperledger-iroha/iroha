@@ -56,6 +56,9 @@ This crate hosts cross-component tests for Iroha.
 - Release acceptance must require its network fixtures instead of accepting sandbox-related skips.
   Run the dynamic-access serialization gate with
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test -p integration_tests --test core_api contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers -- --exact --nocapture`.
+  Two callers prepare at different peers, sign their own drafts, and submit
+  both writes in one batch. The test checks both applied heights match and
+  every peer reports the sum at the same contract address and map key.
   The Kotodama/IVM V1 release gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test core_api contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart -- --exact --nocapture --test-threads=1`.
   It authenticates the signed NPoS/mandatory-DA genesis contract, requires
@@ -63,6 +66,11 @@ This crate hosts cross-component tests for Iroha.
   inclusion on every peer, decodes the canonical `int`
   result and persisted state on all four peers, then repeats both reads through
   a cold-restarted validator.
+  The ordinary ABI V1 probe uses caller-signed gas and has no ZK trace bound.
+  Its offline checks require the probe to reject both a lifecycle contract
+  and a raw generic carrier before genesis signing or call preparation. Run
+  `cargo test --locked -p integration_tests --test core_api -- contracts::contract_v1_probe_ contracts::contract_v1_four_validator_probe_compiles_final_syntax contracts::ivm_proved::counter_fixture_uses_real_v1_interface_and_zk_mode`
+  to check the ordinary and ZK fixtures without starting validators.
   The pull-request test job sets this switch; ordinary developer runs keep the existing sandbox-skip behavior.
 - The child runtime administrator gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api child_runtime_admin::four_validators_authorize_support_activate_and_restart_child_runtime -- --exact --nocapture --test-threads=1`.
@@ -433,13 +441,41 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Require four distinct successful registration carriers in one certified
   block and four later finalizations using the original proofs. At each of
   the five heights, every process must return both complete frontiers under
-  the same certified World root. Check
-  the ordered receipt prefix, exact spent and output keys, and unchanged
-  surviving locks as their count falls from 68 to 51, 34, 17 and zero.
+  the same certified World root. Check the ordered receipt prefix, exact
+  spent and output keys, and unchanged surviving locks as their count
+  falls from 68 to 51, 34, 17 and zero.
   The fifth bundle shares one positive input. Require zero verified Prepare
   votes and four explicit refusals while the input is locked and again after
   it is spent. The committee redacts its reason. The test independently checks
   `ReplayConflict` against the certified winner's spent keys.
+- For exploratory timings, keep the matching daemon, network settings and
+  exact ignored-test invocation above. Substitute the appropriate selector.
+  Both cases use the signed one-second cadence. The correctness cases keep
+  four seconds. Count a sample only after a successful test exit.
+  - With the ordinary daemon, run
+    `nexus::atomic_private_settlement_localnet::atomic_private_settlement_padding_class_cases::pool_head::same_block_pool_completion_times`.
+    Four `pool-head-timing` records share one origin after funding and before
+    the first authenticated read. Each gives cumulative nanoseconds through
+    Prepare, verified registration, receipt agreement and the authenticated
+    cut on all 12 processes. The full batch includes proving and auditing
+    the fifth bundle and both refusal probes. For each shared pool the batch
+    rate is `4 × 10^9 / final verified_ns` completed bundles per second.
+    Count each bundle once per pool. This measures one batch with sequential
+    finalizations. Sustained throughput needs a separate workload.
+  - With the wallet recovery daemon and its authenticated observation route,
+    run `nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_disjoint_wallet_times`.
+    One `APS_N16_TIMING_V1` record pairs six finalization heights with SDK
+    receipt times in milliseconds. The clocks start after any backup catch-up,
+    authorization staging and the funded-state check, before owner setup.
+    Funding and the intervening change spend have individual clocks.
+    The two payments in each pair share a start time.
+    The third and sixth payments use the reopened and restored wallets.
+    Their clocks include the wait for the competing change payment and
+    its verification. Each ends when the SDK returns the verified receipt.
+    The subsequent replay, scan and shutdown checks remain mandatory.
+  Compare the wallet times with 5,000 ms for diagnosis. The [registered
+  performance campaign](../specs/private_settlement.md#leakage-and-performance)
+  has separate workload, hardware, warmup and sampling requirements.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon

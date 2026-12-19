@@ -6,6 +6,7 @@ offline verdict (``--analyze``) of a synthetic run directory, clean and violatin
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.util
 import json
 import os
@@ -27,6 +28,36 @@ logs = soak.logs
 
 T0 = 1_790_000_000_000.0
 INSTANCE = "11" * 32
+
+
+class ToriiReadinessTests(unittest.TestCase):
+    def test_truncated_status_is_unavailable(self) -> None:
+        with mock.patch.object(soak.urllib.request, "urlopen") as request:
+            request.return_value.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"{}")
+            self.assertIsNone(soak.http_json("http://127.0.0.1:19080/status"))
+
+    def test_malformed_health_reply_requires_a_later_success_without_restart(self) -> None:
+        net = mock.Mock(validators=1)
+        net.api_port.return_value = 19080
+        net.reap_exited.return_value = []
+        ready = mock.MagicMock()
+        ready.__enter__.return_value.status = 200
+        with mock.patch.object(soak.time, "sleep"), mock.patch.object(
+            soak.urllib.request, "urlopen", side_effect=[http.client.BadStatusLine("invalid"), ready]
+        ) as request:
+            soak.wait_for_torii(net, timeout_s=30, max_restarts=0)
+        self.assertEqual(request.call_args_list, [mock.call("http://127.0.0.1:19080/health", timeout=3)] * 2)
+        net.start.assert_not_called()
+
+    def test_persistent_protocol_error_fails_with_the_original_deadline(self) -> None:
+        net = mock.Mock(validators=1)
+        net.api_port.return_value = 19080
+        net.reap_exited.return_value = []
+        with mock.patch.object(soak.time, "monotonic", side_effect=[1, 32]), mock.patch.object(
+            soak.urllib.request, "urlopen", side_effect=http.client.BadStatusLine("invalid")
+        ), self.assertRaisesRegex(RuntimeError, "did not answer /health within 30 s"):
+            soak.wait_for_torii(net, timeout_s=30, max_restarts=0)
+        net.start.assert_not_called()
 
 
 class ArgumentTests(unittest.TestCase):

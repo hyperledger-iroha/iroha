@@ -218,9 +218,9 @@ Profile `bcec5f69` addresses gaps 5 and 8 in the verifier.
 The release gate stays closed. Each change requires a fresh proof.
 
 The changes for gaps 3, 4, 5, 7, 8 and 10 affect the relation and
-the profile identity, so the affected segment and profile descriptors, the
-compiled-profile pin and the fixtures are regenerated from the compilers and
-the maximum proof rerun. Proof sizes below are source-derived from the framing
+the profile identity. Each requires regenerated descriptors, a compiled
+profile pin checked against actual schedules, updated proof fixtures and a
+fresh maximum run. Proof sizes below are source-derived from the framing
 in the [joint relation contract](zk_x509_joint_private_relation.md).
 
 ### Gap 3: anchor every `FixedByte` row (applied)
@@ -595,7 +595,7 @@ and `ordinal_group_end_checks_count_at_key_change_prefix_end_and_physical_bounda
 The swap checks the two-factor equality and targeted local residues. It
 does not constitute a full-proof mutation replay.
 
-### Absent revocation list and entry count
+### Absent `revokedCertificates` sequence and entry count
 
 Gap 5 concerned the difference between an absent OPTIONAL sequence and a
 present zero-length one. `certificate.rs::parse_revoked_certificates_v1`
@@ -660,7 +660,7 @@ singular points and perturbs the count and quotient separately.
 | Grammar | role, tag, parent role and count by the rule lookup against the verifier-fixed table and the parent lookup with multiplicity the parent's count; exact ordinals and counts force the required children; `(document, role, instance)` unique because the instance formulas are injective and name ordinals are bounded; span adjacency in domain 95 fixes each sibling position |
 | Embedded documents | each embedded root is node 0 at start 0, its bytes equal the extension value bytes through the copy census (domain 104, live prefix equal to the span), and a fixed slot map assigns its kind, the extension OID being tied to the instance by an anchored `FixedByte` pattern in DER sibling order |
 | TBS bytes hashed | the variable-output producer reads `(document, START + i)` for every byte of the `CertificateTbs` span through the byte lookup, authenticates the node through the node lookup, and fixes the count to `CONTENT_END − START` |
-| SHA-256 compression and chaining | evaluated through `evaluate_zk_x509_sha_batch_local_residues_over_field_v1`, the capacity AIR and the inner word AIR (`sha_word_stark.rs`); IV and the 64 round constants verifier-fixed as in FIPS 180-4; σ and Σ as XORs of Boolean rotated bits, Ch and Maj by 8-bit chunks; additions mod 2^32 with three carry bits over range-checked operands, at most 5·2^32 so no wrap; word memory with verifier-fixed addresses and a sorted table; blocks chained through fixed addresses, activity a block prefix, inactive rows zero and event-free |
+| SHA-256 compression and chaining | evaluated through `evaluate_zk_x509_sha_batch_local_residues_over_field_v1`, the capacity AIR and the inner word AIR (`sha_word_stark.rs`); IV and the 64 round constants verifier-fixed as in FIPS 180-4; σ and Σ as XORs of Boolean rotated bits, Ch and Maj by 8-bit chunks; additions mod 2^32 with three carry bits over range-checked operands, at most 5·2^32 so no wrap; fixed circuit addresses, active execution and sorted memory tied by [per-call products](zk_x509_joint_private_relation.md#sha-first-move-lemma); blocks chained through fixed addresses, activity a block prefix, inactive rows zero and event-free |
 | SHA-256 padding, message and digest rows | marker `0x80`, zero fill, word 14 zero and word 15 eight times the exact count in the final block, at most one marker; message bytes a prefix with exact count; RFC calls through the SHA union with the carried 13-bit length; Projection calls through the shared products (512 words, length, digest); frame-prefix bytes by fixed masks; eight digest rows forced active at `active_blocks·680 + j`, read by every join on the call's fixed final rows |
 | SHA union endpoints | the 24 union links close the SHA, RFC-role and Projection products at verifier-fixed points (see Observations); calls 13 to 15 are computed but no join reads them |
 | P-256 field and group arithmetic | 16-bit limbs; every operand and result below the selected modulus by a borrow chain; `a·b = c + q·m` and `a ± b = c ± q·m` as exact integer identities with row residues below 2^41; complete Renes–Costello–Batina formulas for a = −3; one-hot window selection with constant Boolean bits, verifier-fixed generator table kG for k ≤ 15; `Z·Z⁻¹ = 1`, so R is not the identity; digest and `x(R)` reduced mod n with the result below n; strict low-s for the wallet; Q on the curve (`p256_air.rs`, `p256_group_air.rs`, `p256_window_air.rs`, `p256_reduction_air.rs`) |
@@ -701,9 +701,11 @@ verifier does the following.
     their ω·z translates, for all five shapes.
     `compiled_p256_log19_role_schedules_equal_every_registrations_native_interpolant`
     covers all 404 columns of the fifteen P-256 registrations at both
-    points. Two distinct polynomials of degree below 2^19 agree at a point
-    chosen independently of them with probability below 2^-236, so the
-    controls cover every row, boundary rows included.
+    points. The tests sum contributions from every row, including the
+    boundaries. Agreement at fixed points checks for regressions. The
+    random-point error bound requires a fresh independent point and does
+    not apply to these deterministic tests. Polynomial identity follows
+    from equality on every native row together with the degree bound.
   - Existing tests:
     - `full_domain_native_equivalence_is_exact` compares all SHA atoms with
       the native rows (default suite).
@@ -738,6 +740,166 @@ verifier does the following.
 - **Binding.** Gap 10, now closed in source: only the SHA and P-256 log-19
   schedules were bound by digest, everything else by descriptor text or not
   at all. Fields 29 to 35 now bind every other table.
+
+### SHA fixed-column compression
+
+In `fixed_algebraic_sha.rs`, `compile_sha_fixed_segment_v1` checks the
+first, adjacent and last call boundaries in each log-19 segment. For B
+capacity blocks one call has `16 + 1064B` local and `16 + 2136B` memory
+rows. Even the 66-block call fits in one slot. The compiler walks the
+zero-message circuit of the prescribed maximum length. The word indices,
+operation topology and addresses in `sha256_word_air.rs` depend only on
+the block count. The capacity evaluator masks the input-byte constants
+and replaces the dummy digest with a read at the actual final block.
+
+The invariant of `NonzeroSeriesV1` is that flushed atoms plus pending
+points reproduce precisely the observed nonzero cells. Each point retains
+its actual row and value. Two points define a stride and field difference.
+A third extends the sequence only if both differences match, otherwise
+the first is emitted alone. Longer sequences check both differences at
+every extension. Flushing emits exactly the indicated count, including
+one- and two-point tails. Thus grouping by position across blocks or by
+block and position across contiguous equal-geometry calls preserves the
+sum, even across irregular gaps. The planner uses the call axis for
+strictly more calls than blocks. Its cost estimates need no soundness
+assumption.
+
+* `emit_operation_v1` assigns each sigma or add one row and each Ch
+  or Maj four rows. The event addresses occur only on the first row
+  of a Boolean operation. Relative to a compute block the Boolean chunks
+  occupy `160 + 14r + t + j`, with `r=0..63`, `t=1,7`, `j=0..3`.
+  Each operation supplies four selectors, four byte scales, one first,
+  one last, three continuation flags and three next scales. The two
+  direct emitters replace exactly those 32 series. The round form repeats
+  at stride 14. The block-gap form uses `1064=76·14` and emits
+  `76(B−1)+64` positions per series, subtracting offsets 64 through 75
+  at stride 1064 in every block except the last. The surviving positions
+  and scales are identical.
+* `interleaved_execution_memory_v1` inserts definitions before use, reads
+  each operand before writing its output and ends with eight digest reads.
+  It checks the sorted result against the circuit. Execution writes cover
+  each of `8+680B` words once. The operation read axis partitions each
+  block into `48·6 + 64·18 + 8·2 = 1456` reads by phase and operand.
+  A zero address still advances the read index. The direct and grouped
+  paths are mutually exclusive, and the digest suffix is emitted separately.
+* The sorted path records address, write flag and, except at the last row,
+  exactly one same/new flag. Keys identify the phase or word position and
+  occurrence, with separate initial words. The phase path also consumes
+  counts by address and direction, requiring one write first, consecutive
+  addresses and exhaustion. Both paths keep the physical row in each point.
+
+These identities concern public preprocessing. Native equality and the
+degree bound below 2^19 imply equal interpolants, assuming the generic
+atom evaluator implements its additive semantics. Controls include
+`full_domain_native_equivalence_is_exact`,
+`boolean_block_gap_axis_is_exact_and_cancels_every_gap_row`,
+`operation_read_phase_axis_is_exact_and_matches_its_atom_cost` and
+`sorted_memory_phase_axis_is_exact_and_rejects_malformed_topology`.
+
+## DEEP binding of the original columns
+
+This source read covers the verifier’s opening maps and their algebraic
+consequences conditional on the [joint argument](zk_x509_joint_private_relation.md#restored-degree-and-paired-configurations).
+Let `w_h` generate the order-`2^h` subgroup and let `d` count disclosures.
+
+### Exact map from each X5M1 value to the MAIN relation
+
+`stark/main_key_joins.rs` and `stark/main_digest_joins.rs` reconstruct
+the following zero-based order from verifier-owned registrations, the RFC
+shape, I/O declarations and SHA schedule. For a run starting at source
+row `a` and target row `b` of log size `h`, the target polynomial opens
+at `w_h^b (z / w_19^a)^k`. At source row `a+j` this lands on target row
+`b+j` for the ordinary maps and `b+4j` for digest bytes.
+
+| X5M1 index | Source run | Committed target | k |
+|---|---|---|---:|
+| `2i`, i=0…4 | RFC key, 65 bytes | I/O `EXEC_VALUE`, producer of channel `[14,17,20,27,28][i]+2d` | 2 |
+| `2i+1` | Same run without the first byte | P-256 sink i real bytes starting at 40,960 | 8 |
+| 10 | RFC activity byte | I/O producer of channel `11+2d` | 2 |
+| `11+i`, i=0…3 | RFC `SignatureScalar`, 64 bytes | Sink i real bytes starting at 41,024 | 8 |
+| 15 | All `301+264d` RFC Projection bytes | Projection input starting at row zero | 16 |
+| `16+4i+t`, i=0…4, t=0…3 | Eight final digest words of SHA call `[0,1,2,3,11][i]` | Sink i real bytes starting at `41,088+t` | 32 |
+
+The source is always the ordinary base opening at z. Key block 16 uses
+both ordinary activity-column values and divisor `z−1`. Thus its index
+does not consume X5M1 value 16. Digest block i uses the sum of the four
+targets weighted by `2^(24−8t)`. Its root identity is
+`w_19^32 = w_16^4`. Each run divides by the product of `X−w_19^(a+j)`
+over its source rows. The 17 key blocks, five digest blocks, two public
+CRL digest blocks and two public timestamps use 26 alphas. The last four
+use ordinary openings only.
+
+### Exact map from X5S1 to the two original auxiliary commitments
+
+In `accumulator_private_links.rs`, for CA call `16+r` let `a,e` be its
+first and last physical MAIN rows within its SHA segment. For source
+family `f=0`, digest family `f=1` and lane `l`, link `8r+4f+l` divides
+
+```
+M(X) − c M(w_19^(a−e) X) A(w_19^(128u−e) X)
+```
+
+by `X−w_19^e`. At the divisor root the translations give row a of
+the same MAIN product M and CA row u of A since `w_19^128 = w_12`.
+For the leaf source use `u=103`, CA column `120+l` and the public leaf
+product c. Otherwise use `u=r`, column `96+l` or `116+l` respectively
+and `c=1`. Links `104+l` compare RFC column `252+l` at the last MAIN
+row directly to CA column `124+l` at row 103, without a start factor.
+This proves the stated product equalities even at zero. Any inference
+requiring cancellation still needs the move-one nonzero-factor argument.
+
+`stark/main_ca_links.rs` resolves the MAIN group and auxiliary offset
+for every occurrence. Since `e−a=9,631` throughout, first-occurrence
+deduplication by owner and multiplier yields 24 starts. The 108 CA
+values stay in link order. The external record is MAIN24 then CA108.
+The cross quotients enter MAIN's composition. CA verifies its own local
+composition and authenticates each CA value through its own FRI.
+
+### Binding and mask rank
+
+`engine.rs` uses the same point and paired opening record for both
+finishes. Each branch absorbs its current and next base and auxiliary
+values and composition chunks. MAIN also absorbs X5M1's 36 canonical
+fields. `JointOriginalOpeningsV1::bind_both_v1` hashes both resulting
+states and the 4,224 canonical outer bytes and absorbs the result with
+separate branch labels. Both finishes check their context, state and
+record before mixing. MAIN consumes 36, 24, 108 unused, six composition
+and 11,662 trace draws. CA consumes 1,646 trace, four composition and
+108 local supplemental draws. Only the latter 108 weight CA translations.
+
+In `aggregate_stark.rs`, `verify_deep_query_bindings_v1` uses each
+authenticated current value `f(x)` in all its ordinary and extra terms
+`(f(x)−v)/(x−t)`, adds the authenticated affine mask and checks that FRI
+path. Assuming common agreement on more than K local positions, every
+degree-below-K representative R restores `(X−t)R+v` of degree at most K.
+All restorations of this column agree on those positions and therefore
+everywhere, even for coincident points. This proves each claimed value
+on the recovered polynomial without intersecting shifted agreement sets.
+Use K=589,824 or 9,216 respectively. The largest translated numerator
+degrees are `32·589824` and `589824+9216` for the digest and cross links.
+All their divisors divide the log-19 vanisher.
+
+The map degree sum including z is `1+6·2+9·8+16+20·32=741`. Other MAIN
+translations preserve the native log-19 subgroup and the evaluation
+coset. The two local and 108 translated CA evaluations are linear.
+The joint predicate therefore excludes at most 3,504,136,193 points.
+For fixed verifier coins the I/O value column and first four real sinks
+each need at most `(2+6)(136+4)=1120` scalar mask coordinates. The
+busiest CA columns, 116–119, need `2(136+4)+13(136+4)=2100`, including
+translated MAIN queries. Conjugate points share a single Frobenius orbit.
+The native vanisher is invertible at each required point by admission at z
+and the odd-order component of the coset shift at queries. Interpolation
+modulo the coprime orbit polynomials is onto under independent uniform masks.
+This gives no spare CA coefficient and leaves the adaptive oracle, leakage
+and entropy hypotheses in the joint argument.
+
+Check `plan_and_all_openings_are_transcript_bound_before_mixing`,
+`weighted_fp4_verifier_equations_bind_each_digest_opening_and_owner`,
+`each_of_108_quotients_binds_original_main_start_and_ca_fields`,
+`all_ca_calls_end_at_native_memory_rows_with_no_source_or_digest_event`
+and both `aggregate_stark::reduced_trace_tests::supplemental_openings_*`
+controls. The latter use reduced layouts. The CA joint fixture uses a
+component MAIN transcript. Neither tests a coordinated forged credential.
 
 ## Observations
 
@@ -774,7 +936,10 @@ Not gaps under the standard, but load-bearing and easy to break:
   record that the statement names by `crl_record_digest`, never from the
   proof. It is not itself a statement field, so it is bound only through
   that record and the CRL digest joins; a verifier must read it from exactly
-  that revision.
+  that revision. Once the statement is fixed, the required purpose-13
+  rows force at most one u64 per candidate base vector. See the
+  [adaptive selection argument](zk_x509_joint_private_relation.md#adaptive-statements-and-changing-authoritative-records)
+  and `crl_number_bytes_are_forced_even_with_zero_lookup_multiplicity`.
 - No workflow or script runs the ignored full-domain fixed controls:
   `every_native_cell_matches_without_materializing_a_width_404_matrix`,
   `maximum_fixed_polynomials_match_verifier_at_extension_point_and_native_shifts`,
@@ -784,14 +949,6 @@ Not gaps under the standard, but load-bearing and easy to break:
   domain, but compares P-256 with its native source only at sampled rows.
   Those samples omit the sorted active edge at rows 362,751 and 362,752,
   where a separate test checks only the schedule's own flags.
-
-## Not yet read
-
-The SHA operation, Boolean, read and sorted-memory axis compression; the
-order in which the SHA memory, call and base-folding challenges are drawn
-relative to the base commitments; and the DEEP binding of the extra key and
-digest openings. The verifier-derived fixed columns are now read; see
-[Verifier-derived fixed columns](#verifier-derived-fixed-columns).
 
 ## Closing a gap
 
@@ -803,5 +960,6 @@ pins and fixtures are regenerated from the actual compiler and the maximum
 proof is rerun.
 
 TODO(X.3) Add full forged-proof controls for gaps 1, 2, 3, 4, 5, 7 and 8.
-Read the parts listed under [Not yet read](#not-yet-read) and repeat this
-read against the changed relation.
+Recheck the SHA, I/O, Projection and DEEP arguments against the complete
+verifier on each relation change. These reads establish conditional local
+implications. They do not establish the full credential theorem.

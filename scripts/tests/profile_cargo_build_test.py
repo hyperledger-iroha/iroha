@@ -514,6 +514,106 @@ def test_minimal_environment_is_closed_and_cargo_pinned(
     assert environment["GIT_TERMINAL_PROMPT"] == "0"
 
 
+def test_bounded_relative_path_checks_depth_and_encoded_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(MODULE, "_MAX_TREE_DEPTH", 2)
+    monkeypatch.setattr(MODULE, "_MAX_TREE_PATH_BYTES", 6)
+    assert MODULE._bounded_relative_path("a/éé") == Path("a/éé")
+    for invalid in ("", "/a", "../a", "a/../b", "a/b/c", "a/ééx"):
+        with pytest.raises(ValueError, match="unsafe or over-limit"):
+            MODULE._bounded_relative_path(invalid)
+
+
+@pytest.mark.parametrize("create", [False, True])
+def test_relative_parent_uses_the_validated_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create: bool,
+) -> None:
+    parent = tmp_path / "first" / "second"
+    if not create:
+        parent.mkdir(parents=True)
+    resolve = MODULE._ensure_relative_parent_fd if create else MODULE._open_relative_parent_fd
+    parsed = []
+
+    def parse(relative: str) -> Path:
+        parsed.append(relative)
+        return Path(relative)
+
+    monkeypatch.setattr(MODULE, "Path", parse)
+    root_fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fd, name = resolve(root_fd, "first/second/source.rs")
+        try:
+            assert name == "source.rs"
+            assert os.path.samestat(os.fstat(fd), parent.stat())
+            assert parsed == ["first/second/source.rs"]
+        finally:
+            os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+@pytest.mark.parametrize("relative", ["./docs", "docs/", "a//b", "a/./b"])
+def test_git_snapshots_reject_noncanonical_bounded_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str,
+) -> None:
+    oid = "1" * 40
+    raw = f"160000 {oid} 0\t{relative}\0".encode()
+    monkeypatch.setattr(MODULE.subprocess, "check_output", lambda *args, **kwargs: raw)
+    with pytest.raises(ValueError, match="invalid or duplicate Git index entry"):
+        MODULE.git_index_entries(tmp_path, {}, "/git", tmp_path)
+    with pytest.raises(ValueError, match="invalid local gitlink object identity"):
+        MODULE.source_fingerprint(tmp_path, [relative], gitlinks={relative: oid})
+
+
+@pytest.mark.parametrize("size", [40, 64])
+def test_git_object_ids_are_lowercase_nonzero_hex_only(size: int) -> None:
+    assert MODULE._valid_git_oid("0" * (size - 1) + "f")
+    assert MODULE._valid_git_oid("a" * size)
+    for value in ("0" * size, "a" * (size - 1), "a" * (size + 1)):
+        assert not MODULE._valid_git_oid(value)
+    for invalid in ("A", "g", " ", "\n", "０"):
+        assert not MODULE._valid_git_oid("0" * (size - 1) + invalid)
+    assert not MODULE._valid_git_oid(b"a" * size)
+
+
+@pytest.mark.parametrize("require_directory", [True, False])
+def test_child_directory_checks_type_once_and_preserves_witness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, require_directory: bool,
+) -> None:
+    directory = tmp_path / "child"
+    directory.mkdir()
+    (tmp_path / "file").write_bytes(b"payload")
+    (tmp_path / "link").symlink_to(directory, target_is_directory=True)
+    if not require_directory:
+        monkeypatch.setattr(MODULE, "_DIRECTORY_FLAGS", MODULE._DIRECTORY_FLAGS & ~os.O_DIRECTORY)
+
+    observed = directory.stat()
+    fstat = os.fstat
+    calls = []
+
+    def record(fd: int) -> os.stat_result:
+        calls.append(fd)
+        return fstat(fd)
+
+    root_fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        monkeypatch.setattr(MODULE.os, "fstat", record)
+        fd = MODULE._open_child_directory_at(root_fd, "child", display=directory)
+        try:
+            assert os.path.samestat(fstat(fd), observed)
+            assert calls == ([] if require_directory else [fd])
+        finally:
+            os.close(fd)
+        for name in ("file", "link"):
+            with pytest.raises((OSError, ValueError)):
+                MODULE._open_child_directory_at(root_fd, name, display=name)
+        directory.rename(tmp_path / "original")
+        directory.mkdir()
+        with pytest.raises(ValueError, match="changed while opened"):
+            MODULE._open_child_directory_at(root_fd, "child", observed, display=directory)
+    finally:
+        os.close(root_fd)
+
+
 def test_source_fingerprint_is_order_independent_and_content_bound(
     tmp_path: Path,
 ) -> None:

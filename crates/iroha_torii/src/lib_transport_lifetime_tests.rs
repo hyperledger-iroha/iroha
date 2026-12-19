@@ -1835,13 +1835,13 @@ mod canonical_stream_handshake_tests {
             response.headers()[header::SEC_WEBSOCKET_PROTOCOL],
             C10_EVENT_SUBPROTOCOL
         );
-        let mut code = kotodama_lang::compiler::Compiler::new_c10()
+        let mut code = kotodama_lang::compiler::Compiler::new()
             .compile_source_with_manifest(
                 "seiyaku Counter { view fn answer() authorize(anyone) -> int { return 10; } }",
             )
             .unwrap()
             .0;
-        let layout = ivm::IvmProfileId::C10_ABI_V1.engine().header_layout();
+        let layout = ivm::HEADER_LAYOUT;
         code[layout.budget_offset..layout.abi_version_offset].copy_from_slice(&17u64.to_le_bytes());
         let invalid = RegisterSmartContractBytes {
             artifact_id: ContractArtifactId::new(

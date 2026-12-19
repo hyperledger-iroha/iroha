@@ -115,6 +115,15 @@ it would exceed the corresponding bound. The explicit default genesis recipe
 authors 256 shares and 8 pending requests per share, bounding one validator to
 2,048 pending requests; execution requires the committed values.
 
+Admission uses the parent block's limits. A lower limit can take effect only
+if the invocation's final state fits it, including outstanding withdrawals and
+one slot for each operator. This check runs after callbacks. Later invocations
+in the same block must keep the affected validators within the new limits.
+The complete genesis batch, the sealed block carrying a reduction and each
+restored state are checked before their stake can feed the next penalty snapshot.
+Genesis and every restored state above height zero, including the retained
+predecessor, must carry their own signed staking policy even with no deposits.
+
 `PublicLaneUnbonding` holds the deterministic withdrawal schedule (`amount`, `lots`,
 `release_at_ms`, `slashable_through_height`, and `liability_release_height`).
 `GET /v1/nexus/public-lanes/{lane}/stake` returns `lots` on both the bonded
@@ -290,6 +299,12 @@ Registers a validator and bonds an initial stake. The required fields are
 and `monetary_plan` as defined above. Candidate consent covers this complete
 registration, including its exact monetary plan.
 
+Preparation of a registration, candidate application or additional bond checks
+the active staking owner at the assumed execution height. A static public lane
+that shares its data space with a lower-numbered active stake-elected lane
+must use that owner for deposits. Admin-managed lanes cannot accept deposits.
+Withdrawals and reward claims keep their original custody bindings.
+
 Validation rules:
 
 - `initial_stake` ≥ `min_self_stake` (governance parameter).
@@ -396,10 +411,14 @@ bond or withdrawal must meet `min_nomination_bond`. A full exit remains possible
 after a penalty or a floor increase.
 New stake is accepted only for `PendingActivation` and `Active` validators;
 terminal or exiting records cannot reacquire custody.
-Preparation checks the observed status and, for third-party bonds, the
-registered terms, resulting active balance and capacity including pending
-withdrawals. A top-up can be smaller than the floor when the resulting active
-balance meets it. Preparation reserves no capacity. Execution independently
+Preparation checks the observed status and whether a new position fits the
+validator's share limit. A pending-only position keeps its slot. If the
+operator loses its entire self bond, one slot remains reserved for the operator.
+Existing positions can receive top-ups at the share limit. For third-party
+bonds, preparation also checks the registered terms, resulting active balance
+and monetary capacity including pending withdrawals. A top-up can be smaller
+than the floor when the resulting active balance meets it. Preparation reserves
+no capacity. Execution independently
 checks admission and requires the staker to sign the exact terms.
 
 ### 2.4 `SchedulePublicLaneUnbond`

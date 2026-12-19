@@ -983,7 +983,7 @@ fn dispatch_call_contract_syscall(
     (result, vm, durable_state_overlay, target_ptr)
 }
 fn install_nested_dispatch_fixture(state: &State, authority: &AccountId, caller: &ContractAddress) {
-    use ivm_abi::baseline::{encoding::wide, instruction::wide::arithmetic};
+    use ivm_abi::{encoding::wide, instruction::wide::arithmetic};
     let mut code = Vec::new();
     // The generic authenticated probe owns its root result table. Separate
     // staging registers preserve all six typed-call operands across root setup.
@@ -993,10 +993,9 @@ fn install_nested_dispatch_fixture(state: &State, authority: &AccountId, caller:
         );
     }
     code.extend_from_slice(
-        &crate::ivm_test_support::baseline_syscall(ivm_sys::SYSCALL_CALL_CONTRACT).to_le_bytes(),
+        &ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_CALL_CONTRACT).to_le_bytes(),
     );
-    // The caller is a registered contract that the ABI V1 root runs on the baseline engine.
-    let program = build_authenticated_baseline_test_contract_program(&code, false);
+    let program = build_authenticated_test_contract_program(&code, false);
     rebind_test_contract_program(state, authority, caller, program);
 }
 
@@ -2655,7 +2654,7 @@ fn execute_instruction_syscall_accepts_code_literal_ballot_instruction() {
             seiyaku_name: "CodeLiteralBallotHarness".to_owned(),
             compiler_fingerprint: "iroha-core-host-tests".to_owned(),
             // A C10 harness program (C10 header and encoders): it binds C10's ABI V1 surface.
-            abi_hash: ivm_sys::compute_c10_abi_hash(ivm::SyscallPolicy::AbiV1),
+            abi_hash: ivm_sys::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
             features_bitmap: ivm::CONTRACT_FEATURE_BIT_ZK,
             access_set_hints: None,
             kotoba: Vec::new(),
@@ -4919,8 +4918,8 @@ fn typed_contract_call_rejects_private_witness_callee_before_execution() {
         "seiyaku PrivateCallee { kotoage fn main() authorize(anyone) {} }",
         1,
     );
-    let syscall = crate::ivm_test_support::baseline_syscall(ivm_sys::SYSCALL_GET_PRIVATE_INPUT);
-    let program = build_authenticated_baseline_test_contract_program(&syscall.to_le_bytes(), true);
+    let syscall = ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_GET_PRIVATE_INPUT);
+    let program = build_authenticated_test_contract_program(&syscall.to_le_bytes(), true);
     assert_eq!(
         crate::ivm_test_support::prepare_declared(Arc::<[u8]>::from(program.clone()))
             .unwrap()
@@ -6675,11 +6674,12 @@ fn artifact_test_signed_root(
     } else {
         panic!("artifact fixture requires a known actual signer");
     };
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    }
+    .encode();
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     TransactionBuilder::new(
         network_id,
         authority.clone(),
@@ -11549,7 +11549,7 @@ fn runtime_obligation_profile_vm(gas: u64) -> IVM {
     let compiler = kotodama_lang::compiler::Compiler::new_with_options(
         kotodama_lang::compiler::CompilerOptions {
             host_policy: ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
-            ..kotodama_lang::compiler::CompilerOptions::c10()
+            ..kotodama_lang::compiler::CompilerOptions::default()
         },
     );
     let bytes = compiler
@@ -11674,7 +11674,7 @@ fn runtime_obligation_host_gas_refusal_publishes_no_effect_or_return() {
     let compiler = kotodama_lang::compiler::Compiler::new_with_options(
         kotodama_lang::compiler::CompilerOptions {
             host_policy: ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
-            ..kotodama_lang::compiler::CompilerOptions::c10()
+            ..kotodama_lang::compiler::CompilerOptions::default()
         },
     );
     let program = compiler

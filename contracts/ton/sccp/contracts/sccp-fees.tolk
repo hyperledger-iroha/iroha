@@ -59,6 +59,9 @@ const SCCP_GAS_WALLET_RECEIVE = 10000
 const SCCP_GAS_WALLET_TRANSFER = 8000
 /// Includes full 1024-byte recipient validation at the wallet.
 const SCCP_GAS_WALLET_BURN = 15000
+/// The wallet's bounce step of a refused burn or transfer: it restores the
+/// tokens and returns the bounce's value to the owner.
+const SCCP_GAS_WALLET_BOUNCE = 6000
 
 // Account state sizes including code, data and the account's own cell.
 // The maximum minter includes 31 keys, all checkpoints and 512 operation rows
@@ -284,17 +287,33 @@ fun sccpRetryRequiredValue(): coins {
 
 /// Minimal value of an SCCP burn sent to a wallet: the wallet step, the
 /// `burn_notification` with a maximal recipient, the minter step, the
-/// `sccp_transfer_to_taira` external message and the excess return. The burn
-/// never pays toward the minter floor.
+/// `sccp_transfer_to_taira` external message, the excess return and the
+/// wallet's bounce step. The burn never pays toward the minter floor.
+///
+/// The last line is for a burn the minter refuses: the bounce must run the
+/// wallet's bounce step, which restores the tokens. The other costs of that
+/// path are within the lines above at any price configuration. A refusal
+/// costs the minter at most its step and sends neither the event nor the
+/// excess, whose two forward fees cover the bounce and the wallet's return to
+/// the owner (one lump price each). An accepted burn returns the line with
+/// the excess.
+///
+/// Out of line: the wallet's burn check and its getter share one copy, which
+/// keeps the wallet StateInit inside `SCCP_WALLET_STATE_INIT_BITS`.
+@inline_ref
 fun sccpBurnRequiredValue(): coins {
     return sccpGasFee(SCCP_GAS_WALLET_BURN) +
         sccpForwardFee(SCCP_MSG_BURN_NOTIFICATION_BITS, SCCP_MSG_BURN_NOTIFICATION_CELLS) +
         sccpGasFee(SCCP_GAS_MINTER_BURN) +
         sccpForwardFee(SCCP_MSG_EXT_TRANSFER_BITS, SCCP_MSG_EXT_TRANSFER_CELLS) +
-        sccpExcessForwardFee();
+        sccpExcessForwardFee() +
+        sccpGasFee(SCCP_GAS_WALLET_BOUNCE);
 }
 
 /// Minimal value of a wallet-to-wallet transfer (TEP-74 reference formula).
+/// It has no line for the sender wallet's bounce step. A refused transfer
+/// bounces with what the recipient did not spend of this value, its storage
+/// among it, which pays that step at ordinary price relations.
 fun sccpTransferRequiredValue(forwardTonAmount: int, fwdFee: int): coins {
     val forwardCount = forwardTonAmount != 0 ? 2 : 1;
     return forwardTonAmount + forwardCount * fwdFee +

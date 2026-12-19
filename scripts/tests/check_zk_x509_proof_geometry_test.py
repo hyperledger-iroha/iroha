@@ -2,7 +2,7 @@
 
 from fractions import Fraction
 from itertools import combinations
-from math import prod
+from math import factorial, gcd, isqrt, prod
 from pathlib import Path
 from runpy import run_path
 
@@ -45,6 +45,126 @@ def test_current_source_complete_relation_exact_wire_bound() -> None:
     assert result["main_frame_bytes"] == 10 + 36 * 32 == 1_162
     assert result["ca_frame_bytes"] == 10
     assert result["public_terminal_product_fields"] == 0
+
+
+def test_joint_terminal_coset_orders_and_squaring() -> None:
+    """Check the field certificate and all physical roots independently of Rust."""
+    constant = SCREEN["_constant"]
+    source = (SCREEN["PROFILE"].parents[1] / "transparent_stark.rs").read_text()
+    p = constant(source, "GOLDILOCKS_MODULUS_V1")
+    g = constant(source, "GOLDILOCKS_GENERATOR_V1")
+    factors = (2, 3, 5, 17, 257, 65537)
+    assert all(r % k for r in factors for k in range(2, isqrt(r) + 1))
+    assert p - 1 == 2**31 * prod(factors)
+    assert pow(g, p - 1, p) == 1
+    residues = [pow(g, (p - 1) // r, p) for r in factors]
+    assert residues == [
+        18_446_744_069_414_584_320, 18_446_744_065_119_617_025, 1_373_043_270_956_696_022,
+        16_301_593_560_560_007_290, 995_085_315_851_368_103, 8_478_886_009_461_009_681,
+    ]
+    assert all(gcd(v - 1, p) == 1 for v in residues)
+    assert pow(pow(g, (p - 1) // 4, p), 2, p) == p - 1
+    profile = SCREEN["PROFILE"].read_text()
+    for side, domain in (("", "SHARED_STARK_MAIN"), ("CA_", "CA_FRI")):
+        log = constant(profile, f"ZK_X509_{domain}_LDE_LOG2_V1")
+        depth = constant(profile, f"ZK_X509_{side}FRI_ROUNDS_V1")
+        length = 2**log
+        root, shift = pow(g, (p - 1) // length, p), g
+        for i in range(depth + 1):
+            assert root == pow(g, (p - 1) // length, p)
+            assert pow(root, length // 2, p) == p - 1
+            assert shift == pow(g, 2**i, p)
+            assert pow(shift, 2**32, p) != 1
+            if i < depth:
+                length //= 2
+                root, shift = root**2 % p, shift**2 % p
+        assert length == 1024
+
+
+def test_joint_conditional_boundary_extension_at_full_query_count() -> None:
+    """Extend a DEEP reply through all q136 queries in each X509 geometry."""
+    profile = SCREEN["PROFILE"].read_text()
+    constant = SCREEN["_constant"]
+    source = (SCREEN["PROFILE"].parents[1] / "transparent_stark.rs").read_text()
+    p = constant(source, "GOLDILOCKS_MODULUS_V1")
+    g = constant(source, "GOLDILOCKS_GENERATOR_V1")
+    q = constant(profile, "ZK_X509_FRI_QUERY_COUNT_V1")
+    assert q == 136
+    for side, domain, native, maps in (
+        ("", "SHARED_STARK_MAIN", "MAX_NATIVE_TRACE", 8),
+        ("CA_", "CA_FRI", "SHARED_STARK_CA_PADDED_TRACE", 15),
+    ):
+        length = 2 ** constant(profile, f"ZK_X509_{domain}_LDE_LOG2_V1")
+        root = pow(g, (p - 1) // length, p)
+        rows = 2 ** constant(profile, f"ZK_X509_{native}_LOG2_V1")
+        masks = 1 + constant(profile, f"ZK_X509_{side}TRACE_MASK_DEGREE_V1")
+        rounds = constant(profile, f"ZK_X509_{side}FRI_ROUNDS_V1")
+        degree = constant(profile, f"ZK_X509_{side}FRI_TERMINAL_DEGREE_BOUND_V1")
+        chunks = constant(profile, f"ZK_X509_{side}COMPOSITION_DEGREE_CHUNKS_V1")
+        cap = (degree + 1) << rounds
+        stride = cap - (q + 1)
+        assert (chunks, stride) == ((4, 9079) if side else (6, 589687))
+        assert masks - maps * (q + 4) == (0 if side else 696)
+        assert max(rows + masks, stride + q + 1) == cap
+        # One explicit base-field DEEP point and distinct positions on both
+        # halves of the coset. Newton pivots check every successive prefix.
+        points = [g * g] + [
+            g * pow(root, (i // 2 + (i % 2) * (length // 2)), p) % p for i in range(q)
+        ]
+        newton = []
+        for j, x in enumerate(points):
+            assert pow(x, rows, p) != 1
+            pivot = prod(x - prior for prior in points[:j]) % p
+            assert pivot != 0
+            value = 0
+            for i in reversed(range(j)):
+                value = (newton[i] + (x - points[i]) * value) % p
+            newton.append(((j + 1) ** 3 - value) * pow(pivot, -1, p) % p)
+            # Solve backwards for all boundary values from each basis
+            # vector of changes to chunks 1..c-1. No division by x^stride.
+            scale = pow(x, stride, p)
+            for chosen in range(1, chunks):
+                right = 0
+                shifts = [0] * chunks
+                for k in range(chunks - 1, 0, -1):
+                    left = (scale * right - int(k == chosen)) % p
+                    shifts[k] = (scale * right - left) % p
+                    right = left
+                shifts[0] = scale * right % p
+                assert shifts[1:] == [int(k == chosen) for k in range(1, chunks)]
+                assert sum(v * pow(scale, k, p) for k, v in enumerate(shifts)) % p == 0
+        # All 137 coefficients can be needed. Re-evaluate from the completed
+        # polynomial, including the DEEP point after every query was added.
+        assert len(newton) == cap - stride and newton[-1] != 0
+        for j, x in enumerate(points):
+            value = 0
+            for i in reversed(range(len(newton))):
+                value = (newton[i] + (x - points[i]) * value) % p
+            assert value == (j + 1) ** 3
+
+
+def test_joint_interleaved_attempt_work_and_grinding() -> None:
+    """Check the conditional work bound without truncating a real search."""
+    constant = SCREEN["_constant"]
+    source = (SCREEN["PROFILE"].parents[1] / "transparent_stark.rs").read_text()
+    chunk = constant(source, "GRINDING_PARALLEL_CHUNK_SIZE_V1")
+    bits = constant(SCREEN["PROFILE"].read_text(), "ZK_X509_GRINDING_BITS_V1")
+    limit = 2**28
+    assert (chunk, bits) == (4096, 20)
+    assert limit % chunk == 0 and limit // 2**bits == 256
+    # A finite lower bound on e suffices for exp(-256) < 2^-369.
+    assert sum(Fraction(1, factorial(k)) for k in range(7)) ** 256 > 2**369
+    assert 2**29 + 2 * limit + 32 * 2**29 < 2**35
+    for work in (1, 2**64):
+        entries = 2**35 * work
+        conflicts = entries * (entries - 1) + 2**97 * entries * (entries + 1)
+        dynamic = Fraction(conflicts, 2 * 2**384 * work)
+        public = Fraction(4 * work + 10, 2**256)
+        grinding = Fraction(entries, 2**369 * work)
+        assert dynamic < Fraction(1, 2**152)
+        assert public < Fraction(1, 2**189)
+        assert grinding == Fraction(1, 2**334)
+        assert Fraction(26, 2**157) + dynamic + public + grinding < Fraction(1, 2**128)
 
 
 def test_joint_weighted_fri_inequalities_through_both_terminal_domains() -> None:
@@ -94,6 +214,10 @@ def test_joint_conditional_work_budget_and_hiding_terms() -> None:
     n = 2**19
     local = 43 * n**4 + (3 * n)**4 + (2**18)**4 + 2 * (2**15)**4
     assert 64 * Fraction(local, d**4) < Fraction(1, 2**164)
+    io = 55_922 + 4_736 * 4
+    copy, compaction = 2**15, 7 * 2048
+    assert io == 74_866 < 2**18 and compaction <= copy
+    assert 64 * Fraction(io**4 + copy**4 + compaction**4, d**4) < Fraction(1, 2**185)
     # DER stack, SET, input, node and distinct comparator denominators.
     parser, comparator = 65_536, 262_144
     lookup_degree = parser + 2 * comparator - 1
@@ -106,11 +230,18 @@ def test_joint_conditional_work_budget_and_hiding_terms() -> None:
     assert (copied, value, external) == (711_744, 725_504, 216_384)
     p256 = 5 * (value**4 + copied**4 + 2 * 512**4) + 4 * external**4 + (external + 32)**4
     assert 64 * Fraction(p256, d**4) < Fraction(1, 2**168)
-    sha = 2 * Fraction(1_316_240, d)**4 + Fraction(10_088 + 3647, d)**4 + Fraction(440, d)**3
+    memory = 2136 * 616 + 16 * 29
+    calls, projection = 16 * 616 + 8 * 29, 7 * (512 + 1 + 8)
+    folded = 200 + 38 + 96 + 56 + 40 + 11
+    assert (memory, calls, projection, folded) == (1_316_240, 10_088, 3647, 441)
+    sha = 2 * Fraction(memory, d)**4 + Fraction(calls + projection, d)**4 + Fraction(folded - 1, d)**3
     assert 64 * sha < Fraction(1, 2**158)
     excluded = 1 + 741 * (n + 2**22) + 110 * (2**12 + 2**16)
     degree = 32 * 589_824 + n + 4 * 9216 + 2**12
     assert excluded == 3_504_136_193
+    assert 1 + 6 * 2 + 9 * 8 + 16 + 20 * 32 == 741
+    assert (2 + 6) * (136 + 4) == 1120 < 1816
+    assert (2 + 13) * (136 + 4) == 2100
     assert 64 * degree == 1_244_135_424
     # A flag can arise on either alpha chain. Both use the same z, so
     # charge the sum of the two degrees against one admissible support.
@@ -147,11 +278,78 @@ def test_joint_conditional_work_budget_and_hiding_terms() -> None:
     assert first_hit < Fraction(1, 2**160)
 
 
+def test_joint_rfc_comparison_degrees_fit_the_native_ceiling() -> None:
+    """Recompute multiplicity and pole budgets from public family capacities."""
+    p = 2**64 - 2**32 + 1
+    for disclosed in range(5):
+        roles = [301 + 264 * disclosed, 12_312, 4104, 4104, 320, 325, 91, 91, 1]
+        serial, equal, embedded = 5334, 3600, 3840
+        source = serial + 1080 + 73 + 16_384 + equal + embedded
+        consumer = serial + 432 + 73 + 8192 + equal + embedded
+        assert (source, consumer) == (30_311, 21_471)
+        byte, node = 32_768, 38_912
+        common = serial + sum(roles) + 256 + 296 + 2 * (equal + embedded)
+        lookups = [
+            byte + common + 16_384 + 8192 + 1080 - 1,
+            node + common - 1,
+            node + 86 - 1,
+            2 * node - 19 - 1,
+            byte + node + 2 * (16_384 + 8192) - 1,
+            node + 2 * 72 + 146 - 1,
+        ]
+        local = roles + [max(source, consumer), node] + lookups
+        external = [sum(roles[i - 1] for i in (2, 3, 4, 7)), roles[7]]
+        degrees = local + external
+        assert len(local) == 17 and len(degrees) == 19 < 39
+        assert max(degrees) == 120_831 < 2**19
+        total = sum(degree**4 for degree in degrees)
+        assert 64 * Fraction(total, (p - 1)**4) < Fraction(1, 2**181)
+    assert total == 411_677_749_241_147_375_707
+
+
+def test_joint_adaptive_catalog_counts_starts_and_decisions_once() -> None:
+    """Bound the fixed-catalog game, including verification without a prior query."""
+    # For fixed work W=A+V the charge A+26V is maximal at V=W.
+    # After division by W the Bad term is affine increasing in W.
+    work = 2**64
+    entries = 2**30 * work
+    slots = 2**97
+    bad = Fraction(entries * (entries - 1) + slots * entries * (entries + 1), 2 * 2**384)
+    absolute = Fraction(26 * work, 2**157) + bad
+    assert absolute / work < Fraction(1, 2**128)
+    assert Fraction(1, 2**128) < absolute < Fraction(1, 2**88)
+
+
+def test_joint_adaptive_statement_and_crl_selection_costs() -> None:
+    """Include late public digest preimages and all u64 CRL choices at moves 2 and 3."""
+    field = (2**64 - 2**32 + 1) ** 4
+    excluded = 3_504_136_193
+    degree = 19_398_656 + 40_960
+    choices = 2**64
+    cancellation = Fraction(choices + 1, field)
+    shared_point = Fraction(choices * degree, field - excluded)
+    assert 64 * (cancellation + shared_point) < Fraction(1, 2**161)
+    charges = (160, 187, 160, 199, 164, 165, 158, 161)
+    assert sum(Fraction(1, 2**b) for b in charges) < Fraction(1, 2**157)
+    # Work counts both requests and decisions. Bound public insertions at
+    # two per unit, including five preassigned reference statement digests.
+    for work in (1, 2**64):
+        public = 2 * work
+        conflicts = public * (public - 1) // 2 + public * (5 + work)
+        assert conflicts <= 4 * work**2 + 10 * work
+        entries = 2**30 * work
+        dynamic = entries * (entries - 1) + 2**97 * entries * (entries + 1)
+        total = Fraction(26 * work, 2**157) + Fraction(dynamic, 2 * 2**384)
+        total += Fraction(conflicts, 2**256)
+        assert total / work < Fraction(1, 2**128)
+
+
 def test_joint_serial_hiding_ideal_attempt_budget() -> None:
     """Evaluate only the explicit ideal terms, including failures and retries."""
     p = 2**64 - 2**32 + 1
     masks = 5831 * 1816 + 823 * 2100 + 4 * ((5 + 3) * 137 + 589823 + 9215)
     assert masks == 14_717_932
+    assert (32 + 8 * 16 * masks + 63) // 64 == 29_435_865
     assert masks * Fraction(2**64 - p, 2**64)**16 < Fraction(1, 2**488)
     # An illustrative budget, with no claim about actual entropy or visible failures.
     m, a, frames = 2**32, 2**64, 2**66
@@ -161,6 +359,13 @@ def test_joint_serial_hiding_ideal_attempt_budget() -> None:
     health = 2 * Fraction(1, 2**248) + Fraction(1, 2**256)
     hidden = 2 * Fraction(1, p**8) + 4 * Fraction(1, p**4) + Fraction(4, 2**384)
     explicit = scopes + m * (labels + health + Fraction(1, 2**488))
+    # Each typed request selects at most one concealed input. Round the
+    # Cauchy–Schwarz factor up rather than rounding a field probability.
+    positions = 2 * m * (2**22 + 2**16)
+    ceiling = 1 + isqrt(positions - 1)
+    assert (ceiling - 1)**2 < positions <= ceiling**2
+    selected = explicit + Fraction(a * (1 + ceiling), p**4)
+    assert Fraction(1, 2**160) < selected < Fraction(1, 2**159)
     explicit += m * a * (2**22 + 2**16) * hidden
     assert Fraction(1, 2**136) < explicit < Fraction(1, 2**135)
 

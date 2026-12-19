@@ -198,6 +198,17 @@ private theorem supported_activation_native_pass {b id r s x row}
   rw [activated] at settled
   simpa [checks, releaseCheck, support] using (Upgrade.activated_iff.mp settled).1.checked
 
+/-- Every activation passed the ballot installation guard, even on first selection
+when the default policy supplies the reservation. -/
+theorem activation_checked_ballot_capacity {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated) :
+    x.native .ballotCapacity = true := by
+  have settled := completed_row ok
+  rw [activated] at settled
+  have checked := (Upgrade.activated_iff.mp settled).1.checked
+  cases hs : x.support <;> cases hp : x.native .ballotCapacity <;>
+    simp [checks, releaseCheck, hs, nativePass, hp] at checked ⊢
+
 /-- An activated row on a supporting release passed the catalog-dependent SCCP
 accounting check, including the completion paths of outstanding obligations. -/
 theorem supported_activation_checked_sccp {b id r s x row}

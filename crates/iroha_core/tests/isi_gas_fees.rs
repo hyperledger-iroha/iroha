@@ -23,8 +23,8 @@ use iroha_primitives::nonzero;
 use iroha_primitives::numeric::Numeric;
 use iroha_test_samples::gen_account_in;
 use ivm::{ProgramMetadata, syscalls as ivm_sys};
-use ivm_abi::baseline::encoding;
-use ivm_abi::baseline::instruction;
+use ivm_abi::encoding;
+use ivm_abi::instruction;
 use mv::storage::StorageReadOnly;
 use std::{borrow::Cow, num::NonZeroU64, sync::Arc};
 fn test_network_id(label: &[u8]) -> NetworkId {
@@ -1115,11 +1115,8 @@ fn ivm_syscall_charges_fees() {
     install_pipeline_gas_fixture(&mut state, pipeline);
     let native_chain = signed_gas_chain(state);
     let state = native_chain.state();
-    let scall = crate::ivm_test_support::baseline_syscall(ivm_sys::SYSCALL_DEBUG_PRINT);
-    let mut program = crate::ivm_test_support::baseline_header(ProgramMetadata {
-        max_cycles: 1_000,
-        ..ProgramMetadata::default()
-    });
+    let scall = ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_DEBUG_PRINT);
+    let mut program = ProgramMetadata::default().encode();
     program.extend_from_slice(&scall.to_le_bytes());
     program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let exec = Executable::Ivm(IvmBytecode::from_compiled(program));
@@ -1158,7 +1155,7 @@ fn ivm_syscall_charges_fees() {
         .expect("execution");
     assert_eq!(state_tx.block_controller_record_gas(), 0);
     assert_eq!(state_tx.current_dataspace_id, Some(contract_route));
-    let scall_cost = ivm::gas::baseline::cost_of(scall).expect("SCALL must have gas cost");
+    let scall_cost = ivm::gas::cost_of(scall).expect("SCALL must have gas cost");
     // DEBUG_PRINT charges deterministic host work gas on top of the SCALL opcode.
     let debug_print_host_gas = 16;
     let expected_debug_print_gas = scall_cost + debug_print_host_gas;
@@ -1240,11 +1237,8 @@ fn an_ivm_transaction_without_a_record_quotes_its_gas_limit_and_write_3() {
     let native_chain = signed_gas_chain(state);
     let state = native_chain.state();
     assert!(state.view().world().account_controller(&alice_id).is_none());
-    let scall = crate::ivm_test_support::baseline_syscall(ivm_sys::SYSCALL_DEBUG_PRINT);
-    let mut program = crate::ivm_test_support::baseline_header(ProgramMetadata {
-        max_cycles: 1_000,
-        ..ProgramMetadata::default()
-    });
+    let scall = ivm::encoding::wide::encode_scall(ivm_sys::SYSCALL_DEBUG_PRINT);
+    let mut program = ProgramMetadata::default().encode();
     program.extend_from_slice(&scall.to_le_bytes());
     program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let signed = |cap: u128| {
@@ -1298,7 +1292,7 @@ fn an_ivm_transaction_without_a_record_quotes_its_gas_limit_and_write_3() {
             "write 3"
         );
         if admitted {
-            let scall_cost = ivm::gas::baseline::cost_of(scall).expect("SCALL gas");
+            let scall_cost = ivm::gas::cost_of(scall).expect("SCALL gas");
             let work = scall_cost + 16;
             assert_eq!(state_tx.block_controller_record_gas(), record_gas);
             let fee = u128::from(work + record_gas) * u128::from(rate);
@@ -1427,14 +1421,8 @@ fn ivm_gas_fees_transfer_exact_signed_asset_quantity() {
         &encoding::wide::encode_rr(instruction::wide::arithmetic::ADD, 1, 0, 0).to_le_bytes(),
     );
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let meta = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        max_cycles: 1_000,
-        abi_version: 1,
-    };
-    let mut program = crate::ivm_test_support::baseline_header(meta.clone());
+    let meta = ProgramMetadata::default();
+    let mut program = meta.encode();
     program.extend_from_slice(&code);
     let fee_payment = FeePaymentIntent::authority(
         vec![FeeChargeLimit::new(

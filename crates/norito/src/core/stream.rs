@@ -67,7 +67,7 @@ pub(crate) fn read_payload<R: Read>(
     }
     let retain = header.length <= limit;
     let mut payload = if retain {
-        super::payload_buffer(len)?
+        super::try_exact_vec(len)?
     } else {
         Vec::new()
     };

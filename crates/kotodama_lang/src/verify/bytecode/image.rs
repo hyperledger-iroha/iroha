@@ -1,11 +1,8 @@
 //! The admitted artifact as one decoded instruction stream.
 //!
-//! Both engines are decoded into one instruction type. Nothing the compiler keeps to itself is
-//! used: only the artifact bytes, after the ordinary admission check.
+//! The verifier decodes C10 words from the admitted artifact independently of the compiler.
 
 use ivm_abi::{
-    IvmEngine,
-    baseline::instruction::wide as baseline,
     instruction::wide as c10,
     metadata::{
         EmbeddedContractInterfaceV1, LiteralDirectory, ParsedProgramMetadata, ProgramMetadata,
@@ -74,10 +71,6 @@ pub(super) enum Op {
     },
     Syscall(u32),
     Halt,
-    /// An admitted instruction outside the modelled set.
-    Other {
-        word: u32,
-    },
 }
 
 /// One literal-table entry.
@@ -99,7 +92,7 @@ pub(super) struct Image {
     pub(super) interface: EmbeddedContractInterfaceV1,
 }
 
-/// Opcode numbers that both engines share with one meaning.
+/// C10 opcode numbers for the verifier.
 pub(super) use c10::{arithmetic, control};
 
 fn words(value: Option<usize>, offset: i64) -> Option<usize> {
@@ -173,73 +166,12 @@ fn decode_c10(at: usize, word: u32) -> Option<Op> {
     })
 }
 
-fn decode_baseline(at: usize, word: u32) -> Option<Op> {
-    use baseline::{arithmetic as a, control as c, memory as m, system as s};
-    let op = baseline::opcode(word);
-    let (rd, rs1, rs2) = (baseline::rd(word), baseline::rs1(word), baseline::rs2(word));
-    let imm = i64::from(baseline::imm8(word));
-    let here = Some(at);
-    if !baseline::is_valid_opcode(op) {
-        return None;
-    }
-    Some(match op {
-        a::ADD..=a::MAX | a::ABS..=a::MEAN => Op::Register(Rrr { op, rd, rs1, rs2 }),
-        a::ADDI..=a::ROTR_IMM => Op::Immediate { op, rd, rs1, imm },
-        m::LOAD64 => Op::Load {
-            rd,
-            base: rs1,
-            offset: imm,
-        },
-        m::STORE64 => Op::Store {
-            base: rd,
-            value: rs1,
-            offset: imm,
-        },
-        m::LDLIT => Op::LiteralPointer {
-            rd,
-            index: baseline::literal_index(word),
-        },
-        m::LDI64 => Op::LiteralWord {
-            rd,
-            index: baseline::literal_index(word),
-        },
-        c::BEQ..=c::BGEU => Op::Branch {
-            op,
-            lhs: rd,
-            rhs: rs1,
-            target: words(here, imm),
-        },
-        c::JAL => Op::Jump {
-            link: rd,
-            target: words(here, i64::from(baseline::imm16(word))),
-        },
-        c::JMP => Op::Jump {
-            link: 0,
-            target: words(here, i64::from(baseline::imm24(word))),
-        },
-        c::JALS => Op::Jump {
-            link: 1,
-            target: words(here, i64::from(baseline::imm24(word))),
-        },
-        c::JALR => Op::JumpRegister {
-            link: rd,
-            base: rs1,
-            offset: imm,
-        },
-        c::HALT => Op::Halt,
-        s::SCALL => Op::Syscall(word & 0xff),
-        s::SYSTEM => Op::Syscall(word & 0x00ff_ffff),
-        _ => Op::Other { word },
-    })
-}
-
 impl Image {
     /// Admit and decode a deployable artifact.
     pub(super) fn load(artifact: &[u8]) -> Result<Self, String> {
         let admitted =
             ivm_artifact_admission::verify_contract_artifact_with_declared_profile(artifact)
                 .map_err(|error| format!("the artifact is not admitted: {error}"))?;
-        let engine = admitted.profile.engine();
         let parsed = ProgramMetadata::parse_for_profile(artifact, admitted.profile)
             .map_err(|error| format!("the artifact metadata is invalid: {error}"))?;
         let code = artifact
@@ -248,10 +180,7 @@ impl Image {
         let mut decoded = Vec::with_capacity(code.len() / 4);
         for (at, bytes) in code.chunks_exact(4).enumerate() {
             let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            let op = match engine {
-                IvmEngine::C10 => decode_c10(at, word),
-                IvmEngine::Baseline => decode_baseline(at, word),
-            };
+            let op = decode_c10(at, word);
             decoded.push(op.ok_or_else(|| format!("instruction {at} ({word:#010x}) is invalid"))?);
         }
         Ok(Self {
@@ -297,66 +226,33 @@ fn literals(artifact: &[u8], parsed: &ParsedProgramMetadata) -> Result<Vec<Liter
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ivm_abi::{baseline::encoding::wide as from_baseline, encoding::wide as from_c10};
+    use ivm_abi::encoding::wide as from_c10;
 
     #[test]
-    fn both_engines_decode_to_the_same_instructions() {
+    fn c10_instruction_formats_decode_after_admission() {
         use c10::{arithmetic as a, control as c, memory as m};
-        let pairs = [
-            (
-                from_c10::encode_rr(a::ADD, 3, 4, 5),
-                from_baseline::encode_rr(a::ADD, 3, 4, 5),
-            ),
-            (
-                from_c10::encode_ri(a::ADDI, 3, 4, -7),
-                from_baseline::encode_ri(a::ADDI, 3, 4, -7),
-            ),
-            (
-                from_c10::encode_load(m::LOAD64, 3, 31, 16),
-                from_baseline::encode_load(m::LOAD64, 3, 31, 16),
-            ),
-            (
-                from_c10::encode_store(m::STORE64, 31, 3, -8),
-                from_baseline::encode_store(m::STORE64, 31, 3, -8),
-            ),
-            (
-                from_c10::encode_literal(m::LDLIT, 3, 9),
-                from_baseline::encode_literal(m::LDLIT, 3, 9),
-            ),
-            (
-                from_c10::encode_literal(m::LDI64, 3, 9),
-                from_baseline::encode_literal(m::LDI64, 3, 9),
-            ),
-            (
-                from_c10::encode_branch(c::BNE, 3, 4, -5),
-                from_baseline::encode_branch(c::BNE, 3, 4, -5),
-            ),
-            (
-                from_c10::encode_jump(c::JAL, 1, 6),
-                from_baseline::encode_jump(c::JAL, 1, 6),
-            ),
-            (
-                from_c10::encode_offset24(c::JMP, 6),
-                from_baseline::encode_offset24(c::JMP, 6),
-            ),
-            (
-                from_c10::encode_offset24(c::JALS, -6),
-                from_baseline::encode_offset24(c::JALS, -6),
-            ),
-            (
-                from_c10::encode_ri(c::JALR, 0, 1, 0),
-                from_baseline::encode_rr(c::JALR, 0, 1, 0),
-            ),
-            (
-                from_c10::encode_scall(0x0001_0105),
-                from_baseline::encode_syscallx(0x0001_0105),
-            ),
-            (from_c10::encode_halt(), from_baseline::encode_halt()),
+        let words_to_decode = [
+            from_c10::encode_rr(a::ADD, 3, 4, 5),
+            from_c10::encode_ri(a::ADDI, 3, 4, -7),
+            from_c10::encode_load(m::LOAD64, 3, 31, 16),
+            from_c10::encode_store(m::STORE64, 31, 3, -8),
+            from_c10::encode_literal(m::LDLIT, 3, 9),
+            from_c10::encode_literal(m::LDI64, 3, 9),
+            from_c10::encode_branch(c::BNE, 3, 4, -5),
+            from_c10::encode_jump(c::JAL, 1, 6),
+            from_c10::encode_offset24(c::JMP, 6),
+            from_c10::encode_offset24(c::JALS, -6),
+            from_c10::encode_ri(c::JALR, 0, 1, 0),
+            from_c10::encode_halt(),
         ];
-        for (c10, frozen) in pairs {
-            let expected = decode_c10(100, c10);
-            assert!(expected.is_some(), "{c10:#010x}");
-            assert_eq!(expected, decode_baseline(100, frozen), "{c10:#010x}");
+        for word in words_to_decode {
+            assert!(decode_c10(100, word).is_some(), "{word:#010x}");
+        }
+        for number in [1, 0x0001_0105, 0x00ff_ffff] {
+            assert_eq!(
+                decode_c10(100, from_c10::encode_scall(number)),
+                Some(Op::Syscall(number))
+            );
         }
         assert_eq!(
             decode_c10(100, from_c10::encode_branch(c::BEQ, 3, 4, -5)),
@@ -370,6 +266,5 @@ mod tests {
         // A target before the stream, and words that are not instructions.
         assert_eq!(words(Some(2), -5), None);
         assert_eq!(decode_c10(0, 0xff00_0000), None);
-        assert_eq!(decode_baseline(0, 0xff00_0000), None);
     }
 }

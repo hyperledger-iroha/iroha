@@ -2,7 +2,8 @@
 //
 // Standard transfers and receipts. A burn MUST carry the SCCP custom payload
 // `sccp_burn_to_taira` (§5.3.4 "Burn"), so no value can be burned without a
-// Taira record; plain TEP-74 burns are rejected.
+// Taira record; plain TEP-74 burns are rejected. A transfer or burn that
+// bounces restores the tokens and returns the bounce's TON to the owner.
 
 import "@stdlib/gas-payments"
 import "sccp-addresses"
@@ -34,6 +35,37 @@ type WalletMessage =
 
 type WalletBounce = InternalTransferStep | BurnNotificationForMinter
 
+/// Sends the value of the current message that the wallet does not keep to
+/// `to` as TEP-74 excesses. The wallet keeps (`raw_reserve`, mode 2) the
+/// greater of its storage minimum and its balance before the message, less the
+/// storage this step collected and with any storage it still owes, so the send
+/// carries only value the message brought. The send ignores errors: the
+/// caller's token update never depends on it.
+@inline_ref
+fun returnAboveReserve(to: address, queryId: int, incomingValue: coins) {
+    val toLeaveOnBalance = contract.getOriginalBalance() - incomingValue +
+        contract.getStorageDuePayment();
+    reserveGramsOnBalance(max(toLeaveOnBalance, sccpWalletMinStorage()), RESERVE_MODE_AT_MOST);
+    val excessesMsg = createMessage({
+        bounce: BounceMode.NoBounce,
+        dest: to,
+        value: 0,
+        body: ReturnExcessesBack { queryId },
+    });
+    excessesMsg.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
+}
+
+/// A bounced transfer or burn notification proves that the peer wallet or the
+/// minter applied nothing, so the tokens return to this wallet. The bounce also
+/// carries what is left of the TON the owner attached to the refused request.
+/// It goes on to the owner (256 bounced bits cannot carry the request's
+/// response address): no other wallet step could ever release it.
+///
+/// The tokens are committed before the return is built and the send ignores
+/// errors, so custody never depends on the return: a bounce too poor to pay
+/// for it still restores the balance. [returnAboveReserve] keeps the wallet's
+/// prior balance, so a bounce pays out only value it carried.
+/// `sccpBurnRequiredValue` has a line for this step.
 fun onBouncedMessage(in: InMessageBounced) {
     in.bouncedBody.skipBouncedPrefix();
 
@@ -42,14 +74,16 @@ fun onBouncedMessage(in: InMessageBounced) {
         return;
     }
     val msg = lazy WalletBounce.fromSlice(in.bouncedBody);
-    val restoreAmount = match (msg) {
-        InternalTransferStep => msg.jettonAmount,
-        BurnNotificationForMinter => msg.jettonAmount,
+    val (queryId, restoreAmount) = match (msg) {
+        InternalTransferStep => (msg.queryId, msg.jettonAmount),
+        BurnNotificationForMinter => (msg.queryId, msg.jettonAmount),
     };
 
     var storage = lazy WalletStorage.load();
     storage.jettonBalance += restoreAmount;
     storage.save();
+    commitContractDataAndActions();
+    returnAboveReserve(storage.ownerAddress, queryId, in.valueCoins);
 }
 
 fun onInternalMessage(in: InMessage) {
@@ -156,20 +190,7 @@ fun onInternalMessage(in: InMessage) {
             }
 
             if (msg.sendExcessesTo != null) {
-                val toLeaveOnBalance = contract.getOriginalBalance() - in.valueCoins +
-                    contract.getStorageDuePayment();
-                reserveGramsOnBalance(
-                    max(toLeaveOnBalance, sccpWalletMinStorage()),
-                    RESERVE_MODE_AT_MOST,
-                );
-
-                val excessesMsg = createMessage({
-                    bounce: BounceMode.NoBounce,
-                    dest: msg.sendExcessesTo,
-                    value: 0,
-                    body: ReturnExcessesBack { queryId: msg.queryId },
-                });
-                excessesMsg.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
+                returnAboveReserve(msg.sendExcessesTo, msg.queryId, in.valueCoins);
             }
         }
 

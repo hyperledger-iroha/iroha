@@ -256,7 +256,8 @@ impl LoadIngress {
             .cycle()
             .skip((sequence % count as u64) as usize)
             .take(count)
-            .find(|&index| self.draining != Some(index) && running(index))?;
+            .filter(|&index| self.draining != Some(index) && running(index))
+            .min_by_key(|&index| self.active[index])?;
         self.active[index] += 1;
         Some(index)
     }
@@ -269,6 +270,19 @@ impl LoadIngress {
         self.draining = Some(index);
         self.active[index] == 0
     }
+
+    fn resume(&mut self, index: usize, applied: u64, initial_tip: u64, live_min: u64) -> bool {
+        if self.draining != Some(index)
+            || self.active[index] != 0
+            || initial_tip == 0
+            || live_min == 0
+            || applied < initial_tip.max(live_min)
+        {
+            return false;
+        }
+        self.draining = None;
+        true
+    }
 }
 
 #[test]
@@ -276,7 +290,7 @@ fn planned_restart_drains_original_calls_and_keeps_other_ingress_live() {
     let mut ingress = LoadIngress::default();
     // Submission 99 selects the third restart victim just before the stop.
     assert_eq!(ingress.reserve(99, |_| true), Some(3));
-    assert_eq!(ingress.reserve(103, |_| true), Some(3));
+    assert_eq!(ingress.reserve(103, |i| i == 3), Some(3));
     assert!(!ingress.drain(3));
     assert_eq!(ingress.reserve(107, |i| i != 0), Some(1));
     ingress.finish(3);
@@ -284,11 +298,59 @@ fn planned_restart_drains_original_calls_and_keeps_other_ingress_live() {
     ingress.finish(3);
     assert!(ingress.drain(3));
     assert_eq!(ingress.reserve(111, |i| i == 3), None);
-    ingress.draining = None;
+    assert!(!ingress.resume(1, 20, 20, 20));
+    assert!(ingress.resume(3, 20, 20, 20));
     assert_eq!(ingress.reserve(111, |_| true), Some(3));
     ingress.finish(1);
     ingress.finish(3);
     assert_eq!(ingress.active, [0; 4]);
+}
+
+#[test]
+fn replaying_ingress_stays_excluded_while_simultaneous_callers_spread() {
+    let mut ingress = LoadIngress::default();
+    assert!(ingress.drain(3));
+    // All three submitters can have the same sequence. Keep their original
+    // calls independent even when they would select the same first peer.
+    for index in 0..3 {
+        assert_eq!(ingress.reserve(3, |_| true), Some(index));
+    }
+    assert_eq!(ingress.active, [1, 1, 1, 0]);
+    assert!(!ingress.resume(3, 206, 350, 349));
+    assert!(!ingress.resume(3, 349, 350, 349));
+    assert!(!ingress.resume(3, 350, 350, 353));
+    assert_eq!(ingress.reserve(3, |i| i == 3), None);
+    assert!(ingress.resume(3, 353, 350, 353));
+    assert_eq!(ingress.reserve(3, |_| true), Some(3));
+    for index in 0..4 {
+        ingress.finish(index);
+    }
+    assert_eq!(ingress.active, [0; 4]);
+}
+
+/// The first restart needs at least one full progress window. Once startup
+/// has been measured, reserve the longest stop-to-start time and both
+/// post-restart windows before choosing another victim.
+fn restart_fits(remaining: Duration, longest_restart: Option<Duration>) -> bool {
+    let required = match longest_restart {
+        None => DOWNTIME + CHECK_WINDOW,
+        Some(elapsed) => elapsed.max(DOWNTIME).saturating_add(CHECK_WINDOW * 2),
+    };
+    remaining > required
+}
+
+#[test]
+fn restart_schedule_accounts_for_measured_startup_and_ingress_drain() {
+    assert!(restart_fits(MIN_DURATION - CHECK_WINDOW, None));
+    assert!(!restart_fits(DOWNTIME + CHECK_WINDOW, None));
+    // The fifth stop and startup took 90.669 s. With only 98 s left,
+    // the next restart would run past the workload before replay began.
+    let previous = Some(Duration::from_millis(90_669));
+    assert!(!restart_fits(Duration::from_secs(98), previous));
+    let budget = Duration::from_millis(180_669);
+    assert!(restart_fits(budget + Duration::from_millis(1), previous));
+    assert!(!restart_fits(budget, previous));
+    assert!(!restart_fits(Duration::MAX, Some(Duration::MAX)));
 }
 
 /// Load of one account: `Log` transactions submitted one at a time through a running peer.
@@ -380,13 +442,18 @@ impl Progress {
 
     /// Wait one [`CHECK_WINDOW`] and judge it; `false` when the soak ends first (an incomplete
     /// window is not judged).
-    fn check_after(&mut self, network: &Network, deadline: Instant) -> Result<bool> {
-        let end = Instant::now() + CHECK_WINDOW;
+    fn check_after(
+        &mut self,
+        network: &Network,
+        deadline: Instant,
+        start: Instant,
+    ) -> Result<bool> {
+        let end = start + CHECK_WINDOW;
         if end > deadline {
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
             return Ok(false);
         }
-        thread::sleep(CHECK_WINDOW);
+        thread::sleep(end.saturating_duration_since(Instant::now()));
         let height = min_committed_height(network)?;
         if height <= self.height {
             bail!(
@@ -596,7 +663,7 @@ fn elastic_lane_restarts_during_closing_after_retirement_and_after_recreation() 
                 .is_some_and(|record| record.merged.height == 0),
             "fixture needs an unmerged elastic incarnation"
         );
-        agree(&network)?;
+        agree(&network, 1)?;
         drain_and_recreate(&network, &rt)?;
         Ok(())
     })();
@@ -657,7 +724,7 @@ fn late_peer_replays_retired_elastic_lane_after_same_number_recreation() -> Resu
 
         // The only activity from here on is catch-up and local observation.
         rt.block_on(super::restart_peer(&network, returning))?;
-        agree(&network)?;
+        agree(&network, replacement.merged_at)?;
         let reader = returning.client_for(&elastic_id, elastic_key.private_key().clone());
         let recovered = reader.wait_for_transaction_applied_local(hash, Default::default())?;
         ensure!(recovered.block_height == Some(original.merged_at));
@@ -786,14 +853,19 @@ fn soak(
         })
         .collect();
 
+    let mut observed_tip = 0;
     let outcome = (|| -> Result<()> {
         let deadline = Instant::now() + duration;
         let mut progress = Progress::new(min_committed_height(network)?);
         // A fault-free window first, then cycles of one managed restart followed by two
         // windows that must each show progress.
-        progress.check_after(network, deadline)?;
+        progress.check_after(network, deadline, Instant::now())?;
         let mut victim = 0usize;
-        while Instant::now() + DOWNTIME + CHECK_WINDOW < deadline {
+        let mut longest_restart = None;
+        'cycles: while restart_fits(
+            deadline.saturating_duration_since(Instant::now()),
+            longest_restart,
+        ) {
             victim = (victim + 1) % peers.len();
             let peer = &peers[victim];
             let log = peer.latest_stdout_log_path();
@@ -807,7 +879,8 @@ fn soak(
             wait_until(CHECK_WINDOW, "original ingress calls did not drain", || {
                 Ok(ingress.lock().expect("ingress lock").drain(victim))
             })?;
-            if Instant::now() + DOWNTIME + CHECK_WINDOW >= deadline {
+            let stop = Instant::now();
+            if !restart_fits(deadline.saturating_duration_since(stop), longest_restart) {
                 ingress.lock().expect("ingress lock").draining = None;
                 break;
             }
@@ -821,6 +894,9 @@ fn soak(
             thread::sleep(DOWNTIME);
             let restart_begin_ms = now_ms();
             let started = rt.block_on(super::restart_peer(network, peer));
+            let mut window_start = Instant::now();
+            let elapsed = window_start.duration_since(stop);
+            longest_restart = Some(longest_restart.unwrap_or_default().max(elapsed));
             let restart_ms = now_ms();
             windows.push((stop_ms, restart_ms, victim));
             let index = boots.iter().filter(|boot| boot.peer == victim).count();
@@ -840,17 +916,57 @@ fn soak(
                 },
             });
             started?;
-            ingress.lock().expect("ingress lock").draining = None;
-            for _ in 0..2 {
-                if !progress.check_after(network, deadline)? {
+            // ServerStarted does not imply that replay has reached the live
+            // chain. Catch-up is measured steady time. Keep the original
+            // checks on all four validators and the three workers running.
+            let mut initial_tip = None;
+            let mut recovered = false;
+            let mut remaining = 2_u8;
+            loop {
+                if !recovered {
+                    let mut low = u64::MAX;
+                    let mut high = 0;
+                    for (index, other) in peers.iter().enumerate() {
+                        if index == victim {
+                            continue;
+                        }
+                        let status = other.client().client().get_sumeragi_status()?;
+                        ensure!(status.halted.is_none(), "live peer {index} halted");
+                        low = low.min(status.applied_height);
+                        high = high.max(status.applied_height);
+                    }
+                    let status = peer.client().client().get_sumeragi_status()?;
+                    ensure!(status.halted.is_none(), "returning peer {victim} halted");
+                    observed_tip = observed_tip.max(high).max(status.applied_height);
+                    recovered = ingress.lock().expect("ingress lock").resume(
+                        victim,
+                        status.applied_height,
+                        *initial_tip.get_or_insert(high),
+                        low,
+                    );
+                }
+                if recovered && remaining == 0 {
                     break;
                 }
+                if !progress.check_after(network, deadline, window_start)? {
+                    // An unfinished replay keeps this ingress closed. After the
+                    // workers join, require agreement at or above the live tip
+                    // without another submission or a second recovery timeout.
+                    ensure!(
+                        remaining < 2,
+                        "no complete progress window after restarting peer {victim}"
+                    );
+                    break 'cycles;
+                }
+                remaining = remaining.saturating_sub(1);
+                window_start = Instant::now();
             }
         }
         // Losing the time for another restart must not shorten the workload.
         // Judge any remaining full window and keep the submitters running
         // through the final partial window, which check_after does not judge.
-        while progress.check_after(network, deadline)? {}
+        while progress.check_after(network, deadline, Instant::now())? {}
+        observed_tip = observed_tip.max(progress.height);
         ensure!(!windows.is_empty(), "no validator was restarted under load");
         progress.require_elastic_lane()
     })();
@@ -862,11 +978,16 @@ fn soak(
     let result = outcome.and_then(|()| {
         ensure!(workers_ok, "a load worker panicked");
         for submitter in &submitters {
+            ensure!(
+                submitter.failed.load(Ordering::Relaxed) == 0,
+                "the {} load had a failed submission",
+                submitter.name
+            );
             if submitter.submitted.load(Ordering::Relaxed) == 0 {
                 bail!("the {} load never committed a transaction", submitter.name);
             }
         }
-        agree(network)
+        agree(network, observed_tip)
     });
 
     // The run is exported whether it passed or not: the node logs and the timeline are what
@@ -931,7 +1052,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
         rt.block_on(super::stop_lane_peer(peer))?;
         rt.block_on(super::restart_peer(network, peer))?;
         // No successor traffic may help this peer replay its original certified history.
-        agree(network)?;
+        agree(network, height)?;
         ensure!(
             min_committed_height(network)? == height && lane_records(peer)? == records,
             "restart changed the applied tip or the original lane records"
@@ -975,11 +1096,11 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
     if let Some(closing) = lane_records(source)?.get(&ELASTIC_LANE)
         && closing.closing.is_some()
     {
-        finish_closing(closing, min_committed_height(network)?)?;
-        agree(network)?;
+        let retired_at = finish_closing(closing, min_committed_height(network)?)?;
+        agree(network, retired_at)?;
     }
     let (original, original_hash) = open_elastic_lane(source, 0)?;
-    agree(network)?;
+    agree(network, original.merged_at)?;
     let mut records = lane_records(source)?;
     ensure!(
         records.get(&ELASTIC_LANE) == Some(&original) && original.merged.height > 0,
@@ -1008,14 +1129,14 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
         .retirement_height()
         .ok_or_else(|| eyre!("idle elastic lane did not close"))?;
     ensure!(height < retirement, "missed the closing interval");
-    agree(network)?;
+    agree(network, height)?;
     restart(&peers[1]).wrap_err("restart while the original elastic lane is closing")?;
     finish_closing(closing, height)?;
     ensure!(
         lane_records(source)?[&FIXED_LANE].merged.height > fixed_before,
         "independent fixed lane stopped merging while draining"
     );
-    agree(network)?;
+    agree(network, retirement)?;
     restart(&peers[2]).wrap_err("restart after original elastic lane retirement")?;
     // Load returns on the second shard. The original ID must acquire a new genesis,
     // become active and actually merge a certified block on all four validators.
@@ -1026,7 +1147,7 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
             && record.closing.is_none(),
         "invalid recreated lane"
     );
-    agree(network)?;
+    agree(network, record.merged_at)?;
     restart(&peers[3]).wrap_err("restart after the replacement elastic lane merged")?;
     // No further submission may help any peer recover the original.
     for peer in peers {
@@ -1058,14 +1179,35 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
     ]))
 }
 
+/// A later poll cannot lower the tip already witnessed during load or drain.
+fn converged(heights: &[(u64, u64)], target: &mut u64) -> bool {
+    for &(applied, committed) in heights {
+        *target = (*target).max(applied).max(committed);
+    }
+    *target > 0 && heights == [(*target, *target); 4]
+}
+
+#[test]
+fn drain_requires_all_four_applied_at_the_highest_observed_commit() {
+    let mut target = 692;
+    assert!(!converged(&[(651, 692); 4], &mut target));
+    let mut heights = [(716, 716); 4];
+    heights[1] = (714, 716);
+    assert!(!converged(&heights, &mut target));
+    assert_eq!(target, 716);
+    assert!(!converged(&[(714, 714); 4], &mut target));
+    assert!(!converged(&[(716, 716); 3], &mut target));
+    assert!(converged(&[(716, 716); 4], &mut target));
+    assert!(!converged(&[(0, 0); 4], &mut 0));
+}
+
 /// Agreement after stopping submissions includes every configured peer and its applied tip.
-fn agree(network: &Network) -> Result<()> {
+fn agree(network: &Network, mut target: u64) -> Result<()> {
     /// One peer's committed header chain and its lane records.
     type PeerView = (
         Vec<HashOf<BlockHeader>>,
         BTreeMap<LaneId, SumeragiLaneRecord>,
     );
-    let mut target = 0;
     wait_until(
         Duration::from_secs(120),
         "the peers did not converge on one height",
@@ -1075,14 +1217,11 @@ fn agree(network: &Network) -> Result<()> {
                 .iter()
                 .map(|peer| {
                     let status = peer.client().client().get_sumeragi_status()?;
-                    ensure!(
-                        status.halted.is_none() && status.applied_height == status.committed_height
-                    );
-                    Ok(status.applied_height)
+                    ensure!(status.halted.is_none());
+                    Ok((status.applied_height, status.committed_height))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            target = heights.iter().copied().max().unwrap_or(0);
-            Ok(target > 0 && heights.len() == 4 && heights.iter().all(|height| *height == target))
+            Ok(converged(&heights, &mut target))
         },
     )?;
     let genesis = network.network_id().into_genesis_hash();

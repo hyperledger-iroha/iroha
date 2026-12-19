@@ -5,7 +5,7 @@ use crate::error::VmDeferral;
 use iroha_allocation::AllocationRefusal;
 
 fn prepared() -> PreparedContract {
-    let bytes = kotodama_lang::compiler::Compiler::new_c10()
+    let bytes = kotodama_lang::compiler::Compiler::new()
         .compile_source(
             "seiyaku FundedState { permission CanWrite;  state StateMap<int, int> Values; kotoage fn write_one() authorize(CanWrite) { Values[1] = 10; } }",
         )
@@ -108,12 +108,7 @@ fn real_text_index_refusal_releases_earlier_dataflow_owners_and_retries() {
     let contract = prepared();
     let probe = AllocationBudget::new(64 * 1024 * 1024);
     let workspace = Workspace::new(contract.instructions().len(), &probe).unwrap();
-    let keys = KeyScratch::new(
-        crate::IvmEngine::C10,
-        contract.instructions().iter(),
-        &probe,
-    )
-    .unwrap();
+    let keys = KeyScratch::new(contract.instructions().iter(), &probe).unwrap();
     let preceding = probe.reserved_bytes();
     let literals = PreparedLiterals::new(&contract, &probe).unwrap();
     let text_bytes = probe.reserved_bytes() - preceding;

@@ -1068,6 +1068,9 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
         sc.script.push((t1 + 400, Fault::CorruptRecord(a, 0)));
         sc.script.push((t1 + 800, Fault::Restart(a)));
         sc.checks.may_halt = vec![a];
+        if !cfg!(sumeragi_mutation = "MS31f") {
+            sc.checks.required_halt = Some((a, 0, crate::api::HaltReason::SafetyRecordCorrupt));
+        }
         t1 + 800
     } else {
         0
@@ -1085,8 +1088,8 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
     sc
 }
 
-/// A consistent but wrong record: the block store lost its last block and the record's parent
-/// `CommitQC` is forged (valid checksum). R5 must refuse it (halt).
+/// The store ends just below the record's parent. The forged parent `CommitQC` passes
+/// the record's structural checks and checksum, but R5 must reject it before committing.
 fn f24_forged_parent(seed: u64) -> Scenario {
     let n = pick(seed / 8 + seed % 8, &[4, 7, 5, 22]);
     let mut sc = sized("F24", seed, n);
@@ -1094,10 +1097,38 @@ fn f24_forged_parent(seed: u64) -> Scenario {
     let a = rng.index(n);
     let t1 = rng.range(6_000, 15_000);
     sc.script.push((t1, Fault::Crash(a)));
-    sc.script.push((t1 + 200, Fault::TruncateStore(a, 0, 1)));
+    // The victim can apply blocks without signing every round. Dropping a
+    // fixed number of blocks can leave its last record at R4 or already past.
+    // R5 needs the stored tip immediately below this record's certified parent.
+    let loss = if cfg!(sumeragi_mutation = "MS32e") {
+        Fault::TruncateStore(a, 0, 1)
+    } else {
+        Fault::Custom(Box::new(move |world| {
+            let r = world.replica_of(a, 0).expect("F24 committee member");
+            let replica = &mut world.replicas[r];
+            let Some(keep) = replica
+                .records
+                .values()
+                .next()
+                .and_then(|d| d.record.parent_commit_qc.as_ref())
+                .and_then(|qc| qc.height.checked_sub(1))
+                .and_then(|height| usize::try_from(height).ok())
+            else {
+                return world.fail(format!("F24: no durable parent on machine {a}"));
+            };
+            if keep > replica.store.len() {
+                return world.fail(format!("F24: store already behind R5 on machine {a}"));
+            }
+            replica.store.truncate(keep);
+        }))
+    };
+    sc.script.push((t1 + 200, loss));
     sc.script.push((t1 + 300, Fault::ForgeRecordParent(a, 0)));
     sc.script.push((t1 + 800, Fault::Restart(a)));
     sc.checks.may_halt = vec![a];
+    if !cfg!(sumeragi_mutation = "MS32d") {
+        sc.checks.required_halt = Some((a, 0, crate::api::HaltReason::SafetyRecordInconsistent));
+    }
     sc.heal_at = t1 + 800;
     sc.duration = t1 + 45_000;
     sc.checks.progress = 5;

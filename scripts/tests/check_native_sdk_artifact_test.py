@@ -68,6 +68,31 @@ RETIRED_KAGEMUSHA_C_PREFIX = (
 )
 
 
+def test_native_wallet_exports_are_required_by_all_ballot_consumers() -> None:
+    """The native ballot jobs need registration, disclosure, preparation and cancellation together."""
+    c_ops = ("revision", "register", "registration_frame", "disclosure", "vote", "finish", "cancel", "close")
+    jni = "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_"
+    jvm = {jni + ("registrationFrame" if op == "registration_frame" else op) for op in c_ops}
+    bridge = jvm | {"connect_norito_parliament_wallet_" + op + "_v1" for op in c_ops}
+    node = {"parliamentWallet" + op + "V1" for op in
+            ("StartRegistration", "Disclosure", "StartBallot", "Cancel", "Finish")}
+    python = {"AnonymousBallotJobV1", "start_parliament_registration_v1",
+              "parliament_ballot_disclosure_v1", "start_parliament_ballot_v1"}
+    for sdk, names in (("c-jni", bridge), ("node", node), ("python", python)):
+        required = MODULE.REQUIRED_SYMBOLS[sdk]
+        assert all(required.count(name) == 1 for name in names)
+    for missing in bridge:
+        library = types.SimpleNamespace(**{symbol: object() for symbol in
+                                          MODULE.REQUIRED_SYMBOLS["c-jni"] if symbol != missing})
+        with mock.patch.object(MODULE.ctypes, "CDLL", return_value=library):
+            try:
+                MODULE.probe_c_abi(Path("local-wallet-fixture"), MODULE.REQUIRED_SYMBOLS["c-jni"])
+            except MODULE.ArtifactContractError as error:
+                assert str(error) == "native C ABI artifact is missing required symbols: " + missing
+            else:
+                raise AssertionError("accepted a missing native wallet export")
+
+
 def test_native_c_contracts_exclude_retired_kagemusha_exports() -> None:
     assert len(RETIRED_KAGEMUSHA_C_SYMBOLS) == 42
     for sdk in ("c-jni", "csharp"):
@@ -933,7 +958,7 @@ def test_required_current_jni_exports_include_windows_hosts() -> None:
     sources = "\n".join(path.read_text(encoding="utf-8") for path in
                          (bridge / "platform_jni").rglob("*.rs"))
     sources += "\n" + (bridge / "kagemusha_wallet_load_original/jni.rs").read_text(encoding="utf-8")
-    for relative in ("kagemusha_wallet_ffi/installed/jni.rs",):
+    for relative in ("kagemusha_wallet_ffi/installed/jni.rs", "parliament_wallet/java.rs"):
         sources += "\n" + (bridge / relative).read_text(encoding="utf-8")
     macro_symbols = set()
     for invocation in re.findall(r'(?:revision|default|one_input|two_input|four_input|merkle_path)_export!\((.*?)\);',

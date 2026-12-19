@@ -298,7 +298,7 @@ K3004	Lowering	SSA optimization failed to preserve a valid deterministic control
 K3005	Lowering	lowered IR could not be converted into validated SSA form	Report this compiler defect with a minimal source reproducer; valid typed HIR must always produce validated SSA.	-	-
 K3006	Lowering	optimized SSA could not be converted back into validated lowering IR	Report this compiler defect with a minimal source reproducer; no bytecode is emitted from an invalid optimized program.	-	-
 K3099	Lowering	bytecode generation failed	When the message names a source construct (for example an argument that must be a literal), fix that construct. Any other message describes a compiler defect, not a problem in the source: report it with a minimal source reproducer. Valid V1 programs always assemble deterministically.	-	-
-K4001	Artifact	compiler-owned artifact preparation failed	Report a compiler defect; source cannot override ABI or execution-header policy.	-	-
+K4001	Artifact	the host policy cannot accept this artifact kind	Use the ordinary ABI V1 host for a contract or test harness. The lifecycle host requires a deployable contract. The generic carrier host accepts only raw IVM programs.	-	-
 K4002	Artifact	manifest or deployable artifact construction failed	Report a compiler defect and do not deploy a partial output.	-	-
 K4003	Artifact	a reusable module was requested as a deployable artifact	Link the module into exactly one seiyaku root and build that seiyaku.	-	-
 K5001	Semantic	durable state is declared but never used	Remove the declaration or read/write it from a reachable function.	-	-

@@ -9694,6 +9694,91 @@ mod tests {
         }
     }
     #[test]
+    fn zk_x509_fri_terminal_cosets_keep_the_exact_degree_cutoff() {
+        // Direct evaluation on both physical terminal cosets. Avoid the prover
+        // FFT and fold helpers. The last allowed input monomial is odd at
+        // every fold, while the first forbidden one is even at each fold.
+        for log in [16_u8, 22] {
+            let parameters = AggregateStarkParametersV1 {
+                terminal_degree_bound: 143,
+                fri_commitment_layout: AggregateFriCommitmentLayoutV1::Paired,
+                minimum_trace_log2: log - 3,
+                maximum_trace_log2: log - 3,
+                ..release_fri_parameters_v1()
+            };
+            let layout = AggregateProofLayoutV1::new(
+                parameters,
+                vec![AggregateTraceGroupLayoutV1 {
+                    native_trace_log2: log - 3,
+                    segment_instances: 1,
+                    base_width: 1,
+                    aux_width: 1,
+                }],
+            )
+            .unwrap();
+            let rounds = layout.fri_rounds(parameters).unwrap();
+            let cap = 144_usize << rounds;
+            let root = goldilocks_primitive_root_v1(log).unwrap();
+            let shift = F(GOLDILOCKS_GENERATOR_V1);
+            let coefficient = E::canonical([3, 5, 7, 11]).unwrap();
+            let betas = (0..rounds)
+                .map(|i| E::canonical([13 + i as u64, 17, 19, 23]).unwrap())
+                .collect::<Vec<_>>();
+            for degree in [cap - 1, cap] {
+                let mut leading = vec![coefficient];
+                for (i, beta) in betas.iter().enumerate() {
+                    let multiplier = if (degree >> i) & 1 == 1 {
+                        *beta
+                    } else {
+                        E::ONE
+                    };
+                    leading.push(leading[i].mul(multiplier));
+                }
+                // Evaluate 1 + c_i X^(d >> i) at the original coordinate
+                // raised to 2^i, independently of the verifier's recurrence.
+                let at = |i: usize, j: usize| {
+                    let point = shift.mul(root.pow(j as u128));
+                    E::ONE.add(leading[i].mul_base(point.pow(((degree >> i) << i) as u128)))
+                };
+                let terminal = (0..1024).map(|j| at(rounds, j)).collect::<Vec<_>>();
+                let result = ensure_fri_terminal_degree_fp4_v1(&terminal, 10, 143);
+                if degree == cap {
+                    assert_eq!(result, Err(TransparentStarkErrorV1::FriDegree));
+                } else {
+                    result.unwrap();
+                }
+                let size = layout.common_lde_size();
+                for j in [0, 1, 1023, 1024, size / 2 - 1, size / 2, size - 1] {
+                    let query = AggregateFriLaneQueryV1 {
+                        rounds: (0..rounds)
+                            .map(|i| {
+                                let half = size >> (i + 1);
+                                let k = j % half;
+                                AggregateFriRoundOpeningV1 {
+                                    low: at(i, k).coefficients().map(F::value),
+                                    high: at(i, k + half).coefficients().map(F::value),
+                                }
+                            })
+                            .collect(),
+                    };
+                    // Both paths must satisfy every fold. Only the independent
+                    // terminal check above can reject the degree-cap input.
+                    verify_fri_query_v1(
+                        j,
+                        at(0, j),
+                        parameters,
+                        &layout,
+                        &query,
+                        &betas,
+                        &terminal,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn zk_x509_weighted_paths_count_original_indices_at_both_terminal_depths() {
         // Exercise the query relation alone. All descendants of the chosen
         // terminal coordinate form one coset, so the two full-depth paths

@@ -139,7 +139,7 @@ pub struct WalletJobV1<T: Send + 'static> {
 
 impl<T: Send + 'static> WalletJobV1<T> {
     /// Run `work` on a new thread; it receives the job's stop flag.
-    fn spawn(
+    pub(super) fn spawn(
         name: &str,
         work: impl FnOnce(&AtomicBool) -> Result<T, WalletErrorV1> + Send + 'static,
     ) -> Result<Self, WalletErrorV1> {

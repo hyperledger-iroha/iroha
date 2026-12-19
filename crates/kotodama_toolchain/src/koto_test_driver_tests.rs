@@ -8,7 +8,8 @@ use std::{
 };
 static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// I105 commitment to the default caller's public key under the SORA discriminant.
-const DEFAULT_CALLER: &str = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+const DEFAULT_CALLER: &str =
+    "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 
 #[test]
 fn hex_lower_preserves_empty_all_bytes_and_large_payloads() {
@@ -296,8 +297,7 @@ fn compiler_owned_test_callables_preserve_artifact_verification() {
     for test in &compiled.tests {
         let parsed = ivm::ProgramMetadata::parse_for_profile(
             suite_program,
-            ivm::IvmProfileId::declared(suite_program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+            ivm::IvmProfileId::declared(suite_program).expect("declared C10 host profile"),
         )
         .unwrap();
         let relative = test.pc - parsed.prefix_len() as u64;
@@ -314,8 +314,7 @@ fn compiler_owned_test_callables_preserve_artifact_verification() {
         .expect("authenticated test artifact loads");
     let error = {
         let artifact: std::sync::Arc<[u8]> = Arc::from(suite_program);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        let profile = ivm::IvmProfileId::declared(&artifact).expect("declared C10 host profile");
         ivm::prepare_contract_for_profile(artifact, profile)
     }
     .expect_err("test image cannot deploy");
@@ -362,16 +361,16 @@ fn test_runner_uses_exact_taira_chain_discriminant() {
         ),
     );
     let suite = discover_suite(&target).expect("discover Taira literal suite");
-    let compiled = compile_suite_for_chain(&suite, false, 369, ivm::IvmProfileId::BASELINE_ABI_V1)
+    let compiled = compile_suite_for_chain(&suite, false, 369, ivm::IvmProfileId::C10_ABI_V1)
         .expect("compile exact Taira literal under discriminant 369");
     let results = execute_suite_for_chain(&compiled, TraceMode::Off, 2, 369)
         .expect("execute exact Taira literal suite");
     assert!(results.iter().all(|result| result.passed));
-    let mismatch =
-        match compile_suite_for_chain(&suite, false, 753, ivm::IvmProfileId::BASELINE_ABI_V1) {
-            Ok(_) => panic!("Taira literal must fail under Sora discriminant 753"),
-            Err(error) => error,
-        };
+    let mismatch = match compile_suite_for_chain(&suite, false, 753, ivm::IvmProfileId::C10_ABI_V1)
+    {
+        Ok(_) => panic!("Taira literal must fail under Sora discriminant 753"),
+        Err(error) => error,
+    };
     assert!(
         mismatch
             .to_string()
@@ -407,10 +406,8 @@ fn zk_test_option_honors_the_harness_and_runtime_header_bounds() {
         fixture_sites: HashMap::new(),
         fixture_consts: HashMap::new(),
     };
-    for profile in [
-        ivm::IvmProfileId::BASELINE_ABI_V1,
-        ivm::IvmProfileId::C10_ABI_V1,
-    ] {
+    {
+        let profile = ivm::IvmProfileId::C10_ABI_V1;
         let compiled = compile_suite_for_chain(
             &suite,
             true,
@@ -524,7 +521,7 @@ fn structured_request_validation_is_stage_tagged() {
 #[test]
 fn structured_filter_order_is_independent_of_discovery_order() {
     let request = KotoTestRunRequestV1 {
-        host_profile: ivm::IvmProfileId::BASELINE_ABI_V1,
+        host_profile: ivm::IvmProfileId::C10_ABI_V1,
         target: PathBuf::from("demo.ko"),
         filter: Some("case".to_owned()),
         exact: false,
@@ -628,7 +625,6 @@ fn structured_module_graph_executes_exact_dependency_and_ignores_ambient_tests()
         ["dependency_is_exact"]
     );
     for profile in [
-        ivm::IvmProfileId::BASELINE_ABI_V1,
         ivm::IvmProfileId::C10_ABI_V1,
         ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE,
     ] {
@@ -1716,7 +1712,7 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
     let suite_metadata = ivm::ProgramMetadata::parse_for_profile(
         compiled.suite.program.prepared().artifact(),
         ivm::IvmProfileId::declared(compiled.suite.program.prepared().artifact())
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+            .expect("declared C10 host profile"),
     )
     .expect("parse generic test-suite metadata");
     assert_eq!(
@@ -1729,8 +1725,7 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
     );
     let runtime_metadata = ivm::ProgramMetadata::parse_for_profile(
         runtime.program.artifact(),
-        ivm::IvmProfileId::declared(runtime.program.artifact())
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        ivm::IvmProfileId::declared(runtime.program.artifact()).expect("declared C10 host profile"),
     )
     .expect("parse deployable runtime metadata");
     assert_eq!(
@@ -1743,16 +1738,14 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
     );
     {
         let artifact: std::sync::Arc<[u8]> = std::sync::Arc::from(runtime.program.artifact());
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        let profile = ivm::IvmProfileId::declared(&artifact).expect("declared C10 host profile");
         ivm::prepare_contract_for_profile(artifact, profile)
     }
     .expect("the nested runtime artifact must satisfy production admission");
     let production_error = {
         let artifact: std::sync::Arc<[u8]> =
             std::sync::Arc::from(compiled.suite.program.prepared().artifact());
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        let profile = ivm::IvmProfileId::declared(&artifact).expect("declared C10 host profile");
         ivm::prepare_contract_for_profile(artifact, profile)
     }
     .expect_err("production admission must reject the generic IVM 1.1 test harness");
@@ -2212,8 +2205,7 @@ fn fixture_permission_grant_is_address_and_declaration_scoped() {
         .expect("compile permission declarations");
     let program = {
         let artifact: std::sync::Arc<[u8]> = Arc::from(artifact);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        let profile = ivm::IvmProfileId::declared(&artifact).expect("declared C10 host profile");
         ivm::prepare_contract_for_profile(artifact, profile)
     }
     .expect("prepare contract");
@@ -4216,10 +4208,6 @@ fn coverage_and_trace_attribute_runtime_and_test_steps_separately() {
     );
     let suite = discover_suite(&path).expect("discover");
     for (profile, harness_profile) in [
-        (
-            ivm::IvmProfileId::BASELINE_ABI_V1,
-            ivm::IvmProfileId::BASELINE_ABI_V1,
-        ),
         (ivm::IvmProfileId::C10_ABI_V1, ivm::IvmProfileId::C10_ABI_V1),
         (
             ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE,

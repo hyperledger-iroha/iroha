@@ -191,8 +191,10 @@ fn tides_fixture_has_bounded_real_ivm_entrypoints() -> Result<()> {
     let code = artifact()?;
     let verified = ivm::verify_contract_artifact_with_declared_profile(&code)?;
     ensure!(
-        verified.metadata.max_cycles == kotodama_lang::compiler::DEFAULT_BASELINE_MAX_CYCLES.get(),
-        "an ABI V1 fixture carries the baseline header's anchor cycle ceiling"
+        verified.profile == ivm::IvmProfileId::C10_ABI_V1
+            && verified.metadata.mode == 0
+            && verified.metadata.max_cycles == 0,
+        "the C10 fixture must use standard execution without a ZK trace bound"
     );
     for name in [
         "hajimari",

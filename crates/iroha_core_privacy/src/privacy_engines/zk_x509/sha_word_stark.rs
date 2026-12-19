@@ -3444,20 +3444,16 @@ pub(super) fn evaluate_sha_word_capacity_residues_with_context_v1<A: PolynomialA
     residues.push(digest.mul(row_active.sub(A::ONE)));
     let inactive_compute = local_compute.mul(A::ONE.sub(row_active));
     let inactive_memory = memory.mul(A::ONE.sub(row_active));
-    let mut folded_inactive_compute = [A::ZERO; SHA_WORD_COPY_LANES_V1];
-    let mut folded_inactive_memory = [A::ZERO; SHA_WORD_COPY_LANES_V1];
+    // Both gates scale the same ordered polynomial. Distribute each gate
+    // once after Horner evaluation, including on non-Boolean LDE rows.
+    let mut raw_fold = [A::ZERO; SHA_WORD_COPY_LANES_V1];
     for value in current_raw {
-        for lane in 0..SHA_WORD_COPY_LANES_V1 {
-            folded_inactive_compute[lane] = folded_inactive_compute[lane]
-                .mul_base(challenges.base_folding[lane])
-                .add(inactive_compute.mul(*value));
-            folded_inactive_memory[lane] = folded_inactive_memory[lane]
-                .mul_base(challenges.base_folding[lane])
-                .add(inactive_memory.mul(*value));
+        for (sum, gamma) in raw_fold.iter_mut().zip(challenges.base_folding) {
+            *sum = sum.mul_base(gamma).add(*value);
         }
     }
-    residues.extend_residues(folded_inactive_compute);
-    residues.extend_residues(folded_inactive_memory);
+    residues.extend_residues(raw_fold.map(|sum| inactive_compute.mul(sum)));
+    residues.extend_residues(raw_fold.map(|sum| inactive_memory.mul(sum)));
     let block_first = fixed[SHA_WORD_CAPACITY_BLOCK_FIRST_V1];
     let block_continue = fixed[SHA_WORD_CAPACITY_BLOCK_CONTINUE_V1];
     let block_last = fixed[SHA_WORD_CAPACITY_BLOCK_LAST_V1];

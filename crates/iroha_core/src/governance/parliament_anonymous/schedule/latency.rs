@@ -11,8 +11,9 @@ use iroha_data_model::{
     },
     isi::error::InstructionExecutionError as Error,
     parameter::{
-        GovernanceClockParametersV1, ParliamentBallotParametersV1, ParliamentLifecycleParametersV1,
-        system::ConsensusMode,
+        GovernanceClockParametersV1, Parameter, Parameters, ParliamentBallotParametersV1,
+        ParliamentLifecycleParametersV1, SumeragiParameter,
+        system::{ConsensusMode, SumeragiNposParameters},
     },
 };
 
@@ -24,7 +25,7 @@ use crate::{
         SCCP_ROUTE_GOVERNANCE_REQUIRED_BODIES_V1,
     },
     runtime::change_set::anonymous::policy,
-    smartcontracts::isi::sccp::keepalive::checked_clock_parameters,
+    smartcontracts::isi::sccp::{keepalive::checked_clock_parameters, params, parliament_iface},
     state::WorldReadOnly,
 };
 
@@ -293,6 +294,126 @@ pub(crate) fn qualified_sccp_attempt_latency_ms(
     Ok((contract.statement_digest == digest).then_some(contract.attempt_latency_ms))
 }
 
+/// A qualified root has a single signed statement. A different bound, or even
+/// another policy with the same bound, needs a new owner-approved statement.
+/// Check the exact prepared graph before publication. The admission owner also
+/// checks ballot reservations against the effective block limits separately.
+pub(crate) fn preserve_sccp_service(
+    world: &impl WorldReadOnly,
+    next: &Parameter,
+    successor: &Parameters,
+    height: u64,
+) -> Attempt<()> {
+    let changes_statement = match next {
+        Parameter::Custom(value) => {
+            let id = value.id();
+            id == ParliamentLifecycleParametersV1::parameter_id()
+                || id == ParliamentBallotParametersV1::parameter_id()
+                || id == GovernanceClockParametersV1::parameter_id()
+                || id.name().as_ref() == SumeragiNposParameters::PARAMETER_ID_STR
+        }
+        Parameter::Sumeragi(
+            SumeragiParameter::MaxClockDriftMs(_)
+            | SumeragiParameter::DueWorkMaxLagMs(_)
+            | SumeragiParameter::MaxBlockBytes(_),
+        ) => true,
+        _ => false,
+    };
+    if !changes_statement || super::super::qualification::service().is_none() {
+        return Ok(());
+    }
+    let Some(parameters) = params::parameters(world) else {
+        return Ok(());
+    };
+    check_continuity(
+        world.parameters(),
+        successor,
+        parameters.fast_pause_hold_ms,
+        parliament_iface::parliament_sccp_attempt_latency_ms(world, height)?,
+    )
+}
+
+fn check_continuity(
+    current: &Parameters,
+    successor: &Parameters,
+    hold_ms: u64,
+    qualified_ms: Option<u64>,
+) -> Attempt<()> {
+    // Only the authenticated native epoch length enters the statement. The
+    // separate election owner governs all other NPoS fields.
+    fn pulse_cadence(parameters: &Parameters) -> Attempt<Option<u64>> {
+        crate::state::sumeragi_npos_parameters_from_parameters(parameters)
+            .map(|policy| policy.map(|value| value.epoch_length_blocks().get()))
+            .map_err(|error| {
+                error.map_rejection(|message| Error::InvariantViolation(message.into()))
+            })
+    }
+    // Canonical encodings uniquely identify the effective policy. Installing an
+    // explicit default over absence is also a no-op for the signed statement.
+    fn same<T>(
+        current: &Parameters,
+        successor: &Parameters,
+        id: &iroha_data_model::parameter::CustomParameterId,
+        max: usize,
+    ) -> Attempt<bool>
+    where
+        T: Default
+            + PartialEq
+            + norito::json::JsonDeserialize
+            + norito::json::JsonSerialize
+            + norito::FastJsonWrite,
+    {
+        match (current.custom().get(id), successor.custom().get(id)) {
+            (None, Some(value)) | (Some(value), None) => {
+                Ok(policy::<T>(value, max)? == T::default())
+            }
+            (before, after) => Ok(before == after),
+        }
+    }
+    // Unqualified roots must still be able to assemble a covered policy.
+    let Some(bound) = qualified_ms else {
+        return Ok(());
+    };
+    let old = current.sumeragi();
+    let new = successor.sumeragi();
+    let npos = SumeragiNposParameters::parameter_id();
+    if bound == 0
+        || bound == u64::MAX
+        || bound > hold_ms
+        || old.block_cadence_ms != new.block_cadence_ms
+        || old.max_clock_drift_ms() != new.max_clock_drift_ms()
+        || old.due_work_max_lag_ms() != new.due_work_max_lag_ms()
+        || old.max_block_bytes != new.max_block_bytes
+        || (current.custom().get(&npos) != successor.custom().get(&npos)
+            && pulse_cadence(current)? != pulse_cadence(successor)?)
+        || !same::<GovernanceClockParametersV1>(
+            current,
+            successor,
+            GovernanceClockParametersV1::parameter_id(),
+            256,
+        )?
+        || !same::<ParliamentBallotParametersV1>(
+            current,
+            successor,
+            ParliamentBallotParametersV1::parameter_id(),
+            512,
+        )?
+        || !same::<ParliamentLifecycleParametersV1>(
+            current,
+            successor,
+            ParliamentLifecycleParametersV1::parameter_id(),
+            ParliamentLifecycleParametersV1::MAX_PAYLOAD_BYTES,
+        )?
+    {
+        return Err(Error::InvariantViolation(
+            "parameter change would invalidate qualified SCCP attempt service or hold coverage"
+                .into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,10 +430,7 @@ mod tests {
             BallotSecurityContractV1, BallotSecurityTupleV1, BallotServiceContractV1,
             ProofProfileIdV1, QualifiedBallotParameterBoundsV1,
         },
-        parameter::{
-            Parameter,
-            system::{SumeragiConsensusMode, SumeragiNposParameters},
-        },
+        parameter::{CustomParameter, system::SumeragiConsensusMode},
     };
 
     // Local arithmetic fixtures only; this module cannot create production authority.
@@ -337,6 +455,134 @@ mod tests {
             .unwrap();
         let inputs = Committed::read(&world.view()).unwrap().unwrap();
         (world, inputs)
+    }
+
+    fn clock(units: u32) -> Parameter {
+        Parameter::Custom(CustomParameter::new(
+            GovernanceClockParametersV1::parameter_id().clone(),
+            iroha_primitives::json::Json::try_new(GovernanceClockParametersV1 {
+                governance_block_start_work_units: units,
+                ..GovernanceClockParametersV1::default()
+            })
+            .unwrap(),
+        ))
+    }
+
+    #[test]
+    fn sccp_service_unqualified_roots_can_prepare_clock_changes() {
+        let next = clock(43);
+        for height in [1, 5] {
+            let state = state(World::new());
+            let mut block = state.block(BlockHeader::new(
+                core::num::NonZeroU64::new(height).unwrap(),
+                None,
+                None,
+                1_700_000,
+                0,
+            ));
+            let tx = block.transaction();
+            tx.prepare_parameter_change(&next, None, None)
+                .expect("prepare clock");
+            assert_eq!(
+                checked_clock_parameters(&*tx.world).unwrap(),
+                GovernanceClockParametersV1::default()
+            );
+        }
+    }
+
+    #[test]
+    fn sccp_service_continuity_preserves_the_exact_bound_and_its_inputs() {
+        let (_, mut inputs) = fixture();
+        let latency = inputs.ceiling(&SERVICE).unwrap();
+        inputs.clock.governance_block_start_work_units = 43;
+        assert_eq!(
+            inputs.ceiling(&SERVICE),
+            None,
+            "four passes cannot close K × 8 invitations"
+        );
+        let mut current = Parameters::default();
+        current.set_parameter(clock(64));
+        let mut proposed = Parameters::default();
+        proposed.set_parameter(clock(43));
+        check_continuity(&current, &proposed, 0, None).unwrap();
+        assert!(check_continuity(&current, &proposed, latency, Some(latency)).is_err());
+        proposed.set_parameter(clock(65));
+        assert!(check_continuity(&current, &proposed, latency, Some(latency)).is_err());
+        check_continuity(&current, &current, latency, Some(latency)).unwrap();
+        assert!(check_continuity(&current, &current, latency - 1, Some(latency)).is_err());
+
+        let mut lifecycle = ParliamentLifecycleParametersV1::default();
+        lifecycle.lifecycle.questions_window_ms += 1;
+        lifecycle.lifecycle.responses_window_ms -= 1;
+        let ballot = ParliamentBallotParametersV1 {
+            vote_notice_ms: 1,
+            ..ParliamentBallotParametersV1::default()
+        };
+        for change in [
+            Parameter::Custom(lifecycle.to_custom_parameter().unwrap()),
+            Parameter::Custom(ballot.to_custom_parameter().unwrap()),
+            Parameter::Custom(SumeragiNposParameters::default().into_custom_parameter()),
+            Parameter::Sumeragi(SumeragiParameter::MaxClockDriftMs(1_001)),
+            Parameter::Sumeragi(SumeragiParameter::DueWorkMaxLagMs(
+                core::num::NonZeroU64::new(60_001).unwrap(),
+            )),
+            Parameter::Sumeragi(SumeragiParameter::MaxBlockBytes(
+                core::num::NonZeroU32::new(32 * 1024 * 1024).unwrap(),
+            )),
+        ] {
+            let mut successor = Parameters::default();
+            successor.set_parameter(change);
+            assert!(matches!(
+                check_continuity(&Parameters::default(), &successor, latency, Some(latency)),
+                Err(ExecutionAttemptError::Rejected(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn sccp_service_binds_only_the_committed_native_pulse_cadence() {
+        let parameters = |seed, blocks| {
+            let mut values = Parameters::default();
+            values.set_parameter(Parameter::Custom(
+                SumeragiNposParameters {
+                    epoch_seed: [seed; 32],
+                    epoch_length_blocks: core::num::NonZeroU64::new(blocks).unwrap(),
+                    evidence_horizon_blocks: 1,
+                    slashing_delay_blocks: 1,
+                    ..SumeragiNposParameters::default()
+                }
+                .into_custom_parameter(),
+            ));
+            values
+        };
+        let current = parameters(1, 3_600);
+        check_continuity(&current, &parameters(2, 3_600), 100, Some(100)).unwrap();
+        assert!(check_continuity(&current, &parameters(1, 3_601), 100, Some(100)).is_err());
+    }
+
+    #[test]
+    fn sccp_service_explicit_defaults_are_identical_and_local_refusals_survive() {
+        let before = Parameters::default();
+        let mut after = Parameters::default();
+        after.set_parameter(clock(64));
+        after.set_parameter(Parameter::Custom(
+            ParliamentBallotParametersV1::default()
+                .to_custom_parameter()
+                .unwrap(),
+        ));
+        after.set_parameter(Parameter::Custom(
+            ParliamentLifecycleParametersV1::default()
+                .to_custom_parameter()
+                .unwrap(),
+        ));
+        check_continuity(&before, &after, 100, Some(100)).unwrap();
+        let result = norito::core::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64),
+            || check_continuity(&before, &after, 100, Some(100)),
+        );
+        assert!(
+            matches!(result, Err(ExecutionAttemptError::Deferred(original)) if original.decode_refusal().is_some())
+        );
     }
 
     #[test]

@@ -69,6 +69,7 @@ pub(super) fn validate_context(
         || &plan.chain_id != chain_id
         || plan.network_id != network
         || committee != plan.committee
+        || world.runtime_child_admin_state().is_some()
         || crate::sumeragi::lanes::routing::read_routing_root_scope(world)
             .map_err(ExecutionAttemptError::Deferred)?
             != Some(SumeragiRootScope::Global)
@@ -114,7 +115,10 @@ pub(super) fn validate_context(
         ));
     }
     received.verify().map_err(&certificate_error)?;
-    let exact = super::draft_addition(
+    // The authenticated Global scope above and the verified universal plan already
+    // bind the root. Operator drafting would decode it again and turn a local
+    // refusal under a cumulative codec budget into a rejection.
+    let exact = super::draft_addition_for_selection(
         world,
         network,
         super::catalog::additions::PARLIAMENT_ANONYMOUS.module,
@@ -159,11 +163,13 @@ impl Execute for ScheduleParliamentCandidateActivationV1 {
         // shortcut to a single support height does not apply to this addition.
         state.taira_activation_entrypoint = None;
         let action = RuntimeUpgradeActionV1::Schedule(plan.change_set.clone());
-        let (notice, proposed_ms) = super::change_set::admit_proposal(&action, Some(&[]), state)?;
+        let (notice, proposed_ms) =
+            super::change_set::anonymous::admit_proposal(&action, &[], state)
+                .map_err(|error| state.attempt_error_to_instruction_error(error))?;
         if plan.notice != notice {
             return Err(reject("signed notice differs from committed policy"));
         }
-        super::change_set::enact(
+        super::change_set::anonymous::enact(
             state,
             &RuntimeUpgradeProposal {
                 proposal_operator: authority.clone(),
@@ -171,7 +177,8 @@ impl Execute for ScheduleParliamentCandidateActivationV1 {
                 notice,
                 proposed_ms,
             },
-        )?;
+        )
+        .map_err(|error| state.attempt_error_to_instruction_error(error))?;
         state
             .world
             .smart_contract_state

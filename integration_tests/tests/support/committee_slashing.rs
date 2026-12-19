@@ -85,10 +85,21 @@ impl Custody {
     }
 }
 
+/// Preview a self top-up from an unaffected voter's funded XOR balance.
+/// The bootstrapped validators have not consented to third-party deposits.
+fn custody_request(probe: &AccountId) -> PublicLanePreparationRequestV1 {
+    PublicLanePreparationRequestV1 {
+        lane_id: LaneId::SINGLE,
+        valid_for_blocks: EPOCH,
+        operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
+            validator: probe.clone(),
+            staker: probe.clone(),
+            amount: 1_u64.into(),
+        }),
+    }
+}
+
 /// Read stake custody around one unchanged committed tip.
-///
-/// `probe` is any registered validator that is not being slashed: preparing a one-unit bond
-/// to it is a read that returns the shared escrow's balance and stake reserve.
 pub async fn custody(
     admin: &Client,
     policy: &PublicLaneStakingPolicy,
@@ -107,15 +118,7 @@ pub async fn custody(
         policy.slash_sink_account_id.clone(),
         *escrow.scope(),
     );
-    let request = PublicLanePreparationRequestV1 {
-        lane_id: LaneId::SINGLE,
-        valid_for_blocks: EPOCH,
-        operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
-            validator: probe.clone(),
-            staker: ALICE_ID.clone(),
-            amount: 1_u64.into(),
-        }),
-    };
+    let request = custody_request(probe);
     let bounded = admin.client().with_request_deadline(deadline);
     let prepare = async || {
         committee_read_until(deadline, async || {
@@ -218,28 +221,7 @@ pub async fn assert_no_reward_entitlement(admin: &Client, recipient: &AccountId)
         bounded.nexus().prepare_public_lane_plan(&request).await
     })
     .await?;
-    let Err(error) = result else {
-        return Err(eyre!(
-            "a network without funded fee conversion prepared a staking reward claim"
-        ));
-    };
-    // The node answers a refused preparation with its typed conflict, which the
-    // client keeps: the stable refusal code and the deterministic reason
-    // execution would reject with. A node fault carries neither and never
-    // qualifies as a refusal.
-    const REASON: &str = "no funded reward entitlement is available to claim";
-    let Some(refusal) = error.api_error() else {
-        return Err(eyre!(
-            "reward claim preparation failed without a node refusal: {error:#}"
-        ));
-    };
-    ensure!(
-        refusal.status() == 409
-            && refusal.code() == iroha_torii_shared::STAKING_PREPARATION_REFUSED_CODE
-            && refusal.message().ends_with(REASON),
-        "reward claim preparation was refused for a different reason: {error:#}"
-    );
-    Ok(())
+    verify_staking_refusal(result, "no funded reward entitlement is available to claim")
 }
 
 /// Recompute one authority-paid burn against the original signed intent and fee limit.
@@ -493,6 +475,19 @@ pub async fn run_double_sign_qualification() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_custody_preview_uses_the_probes_own_liquid_xor() {
+        let request = custody_request(&BOB_ID);
+        assert_eq!(request.lane_id, LaneId::SINGLE);
+        assert_eq!(request.valid_for_blocks, EPOCH);
+        let PublicLanePreparationOperationV1::Bond(bond) = request.operation else {
+            panic!("expected a bond preview");
+        };
+        assert_eq!(bond.validator, *BOB_ID);
+        assert_eq!(bond.staker, bond.validator);
+        assert_eq!(bond.amount, Quantity::from(1_u64));
+    }
 
     #[test]
     fn paid_burn_requires_the_original_signed_fee_limit_and_output() -> Result<()> {

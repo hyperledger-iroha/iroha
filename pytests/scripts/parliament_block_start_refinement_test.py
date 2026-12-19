@@ -54,6 +54,8 @@ def test_timestamp_width_changes_the_lean_program(gate, items):
     ("authority", "Ok(Vec::new())", "super::attestation::support_committee(wtx, height)"),
     ("phase", "&mut wtx, now_h, now_ms, &committee)?;", "&mut wtx, now_h, now_ms, &committee).ok();"),
     ("phase", "expire_due(&mut wtx, now_h, now_ms);", "expire_due(&mut wtx, 0, 0);"),
+    ("phase", "core::mem::take(wtx.axt_lane_map.materialize())",
+     "axt_active_lane_map_at_height(&sb.nexus, now_h + 1)"),
     ("error", "Storage(#[from]", "Storage(#[source]"),
 ])
 def test_changed_input_or_short_circuit_refused(gate, items, owner, original, changed):

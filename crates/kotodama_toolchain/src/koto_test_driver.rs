@@ -120,7 +120,7 @@ pub enum KotoTestReportFormat {
 /// Complete `koto test` invocation after command-line parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KotoTestCliOptions {
-    /// Deployment profile of the contract. The local test harness uses the same engine.
+    /// Deployment profile of the contract. The test harness uses the standard C10 host policy.
     pub host_profile: ivm::IvmProfileId,
     /// Selected action.
     pub action: KotoTestAction,
@@ -153,7 +153,7 @@ impl KotoTestCliOptions {
     #[must_use]
     pub fn new(action: KotoTestAction, chain_discriminant: u16) -> Self {
         Self {
-            host_profile: ivm::IvmProfileId::BASELINE_ABI_V1,
+            host_profile: ivm::IvmProfileId::C10_ABI_V1,
             action,
             source: None,
             source_root: None,
@@ -620,7 +620,7 @@ fn display_path(path: &Path) -> String {
 /// of rendering, which lets them produce one structured output document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KotoTestRunRequestV1 {
-    /// Deployment profile of the contract. The local test harness uses the same engine.
+    /// Deployment profile of the contract. The test harness uses the standard C10 host policy.
     pub host_profile: ivm::IvmProfileId,
     /// Target contract or standalone test module to discover and run.
     pub target: PathBuf,
@@ -642,7 +642,7 @@ impl KotoTestRunRequestV1 {
     #[must_use]
     pub fn new(target: impl Into<PathBuf>, chain_discriminant: u16) -> Self {
         Self {
-            host_profile: ivm::IvmProfileId::BASELINE_ABI_V1,
+            host_profile: ivm::IvmProfileId::C10_ABI_V1,
             target: target.into(),
             filter: None,
             exact: false,
@@ -1196,7 +1196,7 @@ pub fn check_test_module_v1(
         &suite,
         zk_enabled,
         chain_discriminant,
-        ivm::IvmProfileId::BASELINE_ABI_V1,
+        ivm::IvmProfileId::C10_ABI_V1,
     )
     .map_err(|error| localize_suite_diagnostics(&suite, error))
     {
@@ -1806,7 +1806,7 @@ fn compile_suite(suite: &DiscoveredSuite, zk_enabled: bool) -> Result<CompiledSu
         suite,
         zk_enabled,
         iroha_data_model::account::address::chain_discriminant(),
-        ivm::IvmProfileId::BASELINE_ABI_V1,
+        ivm::IvmProfileId::C10_ABI_V1,
     )
 }
 fn compile_suite_for_chain(
@@ -1830,7 +1830,6 @@ fn compile_suite_for_chain(
     }
     let source_name = suite.target_path.display().to_string();
     let test_opts = CompilerOptions {
-        engine: profile.engine(),
         host_policy: profile.policy(),
         force_zk: zk_enabled,
         chain_discriminant,
@@ -1937,7 +1936,6 @@ fn compile_suite_with_modules_for_chain(
             },
             &test_units,
             CompilerOptions {
-                engine: profile.engine(),
                 host_policy: profile.policy(),
                 force_zk: zk_enabled,
                 chain_discriminant,
@@ -1955,14 +1953,12 @@ fn compile_suite_with_modules_for_chain(
         &modules.artifacts,
     )
 }
-/// Prepare a locally compiled contract under the profile its header declares: the default
-/// (baseline) target or an explicit C10 build. An undeclared header is refused by the interface
-/// profile's parser.
+/// Prepare a local contract under its authenticated C10 host policy.
 fn prepare_declared_contract(
     artifact: Arc<[u8]>,
 ) -> Result<ivm::PreparedContract, ivm::ContractArtifactError> {
     let profile = ivm::IvmProfileId::declared(&artifact)
-        .unwrap_or_else(|| ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        .ok_or_else(|| ivm::ContractArtifactError::invalid("unrecognized C10 contract profile"))?;
     ivm::prepare_contract_for_profile(artifact, profile)
 }
 fn prepare_compiled_suite(

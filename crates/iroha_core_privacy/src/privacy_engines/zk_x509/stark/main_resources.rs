@@ -222,10 +222,9 @@ fn sum(values: &[usize]) -> Result<usize, ZkX509StarkErrorV1> {
     })
 }
 
-// The SHA and P-256 matrix producers own separate public fixed rows. Charge
-// both current/next scratch rows at their maximum width, independently of the
-// selected producer or transform backend.
-/// Maximum row owned by any batched public fixed-matrix producer.
+// SHA and P-256 use current/next public rows. The disjoint RFC producer
+// holds one 148-cell row in the same reservation, never a second matrix.
+/// Width charged for each of the two fixed replay rows.
 pub(super) const MAIN_FIXED_REPLAY_ROW_WIDTH_V1: usize =
     if ZK_X509_SHA_BATCH_FIXED_WIDTH_V1 > P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1 {
         ZK_X509_SHA_BATCH_FIXED_WIDTH_V1
@@ -242,6 +241,10 @@ type MainFixedReplayScratchV1 = (
 #[test]
 fn fixed_replay_scratch_charges_both_rows_of_the_widest_matrix_producer() {
     assert_eq!(ZK_X509_SHA_BATCH_FIXED_WIDTH_V1, 137);
+    assert_eq!(ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1, 148);
+    const {
+        assert!(ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1 <= 2 * MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
+    }
     assert_eq!(P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1, 134);
     const {
         assert!(P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1 <= MAIN_FIXED_REPLAY_ROW_WIDTH_V1);

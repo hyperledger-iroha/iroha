@@ -22,7 +22,7 @@ use ivm_abi::{encoding::wide, instruction::wide as isa};
 
 pub(crate) fn program(words: &[u32]) -> Vec<u8> {
     let mut bytes =
-        ivm::ProgramMetadata::default().encode_for_profile(IvmProfileId::C10_GENERIC_CARRIER, 0);
+        ivm::ProgramMetadata::default().encode_for_profile(IvmProfileId::C10_GENERIC_CARRIER);
     for word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
@@ -342,11 +342,7 @@ fn ordinary_artifact_interfaces_never_acquire_the_carrier_profile() {
     let world = &block.world;
     assert_eq!(
         crate::smartcontracts::ivm::profile::resolve_artifact(world, &bytes).id(),
-        IvmProfileId::BASELINE_ABI_V1
-    );
-    assert_eq!(
-        crate::smartcontracts::ivm::profile::resolve_raw_artifact(world, &bytes).id(),
-        IvmProfileId::BASELINE_ABI_V1
+        IvmProfileId::C10_ABI_V1
     );
     assert!(
         crate::smartcontracts::ivm::profile::resolve_abi_hash(

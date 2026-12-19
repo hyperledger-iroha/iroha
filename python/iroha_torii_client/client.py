@@ -3468,7 +3468,6 @@ _PIPELINE_PREFLIGHT_SECTION_FIELDS: Dict[str, Tuple[str, ...]] = {
         "signature_batch_max_bls",
         "overlay_max_instructions",
         "ivm_max_cycles_upper_bound",
-        "ivm_admission_cycle_limit",
         "ivm_max_decoded_instructions",
     ),
     "queue": ("size", "queued", "inflight"),
@@ -3521,7 +3520,6 @@ class PipelinePreflightPipeline:
     signature_batch_max_bls: int
     overlay_max_instructions: int
     ivm_max_cycles_upper_bound: int
-    ivm_admission_cycle_limit: int
     ivm_max_decoded_instructions: int
 
 
@@ -8916,6 +8914,8 @@ class ToriiClient(
             if value < minimum:
                 qualifier = "positive" if positive else "non-negative"
                 raise RuntimeError(f"{prefix}.{field} must be {qualifier}")
+            if value > (1 << 64) - 1:
+                raise RuntimeError(f"{prefix}.{field} must be an unsigned 64-bit integer")
             return value
 
         def _preflight_string(field: str) -> str:
@@ -9041,12 +9041,6 @@ class ToriiClient(
                 ivm_max_cycles_upper_bound=_preflight_unsigned(
                     pipeline,
                     "ivm_max_cycles_upper_bound",
-                    f"{context}.pipeline",
-                    positive=True,
-                ),
-                ivm_admission_cycle_limit=_preflight_unsigned(
-                    pipeline,
-                    "ivm_admission_cycle_limit",
                     f"{context}.pipeline",
                     positive=True,
                 ),

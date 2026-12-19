@@ -4718,13 +4718,20 @@ fn atomic_private_settlement_n3_cold_one_call() -> Result<()> {
 }
 
 #[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+enum WalletRecovery {
+    Serial,
+    Disjoint,
+    TimedDisjoint,
+}
+
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
 #[test]
 #[ignore = "sixteen real validators, five settlements, fresh and restored recipient processes"]
 fn atomic_private_settlement_n3_wallet_pool_reuse() -> Result<()> {
     thread::Builder::new()
         .name("atomic-private-settlement-pool-reuse".to_owned())
         .stack_size(TEST_STACK_BYTES)
-        .spawn(|| atomic_private_settlement_onecall::pool_reuse::run(false))?
+        .spawn(|| atomic_private_settlement_onecall::pool_reuse::run(WalletRecovery::Serial))?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
@@ -4736,7 +4743,21 @@ fn atomic_private_settlement_n3_disjoint_wallet_recovery() -> Result<()> {
     thread::Builder::new()
         .name("atomic-private-settlement-disjoint".to_owned())
         .stack_size(TEST_STACK_BYTES)
-        .spawn(|| atomic_private_settlement_onecall::pool_reuse::run(true))?
+        .spawn(|| atomic_private_settlement_onecall::pool_reuse::run(WalletRecovery::Disjoint))?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+#[test]
+#[ignore = "exploratory: six SDK receipt times including restart and backup at one-second cadence"]
+fn atomic_private_settlement_n3_disjoint_wallet_times() -> Result<()> {
+    thread::Builder::new()
+        .name("atomic-private-settlement-disjoint-times".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(|| {
+            atomic_private_settlement_onecall::pool_reuse::run(WalletRecovery::TimedDisjoint)
+        })?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }

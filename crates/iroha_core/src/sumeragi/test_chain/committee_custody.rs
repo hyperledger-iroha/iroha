@@ -23,7 +23,7 @@ impl CertifiedTestChain {
     }
 
     /// Borrow a provisioned BLS signer by identity, never by a stale genesis seat number.
-    pub(super) fn signer_for_member(&self, peer: &PeerId) -> Option<&KeyPairSigner> {
+    pub(in crate::sumeragi) fn signer_for_member(&self, peer: &PeerId) -> Option<&KeyPairSigner> {
         let key = super::super::crypto::core_key(peer.public_key()).ok()?;
         self.signers
             .iter()
@@ -59,7 +59,7 @@ impl CertifiedTestChain {
     }
 
     /// Resolve historical and prospective certificates from independently authenticated State.
-    pub(super) fn certificate_context(&self, height: u64) -> ValidatorEpochContextV1 {
+    pub(in crate::sumeragi) fn certificate_context(&self, height: u64) -> ValidatorEpochContextV1 {
         // An independently owned Worker can replay or publish this same original
         // State without advancing this fixture executor's local bookkeeping tip.
         // Resolve both historical seats and the sole successor from that actual

@@ -1,5 +1,9 @@
 //! Deploy through ordinary signed instructions, then execute against that certified World.
 use super::*;
+use ivm_abi::{
+    encoding::wide,
+    instruction::wide::{arithmetic, control, memory},
+};
 #[path = "contract_typed.rs"]
 mod typed_guest;
 #[path = "contract_write.rs"]
@@ -127,11 +131,14 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
             .write_keys
             .push("state:reserve".into());
     }
-    let metadata = ivm::ProgramMetadata {
-        max_cycles: if typed() { typed_guest::cycles() } else { 1000 },
-        ..Default::default()
-    };
-    let mut code = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let mut metadata = ivm::ProgramMetadata::default();
+    if typed() && typed_guest::cycle_limit_case() {
+        // Only a ZK trace has a cycle bound. Bind the same feature in CNTR.
+        metadata.mode = ivm::ivm_mode::ZK;
+        metadata.max_cycles = 14;
+        descriptor.features_bitmap = ivm::CONTRACT_FEATURE_BIT_ZK;
+    }
+    let mut code = metadata.encode();
     let header = code.len();
     code.extend(descriptor.encode_section());
     let payload = if pointer {
@@ -159,33 +166,42 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
     code.extend(24u64.to_le_bytes());
     code.extend(literal);
     code.resize(code.len() + pad, 0);
-    code.extend(0x340a0000_u32.to_le_bytes());
+    code.extend(wide::encode_literal(memory::LDLIT, 10, 0).to_le_bytes());
     if pointer {
         // Only the original Name is embedded. Both reads consume the StatePath
         // obtained by transporting the typed Name through a nested envelope.
         for word in [
-            0x62000000 | ivm::syscalls::SYSCALL_NAME_DECODE,
-            0x62000000 | ivm::syscalls::SYSCALL_POINTER_TO_NORITO,
-            0x200b0000 | ivm::pointer_abi::PointerType::Name as u32,
-            0x62000000 | ivm::syscalls::SYSCALL_POINTER_FROM_NORITO,
-            0x62000000 | ivm::syscalls::SYSCALL_STATE_PATH_FROM_NAME,
-            0x20080a00, // save the path in r8
+            wide::encode_scall(ivm::syscalls::SYSCALL_NAME_DECODE),
+            wide::encode_scall(ivm::syscalls::SYSCALL_POINTER_TO_NORITO),
+            wide::encode_ri(
+                arithmetic::ADDI,
+                11,
+                0,
+                ivm::pointer_abi::PointerType::Name as i16,
+            ),
+            wide::encode_scall(ivm::syscalls::SYSCALL_POINTER_FROM_NORITO),
+            wide::encode_scall(ivm::syscalls::SYSCALL_STATE_PATH_FROM_NAME),
+            wide::encode_ri(arithmetic::ADDI, 8, 10, 0), // save the path in r8
         ] {
             code.extend(word.to_le_bytes());
         }
     }
     // Preserve HAS in r5, LEN in r6 and the second presence result in r7 before returning Unit.
     for word in [
-        0x62000000 | ivm::syscalls::SYSCALL_STATE_HAS,
-        0x20050a00,
-        if pointer { 0x200a0800 } else { 0x340a0000 },
-        0x62000000 | ivm::syscalls::SYSCALL_STATE_LEN,
-        0x20060a00,
-        0x20070b00,
-        0x310c0000,
-        0x200a0c00,
-        0x200b0001,
-        0x48000100,
+        wide::encode_scall(ivm::syscalls::SYSCALL_STATE_HAS),
+        wide::encode_ri(arithmetic::ADDI, 5, 10, 0),
+        if pointer {
+            wide::encode_ri(arithmetic::ADDI, 10, 8, 0)
+        } else {
+            wide::encode_literal(memory::LDLIT, 10, 0)
+        },
+        wide::encode_scall(ivm::syscalls::SYSCALL_STATE_LEN),
+        wide::encode_ri(arithmetic::ADDI, 6, 10, 0),
+        wide::encode_ri(arithmetic::ADDI, 7, 11, 0),
+        wide::encode_store(memory::STORE64, 12, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+        wide::encode_rr(control::JALR, 0, 1, 0),
     ] {
         code.extend(word.to_le_bytes());
     }
@@ -406,4 +422,64 @@ pub(super) fn expected_fault(
         && fault.site.code_hash == ivm::contract_code_hash(&artifact(pointer)?)
         && fault.site.selector == IvmInvocationSelectorV1::Entrypoint(0)
         && fault.site.position == IvmFaultPositionV1::Execute { pc_offset })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ivm::{IvmProfileId, ProgramMetadata, syscalls::*};
+
+    #[test]
+    fn state_reads_use_the_canonical_call_sequence() {
+        for pointer in [false, true] {
+            let code = artifact(pointer).expect("build read fixture");
+            let verified = ivm::verify_contract_artifact(&code).expect("admit read fixture");
+            assert_eq!(verified.profile, IvmProfileId::C10_ABI_V1);
+            assert_eq!(verified.metadata.max_cycles, 0);
+            let calls = code[verified.code_offset..]
+                .chunks_exact(4)
+                .filter_map(|bytes| {
+                    ivm_abi::instruction::wide::decoded_syscall_number(u32::from_le_bytes(
+                        bytes.try_into().unwrap(),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let mut expected = Vec::new();
+            if pointer {
+                expected.extend([
+                    SYSCALL_NAME_DECODE,
+                    SYSCALL_POINTER_TO_NORITO,
+                    SYSCALL_POINTER_FROM_NORITO,
+                    SYSCALL_STATE_PATH_FROM_NAME,
+                ]);
+            }
+            expected.extend([SYSCALL_STATE_HAS, SYSCALL_STATE_LEN]);
+            assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn state_write_keeps_the_fault_site_on_the_set_instruction() {
+        let mut code = ProgramMetadata::default().encode();
+        let header = code.len();
+        let path: iroha_model_base::state_path::StatePath = "balance".parse().unwrap();
+        let literal = ivm::pointer_abi::encode_tlv(
+            ivm::pointer_abi::PointerType::NoritoBytes,
+            &ivm_abi::codec::encode_canonical_norito(&path).unwrap(),
+        )
+        .unwrap();
+        writes::append(&mut code, header, literal).unwrap();
+        let parsed = ProgramMetadata::parse(&code).unwrap();
+        let pc = parsed.code_offset + usize::try_from(writes::SET_PC).unwrap();
+        assert_eq!(
+            &code[pc..pc + 4],
+            &wide::encode_scall(SYSCALL_STATE_SET).to_le_bytes()
+        );
+        for bytes in code[parsed.code_offset..].chunks_exact(4) {
+            ivm_abi::instruction::wide::validate_word(u32::from_le_bytes(
+                bytes.try_into().unwrap(),
+            ))
+            .unwrap();
+        }
+    }
 }

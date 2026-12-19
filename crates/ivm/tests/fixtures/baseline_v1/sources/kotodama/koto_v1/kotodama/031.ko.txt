@@ -1,7 +1,0 @@
-
-        seiyaku StateAllocation {
-            state StateMap<int, int> values;
-            fn id(int x) -> int { return x; }
-            view fn main() authorize(anyone) -> int { return id(x: 42); }
-        }
-    

@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3778,
+  "proved": 3782,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -1965,12 +1965,21 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::ActivateContractInstance",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn checked_contract_lifecycle(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn contract_upgrade_added_scalars(",
+    "crates/ivm_abi/src/upgrade.rs::pub fn validate_contract_upgrade<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activation_manifest(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn c10_registration_binding<'a>(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn ensure_new_c10_registration(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn blocking_restriction(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn fetch_contract_lifecycle_binding<",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn validate_for(&self, address: &ContractAddress)",
     "crates/iroha_data_model/src/smart_contract.rs::pub fn subject_id(&self)",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn enable_registered_manifest_triggers(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn register_c10_manifest_triggers(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn remove_registered_manifest_triggers(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_pending_contract_lifecycle(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn set_pending_contract_lifecycle("
@@ -2222,6 +2231,12 @@
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_direct(address:",
     "crates/iroha_data_model/src/smart_contract.rs::pub fn direct(deployer:",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activation_manifest(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn contract_upgrade_added_scalars(",
+    "crates/ivm_abi/src/upgrade.rs::pub fn validate_contract_upgrade<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::DeactivateContractInstance",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for SetContractAlias"
    ],
@@ -2456,7 +2471,7 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn register_verified_contract_code_bytes(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn clear_contract_code_upload(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_artifact(",
-    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_cycle_ceiling_for("
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound("
    ],
    "obligations": [
     {
@@ -2506,6 +2521,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ (a : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (d : Iroha.Isi.Account.Code.Descriptor)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.Finalize.exec a k d).run w = Except.ok ((), t) →\n    ((w.fam.descriptors a).get? k).isSome = true → ∀ (i : Nat), t.fam.chunks a k i = none",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Code.Finalize.preserves_execution_marker",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (d : Iroha.Isi.Account.Code.Descriptor)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.Finalize.exec a k d).run w = Except.ok ((), t) → t.fam.c10Marked = w.fam.c10Marked",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -2611,12 +2640,12 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_creation_authority(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn register_verified_contract_code_bytes(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn contract_code_cap_bytes(",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_new_c10_registration(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_artifact(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn activates(",
-    "crates/iroha_core/src/smartcontracts/ivm/host_profile.rs::fn check_restriction(",
-    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_cycle_ceiling_for(",
-    "crates/ivm_artifact_admission/src/lib.rs::fn verify_engine_contract_artifact("
+    "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn is_selected(",
+    "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/ivm_artifact_admission/src/lib.rs::fn verify_contract_artifact_owned("
    ],
    "obligations": [
     {
@@ -2676,6 +2705,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Account.Code.RegisterBytes.preserves_execution_marker",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (who : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (b : Iroha.Isi.Account.Code.Bytes)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.RegisterBytes.exec who k b).run w = Except.ok ((), t) → t.fam.c10Marked = w.fam.c10Marked",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Account.register_bytes_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -2700,10 +2743,11 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_creation_authority(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_manifest_signature<'manifest>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_manifest_signer_authority(",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
     "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn verify_provenance<'manifest>(",
-    "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
-    "crates/ivm_artifact_admission/src/lib.rs::fn verify_engine_contract_artifact("
+    "crates/ivm_artifact_admission/src/lib.rs::fn verify_contract_artifact_owned("
    ],
    "obligations": [
     {
@@ -2951,14 +2995,17 @@
    "model": "Iroha.Isi.Account.Code.RegisterC10.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_new_c10_registration(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn c10_registration_binding<'a>(",
+    "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_c10_manifest_signature<'manifest>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_manifest_signer_authority(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_creation_authority(",
     "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn verify_provenance<'manifest>(",
-    "crates/iroha_core/src/smartcontracts/ivm/host_profile.rs::fn check_restriction(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
     "crates/iroha_data_model/src/ivm_c10/manifest/signing.rs::impl TryFrom<ContractManifest> for ContractManifestC10V1",
-    "crates/ivm_artifact_admission/src/lib.rs::fn verify_engine_contract_artifact("
+    "crates/ivm_artifact_admission/src/lib.rs::fn verify_contract_artifact_owned("
    ],
    "obligations": [
     {
@@ -2993,7 +3040,7 @@
      "id": "Iroha.Isi.Account.Code.RegisterC10.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (m : Iroha.Isi.Account.Code.Manifest)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.RegisterC10.exec a k m).run w = Except.ok ((), t) →\n    w.ledger.account a = true ∧\n      Iroha.Isi.Account.Code.signer m ∈ w.fam.controllerKeys a ∧\n        w.fam.verify.signature true w.fam.budget m = true ∧ w.fam.runtime.c10Open = true",
+     "title": "∀ (a : Iroha.AccountId) (k : Iroha.Isi.Account.Code.Artifact) (m : Iroha.Isi.Account.Code.Manifest)\n  (w t : Iroha.World Iroha.Isi.Account.Code.State),\n  (Iroha.Isi.Account.Code.RegisterC10.exec a k m).run w = Except.ok ((), t) →\n    w.ledger.account a = true ∧\n      Iroha.Isi.Account.Code.signer m ∈ w.fam.controllerKeys a ∧\n        w.fam.verify.signature true w.fam.budget m = true ∧\n          m.content.abiHash = some (w.fam.runtime.abiHash Iroha.Isi.Account.Code.Profile.abiV1)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -3021,7 +3068,7 @@
      "id": "Iroha.Isi.Witness.Account.register_c10_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Account.Code.RegisterC10.exec Iroha.Isi.Witness.Account.alice Iroha.Isi.Witness.Account.art\n        Iroha.Isi.Witness.Account.manifestC10).succeeds\n    Iroha.Isi.Witness.Account.withCode =\n  true",
+     "title": "(Iroha.Isi.Account.Code.RegisterC10.exec Iroha.Isi.Witness.Account.alice Iroha.Isi.Witness.Account.art\n        Iroha.Isi.Witness.Account.manifest).succeeds\n    Iroha.Isi.Witness.Account.withCode =\n  true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -14051,6 +14098,7 @@
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for BondPublicLaneStake",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn stake_context(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn ensure_accepts_bonds(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_new_share_capacity(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_floor(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admit(",
@@ -18254,6 +18302,7 @@
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for CreateAnonymousParliamentAttemptV1",
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn try_new(",
+    "crates/iroha_core/src/governance/parliament_anonymous.rs::pub(crate) fn supports_production_effect(",
     "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room(",
@@ -18307,6 +18356,19 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {r : Iroha.Isi.Governance.Anonymous.Request}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.CreateAttempt.exec env who r seq).run w = Except.ok ((), w') → r.isSccp = false",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.CreateAttempt.production_has_owner",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {r : Iroha.Isi.Governance.Anonymous.Request}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.CreateAttempt.exec env who r seq).run w = Except.ok ((), w') →\n    w.fam.production = true → r.isRuntime = true ∨ r.isSccp = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -39422,6 +39484,8 @@
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn account_owns_data_trigger_scope(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_data_trigger_scope_and_capacity(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_ivm_trigger_program_policy(",
+    "crates/ivm_abi/src/metadata/program_header.rs::pub(super) fn parse(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_trigger_metadata_limits(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub fn add_data_trigger(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub fn add_time_trigger(",
@@ -43520,6 +43584,7 @@
     "crates/iroha_core/src/runtime/deferred_consent.rs::fn require_current_execution(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn register_trigger_internal_with_consent(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn registration_metadata(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_ivm_trigger_program_policy(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_trigger_action(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn add_to<F:"
    ],
@@ -44239,13 +44304,19 @@
     "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs::pub fn verify(",
     "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs::pub fn validate(",
     "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs::pub fn signing_bytes(",
+    "crates/iroha_core/src/runtime.rs::fn draft_addition_for_selection(",
     "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(super) fn draft_parliament_anonymous(",
     "crates/iroha_core/src/runtime/catalog/service_addition.rs::pub(super) fn draft_service_addition(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn needs_disable_notice(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn notice_for(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn admit_proposal(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn enact(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(super) fn upgrade_policy(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn check_provenance(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn id(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn apply_checked(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn admit(",
     "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
     "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("
    ],
@@ -44292,7 +44363,7 @@
      "id": "Iroha.Isi.Runtime.ChangeSets.Candidate.original_and_fresh",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks} {who : Iroha.AccountId}\n  {a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables},\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run w = Except.ok ((), w') →\n    w.fam.host.globalScope = true ∧\n      w.fam.host.taira = false ∧\n        w.fam.qualified = false ∧\n          w.fam.original.grantReceipt = some w.fam.host.network ∧\n            w.fam.original.testing = true ∧\n              w.fam.host.selection = w.fam.original.baseline ∧\n                w.fam.receipt = none ∧ ∀ (i : Nat), w.fam.host.records i = none",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Candidate.Checks} {who : Iroha.AccountId}\n  {a : Iroha.Isi.Runtime.ChangeSets.Candidate.Consent}\n  {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.Candidate.Tables},\n  (Iroha.Isi.Runtime.ChangeSets.Candidate.schedule c who a).run w = Except.ok ((), w') →\n    w.fam.host.globalScope = true ∧\n      w.fam.host.taira = false ∧\n        w.fam.qualified = false ∧\n          w.fam.original.grantReceipt = some w.fam.host.network ∧\n            w.fam.original.testing = true ∧\n              w.fam.host.selection = w.fam.original.baseline ∧\n                w.fam.host.admin = none ∧ w.fam.receipt = none ∧ ∀ (i : Nat), w.fam.host.records i = none",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -45130,6 +45201,8 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_alias_dataspace_bootstrap_grant(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_hijiri_parameters(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_da_ingest_admission_policy(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn preserve_sccp_service(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn check_continuity(",
     "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events("
    ],
    "obligations": [
@@ -46059,10 +46132,14 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::impl Execute for RegisterTriggerC10V1 {",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn register_c10_trigger_internal(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn ensure_new_c10_registration(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn c10_registration_binding<'a>(",
+    "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn blocking_restriction(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn registration_metadata(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_ivm_trigger_program_policy(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_data_trigger_scope_and_capacity(",
     "crates/iroha_core/src/state/output_capacity.rs::pub(crate) fn validate_execution_output_registration(",
-    "crates/iroha_core/src/smartcontracts/ivm/host_profile.rs::pub(crate) fn ensure_at_height(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_trigger_action(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub(crate) fn register_c10_incarnation("
    ],
@@ -46087,6 +46164,19 @@
      "title": "∀ (e : Iroha.Isi.Runtime.Triggers.Env) (ids : List Nat) (a : Iroha.AccountId) (r : Iroha.Isi.Runtime.Triggers.Action),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Runtime.Triggers.registerC10 e ids a r)",
      "location": null,
      "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Triggers.registerC10_selected",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Triggers.Env} {ids : List Nat} {a : Iroha.AccountId} {r : Iroha.Isi.Runtime.Triggers.Action}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Triggers.State},\n  (Iroha.Isi.Runtime.Triggers.registerC10 e ids a r).run w = Except.ok ((), w') →\n    w.fam.executing.services ∈ e.c10ServicesProfiles ∧\n      ∃ b,\n        Iroha.Isi.Runtime.Obligation.bindingOf w.fam.executing e.triggerWire = some b ∧\n          b.implementation ∈ e.c10Implementations ∧\n            Iroha.Isi.Runtime.Obligation.blocking w.fam.executing b.interface w.fam.height = false ∧\n              Iroha.Isi.Runtime.Obligation.blocking w.fam.executing b.implementation w.fam.height = false",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
       "propext"
      ],
      "counterexample": null,

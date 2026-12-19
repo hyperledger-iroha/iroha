@@ -85,7 +85,6 @@ def test_pipeline_preflight_parses_every_served_field_of_the_rust_sample() -> No
         "signature_batch_max_bls": 24,
         "overlay_max_instructions": 2_048,
         "ivm_max_cycles_upper_bound": 2_000_000,
-        "ivm_admission_cycle_limit": 1_000_000,
         "ivm_max_decoded_instructions": 131_072,
     }
     assert dict(preflight.queue) == {"size": 3, "queued": 2, "inflight": 1}
@@ -152,19 +151,45 @@ def test_pipeline_preflight_rejects_fields_torii_does_not_serve(section: Any) ->
         ToriiPipelinePreflight.from_payload(payload)
 
 
-def test_pipeline_preflight_rejects_missing_current_cycle_limit() -> None:
+def test_pipeline_preflight_rejects_missing_zk_trace_ceiling() -> None:
     payload = served()
-    del payload["pipeline"]["ivm_admission_cycle_limit"]
+    del payload["pipeline"]["ivm_max_cycles_upper_bound"]
 
-    with pytest.raises(ValueError, match="missing ivm_admission_cycle_limit"):
+    with pytest.raises(ValueError, match="missing ivm_max_cycles_upper_bound"):
         ToriiPipelinePreflight.from_payload(payload)
 
 
-def test_pipeline_preflight_requires_positive_current_cycle_limits() -> None:
+def test_pipeline_preflight_rejects_retired_admission_cycle_limit() -> None:
+    payload = served()
+    payload["pipeline"]["ivm_admission_cycle_limit"] = 1_000_000
+    with pytest.raises(ValueError, match="unsupported ivm_admission_cycle_limit"):
+        ToriiPipelinePreflight.from_payload(payload)
+
+
+def test_pipeline_preflight_requires_positive_zk_trace_ceiling() -> None:
     payload = served()
     payload["pipeline"]["ivm_max_cycles_upper_bound"] = 0
 
     with pytest.raises(ValueError, match=r"pipeline\.ivm_max_cycles_upper_bound must be positive"):
+        ToriiPipelinePreflight.from_payload(payload)
+
+
+def test_pipeline_preflight_preserves_exact_u64_chain_height() -> None:
+    payload = served()
+    payload["chain_height"] = (1 << 64) - 1
+    assert ToriiPipelinePreflight.from_payload(payload).chain_height == (1 << 64) - 1
+    payload["chain_height"] = 1 << 64
+    with pytest.raises(ValueError, match=r"chain_height .*64-bit"):
+        ToriiPipelinePreflight.from_payload(payload)
+
+
+@pytest.mark.parametrize("field", ["ivm_max_cycles_upper_bound", "ivm_max_decoded_instructions"])
+def test_pipeline_preflight_preserves_exact_ivm_u64_limits(field: str) -> None:
+    payload = served()
+    payload["pipeline"][field] = (1 << 64) - 1
+    assert ToriiPipelinePreflight.from_payload(payload).pipeline[field] == (1 << 64) - 1
+    payload["pipeline"][field] = 1 << 64
+    with pytest.raises(ValueError, match=rf"pipeline\.{field} .*64-bit"):
         ToriiPipelinePreflight.from_payload(payload)
 
 

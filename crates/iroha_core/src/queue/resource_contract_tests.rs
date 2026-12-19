@@ -72,6 +72,70 @@ fn resource_contract_state(max_block_bytes: u32) -> State {
     state
 }
 
+/// Register sizing and policy reads defer on local resource refusal. Cleanup
+/// uses its original fixed frame and needs neither of those operations.
+#[test]
+fn private_settlement_queue_defers_register_sizing_and_policy_reads_without_blocking_cleanup() {
+    use crate::private_settlement::{
+        carrier::{
+            signed_private_settlement_carrier_binding_v1, tests::original_carrier_instructions,
+        },
+        coordinator::tests::certified_commit_bundle_fixture,
+    };
+    use iroha_data_model::{parameter::Parameter, privacy::PrivateSettlementPolicyV1};
+
+    let mut world = World::default();
+    world
+        .set_parameter_for_testing(Parameter::Custom(
+            PrivateSettlementPolicyV1::protocol_default()
+                .to_custom_parameter()
+                .unwrap(),
+        ))
+        .unwrap();
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let view = state.view();
+    let access = EagerAdmissionStateAccess::new(&view, 1, 0);
+    let (bundle, sponsor) = certified_commit_bundle_fixture();
+    let [register, finalize, abort] = original_carrier_instructions(&bundle).map(|instruction| {
+        TransactionBuilder::new(
+            bundle.manifest.network_id,
+            bundle.manifest.sponsor().clone(),
+            bundle.manifest.public_fee_intent.clone(),
+        )
+        .with_instructions([instruction])
+        .sign(sponsor.private_key())
+    });
+    let limits =
+        |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX);
+    let (_, usage) = norito::core::with_decode_limits_measured(limits(usize::MAX), || {
+        signed_private_settlement_carrier_binding_v1(&register)
+            .unwrap()
+            .unwrap()
+    });
+    // First refuse the projection's metadata, then fund the complete
+    // projection but leave nothing for reading the committed extension.
+    assert!(usage.total_allocated_bytes() > 0);
+    for bytes in [0, usage.total_allocated_bytes()] {
+        norito::with_decode_limits_scope(limits(bytes), || {
+            let error = access
+                .check_private_settlement_carrier(&register)
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Deferred(original) if original.decode_refusal().is_some())
+            );
+        });
+    }
+    norito::with_decode_limits_scope(limits(0), || {
+        access.check_private_settlement_carrier(&finalize).unwrap();
+        access.check_private_settlement_carrier(&abort).unwrap();
+    });
+    access.check_private_settlement_carrier(&register).unwrap();
+}
+
 /// The committed transaction cap is inclusive, and the admission entry and the block
 /// validation entry reject the same first oversize byte with the same reason.
 #[test]
@@ -679,6 +743,9 @@ impl QueueAdmissionStateAccess for DeferredInclusionAccess {
     fn authority_exists(&mut self, _authority: &AccountId) -> bool {
         panic!("admission continued after a deferred includable assessment")
     }
+    fn check_private_settlement_carrier(&self, _: &SignedTransaction) -> Result<(), Error> {
+        panic!("admission continued after a deferred includable assessment")
+    }
     fn verification_gas(&mut self) -> iroha_config::parameters::actual::ConfidentialGas {
         panic!("admission continued after a deferred includable assessment")
     }
@@ -1114,6 +1181,9 @@ impl QueueAdmissionStateAccess for AbsentAuthorityAccess {
     }
     fn authority_exists(&mut self, _authority: &AccountId) -> bool {
         false
+    }
+    fn check_private_settlement_carrier(&self, _: &SignedTransaction) -> Result<(), Error> {
+        Ok(())
     }
     fn verification_gas(&mut self) -> iroha_config::parameters::actual::ConfidentialGas {
         panic!("admission continued past the absent-authority row")

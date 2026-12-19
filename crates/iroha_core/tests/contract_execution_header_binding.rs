@@ -36,18 +36,12 @@ fn assert_manifest_signature_error(error: &InstructionExecutionError, field: &st
     );
 }
 /// The signed contract fixture.
-///
-/// Contract registration is a live ABI V1 path, which admits only baseline artifacts: the
-/// 49-byte baseline header with a positive cycle bound and the baseline instruction encodings.
 fn contract_artifact() -> Vec<u8> {
-    use ivm_abi::baseline::{
+    use ivm_abi::{
         encoding::wide,
         instruction::wide::{arithmetic, control, memory},
     };
-    let metadata = ivm::ProgramMetadata {
-        max_cycles: 1_000,
-        ..ivm::ProgramMetadata::default()
-    };
+    let metadata = ivm::ProgramMetadata::default();
     let interface = ivm::EmbeddedContractInterfaceV1 {
         events: Vec::new(),
         enum_types: Vec::new(),
@@ -85,13 +79,12 @@ fn contract_artifact() -> Vec<u8> {
         error_types: Vec::new(),
         states: Vec::new(),
     };
-    let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let mut artifact = metadata.encode();
     artifact.extend_from_slice(&interface.encode_section());
     for instruction in [
         wide::encode_store(memory::STORE64, 12, 0, 0),
         wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
         wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
-        // The baseline protected return is the register form of `JALR`.
         wide::encode_rr(control::JALR, 0, 1, 0),
     ] {
         artifact.extend_from_slice(&instruction.to_le_bytes());
@@ -99,12 +92,11 @@ fn contract_artifact() -> Vec<u8> {
     ivm::verify_contract_artifact_with_declared_profile(&artifact).expect("valid contract fixture");
     artifact
 }
-/// Mutations of the baseline fixed header: every magic and ABI-hash byte and one value of each
+/// Mutations of the ABI V1 header cover every magic and ABI-hash byte and one value of each
 /// scalar field, in header order.
 fn execution_header_mutations(original: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
-    use ivm_abi::baseline::{
+    use ivm_abi::metadata::{
         HEADER_ABI_HASH_OFFSET, HEADER_ABI_VERSION_OFFSET, HEADER_BUDGET_OFFSET, HEADER_SIZE,
-        HEADER_VECTOR_LENGTH_OFFSET,
     };
     assert!(
         original.len() >= HEADER_SIZE,
@@ -123,11 +115,8 @@ fn execution_header_mutations(original: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     version_minor[5] = 0;
     mutations.push(("version_minor", version_minor));
     let mut mode = original.to_vec();
-    mode[6] = ivm_abi::baseline::mode::ZK;
+    mode[6] = ivm::ivm_mode::ZK;
     mutations.push(("mode", mode));
-    let mut vector_length = original.to_vec();
-    vector_length[HEADER_VECTOR_LENGTH_OFFSET] = 8;
-    mutations.push(("vector_length", vector_length));
     let mut max_cycles = original.to_vec();
     max_cycles[HEADER_BUDGET_OFFSET..HEADER_ABI_VERSION_OFFSET]
         .copy_from_slice(&2_u64.to_le_bytes());
@@ -211,8 +200,8 @@ fn signed_and_registered_contract_rejects_every_execution_header_mutation() {
     let mutations = execution_header_mutations(&original);
     assert_eq!(
         mutations.len(),
-        ivm::METADATA_MAGIC.len() + 6 + ivm_abi::baseline::HEADER_SIZE
-            - ivm_abi::baseline::HEADER_ABI_HASH_OFFSET,
+        ivm::METADATA_MAGIC.len() + 5 + ivm_abi::metadata::HEADER_SIZE
+            - ivm_abi::metadata::HEADER_ABI_HASH_OFFSET,
         "cover every fixed-header field and every physical ABI-digest byte"
     );
     for (field, mutated) in mutations {

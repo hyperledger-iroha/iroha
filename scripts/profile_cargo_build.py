@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import secrets
 import shlex
 import shutil
@@ -226,7 +227,8 @@ def _stat_unchanged(before: os.stat_result, after: os.stat_result) -> bool:
     )
 
 
-def _bounded_relative_path(relative: str) -> None:
+def _bounded_relative_path(relative: str) -> Path:
+    """Validate the snapshot bounds and return the parsed path for the caller."""
     candidate = Path(relative)
     if (
         not relative
@@ -236,6 +238,7 @@ def _bounded_relative_path(relative: str) -> None:
         or len(relative.encode("utf-8", "surrogateescape")) > _MAX_TREE_PATH_BYTES
     ):
         raise ValueError(f"unsafe or over-limit snapshot path: {relative!r}")
+    return candidate
 
 
 _DIRECTORY_FLAGS = (
@@ -322,6 +325,10 @@ def _open_child_directory_at(
     display: Path | str,
 ) -> int:
     descriptor = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+    # O_DIRECTORY already verified the type at open. A previously observed
+    # entry still needs the full metadata comparison against this descriptor.
+    if before is None and _DIRECTORY_FLAGS & getattr(os, "O_DIRECTORY", 0):
+        return descriptor
     opened = os.fstat(descriptor)
     if not stat.S_ISDIR(opened.st_mode) or (
         before is not None and not _stat_unchanged(before, opened)
@@ -332,8 +339,7 @@ def _open_child_directory_at(
 
 
 def _open_relative_parent_fd(root_fd: int, relative: str) -> tuple[int, str]:
-    _bounded_relative_path(relative)
-    parts = Path(relative).parts
+    parts = _bounded_relative_path(relative).parts
     descriptor = os.dup(root_fd)
     try:
         for component in parts[:-1]:
@@ -349,8 +355,7 @@ def _open_relative_parent_fd(root_fd: int, relative: str) -> tuple[int, str]:
 
 
 def _ensure_relative_parent_fd(root_fd: int, relative: str) -> tuple[int, str]:
-    _bounded_relative_path(relative)
-    parts = Path(relative).parts
+    parts = _bounded_relative_path(relative).parts
     descriptor = os.dup(root_fd)
     try:
         for component in parts[:-1]:
@@ -1893,8 +1898,8 @@ def git_index_entries(
             relative = encoded_path.decode("utf-8", "surrogateescape")
         except (ValueError, UnicodeError) as error:
             raise ValueError("malformed Git index inventory") from error
-        _bounded_relative_path(relative)
-        if (not Path(relative).parts or str(Path(relative)) != relative
+        candidate = _bounded_relative_path(relative)
+        if (not candidate.parts or str(candidate) != relative
                 or mode not in ("100644", "100755", "120000", "160000")
                 or stage_text not in ("0", "1", "2", "3")
                 or not _valid_git_oid(oid)
@@ -1909,8 +1914,8 @@ def git_index_entries(
 
 def _valid_git_oid(value: str) -> bool:
     return (isinstance(value, str) and len(value) in (40, 64)
-            and all(character in "0123456789abcdef" for character in value)
-            and any(character != "0" for character in value))
+            and re.fullmatch("[0-9a-f]+", value) is not None
+            and value != "0" * len(value))
 
 
 @contextmanager
@@ -1984,8 +1989,8 @@ def _source_fingerprint_fd(
     with ExitStack() as witnesses:
         records = {}
         for relative, oid in sorted(gitlinks.items()):
-            _bounded_relative_path(relative)
-            if not Path(relative).parts or str(Path(relative)) != relative or not _valid_git_oid(oid):
+            candidate = _bounded_relative_path(relative)
+            if not candidate.parts or str(candidate) != relative or not _valid_git_oid(oid):
                 raise ValueError(f"invalid local gitlink object identity: {relative}")
             records[relative] = witnesses.enter_context(
                 _uninitialized_gitlink_record(root_fd, relative, oid)

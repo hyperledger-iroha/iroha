@@ -774,38 +774,31 @@ pub(super) fn vote_pair(
     signer: u32,
     view_number: u64,
 ) -> NativeEvidence {
-    use iroha_crypto::{Algorithm, KeyPair};
-    let view = chain.state().view();
-    let epoch = view
-        .world()
-        .consensus_schedule()
-        .ready(2)
-        .unwrap()
-        .height_config()
-        .unwrap()
-        .epoch
-        .id;
-    let key = [0xC1, 0xC2, 0xC3, 0xC4]
-        .into_iter()
-        .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal).unwrap())
-        .find(|key| key.public_key() == chain.validators()[signer as usize].0.public_key())
-        .unwrap();
+    use iroha_sumeragi::crypto::Signer as _;
+
+    // A later carrier may already have advanced beyond the offence height.
+    // Resolve both the epoch and the signing seat at the original height.
+    let height = 2;
+    let context = chain.certificate_context(height);
+    let epoch = crate::sumeragi::schedule::core_epoch(&context).unwrap().id;
+    let seat = chain
+        .signer_for_member(&context.committee[signer as usize].validator)
+        .expect("provisioned signing seat at the offence height");
     let vote = |byte| {
         let mut vote = Vote {
             kind: VoteKind::Prepare,
             instance: chain.instance(),
             epoch,
-            height: 2,
+            height,
             view: view_number,
             block_hash: Hash32([byte; 32]),
             result: Hash32([0x72; 32]),
             signer,
             sig: Signature([0; iroha_sumeragi::types::SIGNATURE_LEN]),
         };
-        vote.sig = Signature(
-            iroha_crypto::bls::consensus::sign_preimage(key.private_key(), &vote.preimage())
-                .expect("canonical native vote signature"),
-        );
+        vote.sig = seat
+            .sign(&vote.preimage())
+            .expect("canonical native vote signature");
         vote
     };
     NativeEvidence::VoteEquivocation(vote(0x71), vote(0x73))
@@ -1315,6 +1308,9 @@ fn original_signed_evidence_root_scope_refusal_stays_local_and_retries_same_stat
     use crate::sumeragi::{evidence_history, lanes::routing};
     use ivm::error::ExecutionDeferral;
 
+    // Keep deferred reclamation of genesis State versions out of the same pool's
+    // synchronous evidence charge and refund measurements, even under parallel tests.
+    let _state_retirement = crossbeam_epoch::pin();
     // Genesis execution and this genuinely signed QC pair precede any caller limit.
     let chain = chain();
     let state = chain.state();
@@ -1337,8 +1333,11 @@ fn original_signed_evidence_root_scope_refusal_stays_local_and_retries_same_stat
     let original_epoch = expected.epoch();
     let original_generation = expected.authority_generation();
     let original_attribution = expected.into_attribution();
-    let expected_reserved = execution_pool.reserved_bytes();
-    assert!(expected_reserved > execution_reserved);
+    let bytes = original_attribution.allocation_bytes().unwrap();
+    assert!(bytes > 0);
+    assert!(original_attribution.belongs_to(&execution_pool));
+    let expected_reserved = execution_reserved + bytes;
+    assert_eq!(execution_pool.reserved_bytes(), expected_reserved);
     let unlimited =
         || norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
     let refusal = || norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
@@ -1405,7 +1404,7 @@ fn original_signed_evidence_root_scope_refusal_stays_local_and_retries_same_stat
     assert_eq!(retried.epoch(), original_epoch);
     assert_eq!(retried.authority_generation(), original_generation);
     assert!(retried.matches_attribution(&original_attribution));
-    assert!(execution_pool.reserved_bytes() > expected_reserved);
+    assert_eq!(execution_pool.reserved_bytes(), expected_reserved + bytes);
     drop(retried);
     assert_eq!(execution_pool.reserved_bytes(), expected_reserved);
     drop(original_attribution);

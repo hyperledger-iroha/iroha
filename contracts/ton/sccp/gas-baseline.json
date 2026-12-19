@@ -408,8 +408,16 @@
       "gas": 16609,
       "limit": 80000
     },
+    "step wallet bounce burn": {
+      "gas": 4487,
+      "limit": 6000
+    },
+    "step wallet bounce transfer": {
+      "gas": 4420,
+      "limit": 6000
+    },
     "step wallet burn": {
-      "gas": 13169,
+      "gas": 13396,
       "limit": 15000
     },
     "step wallet receive": {
@@ -421,7 +429,7 @@
       "limit": 80000
     },
     "step wallet receive with notification": {
-      "gas": 8368,
+      "gas": 8417,
       "limit": 10000
     },
     "step wallet transfer": {

@@ -1,6 +1,28 @@
 // Full original-material matrix parity against the independent scalar recurrences.
 
 #[test]
+fn rfc_fixed_matrix_rejects_wrong_width_and_ragged_columns_before_writing() {
+    let trace = canonical_trace_v1();
+    let material = build_zk_x509_rfc5280_stark_base_material_v1(&trace).unwrap();
+    let provider = ZkX509Rfc5280StarkColumnProviderV1::with_centers_v1(
+        &material,
+        &der_challenges_v1(),
+        &challenges_v1(),
+        ZkX509ShaUnionCentersV1::identity_fixture_v1(),
+    )
+    .unwrap();
+    let mut columns = vec![vec![F(17)]; ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1];
+    columns[0].resize(ZK_X509_RFC5280_STARK_TRACE_SIZE_V1, F(17));
+    for width in [0, columns.len() - 1, columns.len()] {
+        assert_eq!(
+            provider.fill_fixed_matrix_v1(&mut columns[..width]),
+            Err(ZkX509Rfc5280StarkErrorV1::Shape)
+        );
+        assert!(columns.iter().flatten().all(|&cell| cell == F(17)));
+    }
+}
+
+#[test]
 #[ignore = "maximum RFC all565-column base/aux parity and one-pass costs; optimized build required"]
 fn rfc_full_retained_native_matrices_match_independent_scalar_and_report_costs() {
     use super::super::relation::release_fixture::{

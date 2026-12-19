@@ -24,22 +24,23 @@ fn main() {
 }
 ```
 
-- In tests: `cargo test -p ivm --test kotodama` exercises many of these patterns.
+- In tests: `cargo test -p ivm --test ivm_group_04 kotodama::` exercises many of these patterns.
 
 - Using the CLI bin (writes `.to`):
 
 ```
-cargo run -p kotodama_toolchain --bin koto -- build crates/ivm/docs/examples/10_meta_header.ko --out /tmp/meta.to --manifest-out /tmp/meta.manifest.json
+cargo run -p kotodama_toolchain --bin koto -- build --zk --zk-trace-cycles 2000 crates/ivm/docs/examples/10_meta_header.ko --out /tmp/meta.to --manifest-out /tmp/meta.manifest.json
 ```
 
 Build options include `--profile`, `--target-dir`, `--out`,
-`--manifest-out`, `--max-cycles`, the explicit `--zk` build capability, and
+`--manifest-out`, `--zk`, `--zk-trace-cycles`, and
 `--verify` for read-only generated-output validation.
 Use `--manifest-out -` to print the manifest JSON to stdout instead of writing a file.
-ABI v1 and the ZK execution capability are selected by release policy and
-compiler analysis; source files cannot override header metadata.
+The compiler targets C10 ABI v1. Standard execution leaves the trace bound
+at zero. ZK mode uses the specified nonzero bound or defaults to 1,000,000
+cycles. Source files cannot override the header metadata.
 
-After building fresh `target/debug/koto` and `target/debug/iroha` binaries,
+After building fresh `target/debug/koto` and `target/debug/ivm_artifact_admit` binaries,
 verify every tracked source and checked-in `.to` golden with:
 
 ```
@@ -71,7 +72,7 @@ Contents
 - `07_set_detail_authority.ko`: Write account metadata for `context::authority()` with `ledger::account::set_metadata`.
 - `08_call_transfer_asset.ko`: Namespaced asset transfer from a seiyaku kotoage.
 - `09_struct_and_state.ko`: Parsed-only examples for struct/state declarations.
-- `10_meta_header.ko`: Compiler-derived ZK capability metadata and build-selected cycle ceiling.
+- `10_meta_header.ko`: C10 execution metadata and an optional ZK trace bound.
 - `11_detail_and_transfer.ko`: Pointer-ABI typed calls for metadata write and asset transfer.
 - `12_nft_flow.ko`: Create an NFT and transfer it to another account.
 - `13_register_and_mint.ko`: Register a new asset and mint to an account.

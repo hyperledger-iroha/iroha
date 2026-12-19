@@ -237,7 +237,7 @@ pub(crate) fn staking_fixture_policy(
 
 /// Explicit fixed fixture author input, serialized before genesis authentication.
 /// Runtime State never reads node-local staking configuration as policy authority.
-fn authored_staking_fixture_parameter() -> Parameter {
+pub(crate) fn authored_staking_fixture_parameter() -> Parameter {
     Parameter::Custom(
         staking_fixture_policy(
             iroha_data_model::asset::AssetDefinitionId::derive_from_components(

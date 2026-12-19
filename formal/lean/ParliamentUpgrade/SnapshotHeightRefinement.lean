@@ -144,6 +144,17 @@ theorem world_bounds {A : Type} {cut network heights structural} {w : WorldCheck
   · simpa only [sourcePositionsAdmitted, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
       using pass.1.1.2
 
+/-- A production row has a G3 owner. While pending, it also requires the
+selected service and its handlers on the very cut being restored. -/
+theorem world_production_support {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts key a}
+    (pass : validateWorldCut cut network heights structural w attempts = true)
+    (mem : (key, a) ∈ attempts) (prod : w.production a = true) :
+    w.supportedKind a = true ∧ (w.terminal a = true ∨ w.productionSupport = true) := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  have checked := List.all_eq_true.mp pass.1.1.1.1.1.1.1.1.2 (key, a) mem
+  simpa [prod] using checked
+
 /-- Successful restoration checks the obligations of the installed family, the SCCP
 proposal join and enactment receipts against exactly the attempts admitted at this cut.
 Their native predicates are observations outside the height projection. -/

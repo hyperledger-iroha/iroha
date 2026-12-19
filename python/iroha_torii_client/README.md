@@ -303,9 +303,9 @@ relay = operator_client.get_kaigi_relay(relays.items[0].relay_id) if relays.item
 health = operator_client.get_kaigi_relays_health()
 ```
 
-The preflight DTO parses exactly the fields Torii serves, rejects any other
-field, exposes both current IVM cycle limits and validates every fee account
-field as an exact canonical I105 account id. Alias-shaped `name@domain` values
+The preflight DTO parses exactly the fields Torii serves, including the IVM
+ZK trace ceiling. All integer fields must fit the unsigned 64-bit wire range.
+Every fee account must be an exact canonical I105 account id. Alias-shaped `name@domain` values
 are rejected instead of interpreted as account identity.
 
 `preflight.sumeragi` carries only `block_cadence_ms`, the signed-genesis target
@@ -520,6 +520,23 @@ derived instruction (for enrollment, `registration.nrt`). Runtime upgrades use
 their own signed creator. Keep voter secrets local and submit a wallet-produced
 ballot only with `AnonymousBallotClientV1`. The choice and tally are public.
 Signerless submission does not conceal the network origin.
+
+`AnonymousBallotWalletV1(absolute_private_seat_directory, network=network_id)`
+requires the matching `iroha-native` wheel. Give `start_registration` the
+authenticated `account`, `body` Norito frame and lowercase `assignment` hex.
+Its job's `finish()` returns `instruction` and `expected_frame` for the
+`credentials` draft. The native wallet keeps the credential in that directory.
+For voting, call `disclosure(seal=authenticated_seal, board=whole_board)` and
+display the entire text. After explicit voter approval, pass the same frames,
+`choice` (`aye`, `nay` or `abstain`) and the unchanged `acknowledgement` to
+`start_ballot`. Only the returned job's published envelope goes to
+`submit_anonymous_ballot`. Neither wallet operation initiates HTTP.
+
+Call `finish()` once off the UI thread. It releases the GIL while waiting.
+`cancel()` returns true when publication is suppressed. Call `finish()` to wait
+for cleanup and receive the cancellation error. An in-flight proof may finish
+and a durable choice can remain locked. The candidate grants no production
+authority or network-origin protection.
 
 The account-authenticated Parliament surface is available through strict V1
 methods for readiness, attempt drafting and reading, and lifecycle transition

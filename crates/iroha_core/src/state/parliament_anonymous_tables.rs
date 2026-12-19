@@ -12,11 +12,12 @@
 //!   scopes of its boards. Listing reads it, so a block reads at most `K` attempts whatever
 //!   the tables keep of terminal ones (design §9). [`store_attempt`] and [`store_board`]
 //!   keep it, and restore requires an exact index within the V1 admission ceiling;
-//! - `world.parliament_anonymous_runtime_enactments`: the committed G3 receipt of each runtime
+//! - `world.parliament_anonymous_runtime_enactments`: the committed G3 receipt of each
 //!   attempt the selected result owner executed, keyed by the attempt. The owner writes it in
 //!   the effect's own transaction, so the certified World state root binds the receipt
 //!   together with the effect (N14). Restore requires exactly one receipt per executed
-//!   attempt, equal to the outcome, stage, anchor and State digest that attempt records.
+//!   attempt, equal to the outcome, stage, anchor and State digest that attempt records,
+//!   and requires each block's receipts to fit the original G3 result custody.
 //!
 //! Until a change set activates the addition the tables stay empty and out of snapshots. A
 //! restored cut is accepted only if every attempt is one the reducer produces, each retry
@@ -365,6 +366,7 @@ pub(crate) fn validate_cut(
         ));
     }
     let mut accepted = BTreeSet::new();
+    let mut pending_production = false;
     for (id, attempt) in attempts.iter() {
         if attempt.attempt().id != *id {
             return Err(Invalid(format!(
@@ -374,6 +376,16 @@ pub(crate) fn validate_cut(
         attempt
             .validate_restored_height_v1(height)
             .map_err(|error| Invalid(format!("anonymous Parliament attempt {id:?}: {error}")))?;
+        if attempt.purpose().is_production() {
+            if !crate::governance::parliament_anonymous::supports_production_effect(
+                attempt.proposal(),
+            ) {
+                return Err(Invalid(format!(
+                    "production Parliament attempt {id:?} has no G3 effect owner"
+                )));
+            }
+            pending_production |= !attempt.is_terminal();
+        }
         accepted.extend(
             attempt
                 .generations()
@@ -381,6 +393,14 @@ pub(crate) fn validate_cut(
                 .flat_map(|generation| generation.elections())
                 .flat_map(|election| election.accepted().iter().copied()),
         );
+    }
+    // Restore the same obligation that admission and activation enforce. A terminal
+    // attempt keeps its receipt but no longer needs an unrestricted handler.
+    if pending_production {
+        crate::runtime::catalog::parliament_runtime_enactment::require_production_support(
+            cut.runtime_selection(),
+        )
+        .map_err(Invalid)?;
     }
     // The due index is exactly the one the attempts and boards give.
     // SPEC: §13.4 HC808 — restore refuses a due index its tables do not give.
@@ -499,6 +519,48 @@ pub(crate) fn validate_cut(
     Ok(())
 }
 
+/// Replay each restored block's receipt checks against the original rows. World keys
+/// by attempt, so order references by height and pass position in one fixed allocation.
+/// The original restore pool owns that allocation until this cut's scan ends.
+pub(super) fn validate_runtime_enactment_blocks(
+    cut: &impl WorldReadOnly,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<(), AnonymousTablesRestoreError> {
+    use iroha_allocation::{AllocatorRefusal, ChargedBuffer, ChargedBufferError};
+    use iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentResultsV1;
+
+    let enactments = cut.parliament_anonymous_runtime_enactments();
+    if enactments.is_empty() {
+        return Ok(());
+    }
+    let mut ordered = ChargedBuffer::new(enactments.len(), budget).map_err(|error| {
+        AnonymousTablesRestoreError::Authority(match error {
+            ChargedBufferError::Admission(original) => original.into(),
+            physical @ ChargedBufferError::Allocator { .. } => AllocatorRefusal::try_from(physical)
+                .expect("matched physical receipt ordering refusal")
+                .into(),
+        })
+    })?;
+    for (_, receipt) in enactments.iter() {
+        ordered.push_reserved(receipt);
+    }
+    ordered
+        .as_mut_slice()
+        .sort_unstable_by_key(|r| (r.anchor.height, r.anchor.position));
+    for block in ordered
+        .as_slice()
+        .chunk_by(|a, b| a.anchor.height == b.anchor.height)
+    {
+        RuntimeEnactmentResultsV1::validate_ordered(block).map_err(|error| {
+            AnonymousTablesRestoreError::Invalid(format!(
+                "runtime enactments at height {}: {error}",
+                block[0].anchor.height
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Check the committed G3 receipts of `cut` against the attempts it keeps: every receipt
 /// belongs to a stored attempt whose recorded execution it describes exactly (anchor at or
 /// below the restored `height`, outcome, stage and the digest of the attempt State), and every
@@ -513,7 +575,6 @@ fn validate_runtime_enactments(
     height: u64,
 ) -> Result<(), AnonymousTablesRestoreError> {
     use AnonymousTablesRestoreError::Invalid;
-
     let attempts = cut.parliament_anonymous_attempts();
     let enactments = cut.parliament_anonymous_runtime_enactments();
     for (id, receipt) in enactments.iter() {

@@ -402,11 +402,12 @@ Encoders never trust a declared length and never retain a second copy of the
 encoded payload. How a length-delimited field obtains its length depends on the
 destination:
 
-- A byte buffer (`to_bytes`, `encode_canonical`, bare payload buffers) reserves
-  the prefix, serializes the child once and writes the length of the bytes that
-  child produced. A compact prefix reserves one byte; a child of 128 bytes or
-  more moves up once to admit its wider varint. The length cannot disagree with
-  the payload, and nesting depth does not multiply the work.
+- Growable byte buffers and fixed scratch use the same rule for a child
+  without a recorded length. Reserve eight bytes for a fixed prefix or one
+  for a compact prefix, serialize the child once, then fill in the number
+  of bytes written. A compact length of 128 or more requires one shift of
+  the child body. If the wider prefix cannot fit in scratch, the entire
+  staged field is discarded, even if the serializer ignores the error.
   For a fixed outer prefix, `encode_canonical_with_prefix` reserves room for
   that prefix and the Norito header before serializing. Kura's signed block
   version byte uses this path. `core::to_bytes_in_with_prefix` uses the active
@@ -876,10 +877,12 @@ An enum with no hook may retain its returned actual value privately through
 complete frame verification. Complete graph funding and prepared enum workspace
 integration remain explicit caller obligations.
 The shared positional and Option prefix kernels bound and borrow each declared
-payload without charging its byte length as an allocation. For Compact and Fixed
-`[u8; N]` payloads, one pass checks canonical prefixes and copies bytes into fixed
-stack storage without a heap charge. Generic fixed arrays always use their
-encoder's element-framed layout; explicit raw fields and nominal raw-byte types
+payload without charging its byte length as an allocation. Slice and archived
+decoders select the same byte-array decoder only for the exact type `[u8; N]`.
+Compact and Fixed check canonical element prefixes and copy the bytes into
+stack storage in one pass. Dense reads exactly `N` raw bytes. Each path records
+just the consumed prefix and needs no heap allocation. Other arrays use their
+encoder's element framing. Explicit raw fields and nominal raw-byte types
 retain their fixed-width decoders. Input length never selects an array layout.
 Manual record walks use `framed_byte_array_field` for direct byte-array fields,
 and prepared destinations honor the decoder selected by that field constructor.
@@ -1970,11 +1973,16 @@ Equal payloads retain every element and its multiplicity.
 The encoder admits the sorted-reference array through the original cumulative
 codec context before allocation. Uniquely ordered heaps and dense byte heaps
 use only that array, since equal bytes always have identical payloads.
-Other tied groups additionally admit an exact three-usize metadata entry for every
-tied element and one packed arena containing their measured payloads. Checked
-writes cannot exceed the measured key lengths. The comparator only borrows
-those admitted bytes; it neither serializes elements nor allocates sorting
-scratch. The sequence emits the same key bytes that established tie order.
+For other heaps, the encoder identifies contiguous equal-priority groups
+before calling any element serializer. Each tied element uses three `usize`
+values for the group's first position and the start and end of its payload
+in one packed byte arena. The encoder admits the metadata and arena separately.
+It appends each payload under its measured bound and checks the arena's
+actual length against the end of that range before accepting the key. All keys
+must be complete before the sequence count is written. The encoder sorts each
+group's ranges by their borrowed bytes and emits those bytes in the group's
+original positions. Framed `u8` ties keep the same storage and skip the sort because
+their payloads are identical. Singletons need no metadata or arena space.
 
 Every real reference, metadata, key-arena and nested element allocation joins
 the original context, including each separate framing pass. Releasing local

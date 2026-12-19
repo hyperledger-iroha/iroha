@@ -15,7 +15,7 @@ def regCodec : Codec :=
    fun _ => none, fun _ => some 1, some (10, 10, 10)⟩
 def regState : TriggerRegistration.State :=
   { consentContext := ⟨selection0, selection0, [], 5, fun _ => some [], 0⟩, createdMs := 100, depth := 0,
-    metadataBound := none, cadence := 1, fuel := 1000, cycleBound := 1000,
+    metadataBound := none, cadence := 1, cycleBound := 1000,
     output := ⟨10, 1, 10, 1, 100, 1000, 2000⟩, ironwoodGroups := [], codec := regCodec,
     proposals := [], instances := fun _ => none, domain := fun _ => none, definition := fun _ => none,
     nft := fun _ => none, rwa := fun _ => none, ids := fun _ => none, rows := fun _ => {},

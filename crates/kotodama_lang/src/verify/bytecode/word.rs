@@ -9,8 +9,8 @@ use ivm_abi::{pointer_abi::PointerType, state_value::StateValueSchemaV1};
 use kotodama_verify::term::{FormulaId, Poly};
 use std::{collections::BTreeMap, rc::Rc};
 
-/// Number of registers of the widest engine.
-pub(super) const REGISTERS: usize = 256;
+/// Architectural register count shared with the C10 decoder.
+pub(super) const REGISTERS: usize = ivm_abi::instruction::wide::REGISTER_COUNT;
 /// Bytes of one machine word.
 pub(super) const WORD: i64 = 8;
 

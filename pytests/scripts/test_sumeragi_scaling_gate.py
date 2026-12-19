@@ -601,6 +601,26 @@ def test_consensus_snapshots_use_the_generated_operator_and_each_original_endpoi
     assert reads == [(tmp_path / f"client{i}.toml", name) for name in ("lanes", "status") for i in range(4)]
 
 
+def test_gate_listens_only_on_probed_loopback_ports_with_original_handshake(tmp_path):
+    net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
+    net.net_dir.mkdir()
+    for index in range(net.validators):
+        net.config(index).write_text(
+            f'[network]\naddress = "{gate.soak.addr_literal("0.0.0.0", 18000 + index)}"\n'
+            '[network.soranet_handshake.pow]\ndifficulty = 7\n'
+            f'[torii]\naddress = "{gate.soak.addr_literal("0.0.0.0", 17000 + index)}"\n'
+        )
+    net.patch_configs(None, 4096)
+    for index in range(net.validators):
+        config = net.config(index).read_text()
+        for section, port in (("network", 18000), ("torii", 17000)):
+            assert gate.soak.toml_string_value(config, section, "address") == gate.soak.addr_literal(
+                "127.0.0.1", port + index
+            )
+        assert '[network.soranet_handshake.pow]\ndifficulty = 7' in config
+        assert "local_budget_bytes = 4096" in config
+
+
 def test_failed_operator_read_never_echoes_signing_inputs(tmp_path, monkeypatch):
     net = gate.GateNetwork(tmp_path, {"iroha": Path("iroha")}, 4, 1, 17000, 18000)
     failure = gate.subprocess.CompletedProcess([], 1, "input-marker", "credential-marker")

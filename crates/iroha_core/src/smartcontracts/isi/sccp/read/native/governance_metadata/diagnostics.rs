@@ -256,6 +256,48 @@ fn active_sccp<'a>(
     Ok(Some(attempt))
 }
 
+/// Count the electorate a new anonymous attempt would freeze, under its committed
+/// lifecycle policy. This observation says nothing about standing-panel eligibility.
+pub(super) fn initial_electorate(
+    world: &(impl WorldReadOnly + ?Sized),
+    control: SccpNativeReadControl<'_>,
+) -> Result<Option<u64>> {
+    use iroha_data_model::parameter::ParliamentLifecycleParametersV1 as Lifecycle;
+
+    deadline_check(control)?;
+    let citizens = world.citizens();
+    if citizens.len() > iroha_data_model::governance::types::MAX_PARLIAMENT_CITIZENS_V1 as usize {
+        return Ok(None);
+    }
+    let policy = world
+        .parameters()
+        .custom()
+        .get(Lifecycle::parameter_id())
+        .map(|parameter| {
+            crate::runtime::change_set::anonymous::policy::<Lifecycle>(
+                parameter,
+                Lifecycle::MAX_PAYLOAD_BYTES,
+            )
+        })
+        .transpose()
+        .map_err(|_| SccpNativeReadError::Unavailable("Parliament lifecycle policy"))?
+        .unwrap_or_default();
+    policy
+        .validate()
+        .map_err(|_| SccpNativeReadError::Invalid("Parliament lifecycle policy"))?;
+    let mut count = 0;
+    for (_, record) in citizens.iter() {
+        deadline_check(control)?;
+        if crate::state::parliament_anonymous_tables::meets_citizenship_bond(
+            record,
+            &policy.sortition.minimum_citizenship_bond,
+        ) {
+            count += 1;
+        }
+    }
+    Ok(Some(count))
+}
+
 /// Read original governance diagnostics under the caller's complete retained allocation.
 /// # Errors
 /// Preserves allocation, cancellation, deadline and malformed original beacon refusal.
@@ -344,21 +386,13 @@ pub fn readiness(
                 )
                 .is_ok()
         });
-    let citizens = world.citizens();
-    let eligible_citizens = if citizens.len()
-        <= iroha_data_model::governance::types::MAX_PARLIAMENT_CITIZENS_V1 as usize
-    {
-        let mut count = 0_u64;
-        for (_, record) in citizens.iter() {
-            deadline_check(control)?;
-            if crate::state::parliament_anonymous_tables::meets_citizenship_bond(
-                record,
-                &gov.citizenship_bond_amount,
-            ) {
-                count += 1;
-            }
-        }
-        Some(count)
+    let parliament_binding_ballot_available =
+        crate::smartcontracts::isi::sccp::parliament_iface::parliament_binding_ballot_available(
+            world,
+        )
+        .map_err(|_| SccpNativeReadError::Unavailable("Parliament ballot authority"))?;
+    let eligible_citizens = if parliament_binding_ballot_available {
+        initial_electorate(world, control)?
     } else {
         None
     };
@@ -381,7 +415,7 @@ pub fn readiness(
     deadline_check(control)?;
     Ok(SccpNativeDataV1 { data: SccpGovernanceReadinessV1 {
         committed_height, eligible_citizens, body_sizes, active_beacon_session, beacon_matches_current_roster,
-        parliament_binding_ballot_available: crate::smartcontracts::isi::sccp::parliament_iface::parliament_binding_ballot_available(world).map_err(|_| SccpNativeReadError::Unavailable("Parliament ballot authority"))?,
+        parliament_binding_ballot_available,
         reconciliation_available: crate::smartcontracts::isi::sccp::governance::sccp_reconciliation_available(world).map_err(|_| SccpNativeReadError::Unavailable("SCCP reconciliation authority"))?,
         attempt_latency_ms: crate::smartcontracts::isi::sccp::parliament_iface::parliament_sccp_attempt_latency_ms(world, committed_height.checked_add(1).ok_or(SccpNativeReadError::Unavailable("next governance height"))?).map_err(|_| SccpNativeReadError::Unavailable("Parliament service contract"))?, active_attempts,
     }, _charge: charge })

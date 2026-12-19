@@ -285,3 +285,92 @@ fn bounded_selection_releases_the_mutation_fence_between_candidate_chunks() {
     assert!(queue.contains_entrypoint_hash(late_hash));
     assert_eq!(queue.active_len(), window + 1);
 }
+
+#[test]
+fn lane_page_cannot_adopt_same_hash_readmitted_between_fence_chunks() {
+    let state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (_clock, time) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(
+        Config {
+            capacity: 1024.try_into().unwrap(),
+            ..config_factory()
+        },
+        &time,
+    );
+    for _ in 0..SELECTION_FENCE_CHUNK {
+        queue
+            .push(accepted_tx_by_someone(&time), state.view())
+            .unwrap();
+    }
+    let last = accepted_tx_by_someone(&time);
+    let hash = last.hash_as_entrypoint();
+    queue.push(last.clone(), state.view()).unwrap();
+    let limit = NonZeroUsize::new(SELECTION_FENCE_CHUNK + 1).unwrap();
+    let (released, handoff) = mpsc::sync_channel(1);
+    let (resume, blocked) = mpsc::sync_channel(1);
+    *queue.selection_fence_handoff.lock() = Some((released, blocked));
+    let (selection, continuation) = std::thread::scope(|scope| {
+        let page = scope.spawn(|| {
+            queue.bounded_lane_inputs(&state.view(), limit, PendingLaneCursor::default())
+        });
+        handoff.recv_timeout(Duration::from_secs(60)).unwrap();
+        queue.clear_all();
+        queue.push(last, state.view()).unwrap();
+        resume.send(()).unwrap();
+        page.join().unwrap().unwrap()
+    });
+    assert!(continuation.is_none());
+    assert_eq!(selection.len(), SELECTION_FENCE_CHUNK);
+    assert!(
+        selection
+            .iter()
+            .all(|tx| tx.as_accepted().hash_as_entrypoint() != hash)
+    );
+    let (fresh, _) = queue
+        .bounded_lane_inputs(&state.view(), limit, PendingLaneCursor::default())
+        .unwrap();
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].as_accepted().hash_as_entrypoint(), hash);
+}
+
+#[test]
+fn gossip_dispatch_checks_expiry_while_the_original_admission_is_still_charged() {
+    let state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (clock, time) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(
+        Config {
+            transaction_time_to_live: Duration::from_secs(1),
+            expired_cull_interval: Duration::from_secs(10),
+            ..config_factory()
+        },
+        &time,
+    );
+    let generation = state.state_view_generation();
+    queue
+        .push(accepted_tx_by_someone(&time), state.view())
+        .unwrap();
+    let sample = queue.gossip_batch_with_state(1, &state);
+    let first = (sample[0].hash, sample[0].incarnation);
+    clock.advance(Duration::from_millis(500));
+    queue
+        .push(accepted_tx_by_someone(&time), state.view())
+        .unwrap();
+    let sample = queue.gossip_batch_with_state(1, &state);
+    let second = (sample[0].hash, sample[0].incarnation);
+    let charged = queue.retained_bytes();
+    assert!(charged > 0);
+    assert!(queue.gossip_dispatch_current(&state, generation, &[first, second]));
+    clock.advance(Duration::from_millis(501));
+    assert!(!queue.gossip_dispatch_current(&state, generation, &[second, first]));
+    assert!(queue.gossip_dispatch_current(&state, generation, &[second]));
+    assert_eq!(queue.queued_len(), 2);
+    assert_eq!(queue.retained_bytes(), charged);
+}

@@ -52,14 +52,23 @@ pub(super) const PUBLIC_COSET_POWERS_ALLOWANCE_V1: usize = MAX_PUBLIC_COSET_POWE
     * core::mem::size_of::<F>()
     + core::mem::size_of::<MainTraceCosetEvaluatorV1>();
 
-/// Verifier-public generator powers; no witness or transcript material is stored.
-struct PublicCosetPowersV1 {
+/// Powers of a public shift only. Joined commitments, private quotient
+/// replay and fixed replay are disjoint phases sharing one table allowance.
+pub(super) struct PublicCosetPowersV1 {
     values: Vec<F>,
 }
 
 impl PublicCosetPowersV1 {
     fn new_v1(count: usize) -> Result<Self, AggregateStarkErrorV1> {
-        if count == 0 || count > MAX_PUBLIC_COSET_POWERS_V1 {
+        Self::shifted_v1(count, F(GOLDILOCKS_GENERATOR_V1))
+    }
+
+    pub(super) fn shifted_v1(count: usize, shift: F) -> Result<Self, AggregateStarkErrorV1> {
+        if count == 0
+            || count > MAX_PUBLIC_COSET_POWERS_V1
+            || shift == F::ZERO
+            || F::canonical(shift.0).is_none()
+        {
             return Err(AggregateStarkErrorV1::InvalidLayout);
         }
         let mut values = Vec::new();
@@ -69,13 +78,33 @@ impl PublicCosetPowersV1 {
         if values.capacity() != count {
             return Err(AggregateStarkErrorV1::AllocationFailure);
         }
-        let shift = F(GOLDILOCKS_GENERATOR_V1);
-        let mut power = F::ONE;
-        for _ in 0..count {
-            values.push(power);
-            power = power.mul(shift);
+        values.resize(count, F::ZERO);
+        const TILE: usize = 1 << 14;
+        let fill = |first: usize, tile: &mut [F]| {
+            let mut power = shift.pow(first as u128);
+            for value in tile {
+                *value = power;
+                power = power.mul(shift);
+            }
+        };
+        if count >= 4 * TILE && rayon::current_num_threads() > 1 {
+            values
+                .par_chunks_mut(TILE)
+                .enumerate()
+                .for_each(|(index, tile)| fill(index * TILE, tile));
+        } else {
+            fill(0, &mut values);
         }
         Ok(Self { values })
+    }
+
+    /// Only the constructor can write the table. The linear term identifies
+    /// its base whenever the shift matters.
+    pub(super) fn for_stripe_v1(&self, count: usize, shift: F) -> Result<&[F], ZkX509StarkErrorV1> {
+        if self.values.len() != count || self.values.get(1).is_some_and(|&base| base != shift) {
+            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        }
+        Ok(&self.values)
     }
 }
 

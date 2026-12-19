@@ -10,20 +10,20 @@ import {
 
 const ARTIFACT = Uint8Array.from([
   0x49, 0x56, 0x4d, 0x00,
-  0x01, 0x01, 0x01, 0x00,
+  0x01, 0x01, 0x00,
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
   0x01,
   ...Array(32).fill(0),
 ]);
 
 test("computeIvmArtifactHashes matches ledger full-artifact fixtures", () => {
-  assert.equal(IVM_PROGRAM_HEADER_LENGTH, 49);
+  assert.equal(IVM_PROGRAM_HEADER_LENGTH, 48);
   assert.equal(IVM_ARTIFACT_MAX_BYTES, 4 * 1024 * 1024);
   assert.deepEqual(computeIvmArtifactHashes(ARTIFACT), {
     codeHashHex:
-      "b5d6d7f7abf5989ca07b4fbee75560ab7a3dbceaafd442da66a6918e3cb147d1",
+      "c4e564549e66aca489b97bf2c05849c68eed9c12d3b8cd763c75698aeab98201",
     artifactSha256Hex:
-      "b004dd0c3eddd8e1c729e18ce88a2c6ab225fc21f3be1ccf55bac71d403826e6",
+      "baf17f37309e50949c39b2b4b841dd20b5be7c3d13333411e3e7b2924ffece49",
   });
 });
 
@@ -47,12 +47,12 @@ test("computeIvmArtifactHashes rejects ambiguous or malformed binary inputs", ()
     /Uint8Array, ArrayBuffer, or ArrayBuffer view/,
   );
   assert.throws(
-    () => computeIvmArtifactHashes(ARTIFACT.subarray(0, 17)),
-    /at least the 49-byte program header/,
+    () => computeIvmArtifactHashes(ARTIFACT.subarray(0, 16)),
+    /at least the 48-byte program header/,
   );
   assert.throws(
-    () => computeIvmArtifactHashes(ARTIFACT.subarray(0, 48)),
-    /at least the 49-byte program header/,
+    () => computeIvmArtifactHashes(ARTIFACT.subarray(0, 47)),
+    /at least the 48-byte program header/,
   );
   const badMagic = ARTIFACT.slice();
   badMagic[0] ^= 0xff;

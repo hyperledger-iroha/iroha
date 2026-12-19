@@ -62,9 +62,9 @@
 //! on a live network: binding production use stays disabled until the owner records the
 //! proof profile's qualification.
 //!
-//! TODO(design §12.3, slice 5): production enactment (G3) of a certified production attempt,
-//! which executes the stored proposal against its expected head. This release certifies no
-//! production attempt.
+//! G3 has effect owners for runtime upgrades and SCCP. The network-bootstrap authority
+//! covers runtime upgrades only. Other proposal kinds can finish candidate testing at
+//! certification, but cannot reserve production capacity without a G3 owner.
 
 use std::collections::BTreeMap;
 
@@ -128,6 +128,15 @@ pub use self::{
     },
     schedule::{AnonymousDueItemV1, AnonymousLifecycleItemV1},
 };
+
+/// Kinds for which G3 can publish a terminal receipt. Admission, restore and the
+/// block-start pass share this list. Each still checks the attempt's own authority.
+pub(crate) fn supports_production_effect(kind: &ProposalKind) -> bool {
+    matches!(
+        kind,
+        ProposalKind::RuntimeUpgrade(_) | ProposalKind::SccpRouteGovernance(_)
+    )
+}
 
 /// Why an anonymous attempt refuses a transition, or a restored State is not one this
 /// reducer could have produced.

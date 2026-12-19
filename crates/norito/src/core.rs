@@ -14,7 +14,7 @@ pub use norito_derive::{DeserializePayload, NoritoDeserialize, NoritoSerialize};
 use sha2::{Digest, Sha256};
 use std::{
     alloc::Layout,
-    any::TypeId,
+    any::Any,
     borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, LinkedList, VecDeque},
@@ -1857,28 +1857,19 @@ pub fn payload_slice<T: ?Sized>(archived: &Archived<T>) -> Result<&[u8], Error> 
 pub fn payload_range<T: ?Sized>(archived: &Archived<T>, len: usize) -> Result<&[u8], Error> {
     DECODE.with(|tls| tls.payload_range(archived, len))
 }
-/// Allocate a raw buffer for `layout` without invoking the process-wide OOM handler.
-///
-/// Returns a pair of `(ptr, needs_dealloc)` where `needs_dealloc` indicates whether
-/// the pointer must be passed to `dealloc` when it is no longer needed.
-#[inline]
-unsafe fn alloc_checked(layout: Layout) -> Result<(*mut u8, bool), Error> {
-    reserve_decode_allocation(layout.size())?;
-    if layout.size() == 0 {
-        let align = layout.align();
-        // For ZSTs, return an arbitrary non-null pointer that satisfies the
-        // required alignment so downstream casts remain well-formed.
-        let ptr = align as *mut u8;
-        debug_assert_eq!((ptr as usize) & (align - 1), 0);
-        return Ok((ptr, false));
-    }
-    let ptr = unsafe { std::alloc::alloc(layout) };
-    if ptr.is_null() {
+/// Allocate an empty vector after the caller has admitted its storage.
+/// An exact owner covers no spare capacity. Zero-sized elements need no storage
+/// and their vector always reports `usize::MAX` capacity.
+fn try_exact_vec<T>(capacity: usize) -> Result<Vec<T>, Error> {
+    let mut values = Vec::new();
+    if values.try_reserve_exact(capacity).is_err()
+        || (size_of::<T>() != 0 && values.capacity() != capacity)
+    {
         return Err(Error::AllocationFailed {
-            bytes: limit_to_u64(layout.size()),
+            bytes: limit_to_u64(capacity.saturating_mul(size_of::<T>())),
         });
     }
-    Ok((ptr, true))
+    Ok(values)
 }
 pub(crate) fn reserve_decode_sequence_storage<T>(capacity: usize) -> Result<usize, Error> {
     let bytes = capacity
@@ -3227,6 +3218,16 @@ where
     decode_framed_sequence(bytes, byte_elements)
 }
 
+type ArrayDecoder<T, const N: usize> = fn(&[u8]) -> Result<([T; N], usize), Error>;
+
+/// Select the byte decoder only when its return type is exactly `[T; N]`.
+/// Downcasting the function pointer lets it return the array directly, with
+/// no cast or extra copy of the decoded elements.
+fn byte_array_decoder<T: 'static, const N: usize>() -> Option<ArrayDecoder<T, N>> {
+    let decode: ArrayDecoder<u8, N> = decode_element_framed_byte_array;
+    (&decode as &dyn Any).downcast_ref().copied()
+}
+
 /// Decode an element-framed `[u8; N]` value: canonical framing in one pass, otherwise the
 /// original per-element loop, which owns every rejection.
 fn decode_element_framed_byte_array<const N: usize>(
@@ -3235,9 +3236,7 @@ fn decode_element_framed_byte_array<const N: usize>(
     let flags = effective_layout_flags();
     if is_dense_layout_code(flags) {
         // A dense `[u8; N]` is exactly its raw bytes.
-        let raw = bytes.get(..N).ok_or_else(|| Error::LengthMismatch)?;
-        let mut out = [0_u8; N];
-        out.copy_from_slice(raw);
+        let out = *bytes.first_chunk::<N>().ok_or(Error::LengthMismatch)?;
         record_slice_access(bytes, N);
         return Ok((out, N));
     }
@@ -3247,32 +3246,22 @@ fn decode_element_framed_byte_array<const N: usize>(
     decode_element_framed_byte_array_by_element::<N>(bytes)
 }
 
-/// Original per-element `[u8; N]` decoder, used for every non-canonical input.
+/// Check each element in wire order when the canonical byte-array probe fails.
 fn decode_element_framed_byte_array_by_element<const N: usize>(
     bytes: &[u8],
 ) -> Result<([u8; N], usize), Error> {
-    let mut tmp = [0u8; N];
-    let mut offset = 0usize;
-    for slot in &mut tmp {
-        let remaining = bytes.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
-        // Each byte is copied directly into the final stack array.
-        // Its borrowed element prefix checks length without a heap charge.
-        let (elem_len, elem_hdr) = inspect_len_from_slice(remaining)?;
-        offset = offset
-            .checked_add(elem_hdr)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        if elem_len != 1 {
+    let mut out = [0; N];
+    let mut offset = 0;
+    for slot in &mut out {
+        let (field, end) = take_length_prefixed_field(bytes, offset)?;
+        let &[byte] = field else {
             return Err(Error::LengthMismatch);
-        }
-        let byte_pos = offset;
-        offset = offset
-            .checked_add(elem_len)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        let byte = *bytes.get(byte_pos).ok_or_else(|| Error::LengthMismatch)?;
+        };
         *slot = byte;
+        offset = end;
     }
     record_slice_access(bytes, offset);
-    Ok((tmp, offset))
+    Ok((out, offset))
 }
 
 /// Decode a vector from the front of a slice. Only `Vec<u8>` uses raw bytes
@@ -3318,19 +3307,8 @@ impl<'a> DecodeFromSlice<'a> for &'a [u8] {
 }
 impl<'a, T: DecodeFromSlice<'a> + 'static, const N: usize> DecodeFromSlice<'a> for [T; N] {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        if TypeId::of::<T>() == TypeId::of::<u8>() {
-            // Generic byte arrays use the same element-framed layout as their encoder.
-            // Raw fixed-width fields use the explicit byte-array field helpers.
-            let (tmp, offset) = decode_element_framed_byte_array::<N>(bytes)?;
-            let mut arr = core::mem::MaybeUninit::<[T; N]>::uninit();
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    tmp.as_ptr() as *const T,
-                    arr.as_mut_ptr() as *mut T,
-                    N,
-                );
-                return Ok((arr.assume_init(), offset));
-            }
+        if let Some(decode) = byte_array_decoder::<T, N>() {
+            return decode(bytes);
         }
         let mut offset = 0usize;
         let out = try_decode_array(|| {
@@ -3498,13 +3476,8 @@ where
 /// Collect borrowed entries for canonical sorting, accounting for the exact
 /// reference storage before allocating it.
 fn collect_for_sort<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>, Error> {
-    let bytes = reserve_decode_sequence_storage::<T>(items.len())?;
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(items.len())
-        .map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(bytes),
-        })?;
+    reserve_decode_sequence_storage::<T>(items.len())?;
+    let mut values = try_exact_vec(items.len())?;
     values.extend(items);
     Ok(values)
 }
@@ -5293,7 +5266,18 @@ impl_text_payload!(String);
 impl_text_payload!(Box<str>);
 impl_text_payload!(Cow<'_, str>);
 
-include!("core/owned_string_allocation.rs");
+/// The length reader already charged the validated UTF-8 bytes. Exact capacity
+/// also lets a boxed string take over the allocation without shrinking it.
+fn try_copy_string_for_decode(value: &str) -> Result<String, Error> {
+    let mut owned = String::new();
+    if owned.try_reserve_exact(value.len()).is_err() || owned.capacity() != value.len() {
+        return Err(Error::AllocationFailed {
+            bytes: limit_to_u64(value.len()),
+        });
+    }
+    owned.push_str(value);
+    Ok(owned)
+}
 
 impl<'a> DeserializePayload<'a> for String {
     fn deserialize(archived: &'a Archived<String>) -> Self {
@@ -5574,22 +5558,12 @@ impl<'a, T: DeserializePayload<'a> + SerializePayload + 'static, const N: usize>
         }
     }
     fn try_deserialize(archived: &'a Archived<[T; N]>) -> Result<Self, Error> {
-        if TypeId::of::<T>() == TypeId::of::<u8>() {
-            let slice = payload_slice(archived)?;
-            let (value_u8, used) = <[u8; N] as DecodeFromSlice>::decode_from_slice(slice)?;
-            record_payload_access(slice.as_ptr(), used);
-            let mut arr = core::mem::MaybeUninit::<[T; N]>::uninit();
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    value_u8.as_ptr() as *const T,
-                    arr.as_mut_ptr() as *mut T,
-                    N,
-                );
-                return Ok(arr.assume_init());
-            }
+        let bytes = payload_slice(archived)?;
+        if let Some(decode) = byte_array_decoder::<T, N>() {
+            // The byte decoder records the consumed prefix in the active payload.
+            return decode(bytes).map(|(array, _)| array);
         }
         let mut offset = 0usize;
-        let bytes = payload_slice(archived)?;
         let out = try_decode_array(|| {
             let (field, end) = take_length_prefixed_field(bytes, offset)?;
             let elem_len = field.len();
@@ -6909,17 +6883,6 @@ fn decode_zstd_exact(compressed: &[u8], payload_len: usize) -> Result<Vec<u8>, E
     }
     Ok(payload)
 }
-/// Allocate an exact buffer for a payload already charged to the decode budget.
-fn payload_buffer(len: usize) -> Result<Vec<u8>, Error> {
-    let mut payload = Vec::new();
-    payload
-        .try_reserve_exact(len)
-        .map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(len),
-        })?;
-    Ok(payload)
-}
-
 /// Only the process ceiling can signal a local refusal. An explicit bound replaces it.
 pub(crate) enum ArchiveLimit {
     Configured,
@@ -7025,7 +6988,7 @@ pub fn from_compressed_bytes<T: for<'de> NoritoDeserialize<'de>>(
             let padding = payload_padding_for::<T>(header.layout_code());
             let bytes = header.exact_payload(bytes, padding, ArchiveLimit::Configured)?;
             reserve_decode_allocation(bytes.len())?;
-            let mut owned = payload_buffer(bytes.len())?;
+            let mut owned = try_exact_vec(bytes.len())?;
             owned.extend_from_slice(bytes);
             owned
         }

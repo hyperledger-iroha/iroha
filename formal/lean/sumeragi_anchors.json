@@ -966,7 +966,7 @@
     "crates/iroha_core/src/kura/durable_block_and_atomic_sidecar_io.rs::fn store_block_durable(": "3d48a4695a1868be34268c92baf5a699b72ad815c698b51b13583f778847f21f",
     "crates/iroha_core/src/kura/file_error_support.rs::fn sync_dir(": "e8757d0003b8ab388758c2ff1a2b5814b21f653e583735bbbea03852308ab9f1",
     "crates/iroha_core/src/state/output_capacity.rs::fn frozen_output_capacity(": "0cdf9d033000bdcf7e42ebd01b3b9954ecf03772a28b2ceb6ba83987d0a86521",
-    "crates/iroha_core/src/state/output_capacity.rs::pub(super) fn capture_execution_output_capacity(": "0a4a6f24f0cd83deaec4f3fe597a6f7c6cf1a1560771d8c6ef797313ccaf54e6",
+    "crates/iroha_core/src/state/output_capacity.rs::pub(super) fn capture_execution_output_capacity(": "aa87172a3bdb72cd6150010ccb6fd812378cf5746642e2ec5f531a2f725daa72",
     "crates/iroha_core/src/state/output_seal.rs::fn after_append(": "51417a69a8f4832cf7b477ce8a3e8c95da7e1fed4ccb3185cb090e99775f9cfd",
     "crates/iroha_core/src/state/output_seal.rs::fn appended_outputs_revalidate(": "2023f1bd740bb02d9283fa62b5ee1de26c66a2a5710e2f71f2b5f5e0e151e693",
     "crates/iroha_core/src/state/output_seal.rs::fn attach_execution_outputs<'block, E>(": "c94e974050abd6467db81f99241a9f8752e0a68d40f961565786bdd5f2edf8e6",

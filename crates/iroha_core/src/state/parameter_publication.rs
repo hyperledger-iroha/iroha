@@ -192,6 +192,24 @@ impl StateTransaction<'_, '_> {
                 BlockParameter, ParliamentBallotParametersV1, SumeragiParameter,
             };
 
+            // Genesis assembles the initial signed inputs in either order. After
+            // genesis the prepared graph must preserve a qualified SCCP service.
+            if !self._curr_block.is_genesis() {
+                use crate::{
+                    execution_attempt::ExecutionAttemptError,
+                    governance::parliament_anonymous::schedule::latency,
+                };
+                latency::preserve_sccp_service(
+                    &*self.world, next, parameters.successor(), self.block_height(),
+                )
+                .map_err(|error| match error {
+                    ExecutionAttemptError::Deferred(original) => ParameterChangeError::Deferred(original),
+                    ExecutionAttemptError::Rejected(_) => ParameterChangeError::Invalid(
+                        "parameter change would invalidate qualified SCCP attempt service or hold coverage",
+                    ),
+                })?;
+            }
+
             // Genesis may install a signed cadence after the ballot policy. In either
             // order, check the exact successor graph before preparing its notification.
             let changes_limits = cadence.is_some()

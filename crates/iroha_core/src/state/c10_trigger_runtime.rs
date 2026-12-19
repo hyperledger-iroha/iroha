@@ -413,7 +413,7 @@ pub(crate) fn verify_deployed_callbacks(
         .unwrap()
         .clone();
     let mut invalid = bytes.clone();
-    let layout = ivm::IvmProfileId::C10_ABI_V1.engine().header_layout();
+    let layout = ivm::HEADER_LAYOUT;
     invalid[layout.budget_offset..layout.abi_version_offset].copy_from_slice(&19u64.to_le_bytes());
     let invalid_id: TriggerId = "c10_invalid_program".parse().unwrap();
     let invalid_registration = RegisterTriggerC10V1 {

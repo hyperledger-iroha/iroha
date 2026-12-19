@@ -294,7 +294,7 @@ pub struct OpenSemantic {
     pub subject: &'static str,
     /// Why the semantic is unmapped or unresolved today.
     pub reason: &'static str,
-    /// Source text proving each part of the open condition. Every citation
+    /// Source references for review of the open condition. Every citation
     /// must still be present in its file's non-test source: when one
     /// disappears the record is corrected, and it is deleted only once none
     /// remains.
@@ -307,6 +307,7 @@ const fn evidence(path: &'static str, symbol: &'static str) -> Citation {
 
 const CORE_HOST: &str = "crates/iroha_core/src/smartcontracts/ivm/host.rs";
 const ROOT_EFFECTS: &str = "crates/iroha_core/src/executor_execution_effects.rs";
+const PIPELINE_POLICY: &str = "crates/iroha_core/src/pipeline_validity_policy.rs";
 const INTERPRETER: &str = "crates/ivm/src/ivm.rs";
 
 /// Unmapped or unresolved semantics that keep completion open.
@@ -368,10 +369,19 @@ pub const OPEN_SEMANTICS: &[OpenSemantic] = &[
         evidence: &[evidence(INTERPRETER, "pub fn set_max_cycles(")],
     },
     OpenSemantic {
-        id: "host_output_limits_node_local",
+        id: "host_output_limits_statement_binding",
         subject: "vm_errors:HostOutputBudgetExceeded",
-        reason: "the ledger host refuses queued instructions and output bytes beyond the root-effect limits and raises HostOutputBudgetExceeded; the limits are node-local `pipeline.overlay_max_instructions` and `pipeline.overlay_max_bytes`, so the trap is not yet a function of committed State and the statement",
+        reason: "Core applies the committed predecessor pipeline policy or protocol defaults to queued instruction and byte limits. The invocation relation must bind those limits and the exact HostOutputBudgetExceeded outcome.",
         evidence: &[
+            evidence(
+                PIPELINE_POLICY,
+                "apply_policy(parameters.pipeline_policy(), &mut effective)",
+            ),
+            evidence(PIPELINE_POLICY, "policy.overlay_max_instructions,"),
+            evidence(
+                PIPELINE_POLICY,
+                "overlay_max_bytes: policy.overlay_max_bytes",
+            ),
             evidence(
                 ROOT_EFFECTS,
                 "max_instructions: self.pipeline.overlay_max_instructions",

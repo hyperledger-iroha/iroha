@@ -83,7 +83,7 @@ pub trait SyscallContext: sealed::Sealed {
     /// Execute one registered VM value utility.
     fn execute_value_utility(&mut self, number: u32) -> Result<u64, VMError>;
 
-    /// Run an independent child under the invocation’s active baseline cycle budget.
+    /// Run an independent child with the gas assigned by its caller.
     fn run_child(&self, child: &mut IVM, host: &mut dyn super::IVMHost) -> Result<(), VMError>;
 
     /// Materialize an authenticated child return in the caller’s prepaid public result table.
@@ -177,19 +177,11 @@ pub trait SyscallContext: sealed::Sealed {
     /// Allocate caller-owned heap storage.
     fn alloc_heap(&mut self, size: u64) -> Result<u64, VMError>;
 
-    /// Inspect the authenticated engine of this invocation.
-    fn engine(&self) -> crate::IvmEngine;
-
     /// Inspect the authenticated runtime profile.
     fn profile_id(&self) -> crate::IvmProfileId;
 
     /// Build the C10 execution summary from this invocation.
     fn execution_summary(&mut self) -> Result<crate::execution_summary::ExecutionSummary, VMError>;
-
-    /// Build the installed baseline summary in its selected layout.
-    fn baseline_execution_summary(
-        &mut self,
-    ) -> Result<crate::execution_summary::BaselineExecutionSummary, VMError>;
 
     /// Retain a child fault authenticated by the child invocation.
     fn inherit_execution_fault(
@@ -264,7 +256,7 @@ impl SyscallContext for IVM {
     }
 
     fn run_child(&self, child: &mut IVM, host: &mut dyn super::IVMHost) -> Result<(), VMError> {
-        child.run_with_host_and_parent_cycle_budget(host, self)
+        child.run_with_host(host)
     }
 
     fn publish_child_return(
@@ -385,22 +377,12 @@ impl SyscallContext for IVM {
         IVM::alloc_heap(self, size)
     }
 
-    fn engine(&self) -> crate::IvmEngine {
-        IVM::engine(self)
-    }
-
     fn profile_id(&self) -> crate::IvmProfileId {
         IVM::profile_id(self)
     }
 
     fn execution_summary(&mut self) -> Result<crate::execution_summary::ExecutionSummary, VMError> {
         IVM::execution_summary(self)
-    }
-
-    fn baseline_execution_summary(
-        &mut self,
-    ) -> Result<crate::execution_summary::BaselineExecutionSummary, VMError> {
-        IVM::baseline_execution_summary(self)
     }
 
     fn inherit_execution_fault(

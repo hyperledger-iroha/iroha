@@ -68,10 +68,11 @@ const EPOCH_BLOCKS: u64 = 8;
 const CITIZENS: usize = 24;
 const POLICY: ParliamentBody = ParliamentBody::PolicyJury;
 const BLOCK_CADENCE_MS: u64 = 800;
-// The signed test windows include three fresh stamp searches and a full
-// four-validator restart during casting, plus real proofs during invitations.
-const CASTING_WINDOW_MS: u64 = 720_000;
-const INVITATION_MS: u64 = 360_000;
+// Reserve time in the signed fixture for three fresh stamp searches and a
+// four-validator restart. A block committed during catch-up can already close
+// an expired ballot, in which case the open-board check must still fail.
+const CASTING_WINDOW_MS: u64 = 30 * 60_000;
+const INVITATION_MS: u64 = 10 * 60_000;
 
 fn citizen(index: usize) -> Result<KeyPair> {
     Ok(KeyPair::try_from_seed(
@@ -82,7 +83,7 @@ fn citizen(index: usize) -> Result<KeyPair> {
 
 fn ballot_parameters() -> ParliamentBallotParametersV1 {
     // Only one attempt is outstanding. Two default reservations at an 800 ms cadence
-    // leave 899 blocks after the casting clock for the full 1,000-seat commitment.
+    // leave 2,249 blocks after the casting clock for the full 1,000-seat commitment.
     ParliamentBallotParametersV1 {
         vote_notice_ms: 0,
         casting_window_ms: CASTING_WINDOW_MS,
@@ -99,10 +100,21 @@ fn disposable_window_keeps_the_full_reservation_and_stamp() -> Result<()> {
     assert_eq!(capacity.ballots_per_block, 2);
     assert_eq!(
         (capacity.opportunities, capacity.capacity, capacity.required),
+        (2_249, 4_498, 1_000)
+    );
+    // At a 3,600 ms cadence only 499 opportunities remain.
+    assert!(parameters.validate(3_600).is_err());
+    let shorter = ParliamentBallotParametersV1 {
+        casting_window_ms: 720_000,
+        ..parameters
+    };
+    let capacity = shorter.validate(BLOCK_CADENCE_MS)?;
+    assert_eq!(
+        (capacity.opportunities, capacity.capacity, capacity.required),
         (899, 1_798, 1_000)
     );
     // At 1,440 ms there would be only 499 opportunities for 1,000 ballots.
-    assert!(parameters.validate(1_440).is_err());
+    assert!(shorter.validate(1_440).is_err());
     Ok(())
 }
 
@@ -121,7 +133,7 @@ pub(super) fn genesis(mut builder: NetworkBuilder) -> Result<NetworkBuilder> {
         questions_window_ms: 1,
         responses_window_ms: 1,
         deliberation_window_ms: 1,
-        public_finding_window_ms: 150_000,
+        public_finding_window_ms: 5 * 60_000,
         enactment_delay_ms: 1,
     };
     let ballot = ballot_parameters();
@@ -1103,14 +1115,18 @@ pub(super) fn exercise(
             restored.entries.clone_from(&entries);
             let expected = norito::encode_canonical(&restored)?;
             for validator in network.validators() {
-                ensure!(
-                    validator
-                        .client()
-                        .client()
-                        .anonymous_ballot_board(&opened.scope)?
-                        == expected,
-                    "open board changed across retained-store restart"
-                );
+                let actual = validator
+                    .client()
+                    .client()
+                    .anonymous_ballot_board(&opened.scope)?;
+                if actual != expected {
+                    let board: ParliamentBallotBoardRecordV1 = norito::decode_canonical(&actual)?;
+                    ensure!(
+                        board.closure.is_none(),
+                        "casting window expired during retained-store restart"
+                    );
+                    return Err(eyre!("open board changed across retained-store restart"));
+                }
             }
             eprintln!("BALLOT_STAGE stage=open_restart validators=4");
         }

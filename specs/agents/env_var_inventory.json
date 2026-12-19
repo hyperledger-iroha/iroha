@@ -1,7 +1,7 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1390,
-  "unique_vars": 393,
+  "total_refs": 1376,
+  "unique_vars": 386,
   "variables": {
     "ACCOUNT_QR_PROOF_CLASSES": {
       "counts": {
@@ -768,7 +768,7 @@
         "build": 4,
         "example": 2,
         "prod": 53,
-        "test": 606,
+        "test": 603,
         "tool": 6
       },
       "paths": [
@@ -3298,16 +3298,6 @@
           "scope": "test"
         },
         {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"tests/fixtures/baseline_v1\")",
-          "path": "crates/ivm/tests/baseline_v1_differential.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"tests/fixtures/baseline_v1\")",
-          "path": "crates/ivm/tests/baseline_v1_fixtures.rs",
-          "scope": "test"
-        },
-        {
           "context": "let path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"docs/syscalls.md\");",
           "path": "crates/ivm/tests/docs_consistency.rs",
           "scope": "test"
@@ -3490,11 +3480,6 @@
         {
           "context": "let directory = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../ivm/docs/examples\");",
           "path": "crates/kotodama_lang/src/verify/bytecode/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../ivm/tests/fixtures/baseline_v1\")",
-          "path": "crates/kotodama_lang/tests/baseline_v1_corpus.rs",
           "scope": "test"
         },
         {
@@ -6022,7 +6007,7 @@
     },
     "IROHA_RUN_IGNORED": {
       "counts": {
-        "test": 18
+        "test": 17
       },
       "paths": [
         {
@@ -6073,11 +6058,6 @@
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
           "path": "crates/ivm/tests/beep_test.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "crates/ivm/tests/kotodama_struct_fields.rs",
           "scope": "test"
         },
         {
@@ -6673,76 +6653,6 @@
         }
       ]
     },
-    "IVM_DEBUG_AED_ASSET_DEFINITION": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "let aed_asset_raw = std::env::var(\"IVM_DEBUG_AED_ASSET_DEFINITION\").unwrap_or_else(|_| {",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "IVM_DEBUG_ASSET_DEFINITION": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "let asset_raw = std::env::var(\"IVM_DEBUG_ASSET_DEFINITION\")",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "IVM_DEBUG_CBDC_ASSET_DEFINITION": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "let cbdc_asset_raw = std::env::var(\"IVM_DEBUG_CBDC_ASSET_DEFINITION\").unwrap_or_else(|_| {",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "IVM_DEBUG_DOMAIN": {
-      "counts": {
-        "test": 2
-      },
-      "paths": [
-        {
-          "context": "let domain_raw = std::env::var(\"IVM_DEBUG_DOMAIN\").unwrap_or_else(|_| \"centralbank\".to_owned());",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
-        },
-        {
-          "context": "std::env::var(\"IVM_DEBUG_DOMAIN\").unwrap_or_else(|_| \"centralbank.universal\".to_owned());",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "IVM_DEBUG_FROM_ACCOUNT": {
-      "counts": {
-        "test": 2
-      },
-      "paths": [
-        {
-          "context": "std::env::var(\"IVM_DEBUG_FROM_ACCOUNT\").expect(\"IVM_DEBUG_FROM_ACCOUNT must be set\");",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
-        },
-        {
-          "context": "std::env::var(\"IVM_DEBUG_FROM_ACCOUNT\").expect(\"IVM_DEBUG_FROM_ACCOUNT must be set\");",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
-        }
-      ]
-    },
     "IVM_DEBUG_METAL_SELFTEST": {
       "counts": {
         "prod": 1
@@ -6752,35 +6662,6 @@
           "context": "std::env::var(\"IVM_DEBUG_METAL_SELFTEST\")",
           "path": "crates/ivm/src/vector.rs",
           "scope": "prod"
-        }
-      ]
-    },
-    "IVM_DEBUG_RATIO": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "let ratio_raw = std::env::var(\"IVM_DEBUG_RATIO\").unwrap_or_else(|_| \"76\".to_owned());",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "IVM_DEBUG_TO_ACCOUNT": {
-      "counts": {
-        "test": 2
-      },
-      "paths": [
-        {
-          "context": "let to_raw = std::env::var(\"IVM_DEBUG_TO_ACCOUNT\").expect(\"IVM_DEBUG_TO_ACCOUNT must be set\");",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let dst_raw = std::env::var(\"IVM_DEBUG_TO_ACCOUNT\").expect(\"IVM_DEBUG_TO_ACCOUNT must be set\");",
-          "path": "crates/iroha_core/tests/ivm_pointer_abi_apply.rs",
-          "scope": "test"
         }
       ]
     },

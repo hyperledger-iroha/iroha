@@ -40,10 +40,10 @@ fn governed_c10_draft_activates_only_at_its_certified_boundary() {
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).unwrap();
     let catalog = release_catalog().unwrap();
     let host = ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1);
-    assert_eq!(
-        hex::encode(catalog.baseline_id.0),
-        "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
-    );
+    assert_eq!(host, ResolvedIvmProfile::interface_default());
+    assert!(catalog.baseline.active.contains(&host.definition_id()));
+    assert!(!selected(&catalog.baseline));
+    validate_transition(&catalog.baseline, &catalog.baseline).unwrap();
     let change = draft(&chain);
     let published = catalog
         .baseline_definitions
@@ -67,15 +67,14 @@ fn governed_c10_draft_activates_only_at_its_certified_boundary() {
     let at = chain.committed(chain.height()).block_time_ms() + 1000;
     crate::runtime::ironwood::test_activation::schedule_change(&chain, at, change.clone());
     chain.commit_at(at, vec![]);
-    assert!(!is_selected(chain.state().view().world(), host));
+    assert!(is_selected(chain.state().view().world(), host));
+    assert!(!selected(chain.state().view().world().runtime_selection()));
     chain.commit_at(at + 1000, vec![]);
     let view = chain.state().view();
     assert_eq!(*view.world().runtime_selection(), successor);
     assert!(is_selected(view.world(), host));
-    assert!(is_selected(
-        view.world(),
-        ResolvedIvmProfile::interface_default()
-    ));
+    assert!(selected(view.world().runtime_selection()));
+    validate_transition(&successor, &catalog.baseline).unwrap();
 }
 
 #[test]
@@ -103,19 +102,11 @@ fn verify_certified_c10_registration(keyed: bool) {
         // A World-only fixture overlay has no authority to edit an already keyed State.
         crate::runtime::keyed_state::activate_for_test(&mut chain);
     }
-    let (code, manifest) = kotodama_lang::compiler::Compiler::new_c10()
+    let (code, manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(
             "seiyaku Counter { kotoage fn answer() authorize(anyone) { } }",
         )
         .unwrap();
-    assert_eq!(
-        crate::smartcontracts::ivm::profile::resolve_raw_artifact(
-            chain.state().view().world(),
-            &code
-        )
-        .id(),
-        ivm::IvmProfileId::BASELINE_ABI_V1
-    );
     assert_eq!(
         crate::smartcontracts::ivm::artifact_profile(chain.state().view().world(), &code),
         ivm::IvmProfileId::C10_ABI_V1
@@ -127,7 +118,7 @@ fn verify_certified_c10_registration(keyed: bool) {
         .try_signed(signing.context(), signing.max_frame_bytes(), &owner)
         .unwrap();
     let mut invalid = code.clone();
-    let layout = ivm::IvmProfileId::C10_ABI_V1.engine().header_layout();
+    let layout = ivm::HEADER_LAYOUT;
     invalid[layout.budget_offset..layout.abi_version_offset].copy_from_slice(&17u64.to_le_bytes());
     let upload = RegisterSmartContractBytes {
         artifact_id: key,
@@ -252,13 +243,13 @@ fn verify_certified_c10_registration(keyed: bool) {
             .is_none()
     );
 
-    let (baseline, baseline_manifest) = kotodama_lang::compiler::Compiler::new()
+    let (ordinary, ordinary_manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(
-            "seiyaku Old { view fn answer() authorize(anyone) -> int { return 1; } }",
+            "seiyaku Ordinary { view fn answer() authorize(anyone) -> int { return 1; } }",
         )
         .unwrap();
-    let key = ContractArtifactId::new(DataSpaceId::UNIVERSAL, baseline_manifest.code_hash.unwrap());
-    let baseline_manifest = baseline_manifest
+    let key = ContractArtifactId::new(DataSpaceId::UNIVERSAL, ordinary_manifest.code_hash.unwrap());
+    let ordinary_manifest = ordinary_manifest
         .try_signed(signing.context(), signing.max_frame_bytes(), &owner)
         .unwrap();
     let tx = chain.sign(
@@ -266,12 +257,12 @@ fn verify_certified_c10_registration(keyed: bool) {
         [
             RegisterSmartContractBytes {
                 artifact_id: key,
-                code: baseline,
+                code: ordinary,
             }
             .into(),
             iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode {
                 artifact_id: key,
-                manifest: baseline_manifest,
+                manifest: ordinary_manifest,
             }
             .into(),
         ],
@@ -321,6 +312,8 @@ fn verify_certified_c10_registration(keyed: bool) {
         );
         assert!(world.contract_manifests().get(&c10_key).is_none());
         assert!(world.contract_manifests().get(&key).is_some());
+        assert!(world.c10_contract_manifests().get(&key).is_none());
+        assert!(world.c10_contract_profiles().get(&key).is_none());
         for id in ["c10_direct_callback", "c10_prepared_callback"] {
             let id: iroha_data_model::trigger::TriggerId = id.parse().unwrap();
             assert_eq!(

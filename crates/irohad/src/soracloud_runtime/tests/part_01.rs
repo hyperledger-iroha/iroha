@@ -530,7 +530,7 @@ fn run_low_gas_soracloud_syscall(
     let mut code = Vec::new();
     code.extend_from_slice(&ivm::encoding::wide::encode_scall(syscall).to_le_bytes());
     code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    // SCALLX consumes five gas. The single remaining unit is deliberately
+    // SCALL consumes five gas. The single remaining unit is deliberately
     // below the header-derived request quote, so dispatch must trap before
     // invoking the host syscall body.
     let mut vm = IVM::new(6);
@@ -2762,13 +2762,11 @@ fn soracloud_entrypoint(name: &str, entry_pc: u64) -> ivm::EmbeddedEntrypointDes
 fn soracloud_contract_artifact_with_functions(
     functions: Vec<(ivm::EmbeddedEntrypointDescriptor, Vec<u32>)>,
 ) -> Vec<u8> {
-    // The Soracloud runtime prepares ABI V1 artifacts on the frozen baseline engine: baseline
-    // header (with a positive cycle limit), baseline CNTR ABI hash and baseline encodings.
     let metadata = ivm::ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 100_000,
+        max_cycles: 0,
         abi_version: 1,
     };
     let mut entrypoints = Vec::new();
@@ -2810,22 +2808,21 @@ fn soracloud_contract_artifact_with_functions(
         enum_types: Vec::new(),
         states: Vec::new(),
     };
-    let mut bytes = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let mut bytes = metadata.encode();
     bytes.extend_from_slice(&contract_interface.encode_section());
     for word in code_words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
     bytes
 }
-/// Unit return in the frozen baseline encoding the Soracloud runtime prepares.
+/// Unit return through the ABI V1 result table.
 fn soracloud_unit_return_words() -> Vec<u32> {
-    use ivm::baseline::{encoding::wide as enc, instruction::wide};
+    use ivm::{encoding::wide as enc, instruction::wide};
     vec![
         enc::encode_store(wide::memory::STORE64, 12, 0, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 10, 12, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 11, 0, 1),
-        // The baseline protected return is the register form of `JALR`.
-        enc::encode_rr(wide::control::JALR, 0, 1, 0),
+        enc::encode_ri(wide::control::JALR, 0, 1, 0),
     ]
 }
 fn simple_soracloud_contract_artifact(entrypoints: &[&str]) -> Vec<u8> {
@@ -2873,21 +2870,15 @@ fn soracloud_typed_entrypoint(
     entrypoint.return_schema = Some(result);
     entrypoint
 }
-/// Echo one argument in the frozen baseline encoding the Soracloud runtime prepares.
+/// Echo one argument through the ABI V1 result table.
 fn soracloud_echo_return_words(argument_index: u8) -> Vec<u32> {
-    use ivm::baseline::{encoding::wide as enc, instruction::wide};
+    use ivm::{encoding::wide as enc, instruction::wide};
     vec![
-        enc::encode_load(
-            wide::memory::LOAD64,
-            5,
-            10,
-            i8::try_from(argument_index * 8).expect("fixture argument offset"),
-        ),
+        enc::encode_load(wide::memory::LOAD64, 5, 10, i16::from(argument_index) * 8),
         enc::encode_store(wide::memory::STORE64, 12, 5, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 10, 12, 0),
         enc::encode_ri(wide::arithmetic::ADDI, 11, 0, 1),
-        // The baseline protected return is the register form of `JALR`.
-        enc::encode_rr(wide::control::JALR, 0, 1, 0),
+        enc::encode_ri(wide::control::JALR, 0, 1, 0),
     ]
 }
 fn soracloud_query_echo_artifact(name: &str, metadata: bool) -> Vec<u8> {
@@ -2949,12 +2940,7 @@ fn soracloud_echo_vm(
         soracloud_typed_entrypoint("echo", &[("_request_body", kind)], soracloud_leaf(kind)),
         soracloud_echo_return_words(0),
     )]);
-    let contract = {
-        let artifact: std::sync::Arc<[u8]> = Arc::from(artifact);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-        ivm::prepare_contract_for_profile(artifact, profile)
-    }?;
+    let contract = ivm::prepare_contract(Arc::from(artifact))?;
     let mut vm = IVM::new(u64::MAX);
     vm.load_prepared(&contract)?;
     let (arguments, output_kind) = prepare_soracloud_invocation(

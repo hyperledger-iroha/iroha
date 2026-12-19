@@ -2166,7 +2166,7 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
         assert item["source"] == "committed" and "defect" not in item
     carrier = bound(CONTRACT, "transaction.private_settlement_max_carrier_bytes")
     assert carrier["value"] == 4 * MIB
-    assert {site["stage"] for site in carrier["enforcement"]} >= {"follower", "torii"}
+    assert {site["stage"] for site in carrier["enforcement"]} >= {"follower", "torii", "queue"}
     includable = relation(CONTRACT, "private_settlement_carrier_within_includable_transaction")
     assert includable["expect"] == {"today": "holds", "x2_target": "holds"}
     assert "open" not in includable and includable["enforcement"]
@@ -3275,12 +3275,14 @@ def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> Non
         for site in proposer["enforcement"]
         if site["path"] == "crates/iroha_core/src/sumeragi/payload.rs"
     )
-    # Fifteen committed-policy sites (including both callers of the shared policy
-    # check) and one global-packing site are mutated below.
-    assert len(cases) == 16
-    # Both admission paths must reserve the continuation before accepting a
-    # Register. The signed frame alone can fit when the continuation cannot.
+    # Include invocation and block wrappers as well as their shared policy check.
+    assert len(cases) == 18
+    # Ordinary ingress skips Torii's dedicated handler. The queue and execution
+    # both check the Core binding, which includes the projected continuation.
     carrier = bound(CONTRACT, "transaction.private_settlement_max_carrier_bytes")
+    assert {
+        site["stage"] for site in carrier["enforcement"] if ".check_size(" in site["contains"]
+    } == {"queue", "follower"}
     assert {
         site["stage"] for site in carrier["enforcement"]
         if "private_settlement_required_continuation_bytes_v1(" in site["contains"]

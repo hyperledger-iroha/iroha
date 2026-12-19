@@ -2072,7 +2072,6 @@ impl<'m, 'p> Executor<'m, 'p> {
                 Some(end) => Ok(Flow::End(Box::new(end))),
             },
             Op::Halt => trap("execution reaches a halt instruction"),
-            Op::Other { word } => unsupported(format!("instruction word {word:#010x}")),
         }
     }
 

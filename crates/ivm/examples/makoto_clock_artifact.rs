@@ -1,15 +1,12 @@
-//! Build the public baseline Kotoage used to compare certified block-context reads.
+//! Build the public Kotoage used to compare certified block-context reads.
 use std::{error::Error, fs, path::PathBuf};
 
 fn clock_artifact() -> Vec<u8> {
-    use ivm_abi::baseline::{
+    use ivm_abi::{
         encoding::wide,
-        instruction::wide::{arithmetic, control, memory, system},
+        instruction::wide::{arithmetic, control, memory},
     };
-    let metadata = ivm::ProgramMetadata {
-        max_cycles: 1_000,
-        ..ivm::ProgramMetadata::default()
-    };
+    let metadata = ivm::ProgramMetadata::default();
     let interface = ivm::EmbeddedContractInterfaceV1 {
         events: Vec::new(),
         enum_types: Vec::new(),
@@ -47,17 +44,14 @@ fn clock_artifact() -> Vec<u8> {
         error_types: Vec::new(),
         states: Vec::new(),
     };
-    let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let mut artifact = metadata.encode();
     artifact.extend_from_slice(&interface.encode_section());
     for instruction in [
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT),
+        wide::encode_scall(ivm::syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT),
         wide::encode_ri(arithmetic::ADDI, 5, 10, 0),
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS),
+        wide::encode_scall(ivm::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS),
         wide::encode_ri(arithmetic::ADDI, 6, 10, 0),
-        wide::encode_sys(
-            system::SCALL,
-            u8::try_from(ivm::syscalls::SYSCALL_CURRENT_TIME_MS).unwrap(),
-        ),
+        wide::encode_scall(ivm::syscalls::SYSCALL_CURRENT_TIME_MS),
         // The public Unit result must be zero. A missing height or time, or a
         // disagreement between the two time calls, produces a rejected return.
         wide::encode_rr(arithmetic::SNE, 7, 6, 10),
@@ -68,7 +62,6 @@ fn clock_artifact() -> Vec<u8> {
         wide::encode_store(memory::STORE64, 12, 7, 0),
         wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
         wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
-        // The baseline protected return is the register form of `JALR`.
         wide::encode_rr(control::JALR, 0, 1, 0),
     ] {
         artifact.extend_from_slice(&instruction.to_le_bytes());
@@ -83,7 +76,7 @@ fn execute(image: &[u8], height: u64, time_ms: u64, limit: u64) -> Result<u64, B
     host.set_current_time_ms(time_ms);
     let mut vm = ivm::IVM::new(1_000);
     vm.set_host(host);
-    vm.load_program_for_profile(image, ivm::IvmProfileId::BASELINE_ABI_V1)?;
+    vm.load_program(image)?;
     vm.select_entrypoint("run")?;
     vm.set_gas_limit(limit);
     vm.run()?;

@@ -122,7 +122,9 @@ CONTEXT = {
     "carrier": "55fdaeff19109e313d2a31920bac29856b54edd29530ebed2664a81d3e6fb07d",
     "start": "a787ba1476ce47dcdefc57f62bea27a888e50357c2baaefb3dc76e53b7ccf54e",
     "construct": "48f3bde18bee6ce0681cd898db9e03359b14c8f9746616a958159235e000c862",
-    "phase": "6f842cdd9bd58e041d980a50814c5c1d79f19f3bab944cf9e96e65c985c4dffd",
+    # The migration child takes the original height's lane map. The transaction
+    # wraps that map in Tree, so materialize() returns it without recomputing it.
+    "phase": "513bcaf7a009a50931948dbec441b093b5a7cf84e9e03f74f0ede84daf7022f4",
     "error": "4b0ab03bccfd055832ed218f0f4cd85df2e3ac8418aad2290da1f49644b048e4",
 }
 

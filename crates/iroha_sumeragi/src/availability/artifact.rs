@@ -1193,15 +1193,21 @@ mod tests {
         let payload = original_payload(&f);
         let pointer = payload.as_slice().as_ptr();
         let request = PayloadAuthoring::new(f.header.clone(), payload);
-        let (request, error) =
-            match request.complete(INSTANCE, &f.config, &f.budget, &f.keys.crypto, &signer) {
-                Ok(_) => panic!("a refused signature cannot publish a completed body"),
-                Err(retained) => retained,
-            };
-        assert!(
-            matches!(error, AuthoringError::SigningFailed { kind: actual, height, view, error: crate::crypto::SigningError::Refused }
-            if actual == kind && height == f.header.height && view == f.header.origin_view)
-        );
+        let Err((
+            request,
+            AuthoringError::SigningFailed {
+                kind: actual,
+                height,
+                view,
+                error: crate::crypto::SigningError::Refused,
+            },
+        )) = request.complete(INSTANCE, &f.config, &f.budget, &f.keys.crypto, &signer)
+        else {
+            panic!("RS16 must retain the original signing refusal")
+        };
+        assert_eq!(actual, kind);
+        assert_eq!(height, f.header.height);
+        assert_eq!(view, f.header.origin_view);
         assert_eq!(signer.attempts.lock().unwrap().len(), refuse_at + 1);
         let output = request
             .complete(INSTANCE, &f.config, &f.budget, &f.keys.crypto, &signer)

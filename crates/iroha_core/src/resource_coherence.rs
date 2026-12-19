@@ -12,6 +12,8 @@ use iroha_data_model::parameter::{
 use crate::{execution_attempt::ExecutionAttemptError, state::WorldReadOnly};
 use mv::storage::StorageReadOnly;
 
+mod staking;
+
 /// A semantic policy or authenticated schedule inconsistency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyCoherenceError {
@@ -36,6 +38,15 @@ pub enum PolicyCoherenceError {
     /// The committed private-settlement extension or its bound protocol drain is invalid.
     #[error("committed private-settlement policy or protocol drain is invalid")]
     PrivateSettlementPolicy,
+    /// A positive-height state needs the original policy even before its first deposit.
+    #[error("committed staking policy is missing")]
+    MissingStakingPolicy,
+    /// The next penalty snapshot cannot represent the retained stake positions.
+    #[error("staking policy leaves insufficient stake-share capacity for a validator")]
+    StakeShareCapacity,
+    /// An outstanding withdrawal would exceed the next penalty snapshot's limit.
+    #[error("staking policy leaves insufficient pending-unbond capacity for a stake share")]
+    PendingUnbondCapacity,
     /// A complete privacy/chain candidate is incoherent at an effective height.
     #[error(transparent)]
     Effective(#[from] SuccessorResourceCoherenceError),
@@ -93,7 +104,29 @@ fn scheduled_cap(
         .ok_or(PolicyCoherenceError::ZeroScheduledBlockCap { height })
 }
 
-/// Validate the final invocation/block candidate without mutating either policy owner.
+/// Check an ordinary invocation after its instructions and callbacks, before publication.
+pub(crate) fn validate_invocation_policy(
+    world: &crate::state::WorldTransaction<'_, '_>,
+    height: u64,
+) -> Result<(), ExecutionAttemptError<PolicyCoherenceError>> {
+    validate_final_policy(world, height)?;
+    staking::validate_invocation(world)?;
+    Ok(())
+}
+
+/// Check the sealed non-genesis result, including any block-level policy change.
+pub(crate) fn validate_block_policy(
+    world: &crate::state::WorldBlock<'_>,
+    height: u64,
+) -> Result<(), ExecutionAttemptError<PolicyCoherenceError>> {
+    validate_final_policy(world, height)?;
+    if let Some(change) = world.parameters.touched_value() {
+        staking::validate_reduction(world, change.before.staking_policy())?;
+    }
+    Ok(())
+}
+
+/// Validate the common schedule and the complete signed genesis batch.
 pub fn validate_final_policy(
     world: &impl WorldReadOnly,
     committed_height: u64,
@@ -108,7 +141,11 @@ pub fn validate_final_policy(
     } else {
         scheduled_cap(world, next_height)?
     };
-    validate_policy_with_caps(world, committed_height, next_cap, after_next_cap)
+    validate_policy_with_caps(world, committed_height, next_cap, after_next_cap)?;
+    if committed_height == 1 {
+        staking::validate_retained(world)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -142,7 +179,11 @@ pub fn validate_restored_policy(
         }
         (scheduled_cap(world, next_height)?, after_cap)
     };
-    validate_policy_with_caps(world, committed_height, next, after_next)
+    validate_policy_with_caps(world, committed_height, next, after_next)?;
+    if committed_height > 0 {
+        staking::validate_retained(world)?;
+    }
+    Ok(())
 }
 
 /// Publication and restore authenticate the schedule differently. Apply identical

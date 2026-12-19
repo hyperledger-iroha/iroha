@@ -1467,10 +1467,7 @@ export class ToriiClient {
   #baseProtocol;
   #canonicalRequestAuth;
   #config;
-  #dataModelState = {
-    dataModelValidation: { status: "unknown", actual: null },
-    dataModelValidationPromise: null,
-  };
+  #dataModelState = { matched: false, probe: null };
   #statusState = createStatusSnapshotState();
   #collections;
 
@@ -4366,7 +4363,7 @@ export class ToriiClient {
       rawTransaction,
       this._nativeRuntime,
     );
-    await waitForPromiseWithSignal(this._ensureDataModelValidation(), signal);
+    await waitForPromiseWithSignal(this._ensureDataModelValidation(signal), signal);
     throwIfAborted(signal);
     const response = await this._request("POST", "/v1/sorafs/pin/register", {
       headers: {
@@ -5188,7 +5185,7 @@ export class ToriiClient {
       this._nativeRuntime,
     );
     const expectedHash = this.#signedTransactionHashHex(pipelinePayload);
-    await waitForPromiseWithSignal(this._ensureDataModelValidation(), signal);
+    await waitForPromiseWithSignal(this._ensureDataModelValidation(signal), signal);
     throwIfAborted(signal);
     const requestOptions = {
       headers: {
@@ -5281,7 +5278,7 @@ export class ToriiClient {
       transactionHashes.push(this.#signedTransactionHashHex(bytes));
     }
     throwIfAborted(signal);
-    await waitForPromiseWithSignal(this._ensureDataModelValidation(), signal);
+    await waitForPromiseWithSignal(this._ensureDataModelValidation(signal), signal);
     throwIfAborted(signal);
     const batchPayload = await encodeTransactionPayloadBatch(
       versionedPayloads,
@@ -5449,8 +5446,11 @@ export class ToriiClient {
   }
 
   async _ensureDataModelValidation(signal) {
-    return ensureNodeDataModelCompatibility(this.#dataModelState, () =>
-      this.getNodeCapabilities({ signal }),
+    return ensureNodeDataModelCompatibility(
+      this.#dataModelState,
+      (probeSignal) => this.getNodeCapabilities({ signal: probeSignal }),
+      signal,
+      subscribeAbort,
     );
   }
 
@@ -5499,18 +5499,20 @@ export class ToriiClient {
       enforceFetchSignal: true,
       signal,
     });
+    let status;
     try {
       const expectedUrl = resolveBaseRelativeUrl(this._baseUrl, path);
       expectedUrl.search = new URLSearchParams(params).toString();
       requireDirectResponse(response, expectedUrl, "transaction status");
-      if (response.status === 200) {
+      status = responseStatusWithoutUserGetter(response);
+      if (status === 200) {
         requireNoRejectionCode((name) => this.#getHeader(response, name), "transaction status");
       }
     } catch (error) {
       cancelResponseBodyBestEffort(response, "invalid transaction status response");
       throw error;
     }
-    if (response.status === 404) {
+    if (status === 404) {
       const { bytes } = await this._readBoundedResponseBytes(
         response,
         PIPELINE_STATUS_MISS_MAX_BYTES,
@@ -5566,7 +5568,7 @@ export class ToriiClient {
     return pollPipelineTransactionStatus({
       ...pollOptions,
       subscribeAbort,
-      read: (signal) => this.getTransactionStatus(normalizedHash, { signal, scope: "global" }),
+      client: this, hash: normalizedHash,
       classify: (payload) => classifyPipelineTransactionStatusResolution(
         payload,
         normalizedHash,
@@ -5788,11 +5790,11 @@ export class ToriiClient {
       ),
     });
     await this._expectStatus(response, [200], { signal });
-    const payload = await this._maybeBoundedJson(
+    const payload = await this._readBoundedLosslessIntegerJson(
       response,
       JSON_RESPONSE_MAX_BYTES,
       "pipeline preflight response",
-      { signal },
+      { signal, allowEmptyBody: true },
     );
     if (!payload) {
       rejectError("pipeline preflight endpoint returned no payload");
@@ -6072,6 +6074,9 @@ export class ToriiClient {
     });
     try {
       requireDirectResponse(response, resolveBaseRelativeUrl(this._baseUrl, path), "node capabilities");
+      if (responseStatusWithoutUserGetter(response) === 200) {
+        requireNoRejectionCode((name) => this.#getHeader(response, name), "node capabilities");
+      }
     } catch (error) {
       cancelResponseBodyBestEffort(response, error);
       throw error;
@@ -9430,17 +9435,24 @@ export class ToriiClient {
         throw error;
       }
     };
+    const readStatus = async () => {
+      const read = this.getIsoMessageStatus;
+      throwIfAborted(signal);
+      const pending = Reflect.apply(read, this, [normalizedId, { signal, retryProfile }]);
+      // Copy a synchronous record immediately or a promised record in the first
+      // reaction, before the reader can recycle it while runStep unwinds.
+      const record = typeof pending?.then === JS_TYPE_FUNCTION ? await pending : pending;
+      throwIfAborted(signal);
+      return record == null ? null : structuredClone(record);
+    };
     let payloadHash = expectedHash;
     let lastStatus = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       throwIfAborted(signal);
-      const observed = await runStep(
-        () => this.getIsoMessageStatus(normalizedId, { signal, retryProfile }),
-      );
+      const status = await runStep(readStatus);
       throwIfAborted(signal);
-      // A delegated reader can reuse a cached record while an observer awaits.
-      const status = observed == null ? null : requireIsoStatusForMessage(structuredClone(observed), normalizedId);
-      if (status) {
+      if (status !== null) {
+        requireIsoStatusForMessage(status, normalizedId);
         Object.assign(status, normalizeIsoLifecycle(status, "ISO status response", { optionalCode: true }));
         if (status.native_payment != null || status.reported_return != null) {
           Object.assign(status, normalizeIsoEvidence(status, "ISO status response"));
@@ -10043,9 +10055,8 @@ export class ToriiClient {
   }
 
   async #expectStatus(response, expected, options = {}) {
-    if (expected.includes(responseStatusWithoutUserGetter(response))) {
-      return;
-    }
+    const status = responseStatusWithoutUserGetter(response);
+    if (expected.includes(status)) return status;
     throw await this._buildHttpError(response, expected, options);
   }
 
@@ -24375,7 +24386,6 @@ const PIPELINE_PREFLIGHT_FIELDS = objectFreeze({
     "signature_batch_max_bls",
     "overlay_max_instructions",
     "ivm_max_cycles_upper_bound",
-    "ivm_admission_cycle_limit",
     "ivm_max_decoded_instructions",
   ]),
   queue: objectFreeze(["size", "queued", "inflight"]),
@@ -24402,12 +24412,12 @@ function requirePipelinePreflightRecord(mapping, allowed, context) {
   return record;
 }
 
-/** Require a JSON integer (never a numeric string) that fits a safe `u64` range. */
+/** Keep full-width limits as bigint when they exceed the safe number range. */
 function requirePipelinePreflightUnsigned(
   mapping,
   key,
   context,
-  { positive = false } = {},
+  { positive = false, fullWidth = false } = {},
 ) {
   const record = ensureRecord(mapping, context);
   const value = record[key];
@@ -24416,6 +24426,9 @@ function requirePipelinePreflightUnsigned(
   }
   if (typeof value !== JS_TYPE_NUMBER && typeof value !== JS_TYPE_BIGINT) {
     rejectType(`${context}.${key} must be an integer`);
+  }
+  if (fullWidth) {
+    return normalizeGovernanceUint64Integer(value, `${context}.${key}`, { allowZero: !positive });
   }
   const numeric = requireNonNegativeIntegerLike(value, `${context}.${key}`);
   if (positive && numeric === 0) {
@@ -24559,18 +24572,13 @@ function normalizePipelinePreflight(payload, context = "pipeline preflight respo
         pipeline,
         "ivm_max_cycles_upper_bound",
         `${context}.pipeline`,
-        { positive: true },
-      ),
-      ivm_admission_cycle_limit: requirePipelinePreflightUnsigned(
-        pipeline,
-        "ivm_admission_cycle_limit",
-        `${context}.pipeline`,
-        { positive: true },
+        { positive: true, fullWidth: true },
       ),
       ivm_max_decoded_instructions: requirePipelinePreflightUnsigned(
         pipeline,
         "ivm_max_decoded_instructions",
         `${context}.pipeline`,
+        { fullWidth: true },
       ),
     },
     queue: {
@@ -24613,7 +24621,7 @@ function normalizePipelinePreflight(payload, context = "pipeline preflight respo
           `${context}.fees.successful_claim_fee_exempt_authorities[${index}]`,
         )),
     },
-    raw: objectFreeze({ ...record }),
+    raw: objectFreeze(structuredClone(record)),
   };
   const stallThresholdMs = pipelineStallThresholdMs(normalized.sumeragi.block_cadence_ms);
   return objectFreeze({

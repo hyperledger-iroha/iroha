@@ -4,6 +4,101 @@ use super::{tests::*, *};
 use ivm::{encoding::wide as enc, instruction::wide};
 use ivm_abi::error::VmTrap;
 
+// Both literal kinds share the same packet ports. Change the artifact and
+// each original packet independently so a malformed fixture cannot pass by
+// making every candidate (including the positive control) fail.
+fn check_literal_binding(
+    native: &NativeInvocation,
+    instructions: &Instructions,
+    window: usize,
+    changed: ivm::PreparedContract,
+) {
+    assert_eq!(native.artifact().code_offset(), changed.code_offset());
+    assert_ne!(native.artifact().code_hash(), changed.code_hash());
+    let wrong = private_dispatch::Program::new(changed).unwrap();
+    let packets = original(native, window);
+    let schedule = private_dispatch::Schedule::new(0, instruction_clocks(window).unwrap()).unwrap();
+    let accepts = |program: &private_dispatch::Program,
+                   candidate: &private_dispatch::OriginalPackets| {
+        let mut residues = Vec::new();
+        private_dispatch::append_residues(
+            &mut residues,
+            program,
+            schedule,
+            &instructions.rows.as_slice()[window].0,
+            candidate,
+        );
+        residues.iter().all(|value| *value == F::ZERO)
+    };
+    assert!(accepts(&instructions.program, &packets));
+    assert!(!accepts(&wrong, &packets));
+    // The original dispatch ports are gas debit (1) and destination (17).
+    for (port, column) in (packet::AFTER..packet::AFTER + 8)
+        .chain([
+            packet::AFTER_TAG,
+            packet::CLOCK,
+            packet::INDEX,
+            packet::GENERATION,
+            packet::WRITE,
+            packet::ENABLED,
+        ])
+        .map(|column| (17, column))
+        .chain([(1, packet::AFTER), (1, packet::ENABLED)])
+    {
+        let mut fields = core::array::from_fn(|slot| *packets.producer(slot).unwrap());
+        fields[port][column] = fields[port][column].add(F::ONE);
+        let changed = private_dispatch::OriginalPackets::candidate(fields);
+        assert!(
+            !accepts(&instructions.program, &changed),
+            "port {port}, column {column}"
+        );
+    }
+}
+
+#[test]
+fn pointer_literals_bind_the_full_table_index_address_and_public_destination() {
+    use ivm_abi::pointer_abi::{PointerType, encode_tlv};
+    let body = [
+        enc::encode_literal(wide::memory::LDI64, 4, 0),
+        enc::encode_literal(wide::memory::LDLIT, 4, 256),
+        enc::encode_literal(wide::memory::LDLIT, 0, 257),
+    ];
+    let build = |first: &[u8], second: &[u8]| {
+        let pointers =
+            [first, second, b""].map(|payload| encode_tlv(PointerType::Blob, payload).unwrap());
+        let bytes = artifact_with_table(&body, 0, &[0; 255], &pointers);
+        ivm::prepare_contract(bytes.into()).unwrap()
+    };
+    let contract = build(b"a", b"bc");
+    let expected = contract.pointer_literal_address(256).unwrap();
+    assert_eq!(contract.scalar_literal(256), None);
+    assert_eq!(contract.pointer_literal_address(0), None);
+    let (native, budget) = native(contract);
+    let instructions = Instructions::new(&native, &root(&native), &budget).unwrap();
+    for window in 0..INSTRUCTION_WINDOWS {
+        assert!(check(&instructions, &native, window), "window {window}");
+    }
+    let first = instruction_clocks(1).unwrap()[0] as usize;
+    let dest = &native.packets()[first + 19];
+    assert_eq!(&dest.after()[..8], &expected.to_le_bytes());
+    assert_eq!(dest.after_private(), 0);
+    for offset in [4, 5, 6, 7, 17, 18, 20] {
+        assert!(!native.packets()[first + offset].enabled());
+    }
+    let zero = instruction_clocks(2).unwrap()[0] as usize;
+    assert!(!native.packets()[zero + 19].enabled());
+    assert!(native.packets()[zero + 1].enabled());
+
+    // Move the second TLV by one byte while keeping the code, total literal
+    // size and fetch PC unchanged. The original destination must fail.
+    let moved = build(b"ab", b"c");
+    assert_eq!(moved.pointer_literal_address(256), Some(expected + 1));
+    check_literal_binding(&native, &instructions, 1, moved);
+    drop(instructions);
+    drop(native);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
 #[test]
 fn full_scalar_bits_and_sixteen_bit_indexes_join_without_memory_or_tag_events() {
     let mut literals = vec![37; 257];
@@ -55,45 +150,7 @@ fn different_original_literal_artifact_cannot_authorize_the_same_packets() {
     let (native, budget) = native(artifact_with_literals(&body, 0, &[u64::MAX]));
     let instructions = Instructions::new(&native, &root(&native), &budget).unwrap();
     let changed = artifact_with_literals(&body, 0, &[i64::cast_unsigned(i64::MIN)]);
-    assert_eq!(native.artifact().code_offset(), changed.code_offset());
-    assert_ne!(native.artifact().code_hash(), changed.code_hash());
-    let wrong = private_dispatch::Program::new(changed).unwrap();
-    let packets = original(&native, 0);
-    let schedule = private_dispatch::Schedule::new(0, instruction_clocks(0).unwrap()).unwrap();
-    let mut residues = Vec::new();
-    private_dispatch::append_residues(
-        &mut residues,
-        &wrong,
-        schedule,
-        &instructions.rows.as_slice()[0].0,
-        &packets,
-    );
-    assert!(residues.iter().any(|value| *value != F::ZERO));
-    for column in (packet::AFTER..packet::AFTER + 8).chain([
-        packet::AFTER_TAG,
-        packet::CLOCK,
-        packet::INDEX,
-        packet::GENERATION,
-        packet::WRITE,
-        packet::ENABLED,
-    ]) {
-        let mut changed = original(&native, 0);
-        let mut fields = core::array::from_fn(|slot| *changed.producer(slot).unwrap());
-        fields[17][column] = fields[17][column].add(F::ONE);
-        changed = private_dispatch::OriginalPackets::candidate(fields);
-        let mut residues = Vec::new();
-        private_dispatch::append_residues(
-            &mut residues,
-            &instructions.program,
-            schedule,
-            &instructions.rows.as_slice()[0].0,
-            &changed,
-        );
-        assert!(
-            residues.iter().any(|value| *value != F::ZERO),
-            "column {column}"
-        );
-    }
+    check_literal_binding(&native, &instructions, 0, changed);
     drop(instructions);
     drop(native);
     assert_eq!(budget.reserved_bytes(), 0);

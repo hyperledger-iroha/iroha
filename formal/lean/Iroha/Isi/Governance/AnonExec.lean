@@ -31,6 +31,8 @@ structure State where
   registrations : Nat → Option Credential
   /-- Qualified release or committed candidate testing. -/
   purpose : Bool
+  /-- Production requires a selected G3 owner for the requested effect. -/
+  production : Bool := false
   candidatePolicy : Bool
   /-- `max_nonterminal_attempts`, `none` when the committed value is unreadable. -/
   limit : Option Nat
@@ -110,6 +112,7 @@ def createChecks (env : Env) (r : Request) (seq : Nat) (s : State) : List (Bool 
   -- The qualified binding ballot is unavailable, including for retries.
   [(!r.isSccp, .policy), (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
    (seq == 0 || p.isSome, .notFound), (p.all (fun a => retryable a.status), .policy),
+   (!s.production || r.isRuntime || r.isSccp, .policy),
    (s.limit.isSome, .policy), (s.limit.all (fun k => decide (s.due.length < k)), .policy),
    (f.isSome, .policy), (env.head r.content, .policy), (id != 0 && r.content != 0, .malformed),
    (f.all (fun f => decide (seq ≤ f.maxAttempts)), .policy),
@@ -190,6 +193,15 @@ theorem no_sccp_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .
   have guard := hc (!r.isSccp, .policy) (by simp [checks, createChecks])
   simpa using guard
 
+/-- A production purpose cannot occupy an admission slot for an unhandled effect. -/
+theorem production_has_owner {env who r seq w w'}
+    (h : (exec env who r seq).run w = .ok ((), w'))
+    (prod : w.fam.production = true) : r.isRuntime = true ∨ r.isSccp = true := by
+  have hc := ((ok_iff ..).1 h).1
+  have owner := hc (!w.fam.production || r.isRuntime || r.isSccp, .policy)
+    (by simp [checks, createChecks])
+  simpa [prod] using owner
+
 /-- Both the stored initial frame and the two complete draw reservations fit. -/
 theorem reserved_creation {env r seq s} (hc : ∀ g ∈ createChecks env r seq s, g.1 = true) :
     let a := newAttempt env r seq s
@@ -263,6 +275,7 @@ theorem operator_unbound_counterexample {env : Env} {a b : AccountId} {r seq} {w
 isi "iroha.governance.parliament.anonymous.attempt.create.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for CreateAnonymousParliamentAttemptV1", "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn try_new(",
+    "crates/iroha_core/src/governance/parliament_anonymous.rs::pub(crate) fn supports_production_effect(",
     "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room(",
@@ -273,7 +286,7 @@ isi "iroha.governance.parliament.anonymous.attempt.create.v1" where
   model := exec
   characterization := [ok_iff]
   effects := [within]
-  authority := [create_permissionless, no_sccp_attempt]
+  authority := [create_permissionless, no_sccp_attempt, production_has_owner]
   invariant := [fresh, initial_capacity, retry_inherits, no_redraw_left]
   property := [starved_counterexample, operator_unbound_counterexample]
 

@@ -81,3 +81,46 @@ fn anonymous_ballot_budget_is_judged_against_the_committed_parent_world() {
     ValidBlock::validate_anonymous_ballot_budget(&full, &state_block)
         .expect("the budget of the committed parent");
 }
+
+#[test]
+fn ballot_budget_defers_a_local_parent_policy_refusal_and_retries_the_same_block() {
+    use crate::governance::parliament_anonymous::ballot_input::{
+        BallotBlockBudgetV1,
+        tests::{AYE_0, CastingFixtureV1, envelope},
+    };
+    use iroha_data_model::parameter::{Parameter, ParliamentBallotParametersV1};
+
+    let fixture = CastingFixtureV1::open();
+    let state = fixture.state();
+    {
+        let mut parent = state.world.block();
+        parent
+            .set_parameter_for_testing(Parameter::Custom(
+                ParliamentBallotParametersV1::default()
+                    .to_custom_parameter()
+                    .unwrap(),
+            ))
+            .unwrap();
+        parent.commit();
+    }
+    let leader = KeyPair::try_from_seed(vec![0x58; 32], Algorithm::Ed25519).unwrap();
+    let mut builder = iroha_data_model::block::builder::BlockBuilder::new(
+        fixture.next_header(fixture.closing_ms() - 5),
+    );
+    builder.push_anonymous_ballot(envelope(AYE_0));
+    let block = builder.build_with_signature(0, leader.private_key());
+    let state_block = state.block(block.header());
+    let parameters = state_block.world.parameters.get_before_block();
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    norito::with_decode_limits_scope(limits, || {
+        assert!(BallotBlockBudgetV1::of(parameters).unwrap_err().is_local());
+        let refusal = ValidBlock::validate_anonymous_ballot_budget(&block, &state_block)
+            .expect_err("the parent policy read is unfinished");
+        let BlockValidationError::ExecutionDeferred(original) = refusal else {
+            panic!("a local decoder refusal must never invalidate this block");
+        };
+        assert!(original.decode_refusal().is_some());
+    });
+    ValidBlock::validate_anonymous_ballot_budget(&block, &state_block)
+        .expect("the same block fits the same committed policy");
+}

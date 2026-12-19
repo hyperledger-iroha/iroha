@@ -198,6 +198,36 @@ fn ordered_emission_matches_preserved_raw_capacity_and_batch_bodies_over_f_and_f
 }
 
 #[test]
+fn rfc_packing_matches_independent_scalar_sums_for_all_opened_widths() {
+    use crate::privacy_engines::transparent_stark::GoldilocksFp4V1 as E;
+    for width in [5, 8, 13] {
+        let raw: [F; 13] = core::array::from_fn(|i| F(GOLDILOCKS_MODULUS_V1 - 1 - i as u64));
+        let ext = raw.map(|v| E::canonical([v.0, 0, v.0 - 1, 3]).unwrap());
+        let mut expected_raw = F::ZERO;
+        let mut expected_ext = E::ZERO;
+        for i in (0..width).rev() {
+            expected_raw = expected_raw.add(expected_raw).add(raw[i]);
+            expected_ext = expected_ext.add(expected_ext).add(ext[i]);
+        }
+        assert_eq!(pack_sha_rfc_bits_v1(&raw[..width]), expected_raw);
+        assert_eq!(pack_sha_rfc_bits_v1(&ext[..width]), expected_ext);
+    }
+}
+
+#[test]
+fn factored_sha_gates_and_rfc_events_match_original_at_field_boundaries() {
+    use crate::privacy_engines::transparent_stark::GoldilocksFp4V1 as E;
+    let value = |i: usize| match i % 4 {
+        0 => 0,
+        1 => 1,
+        2 => GOLDILOCKS_MODULUS_V1 - 1,
+        _ => GOLDILOCKS_MODULUS_V1 - 2,
+    };
+    compare_residue_outputs(|i| F(value(i)));
+    compare_residue_outputs(|i| E::canonical(core::array::from_fn(|j| value(i + j))).unwrap());
+}
+
+#[test]
 fn malformed_rows_challenges_and_segments_preserve_first_error_without_emission() {
     for failure in 0..7 {
         let mut current = ZkX509ShaBatchRowV1 {

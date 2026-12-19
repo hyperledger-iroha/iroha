@@ -938,7 +938,9 @@ fn initial_permission_delegation_allowed(
     if (permission.name() == "CanReadStateRow"
         && crate::runtime::keyed_state::selected(state_transaction.world.runtime_selection()))
         || (permission.name() == crate::runtime::state_scope_permission::NAME
-            && crate::runtime::state_scope_permission::selected(state_transaction.world.runtime_selection()))
+            && crate::runtime::state_scope_permission::selected(
+                state_transaction.world.runtime_selection(),
+            ))
     {
         return Ok(authority_has_permission(
             &state_transaction.world,
@@ -3013,7 +3015,7 @@ where
                 )?;
                 ivm::IvmProfileId::C10_ABI_V1
             } else {
-                crate::smartcontracts::ivm::profile::resolve_raw_artifact(state.world(), code_bytes)
+                crate::smartcontracts::ivm::profile::resolve_artifact(state.world(), code_bytes)
                     .id()
             };
             let summary = ivm_cache
@@ -3044,11 +3046,7 @@ where
                 summary.prepared_contract(),
                 identity.contract_alias.as_ref(),
             )?;
-            validate_prepared_ivm_execution_policy_for_profile(
-                state,
-                summary.profile(),
-                &summary.metadata,
-            )?;
+            validate_prepared_ivm_execution_policy(state, &summary.metadata)?;
             let manifest =
                 code::registered_manifest::RegisteredManifest::get(state.world(), &artifact_id)
                     .ok_or_else(|| {
@@ -3083,11 +3081,7 @@ where
                             summary.code_hash,
                         ),
                     )?;
-                    validate_prepared_ivm_execution_policy_for_profile(
-                        state,
-                        summary.profile(),
-                        &summary.metadata,
-                    )?;
+                    validate_prepared_ivm_execution_policy(state, &summary.metadata)?;
                     return Ok(());
                 }
                 ExecutableProgramSummary::Contract(summary) => summary,
@@ -3116,11 +3110,7 @@ where
                 &selector,
                 &identity,
             )?;
-            validate_prepared_ivm_execution_policy_for_profile(
-                state,
-                summary.profile(),
-                &summary.metadata,
-            )?;
+            validate_prepared_ivm_execution_policy(state, &summary.metadata)?;
             crate::pipeline::overlay::validate_contract_binding(
                 state,
                 transaction.payload(),
@@ -3151,11 +3141,7 @@ where
                 &selector,
                 &identity,
             )?;
-            validate_governed_ivm_proved_execution_policy(
-                state,
-                summary.profile(),
-                &summary.metadata,
-            )?;
+            validate_governed_ivm_proved_execution_policy(state, &summary.metadata)?;
             crate::pipeline::overlay::validate_contract_binding(
                 state,
                 transaction.payload(),

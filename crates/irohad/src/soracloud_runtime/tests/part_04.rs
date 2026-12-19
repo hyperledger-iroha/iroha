@@ -1369,14 +1369,8 @@ fn failed_ordered_mailbox_execution_returns_the_warmed_runtime() -> Result<()> {
     let state = test_state();
     let mut bundle = load_deployment_bundle_fixture()?;
     let mut body = vec![
-        // Admission succeeds before the deterministic guest trap. The Soracloud runtime prepares
-        // ABI V1 artifacts on the frozen baseline engine, whose `DIVU` by zero traps.
-        ivm::baseline::encoding::wide::encode_rr(
-            ivm::baseline::instruction::wide::arithmetic::DIVU,
-            3,
-            0,
-            0,
-        ),
+        // Admission succeeds before the deterministic division-by-zero trap.
+        ivm::encoding::wide::encode_rr(ivm::instruction::wide::arithmetic::DIVU, 3, 0, 0),
     ];
     body.extend(soracloud_unit_return_words());
     let artifact_bytes = soracloud_contract_artifact_with_functions(vec![(
@@ -3420,12 +3414,7 @@ fn durable_inrou_egress_gc_retains_current_and_ahead_reporters() -> Result<()> {
 fn soracloud_canonical_argument_tables_preserve_full_width_context_and_reject_unknown_fields()
 -> Result<()> {
     let artifact = soracloud_update_artifact(&["update"]);
-    let contract = {
-        let artifact: std::sync::Arc<[u8]> = Arc::from(artifact);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-        ivm::prepare_contract_for_profile(artifact, profile)
-    }?;
+    let contract = ivm::prepare_contract(Arc::from(artifact))?;
     let body = ivm::pointer_abi::encode_tlv(PointerType::Blob, b"exact request body")?;
     let mut vm = IVM::new(u64::MAX);
     vm.load_prepared(&contract)?;
@@ -3473,12 +3462,7 @@ fn soracloud_canonical_argument_tables_preserve_full_width_context_and_reject_un
         ),
         soracloud_unit_return_words(),
     )]);
-    let unknown = {
-        let artifact: std::sync::Arc<[u8]> = Arc::from(unknown);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-        ivm::prepare_contract_for_profile(artifact, profile)
-    }?;
+    let unknown = ivm::prepare_contract(Arc::from(unknown))?;
     let mut denied = IVM::new(u64::MAX);
     denied.load_prepared(&unknown)?;
     assert!(matches!(
@@ -3509,12 +3493,7 @@ fn soracloud_completed_result_tables_reject_raw_registers_and_corrupt_unit_words
         .expect_err("raw r10 without protected completion is not a response");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Internal);
     let artifact = simple_soracloud_contract_artifact(&["unit"]);
-    let contract = {
-        let artifact: std::sync::Arc<[u8]> = Arc::from(artifact);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-        ivm::prepare_contract_for_profile(artifact, profile)
-    }?;
+    let contract = ivm::prepare_contract(Arc::from(artifact))?;
     let mut vm = IVM::new(u64::MAX);
     vm.load_prepared(&contract)?;
     vm.select_entrypoint("unit")?;

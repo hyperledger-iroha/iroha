@@ -26,6 +26,9 @@
 -keep,allowoptimization class org.hyperledger.iroha.sdk.privacy.ZkX509SigningPreparationNative { native <methods>; }
 -keep,allowoptimization class org.hyperledger.iroha.sdk.privacy.ZkX509SigningPreparationException { public <init>(int); }
 
+# Local Parliament wallet JNI symbols are matched by class and method name.
+-keep,allowoptimization class org.hyperledger.iroha.sdk.client.AnonymousBallotWalletNative { native <methods>; }
+
 # Complete Rust native-payment workflow and closed error constructor used by JNI.
 -keep,allowoptimization class org.hyperledger.iroha.sdk.client.NativePaymentNative { native <methods>; }
 -keep,allowoptimization class org.hyperledger.iroha.sdk.client.NativePaymentException { public <init>(int); }

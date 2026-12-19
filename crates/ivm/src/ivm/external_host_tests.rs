@@ -12,7 +12,7 @@ const LIMIT: usize = 512 * 1024 * 1024;
 
 fn artifact() -> Vec<u8> {
     let mut bytes =
-        ProgramMetadata::default().encode_for_profile(IvmProfileId::C10_GENERIC_CARRIER, 0);
+        ProgramMetadata::default().encode_for_profile(IvmProfileId::C10_GENERIC_CARRIER);
     for word in [
         wide::encode_ri(isa::arithmetic::ADDI, 10, 0, 64),
         wide::encode_scall(crate::syscalls::SYSCALL_ALLOC),
@@ -85,7 +85,7 @@ fn explicit_host_runs_same_engine_and_gas_without_installing_an_owned_host() {
     external.run_with_host(&mut host).unwrap();
     ordinary.run().unwrap();
     assert_eq!(host.calls, 1);
-    assert_eq!(external.engine(), ordinary.engine());
+    assert_eq!(external.profile_id(), ordinary.profile_id());
     assert_eq!(external.register(10), ordinary.register(10));
     assert_eq!(external.remaining_gas(), ordinary.remaining_gas());
     assert!(external.host_mut_any().is_none());

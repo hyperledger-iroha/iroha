@@ -12973,12 +12973,6 @@
  },
  "generated_consumers": [
   {
-   "path": "crates/ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json",
-   "registered": false,
-   "purpose": "Frozen copy of the adoption anchor's runtime baseline catalog, pinned by the IVM baseline_v1 fixture manifest and read only by IVM's baseline fixture tests. It owns no arithmetic; this entry neither regenerates nor re-pins it.",
-   "evidence": {"path": "crates/ivm/tests/baseline_v1_fixtures.rs", "literal": "json(\"descriptors/runtime_baseline_catalog.json\")"}
-  },
-  {
    "path": "specs/runtime_baseline_catalog.json",
    "registered": false,
    "purpose": "Frozen generated runtime interface baseline, including FHE and RAM-LFE identities. Its canonical generator and source-pinned comparison live in Core's catalog tests; this entry does not regenerate the installed baseline.",
@@ -13386,7 +13380,6 @@
    "tasks": ["F.4", "V.1"],
    "summary": "Generated installed-interface baseline definitions and the pinned payload layout of every baseline instruction name FHE and RAM-LFE policies and operations. The storage layout fixture records the RAM-LFE program policy table's key and value schemas for the Core baseline test. These files own no arithmetic; inventory registration neither regenerates nor qualifies the frozen runtime baseline.",
    "files": [
-    {"path": "crates/ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json", "patterns": ["fhe", "ram_lfe"], "test_only": true},
     {"path": "specs/runtime_baseline_catalog.json", "patterns": ["fhe", "ram_lfe"]},
     {"path": "specs/runtime_baseline_instruction_layouts.tsv", "patterns": ["fhe", "ram_lfe"]},
     {"path": "specs/runtime_baseline_storage_layouts.tsv", "patterns": ["ram_lfe"]}

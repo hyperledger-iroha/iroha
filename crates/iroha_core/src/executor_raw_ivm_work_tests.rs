@@ -4,9 +4,9 @@ mod raw_ivm_work {
     use crate::executor::Executor;
     use crate::smartcontracts::ivm::host::CoreHost;
     use ivm::pointer_abi::PointerType;
-    use ivm_abi::baseline::encoding::wide;
-    use ivm_abi::baseline::instruction::wide as opcode;
+    use ivm_abi::encoding::wide;
     use ivm_abi::error::VmTrap;
+    use ivm_abi::instruction::wide as opcode;
 
     const GAS: u64 = 50_000_000;
 
@@ -42,10 +42,11 @@ mod raw_ivm_work {
     // Literal descriptors bind each pointer to canonical, hashed TLV bytes; no
     // test register injection or unindexed literal access reaches the executor.
     fn program(literals: &[Vec<u8>], instructions: &[u32]) -> Vec<u8> {
-        let mut bytes = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut bytes = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
+        }
+        .encode();
         if !literals.is_empty() {
             let data_offset = 16 + literals.len() * 8;
             let data_len: usize = literals.iter().map(Vec::len).sum();
@@ -166,12 +167,9 @@ mod raw_ivm_work {
         let mut code = vec![wide::encode_ri(opcode::arithmetic::ADDI, 5, 5, 1); 100];
         code.push(wide::encode_halt());
         let program = program(&[], &code);
-        for (signed_limit, block_limit, already_used) in [(5_u64, 0_u64, 0_u64), (10, 7, 4)] {
-            let effective = if block_limit == 0 {
-                signed_limit
-            } else {
-                signed_limit.min(block_limit - already_used)
-            };
+        for (signed_limit, remaining_work, already_used) in [(5_u64, None, 0_u64), (10, Some(3), 4)]
+        {
+            let effective = signed_limit.min(remaining_work.unwrap_or(u64::MAX));
             let (vm_result, expected_gas, _) = run_vm(&program, effective);
             assert!(matches!(
                 vm_result,
@@ -181,7 +179,16 @@ mod raw_ivm_work {
             let state = fixture();
             let transaction = signed(&state, &program, signed_limit);
             let mut block = next_block(&state);
-            block.gas_limit_per_block = block_limit;
+            // Alice's first signed transaction reserves its controller record separately
+            // from VM work. Leave exactly the intended work budget after that charge.
+            assert!(block.world.account_controller(&ALICE_ID).is_none());
+            let record_gas = crate::gas::account_controller_record_gas(
+                &iroha_data_model::account::AccountController::single(
+                    ALICE_KEYPAIR.public_key().clone(),
+                ),
+            );
+            block.gas_limit_per_block =
+                remaining_work.map_or(0, |work| already_used + record_gas + work);
             block.gas_used_in_block = already_used;
             let fragments = block.committed_fragment_count();
             let mut tx =
@@ -485,12 +492,12 @@ seiyaku UnverifiedBallot { permission CanInvokeContractEntrypoint;
             wide::encode_literal(opcode::memory::LDLIT, 10, 0),
             wide::encode_literal(opcode::memory::LDLIT, 11, 1),
             wide::encode_literal(opcode::memory::LDLIT, 12, 2),
-            crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_SET_ACCOUNT_DETAIL),
+            ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SET_ACCOUNT_DETAIL),
         ];
         if failing_tail {
             code.extend([
                 wide::encode_literal(opcode::memory::LDLIT, 10, 3),
-                crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_DELETE_ROLE),
+                ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_DELETE_ROLE),
             ]);
         }
         code.push(wide::encode_halt());

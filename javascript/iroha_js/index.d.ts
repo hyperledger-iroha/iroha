@@ -32,6 +32,36 @@ import type { SubscriptionActionResponse, SubscriptionAuthorityActionRequest, Su
 import type { SorafsOrderbookSignedTransaction, SorafsOrderbookSubmissionReceipt, SorafsOrderbookTransactionSubmitOptions } from "./dist/sorafsOrderbookSubmission.js";
 import { NetworkId } from "./dist/networkId.js";
 export { NetworkId, OperatorSigningContext };
+
+/** Independently authenticated seal and a fresh public whole-board read for the same scope. */
+export interface AnonymousBallotRecordsV1 {
+  authenticatedSeal: Uint8Array;
+  board: Uint8Array;
+}
+
+/** Local Node wallet. Credentials and proving tapes stay in native custody. */
+export class AnonymousBallotWalletV1 {
+  constructor(directory: string, networkId: NetworkId);
+  /** Returns the public values for draftAnonymousParliamentInstructionV1("credentials", ...). */
+  prepareRegistration(
+    input: { accountId: string; bodyContext: Uint8Array; assignmentId: string },
+    signal?: AbortSignal,
+  ): Promise<{
+    instruction: {
+      governance_attempt_id: string;
+      election_attempt_id: string;
+      registration: { commitment: string; authorization: string; proof: string };
+    };
+    expectedFrame: Uint8Array;
+  }>;
+  /** Show the entire disclosure to the voter before taking their acknowledgement. */
+  disclosure(input: AnonymousBallotRecordsV1): Promise<string>;
+  /** A cancelled job joins and discards its result. Its durable choice lock can remain. */
+  prepareBallot(
+    input: AnonymousBallotRecordsV1 & { choice: "aye" | "nay" | "abstain"; acknowledgement: string },
+    signal?: AbortSignal,
+  ): Promise<Uint8Array>;
+}
 export interface TairaTestnetProfile {
   readonly toriiBaseUrl: "https://taira.sora.org";
   readonly chainId: "fc56984b-2be7-431d-840e-21514d1883f0";
@@ -1067,7 +1097,7 @@ export function blake2b256(
   },
 ): Uint8Array;
 
-export const IVM_PROGRAM_HEADER_LENGTH: 49;
+export const IVM_PROGRAM_HEADER_LENGTH: 48;
 export const IVM_ARTIFACT_MAX_BYTES: 4194304;
 
 /** Compute ledger/Core body identity and full-artifact SHA-256 identity. */
@@ -4150,8 +4180,8 @@ export interface ClientConnectWebSocketOptions<T = unknown>
 /**
  * Exact protocol `u64` decoded from JSON.
  *
- * Values through `Number.MAX_SAFE_INTEGER` remain numbers; larger values are
- * returned as bigint so typed Sumeragi reads never round wire integers.
+ * Values through `Number.MAX_SAFE_INTEGER` remain numbers. Larger values are
+ * returned as bigint so typed Torii reads preserve wire integers exactly.
  */
 export type ToriiU64 = number | bigint;
 
@@ -5322,9 +5352,8 @@ export interface ToriiPipelinePreflight {
     signature_batch_max_pqc: number;
     signature_batch_max_bls: number;
     overlay_max_instructions: number;
-    ivm_max_cycles_upper_bound: number;
-    ivm_admission_cycle_limit: number;
-    ivm_max_decoded_instructions: number;
+    ivm_max_cycles_upper_bound: ToriiU64;
+    ivm_max_decoded_instructions: ToriiU64;
   };
   queue: {
     size: number;
@@ -14555,7 +14584,20 @@ export function reviewTransactionPayload(
   },
 ): TransactionReview;
 
-/** Claim testnet funds through the V1 proof-of-work faucet (Node.js). */
+/** Reconcile the original transaction after a failed claim. */
+export declare class FaucetClaimError extends Error {
+  constructor(hashHex: string, requestId: string, submissionState: "unknown" | "submitted" | "rejected", cause?: unknown);
+  readonly submissionState: "unknown" | "submitted" | "rejected";
+  readonly hashHex: string;
+  readonly requestId: string;
+  readonly retryable: false;
+  readonly cause: unknown;
+}
+
+/**
+ * Claim testnet funds through the V1 proof-of-work faucet (Node.js).
+ * @throws FaucetClaimError Carries the original hash and request ID after dispatch.
+ */
 export function claimFaucet(
   torii: ToriiClient,
   request: { accountId: string; networkId: NetworkId | string },
@@ -14565,6 +14607,7 @@ export function claimFaucet(
     concurrency?: number;
     /** Caller-owned 64-hex request identity; random by default. */
     requestId?: string;
+    /** Execution window after policy discovery, shared by all puzzle attempts. Defaults to 10 minutes. */
     executionTtlMs?: number;
     timeoutMs?: number;
     /**

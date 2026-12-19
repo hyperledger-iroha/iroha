@@ -316,6 +316,7 @@ fn sibling_lanes_in_one_dataspace_never_share_a_payload_batch() {
         let (signed, tx) = super::super::tests::build_transaction(&format!("lane-{lane}"));
         let routing = RoutingDecision::new(LaneId::new(lane), DataSpaceId::new(9));
         entries.push(GossipBatchEntry {
+            incarnation: entries.len() as u64 + 1,
             payload: super::super::tests::payload_for(&signed),
             hash: tx.hash_as_entrypoint(),
             routing,

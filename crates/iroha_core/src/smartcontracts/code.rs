@@ -554,33 +554,8 @@ pub(crate) fn validate_contract_lifecycle_completion(
     }
     Ok(())
 }
-/// Whether a stored artifact's fixed program header names an IVM ABI other than this binary's.
-///
-/// Such an artifact was admitted under a retired ABI, for example with a predecessor World
-/// imported at an upgrade checkpoint, and can be neither verified nor executed here.
-fn stored_artifact_has_retired_abi(
-    world: &impl WorldReadOnly,
-    address: &ContractAddress,
-    code_hash: Hash,
-) -> Result<bool, ExecutionAttemptError<ValidationFail>> {
-    let artifact_id = ContractArtifactId::for_address(address, code_hash)
-        .map_err(|error| ValidationFail::InternalError(error.to_string()))?;
-    let Some(bytes) = world.contract_code().get(&artifact_id) else {
-        return Ok(false);
-    };
-    // The fixed header is read in the layout of the profile resolved for these bytes in this
-    // root; the interface profile's is the baseline's (the anchor's offsets).
-    let profile = super::ivm::profile::resolve_artifact(world, bytes);
-    let layout = profile.engine().header_layout();
-    Ok(bytes.len() >= layout.size
-        && bytes[0..4] == ivm_abi::metadata::MAGIC[..]
-        && bytes[layout.abi_version_offset] == 1
-        && bytes[layout.abi_hash_offset..layout.size] != profile.abi()[..])
-}
-/// Read immutable admitted artifacts and compute the exact new scalar initialization obligations.
-///
-/// A predecessor with a retired ABI has no interface this binary can compare. It never runs
-/// again, so its fully admitted replacement carries no added-scalar obligations.
+/// Authenticate both immutable artifacts before comparing their state schemas.
+/// A missing or invalid predecessor cannot establish initialization obligations.
 pub(crate) fn contract_upgrade_added_scalars(
     world: &impl WorldReadOnly,
     budget: &iroha_allocation::AllocationBudget,
@@ -625,10 +600,6 @@ pub(crate) fn contract_upgrade_added_scalars(
         }
         Ok(artifact.contract_interface)
     };
-    if stored_artifact_has_retired_abi(world, address, previous_code_hash)? {
-        admitted(replacement_code_hash)?;
-        return Ok(Vec::new());
-    }
     let previous = admitted(previous_code_hash)?;
     let replacement = admitted(replacement_code_hash)?;
     let plan = ivm_abi::upgrade::validate_contract_upgrade(&previous, &replacement)
@@ -1397,10 +1368,9 @@ mod tests {
         Vec<u8>,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     ) {
-        // The interface profile's baseline header declares its cycle limit (the anchor's 4).
         minimal_contract_artifact_with_header(
             ivm::ProgramMetadata {
-                max_cycles: 4,
+                max_cycles: 0,
                 abi_version,
                 ..ivm::ProgramMetadata::default()
             },
@@ -1465,8 +1435,8 @@ mod tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let code = crate::ivm_test_support::baseline_unit_return();
-        let mut out = crate::ivm_test_support::baseline_header(meta);
+        let code = crate::ivm_test_support::unit_return();
+        let mut out = meta.encode();
         out.extend_from_slice(&interface.encode_section());
         out.extend_from_slice(&code);
         let verified = ivm::verify_contract_artifact_with_declared_profile(&out)
@@ -2022,7 +1992,7 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
         );
     }
     #[test]
-    fn retired_abi_predecessor_is_replaced_in_place_without_scalar_obligations() {
+    fn upgrade_rejects_an_unauthenticated_predecessor_without_changing_the_binding() {
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         let (state, authority, keypair) = test_state();
         let mut block = state.block(default_header(1));
@@ -2074,37 +2044,57 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
             &mut transaction,
         )
         .expect("activate v1");
-        // A World imported at an upgrade checkpoint keeps the predecessor's retired ABI stamp.
         let artifact_id =
             ContractArtifactId::for_address(&contract_address, v1_hash).expect("artifact id");
-        let mut retired = transaction
+        let original = transaction
             .world
             .contract_code
             .get(&artifact_id)
             .cloned()
             .expect("stored v1 bytecode");
-        for prefix_len in [
-            0,
-            ivm_abi::baseline::HEADER_SIZE - 1,
-            ivm_abi::baseline::HEADER_SIZE,
-        ] {
-            transaction
-                .world
-                .contract_code
-                .insert(artifact_id.clone(), retired[..prefix_len].to_vec());
-            assert!(
-                !stored_artifact_has_retired_abi(&transaction.world, &contract_address, v1_hash)
-                    .expect("bounded fixed-header inspection"),
-                "a truncated or current fixed header cannot identify a retired ABI"
-            );
-        }
-        retired[ivm_abi::baseline::HEADER_ABI_HASH_OFFSET..ivm_abi::baseline::HEADER_SIZE]
-            .fill(0x5e);
-        transaction.world.contract_code.insert(artifact_id, retired);
         let v2_hash = register(
             r"seiyaku RetiredTwo { permission CanRunRetired; kotoage fn run() authorize(CanRunRetired) {} }",
             &mut transaction,
         );
+        let mut unknown_abi = original.clone();
+        unknown_abi[ivm_abi::metadata::HEADER_ABI_HASH_OFFSET..ivm_abi::metadata::HEADER_SIZE]
+            .fill(0x5e);
+        for invalid in [
+            Vec::new(),
+            original[..ivm_abi::metadata::HEADER_SIZE - 1].to_vec(),
+            original[..ivm_abi::metadata::HEADER_SIZE].to_vec(),
+            unknown_abi,
+        ] {
+            transaction
+                .world
+                .contract_code
+                .insert(artifact_id.clone(), invalid);
+            activate_instance(
+                &authority,
+                contract_address.clone(),
+                2,
+                v2_hash,
+                &mut transaction,
+            )
+            .expect_err("an invalid predecessor cannot skip upgrade validation");
+            assert_eq!(
+                transaction
+                    .world
+                    .contract_instances()
+                    .get(&contract_address)
+                    .copied(),
+                Some(v1_hash)
+            );
+            assert_eq!(
+                pending_contract_lifecycle(&transaction.world, &contract_address)
+                    .expect("valid lifecycle state"),
+                None
+            );
+        }
+        transaction
+            .world
+            .contract_code
+            .insert(artifact_id, original);
         activate_instance(
             &authority,
             contract_address.clone(),
@@ -2112,28 +2102,14 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
             v2_hash,
             &mut transaction,
         )
-        .expect("a retired-ABI predecessor is replaced in place");
-        assert_eq!(
-            transaction
-                .world
-                .contract_instances()
-                .get(&contract_address)
-                .copied(),
-            Some(v2_hash)
-        );
-        assert_eq!(
-            pending_contract_lifecycle(&transaction.world, &contract_address)
-                .expect("valid lifecycle state"),
-            None,
-            "a replacement without kaizen/改善 stages nothing"
-        );
+        .expect("both authenticated interfaces permit the upgrade");
         validate_contract_lifecycle_call(
             &transaction.world,
             &contract_address,
             v2_hash,
             EntryPointKind::Kotoage,
         )
-        .expect("ordinary calls run on the replacement at once");
+        .expect("the authenticated replacement is callable");
     }
     #[test]
     fn upgrades_require_exact_storage_and_actual_new_scalar_initialization() {
@@ -2663,13 +2639,19 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
         }
     }
     #[test]
-    fn register_code_rejects_zero_cycle_ceiling() {
+    fn register_code_rejects_missing_zk_trace_bound() {
         let (state, authority, _kp) = test_state();
         let mut block = state.block(default_header(1));
         let mut stx = block.transaction();
-        let (mut code, _) = minimal_contract_artifact(1);
-        code[ivm_abi::baseline::HEADER_BUDGET_OFFSET..ivm_abi::baseline::HEADER_ABI_VERSION_OFFSET]
-            .copy_from_slice(&0_u64.to_le_bytes());
+        let (mut code, _) = minimal_contract_artifact_with_header(
+            ivm::ProgramMetadata {
+                mode: ivm::ivm_mode::ZK,
+                max_cycles: 4,
+                ..ivm::ProgramMetadata::default()
+            },
+            ivm::CONTRACT_FEATURE_BIT_ZK,
+        );
+        code[ivm::HEADER_BUDGET_OFFSET..ivm::HEADER_ABI_VERSION_OFFSET].fill(0);
         let code_hash = ivm::contract_code_hash(&code);
         let error = register_code_bytes(
             &authority,
@@ -2677,15 +2659,11 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
             code,
             &mut stx,
         )
-        .expect_err("zero-cycle artifact registration must fail closed");
+        .expect_err("a ZK contract must declare a trace bound");
         assert!(
             matches!(
                 &error,
-                RegistryError::Instruction(
-                    InstructionExecutionError::InvalidParameter(
-                        InvalidParameterError::SmartContract(message)
-                    )
-                ) if message.contains("omits a non-zero `max_cycles`")
+                RegistryError::InvalidCode(message) if message.contains("declares no trace bound")
             ),
             "unexpected registration error: {error:?}"
         );
@@ -2719,10 +2697,14 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
         let mut block = state.block(default_header(1));
         assert_eq!(block.pipeline.ivm_max_cycles_upper_bound.get(), 1);
         let mut stx = block.transaction();
-        // The committed ceiling bounds every baseline artifact's cycle limit.
-        let (mut code, _) = minimal_contract_artifact(1);
-        code[ivm_abi::baseline::HEADER_BUDGET_OFFSET..ivm_abi::baseline::HEADER_ABI_VERSION_OFFSET]
-            .copy_from_slice(&2_u64.to_le_bytes());
+        let (code, _) = minimal_contract_artifact_with_header(
+            ivm::ProgramMetadata {
+                mode: ivm::ivm_mode::ZK,
+                max_cycles: 2,
+                ..ivm::ProgramMetadata::default()
+            },
+            ivm::CONTRACT_FEATURE_BIT_ZK,
+        );
         let code_hash = ivm::contract_code_hash(&code);
         let error = register_code_bytes(
             &authority,

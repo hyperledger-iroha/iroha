@@ -598,14 +598,15 @@ fn actual_raw_vm_rejection_retains_and_charges_consumed_work_once() {
     };
     let _fee_guard = crate::status::operator_status_test_guard();
     let (state, asset) = priced_fixture(None);
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     for _ in 0..100 {
         program.extend_from_slice(
-            &ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            &ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 5,
                 5,
                 1,
@@ -613,7 +614,7 @@ fn actual_raw_vm_rejection_retains_and_charges_consumed_work_once() {
             .to_le_bytes(),
         );
     }
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let gas_limit = 3;
     let fee = FeePaymentIntent::authority(
         vec![FeeChargeLimit::new(
@@ -675,20 +676,21 @@ fn local_vm_refusal_publishes_no_network_result_or_fee_and_same_source_can_retry
         ExecutionDeferral::VerifierArtifactsUnavailable,
     ] {
         let (state, asset) = priced_fixture(None);
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut program = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
+        }
+        .encode();
         program.extend_from_slice(
-            &ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            &ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 5,
                 5,
                 1,
             )
             .to_le_bytes(),
         );
-        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
         let fee = FeePaymentIntent::authority(
             vec![FeeChargeLimit::new(
                 FeeChargeKind::Nexus,

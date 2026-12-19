@@ -31,7 +31,7 @@ fn main() {
         }
     ";
     let options = kotodama_lang::compiler::CompilerOptions::default();
-    let profile = options.target_profile().expect("compiler target");
+    let profile = options.target_profile();
     let code = kotodama_lang::compiler::Compiler::new_with_options(options)
         .compile_source(src)
         .expect("compile");

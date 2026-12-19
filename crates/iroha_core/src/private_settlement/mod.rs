@@ -46,8 +46,10 @@ pub use availability::{
     verify_private_settlement_auditor_view_attestation_v1,
     verify_private_settlement_availability_share_v1,
 };
+pub use carrier::private_settlement_carrier_frame_bytes_v1;
 pub use committee::PrivateSettlementCommitteeErrorV1;
 pub use phase::{PrivateSettlementPhaseErrorV1, PrivateSettlementPhaseSignerV1};
+pub use policy::read as read_private_settlement_policy_v1;
 pub use protocol::{
     PrivateSettlementCommitteeAuthorityErrorV1, validate_private_settlement_committee_authority_v1,
 };

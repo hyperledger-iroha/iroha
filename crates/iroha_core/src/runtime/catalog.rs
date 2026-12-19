@@ -105,20 +105,15 @@ pub(crate) fn lifecycle_implementation_code() -> ImplementationCodeV1 {
 pub(crate) const BASELINE_COMMITMENT_SCHEME: &str = "iroha.world.lthash16.v1";
 /// Metering class of every baseline interface: the engine's native gas schedule.
 const BASELINE_METERING: &str = "native.baseline";
-/// ABI descriptor hash of the installed baseline host profile `abi.v1`: the frozen baseline
-/// engine's descriptor (`ivm::syscalls::compute_baseline_abi_hash`), captured at the anchor
-/// `77600a4840` (`specs/runtime/ivm_baseline_and_c10_profiles.md`) and moved once by the
-/// account-ID commitment cutover, whose `ACCOUNT_RECOVERY_PROPOSE` takes
-/// `r11=&NoritoBytes(AccountController)` (`specs/account_id_commitment.md` §6.6).
-pub(crate) const BASELINE_HOST_PROFILE_ABI_HASH: [u8; 32] = [
-    0x9e, 0xfc, 0x17, 0x99, 0xb2, 0x41, 0xb8, 0x7b, 0x11, 0xae, 0x2a, 0x86, 0x70, 0xa1, 0x3a, 0xe6,
-    0x2a, 0xe5, 0x6f, 0xef, 0xb4, 0x7e, 0xfd, 0xb3, 0xdd, 0x51, 0xc1, 0xc5, 0x53, 0x96, 0x36, 0x23,
+/// ABI V1 identity of the ordinary IVM host in the initial selection.
+const INITIAL_HOST_ABI_HASH: [u8; 32] = [
+    0x53, 0x70, 0x4f, 0x53, 0xd8, 0xca, 0x5e, 0xef, 0x21, 0x07, 0x7f, 0x3f, 0x67, 0x8b, 0x89, 0xdc,
+    0xd3, 0xd2, 0x48, 0xa7, 0xad, 0x25, 0xeb, 0x5e, 0x33, 0x51, 0x47, 0x43, 0xdc, 0xd7, 0x2c, 0xa5,
 ];
-/// Gas-schedule hash of the installed baseline host profile `abi.v1`: the frozen baseline
-/// engine's schedule (`ivm::gas::baseline::schedule_hash`), captured at the anchor.
-pub(crate) const BASELINE_HOST_PROFILE_METERING: [u8; 32] = [
-    0xaf, 0x5a, 0x27, 0xf5, 0xfc, 0x57, 0xeb, 0xfb, 0x9e, 0xae, 0x3c, 0x4f, 0x8a, 0x25, 0x09, 0x1c,
-    0xe7, 0x8d, 0x97, 0xff, 0x77, 0x97, 0xdb, 0xc3, 0xb3, 0x04, 0xa0, 0x09, 0x10, 0x69, 0x73, 0x1f,
+/// Metering schedule of the same immutable host definition.
+const INITIAL_HOST_METERING: [u8; 32] = [
+    0x46, 0xaa, 0x31, 0xd8, 0x28, 0xba, 0x8b, 0x2d, 0xbc, 0x61, 0x01, 0x75, 0x55, 0xb3, 0x68, 0x17,
+    0x39, 0x8b, 0xca, 0xed, 0x9f, 0x41, 0x7a, 0x54, 0xb5, 0x55, 0xb9, 0x27, 0xcc, 0xe6, 0xe4, 0xcf,
 ];
 /// Root-wide services of the baseline engine, sorted.
 const BASELINE_SERVICES: &[&str] = &[
@@ -708,13 +703,13 @@ impl ReleaseCatalog {
                     .collect(),
             },
         ))?;
-        // Frozen constants, never the hashes of whatever engine this build compiles: an installed
-        // definition never changes meaning (`specs/live_runtime_upgrades.md` §3.1).
+        // Pin the initial host independently of future additions to the release.
+        // Catalog tests recompute both digests with the canonical ABI and gas owners.
         let host_profile = catalog.publish(DefinitionDescriptorV1::HostProfile(
             HostProfileDescriptorV1 {
                 abi_version: 1,
-                abi_hash: BASELINE_HOST_PROFILE_ABI_HASH,
-                metering: BASELINE_HOST_PROFILE_METERING,
+                abi_hash: INITIAL_HOST_ABI_HASH,
+                metering: INITIAL_HOST_METERING,
             },
         ))?;
 

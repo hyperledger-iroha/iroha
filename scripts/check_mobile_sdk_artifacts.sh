@@ -445,6 +445,14 @@ require_literal() {
 REQUIRED_PROTOCOL_C_SYMBOLS=(
   connect_norito_bridge_abi_version
   connect_norito_zk_x509_prepare_ownership_signing_v1
+  connect_norito_parliament_wallet_revision_v1
+  connect_norito_parliament_wallet_register_v1
+  connect_norito_parliament_wallet_registration_frame_v1
+  connect_norito_parliament_wallet_disclosure_v1
+  connect_norito_parliament_wallet_vote_v1
+  connect_norito_parliament_wallet_finish_v1
+  connect_norito_parliament_wallet_cancel_v1
+  connect_norito_parliament_wallet_close_v1
   connect_norito_domain_id_validate_v1
   connect_norito_name_validate_v1
   connect_norito_free
@@ -595,6 +603,16 @@ REQUIRED_WALLET_JNI_SYMBOLS=(
 REQUIRED_LOAD_ORIGINAL_JNI_SYMBOLS=(
   Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletLoadOriginalNativeV1_validate
 )
+REQUIRED_PARLIAMENT_JNI_SYMBOLS=(
+  Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_revision
+  Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_register
+  Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_registrationFrame
+  Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_disclosure
+  Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_vote
+  Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_finish
+  Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_cancel
+  Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_close
+)
 REQUIRED_LAYOUT_JNI_SYMBOLS=(
   Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeBridgeAbiVersion
   Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeTranscodeInstruction
@@ -670,7 +688,7 @@ check_android_binary_symbols() {
       -v required_c="${REQUIRED_PROTOCOL_C_SYMBOLS[*]}" -v retired_c="${RETIRED_PROTOCOL_C_SYMBOLS[*]}" \
       -v retired_prefix="$RETIRED_KAGEMUSHA_C_PREFIX" -v retired_jni="${RETIRED_AUTH_JNI_SYMBOLS[*]}" \
       -v wallet_jni="${REQUIRED_WALLET_JNI_SYMBOLS[*]} ${REQUIRED_LOAD_ORIGINAL_JNI_SYMBOLS[*]}" \
-      -v other_jni="${REQUIRED_PRIVACY_JNI_SYMBOLS[*]} ${REQUIRED_LAYOUT_JNI_SYMBOLS[*]}" '
+      -v other_jni="${REQUIRED_PRIVACY_JNI_SYMBOLS[*]} ${REQUIRED_LAYOUT_JNI_SYMBOLS[*]} ${REQUIRED_PARLIAMENT_JNI_SYMBOLS[*]}" '
     function report(message) { print label " " message > "/dev/stderr"; failed = 1 }
     BEGIN {
       count_c = split(required_c, ordered_c)

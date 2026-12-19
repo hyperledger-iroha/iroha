@@ -61,7 +61,7 @@ struct VerifiedWithContracts {
     verified_contract_artifacts: BTreeMap<String, VerifiedContractArtifact>,
 }
 fn verify_contract_bytes(bytes: &[u8], expected_code_hash: &[u8; 32]) -> Result<(), String> {
-    // Deployable means the interface profile every root runs (the frozen baseline).
+    // The evidence must bind the ordinary ABI V1 interface.
     let authenticated_evidence =
         ivm::verify_contract_artifact_for_policy(bytes, ivm::SyscallPolicy::AbiV1).map_err(
             |error| format!("contract artifact is not deployable by this native runtime: {error}"),

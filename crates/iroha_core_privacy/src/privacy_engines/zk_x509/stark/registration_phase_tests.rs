@@ -222,7 +222,7 @@ fn deterministic_projection_proof_roundtrips_and_has_a_protocol_kat() {
     );
     assert_eq!(
         hex::encode(digest),
-        "b88503443f028a30d1168b59012ba5c214ce5983bc0a0f13dface7ec13286eec",
+        "c933bb65cd35b1e1fd31baa07d1887bb95e974f730bd4fc25835a35b8981a5b9",
         "update only when the canonical projection proof protocol intentionally changes"
     );
 }
@@ -282,7 +282,7 @@ fn deterministic_proof_roundtrips_and_has_unique_post_grinding_queries() {
     eprintln!("zk-x509-native-io-proof-sha256={}", hex::encode(digest));
     assert_eq!(
         hex::encode(digest),
-        "02eff3b64128bf43c7938dd4f994cf9e0519ef83c843cc2e5464c76df11461d9",
+        "5cd6ceddb31098b4a368f80d3e60c4b9c32367164dedff85da907f98f28b1664",
         "update only when the canonical proof protocol intentionally changes"
     );
 }

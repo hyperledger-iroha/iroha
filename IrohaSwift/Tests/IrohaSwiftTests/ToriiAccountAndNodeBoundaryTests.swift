@@ -2473,7 +2473,6 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         XCTAssertEqual(preflight.admission.maxTxBytes, 1_048_576)
         XCTAssertEqual(preflight.pipeline.signatureBatchMaxEd25519, 64)
         XCTAssertEqual(preflight.pipeline.ivmMaxCyclesUpperBound, 2_000_000)
-        XCTAssertEqual(preflight.pipeline.ivmAdmissionCycleLimit, 1_000_000)
         XCTAssertEqual(preflight.queue.queued, 2)
         XCTAssertEqual(preflight.fees.baseFee, "0.1")
         XCTAssertEqual(
@@ -2527,10 +2526,10 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         }
     }
 
-    func testPipelinePreflightRequiresPositiveCurrentCycleLimits() throws {
+    func testPipelinePreflightRejectsZeroTraceCeilingAndRetiredCycleLimit() throws {
         let cases = [
             """
-            {"signature_batch_max_ed25519":64,"signature_batch_max_secp256k1":16,"signature_batch_max_pqc":8,"signature_batch_max_bls":16,"overlay_max_instructions":0,"ivm_max_cycles_upper_bound":0,"ivm_admission_cycle_limit":1000000,"ivm_max_decoded_instructions":1048576}
+            {"signature_batch_max_ed25519":64,"signature_batch_max_secp256k1":16,"signature_batch_max_pqc":8,"signature_batch_max_bls":16,"overlay_max_instructions":0,"ivm_max_cycles_upper_bound":0,"ivm_max_decoded_instructions":1048576}
             """,
             """
             {"signature_batch_max_ed25519":64,"signature_batch_max_secp256k1":16,"signature_batch_max_pqc":8,"signature_batch_max_bls":16,"overlay_max_instructions":0,"ivm_max_cycles_upper_bound":2000000,"ivm_admission_cycle_limit":0,"ivm_max_decoded_instructions":1048576}

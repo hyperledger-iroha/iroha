@@ -34,7 +34,14 @@ def test_translated_height_and_failure_context(gate, items, before, after):
 
 @pytest.mark.parametrize(("item", "before", "after"), [
     ("cuts", "height.saturating_sub(1)", "height - 1"),
-    ("cuts", "&world.view(), chain, network, height", "&world.view(), chain, network, 0"),
+    ("cuts", "&current, chain, network, height", "&current, chain, network, 0"),
+    ("cuts", "let current = world.view();", "let current = another.view();"),
+    ("cuts", "validate_runtime_enactment_blocks(&current, budget)", "Ok(())"),
+    ("cuts", "validate_runtime_enactment_blocks(&previous, budget)", "Ok(())"),
+    ("cuts", "validate_runtime_enactment_blocks(&previous, budget)",
+     "validate_runtime_enactment_blocks(&world.view(), budget)"),
+    ("cuts", "validate_runtime_enactment_blocks(&current, budget)",
+     "validate_runtime_enactment_blocks(&current, &Default::default())"),
     ("cuts", "&previous, chain, network", "&world.view(), chain, network"),
     ("cuts", "&previous, chain, network", "&previous, chain, &Default::default()"),
     ("cuts", "&previous, chain, network", "&previous, &Default::default(), network"),

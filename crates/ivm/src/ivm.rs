@@ -9,7 +9,7 @@
 //! throughput implementations of host-side helpers, behind byte-identical fallbacks.
 use crate::error::VmTrap;
 use crate::{
-    IvmEngine, IvmProfileId, SyscallPolicy,
+    IvmProfileId, SyscallPolicy,
     contract_return_stack::ContractReturnStack,
     decoder,
     error::{Perm, VMError, VmTrapKind},
@@ -56,11 +56,8 @@ mod run_observers;
 use run_observers::{ObservationSlot, RunObservers};
 mod trace_logging;
 pub(crate) use literal_table::{DecodedLiteral, DecodedLiteralTable, decode_literal_table};
-mod baseline;
-pub use baseline::{BaselineConstraint, VmCycleBudget};
 mod diagnostic;
 mod engine;
-pub(crate) use engine::metering_schedule_hash;
 #[cfg(test)]
 mod snapshot;
 use crate::branch_hint::unlikely;
@@ -252,7 +249,7 @@ fn hardware_capabilities_snapshot() -> &'static HardwareCapabilities {
 }
 // Integration with the parallel execution module providing a persistent
 // scheduler and deterministic commit of transaction results.
-/// Hardware-acceleration policy applied when constructing an [`IVM`].
+/// Hardware-acceleration policy stored on an [`IVM`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccelerationPolicy {
     allow_cuda: bool,
@@ -294,7 +291,11 @@ impl AccelerationPolicy {
         self.allow_metal = allow;
         self
     }
-    /// Override SIMD backend selection. Unsupported choices fall back to scalar.
+    /// Override SIMD selection during each invocation, including host callbacks.
+    ///
+    /// `None` uses process policy and hardware detection, even inside another VM's
+    /// invocation. Unsupported choices fall back to scalar. Returning or unwinding
+    /// restores the calling thread's previous override.
     pub const fn with_forced_simd(mut self, choice: Option<SimdChoice>) -> Self {
         self.forced_simd = choice;
         self
@@ -698,36 +699,17 @@ struct PreparedOp {
     base_gas: Option<u64>,
 }
 impl PreparedOp {
-    /// Validate and price one decoded word with the rules of `engine`.
-    fn from_decoded(op: &crate::ivm_cache::DecodedOp, engine: IvmEngine) -> Result<Self, VMError> {
+    /// Validate and price one decoded C10 word.
+    fn from_decoded(op: &crate::ivm_cache::DecodedOp) -> Result<Self, VMError> {
         if !op.pc.is_multiple_of(WIDE_INSTRUCTION_LEN) {
             return Err(VMError::Trap(VmTrap::DecodeError));
         }
-        match engine {
-            IvmEngine::C10 => {
-                validate_instruction_word(op.inst)?;
-                Ok(Self {
-                    inst: op.inst,
-                    wide_op: instruction::wide::opcode(op.inst),
-                    base_gas: gas::cost_of(op.inst),
-                })
-            }
-            // The baseline admits every assigned opcode byte and reports a rejected word by its
-            // low 16 bits; it has no reserved-bit rule.
-            IvmEngine::Baseline => {
-                let wide_op = ivm_abi::baseline::instruction::wide::opcode(op.inst);
-                if !ivm_abi::baseline::instruction::wide::is_valid_opcode(wide_op) {
-                    return Err(VMError::Trap(VmTrap::InvalidOpcode(
-                        (op.inst & 0xFFFF) as u16,
-                    )));
-                }
-                Ok(Self {
-                    inst: op.inst,
-                    wide_op,
-                    base_gas: gas::baseline::cost_of(op.inst),
-                })
-            }
-        }
+        validate_instruction_word(op.inst)?;
+        Ok(Self {
+            inst: op.inst,
+            wide_op: instruction::wide::opcode(op.inst),
+            base_gas: gas::cost_of(op.inst),
+        })
     }
     fn fetched(&self) -> FetchedOp {
         FetchedOp {
@@ -748,7 +730,6 @@ impl PreparedProgram {
         decoded: &[crate::ivm_cache::DecodedOp],
         instruction_len: usize,
         budget: Option<&AllocationBudget>,
-        engine: IvmEngine,
     ) -> Result<crate::cache_memory::SharedAllocation<PreparedOp>, VMError> {
         let expected_len = decoded.len().saturating_mul(WIDE_INSTRUCTION_LEN as usize);
         if instruction_len != expected_len {
@@ -758,7 +739,7 @@ impl PreparedProgram {
             if op.pc != (idx as u64).saturating_mul(WIDE_INSTRUCTION_LEN) {
                 return Err(VMError::Trap(VmTrap::DecodeError));
             }
-            PreparedOp::from_decoded(op, engine)
+            PreparedOp::from_decoded(op)
         });
         match budget {
             Some(budget) => {
@@ -809,9 +790,9 @@ impl PreparedProgram {
         self.ops.belongs_to(budget)
     }
 }
-/// Engine whose rules validated and priced the stream, and the SHA-256 of its code bytes.
-/// The same bytes prepared by two engines are distinct entries.
-type PreparedProgramCacheKey = (IvmEngine, [u8; 32]);
+/// SHA-256 of the instruction bytes. Each caller checks its own syscall policy
+/// and literal bindings before using the shared, identically priced operations.
+type PreparedProgramCacheKey = [u8; 32];
 struct PreparedProgramCache {
     map: HashMap<PreparedProgramCacheKey, crate::cache_memory::SharedAllocation<PreparedOp>>,
     order: VecDeque<PreparedProgramCacheKey>,
@@ -827,32 +808,23 @@ impl PreparedProgramCache {
             bytes: 0,
         }
     }
-    fn key_for(code: &[u8], engine: IvmEngine) -> PreparedProgramCacheKey {
-        let mut hasher = Sha256::new();
-        hasher.update(code);
-        let hash = hasher.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&hash);
-        (engine, out)
-    }
     fn get_or_prepare(
         &mut self,
         code: &[u8],
         decoded: &[crate::ivm_cache::DecodedOp],
-        engine: IvmEngine,
     ) -> Result<crate::cache_memory::SharedAllocation<PreparedOp>, VMError> {
         if crate::ivm_cache::cache_limits().capacity == 0
             || crate::cache_memory::memory_stats().limit_bytes == 0
         {
             self.clear_storage();
-            return PreparedProgram::prepare_ops(decoded, code.len(), None, engine);
+            return PreparedProgram::prepare_ops(decoded, code.len(), None);
         }
-        let key = Self::key_for(code, engine);
+        let key: PreparedProgramCacheKey = Sha256::digest(code).into();
         if let Some(hit) = self.map.get(&key).cloned() {
             self.touch(key);
             return Ok(hit);
         }
-        let prepared = PreparedProgram::prepare_ops(decoded, code.len(), None, engine)?;
+        let prepared = PreparedProgram::prepare_ops(decoded, code.len(), None)?;
         // Both instruction caches share one allocation-owned byte budget.
         // Evicted borrowers can keep it full; never wait for their execution.
         while !prepared.try_retain() {
@@ -958,17 +930,17 @@ pub(crate) fn validate_indexed_literal_instructions(
 }
 fn validate_generic_program_syscalls(
     decoded: &[crate::ivm_cache::DecodedOp],
-    engine: IvmEngine,
+    profile: IvmProfileId,
 ) -> Result<(), VMError> {
+    let policy = profile.policy();
     for op in decoded {
-        // The baseline also reaches syscalls through its 8-bit `SCALL` and 24-bit `SYSTEM`.
-        let Some(number) = engine.syscall_number(op.inst) else {
+        let Some(number) = instruction::wide::decoded_syscall_number(op.inst) else {
             continue;
         };
-        if !crate::syscalls::is_syscall_allowed(SyscallPolicy::AbiV1, number) {
+        if !crate::syscalls::is_syscall_allowed(policy, number) {
             return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
-        if !crate::syscalls::is_generic_program_syscall_allowed(SyscallPolicy::AbiV1, number) {
+        if !crate::syscalls::is_generic_program_syscall_allowed(policy, number) {
             return Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed {
                 syscall: number,
             }));
@@ -1003,7 +975,6 @@ pub(crate) fn prepare_instruction_stream(
     first_pc: u64,
     literals: &[DecodedLiteral],
     budget: Option<&AllocationBudget>,
-    engine: IvmEngine,
 ) -> Result<PreparedProgram, VMError> {
     // A prepared-cache hit is keyed by code bytes, so validate the caller's
     // decoded stream against those bytes before looking up or sharing any ops.
@@ -1011,12 +982,12 @@ pub(crate) fn prepare_instruction_stream(
     validate_indexed_literal_instructions(decoded, literals)?;
     let prepared_ops = if let Some(budget) = budget {
         // Original State custody never enters the code-only global cache.
-        PreparedProgram::prepare_ops(decoded, code.len(), Some(budget), engine)?
+        PreparedProgram::prepare_ops(decoded, code.len(), Some(budget))?
     } else {
         let mut guard = prepared_program_cache()
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        guard.get_or_prepare(code, decoded, engine)?
+        guard.get_or_prepare(code, decoded)?
     };
     PreparedProgram::from_prepared_ops(prepared_ops, first_pc, code.len())
 }
@@ -1024,8 +995,6 @@ struct ProgramLoadImage<'a> {
     code_region: &'a [u8],
     metadata: ProgramMetadata,
     profile: IvmProfileId,
-    /// Logical vector length a baseline header declared; zero for C10 images.
-    vector_length: u8,
     contract_interface:
         Option<crate::cache_memory::SharedValue<crate::metadata::EmbeddedContractInterfaceV1>>,
     contract_debug: Option<EmbeddedContractDebugInfoV1>,
@@ -1243,10 +1212,8 @@ pub struct IVM {
     max_vector_lanes: usize,
     max_cycles: u64,
     metadata: ProgramMetadata,
-    /// Profile (engine and named policy) of the installed image.
+    /// Authenticated host profile of the installed image.
     profile: IvmProfileId,
-    /// Machine state only the baseline engine reads.
-    baseline: baseline::BaselineMachine,
     /// A partially installed image must never run with mismatched code and policy.
     /// Only a complete successful load can clear this quarantine; reset cannot.
     program_image_valid: bool,
@@ -1496,7 +1463,6 @@ impl IVM {
             Some(budget) => Registers::try_new_with_memory_budget(budget)?,
             None => Registers::try_new()?,
         };
-        vector::set_thread_forced_simd(config.acceleration().forced_simd());
         let max_vector_lanes = {
             #[cfg(target_arch = "x86_64")]
             {
@@ -1523,7 +1489,7 @@ impl IVM {
         // based on configuration. Avoid initializing a large global pool here to
         // reduce oversubscription when multiple thread pools coexist.
         let scheduler_limits = crate::parallel::default_scheduler_limits();
-        let mut vm = IVM {
+        Ok(IVM {
             cache_reservation: crate::cache_memory::MemoryReservation::active_unmeasured(0),
             registers,
             memory: mem,
@@ -1565,7 +1531,6 @@ impl IVM {
             max_cycles: 0,
             metadata: ProgramMetadata::default(),
             profile: IvmProfileId::C10_ABI_V1,
-            baseline: baseline::BaselineMachine::default(),
             program_image_valid: true,
             code_hash: [0u8; 32],
             contract_interface: None,
@@ -1597,15 +1562,9 @@ impl IVM {
             last_diagnostic: None,
             pc_alignment: 0,
             input_bump_next: 0,
-            acceleration_policy: AccelerationPolicy::deterministic(),
+            acceleration_policy: config.acceleration(),
             hardware_capabilities: config.capabilities,
-        };
-        vm.set_acceleration_policy(config.acceleration());
-        Ok(vm)
-    }
-    fn apply_acceleration_policy(&mut self, policy: AccelerationPolicy) {
-        self.acceleration_policy = policy;
-        vector::set_thread_forced_simd(policy.forced_simd());
+        })
     }
     /// Enable or disable zero-knowledge features.
     ///
@@ -1678,7 +1637,6 @@ impl IVM {
         self.scrub_private_state()?;
         self.metadata = ProgramMetadata::default();
         self.profile = IvmProfileId::C10_ABI_V1;
-        self.baseline.install(self.profile, 0, 0);
         self.max_cycles = 0;
         self.zk_mode = false;
         // Preserve INPUT/STACK contents but reset HEAP/OUTPUT for a clean run.
@@ -1746,21 +1704,20 @@ impl IVM {
         }
         program_load::prepare(program, Some(self))
     }
-    /// Validate under one explicitly resolved profile, including the frozen baseline profile.
+    /// Validate under the explicitly resolved host profile.
     ///
     /// # Errors
-    /// Preserves the profile engine's exact protocol rejection or local resource refusal.
+    /// Preserves the selected profile's exact protocol rejection or local resource refusal.
     pub fn validate_program_for_profile(
         program: &[u8],
         profile: IvmProfileId,
     ) -> Result<(), VMError> {
         program_load::prepare_for_profile(program, None, profile)
     }
-    /// Load a program under one explicitly resolved profile, including the frozen baseline
-    /// profile ([`IvmProfileId::BASELINE_ABI_V1`]).
+    /// Load a program under the explicitly resolved host profile.
     ///
     /// # Errors
-    /// Preserves the profile engine's exact protocol rejection or local resource refusal.
+    /// Preserves the selected profile's exact protocol rejection or local resource refusal.
     pub fn load_program_for_profile(
         &mut self,
         program: &[u8],
@@ -1835,7 +1792,6 @@ impl IVM {
             code_region: contract.code_region(),
             metadata: contract.metadata().clone(),
             profile: contract.profile_id(),
-            vector_length: contract.vector_length(),
             contract_interface: Some(contract.shared_contract_interface()),
             contract_debug: None,
             literal_table,
@@ -1873,18 +1829,12 @@ impl IVM {
         self.call_layouts = call_layouts;
         self.metadata = image.metadata.clone();
         self.profile = image.profile;
-        self.baseline
-            .install(image.profile, image.metadata.mode, image.vector_length);
         self.contract_interface = image.contract_interface;
         self.contract_debug = image.contract_debug;
         self.literal_table = image.literal_table;
-        // The C10 header parser requires a nonzero trace bound exactly for ZK programs; a baseline
-        // ZK image without one pads to the default trace length.
+        // A nonzero trace bound is required exactly for ZK programs.
         self.max_cycles = image.metadata.max_cycles;
         self.zk_mode = image.metadata.mode & crate::metadata::mode::ZK != 0;
-        if image.profile.engine() == IvmEngine::Baseline && self.zk_mode && self.max_cycles == 0 {
-            self.max_cycles = zk::MAX_CYCLES;
-        }
         // Overlay code while preserving INPUT/STACK contents that may have
         // been preloaded by the host/tests. HEAP/OUTPUT are cleared per load.
         self.predecoded = image.predecoded;
@@ -2236,9 +2186,10 @@ impl IVM {
     pub fn set_hardware_capabilities(&mut self, capabilities: HardwareCapabilities) {
         self.hardware_capabilities = Some(capabilities);
     }
-    /// Update the acceleration policy without discovering optional accelerators.
+    /// Update the VM's policy without discovering hardware or modifying this thread.
+    /// The next invocation uses the updated SIMD override.
     pub fn set_acceleration_policy(&mut self, policy: AccelerationPolicy) {
-        self.apply_acceleration_policy(policy);
+        self.acceleration_policy = policy;
     }
     /// Query whether policy enables Metal in the diagnostic capability snapshot.
     /// A disabled policy returns immediately; actual dispatch independently qualifies hardware.
@@ -2662,7 +2613,6 @@ impl IVM {
         self.last_staged_syscall = None;
         self.argument_decode_prepaid_gas = None;
         self.captured_root_tables = None;
-        self.baseline.reset();
         Ok(())
     }
     /// Capture the current post-load state as a reusable execution baseline.
@@ -2821,12 +2771,10 @@ impl IVM {
             || !matches!(self.step_log.allocated_bytes(), Ok(0))
             || !matches!(self.delta_trace.allocated_bytes(), Ok(0))
             || !matches!(self.pc_trace.allocated_bytes(), Ok(0))
-            || self.baseline.constraints.capacity() != 0
         {
             return false;
         }
         self.host = None;
-        self.baseline.active_cycle_budget = None;
         self.contract_return_stack.compact_for_cache();
         let Some(log) = self.reg_log.as_ref() else {
             return false;
@@ -3291,13 +3239,8 @@ impl IVM {
         })
     }
     /// Get the Merkle root of the register file.
-    ///
-    /// A baseline image commits all 256 registers; a C10 image commits its 32.
     pub fn register_root(&self) -> [u8; 32] {
-        match self.engine() {
-            IvmEngine::C10 => *self.registers.merkle_root().as_ref(),
-            IvmEngine::Baseline => *self.registers.baseline_merkle_root().as_ref(),
-        }
+        *self.registers.merkle_root().as_ref()
     }
     pub fn trace_mode(&self) -> TraceMode {
         self.trace_mode
@@ -6133,18 +6076,18 @@ mod tests {
         // Reject inconsistency both before preparation and after a valid call
         // may have warmed the code-keyed prepared cache.
         assert!(matches!(
-            prepare_instruction_stream(&code, &wrong_word, 0, &[], None, IvmEngine::C10),
+            prepare_instruction_stream(&code, &wrong_word, 0, &[], None),
             Err(VMError::Trap(VmTrap::DecodeError))
         ));
-        assert!(prepare_instruction_stream(&code, &valid, 0, &[], None, IvmEngine::C10).is_ok());
+        assert!(prepare_instruction_stream(&code, &valid, 0, &[], None).is_ok());
         for decoded in [&wrong_word[..], &wrong_pc[..], &[][..]] {
             assert!(matches!(
-                prepare_instruction_stream(&code, decoded, 0, &[], None, IvmEngine::C10),
+                prepare_instruction_stream(&code, decoded, 0, &[], None),
                 Err(VMError::Trap(VmTrap::DecodeError))
             ));
         }
         assert!(matches!(
-            prepare_instruction_stream(&code[..3], &[], 0, &[], None, IvmEngine::C10),
+            prepare_instruction_stream(&code[..3], &[], 0, &[], None),
             Err(VMError::Trap(VmTrap::DecodeError))
         ));
     }
@@ -6712,7 +6655,7 @@ seiyaku Demo {
   }
 }
 "#;
-        let output = kotodama_lang::session::CompilerSession::c10()
+        let output = kotodama_lang::session::CompilerSession::default()
             .build(kotodama_lang::session::CompileRequest {
                 source,
                 source_name: Some("contracts/runtime_trap.ko"),
@@ -6953,25 +6896,6 @@ seiyaku Demo {
         assert_eq!(cfg.capabilities(), builder.config().capabilities());
     }
     #[test]
-    fn config_forced_simd_overrides_detection() {
-        set_banner_enabled(false);
-        let _simd_guard = vector::forced_simd_test_lock();
-        let prev = vector::set_thread_forced_simd(None);
-        let cfg = IvmConfig::adaptive(128).with_forced_simd(Some(SimdChoice::Scalar));
-        let vm = IVM::with_config(cfg).suppress_startup_banner().build();
-        assert_eq!(
-            vm.acceleration_policy().forced_simd(),
-            Some(SimdChoice::Scalar)
-        );
-        assert_eq!(vector::simd_choice(), SimdChoice::Scalar);
-        match prev {
-            Some(choice) => {
-                vector::set_thread_forced_simd(Some(choice));
-            }
-            None => vector::clear_thread_forced_simd(),
-        }
-    }
-    #[test]
     fn adaptive_config_suppressed_helpers() {
         set_banner_enabled(false);
         let (cfg, builder) = IvmBuilder::adaptive_config_suppressed(700);
@@ -7108,12 +7032,11 @@ mod failed_program_install_tests {
     fn compiled(policy: SyscallPolicy) -> PreparedContract {
         let bytes = Compiler::new_with_options(CompilerOptions {
             host_policy: policy,
-            ..CompilerOptions::c10()
+            ..CompilerOptions::default()
         })
         .compile_source("seiyaku CompleteImage { view fn main() authorize(anyone) { () } }")
         .unwrap();
-        let profile = IvmProfileId::of_engine_policy(crate::IvmEngine::C10, policy)
-            .expect("C10 implements every named policy");
+        let profile = IvmProfileId::of_policy(policy);
         crate::prepare_contract_for_profile(Arc::<[u8]>::from(bytes), profile).unwrap()
     }
 

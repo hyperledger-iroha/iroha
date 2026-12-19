@@ -11,70 +11,34 @@ use super::*;
 /// Test-only selection IDs derived from the account-commitment release catalog.
 /// The certified Taira read-scope predecessor and successor are different authorities.
 pub(crate) const CANDIDATE_KEYED: &str =
-    "17e1b8a87b04f00302fbbfc9178cf17c5a03cda19df8a42c3c037bc47c99fa13";
+    "1dc0a1e04d9b646901874a4ccbd8135ffccba9e83f0c1fa6e2678d3fe6701a23";
 /// Keyed selection after activating only the scoped-read permission.
 pub(crate) const CANDIDATE_SCOPED: &str =
-    "bfc1fdc017bfb6cc08b16ea6aeb4fc4b3662ddcc33b4d04711e4a59eb79c8ee5";
+    "1d92f9411b1c524583cf6295bffa2e130cea53658d713f9a9e747f4914e34ee5";
 
 const PINNED: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../specs/runtime_baseline_catalog.json"
 );
 
-/// Verify both the pre-C10 anchor and the live profile after the recovery ABI change.
+/// The catalog pin covers the ordinary C10 host from the initial selection.
 #[test]
-fn baseline_host_profile_is_the_frozen_engine_descriptor() {
-    const HOST_PROFILE_DESCRIPTOR: &[u8] = include_bytes!(
-        "../../../../ivm/tests/fixtures/baseline_v1/descriptors/host_profile_abi_v1.descriptor.bin"
-    );
-    assert_eq!(
-        BASELINE_HOST_PROFILE_ABI_HASH,
-        ivm::syscalls::compute_baseline_abi_hash(),
-        "the frozen ABI hash is the baseline engine's descriptor"
-    );
-    assert_eq!(
-        BASELINE_HOST_PROFILE_ABI_HASH,
-        ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        "the interface policy runs the baseline engine"
-    );
-    assert_eq!(
-        BASELINE_HOST_PROFILE_METERING,
-        <[u8; 32]>::from(ivm::gas::baseline::schedule_hash()),
-        "the frozen metering hash is the baseline engine's schedule"
-    );
+fn initial_host_profile_matches_the_abi_and_schedule() {
+    let catalog = release_catalog().expect("catalog");
     let descriptor = DefinitionDescriptorV1::HostProfile(HostProfileDescriptorV1 {
         abi_version: 1,
-        abi_hash: BASELINE_HOST_PROFILE_ABI_HASH,
-        metering: BASELINE_HOST_PROFILE_METERING,
+        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        metering: ivm::gas::schedule_hash().into(),
     });
-    let anchor = DefinitionDescriptorV1::HostProfile(HostProfileDescriptorV1 {
-        abi_version: 1,
-        abi_hash: include_bytes!(
-            "../../../../ivm/tests/fixtures/baseline_v1/artifacts/asm/arith_all.to.bin"
-        )[17..49]
-            .try_into()
-            .expect("anchor header ABI hash"),
-        metering: BASELINE_HOST_PROFILE_METERING,
-    });
-    assert_eq!(
-        anchor
-            .canonical_bytes()
-            .expect("encode anchor host profile"),
-        HOST_PROFILE_DESCRIPTOR,
-        "the anchor differs from the live profile only in its ABI hash"
-    );
-    let catalog = release_catalog().expect("catalog");
     let id = descriptor.id().expect("host profile id");
     assert_eq!(
-        hex::encode(id.0),
-        "2bbf19c2da8be6ff3ccc8ef7a275dc35b5be40684abd5efa03f5fee5e693ad05"
+        id,
+        crate::smartcontracts::ivm::profile::ResolvedIvmProfile::interface_default()
+            .definition_id()
     );
     assert!(catalog.baseline.active.contains(&id));
     assert!(catalog.baseline_definitions.contains(&id));
-    assert_eq!(
-        hex::encode(catalog.baseline_id.0),
-        "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
-    );
+    assert_eq!(catalog.definitions[&id], descriptor);
 }
 
 #[test]
