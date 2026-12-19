@@ -1,16 +1,17 @@
 //! Transaction-local raw quantity write detection around the original MV journal.
 //!
-//! Read access preserves the original borrowed MV view. Every raw mutable lease,
+//! The value journal keeps up to three existing rows private. Each read
+//! sees their current value, including readback by a later fee instruction. Every raw mutable lease,
 //! insert and remove latches refusal independently of an enclosing callback.
 //! Only the sibling quantity owner can use the separate typed write methods.
-//! Dropping this owner drops the same MV checkpoint, so refusal rolls back with
-//! the business transaction rather than leaking into the parent block.
+//! Structural edits open the ordinary checkpoints. Both forms of private
+//! custody roll back on refusal before the parent observes any write.
 
 use std::{borrow::Borrow, ops::RangeBounds};
 
 use mv::{
     Key, Value,
-    storage::{StorageReadOnly, Transaction},
+    storage::{StorageReadOnly, ValueTransaction},
 };
 
 use iroha_data_model::{
@@ -69,7 +70,7 @@ impl AssetDefinitionMetadataMut<'_> {
     }
 }
 
-impl QuantityStorageTransaction<'_, AssetDefinitionId, AssetDefinition> {
+impl QuantityStorageTransaction<'_, '_, AssetDefinitionId, AssetDefinition> {
     /// Initialize one genuinely absent definition with zero supply. This closed
     /// port cannot replace a lifecycle, change a quantity, or clear an earlier
     /// raw-write observation; the original registration owner supplies the key.
@@ -135,22 +136,14 @@ impl QuantityStorageTransaction<'_, AssetDefinitionId, AssetDefinition> {
         after: Quantity,
         plan: &mut QuantityWritePlan<QuantityWriteKey, Quantity>,
     ) -> bool {
-        let Some(before) = self
-            .inner
-            .get(key)
-            .map(iroha_data_model::asset::AssetDefinition::total_quantity)
-        else {
+        let Some(definition) = self.inner.get_mut(key) else {
             return false;
         };
-        let permit = plan.consume_supply(key, before, &after);
+        let permit = plan.consume_supply(key, definition.total_quantity(), &after);
         if permit.is_err() {
             self.raw_write = true;
         }
-        // No callback or externally supplied mutation lies between inspection and write.
-        self.inner
-            .get_mut(key)
-            .expect("retained original definition")
-            .total_quantity = after;
+        definition.total_quantity = after;
         if let Ok(permit) = permit {
             permit.applied();
         }
@@ -158,7 +151,7 @@ impl QuantityStorageTransaction<'_, AssetDefinitionId, AssetDefinition> {
     }
 }
 
-impl QuantityStorageTransaction<'_, AssetId, AssetValue> {
+impl QuantityStorageTransaction<'_, '_, AssetId, AssetValue> {
     /// Use a single live lookup for both physical presence and the exact write
     /// permit. On absence the caller must first emit creation and index the
     /// holder. No touch, permit consumption or raw-write observation occurs then.
@@ -168,14 +161,20 @@ impl QuantityStorageTransaction<'_, AssetId, AssetValue> {
         after: AssetValue,
         plan: Option<&mut QuantityWritePlan<QuantityWriteKey, Quantity>>,
     ) -> Result<(), AssetValue> {
-        let Some(before) = self.inner.get(key) else {
+        let Some(slot) = self.inner.get_mut(key) else {
             return Err(after);
         };
         let permit = plan.and_then(|plan| {
-            plan.consume_balance(key, before.as_ref(), after.as_ref())
+            plan.consume_balance(key, slot.as_ref(), after.as_ref())
                 .ok()
         });
-        self.apply_balance(key.clone(), Some(after), permit);
+        if permit.is_none() {
+            self.raw_write = true;
+        }
+        *slot = after;
+        if let Some(permit) = permit {
+            permit.applied();
+        }
         Ok(())
     }
 
@@ -217,14 +216,14 @@ impl QuantityStorageTransaction<'_, AssetId, AssetValue> {
 }
 
 /// The original quantity storage transaction and a sticky raw-write observation.
-pub struct QuantityStorageTransaction<'block, K: Key, V: Value> {
-    inner: Transaction<'block, K, V>,
+pub struct QuantityStorageTransaction<'block, 'store, K: Key, V: Value> {
+    inner: ValueTransaction<'block, 'store, K, V>,
     raw_write: bool,
 }
 
-impl<'block, K: Key, V: Value> QuantityStorageTransaction<'block, K, V> {
+impl<'block, 'store, K: Key, V: Value> QuantityStorageTransaction<'block, 'store, K, V> {
     /// Retain the exact MV rollback owner without reconstructing its contents.
-    pub(super) fn new(inner: Transaction<'block, K, V>) -> Self {
+    pub(super) fn new(inner: ValueTransaction<'block, 'store, K, V>) -> Self {
         Self {
             inner,
             raw_write: false,
@@ -267,21 +266,23 @@ impl<'block, K: Key, V: Value> QuantityStorageTransaction<'block, K, V> {
 
 // Read-only dereferencing preserves original view/preimage/touched-key access.
 // There is intentionally no DerefMut and no mutable-inner/into-inner accessor.
-impl<'block, K: Key, V: Value> std::ops::Deref for QuantityStorageTransaction<'block, K, V> {
-    type Target = Transaction<'block, K, V>;
+impl<'block, 'store, K: Key, V: Value> std::ops::Deref
+    for QuantityStorageTransaction<'block, 'store, K, V>
+{
+    type Target = ValueTransaction<'block, 'store, K, V>;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
 }
 
-impl<K: Key, V: Value> StorageReadOnly<K, V> for QuantityStorageTransaction<'_, K, V> {
+impl<K: Key, V: Value> StorageReadOnly<K, V> for QuantityStorageTransaction<'_, '_, K, V> {
     type Iter<'a>
-        = <Transaction<'a, K, V> as StorageReadOnly<K, V>>::Iter<'a>
+        = <ValueTransaction<'a, 'a, K, V> as StorageReadOnly<K, V>>::Iter<'a>
     where
         Self: 'a;
     type RangeIter<'a>
-        = <Transaction<'a, K, V> as StorageReadOnly<K, V>>::RangeIter<'a>
+        = <ValueTransaction<'a, 'a, K, V> as StorageReadOnly<K, V>>::RangeIter<'a>
     where
         Self: 'a;
 
@@ -357,7 +358,7 @@ mod tests {
         let storage = Storage::<AssetDefinitionId, AssetDefinition>::default();
         let mut block = storage.block();
         {
-            let mut transaction = QuantityStorageTransaction::new(block.transaction());
+            let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
             transaction
                 .register_empty_definition(id.clone(), definition.clone())
                 .unwrap();
@@ -368,7 +369,7 @@ mod tests {
             block.get(&id).is_none(),
             "the original transaction owns rollback"
         );
-        let mut transaction = QuantityStorageTransaction::new(block.transaction());
+        let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
         transaction
             .register_empty_definition(id.clone(), definition.clone())
             .unwrap();
@@ -386,7 +387,7 @@ mod tests {
                 storage.insert(id.clone(), original.clone());
             }
             let mut block = storage.block();
-            let mut transaction = QuantityStorageTransaction::new(block.transaction());
+            let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
             if mutation != 1 {
                 definition.total_quantity = Quantity::zero();
             }
@@ -417,7 +418,7 @@ mod tests {
         definition.total_quantity = Quantity::zero();
         let storage = Storage::<AssetDefinitionId, AssetDefinition>::default();
         let mut block = storage.block();
-        let mut transaction = QuantityStorageTransaction::new(block.transaction());
+        let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
         assert!(transaction.remove(id.clone()).is_none());
         assert!(transaction.has_raw_write());
         transaction
@@ -438,8 +439,8 @@ mod tests {
         balances.insert(alice.clone(), AssetValue::new(Quantity::from(10_u32)));
         let mut definition_block = definitions.block();
         let mut balance_block = balances.block();
-        let mut definitions = QuantityStorageTransaction::new(definition_block.transaction());
-        let mut balances = QuantityStorageTransaction::new(balance_block.transaction());
+        let mut definitions = QuantityStorageTransaction::new(definition_block.value_transaction());
+        let mut balances = QuantityStorageTransaction::new(balance_block.value_transaction());
         let mut plan = QuantityWritePlan::new(
             vec![
                 expected(QuantityWriteKey::Balance(alice.clone()), 10, 9),
@@ -498,7 +499,7 @@ mod tests {
             3,
         )
         .unwrap();
-        let mut child = QuantityStorageTransaction::new(block.transaction());
+        let mut child = QuantityStorageTransaction::new(block.value_transaction());
         assert_eq!(
             child.replace_present_balance(&absent, value(9), Some(&mut plan)),
             Err(value(9))
@@ -518,7 +519,7 @@ mod tests {
         assert_eq!(child.get(&payer), Some(&value(3)));
         drop(child);
         assert_eq!(block.get(&payer), Some(&value(10)));
-        let mut raw = QuantityStorageTransaction::new(block.transaction());
+        let mut raw = QuantityStorageTransaction::new(block.value_transaction());
         raw.replace_present_balance(&payer, value(0), None).unwrap();
         assert!(raw.has_raw_write());
         raw.apply();
@@ -532,7 +533,7 @@ mod tests {
         let mut balances = Storage::<AssetId, AssetValue>::default();
         balances.insert(alice.clone(), AssetValue::new(Quantity::from(10_u32)));
         let mut balance_block = balances.block();
-        let mut balances = QuantityStorageTransaction::new(balance_block.transaction());
+        let mut balances = QuantityStorageTransaction::new(balance_block.value_transaction());
         let mut plan = QuantityWritePlan::new(
             vec![expected(QuantityWriteKey::Balance(alice.clone()), 10, 9)],
             1,
@@ -555,7 +556,7 @@ mod tests {
         let mut definitions = Storage::<AssetDefinitionId, AssetDefinition>::default();
         definitions.insert(id.clone(), definition);
         let mut definition_block = definitions.block();
-        let mut definitions = QuantityStorageTransaction::new(definition_block.transaction());
+        let mut definitions = QuantityStorageTransaction::new(definition_block.value_transaction());
         let mut plan = QuantityWritePlan::new(
             vec![expected(QuantityWriteKey::Supply(id.clone()), 17, 22)],
             1,
@@ -580,7 +581,7 @@ mod tests {
         let mut storage = Storage::<AssetId, AssetValue>::default();
         storage.insert(alice.clone(), AssetValue::new(Quantity::from(10_u32)));
         let mut block = storage.block();
-        let mut transaction = QuantityStorageTransaction::new(block.transaction());
+        let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
         let mut plan = QuantityWritePlan::new(
             vec![
                 expected(QuantityWriteKey::Balance(alice.clone()), 10, 9),
@@ -590,7 +591,7 @@ mod tests {
         )
         .unwrap();
         let callback =
-            |transaction: &mut QuantityStorageTransaction<'_, AssetId, AssetValue>,
+            |transaction: &mut QuantityStorageTransaction<'_, '_, AssetId, AssetValue>,
              plan: &mut QuantityWritePlan<QuantityWriteKey, Quantity>| {
                 transaction.write_balance(
                     alice.clone(),
@@ -624,7 +625,7 @@ mod tests {
         let mut storage = Storage::<AssetDefinitionId, AssetDefinition>::default();
         storage.insert(id.clone(), original);
         let mut block = storage.block();
-        let mut transaction = QuantityStorageTransaction::new(block.transaction());
+        let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
         {
             let mut metadata = transaction.metadata_mut(&id).unwrap();
             metadata
@@ -654,7 +655,7 @@ mod tests {
         let mut storage = Storage::<AssetDefinitionId, AssetDefinition>::default();
         storage.insert(id.clone(), original);
         let mut block = storage.block();
-        let mut transaction = QuantityStorageTransaction::new(block.transaction());
+        let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
         {
             let definition = transaction.get_mut(&id).unwrap();
             definition.total_quantity = Quantity::from(99_u32);
@@ -683,7 +684,7 @@ mod tests {
         let mut storage = Storage::<u64, u64>::default();
         storage.insert(1, 10);
         let mut block = storage.block();
-        let transaction = QuantityStorageTransaction::new(block.transaction());
+        let transaction = QuantityStorageTransaction::new(block.value_transaction());
         assert!(!transaction.has_raw_write());
         assert_eq!(transaction.get(&1), Some(&10));
         assert_eq!(transaction.get_before_transaction(&1), Some(&10));
@@ -703,7 +704,7 @@ mod tests {
         let mut storage = Storage::<u64, u64>::default();
         storage.insert(1, 10);
         let mut block = storage.block();
-        let mut transaction = QuantityStorageTransaction::new(block.transaction());
+        let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
         assert!(transaction.get_mut(&99).is_none());
         assert!(!transaction.has_raw_write());
         let value = transaction.get_mut(&1).unwrap();
@@ -719,7 +720,7 @@ mod tests {
         let mut storage = Storage::<u64, u64>::default();
         storage.insert(1, 10);
         let mut block = storage.block();
-        let mut transaction = QuantityStorageTransaction::new(block.transaction());
+        let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
         assert_eq!(transaction.insert(1, 10), Some(10));
         assert!(transaction.has_raw_write());
         assert_eq!(transaction.insert(2, 20), None);
@@ -736,12 +737,12 @@ mod tests {
         storage.insert(1, 10);
         let mut block = storage.block();
         {
-            let mut transaction = QuantityStorageTransaction::new(block.transaction());
+            let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
             transaction.insert(1, 20);
             assert!(transaction.has_raw_write());
         }
         assert_eq!(block.get(&1), Some(&10));
-        let mut transaction = QuantityStorageTransaction::new(block.transaction());
+        let mut transaction = QuantityStorageTransaction::new(block.value_transaction());
         assert!(!transaction.has_raw_write());
         transaction.insert(1, 30);
         assert!(transaction.has_raw_write());

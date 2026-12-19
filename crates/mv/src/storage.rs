@@ -1504,7 +1504,7 @@ mod block {
 pub use block::{Block, Transaction};
 #[path = "storage/deferred_transaction.rs"]
 mod deferred_transaction;
-pub use deferred_transaction::DeferredTransaction;
+pub use deferred_transaction::{DeferredTransaction, ValueIter, ValueTransaction};
 
 // Both forms of an untouched ordinary child advance exactly one generation
 // of the enclosing write observation. Exhaustion must poison the same owner.

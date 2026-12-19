@@ -224,6 +224,16 @@ impl ParentServicePreparation {
         Some((&parent.carrier.acquisition, parent.carrier.body.as_ref()?))
     }
 
+    /// Original signed genesis carrier for the same attempt's successor check.
+    /// Keep the authentication result and the policy owner private to this preparation.
+    pub(in crate::sumeragi::certified_chain) fn completed_genesis(
+        &self,
+    ) -> Option<(&NativeCarrierAcquisition<'static>, &MeasuredBlockWire)> {
+        self.authenticated.as_ref()?;
+        let genesis = self.genesis.as_ref()?;
+        Some((&genesis.acquisition, genesis.body.as_ref()?))
+    }
+
     /// Whether no original cut has been captured yet: no read, authority or copy is retained.
     pub(crate) fn is_unprepared(&self) -> bool {
         self.original.is_none()

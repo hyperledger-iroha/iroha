@@ -1806,10 +1806,10 @@ macro_rules! world_field_transaction {
         $field.try_transaction_admitted()?
     };
     ($field:expr, assets) => {
-        fastpq_quantity_storage::QuantityStorageTransaction::new($field.transaction())
+        fastpq_quantity_storage::QuantityStorageTransaction::new($field.value_transaction())
     };
     ($field:expr, asset_definitions) => {
-        fastpq_quantity_storage::QuantityStorageTransaction::new($field.transaction())
+        fastpq_quantity_storage::QuantityStorageTransaction::new($field.value_transaction())
     };
     ($field:expr, triggers) => {
         $field.transaction()
@@ -7407,6 +7407,7 @@ pub struct WorldTransaction<'block, 'world> {
     /// Registered asset definitions.
     pub(crate) asset_definitions: fastpq_quantity_storage::QuantityStorageTransaction<
         'block,
+        'world,
         AssetDefinitionId,
         AssetDefinition,
     >,
@@ -7443,7 +7444,7 @@ pub struct WorldTransaction<'block, 'world> {
         WorldMap<'block, 'world, (AssetDefinitionId, AccountId), ()>,
     /// Registered assets.
     pub(crate) assets:
-        fastpq_quantity_storage::QuantityStorageTransaction<'block, AssetId, AssetValue>,
+        fastpq_quantity_storage::QuantityStorageTransaction<'block, 'world, AssetId, AssetValue>,
     /// Metadata attached to concrete asset balances.
     pub(crate) asset_metadata: WorldMap<'block, 'world, AssetId, Metadata>,
     /// Registered NFTs.
