@@ -19,7 +19,8 @@ use crate::{
     },
 };
 use ivm_abi::{
-    IvmEngine, baseline::instruction::wide as baseline, metadata::ProgramMetadata, syscalls,
+    encoding::wide as encoding, instruction::wide as instruction, metadata::ProgramMetadata,
+    syscalls,
 };
 
 const SAVINGS: &str = r#"
@@ -247,10 +248,6 @@ const ACCEPTANCE: [(&str, &str, usize); 8] = [
     ("Calls", CALLS, 4),
 ];
 
-fn engines() -> [CompilerOptions; 2] {
-    [CompilerOptions::default(), CompilerOptions::c10()]
-}
-
 fn request(source: &str) -> CompileRequest<'_> {
     CompileRequest {
         source,
@@ -433,15 +430,15 @@ fn values_of_different_types_have_different_labels() {
 // ----- what is proved -------------------------------------------------------------------------------
 
 #[test]
-fn acceptance_contracts_are_validated_on_both_engines() {
+fn acceptance_contracts_are_validated_on_c10() {
     for (name, source, functions) in ACCEPTANCE {
-        for options in engines() {
-            let engine = options.engine;
+        {
+            let options = CompilerOptions::default();
             let report = report(source, options);
             assert_eq!(
                 report.bytecode.map(|found| (found.validated, found.total)),
                 Some((functions, functions)),
-                "{name} {engine:?}\n{}",
+                "{name}\n{}",
                 describe(bytecode(&report))
             );
             for (_, item) in bytecode(&report) {
@@ -525,7 +522,8 @@ fn documented_examples_agree_with_their_bytecode() {
 
 /// The artifact of another program is not an artifact of this one.
 fn miscompiled(source: &str, other: &str, function: &str, status: ObligationStatus, title: &str) {
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (program, _) = compiled(source, options.clone());
         let (_, artifact) = compiled(other, options);
         let validation = compare_with(&program, &artifact);
@@ -548,7 +546,8 @@ fn miscompiled(source: &str, other: &str, function: &str, status: ObligationStat
 /// The artifact of another program is not proved to implement this one, whether the difference
 /// is refuted or rests on what the host returns.
 fn differs(source: &str, other: &str, function: &str, title: &str) {
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (program, _) = compiled(source, options.clone());
         let (_, artifact) = compiled(other, options);
         let validation = compare_with(&program, &artifact);
@@ -680,7 +679,8 @@ fn imported_calls_authenticate_target_binding_arguments_prefix_and_failures() {
             return Pool::at(address: address).owner();
         }
     }"#;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let session = CompilerSession::new(options);
         let compile = |source: &str, callee: &str| {
             let artifact = session.build(request(callee)).expect("callee").artifact;
@@ -977,7 +977,8 @@ fn repeated_imported_calls_preserve_prefix_replies_and_failure_identity() {
             explain(validation)
         );
     };
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let session = CompilerSession::new(options);
         let build = |source: &str| session.build(request(source)).expect("pool").artifact;
         let original = build(pool);
@@ -1179,7 +1180,8 @@ seiyaku Maturity {
 #[test]
 fn conditional_stores_keep_the_guard_key_and_value() {
     let source = CONDITIONAL_STORES;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, artifact) = compiled(source, options.clone());
         let good = compare_with(&spec, &artifact);
         assert_eq!(good.validated, 1, "{}", explain(&good));
@@ -1219,7 +1221,6 @@ fn conditional_stores_keep_the_guard_key_and_value() {
 
 #[test]
 fn conditional_stores_preserve_a_fault_on_the_writing_arm() {
-    // The raw instruction mutation helper operates on the baseline engine.
     let artifact = Mutable::new(CONDITIONAL_STORES);
     let stores = artifact.calls(syscalls::SYSCALL_STATE_SET);
     assert!(stores.len() >= 2);
@@ -1294,7 +1295,8 @@ fn independent_optional_reads_preserve_each_key_and_default() {
         }}
     }}"
     );
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let result = report(&source, options);
         assert_eq!(
             result.bytecode.map(|b| (b.validated, b.total)),
@@ -1386,7 +1388,8 @@ seiyaku Magnitudes {{
     }}
 }}"#
     );
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, artifact) = compiled(&source, options.clone());
         run_with_compiler_stack(|| {
             let image = Image::load(&artifact).expect("admitted");
@@ -1449,7 +1452,8 @@ seiyaku Counts {
         return (a, b);
     }
 }"#;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, artifact) = compiled(source, options.clone());
         run_with_compiler_stack(|| {
             let image = Image::load(&artifact).expect("admitted");
@@ -1574,7 +1578,8 @@ fn private_comparison_requires_one_read_only_target_and_one_frame() {
     use super::private::candidate;
 
     run_with_compiler_stack(|| {
-        for options in engines() {
+        {
+            let options = CompilerOptions::default();
             let (source, bytes) = compiled(PRIVATE_CLOSE, options.clone());
             let mut image = Image::load(&bytes).expect("compiled image");
             let mut machine = Machine::new(&source, effectful_functions(&source));
@@ -1645,7 +1650,8 @@ fn private_comparison_requires_one_read_only_target_and_one_frame() {
 #[test]
 fn private_comparison_proves_the_body_before_using_both_calls() {
     run_with_compiler_stack(|| {
-        for options in engines() {
+        {
+            let options = CompilerOptions::default();
             let (source, bytes) = compiled(PRIVATE_CLOSE, options.clone());
             let good = private_close(&source, &bytes).expect("supported");
             assert!(good.is_proved(), "{:?}", good.obligations);
@@ -1696,7 +1702,8 @@ fn private_comparison_proves_the_body_before_using_both_calls() {
 #[test]
 fn private_comparison_checks_arguments_first_failure_and_caller_continuation() {
     run_with_compiler_stack(|| {
-        for options in engines() {
+        {
+            let options = CompilerOptions::default();
             let (source, _) = compiled(PRIVATE_CLOSE, options.clone());
             for (from, to, title) in [
                 (
@@ -1769,28 +1776,9 @@ seiyaku Fees {
         return terms(a, b, side);
     }
 }"#;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, artifact) = compiled(source, options.clone());
-        if options.engine == IvmEngine::Baseline {
-            run_with_compiler_stack(|| {
-                let image = Image::load(&artifact).expect("admitted");
-                let TypedItem::Function(entry) = spec
-                    .items
-                    .iter()
-                    .find(|TypedItem::Function(f)| f.name == "read")
-                    .expect("declared");
-                let mut machine = Machine::new(&spec, effectful_functions(&spec));
-                machine.execute_exactly();
-                let (_, run) = prepare(&mut machine, &image, entry)
-                    .unwrap_or_else(|error| panic!("{}", error.0))
-                    .expect("compatible descriptor");
-                assert!(machine.join_breaks);
-                assert_eq!(run.ends.len(), 1);
-                assert!(matches!(run.ends[0].what, End::Return { .. }));
-                assert!(!run.checks.is_empty());
-            })
-            .expect("worker");
-        }
         let good = compare_with(&spec, &artifact);
         assert_eq!(good.validated, 1, "{}", explain(&good));
         let changed = source.replace("base = base + quote;", "base = base + quote + 1;");
@@ -2052,7 +2040,8 @@ seiyaku GuardedReturns {
         return 0;
     }
 }"#;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, artifact) = compiled(source, options.clone());
         let good = compare_guarded(&spec, &artifact, false);
         for report in &good {
@@ -2171,7 +2160,8 @@ seiyaku Index {{
     }}
 }}"#
     );
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, artifact) = compiled(&source, options.clone());
         let good = compare_with(&spec, &artifact);
         assert_eq!(good.validated, 1, "{}", explain(&good));
@@ -2333,7 +2323,8 @@ seiyaku Writes {
     // An overwritten value can vary while the two positions still agree.
     let changed = source.replace("values[key] = 1;", "values[key] = 3;");
     let omitted = source.replace("values[key] = 1;", "");
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, _) = compiled(source, options.clone());
         let (_, same) = compiled(&changed, options.clone());
         let good = compare_with(&spec, &same);
@@ -2524,7 +2515,8 @@ fn spilled_optional_accounts_are_resolved_at_private_calls() {
             }}
         }}"
     );
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let result = report(&source, options);
         assert_eq!(
             result.bytecode.map(|b| (b.validated, b.total)),
@@ -2551,7 +2543,8 @@ fn asset_definition_reads_compare_the_key_and_optional_scale() {
             return definition.numeric_scale.unwrap_or(28);
         }
     }";
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let result = report(source, options);
         assert_eq!(
             result.bytecode.map(|b| (b.validated, b.total)),
@@ -2595,7 +2588,8 @@ fn asset_definition_optional_fields_are_independent_and_only_split_when_used() {
             return (x.description.is_some(), x.numeric_scale.is_some());
         }
     }";
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let result = report(source, options);
         assert_eq!(
             result.bytecode.map(|b| (b.validated, b.total)),
@@ -2642,7 +2636,8 @@ fn conversion_to_integer_preserves_input_and_rounding_mode() {
             return decimal::to_int_trunc(x);
         }
     }";
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let result = report(source, options);
         assert_eq!(
             result.bytecode.map(|b| (b.validated, b.total)),
@@ -2677,7 +2672,8 @@ fn trigger_json_reads_compare_both_field_names() {
             return 0;
         }
     }"#;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let result = report(source, options);
         assert_eq!(
             result.bytecode.map(|b| (b.validated, b.total)),
@@ -2705,7 +2701,8 @@ fn asset_registration_compares_all_five_arguments() {
                 spec: NumericSpec::fractional(28), mintable: Mintable::Once, owning_domain: home);
         }
     }"#;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let result = report(source, options);
         assert_eq!(
             result.bytecode.map(|b| (b.validated, b.total)),
@@ -2763,7 +2760,8 @@ fn recoverable_quantity_conversions_compare_both_outcomes() {
                 }}
             }}"
         );
-        for options in engines() {
+        {
+            let options = CompilerOptions::default();
             let result = report(&source, options);
             assert_eq!(
                 result.bytecode.map(|b| (b.validated, b.total)),
@@ -2789,7 +2787,8 @@ fn trigger_updates_compare_the_name_and_enabled_word() {
             ledger::trigger::set_enabled(trigger: Name::parse("tick"), enabled: enabled);
         }
     }"#;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let result = report(source, options);
         assert_eq!(
             result.bytecode.map(|b| (b.validated, b.total)),
@@ -3020,7 +3019,8 @@ seiyaku Payment {{
     }}
 }}"#
     );
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, artifact) = compiled(&source, options.clone());
         let compare = |bytes: &[u8], inspect: bool| {
             run_with_compiler_stack(|| {
@@ -3218,7 +3218,7 @@ fn a_scalar_that_disappears_is_a_difference() {
 
 // ----- mutation of single instructions ----------------------------------------------------------------
 
-/// An artifact of the default engine whose instruction words can be replaced.
+/// A C10 artifact whose instruction words can be replaced.
 struct Mutable {
     program: TypedProgram,
     artifact: Vec<u8>,
@@ -3229,7 +3229,7 @@ impl Mutable {
     fn new(source: &str) -> Self {
         let (program, artifact) = compiled(source, CompilerOptions::default());
         let profile = ivm_abi::IvmProfileId::declared(&artifact).expect("a declared profile");
-        assert_eq!(profile.engine(), IvmEngine::Baseline);
+        assert_eq!(profile, ivm_abi::IvmProfileId::C10_ABI_V1);
         let code = ProgramMetadata::parse_for_profile(&artifact, profile)
             .expect("metadata")
             .code_offset;
@@ -3297,21 +3297,14 @@ impl Mutable {
     }
 }
 
-/// A host call of the frozen engine.
+/// A C10 host call.
 fn call(number: u32) -> u32 {
-    match u8::try_from(number) {
-        Ok(short) => baseline_word(baseline::system::SCALL, 0, 0, short),
-        Err(_) => (u32::from(baseline::system::SYSTEM) << 24) | number,
-    }
-}
-
-fn baseline_word(op: u8, a: u8, b: u8, c: u8) -> u32 {
-    u32::from_be_bytes([op, a, b, c])
+    encoding::encode_scall(number)
 }
 
 /// An instruction without effect.
 fn nothing() -> u32 {
-    baseline_word(baseline::arithmetic::ADDI, 0, 0, 0)
+    encoding::encode_ri(instruction::arithmetic::ADDI, 0, 0, 0)
 }
 
 #[test]
@@ -3623,7 +3616,8 @@ seiyaku Boundary {
 /// and reads back from the result table: one path per length, compared by contents.
 #[test]
 fn public_lists_are_compared() {
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let report = report(BOUNDARY, options);
         let coverage = report.bytecode.expect("the comparison ran");
         assert_eq!(
@@ -3725,7 +3719,8 @@ seiyaku Pages {
 /// and continuations cross the public boundary and durable state with their key schema checked.
 #[test]
 fn pages_and_cursors_are_compared() {
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let report = report(PAGES, options);
         let coverage = report.bytecode.expect("the comparison ran");
         assert_eq!(
@@ -3838,7 +3833,8 @@ seiyaku Collections {
 /// active elements, as the machine encodes them.
 #[test]
 fn lists_in_events_json_and_maps_are_compared() {
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let report = report(COLLECTIONS, options);
         let coverage = report.bytecode.expect("the comparison ran");
         assert_eq!(
@@ -4041,15 +4037,11 @@ seiyaku RepeatedUpdate {
         return i;
     }
 }"#;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, artifact) = compiled(source, options.clone());
         let (returns, rejects, reports) = segmented(&spec, &artifact);
-        // The baseline emits the local diamond. C10 can lay out its
-        // branches differently and explore them separately.
         assert!(returns > 0, "no successful execution");
-        if options.engine == IvmEngine::Baseline {
-            assert!(returns < 8, "expected local joins, got {returns} returns");
-        }
         assert!(rejects >= 6, "missing failure paths: {rejects}");
         for report in &reports {
             assert_eq!(
@@ -4110,7 +4102,8 @@ seiyaku Release {
         return (slots.contains(0), slots.contains(1), skipped);
     }
 }"#;
-    for options in engines() {
+    {
+        let options = CompilerOptions::default();
         let (spec, artifact) = compiled(source, options.clone());
         let compare = |bytes: &[u8], expected: &str| {
             run_with_compiler_stack(|| {

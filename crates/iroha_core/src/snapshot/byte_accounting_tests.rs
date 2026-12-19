@@ -247,32 +247,14 @@ async fn snapshot_over_ten_million_byte_items_publishes_restarts_and_preserves_u
 fn snapshot_accounting_keeps_release_wire_and_abi_pins() {
     let wire = hex::encode(crate::release_identity::wire_schema_hash());
     let abi = hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1));
-    // The execution commitment's World roots are `KeyedStateRoot` since 86b691f465
-    // (`sumeragi.md` §16.6), which moved the wire identity from 8c6e5380 to 072924c3. LtHash
-    // roots keep their bytes; a reader built before it refuses a keyed root whose marker bit
-    // is clear.
-    //
-    // The IVM ABI consolidation (roadmap C10) replaced ABI V1 7531b45d with bdd5188f, and the
-    // wire identity, which binds that hash (`release_identity::wire_schema_hash`), moved to
-    // b2d6d37f. The atomic baseline cutover (`specs/runtime/ivm_baseline_and_c10_profiles.md`
-    // phase 4) binds ABI V1 to the frozen baseline engine again: the hash is 7531b45d (golden
-    // `iroha_data_model/tests/fixtures/abi_v1_hash.rs`) and the wire identity 9d96f872. It is
-    // not the anchor's 072924c3 because covered wire roots changed after that anchor.
-    // The account-ID commitment cutover (`specs/account_id_commitment.md` §6.6) changed the
-    // `ACCOUNT_RECOVERY_PROPOSE` argument to `r11=&NoritoBytes(AccountController)`, which moved
-    // the ABI V1 hash once, from 7531b45d to 9efc1799, and with it the wire identity.
-    // The certified C10 execution row extends the SignedBlock closure under the owner-approved
-    // decoder rollout (f06b6d0e). The installed interface still selects exactly the baseline ABI.
-    // The DA proof scheme's label (tag 0, `SorafsPorBlake3`) and the exact BLAKE3 commitment
-    // `chunk_root` join the same coordinated rollout as 6dd75f60; the stored pin-intent types
-    // keep the frozen baseline layout of `world.da_pin_intents_by_ticket`.
+    // The release identity commits to the compiled schema roots and the ordinary ABI V1 descriptor.
     assert_eq!(
         wire,
         "89515a0cd3212939c24bbd048a38ceb464e45623d5e6aca0d3318b0fded6479b"
     );
     assert_eq!(
         abi,
-        "9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623"
+        "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5"
     );
     eprintln!("snapshot-byte-accounting: wire={wire} abi={abi}");
 }

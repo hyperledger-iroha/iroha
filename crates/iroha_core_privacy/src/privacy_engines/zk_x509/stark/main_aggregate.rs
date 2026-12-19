@@ -1517,7 +1517,7 @@ fn stream_main_fixed_polynomial_sets_v1(
     consume(&mut completed)
 }
 /// Construct the existing final fixed matrix directly, avoiding a second
-/// pending copy. Each public SHA, arithmetic or ValueBus row fills all its
+/// pending copy. Each public RFC, SHA, arithmetic or ValueBus row fills all its
 /// admitted columns once. Arithmetic transforms only its sealed public basis; all other initial
 /// inverse transforms retain canonical column order. Both use the existing
 /// inverse adapter in batches of at most eight columns.
@@ -1527,8 +1527,11 @@ fn main_log19_fixed_polynomial_set_v1(
     transform_policy: main_bounded_transform::MainBoundedTransformPolicyV1,
     cache_plan: main_quotient_cache::MainQuotientCachePlanV1,
 ) -> Result<ZeroizingMainFixedPolynomialSetV1, ZkX509StarkErrorV1> {
-    // Each producer owns its separately sized fixed row. Resource accounting
-    // reserves both current/next rows at the maximum producer width plus16 words.
+    // Only one producer runs here at a time. RFC needs just its current
+    // public row, which fits the existing two-row replay allowance.
+    const _: () = assert!(
+        ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1 <= 2 * main_resources::MAIN_FIXED_REPLAY_ROW_WIDTH_V1
+    );
     const _: () =
         assert!(ZK_X509_SHA_BATCH_FIXED_WIDTH_V1 <= main_resources::MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
     const _: () = assert!(
@@ -1578,10 +1581,20 @@ fn main_log19_fixed_polynomial_set_v1(
         .0
         .try_reserve_exact(registration.segment.fixed_width)
         .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    if (2..=5).contains(&index) {
-        // These final public columns were already retained together by the old
-        // per-column path. Construct each complete SHA row once into that same
-        // charged matrix before bounded interpolation in its original order.
+    if index == 1 {
+        for _ in 0..registration.segment.fixed_width {
+            columns.0.push(
+                zeroed_main_trace_column_v1(registration.segment.trace_size())?.into_vec_v1(),
+            );
+        }
+        source
+            .source
+            .rfc
+            .fill_fixed_matrix_v1(&mut columns.0)
+            .map_err(map_main_rfc_source_error_v1)?;
+    } else if (2..=5).contains(&index) {
+        // Construct each complete SHA row once into the same charged matrix
+        // before bounded interpolation in its original order.
         #[cfg(test)]
         let rows_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionShaFixedRows);
         for _ in 0..registration.segment.fixed_width {
@@ -1954,7 +1967,13 @@ fn main_registration_composition_coefficient_chunks_v1(
     )?;
     let cache_plan = fixed.cache_plan;
     #[cfg(test)]
+    let family = super::main_transform_observation::registration_family_v1(registration);
+    #[cfg(test)]
     let cache_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionTraceCache);
+    #[cfg(test)]
+    let cache_family = cache_timer
+        .transform_context_v1()
+        .enter_registration(family);
     let retained_base = base_polynomials.retained_registration_coefficients_v1(
         layout,
         MainTraceColumnKindV1::Base,
@@ -2012,6 +2031,8 @@ fn main_registration_composition_coefficient_chunks_v1(
         ),
     };
     #[cfg(test)]
+    cache_family.complete();
+    #[cfg(test)]
     cache_timer.complete_v1();
     let mut quotients = (0..SECURITY_LANES)
         .map(|_| {
@@ -2047,6 +2068,8 @@ fn main_registration_composition_coefficient_chunks_v1(
         denominator_timer.complete_v1();
         #[cfg(test)]
         let base_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionBaseReplay);
+        #[cfg(test)]
+        let base_family = base_timer.transform_context_v1().enter_registration(family);
         let base = main_registration_trace_columns_on_coset_v1(
             layout,
             base_polynomials,
@@ -2058,9 +2081,13 @@ fn main_registration_composition_coefficient_chunks_v1(
             transform_policy,
         )?;
         #[cfg(test)]
+        base_family.complete();
+        #[cfg(test)]
         base_timer.complete_v1();
         #[cfg(test)]
         let aux_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionAuxReplay);
+        #[cfg(test)]
+        let aux_family = aux_timer.transform_context_v1().enter_registration(family);
         let aux = main_registration_trace_columns_on_coset_v1(
             layout,
             aux_polynomials,
@@ -2072,10 +2099,18 @@ fn main_registration_composition_coefficient_chunks_v1(
             transform_policy,
         )?;
         #[cfg(test)]
+        aux_family.complete();
+        #[cfg(test)]
         aux_timer.complete_v1();
         #[cfg(test)]
         let fixed_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionFixedReplay);
+        #[cfg(test)]
+        let fixed_family = fixed_timer
+            .transform_context_v1()
+            .enter_registration(family);
         let fixed_columns = fixed_coset.evaluate_v1(stripe)?;
+        #[cfg(test)]
+        fixed_family.complete();
         #[cfg(test)]
         fixed_timer.complete_v1();
         // Each task owns disjoint windows of the canonical full quotient. Only
@@ -2088,6 +2123,10 @@ fn main_registration_composition_coefficient_chunks_v1(
             .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
         #[cfg(test)]
         let residue_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionResiduesAndFold);
+        #[cfg(test)]
+        let residue_family = residue_timer
+            .transform_context_v1()
+            .enter_registration(family);
         quotients
             .par_iter_mut()
             .enumerate()
@@ -2155,6 +2194,8 @@ fn main_registration_composition_coefficient_chunks_v1(
                         },
                     )
             })?;
+        #[cfg(test)]
+        residue_family.complete();
         #[cfg(test)]
         residue_timer.complete_v1();
     }

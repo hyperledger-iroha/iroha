@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1390** · Unique variables: **393**
+Total references: **1386** · Unique variables: **393**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -211,7 +211,7 @@ Total references: **1390** · Unique variables: **393**
 
 - test: integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs — `&& std::env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("0")`
 
-## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 2, prod: 53, test: 606, tool: 6)
+## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 2, prod: 53, test: 603, tool: 6)
 
 - prod: crates/build-support/src/lib.rs — `let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);`
 - prod: crates/connect_norito_bridge/src/bin/swift_parity_regen.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -718,8 +718,6 @@ Total references: **1390** · Unique variables: **393**
 - prod: crates/ivm/src/predecoder_fixtures.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/predecoder/mixed")`
 - prod: crates/ivm/src/proof_coverage/source_scan.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/ivm/tests/axt_descriptor_builder.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/ivm/tests/baseline_v1_differential.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/baseline_v1")`
-- test: crates/ivm/tests/baseline_v1_fixtures.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/baseline_v1")`
 - test: crates/ivm/tests/docs_consistency.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/syscalls.md");`
 - test: crates/ivm/tests/ivm_abi_doc_sync.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/ivm/tests/ivm_header_doc_sync.rs — `let source_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -757,7 +755,6 @@ Total references: **1390** · Unique variables: **393**
 - test: crates/kotodama_lang/src/formatter/tests.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/kotodama_lang/src/syntax/lexer.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/kotodama_lang/src/verify/bytecode/tests.rs — `let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ivm/docs/examples");`
-- test: crates/kotodama_lang/tests/baseline_v1_corpus.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../ivm/tests/fixtures/baseline_v1")`
 - test: crates/kotodama_lang/tests/documentation_fences.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/kotodama_toolchain/src/bin/koto.rs — `let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");`
 - test: crates/kotodama_toolchain/src/bin/koto.rs — `let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");`
@@ -1442,7 +1439,7 @@ Total references: **1390** · Unique variables: **393**
 
 - test: crates/iroha_release_bundle/src/bin/iroha_release_bundle/environment.rs — `assert!(std::env::var_os("IROHA_RUNTIME_SIGNING_KEY").is_none());`
 
-## IROHA_RUN_IGNORED (test: 18)
+## IROHA_RUN_IGNORED (test: 17)
 
 - test: crates/iroha_core/tests/check_genesis_sig.rs — `if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {`
 - test: crates/iroha_core/tests/zk_roots_get_cap.rs — `if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {`
@@ -1454,7 +1451,6 @@ Total references: **1390** · Unique variables: **393**
 - test: crates/iroha_torii/tests/gov_protected_endpoints_router.rs — `if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {`
 - test: crates/iroha_torii/tests/gov_read_endpoints_router.rs — `if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {`
 - test: crates/ivm/tests/beep_test.rs — `if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {`
-- test: crates/ivm/tests/kotodama_struct_fields.rs — `if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {`
 - test: crates/ivm/tests/zk_roots_and_vote_syscalls.rs — `if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {`
 - test: crates/ivm/tests/zk_roots_and_vote_syscalls.rs — `if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {`
 - test: integration_tests/tests/permissions.rs — `if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {`

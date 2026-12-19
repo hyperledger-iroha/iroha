@@ -579,10 +579,21 @@ impl BodyStore for FileBodyStore {
         self.faults.before(FsStep::Remove, &display)?;
         for hash in hashes {
             self.custody.revalidate()?;
-            if let Some(file) = directory.remove_regular(hex::encode(hash.0))? {
+            // A retry after a failed directory sync can see an absent name and
+            // cannot recover the removed identity. Notify at the validated unlink.
+            let late = cfg!(all(test, sumeragi_core_mutation = "HC829"));
+            let removed = directory.remove_regular_observed(hex::encode(hash.0), |file| {
+                if !late {
+                    self.custody.released(height, *hash, file);
+                }
+                self.faults.before(FsStep::SyncDir, &display)?;
+                self.custody.revalidate()
+            })?;
+            if late && let Some(file) = removed {
                 self.custody.released(height, *hash, file);
             }
         }
+        // Also cover a retry where all the requested names are already absent.
         self.faults.before(FsStep::SyncDir, &display)?;
         self.custody.revalidate()?;
         directory.sync()?;

@@ -125,13 +125,15 @@ fn private_settlement_carrier_within_frame_bound_v1(
     transaction: &SignedTransaction,
     max_signed_transaction_bytes: u64,
 ) -> Result<bool, norito::Error> {
-    let encoded = transaction.encode_wire_v1()?;
-    let canonical_bytes = SignedTransaction::canonical_frame_len_from_wire_len_v1(encoded.len())
-        .ok_or_else(|| {
-            norito::Error::Io(std::io::Error::other(
-                "private carrier frame length overflows",
-            ))
-        })?;
+    let wire = transaction.wire_plan_v1()?;
+    let canonical_bytes = SignedTransaction::canonical_frame_len_from_wire_len_v1(
+        wire.wire_length(),
+    )
+    .ok_or_else(|| {
+        norito::Error::Io(std::io::Error::other(
+            "private carrier frame length overflows",
+        ))
+    })?;
     let signed_transaction_bytes = u64::try_from(canonical_bytes).map_err(|_| {
         norito::Error::Io(std::io::Error::other(
             "private-settlement carrier transaction is too large",
@@ -3472,12 +3474,22 @@ pub async fn handler_bundle_submit(
                     &config,
                 )
                 .map_err(|_| invalid())?;
-                let reserved =
+                let reserved = norito::core::classify_decode_attempt(|| {
                     iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                         &transaction,
                         register,
                     )
-                    .map_err(|_| invalid())?;
+                })
+                .map_err(|error| {
+                    if error.local_refusal().is_some() {
+                        crate::Error::AppServiceUnavailable {
+                            code: "private_settlement_unavailable",
+                            message: "private-settlement carrier sizing is unavailable".to_owned(),
+                        }
+                    } else {
+                        invalid()
+                    }
+                })?;
                 if reserved > config.max_carrier_bytes {
                     return Err(invalid());
                 }
@@ -4096,10 +4108,13 @@ mod tests {
                 .into_parameter()
                 .unwrap(),
         );
-        let submit = |max_carrier_bytes| {
+        let set_carrier_limit = |max_carrier_bytes| {
             let mut policy = PrivateSettlementPolicyV1::protocol_default();
             policy.current_limits.max_carrier_bytes = max_carrier_bytes;
             install(Parameter::Custom(policy.to_custom_parameter().unwrap()));
+        };
+        let submit = |max_carrier_bytes| {
+            set_carrier_limit(max_carrier_bytes);
             handler_bundle_submit(
                 State(app.clone()),
                 Extension(VerifiedCanonicalRequest {
@@ -4142,11 +4157,51 @@ mod tests {
                 })
             ));
             assert_eq!(app.queue.active_len(), 0);
+            // Ordinary signed ingress does not run the dedicated route's checks.
+            // It must refuse the same bytes before taking queue custody.
+            let refused = crate::submit_signed_transaction_for_ingress(
+                app.clone(),
+                HeaderMap::new(),
+                None,
+                transaction.clone(),
+            )
+            .await
+            .expect("ordinary queue response");
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                refused.headers().get("x-iroha-reject-code").unwrap(),
+                "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION"
+            );
+            assert_eq!(app.queue.active_len(), 0);
         }
         set_limits(cleanup, slots);
         let accepted = submit(reserved).await.expect("exact reservation");
         assert_eq!(accepted.status(), StatusCode::ACCEPTED);
         assert_eq!(app.queue.active_len(), 1);
+
+        // A tighter new-carrier limit must not displace the fixed cleanup frame.
+        let manifest = register.barrier.manifest;
+        let abort = TransactionBuilder::new(
+            manifest.network_id,
+            sponsor,
+            manifest.public_fee_intent.clone(),
+        )
+        .with_instructions([AbortAtomicPrivateSettlementV1::new(
+            manifest,
+            PrivateSettlementAbortReasonV1::ParticipantRejected,
+        )])
+        .sign(key.private_key());
+        set_carrier_limit(u64::try_from(abort.canonical_frame_len().unwrap()).unwrap() - 1);
+        let cleanup = crate::submit_signed_transaction_for_ingress(
+            app.clone(),
+            HeaderMap::new(),
+            None,
+            abort,
+        )
+        .await
+        .expect("ordinary cleanup response");
+        assert_eq!(cleanup.status(), StatusCode::ACCEPTED);
+        assert_eq!(app.queue.active_len(), 2);
     }
 
     #[test]

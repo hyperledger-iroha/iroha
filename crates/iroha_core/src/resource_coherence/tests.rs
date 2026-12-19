@@ -133,6 +133,23 @@ fn set_privacy(world: &World, policy: PrivacyConsensusPolicyV1) {
 }
 
 fn scheduled_world(caps: [u32; 3]) -> World {
+    let world = scheduled_world_without_staking(caps);
+    set_staking_policy(&world);
+    world
+}
+
+fn set_staking_policy(world: &World) {
+    let mut parameters = crate::state::parameter_cell_block_for_testing(world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        crate::sumeragi::test_chain::authored_staking_fixture_parameter(),
+        world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+}
+
+fn scheduled_world_without_staking(caps: [u32; 3]) -> World {
     let signed = crate::sumeragi::epoch::tests::genesis_fixture(
         SumeragiConsensusMode::Permissioned,
         10,
@@ -165,6 +182,28 @@ fn scheduled_world(caps: [u32; 3]) -> World {
     *schedule.get_mut() = RetainedConsensusSchedule::admit(&graph, &budget).unwrap();
     schedule.commit();
     world
+}
+
+#[test]
+fn staking_successor_requires_the_original_policy_even_without_positions() {
+    let world = scheduled_world_without_staking([16 * MIB; 3]);
+    validate_restored_policy(&world.view(), 0).unwrap();
+    for height in [1, 2] {
+        assert_eq!(
+            validate_restored_policy(&world.view(), height),
+            Err(PolicyCoherenceError::MissingStakingPolicy),
+            "a restored positive height must carry its own staking policy"
+        );
+    }
+    assert_eq!(
+        validate_final_policy(&world.view(), 1),
+        Err(PolicyCoherenceError::MissingStakingPolicy)
+    );
+    set_staking_policy(&world);
+    validate_final_policy(&world.view(), 1).unwrap();
+    for height in [1, 2] {
+        validate_restored_policy(&world.view(), height).unwrap();
+    }
 }
 
 #[test]
@@ -294,6 +333,7 @@ fn missing_authenticated_successor_never_uses_local_or_default_caps() {
 #[test]
 fn lower_genesis_caps_require_privacy_tightening_at_height_two() {
     let world = World::new();
+    set_staking_policy(&world);
     set_caps(&world, u64::from(7 * MIB), 8 * MIB);
     let mut policy = PrivacyConsensusPolicyV1 {
         current_limits: PrivacyConsensusLimitsV1::taira_default(),

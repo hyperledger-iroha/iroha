@@ -34,6 +34,11 @@ profiler modes set incremental compilation before invoking the guard and
 preserve caller job and codegen limits, including a single-worker environment.
 
 `source_check_seconds` records both full source captures for the series.
+Each capture rechecks Git membership and opens every parent component
+relative to a held directory descriptor. It reuses each validated path
+within that operation. Where `O_DIRECTORY` enforces the directory type,
+the profiler requests separate metadata only when comparing an observed
+entry. It never caches a source identity between checks.
 `profiler_lock_wait_seconds` measures acquisition of the profiler lock. Both
 are outside the per-command timer. Each sample reports `cargo_lock_notices`
 from Cargo's stderr. Cargo includes any such waits in its wall time and does
@@ -203,6 +208,9 @@ conflicting, or unavailable descriptors before invoking the compiler. Raw
 compiler records and their digest remain in the report when artifact matching
 fails, for diagnosis; only reconciled `compiler_measurements` qualify as
 per-unit memory evidence. A failed match does not produce a valid baseline.
+Cargo's test profile flag also covers custom benchmarks with `harness = false`.
+The recorder recognizes both `--test` and the exact `--cfg test` from rustc's
+arguments. A feature named `test` does not set this flag.
 Cargo-selected features remain distinct from compiler `cfg` features injected
 by a build script. Injected features must match Cargo's `build-script-executed`
 record for the exact package and compiler `OUT_DIR`; unaccounted, conflicting,

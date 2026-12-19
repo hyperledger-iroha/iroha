@@ -10,6 +10,7 @@
     clippy::too_many_lines,
     clippy::unnecessary_wraps
 )]
+mod anonymous_ballot_wallet;
 mod authenticated_block_proofs;
 mod privacy_x509_transaction;
 mod transaction_attachment_context;
@@ -1425,24 +1426,13 @@ pub fn norito_decode_instruction_box_archive(
     iroha_js_codec::decode_instruction_archive_with_layout(bytes.as_ref(), prefix, selected_layout)
         .map_err(codec_to_napi)
 }
-/// The exact first-release subscription program: one 8-bit `SCALL` and `HALT` under the frozen
-/// baseline header of the interface profile, declaring `max_cycles` (Torii's program).
-fn subscription_syscall_program_bytes(syscall: u32, max_cycles: NonZeroU64) -> Vec<u8> {
-    use ivm_abi::baseline::{encoding::wide, instruction::wide::system};
-    let opcode = u8::try_from(syscall).expect("subscription syscall opcode fits in u8");
-    let mut artifact = ProgramMetadata {
-        max_cycles: max_cycles.get(),
-        ..ProgramMetadata::default()
-    }
-    .encode_for_profile(subscription_program_profile(), 0);
-    artifact.extend_from_slice(&wide::encode_sys(system::SCALL, opcode).to_le_bytes());
-    artifact.extend_from_slice(&wide::encode_halt().to_le_bytes());
-    artifact
-}
-/// Subscription triggers are registered through the interface, whose profile runs the frozen
-/// baseline engine.
-fn subscription_program_profile() -> ivm_abi::IvmProfileId {
-    ivm_abi::IvmProfileId::of_policy(ivm_abi::SyscallPolicy::AbiV1)
+/// The canonical subscription program contains one SCALL followed by HALT.
+fn subscription_syscall_program_bytes(syscall: u32) -> Vec<u8> {
+    use ivm_abi::encoding::wide;
+    let mut bytes = ProgramMetadata::default().encode();
+    bytes.extend_from_slice(&wide::encode_scall(syscall).to_le_bytes());
+    bytes.extend_from_slice(&wide::encode_halt().to_le_bytes());
+    bytes
 }
 /// Inspect and fail closed on one subscription trigger action returned inside
 /// a Torii unsigned mutation draft.
@@ -1471,24 +1461,12 @@ pub fn inspect_subscription_trigger_action(
             "subscription trigger executable must be exact IVM bytecode",
         ));
     };
-    let parsed =
-        ProgramMetadata::parse_for_profile(bytecode.as_ref(), subscription_program_profile())
-            .map_err(norito_to_napi)?;
-    let max_cycles = NonZeroU64::new(parsed.metadata.max_cycles).ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            "subscription trigger max_cycles must be non-zero",
-        )
-    })?;
     let program_kind = if bytecode.as_ref()
-        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_BILL, max_cycles)
+        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_BILL)
     {
         "billing"
     } else if bytecode.as_ref()
-        == subscription_syscall_program_bytes(
-            syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-            max_cycles,
-        )
+        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE)
     {
         "usage"
     } else {
@@ -1515,10 +1493,6 @@ pub fn inspect_subscription_trigger_action(
     summary.insert(
         "authority".to_owned(),
         json::Value::String(account_id_to_canonical_i105(action.authority())?),
-    );
-    summary.insert(
-        "max_cycles".to_owned(),
-        json::Value::String(max_cycles.get().to_string()),
     );
     match program_kind {
         "billing" => {
@@ -8859,7 +8833,6 @@ mod tests {
         let subscription_id: NftId = "sub_demo$subscriptions.universal"
             .parse()
             .expect("subscription NFT id");
-        let max_cycles = NonZeroU64::new(17).expect("positive cycle limit");
         let mut metadata = Metadata::default();
         metadata.insert(
             SUBSCRIPTION_TRIGGER_REF_METADATA_KEY
@@ -8873,7 +8846,6 @@ mod tests {
             Executable::Ivm(IvmBytecode::from_compiled(
                 subscription_syscall_program_bytes(
                     kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_BILL,
-                    max_cycles,
                 ),
             )),
             Repeats::Exactly(1),
@@ -8914,7 +8886,6 @@ mod tests {
             Executable::Ivm(IvmBytecode::from_compiled(
                 subscription_syscall_program_bytes(
                     kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-                    max_cycles,
                 ),
             )),
             Repeats::Indefinitely,

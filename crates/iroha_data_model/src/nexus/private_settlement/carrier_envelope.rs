@@ -30,8 +30,8 @@ use std::{num::NonZeroU32, time::Duration};
 /// not required continuation context and do not consume the reservation made here.
 ///
 /// # Errors
-/// Returns the canonical encoder failure, a plan that the prepared deltas do not
-/// authorize, or checked length overflow.
+/// Returns a metadata allocation or encoding failure, a plan that the prepared
+/// deltas do not authorize, or checked length overflow.
 pub fn private_settlement_required_continuation_bytes_v1(
     original: &SignedTransaction,
     register: &RegisterAtomicPrivateSettlementPrepareV1,
@@ -85,11 +85,9 @@ pub fn private_settlement_required_continuation_bytes_v1(
         .into(),
     ];
     let mut metadata = original.metadata().clone();
+    let maximum = iroha_primitives::json::Json::try_new(u64::MAX)?;
     for name in ["tx_sequence", "expires_at_height"] {
-        metadata.insert(
-            name.parse().map_err(|_| invalid())?,
-            iroha_primitives::json::Json::new(u64::MAX),
-        );
+        metadata.insert(name.parse().map_err(|_| invalid())?, maximum.clone());
     }
     instructions
         .into_iter()

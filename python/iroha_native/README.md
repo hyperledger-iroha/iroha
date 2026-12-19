@@ -20,6 +20,14 @@ produces a LINKEDIT string pool that dyld refuses to load.
 The Rust crate remains at `../iroha_python/iroha_python_rs`; no transport package
 is imported by this native boundary.
 
+The local Parliament wallet exposes `start_parliament_registration_v1`,
+`parliament_ballot_disclosure_v1` and `start_parliament_ballot_v1` through
+the same loader. The native job retains credential material. Registration
+returns public instruction JSON and its canonical Norito frame. Voting
+returns a stamped envelope for the separate signerless transport. The
+[Python wallet](../iroha_torii_client/README.md#sora-parliament-v1) requires
+all three exports and keeps submission separate from preparation.
+
 The maintained SoraFS and privacy Python gates capture the complete clean-source
 identity before compilation and recheck it through packaging and qualification.
 The SoraFS gate uses one freshly built, authenticated wheel for installed and

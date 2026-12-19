@@ -16,7 +16,8 @@ use iroha_data_model::{
         settlement::FindSettlementReceiptById,
     },
     sumeragi_finality::{
-        FinalityError, FinalityReadError, SumeragiFinalityProof, VerifiedSumeragiBlock,
+        FinalityError, FinalityReadError, SumeragiCheckpointAdvanceError,
+        SumeragiFinalityCheckpoint, SumeragiFinalityProof, VerifiedSumeragiBlock,
     },
     transaction::error::TransactionRejectionReason,
 };
@@ -32,6 +33,54 @@ pub(super) enum PaymentProof {
     Fixture(Box<SumeragiFinalityProof>),
 }
 impl PaymentProof {
+    // Keep the decoded HTTP candidate and its original proof together until the
+    // selected prefix authenticates them. No cache or journal is published here.
+    pub(super) fn advance(
+        self,
+        next: u64,
+        mut cursor: SumeragiFinalityVerifier,
+    ) -> Result<
+        (
+            SumeragiFinalityVerifier,
+            SumeragiFinalityCheckpoint,
+            VerifiedSumeragiBlock,
+        ),
+        NativePaymentObservationError,
+    > {
+        use NativePaymentObservationError as Error;
+        let proof = match self {
+            Self::Response(response)
+                if cursor.authenticated_height().unwrap_or(0).checked_add(1) == Some(next)
+                    && !norito::core::decode_limits_active() =>
+            {
+                let requested = response.height.get();
+                let prepared = response.prepare_next().map_err(Error::Transport)?;
+                if requested != next {
+                    return Err(Error::CandidateMismatch);
+                }
+                let advanced = cursor
+                    .advance_prepared_checkpoint(prepared.candidate)
+                    .map_err(|error| match error {
+                        SumeragiCheckpointAdvanceError::Verify(cause)
+                        | SumeragiCheckpointAdvanceError::Export(cause) => Error::Finality(cause),
+                    })?;
+                prepared
+                    .client
+                    .ensure_activation_evidence_deadline()
+                    .map_err(Error::Transport)?;
+                return Ok(advanced);
+            }
+            // Retained decisions need their own certificate check. An enclosing
+            // decoder must observe every original structural and trusted pass.
+            other => other.decode_checked()?,
+        };
+        if proof.height() != next {
+            return Err(Error::CandidateMismatch);
+        }
+        let (block, checkpoint) = crate::client::verify_and_checkpoint(&mut cursor, proof)?;
+        Ok((cursor, checkpoint, block))
+    }
+
     pub(super) fn decode_checked(
         self,
     ) -> Result<SumeragiFinalityProof, NativePaymentObservationError> {

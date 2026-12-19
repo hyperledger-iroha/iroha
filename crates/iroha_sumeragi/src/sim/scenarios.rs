@@ -1068,6 +1068,9 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
         sc.script.push((t1 + 400, Fault::CorruptRecord(a, 0)));
         sc.script.push((t1 + 800, Fault::Restart(a)));
         sc.checks.may_halt = vec![a];
+        if !cfg!(sumeragi_mutation = "MS31f") {
+            sc.checks.required_halt = Some((a, 0, crate::api::HaltReason::SafetyRecordCorrupt));
+        }
         t1 + 800
     } else {
         0
@@ -1098,6 +1101,9 @@ fn f24_forged_parent(seed: u64) -> Scenario {
     sc.script.push((t1 + 300, Fault::ForgeRecordParent(a, 0)));
     sc.script.push((t1 + 800, Fault::Restart(a)));
     sc.checks.may_halt = vec![a];
+    if !cfg!(sumeragi_mutation = "MS32d") {
+        sc.checks.required_halt = Some((a, 0, crate::api::HaltReason::SafetyRecordInconsistent));
+    }
     sc.heal_at = t1 + 800;
     sc.duration = t1 + 45_000;
     sc.checks.progress = 5;

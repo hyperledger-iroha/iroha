@@ -1676,6 +1676,11 @@ test("required-export probe rejects missing strict boundary symbols", (t) => {
     "privacyValidateCompiledProfileCatalogV1",
     "privacyValidateExact12CapabilityManifestV1",
     "blockProofsVerifyAuthenticatedV1",
+    "parliamentWalletStartRegistrationV1",
+    "parliamentWalletDisclosureV1",
+    "parliamentWalletStartBallotV1",
+    "parliamentWalletCancelV1",
+    "parliamentWalletFinishV1",
     "inspectSorafsOrderbookSubmissionForDiscriminantV1",
     "verifySorafsOrderbookSubmissionReceiptV1",
   ]) {

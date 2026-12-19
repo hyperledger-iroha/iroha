@@ -145,15 +145,21 @@ fn public_scalars_literals_and_memory_compose_with_original_root_return_and_hist
         ivm::execution_packets::public_scalar_operands(word).map(|_| word)
     }));
     body.extend([
+        enc::encode_literal(wide::memory::LDLIT, 7, 2),
         enc::encode_store(wide::memory::STORE64, 31, 6, -8),
         enc::encode_ri(wide::memory::LOAD64, 5, 31, -8),
         enc::encode_ri(wide::memory::LOAD64, 0, 31, -8),
     ]);
-    let contract = instructions::tests::artifact_with_literals(
+    let pointer =
+        ivm_abi::pointer_abi::encode_tlv(ivm_abi::pointer_abi::PointerType::Blob, b"entry")
+            .unwrap();
+    let bytes = instructions::tests::artifact_with_table(
         &body,
         16,
         &[u64::MAX, i64::cast_unsigned(i64::MIN)],
+        &[pointer],
     );
+    let contract = ivm::prepare_contract(bytes.into()).unwrap();
     let (source, budget) = source(contract, "main", 10_000);
     let history = History::new(&source);
     evaluate(&source, &history.view(), |row, residues| {

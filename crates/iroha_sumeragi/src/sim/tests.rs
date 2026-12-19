@@ -566,6 +566,70 @@ fn f24_restored_keys_lose_local_provenance_before_instance_installation() {
     }
 }
 
+fn assert_f24_restart_halt(
+    slot: u64,
+    expected: crate::api::HaltReason,
+    victim: impl Fn(&super::scenario::Fault) -> Option<usize>,
+    missing: &str,
+) {
+    // Omit only the record fault. Keep the same crash, Kura state, restart
+    // and progress target. Progress alone must never satisfy this scenario.
+    let mut missed = scenarios::f24(slot);
+    let before = missed.script.len();
+    missed.script.retain(|(_, fault)| victim(fault).is_none());
+    assert_eq!(missed.script.len() + 1, before);
+    let Err(report) = run(missed) else {
+        panic!("{missing}")
+    };
+    assert!(
+        report.contains(&format!("O-HALT: expected {expected:?}")),
+        "{report}"
+    );
+
+    // Check the original Core on each committee in the four-cycle rotation.
+    for seed in [slot, slot + 8, slot + 16, slot + 24] {
+        let scenario = scenarios::f24(seed);
+        let machine = scenario
+            .script
+            .iter()
+            .find_map(|(_, fault)| victim(fault))
+            .expect("the rotation must inject the record fault");
+        let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+        let r = world.replica_of(machine, 0).expect("original replica");
+        assert_eq!(
+            world.replicas[r].host.core().unwrap().status().halted,
+            Some(expected),
+            "F24 seed {seed} machine {machine}"
+        );
+    }
+}
+
+#[test]
+fn det_s31f_f24_requires_the_corrupted_record_to_halt_on_restart() {
+    assert_f24_restart_halt(
+        0,
+        crate::api::HaltReason::SafetyRecordCorrupt,
+        |fault| match fault {
+            super::scenario::Fault::CorruptRecord(machine, 0) => Some(*machine),
+            _ => None,
+        },
+        "F24 must detect a missing corruption even when the other members progress",
+    );
+}
+
+#[test]
+fn det_s32d_f24_requires_the_forged_parent_to_halt_on_restart() {
+    assert_f24_restart_halt(
+        2,
+        crate::api::HaltReason::SafetyRecordInconsistent,
+        |fault| match fault {
+            super::scenario::Fault::ForgeRecordParent(machine, 0) => Some(*machine),
+            _ => None,
+        },
+        "F24 must detect a missing parent forgery even when restart recovers the chain",
+    );
+}
+
 #[test]
 fn f24_record_corruption_and_loss() {
     sweep("F24", scenarios::f24, |world| {

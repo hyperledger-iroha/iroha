@@ -5,6 +5,7 @@
 //! one-shot binding only for one exact direct instruction whose signer and fee
 //! intent match the certified manifest.
 
+use crate::execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error};
 use iroha_crypto::Hash;
 use iroha_data_model::{
     ValidationFail,
@@ -98,6 +99,22 @@ impl PrivateSettlementCarrierBindingV1 {
         self.continuation
     }
 
+    /// Check the signed frame and its reservation without consuming execution authority.
+    pub(crate) fn check_size(
+        &self,
+        max_signed_transaction_bytes: u64,
+    ) -> Result<(), PrivateSettlementCarrierBindingErrorV1> {
+        if max_signed_transaction_bytes == 0
+            || self
+                .signed_transaction_bytes
+                .max(self.required_continuation_bytes)
+                > max_signed_transaction_bytes
+        {
+            return Err(PrivateSettlementCarrierBindingErrorV1::CarrierTooLarge);
+        }
+        Ok(())
+    }
+
     /// Consume the exact carrier once after all comparisons succeed.
     pub(crate) fn consume(
         &mut self,
@@ -111,14 +128,7 @@ impl PrivateSettlementCarrierBindingV1 {
         if self.instruction_digest != instruction_digest {
             return Err(PrivateSettlementCarrierBindingErrorV1::InstructionMismatch);
         }
-        if max_signed_transaction_bytes == 0
-            || self
-                .signed_transaction_bytes
-                .max(self.required_continuation_bytes)
-                > max_signed_transaction_bytes
-        {
-            return Err(PrivateSettlementCarrierBindingErrorV1::CarrierTooLarge);
-        }
+        self.check_size(max_signed_transaction_bytes)?;
         if self.consumed {
             return Err(PrivateSettlementCarrierBindingErrorV1::AlreadyConsumed);
         }
@@ -133,9 +143,13 @@ impl PrivateSettlementCarrierBindingV1 {
 /// executable must contain that carrier and nothing else, the signed authority
 /// must be the manifest sponsor, and the signed fee intent must be byte-for-byte
 /// equal to the manifest fee intent.
+///
+/// # Errors
+/// Invalid carriers are rejected. A local allocation refusal while sizing
+/// the continuation defers the attempt with the original refusal.
 pub fn signed_private_settlement_carrier_binding_v1(
     transaction: &SignedTransaction,
-) -> Result<Option<PrivateSettlementCarrierBindingV1>, ValidationFail> {
+) -> Result<Option<PrivateSettlementCarrierBindingV1>, ExecutionAttemptError<ValidationFail>> {
     let explicit_carrier_count = transaction
         .instructions()
         .explicit_instructions()
@@ -239,16 +253,15 @@ pub fn signed_private_settlement_carrier_binding_v1(
     {
         return Err(not_permitted());
     }
-    let encoded_transaction = transaction.encode_wire_v1().map_err(|error| {
+    let wire = transaction.wire_plan_v1().map_err(|error| {
         ValidationFail::InternalError(format!(
             "failed to encode private-settlement carrier transaction: {error}"
         ))
     })?;
     let canonical_bytes =
-        SignedTransaction::canonical_frame_len_from_wire_len_v1(encoded_transaction.len())
-            .ok_or_else(|| {
-                ValidationFail::InternalError("private carrier frame length overflows".into())
-            })?;
+        SignedTransaction::canonical_frame_len_from_wire_len_v1(wire.wire_length()).ok_or_else(
+            || ValidationFail::InternalError("private carrier frame length overflows".into()),
+        )?;
     let signed_transaction_bytes = u64::try_from(canonical_bytes).map_err(|_| {
         ValidationFail::InternalError(
             "private-settlement carrier transaction is too large".to_owned(),
@@ -260,27 +273,31 @@ pub fn signed_private_settlement_carrier_binding_v1(
         signed_transaction_bytes,
     );
     if let Some(carrier) = instruction.downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>() {
-        binding.required_continuation_bytes =
+        binding.required_continuation_bytes = norito::core::classify_decode_attempt(|| {
             iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                 transaction,
                 carrier,
             )
-            .map_err(|error| {
+        })
+        .map_err(|error| {
+            canonical_decode_attempt_error(error, |error| {
                 ValidationFail::InternalError(format!(
                     "failed to size private-settlement continuation: {error}"
                 ))
-            })?;
+            })
+        })?;
     } else {
         binding.continuation = true;
     }
     Ok(Some(binding))
 }
 
-fn not_permitted() -> ValidationFail {
+fn not_permitted() -> ExecutionAttemptError<ValidationFail> {
     ValidationFail::NotPermitted(
         "private-settlement control/finality requires one exact sponsor-signed direct carrier with the committed fee intent"
             .to_owned(),
     )
+    .into()
 }
 
 /// Closed failure while consuming a transaction-scoped carrier binding.
@@ -310,7 +327,7 @@ pub enum PrivateSettlementCarrierBindingErrorV1 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::private_settlement::coordinator::tests::certified_commit_bundle_fixture;
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
@@ -347,7 +364,7 @@ mod tests {
         )
     }
 
-    fn original_carrier_instructions(
+    pub(crate) fn original_carrier_instructions(
         bundle: &PrivateSettlementCommitBundleV1,
     ) -> [iroha_data_model::isi::InstructionBox; 3] {
         use iroha_data_model::nexus::{
@@ -486,7 +503,9 @@ mod tests {
         unbound_carrier.verify_signature().unwrap();
         assert!(matches!(
             signed_private_settlement_carrier_binding_v1(&unbound_carrier),
-            Err(ValidationFail::NotPermitted(_))
+            Err(ExecutionAttemptError::Rejected(
+                ValidationFail::NotPermitted(_)
+            ))
         ));
         for count in [
             PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
@@ -665,6 +684,12 @@ mod tests {
             "reserve all ML-DSA-87 signer slots exactly once"
         );
         assert_eq!(
+            binding.check_size(required - 1),
+            Err(PrivateSettlementCarrierBindingErrorV1::CarrierTooLarge)
+        );
+        assert_eq!(binding.check_size(required), Ok(()));
+        assert!(!binding.consumed);
+        assert_eq!(
             binding.consume(
                 barrier.prepared_bundle_digest,
                 instruction_digest,
@@ -737,7 +762,9 @@ mod tests {
         };
         assert!(matches!(
             signed_private_settlement_carrier_binding_v1(&sign(unauthorized)),
-            Err(ValidationFail::NotPermitted(_))
+            Err(ExecutionAttemptError::Rejected(
+                ValidationFail::NotPermitted(_)
+            ))
         ));
     }
 
@@ -814,7 +841,9 @@ mod tests {
         .sign(sponsor_key.private_key());
         assert!(matches!(
             signed_private_settlement_carrier_binding_v1(&transaction),
-            Err(ValidationFail::NotPermitted(_))
+            Err(ExecutionAttemptError::Rejected(
+                ValidationFail::NotPermitted(_)
+            ))
         ));
     }
 
@@ -841,7 +870,9 @@ mod tests {
         .sign(outsider_key.private_key());
         assert!(matches!(
             signed_private_settlement_carrier_binding_v1(&wrong_sponsor),
-            Err(ValidationFail::NotPermitted(_))
+            Err(ExecutionAttemptError::Rejected(
+                ValidationFail::NotPermitted(_)
+            ))
         ));
 
         let wrong_fee = TransactionBuilder::new(
@@ -853,7 +884,9 @@ mod tests {
         .sign(sponsor_key.private_key());
         assert!(matches!(
             signed_private_settlement_carrier_binding_v1(&wrong_fee),
-            Err(ValidationFail::NotPermitted(_))
+            Err(ExecutionAttemptError::Rejected(
+                ValidationFail::NotPermitted(_)
+            ))
         ));
     }
 

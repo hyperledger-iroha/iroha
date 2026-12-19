@@ -317,6 +317,8 @@ def test_queue_signed_proposal_gas_admission_prefix_preserves_literal_spaces() -
      "signed proposal gas admission prefix changed"),
     ("Self::refused(Error::RuntimeRejected(rejection), checked)", "Self::refused(Error::Full, checked)",
      "signed proposal gas admission prefix changed"),
+    ("state_access.check_private_settlement_carrier(transaction)", "Ok::<(), Error>(())",
+     "signed proposal gas admission prefix changed"),
     ("Err(original) => return Err(Self::refused(original, checked)),", "Err(_original) => {},",
      "signed proposal gas admission prefix changed"),
     ("Err(original) => return Err(Self::refused(Error::Deferred(original), checked)),",
@@ -6473,34 +6475,25 @@ def test_n14_guard_accepts_comment_and_layout_changes(
 """, "",
     ),
     (
-        """allows_unregistered_authority_with_selection(
-                    transaction.instructions(),
-                    authority,
-                    state_access.runtime_selection(),
-                )""",
-        "allows_unregistered_authority(transaction.instructions(), authority)",
+        "Self::absent_authority_refusal(transaction, state_access.runtime_selection())",
+        "None",
     ),
     (
         """instructions_allow_multisig_envelope_authority_with_selection(
-                        instructions,
-                        state_access.runtime_selection(),
-                    )""",
+                            instructions,
+                            state_access.runtime_selection(),
+                        )""",
         "instructions_allow_multisig_envelope_authority(instructions)",
     ),
     (
-        """Self::enforce_manifest_quorum(
-                    &alias,
-                    authority_rules,
-                    &checked,
-                    state_access.runtime_selection(),
-                )""",
         "Self::enforce_manifest_quorum(&alias, authority_rules, &checked)",
+        "Ok(())",
     ),
 ))
 def test_queue_signed_proposal_gas_pins_merged_runtime_admission(
     original: str, replacement: str,
 ) -> None:
-    """Each merged payload/selection admission check remains mandatory before gas quoting."""
+    """Payload, authority and quorum checks remain mandatory before gas quoting."""
     sources = [guard.read(path) for path in QUEUE_GAS_PATHS]
     guard.require_queue_signed_proposal_gas(*sources)
     item = guard.rust_item(sources[1], GAS_ADMISSION, QUEUE_GAS_PATHS[1])

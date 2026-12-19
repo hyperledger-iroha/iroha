@@ -67,7 +67,7 @@ use iroha_parliament_ballot::{
 };
 use mv::storage::StorageReadOnly;
 
-use super::world_pass::committed_ballot_parameters;
+use super::world_pass::{AnonymousPassWorldErrorV1 as PassError, committed_ballot_parameters};
 use crate::state::{StateTransaction, parliament_anonymous_tables::store_board};
 
 /// What block execution recorded for one valid anonymous-ballot input.
@@ -248,7 +248,7 @@ pub(crate) enum BallotBudgetErrorV1 {
         /// `B_bytes`.
         limit: u64,
     },
-    /// The node could not decode an envelope or encode a context with its own resources.
+    /// The node could not read the parent policy, decode an envelope or encode a context.
     #[error("the node cannot size an anonymous-ballot input: {0}")]
     Unavailable(AnonymousBallotCodecErrorV1),
 }
@@ -303,10 +303,20 @@ impl BallotBlockBudgetV1 {
     ///
     /// # Errors
     /// [`BallotBudgetErrorV1::Policy`] for a committed value that does not decode or is out
-    /// of range.
+    /// of range. An unfinished policy read is local unavailability.
     pub(crate) fn of(parameters: &Parameters) -> Result<Self, BallotBudgetErrorV1> {
-        let ballot = committed_ballot_parameters(parameters).map_err(|_| {
-            BallotBudgetErrorV1::Policy("gov.parliament_ballot does not decode or is out of range")
+        let ballot = committed_ballot_parameters(parameters).map_err(|error| match &error {
+            PassError::Policy(_) => BallotBudgetErrorV1::Policy(
+                "gov.parliament_ballot does not decode or is out of range",
+            ),
+            PassError::Execution(original) if let Some(refusal) = original.decode_refusal() => {
+                BallotBudgetErrorV1::Unavailable(AnonymousBallotCodecErrorV1::DecodeUnavailable(
+                    refusal.clone(),
+                ))
+            }
+            other => BallotBudgetErrorV1::Unavailable(AnonymousBallotCodecErrorV1::Codec(
+                other.to_string(),
+            )),
         })?;
         Ok(Self {
             reservations: ballot.max_verification_reservations_per_block,

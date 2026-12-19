@@ -249,6 +249,49 @@ def test_actual_availability_boundaries_have_separate_strict_kill_tests():
         assert gate.has_switch(mutation)
 
 
+@pytest.mark.parametrize("defect", ["none", "manifest-passes", "row-passes", "other-panic"])
+def test_ms59_requires_both_original_signing_refusals(monkeypatch, tmp_path, defect):
+    names = (
+        "availability::artifact::tests::det_signing_refusal_manifest_retains_original_request",
+        "availability::artifact::tests::det_signing_refusal_row_retains_completed_signatures",
+    )
+    rule = gate.BY_ID["MS59"]
+    rows = [(names[0], "ok" if defect == "manifest-passes" else "FAILED"),
+            (names[1], "ok" if defect == "row-passes" else "FAILED")]
+    code, output = causal_control_output(rule, rows)
+    if defect == "other-panic":
+        output = output.replace("RS16 must retain the original signing refusal", "fixture error", 1)
+    monkeypatch.setattr(gate, "has_switch", lambda _: True)
+    monkeypatch.setattr(gate, "build", lambda *args: gate.Step(status="pass"))
+    selected_cargo_results(monkeypatch, code, output, names=names)
+    result = gate.evaluate(SimpleNamespace(target_dir=tmp_path, timeout_test=5, fast=False), tmp_path, rule)
+    assert result["verdict"] == ("killed_by_test" if defect == "none" else "error"), result
+    if defect == "none":
+        assert result["named"]["causal_failures"] == dict.fromkeys(names, True)
+
+
+@pytest.mark.parametrize("platform,unlink,identity,sync", [
+    ("unix", "unlinkat(", "before.identity", "self.current().sync()?"),
+    ("windows", "FileDispositionInfo,", "before.0.id", "sync_directory_metadata("),
+])
+def test_release_notifies_the_original_reader_before_native_sync(platform, unlink, identity, sync):
+    """Pin the fault boundary on both native paths, including the non-host target."""
+    native = named_rust_function(
+        (ROOT / f"crates/iroha_fs/src/{platform}.rs").read_text(), "remove_file_native")
+    assert native.index(unlink) < native.index(f"removed({identity})?") < native.index(sync)
+    release = named_rust_function(
+        (ROOT / "crates/iroha_core/src/sumeragi/bodies.rs").read_text(), "release")
+    assert (release.index("directory.remove_regular_observed(")
+            < release.index("self.custody.released(height, *hash, file)")
+            < release.index("self.faults.before(FsStep::SyncDir"))
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC829"]
+    assert rule.tests == (
+        "sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_original_before_retry",)
+    assert rule.causes == (gate.ExpectedFailure(
+        "a failed directory sync must not strand the original released reader",
+        "crates/iroha_core/src/sumeragi/bodies/tests.rs"),)
+
+
 @pytest.mark.parametrize("mid,tests,hook", [
     ("MS51", (
         "sim::world::clock_guard::tests::f33_hidden_prepareqc_due_work_block_commits_after_lag",
@@ -1198,11 +1241,19 @@ def test_core_decode_gate_requires_original_source_and_sccp_policy_controls():
 def test_sccp_preflight_mutations_require_exact_owned_causes(identifier, controls):
     rule = gate.index_mutations(gate.CORE_MUTATIONS)[identifier]
     assert rule.tests == tuple(name for name, _, _ in controls)
-    assert rule.causes == tuple(gate.ExpectedFailure(cause, source)
+    worker = {}
+    if identifier == "HC976":
+        worker = dict(worker_thread="sumeragi-publication-test",
+                      join_source="crates/iroha_core/src/sumeragi/executor_publication_tests.rs",
+                      join_message="publication worker fixture: Any { .. }")
+        assert 'expect("publication worker fixture")' in (ROOT / worker["join_source"]).read_text()
+    assert rule.causes == tuple(gate.ExpectedFailure(cause, source, **worker)
                                for _, cause, source in controls)
     for name, cause, source in controls:
         body = named_rust_function((ROOT / source).read_text(), name.rsplit("::", 1)[-1])
         assert cause in body
+        if worker:
+            assert "publication_tests::with_worker_from(" in body
     assert gate.has_switch(identifier, core=True)
     assert not gate.has_switch(identifier)
 
@@ -7085,12 +7136,37 @@ def test_terminal_verification_slot_kill_requires_complete_native_accounting(
 
 
 def assert_original_native_decoder(acquisition):
-    """Both delivery paths must decode the same charged frame with the retained decoder."""
+    """Both delivery paths retain the original charged source across decode and reuse."""
     assert "decode_framed_signed_block(" not in acquisition
     ordinary = named_rust_function(acquisition, "decode_original_body")
     measured = named_rust_function(acquisition, "complete_measured")
     assert "self.decode_into(|checked, shell| shell.initialize(checked.into_block()))" in ordinary
-    assert "self.decode_into(|checked, shell| checked.into_measured(shell))" in measured
+    assert rust_index.mask(measured).strip().endswith("self.complete_measured_with_parent(None)\n    }")
+    delivery = named_rust_function(acquisition, "complete_measured_with_parent")
+    # Only the first parent read may reuse a resident. A retry must resume the
+    # retained decoder, and a cache miss hands it the very same charged source.
+    measured_handoff = """
+        let initial_read = self.source.is_none();
+        self.read_original()?;
+        if initial_read && let Some(kura) = parent
+            && let Some(resident) = kura.resident_parent(self.index)
+            && resident.hash() == self.expected
+            && resident.header().height().get() == self.index.get() as u64
+            && let Some(body) = kura.parent_frames.reuse_prepared(
+                resident, self.bytes.as_ref().expect("").charged_source(), &self.budget,
+            )
+        {
+            self.delivered = true;
+            return Ok(body);
+        }
+        let body = self.decode_into(|checked, shell| match parent {
+            Some(kura) => checked.into_measured_parent(shell, &kura.parent_frames),
+            None => checked.into_measured(shell),
+        })?;
+        self.delivered = true;
+        Ok(body)
+    """
+    assert re.sub(r"\s+", "", measured_handoff) in re.sub(r"\s+", "", rust_index.mask(delivery))
     decoder = named_rust_function(acquisition, "decode_into")
     constructor = "PreparedSignedBlockSignaturesDecode::new(&self.budget)"
     assert decoder.count(constructor) == 1
@@ -7106,20 +7182,48 @@ def assert_original_native_decoder(acquisition):
     assert re.sub(r"\s+", "", handoff) in re.sub(r"\s+", "", decoder)
     assert "if block.hash() != self.expected || block.header().height().get() != height" in decoder
     wire = (ROOT / "crates/iroha_data_model/src/sumeragi_finality/checked_wire.rs").read_text()
+    parent = (ROOT / "crates/iroha_data_model/src/sumeragi_finality/checked_wire/parent.rs").read_text()
+    assert_native_parent_witness(wire, parent)
+
+
+def assert_native_parent_witness(wire, parent):
+    """A prepared witness only authenticates the same full wire, registry and allocation pool."""
     decode = named_rust_function(wire, "decode_prepared")
-    assert "let wire = input.as_slice();" in decode
     full_span = """
+        let wire = input.as_slice();
+        let prepared_registry = core::unmetered_encode_root().then(parent::Registry::capture);
         let block = decoder.decode(
             input, core::SequenceSpan { start: 0, end: wire.len(), },
             norito::canonical_decode_limits(wire.len()),
         )?;
+        Ok(Self { block, wire, prepared_registry, })
     """
-    assert re.sub(r"\s+", "", full_span) in re.sub(r"\s+", "", decode)
-    assert "Ok(Self { block, wire })" in decode
+    assert re.sub(r"\s+", "", full_span) in re.sub(r"\s+", "", rust_index.mask(decode))
+    prepared = rust_index.mask(named_rust_function(parent, "reuse_prepared"))
+    assert "if !source.belongs_to(pool)" in prepared
+    assert "self.reuse(resident, source.as_slice(), pool, true)" in prepared
+    reuse = rust_index.mask(named_rust_function(parent, "reuse"))
+    for guard in ("!resident.belongs_to(pool)", "!eligible(&resident, wire.len())",
+                  "prepared && !prepared_children(&resident, pool)",
+                  "if prepared { old.prepared } else { old.ordinary }",
+                  "!old.registry.same_installation(&registry)", "old.wire.as_slice() != wire",
+                  "norito::verify_exact_canonical_frame(resident.as_ref(), frame).ok()?",
+                  "registry.current().then_some(MeasuredBlockWire"):
+        assert guard in reuse
+    publish = rust_index.mask(named_rust_function(parent, "into_measured_parent"))
+    assert "let wire = self.wire;" in publish
+    assert "let registry = self.prepared_registry.take();" in publish
+    assert "let measured = self.into_measured(shell);" in publish
+    assert "cache.observe(&measured, wire, registry, true);" in publish
 
 
 @pytest.mark.parametrize("link", [
     "shell.initialize(checked.into_block())",
+    "self.complete_measured_with_parent(None)",
+    "let initial_read = self.source.is_none()",
+    "resident.hash() == self.expected",
+    "resident.header().height().get() == self.index.get() as u64",
+    "checked.into_measured_parent(shell, &kura.parent_frames)",
     "checked.into_measured(shell)",
     "PreparedSignedBlockSignaturesDecode::new(&self.budget)",
     ".charged_source()",
@@ -7130,6 +7234,27 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     assert_original_native_decoder(acquisition)
     with pytest.raises(AssertionError):
         assert_original_native_decoder(acquisition.replace(link, "different_source()"))
+
+
+@pytest.mark.parametrize("link", [
+    "core::SequenceSpan {",
+    "core::unmetered_encode_root().then(parent::Registry::capture)",
+    "source.belongs_to(pool)",
+    "resident.belongs_to(pool)",
+    "prepared_children(&resident, pool)",
+    "old.registry.same_installation(&registry)",
+    "old.wire.as_slice() != wire",
+    "norito::verify_exact_canonical_frame(resident.as_ref(), frame)",
+    "cache.observe(&measured, wire, registry, true)",
+])
+def test_original_native_decoder_rejects_substituted_parent_witness(link):
+    base = ROOT / "crates/iroha_data_model/src/sumeragi_finality"
+    wire = (base / "checked_wire.rs").read_text()
+    parent = (base / "checked_wire/parent.rs").read_text()
+    assert_native_parent_witness(wire, parent)
+    with pytest.raises(AssertionError):
+        assert_native_parent_witness(wire.replace(link, "different_source()"),
+                                     parent.replace(link, "different_source()"))
 
 
 @pytest.mark.parametrize("mid,name,retirement", [
@@ -7437,16 +7562,85 @@ def test_sccp_parliament_boundary_owns_certificate_checks_and_requires_original_
     adapter = adapter.split("ProposalKind::SorafsProviderGovernance", 1)[0]
     compact_adapter = re.sub(r"\s+", "", adapter)
     assert "payload.proposal.network_id!=state_transaction.network_id" in compact_adapter
-    assert "certificate.validate()" in compact_adapter
-    assert "GovernanceCertificateId::derive_v1(certificate,).as_bytes()" in compact_adapter
-    assert "None::<iroha_data_model::governance::GovernanceAnchorV1>.ok_or_else(" in compact_adapter
-    assert "casting-open source is unavailable" in adapter
-    assert "sccp::governance::enact(state_transaction,certificate_id,certificate.effect_preimage_hash,s0,&payload.proposal,)" in compact_adapter
-    assert adapter.index("certificate.validate()") < adapter.index("GovernanceCertificateId::derive_v1")
-    assert adapter.index("GovernanceCertificateId::derive_v1") < adapter.index("let s0")
-    assert adapter.index("let s0") < adapter.index("sccp::governance::enact(")
-    for fabrication in ("GovernanceAnchorV1 {", "GovernanceAnchorV1::", "for_test", "#[cfg(test)]"):
-        assert fabrication not in adapter
+    # Timed certificates cannot supply the opening. Keep that arm closed even for valid certificates.
+    assert adapter.index("certificate.validate()") < adapter.index("casting-open source is unavailable")
+    assert compact_adapter.endswith(
+        'Err(InstructionExecutionError::InvariantViolation("SCCPPolicyJurycasting-opensourceisunavailable".into(),))}'
+    )
+    assert "enact(" not in compact_adapter and "GovernanceCertificateId" not in adapter
+
+    # The production cause is assembled in the selected G3 child from the original stored attempt.
+    def ordered(source, name, *checks):
+        body = re.sub(r"\s+", "", named_rust_function(source, name))
+        remaining = body
+        for check in checks:
+            _, found, remaining = remaining.partition(re.sub(r"\s+", "", check))
+            assert found, (name, check)
+        return body
+
+    family = core / "governance/parliament_anonymous"
+    attempt = family.with_suffix(".rs").read_text()
+    dispatch = (family / "world_pass/runtime_upgrade.rs").read_text()
+    owner = (family / "world_pass/runtime_upgrade/sccp.rs").read_text()
+    ordered(dispatch, "apply", "attempt.certificate_for_execution(id, at)?",
+            "let Some(owner) = SelectedResultOwner::of(state)? else", "with_prepared(state, id, at,",
+            "produce(&owner, prepared, at, results)")
+    ordered(dispatch, "with_prepared", "let mut attempt = stored_attempt(&tx, id)?",
+            "attempt.certificate_for_execution(id, at)?", "ProposalKind::SccpRouteGovernance(_) => {",
+            "let effect = sccp::authenticate(&mut tx, &attempt, id, at)?",
+            "parliament_expected_head_v1(attempt.proposal(), &tx,)", "Effect::Sccp(effect)",
+            "if observed != attempt.expected_head() { attempt.mark_superseded(id, at, observed)?; } else {",
+            "Effect::Sccp(approved) => approved.enact(&mut tx)?",
+            "drop(tx); tx = state.try_transaction().map_err(PassError::Storage)?;",
+            "attempt.mark_execution_failed(id, at)?")
+    ordered(attempt, "certificate_for_execution", "governance_attempt_id != self.attempt.id",
+            "(Some(certificate), GovernanceAttemptStatusV1::Certified) => certificate",
+            "certificate.require_production()?; execution_is_due(certificate, at)?; Ok(certificate)")
+    ordered((core / "state/parliament_anonymous_tables.rs").read_text(), "sccp_proposal",
+            "payload.proposal.network_id != *network_id", "attempt.attempt().risk_tier != risk",
+            "!matches!(attempt.purpose(), ParliamentBallotPurposeV1::Qualified(_))",
+            "attempt.purpose().require_production().is_err()",
+            "world.governance_proposals().get(attempt.attempt().proposal_content_id.as_bytes())",
+            ".filter(|row| &row.kind == attempt.proposal())")
+    ordered(attempt, "validate_bindings", "self.purpose.admits(&self.proposal)?", "self.validate_proposal_bindings()?")
+    ordered(attempt, "validate_proposal_bindings", "ProposalContentId::derive_checked_v1(proposal)?",
+            "self.attempt.id != checked_anonymous_governance_attempt_id_v1(content, self.attempt.sequence)?",
+            "self.effect_preimage_hash != proposal.checked_effect_preimage_hash_v1()?")
+    ordered(attempt, "build_certificate", "governance_attempt_id: self.attempt.id",
+            "body_bindings: self.results.values().cloned().collect()",
+            "effect_preimage_hash: self.effect_preimage_hash", "expected_head: self.expected_head")
+    boards = (family / "world_pass.rs").read_text()
+    ordered(boards, "jury_board", "tx.world.parliament_anonymous_attempts.get(&id)",
+            ".sealed_body(body)", ".body_instance_id", "stored_board(tx, id, instance)")
+    ordered(boards, "typed_board", "BallotBoardV1::restore(record)")
+    opening = ordered(owner, "policy_opening", "let mut s0 = None",
+                      "for body in [ParliamentBody::PolicyJury, ParliamentBody::ConfirmationJury]",
+                      "certificate.body(body).and_then(|binding| binding.ballot())",
+                      "let (scope, record) = jury_board(tx, certificate.governance_attempt_id, body)?",
+                      "attempt.validate_board_lifecycle(&record)?",
+                      "record.closure.as_ref() != Some(&binding.closure) || record.opening != Some(binding.closure.opening_anchor)",
+                      "let board = typed_board(record)?",
+                      "board.scope() != &scope || attempt.check_board_identity(&board, tx.network_id())? != body",
+                      "if body == ParliamentBody::PolicyJury { s0 = Some(binding.closure.opening_anchor); }",
+                      "s0.ok_or(PassError::World(")
+    assert opening.count("s0=") == 2
+    auth = ordered(owner, "authenticate", "let certificate = attempt.certificate_for_execution(id, at)?",
+                   "let ProposalKind::SccpRouteGovernance(payload) = attempt.proposal() else",
+                   "parliament_anonymous_tables::sccp_proposal(&*tx.world, attempt, tx.network_id(),)",
+                   "proposal.status != crate::state::GovernanceProposalStatus::Proposed",
+                   "attempt.validate_bindings()?; attempt.validate_restored_bodies(tx.network_id())?;",
+                   "if certificate != &attempt.build_certificate()", "certificate.validate_checked_v1().map_err(Error::from)?",
+                   "let s0 = policy_opening(tx, attempt, certificate)?",
+                   "let certificate_id = checked_anonymous_governance_certificate_id_v1(certificate).map_err(Error::from)?",
+                   "Ok(Authenticated { proposal: &payload.proposal, certificate_id: *certificate_id.as_bytes(),"
+                   "effect_hash: certificate.effect_preimage_hash, s0, })")
+    child = ordered(owner, "enact", "let result = governance::require_parliament_attempt(tx).and_then(|()| {",
+                    "governance::enact(tx, self.certificate_id, self.effect_hash, self.s0, self.proposal,)",
+                    "tx.require_storage_admission().map_err(PassError::Storage)?",
+                    "tx.ensure_execution_ready().map_err(PassError::Execution)?",
+                    "Ok(result.map_err(ExecutionAttemptError::Rejected))")
+    for fabrication in ("GovernanceAnchorV1{", "GovernanceAnchorV1::", "for_test", "#[cfg(test)]"):
+        assert all(fabrication not in body for body in (compact_adapter, opening, auth, child))
 
     context = re.sub(r"\s+", "", named_rust_function(world, "exact_due_parliament_certificate_context_v1"))
     for obligation in (
@@ -7578,11 +7772,80 @@ def test_sccp_registration_and_anchor_mutations_keep_exact_owners_and_failures(m
         initialize = named_rust_function(controls, "initialize")
         assert "registration::validate_available(stx, &register)" in initialize
         closed = named_rust_function(controls, "registration_with_real_launch_gates_fails_closed_without_state_or_events")
-        assert "with_launch_gates" not in closed
+        assert "with_launch_gates" not in closed and "with_launch_inputs" not in closed
+        for marker in ("!super::super::parliament_iface::parliament_binding_ballot_available(&block.world).unwrap()",
+                       "!sccp_reconciliation_available(&block.world).unwrap()", "result.is_err()",
+                       "Some(&before)", "store::destination_words::is_empty(&*stx.world)",
+                       "stx.world.take_external_events().is_empty()"):
+            assert marker in closed
+        assert (
+            "letgates=ifenactor==Enactor::Parliament{" in compact_registration
+            and "(super::parliament_iface::parliament_binding_ballot_available(world).map_err(refusal)?,"
+            "sccp_reconciliation_available(world).map_err(refusal)?,"
+            "super::parliament_iface::parliament_sccp_attempt_latency_ms(world,state_transaction.block_height(),)"
+            ".map_err(refusal)?,)}else{(false,false,None)};" in compact_registration
+        )
+        hold = "ifenactor==Enactor::Parliament{"
+        assert compact_registration.index(needle.replace(" ", "")) < compact_registration.index(
+            "require_attempt_hold(world,gates.2)?;"
+        ) < compact_registration.index("store::routes::insert(")
+        assert compact_registration.count(hold) == 2
+
+        # Both predicates require release evidence and selected handlers. Keep latency separate.
         iface = (core / "smartcontracts/isi/sccp/parliament_iface.rs").read_text()
-        for gate_source, function in ((source, "sccp_reconciliation_available"),
-                                      (iface, "parliament_binding_ballot_available")):
-            assert named_rust_function(gate_source, function).split("{", 1)[1].strip() == "false\n}"
+        family = core / "governance/parliament_anonymous"
+        qualification = (family / "qualification.rs").read_text()
+        pin = (ROOT / "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs").read_text()
+        assert "pub const PARLIAMENT_BALLOT_QUALIFICATION_V1: Option<Digest512> = None;" in pin
+        assert "const OWNER: Option<[u8; 32]> = None;" in qualification
+        assert "const RELEASE: Option<Artifacts<'static>> = None;" in qualification
+        assert "const RECONCILIATION_REVIEW: Option<(Digest512, &[u8])> = None;" in source
+
+        def requires(owner, function, *checks):
+            body = re.sub(r"\s+", "", named_rust_function(owner, function))
+            assert "returnOk(true)" not in body and "Enactor::Operator" not in body
+            for check in checks:
+                assert re.sub(r"\s+", "", check) in body, (function, check)
+
+        requires(qualification, "verified", "VERIFIED.get_or_init(|| verify(PARLIAMENT_BALLOT_QUALIFICATION_V1, OWNER, RELEASE))")
+        requires(qualification, "verify", "(None, None, None) => return Ok(None)",
+                 "!record.matches_compiled_candidate()", "Signature::from_bytes(files.signature).verify(&owner, pin.as_bytes())",
+                 "bytes.is_empty() || Record::artifact_digest(bytes) != digest",
+                 "!evidence.is_empty() && Record::artifact_digest(evidence) == service.evidence_digest")
+        requires(qualification, "qualified_record", "verified().as_ref().ok()?.as_ref().map(|value| &value.record)")
+        requires(iface, "parliament_binding_ballot_available",
+                 "let Some(record) = qualification::qualified_record() else { return Ok(false); };",
+                 "if !shared_pass_active(world)? { return Ok(false); }",
+                 "match ballot_capacity::validated_parameters(world)",
+                 "Ok(ballot) => Ok(record.parameter_bounds.contains(&ballot))",
+                 "Err(PassError::Execution(original)) => Err(ExecutionAttemptError::Deferred(original))",
+                 "Err(_) => Ok(false)")
+        requires(iface, "shared_pass_active", "let selection = world.runtime_selection();",
+                 "if parliament_runtime_enactment::require_production_support(selection).is_err() { return Ok(false); }",
+                 "let wire = CreateAnonymousParliamentAttemptV1::WIRE_ID;",
+                 "let active = |id| super::risk::executable(selection, id, u64::MAX);",
+                 "Ok(active(wire) && wire_id_of::<ProposeSccpRouteGovernance>().is_some_and(active)"
+                 "&& wire_id_of::<Keepalive>().is_some_and(active) && selection.bindings.iter().any(|binding| {"
+                 "binding.wire_id == wire && catalog.native_module(&binding.implementation)"
+                 "== Some(additions::PARLIAMENT_ANONYMOUS.module) })"
+                 "&& crate::sumeragi::lanes::routing::read_routing_root_scope(world)"
+                 ".map_err(ExecutionAttemptError::Deferred)? == Some(SumeragiRootScope::Global))")
+        requires(source, "reviewed_reconciliation",
+                 "let (Some(ballot), Some((pin, evidence))) = (qualification, review) else { return false; };",
+                 '!evidence.is_empty() && frame_digest(b"SCCP/RECONCILIATION/v1", &[ballot.as_bytes(), evidence]) == Ok(pin)')
+        requires(source, "sccp_reconciliation_available",
+                 "if !*REVIEWED.get_or_init(|| { reviewed_reconciliation(PARLIAMENT_BALLOT_QUALIFICATION_V1,"
+                 "RECONCILIATION_REVIEW) }) { return Ok(false); }",
+                 "let selection = world.runtime_selection();",
+                 "Ok(super::risk::selected(selection) && super::risk::permits_reconciliation(world)"
+                 "&& wire_id_of::<FundSccpReconciliationV1>().is_some_and(|wire| super::risk::executable(selection, wire, u64::MAX))"
+                 "&& super::parliament_iface::shared_pass_active(world)?)")
+        requires(iface, "parliament_sccp_attempt_latency_ms",
+                 "let (Some(record), Some(service)) = (qualification::qualified_record(), qualification::service())"
+                 "else { return Ok(None); };", "if !shared_pass_active(world)? { return Ok(None); }",
+                 "latency::qualified_sccp_attempt_latency_ms(world, record, service, height)")
+        requires(source, "require_attempt_hold",
+                 "if !latency_ms.is_some_and(|ms| ms != 0 && ms != u64::MAX && ms <= parameters.fast_pause_hold_ms)")
     else:
         parliament = named_rust_function(source, "enact")
         assert re.sub(r"\s+", "", parliament).split("{", 1)[1] == (
@@ -8000,7 +8263,73 @@ def causal_rule(mid):
     return gate.index_mutations(gate.MODEL_MUTATIONS if mid == 'DM34' else gate.CORE_MUTATIONS)[mid]
 
 
-@pytest.mark.parametrize('mid', ['HC246', 'HC247', 'HC248', 'HC252', 'HC254', 'HC255', 'HC256', 'HC328', 'HC329', 'DM34'])
+def test_uninstalled_parliament_dispatch_fails_at_the_pass_marker_before_due_work():
+    name, = causal_rule("HC803").tests
+    expected, = causal_rule("HC803").causes
+    source = "crates/iroha_core/src/governance/parliament_anonymous/world_pass_tests.rs"
+    body = named_rust_function((ROOT / source).read_text(), name.rsplit("::", 1)[-1])
+    cause = "only a pass that ran Parliament's items lets the block execute ballot inputs"
+    later = "a root whose selection does not install the anonymous family runs no Parliament item"
+    assert body.index("block.parliament_pass_ran()") < body.index(cause) < body.index(later)
+    assert expected == gate.ExpectedFailure(cause, source)
+    assert causal_rule("HC804").tests == (name,)
+    for text in (cause, later, causal_rule("HC804").causes[0].cause):
+        panic = dict(thread=name, source=source, message=f"assertion `left == right` failed: {text}")
+        assert gate.expected_test_failure(name, expected, [panic]) == (text == cause)
+
+
+def test_original_evidence_lend_requires_the_publication_worker_and_fixture_join():
+    name, = causal_rule("HC919").tests
+    expected, = causal_rule("HC919").causes
+    child = "crates/iroha_core/src/sumeragi/executor_decoded_custody_tests.rs"
+    join = "crates/iroha_core/src/sumeragi/executor_publication_tests.rs"
+    cause = "HC919 a separate evidence owner must fail original lend"
+    assert cause in (ROOT / child).read_text()
+    assert 'expect("publication worker fixture")' in (ROOT / join).read_text()
+    output = (
+        f"---- {name} stdout ----\n\n"
+        f"thread 'sumeragi-publication-test' (12) panicked at {child}:610:9:\n{cause}\n\n"
+        f"thread '{name}' (11) panicked at {join}:94:10:\npublication worker fixture: Any {{ .. }}\n"
+    )
+    panics, valid = gate.captured_test_panics(output)
+    assert valid and gate.expected_test_failure(name, expected, panics[name])
+    assert not gate.expected_test_failure(name, expected, panics[name][:1])
+
+
+@pytest.mark.parametrize("suffix", [": Ok(())", "", ": Err(Admission)", ": Ok(()) extra"])
+def test_persisted_comparison_requires_the_exact_unexpected_success(suffix):
+    name, = causal_rule("HC922").tests
+    expected, = causal_rule("HC922").causes
+    source = "crates/iroha_core/src/sumeragi/evidence/codec_tests.rs"
+    cause = "HC922 persisted comparison must preserve the first original pool refusal"
+    assert cause + ": {result:?}" in (ROOT / source).read_text()
+    output = (
+        f"---- {name} stdout ----\n\n"
+        f"thread '{name}' (11) panicked at {source}:118:5:\n{cause}{suffix}\n"
+    )
+    panics, valid = gate.captured_test_panics(output)
+    assert valid
+    assert gate.expected_test_failure(name, expected, panics[name]) == (suffix == ": Ok(())")
+
+
+def test_fi_ceiling_requires_the_exact_enclosing_scope_refusal():
+    name, = causal_rule("HC989").tests
+    expected, = causal_rule("HC989").causes
+    source = "crates/iroha_core/src/smartcontracts/isi/asset_fi_context.rs"
+    body = named_rust_function((ROOT / source).read_text(), name.rsplit("::", 1)[-1])
+    cause = "the replicated FI ceiling deferred"
+    assert cause + ": {refused:?}" in body
+    assert expected.source == source
+    assert expected.cause.startswith(cause + ": Deferred(ExecutionDeferred { cause: DecodeDeferred(")
+    for field in ("Enclosing", "FieldLengthExceeded", "length: 1048585", "limit: 1048576",
+                  "root: 7", "boundary: 7", "phase: None"):
+        assert field in expected.cause
+        panic = dict(thread=name, source=source, message=expected.cause.replace(field, "other"))
+        assert not gate.expected_test_failure(name, expected, [panic])
+    assert not gate.expected_test_failure(name, expected, [dict(thread=name, source=source, message=cause)])
+
+
+@pytest.mark.parametrize('mid', ['HC246', 'HC247', 'HC248', 'HC252', 'HC254', 'HC255', 'HC256', 'HC328', 'HC329', 'HC803', 'HC919', 'HC922', 'HC976', 'HC989', 'DM34'])
 @pytest.mark.parametrize('corruption', ['none', 'unrelated', 'incidental', 'source', 'owner', 'missing_panic', 'extra_panic', 'outside_section', 'duplicate_section', 'one_passes', 'all_pass'])
 def test_declared_causal_mutation_requires_every_owned_cause(monkeypatch, tmp_path, mid, corruption):
     rule = causal_rule(mid)
@@ -8035,7 +8364,7 @@ def test_declared_causal_mutation_requires_every_owned_cause(monkeypatch, tmp_pa
         assert result['named']['causal_failures'] == dict.fromkeys(rule.tests, True)
 
 
-@pytest.mark.parametrize('mid', ['HC247', 'HC248', 'HC252', 'HC328', 'HC329'])
+@pytest.mark.parametrize('mid', ['HC247', 'HC248', 'HC252', 'HC328', 'HC329', 'HC919', 'HC976'])
 @pytest.mark.parametrize('corruption', ['join_owner', 'join_source', 'join_message', 'reversed', 'missing_join'])
 def test_declared_causal_worker_requires_original_child_and_join(monkeypatch, tmp_path, mid, corruption):
     rule = causal_rule(mid)
@@ -9585,7 +9914,9 @@ def test_fastpq_artifact_notifications_outlive_all_original_storage_fences():
               if re.search(r'sumeragi_core_mutation\s*=\s*"HC358"', path.read_text())}
     assert owners == {"kura/fastpq_artifact_store.rs"}
     source = (ROOT / 'crates/iroha_core/src/kura/fastpq_artifact_store.rs').read_text()
-    persisted = named_rust_function(source, "persist_fastpq_object")
+    persistence = named_rust_function(source, "persist_fastpq_object")
+    assert "iroha_fs::durable_commit(||self.write_fastpq_object(bytes,name)," in re.sub(r"\s+", "", persistence)
+    persisted = named_rust_function(source, "write_fastpq_object")
     recovered = named_rust_function(source, "read_fastpq_artifact")
     producer_read = named_rust_function(source, "read_fastpq_producer_record")
     for wrapper in ("persist_fastpq_artifact", "persist_fastpq_producer_record", "persist_fastpq_source_record"):

@@ -1550,9 +1550,27 @@ impl OwnerDirectory {
     /// # Errors
     /// Refuses unsafe or changed files/ancestors and native removal/durability errors.
     pub fn remove_regular(&self, name: impl AsRef<OsStr>) -> io::Result<Option<FileIdentity>> {
+        self.remove_regular_observed(name, |_| Ok(()))
+    }
+
+    /// Remove a regular file as in [`Self::remove_regular`] and observe its exact identity
+    /// once the native removal is validated, before the directory durability barrier.
+    ///
+    /// An absent name produces no observation. The observer can invalidate readers of
+    /// the old file, but cannot infer durable removal. On failure after observation,
+    /// retry the directory sync even if the name is already absent.
+    ///
+    /// # Errors
+    /// Returns validation, removal, observer and durability errors. An observer error
+    /// stops the operation before the barrier without rolling back the removal.
+    pub fn remove_regular_observed(
+        &self,
+        name: impl AsRef<OsStr>,
+        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
+    ) -> io::Result<Option<FileIdentity>> {
         let name = checked_name(name.as_ref())?;
         self.revalidate()?;
-        let result = self.inner.remove_regular_native(name);
+        let result = self.inner.remove_regular_native(name, removed);
         self.revalidate()?;
         result
     }

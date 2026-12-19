@@ -241,17 +241,17 @@ fn malformed_utility_input_cannot_charge_more_than_the_reserved_base() {
         (syscalls::SYSCALL_BLOB_CONCAT, PointerType::NoritoBytes),
         (syscalls::SYSCALL_UTF8_VALIDATE, PointerType::NoritoBytes),
     ] {
-        let profile = IvmProfileId::BASELINE_ABI_V1;
-        let mut program = ProgramMetadata::default().encode_for_profile(profile, 0);
-        program.extend((0x6200_0000_u32 | number).to_le_bytes());
-        program.extend(0x4900_0000_u32.to_le_bytes());
+        let profile = IvmProfileId::C10_ABI_V1;
+        let mut program = ProgramMetadata::default().encode_for_profile(profile);
+        program.extend(crate::encoding::wide::encode_scall(number).to_le_bytes());
+        program.extend(crate::encoding::wide::encode_halt().to_le_bytes());
         for ledger in [false, true] {
             for budget in [1, BASE_GAS - 1, BASE_GAS, BASE_GAS + 1] {
                 let mut vm = IVM::new(100);
                 if ledger {
                     vm.set_host(CoreHost::new());
                 }
-                // The SYSTEM instruction costs five before the host reservation.
+                // The SCALL instruction costs five before the host reservation.
                 vm.set_gas_limit(5 + budget);
                 vm.load_program_for_profile(&program, profile).unwrap();
                 let pointer = input(&mut vm, wrong_type, b"wrong kind");

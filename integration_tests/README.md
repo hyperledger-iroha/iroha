@@ -433,13 +433,41 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Require four distinct successful registration carriers in one certified
   block and four later finalizations using the original proofs. At each of
   the five heights, every process must return both complete frontiers under
-  the same certified World root. Check
-  the ordered receipt prefix, exact spent and output keys, and unchanged
-  surviving locks as their count falls from 68 to 51, 34, 17 and zero.
+  the same certified World root. Check the ordered receipt prefix, exact
+  spent and output keys, and unchanged surviving locks as their count
+  falls from 68 to 51, 34, 17 and zero.
   The fifth bundle shares one positive input. Require zero verified Prepare
   votes and four explicit refusals while the input is locked and again after
   it is spent. The committee redacts its reason. The test independently checks
   `ReplayConflict` against the certified winner's spent keys.
+- For exploratory timings, keep the matching daemon, network settings and
+  exact ignored-test invocation above. Substitute the appropriate selector.
+  Both cases use the signed one-second cadence. The correctness cases keep
+  four seconds. Count a sample only after a successful test exit.
+  - With the ordinary daemon, run
+    `nexus::atomic_private_settlement_localnet::atomic_private_settlement_padding_class_cases::pool_head::same_block_pool_completion_times`.
+    Four `pool-head-timing` records share one origin after funding and before
+    the first authenticated read. Each gives cumulative nanoseconds through
+    Prepare, verified registration, receipt agreement and the authenticated
+    cut on all 12 processes. The full batch includes proving and auditing
+    the fifth bundle and both refusal probes. For each shared pool the batch
+    rate is `4 × 10^9 / final verified_ns` completed bundles per second.
+    Count each bundle once per pool. This measures one batch with sequential
+    finalizations. Sustained throughput needs a separate workload.
+  - With the wallet recovery daemon and its authenticated observation route,
+    run `nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_disjoint_wallet_times`.
+    One `APS_N16_TIMING_V1` record pairs six finalization heights with SDK
+    receipt times in milliseconds. The clocks start after any backup catch-up,
+    authorization staging and the funded-state check, before owner setup.
+    Funding and the intervening change spend have individual clocks.
+    The two payments in each pair share a start time.
+    The third and sixth payments use the reopened and restored wallets.
+    Their clocks include the wait for the competing change payment and
+    its verification. Each ends when the SDK returns the verified receipt.
+    The subsequent replay, scan and shutdown checks remain mandatory.
+  Compare the wallet times with 5,000 ms for diagnosis. The [registered
+  performance campaign](../specs/private_settlement.md#leakage-and-performance)
+  has separate workload, hardware, warmup and sampling requirements.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon

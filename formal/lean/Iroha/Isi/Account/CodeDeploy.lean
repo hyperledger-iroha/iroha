@@ -95,6 +95,12 @@ isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_direct(address:",
     "crates/iroha_data_model/src/smart_contract.rs::pub fn direct(deployer:",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activation_manifest(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn contract_upgrade_added_scalars(",
+    "crates/ivm_abi/src/upgrade.rs::pub fn validate_contract_upgrade<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::DeactivateContractInstance",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for SetContractAlias"]
   model := exec

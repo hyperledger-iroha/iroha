@@ -41,6 +41,24 @@ fn advance_keeps_exact_original_and_alternate_witness_with_canonical_roundtrip()
         };
         let original = norito::encode_canonical(tip).unwrap();
         let (expected, expected_tip) = independent_advance(verifier.clone(), tip).unwrap();
+        let prepared = tip.clone().prepare(verifier.root_scope()).unwrap();
+        let (next, checkpoint, block) = verifier
+            .clone()
+            .advance_prepared_checkpoint(prepared)
+            .unwrap();
+        assert_eq!(next.authenticated_height(), Some(tip.height()));
+        assert_eq!(
+            checkpoint.encode_canonical().unwrap(),
+            expected.encode_canonical().unwrap()
+        );
+        assert_eq!(block.block().encode_wire().unwrap(), tip.block_wire);
+        assert_eq!(block.context_id(), expected_tip.context_id());
+        // A structurally valid duplicate cannot advance the prefix twice.
+        let repeated = tip.clone().prepare(next.root_scope()).unwrap();
+        assert!(matches!(
+            next.advance_prepared_checkpoint(repeated),
+            Err(SumeragiCheckpointAdvanceError::Verify(_))
+        ));
         let (actual, actual_tip) = verifier.advance_checkpoint_with_tip(tip).unwrap();
         assert_eq!(actual, expected);
         let bytes = actual.encode_canonical().unwrap();
@@ -62,6 +80,37 @@ fn advance_keeps_exact_original_and_alternate_witness_with_canonical_roundtrip()
         assert_eq!(restored_tip.context_id(), actual_tip.context_id());
         assert_eq!(restored_tip.block().encode_wire().unwrap(), tip.block_wire);
         assert_eq!(norito::encode_canonical(tip).unwrap(), original);
+    }
+}
+
+#[test]
+fn prepared_successor_refuses_a_different_selected_root_with_and_without_caller_limits() {
+    use crate::block::consensus::SumeragiRootScope;
+    use crate::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+    let original = Fixture::new();
+    let foreign = NativeFinalityFixture::start_with_scope(
+        CHAIN,
+        SumeragiRootScope::Dataspace {
+            parent_network_id: original.network,
+            dataspace_id: iroha_model_base::topology::DataSpaceId::new(71),
+        },
+    );
+    // H1 is both out of order and foreign. H2 has the right height but wrong scope.
+    for tip in [&original.first, &original.second] {
+        let prepare = || tip.clone().prepare(SumeragiRootScope::Global).unwrap();
+        let advance = |prepared| {
+            foreign
+                .verifier()
+                .advance_prepared_checkpoint(prepared)
+                .map(|(_, checkpoint, block)| (checkpoint, block))
+        };
+        let error = advance(prepare()).err().expect("foreign root");
+        let expected = observe_stage(error);
+        assert!(!expected.0);
+        let prepared = prepare();
+        let (result, charge, _) = under_caller(TEST_ALLOCATION_CEILING, || advance(prepared));
+        assert_eq!(result, Err(expected));
+        assert_eq!(charge, 0);
     }
 }
 
@@ -116,6 +165,14 @@ fn assert_invalid_parity(
     let expected = observe_stage(independent_advance(verifier.clone(), tip).unwrap_err());
     assert_eq!(expected.0, export);
     assert!(matches!(expected.1, ReadErrorObservation::Invalid(_)));
+    if let Ok(prepared) = tip.clone().prepare(verifier.root_scope()) {
+        let error = verifier
+            .clone()
+            .advance_prepared_checkpoint(prepared)
+            .err()
+            .expect("invalid trusted successor or export");
+        assert_eq!(observe_stage(error), expected);
+    }
     assert_eq!(
         observe_stage(verifier.advance_checkpoint_with_tip(tip).unwrap_err()),
         expected
@@ -298,6 +355,15 @@ fn advance_under_active_owner_keeps_both_attempts_charges_and_refusal_stage() {
     assert!(first_charge > 0 && first_charge < charge);
     for cap in [1, first_charge, charge - 1, charge] {
         let expected = under_caller(cap, || independent_advance(verifier.clone(), tip));
+        let prepared = tip.clone().prepare(verifier.root_scope()).unwrap();
+        assert_eq!(
+            under_caller(cap, || verifier
+                .clone()
+                .advance_prepared_checkpoint(prepared)
+                .map(|(_, checkpoint, block)| (checkpoint, block))),
+            expected,
+            "prepared outside the caller, cap {cap}"
+        );
         if cap == first_charge {
             assert!(matches!(
                 expected.0,

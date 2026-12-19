@@ -395,6 +395,39 @@ macro_rules! byte_arrays {
 }
 byte_arrays!(0, 1, 2, 32, 64, 1952, 3309);
 
+#[test]
+fn byte_array_decoder_requires_the_exact_element_type_even_for_empty_arrays() {
+    assert!(byte_array_decoder::<u8, 0>().is_some());
+    assert!(byte_array_decoder::<GenericByte, 0>().is_none());
+    assert!(byte_array_decoder::<i8, 3>().is_none());
+    assert!(byte_array_decoder::<GenericByte, 3>().is_none());
+}
+
+#[test]
+fn archived_byte_arrays_record_only_their_prefix_at_a_nested_offset() {
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let expected = [0, 128, 255_u8];
+        let mut frame = vec![0xaa, 0xbb];
+        serialize_to_buffer(&expected, &mut frame).unwrap();
+        let end = frame.len();
+        frame.push(0xcc);
+
+        let _payload = PayloadCtxGuard::enter(&frame);
+        let tail = &frame[2..];
+        let empty = borrowed_archived_marker::<[u8; 0]>(tail);
+        assert_eq!(<[u8; 0]>::try_deserialize(empty).unwrap(), [0_u8; 0]);
+        assert_eq!(payload_ctx_max_access(), Some(0));
+        let archived = borrowed_archived_marker::<[u8; 3]>(tail);
+        assert_eq!(<[u8; 3]>::try_deserialize(archived).unwrap(), expected);
+        assert_eq!(payload_ctx_max_access(), Some(end));
+        assert_eq!(
+            <[u8; 3]>::decode_from_slice(tail).unwrap(),
+            (expected, end - 2)
+        );
+    }
+}
+
 /// Compare the canonical byte path with the generic per-element decoder.
 fn assert_same_sequence_decode(bytes: &[u8], limits: DecodeLimits) {
     let (fast, fast_usage) = with_decode_limits_measured(limits, || {

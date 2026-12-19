@@ -82,6 +82,20 @@ impl MainQuotientStripeV1 {
         coefficients: &[F],
         values: &mut [F],
     ) -> Result<(), ZkX509StarkErrorV1> {
+        self.fold_using_v1(coefficients, values, None)
+    }
+
+    /// A table covers the entire coefficient sequence, including every wrap.
+    /// Single-column link evaluations retain the allocation-free recurrence.
+    pub(super) fn fold_using_v1(
+        self,
+        coefficients: &[F],
+        values: &mut [F],
+        table: Option<&main_transform::PublicCosetPowersV1>,
+    ) -> Result<(), ZkX509StarkErrorV1> {
+        let powers = table
+            .map(|table| table.for_stripe_v1(coefficients.len(), self.shift))
+            .transpose()?;
         const TILE_ROWS_V1: usize = 1 << 14;
         let parallel = self.rows >= 1 << 16 && rayon::current_num_threads() > 1;
         if self.rows < 2
@@ -109,6 +123,27 @@ impl MainQuotientStripeV1 {
             let written = initial.len().saturating_sub(first).min(tile.len());
             tile[written..].fill(F::ZERO);
             if written == 0 {
+                return;
+            }
+            if let Some(powers) = powers {
+                // Absolute exponents include the full masked tail, even when
+                // it wraps through the same output lane more than once.
+                for ((target, coefficient), power) in
+                    tile.iter_mut().zip(&initial[first..]).zip(&powers[first..])
+                {
+                    *target = coefficient.mul(*power);
+                }
+                for (wrap, chunk) in wraps.chunks(self.rows).enumerate() {
+                    if first >= chunk.len() {
+                        break;
+                    }
+                    let degree = (wrap + 1) * self.rows + first;
+                    for ((target, coefficient), power) in
+                        tile.iter_mut().zip(&chunk[first..]).zip(&powers[degree..])
+                    {
+                        *target = target.add(coefficient.mul(*power));
+                    }
+                }
                 return;
             }
             let mut power = self.shift.pow(first as u128);
@@ -196,6 +231,18 @@ mod tests {
                         let allocation = (actual.as_ptr(), actual.capacity());
                         stripe.fold_into_v1(&coefficients, &mut actual).unwrap();
                         assert_eq!(actual, expected, "workers={workers}, length={length}");
+                        if length > 0 {
+                            let table = main_transform::PublicCosetPowersV1::shifted_v1(
+                                length,
+                                stripe.shift,
+                            )
+                            .unwrap();
+                            actual.fill(F(29));
+                            stripe
+                                .fold_using_v1(&coefficients, &mut actual, Some(&table))
+                                .unwrap();
+                            assert_eq!(actual, expected, "workers={workers}, length={length}");
+                        }
                         assert_eq!((actual.as_ptr(), actual.capacity()), allocation);
                     }
                     let mut coefficients = vec![F::ONE; rows + 1816];
@@ -204,6 +251,70 @@ mod tests {
                     assert!(stripe.fold_into_v1(&coefficients, &mut actual).is_err());
                     assert!(actual.iter().all(|value| *value == F(19)));
                 });
+        }
+    }
+
+    #[test]
+    fn public_shift_tables_reject_mismatches_before_mutating_a_destination() {
+        use main_transform::PublicCosetPowersV1 as Table;
+        let stripe = MainQuotientStripeV1::new_v1(19, 22, 3).unwrap();
+        assert!(Table::shifted_v1(64, F::ZERO).is_err());
+        assert!(Table::shifted_v1(64, F(GOLDILOCKS_MODULUS_V1)).is_err());
+        let count = stripe.rows + 1816;
+        let mut coefficients = vec![F::ONE; count];
+        let mut output = vec![F(11); stripe.rows];
+        for (length, base) in [
+            (count - 1, stripe.shift),
+            (count, F::ONE),
+            (count, stripe.shift),
+        ] {
+            let powers = Table::shifted_v1(length, base).unwrap();
+            if length == count && base == stripe.shift {
+                coefficients[count - 1] = F(GOLDILOCKS_MODULUS_V1);
+            }
+            assert_eq!(
+                stripe.fold_using_v1(&coefficients, &mut output, Some(&powers)),
+                Err(ZkX509StarkErrorV1::ProfileMismatch)
+            );
+            assert!(output.iter().all(|&x| x == F(11)));
+        }
+    }
+
+    #[test]
+    #[ignore = "release-only native log19 interleaved public-power comparison"]
+    fn quotient_public_power_cost_includes_construction_and_complete_mask_tail() {
+        assert!(!std::hint::black_box(cfg!(debug_assertions)));
+        let stripe = MainQuotientStripeV1::new_v1(19, 22, 7).unwrap();
+        let count = stripe.rows + 1816;
+        let coefficients = (0..count)
+            .map(|i| F(GOLDILOCKS_MODULUS_V1 - 1 - i as u64))
+            .collect::<Vec<_>>();
+        let mut outputs = [vec![F::ZERO; stripe.rows], vec![F::ZERO; stripe.rows]];
+        for round in 0..8 {
+            let mut seconds = [0.0; 2];
+            for mode in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                let table = (mode == 1).then(|| {
+                    main_transform::PublicCosetPowersV1::shifted_v1(count, stripe.shift).unwrap()
+                });
+                for _ in 0..64 {
+                    stripe
+                        .fold_using_v1(
+                            std::hint::black_box(&coefficients),
+                            &mut outputs[mode],
+                            table.as_ref(),
+                        )
+                        .unwrap();
+                    std::hint::black_box(&outputs[mode]);
+                }
+                drop(table);
+                seconds[mode] = start.elapsed().as_secs_f64();
+            }
+            assert_eq!(outputs[0], outputs[1]);
+            eprintln!(
+                "X509_PUBLIC_POWERS round={round} serial_powers={:.6} shared_powers={:.6}",
+                seconds[0], seconds[1]
+            );
         }
     }
 

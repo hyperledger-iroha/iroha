@@ -1557,7 +1557,7 @@ async fn c10_manifest_http_requires_the_original_account_and_exact_representatio
         "iroha.runtime.ivm_c10.v1",
     )
     .unwrap();
-    let (code, manifest) = kotodama_lang::compiler::Compiler::new_c10()
+    let (code, manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(
             "seiyaku QueryFixture { view fn amount() authorize(anyone) -> int { return 4; } }",
         )
@@ -1608,7 +1608,11 @@ async fn c10_manifest_http_requires_the_original_account_and_exact_representatio
         ),
         (true, "application/json", StatusCode::NOT_FOUND),
         (true, REGISTERED_MANIFEST_MEDIA_TYPE, StatusCode::OK),
-        (true, "application/json;q=0, application/vnd.iroha.c10-manifest.v1+json;q=0.8", StatusCode::OK),
+        (
+            true,
+            "application/json;q=0, application/vnd.iroha.c10-manifest.v1+json;q=0.8",
+            StatusCode::OK,
+        ),
     ] {
         let mut request = Request::builder()
             .method(HttpMethod::GET)

@@ -315,6 +315,14 @@ private def outcome (x : ActivationRust.Observations) :=
   (ActivationRust.runRow block change.id { Examples.scheduled with attestations := votes }
     store x).map fun row => (row.outcome, row.store.selection, row.store.definitions 19)
 
+/-- Unanimous support cannot install an infeasible ballot policy. A local refusal to
+measure capacity stops the block before publishing even a lapse. -/
+theorem ballot_capacity_lapse_or_refusal :
+    outcome { checks with native := fun check => check != .ballotCapacity } =
+      some (.lapsed, 30, none) ∧
+    outcome { checks with support := .refusal } = none :=
+  ⟨rfl, rfl⟩
+
 /-- The shared verifier check can lapse a change before release support is needed.
 An otherwise applicable successor missing a definition stops the node before
 the accounting check or any row writes, even if the final check would pass. -/

@@ -1087,6 +1087,52 @@ fn release_cancels_only_readers_of_the_original_file_after_republication() {
 }
 
 #[test]
+fn removal_sync_refusal_releases_only_the_unlinked_original_before_retry() {
+    let root = test_root();
+    let budget = AllocationBudget::new(1 << 25);
+    let (first, source) = fixture_in(1025, 2, &budget);
+    let (second, sibling) = fixture_in(2048, 2, &budget);
+    let faults = Arc::new(FailPublishedSync::default());
+    let store = FileBodyStore::open_with_faults(
+        root.path(),
+        &source.instance(),
+        Arc::new(BlsCrypto::new()),
+        BodyLimits::default(),
+        budget.clone(),
+        faults.clone(),
+    )
+    .unwrap();
+    let hashes = [source.block_hash(), sibling.block_hash()];
+    store.put(&hashes[0], &first).unwrap();
+    store.put(&hashes[1], &second).unwrap();
+    let mut read = store.begin_read(source.clone()).unwrap();
+    let limit = budget.limit_bytes();
+    budget.set_limit_bytes(budget.reserved_bytes());
+    assert!(matches!(read.poll(&budget), Ok(BodyReadPoll::Pending(_))));
+    budget.set_limit_bytes(limit);
+
+    // Stop at the first native directory sync, before the second unlink.
+    faults.0.store(true, Ordering::SeqCst);
+    let error = store.release(source.height(), &hashes).unwrap_err();
+    assert_eq!(error.to_string(), "directory sync refused");
+    assert!(!store.retirement_authorized(source.height()));
+    assert!(
+        matches!(read.poll(&budget), Ok(BodyReadPoll::Absent)),
+        "a failed directory sync must not strand the original released reader"
+    );
+    assert_eq!(read.source(), &source);
+    // Even a retry containing only the already absent name owes a barrier.
+    let retry = store.release(source.height(), &hashes[..1]).unwrap_err();
+    assert_eq!(retry.to_string(), "directory sync refused");
+    faults.0.store(false, Ordering::SeqCst);
+    assert_eq!(restored(&store, &sibling, &budget), second);
+    store.release(source.height(), &hashes).unwrap();
+    assert_eq!(store.bytes().unwrap(), 0);
+    store.put(&hashes[0], &first).unwrap();
+    assert_eq!(restored(&store, &source, &budget), first);
+}
+
+#[test]
 fn read_admission_waits_only_for_released_descriptors_of_its_own_name() {
     let root = test_root();
     let budget = AllocationBudget::new(1 << 25);

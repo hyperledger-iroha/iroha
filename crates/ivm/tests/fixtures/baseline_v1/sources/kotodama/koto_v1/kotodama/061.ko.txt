@@ -1,6 +1,0 @@
-
-        seiyaku UnboundedStateIteration {
-            state StateMap<int, int> values;
-            view fn f() authorize(anyone) { for (key, value) in (values) { let seen = value; } }
-        }
-    

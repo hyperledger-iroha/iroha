@@ -461,9 +461,8 @@ fn canonical_code_hash(code_bytes: &[u8]) -> Result<Hash, Error> {
         .map_err(|err| conversion_error(format!("invalid contract artifact: {err}")))
 }
 
-/// Exact source-reproduction profile (engine and host policy) from immutable deployed code or its
-/// bound manifest. This is inspection authority only; it neither selects a runtime profile nor
-/// authorizes a call.
+/// Resolve the host policy for source reproduction from immutable deployed code or
+/// its bound manifest. Inspection grants no execution authority.
 pub(crate) fn verified_source_host_policy(
     world: &impl WorldReadOnly,
     artifact_id: ContractArtifactId,
@@ -500,9 +499,8 @@ pub(crate) fn verified_source_host_policy(
                 conversion_error("retained source manifest names no implemented host profile")
             });
     }
-    // Existing submissions before upload explicitly compile the interface profile (the frozen
-    // baseline). A named profile needs its immutable artifact or exact bound manifest first; the
-    // requested code hash selects none.
+    // Compile pre-upload submissions under the ordinary ABI V1 profile.
+    // A named profile needs its immutable artifact or exact bound manifest first.
     Ok(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1))
 }
 
@@ -516,8 +514,7 @@ fn recorded_source_host_policy(
         .ok_or_else(|| storage_error("stored source ABI identity is absent"))?;
     hex::decode_to_slice(encoded, &mut hash)
         .map_err(|_| storage_error("stored source ABI identity is malformed"))?;
-    // The recorded ABI identity names the engine as well as the policy: the source recompiles
-    // under exactly that engine.
+    // Recompile under the exact recorded host policy.
     ivm::IvmProfileId::of_abi_hash(&hash)
         .ok_or_else(|| storage_error("stored source ABI identity is not implemented"))
 }
@@ -2644,7 +2641,6 @@ fn compile_verified_source_for_profile(
     let session =
         kotodama_lang::session::CompilerSession::new(kotodama_lang::compiler::CompilerOptions {
             host_policy: profile.policy(),
-            engine: profile.engine(),
             ..Default::default()
         });
     if sources.is_empty() && artifacts.is_empty() && imports.is_empty() && packages.is_empty() {

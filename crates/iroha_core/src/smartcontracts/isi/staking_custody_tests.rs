@@ -182,18 +182,36 @@ fn signed_incumbent_custody(
     KeyPair,
     AssetId,
 ) {
-    signed_incumbent_with_free_xor(metadata, 0)
+    signed_incumbent_with_limits(metadata, 0, nonzero!(256_u32))
 }
 
-fn signed_incumbent_with_free_xor(
+fn signed_incumbent_with_limits(
     metadata: Metadata,
     free_xor: u32,
+    max_shares: std::num::NonZeroU32,
 ) -> (
     crate::sumeragi::test_chain::CertifiedTestChain,
     KeyPair,
     AssetId,
 ) {
-    use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+    let (config, key, asset) =
+        incumbent_custody_config(metadata, free_xor, max_shares, Quantity::one());
+    let chain = crate::sumeragi::test_chain::CertifiedTestChain::start(config)
+        .expect("original signed custody registration");
+    (chain, key, asset)
+}
+
+fn incumbent_custody_config(
+    metadata: Metadata,
+    free_xor: u32,
+    max_shares: std::num::NonZeroU32,
+    base_fee: Quantity,
+) -> (
+    crate::sumeragi::test_chain::TestChainConfig,
+    KeyPair,
+    AssetId,
+) {
+    use crate::sumeragi::test_chain::TestChainConfig;
     use iroha_data_model::{
         nexus::PublicLaneMonetaryPlanV1, parameter::system::SumeragiConsensusMode,
     };
@@ -203,6 +221,7 @@ fn signed_incumbent_with_free_xor(
     let nexus = iroha_config::parameters::actual::Nexus::default();
     let mut staking = committed_staking_fixture_policy();
     staking.stake_escrow_account_id = validator.clone();
+    staking.max_stake_shares_per_validator = max_shares;
     let definition = staking.stake_asset_id.clone();
     let asset = AssetId::new(definition.clone(), validator.clone());
     let world = World::with_assets(
@@ -241,7 +260,7 @@ fn signed_incumbent_with_free_xor(
     config.nexus = Some(nexus.clone());
     let mut fees = nexus.fees.clone();
     fees.fee_asset_id = asset.definition().clone();
-    fees.base_fee = Quantity::one();
+    fees.base_fee = base_fee;
     fees.per_byte_fee = Quantity::zero();
     fees.per_instruction_fee = Quantity::zero();
     fees.per_gas_unit_fee = Quantity::zero();
@@ -267,8 +286,7 @@ fn signed_incumbent_with_free_xor(
         )
         .into(),
     );
-    let chain = CertifiedTestChain::start(config).expect("original signed custody registration");
-    (chain, validator_key, asset)
+    (config, validator_key, asset)
 }
 
 #[test]
@@ -282,7 +300,8 @@ fn staking_queue_holds_only_the_free_xor_above_a_signed_incumbent_bond() {
     };
     use iroha_primitives::time::TimeSource;
 
-    let (chain, key, asset) = signed_incumbent_with_free_xor(Metadata::default(), 1);
+    let (chain, key, asset) =
+        signed_incumbent_with_limits(Metadata::default(), 1, nonzero!(256_u32));
     let clock = TimeSource::new_system();
     let queue = Queue::test(iroha_config::parameters::actual::Queue::default(), &clock);
     let state = chain.state();

@@ -124,10 +124,14 @@ or request body. Standard Torii listener access controls still apply.
 `GET /v1/node/capabilities` is also
 public. In Node and the browser, `getNodeCapabilities()` omits configured
 credentials, rejects redirects, checks the final URL when Fetch provides one
-and limits the JSON response to 1 MiB. Duplicate keys are invalid. The
+and limits the JSON response to 1 MiB. Duplicate keys and success responses
+with a rejection code are invalid. The
 `abi_version` and `data_model_version` fields must be positive JSON integers
 that fit in 16 and 32 unsigned bits respectively. The Node transaction
 preflight caches only a successful probe with a matching data model version.
+Concurrent submissions share this check. Cancelling the last caller aborts
+the probe and lets a new submission start a fresh check immediately. A late
+response from the abandoned probe cannot populate the cache.
 
 Run the complete source-checkout unit profile with a current authenticated Debug
 N-API artifact from the SDK directory:
@@ -1002,9 +1006,25 @@ faucet-signed envelope natively against the policy (`options.policy`, else the
 advertised policy of the selected network), submits the envelope verbatim and
 waits for global state-resolved `Applied` for that exact transaction. The client
 captures the caller's policy and validates the wait options before the first
-request. The polling timeout starts after submission. Stale anchors and solutions
-invalidated by an adaptive difficulty increase refetch the puzzle. It returns
-`{ hash, blockHeight }`. `faucetPowChallenge` and `faucetPowDigest` expose the
+request. The execution window starts after policy discovery. Once it expires,
+the client skips further proof-of-work attempts, preparation and submission.
+The polling timeout starts after submission and is independent of execution
+expiry. Each prepare and submit POST is sent once, even if the client retries
+other POSTs. An explicit stale anchor or invalid solution response from
+prepare starts a fresh puzzle with
+the same request ID and expiry. The client checks the echoed operation,
+binding, transaction hash and outcome before polling. A successful claim
+returns `{ hash, blockHeight }`.
+
+`FaucetClaimError` carries `requestId`, `hashHex` and `submissionState`.
+A missing or inconsistent acknowledgement leaves the outcome `unknown`.
+A failed status read after acknowledgement reports `submitted`, and an
+explicit refusal in the bound response reports `rejected`. The poller's
+`TransactionStatusError` and `TransactionTimeoutError` retain their original
+diagnostics. If the outcome is uncertain, reconcile the original hash with
+`torii.waitForTransactionStatus(error.hashHex)` before another claim.
+
+`faucetPowChallenge` and `faucetPowDigest` expose the
 challenge and scrypt digest for reconciliation with wallet vectors; puzzles
 beyond the native work budget (64 MiB scrypt memory, `N*r*p` at most 2^22,
 difficulty 1..=256) are refused before solving.
@@ -4146,9 +4166,11 @@ If you already have a message identifier, call
 for another message. The SDK rejects duplicate JSON fields and contradictory
 status and pacs.002 code pairs before notifying observers. Once a submission
 or poll reports a `payload_hash`, every subsequent status must carry that
-same hash. The SDK snapshots each status before calling `onPoll` and gives
-the observer a separate copy. Changes to a cached record or to the observer's
-copy cannot alter the result. Polls inherit the submission's
+same hash. The SDK copies a delegated status as soon as the reader returns
+it or its promise resolves. It gives `onPoll` a separate copy, so reusing a
+cached record or editing the observer's copy cannot alter the result.
+Cancellation during lookup or copying stops the wait before observation.
+Polls inherit the submission's
 `signal` and `retryProfile`
 unless overridden inside `wait`. An `AbortSignal` stops the wait during a
 status read, an asynchronous `onPoll` callback or a delay. A late response
@@ -4629,6 +4651,33 @@ up to 256 KiB per ballot, 1 MiB per board and 16 MiB per attempt. Response bytes
 must match any declared length, even when delivered in fragments. An empty 202
 acknowledges handling. Check the public board for inclusion. The choice and
 tally are public. The network origin may be visible.
+
+The Node entry point exports `AnonymousBallotWalletV1` for local candidate
+testing with the authenticated native binding. Construct it with an absolute,
+owner-private directory dedicated to one seat and the independently verified
+`NetworkId`. `prepareRegistration({ accountId, bodyContext, assignmentId })`
+takes the invited account's I105 text, the canonical Norito body context and
+the 64-character lowercase assignment ID. It returns the public
+`{ instruction, expectedFrame }` pair for the signed `credentials` draft.
+The credential and proving tapes stay in native custody.
+
+Pass an independently authenticated `authenticatedSeal` and the latest whole
+`board` to `disclosure({ authenticatedSeal, board })`. Show the full text and
+obtain explicit voter confirmation. Pass that exact text as `acknowledgement`
+alongside the same records and a `choice` of `aye`, `nay` or `abstain` to
+`prepareBallot`. The wallet locks the choice durably, proves and mines locally,
+and returns the signerless envelope. Submit only those bytes through the
+dedicated public client. Repeating the same choice recovers the saved
+envelope. The wallet performs no network calls. The browser subpath provides
+transport only.
+
+Both preparation methods take an optional second `AbortSignal` argument.
+Cancellation that wins before native publication discards the result and
+waits for cleanup. A proof in progress can finish, and an enrollment or
+choice lock can survive cancellation. A later abort cannot revoke publication.
+For the offline full-difficulty integration check, run
+`node test/helpers/runAnonymousBallotWallet.mjs /absolute/path/to/parliament_sdk_board`
+with the compiled test helper from `scripts/tests/parliament_sdk_board.rs`.
 
 The governance ISI builders mirror the first-release Torii DTOs. Proposal
 builders contain immutable proposal content only; Parliament derives lifecycle
@@ -5359,9 +5408,11 @@ console.log("histogram", status.rtt.buckets);
 ```
 
 `getPipelinePreflight()` parses exactly the fields Torii serves and rejects any
-other field. It exposes both `ivm_max_cycles_upper_bound` and
-`ivm_admission_cycle_limit`. Its fee-account fields contain exact canonical I105
-account ids; alias-shaped `name@domain` values are rejected as protocol drift.
+other field. The positive ZK trace ceiling `ivm_max_cycles_upper_bound` and
+the instruction cap `ivm_max_decoded_instructions` are unsigned 64-bit integers.
+Both are returned as `number` through `Number.MAX_SAFE_INTEGER` and as `bigint`
+above that threshold. Fee accounts require canonical I105 account ids.
+Alias-shaped `name@domain` values are rejected as protocol drift.
 The `sumeragi` section carries only `block_cadence_ms`, the signed-genesis
 target block time. Torii serves no stall threshold, so the result's
 `stallThresholdMs` is derived as 20 × `block_cadence_ms`, and

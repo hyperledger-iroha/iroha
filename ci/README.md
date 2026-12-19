@@ -38,6 +38,11 @@ containing `iroha_core` use the qualified CI image after the host provisions
 16 GiB of additional swap. One selected execution job enforces the data-model
 compile-unit budget even when the selection omits the model itself.
 
+Both jobs in `formal_lean.yml` compile `iroha_core` on GitHub-hosted Linux.
+They reserve the same 16 GiB of additional swap before restoring caches and
+limit Cargo to two parallel jobs. The swap helper requires 24 GiB of free
+build space after provisioning.
+
 Torii integration tests require its explicit `test-fixtures` feature. The routed
 test command enables it whenever Torii is selected; a direct full Torii run uses
 `cargo test -p iroha_torii --features test-fixtures`. Owning mutation checks use

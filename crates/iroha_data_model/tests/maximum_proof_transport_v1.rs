@@ -255,6 +255,25 @@ fn signed_x509_charge(signed: &SignedTransaction) -> usize {
     usize::try_from(charged).unwrap()
 }
 
+/// Check both admission measurements against the bytes of the complete signed frame.
+fn canonical_signed_frame(signed: &SignedTransaction) -> Vec<u8> {
+    let frame = norito::encode_canonical(signed).expect("canonical signed transaction");
+    assert_eq!(signed.canonical_frame_len().unwrap(), frame.len());
+    // Private settlement counts the versioned wire and replaces its prefix
+    // with the canonical frame header before applying the transaction cap.
+    let wire_bytes = signed
+        .wire_plan_v1()
+        .expect("count signed wire")
+        .wire_length();
+    assert_eq!(
+        SignedTransaction::canonical_frame_len_from_wire_len_v1(wire_bytes),
+        Some(frame.len()),
+        "signed wire and canonical frame disagree for {} signers",
+        signed.signature_count()
+    );
+    frame
+}
+
 /// Measure the action charge and complete signed frame of the same transaction.
 fn multisig_transport_bytes(
     envelope: &PrivacyRuntimeProofEnvelopeV1,
@@ -298,10 +317,7 @@ fn multisig_transport_bytes(
             .canonical_wire_frame_len_v1()
             .expect("inline envelope")
     };
-    let total = norito::encode_canonical(&signed)
-        .expect("signed frame")
-        .len();
-    assert_eq!(signed.canonical_frame_len().unwrap(), total);
+    let total = canonical_signed_frame(&signed).len();
     (
         u32::try_from(charged).expect("action fits u32"),
         u64::try_from(total).expect("signed frame fits u64"),
@@ -531,8 +547,7 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
                 .expect("actual signature verification");
             assert_eq!(signed.signature_count(), count);
             assert_flag_required_metadata(&signed);
-            let canonical =
-                norito::encode_canonical(&signed).expect("canonical signed transaction");
+            let canonical = canonical_signed_frame(&signed);
             assert!(canonical.len() <= transaction_cap, "{:?}", row.protocol_id);
             // Admission charges the inline envelope, or the X.509 request frame and raw
             // proof. The signed attachment descriptor belongs to the transaction context.
@@ -598,42 +613,16 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
     let limits = PrivacyConsensusLimitsV1::taira_default();
     let statement_cap = limits.max_statement_and_encrypted_output_bytes_per_transaction as usize;
     assert_eq!(statement_cap, 262_144);
-    let fixtures = privacy_exact12_fixture_bundle_v1().expect("typed fixtures");
-    let mut envelope = fixtures
-        .rows
-        .iter()
-        .find_map(|row| {
-            let envelope = fixture_envelope(&row.envelope_norito);
-            matches!(
-                envelope.statement,
-                PrivacyRuntimeStatementV1::PqMaspStarkV1(_)
-            )
-            .then_some(envelope)
-        })
-        .expect("PQ-MASP fixture");
-    let PrivacyRuntimeStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
-        unreachable!("selected exact statement variant")
-    };
-    statement.encrypted_outputs[0].ciphertext = vec![0x5a; statement_cap];
-    let oversized = norito::canonical_frame_len(&envelope.statement).expect("statement frame");
-    let ciphertext_len = statement_cap - (oversized - statement_cap);
-    let PrivacyRuntimeStatementV1::PqMaspStarkV1(statement) = &mut envelope.statement else {
-        unreachable!("selected exact statement variant")
-    };
-    statement.encrypted_outputs[0]
-        .ciphertext
-        .truncate(ciphertext_len);
-    assert_eq!(
-        norito::canonical_frame_len(&envelope.statement).unwrap(),
-        statement_cap
-    );
+    let mut envelope = full_statement_envelope(&limits);
     assert_eq!(envelope.statement.validate(&limits), Ok(()));
 
     let mut one_over = envelope.statement.clone();
     let PrivacyRuntimeStatementV1::PqMaspStarkV1(statement) = &mut one_over else {
         unreachable!("selected exact statement variant")
     };
-    statement.encrypted_outputs[0].ciphertext.push(0x5a);
+    let ciphertext = &mut statement.encrypted_outputs[0].ciphertext;
+    let ciphertext_len = ciphertext.len();
+    ciphertext.push(0x5a);
     assert_eq!(
         norito::canonical_frame_len(&one_over).unwrap(),
         statement_cap + 1
@@ -648,12 +637,10 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
         )
     );
 
-    envelope.statement_digest = envelope
-        .statement
-        .digest()
-        .expect("updated statement digest");
     envelope.proof.bytes_mut().bytes = vec![0x5a; limits.max_proof_bytes_per_action as usize];
-    let envelope_bytes = norito::canonical_frame_len(&envelope).expect("envelope frame");
+    let envelope_bytes = envelope
+        .canonical_wire_frame_len_v1()
+        .expect("envelope frame");
     assert!(envelope_bytes <= TAIRA_PRIVACY_MAX_ACTION_BYTES_V1 as usize);
     envelope
         .validate_with_limits(&limits)
@@ -697,7 +684,7 @@ fn maximum_statement_and_proof_fit_with_sixteen_mldsa_signatures() {
     signed
         .verify_signature()
         .expect("actual signature verification");
-    let canonical = norito::encode_canonical(&signed).expect("signed transaction frame");
+    let canonical = canonical_signed_frame(&signed);
     assert_eq!(signed.signature_count(), count);
     assert_flag_required_metadata(&signed);
     let decoded: SignedTransaction = norito::decode_canonical(&canonical).expect("roundtrip");
@@ -763,9 +750,7 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
         largest_first = largest_first.max(first);
         let single = {
             let transaction = signed_by_single_key(&ceiling, algorithm);
-            let total = norito::encode_canonical(&transaction)
-                .expect("canonical transaction")
-                .len();
+            let total = canonical_signed_frame(&transaction).len();
             u64::try_from(
                 total
                     - ceiling
@@ -870,17 +855,20 @@ fn signed_x509_mldsa87_covers_compact_prefix_and_policy_boundaries() {
             signed <= bound,
             "{count} signers require {signed} bytes, bound {bound}"
         );
-        charged - limits.max_proof_bytes_per_action
+        assert_eq!(charged - limits.max_proof_bytes_per_action, 827);
+        signed
     };
 
-    // The witness grows across the 16 KiB boundary while the account
-    // commitment in the request stays the same width. ML-DSA-87 admits
-    // at most 50 members, so use ML-DSA for the 65/66 policy boundary.
+    // The seventh ML-DSA-87 member pushes the witness past 16 KiB.
+    // The account commitment in the X.509 request stays the same width.
+    let [six, seven] = [6, 7].map(|count| measure(Algorithm::MlDsa87, count));
+    assert_eq!(seven - six, MAX_TRANSACTION_SIGNER_BYTES);
     for count in [1, 2, 3, 4, 16, 50] {
-        assert_eq!(measure(Algorithm::MlDsa87, count), 827);
+        measure(Algorithm::MlDsa87, count);
     }
+    // ML-DSA-87 admits at most 50 members, so use ML-DSA for the 65/66 policy boundary.
     for count in [65, 66] {
-        assert_eq!(measure(Algorithm::MlDsa, count), 827);
+        measure(Algorithm::MlDsa, count);
         let signers = NonZeroU64::new(count).unwrap();
         let result = validate_privacy_action_context(cap, signers, &limits);
         if count == 65 {

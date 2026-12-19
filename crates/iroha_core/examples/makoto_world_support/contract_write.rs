@@ -1,5 +1,9 @@
 //! An authenticated scalar write followed by reads of the staged value.
 use super::*;
+use ivm_abi::{
+    encoding::wide,
+    instruction::wide::{arithmetic, control, memory},
+};
 #[path = "contract_limits.rs"]
 mod limits;
 use ivm_abi::state_value::{
@@ -87,39 +91,42 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
     // Choose true on insertion and false on replacement. The prior presence
     // bit selects one of two authenticated literal addresses.
     let mut words = vec![
-        0x340a0000,
-        0x62000000 | SYSCALL_STATE_HAS,
-        0x20080a00,
-        0x340a0000,
-        0x62000000 | SYSCALL_STATE_DEL,
-        0x340b0001,
-        0x34090002,
-        0x0209090b,
-        0x10090908,
-        0x010b0b09,
+        wide::encode_literal(memory::LDLIT, 10, 0),
+        wide::encode_scall(SYSCALL_STATE_HAS),
+        wide::encode_ri(arithmetic::ADDI, 8, 10, 0),
+        wide::encode_literal(memory::LDLIT, 10, 0),
+        wide::encode_scall(SYSCALL_STATE_DEL),
+        wide::encode_literal(memory::LDLIT, 11, 1),
+        wide::encode_literal(memory::LDLIT, 9, 2),
+        wide::encode_rr(arithmetic::SUB, 9, 9, 11),
+        wide::encode_rr(arithmetic::MUL, 9, 9, 8),
+        wide::encode_rr(arithmetic::ADD, 11, 11, 9),
     ];
     assert_eq!(words.len() as u64 * 4, SET_PC);
     words.extend([
-        0x62000000 | SYSCALL_STATE_SET,
-        0x340a0000,
-        0x62000000 | SYSCALL_STATE_GET,
-        0x20090a00,
+        wide::encode_scall(SYSCALL_STATE_SET),
+        wide::encode_literal(memory::LDLIT, 10, 0),
+        wide::encode_scall(SYSCALL_STATE_GET),
+        wide::encode_ri(arithmetic::ADDI, 9, 10, 0),
     ]);
     if clear() {
-        words.extend([0x340a0000, 0x62000000 | SYSCALL_STATE_DEL]);
+        words.extend([
+            wide::encode_literal(memory::LDLIT, 10, 0),
+            wide::encode_scall(SYSCALL_STATE_DEL),
+        ]);
     }
     words.extend([
-        0x340a0000,
-        0x62000000 | SYSCALL_STATE_HAS,
-        0x20050a00,
-        0x340a0000,
-        0x62000000 | SYSCALL_STATE_LEN,
-        0x20060a00,
-        0x20070b00,
-        0x310c0000,
-        0x200a0c00,
-        0x200b0001,
-        0x48000100,
+        wide::encode_literal(memory::LDLIT, 10, 0),
+        wide::encode_scall(SYSCALL_STATE_HAS),
+        wide::encode_ri(arithmetic::ADDI, 5, 10, 0),
+        wide::encode_literal(memory::LDLIT, 10, 0),
+        wide::encode_scall(SYSCALL_STATE_LEN),
+        wide::encode_ri(arithmetic::ADDI, 6, 10, 0),
+        wide::encode_ri(arithmetic::ADDI, 7, 11, 0),
+        wide::encode_store(memory::STORE64, 12, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+        wide::encode_rr(control::JALR, 0, 1, 0),
     ]);
     for word in words {
         code.extend(word.to_le_bytes());

@@ -17,11 +17,9 @@ use iroha_model_base::metadata::Metadata;
 use iroha_model_base::topology::DataSpaceId;
 use iroha_primitives::nonzero;
 use ivm::ProgramMetadata;
-// Contract registration and raw IVM dispatch are live ABI V1 paths, which admit only baseline
-// artifacts: the 49-byte baseline header with a positive cycle bound and the baseline encodings.
-use ivm_abi::baseline::{
+use ivm_abi::{
     encoding::wide,
-    instruction::wide::{arithmetic, control, memory, system},
+    instruction::wide::{arithmetic, control, memory},
 };
 use std::{borrow::Cow, num::NonZeroU64, sync::Arc};
 const TEST_GAS_LIMIT: u64 = 1_000_000;
@@ -74,20 +72,16 @@ fn minimal_contract_interface() -> ivm::EmbeddedContractInterfaceV1 {
         states: Vec::new(),
     }
 }
-/// The baseline fixed header of the fixture contracts, with a positive cycle bound.
-fn baseline_header(abi_version: u8) -> Vec<u8> {
+fn program_header(abi_version: u8) -> Vec<u8> {
     ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        max_cycles: 1_000,
         abi_version,
+        ..ProgramMetadata::default()
     }
-    .encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0)
+    .encode()
 }
-/// A complete baseline Unit return through the caller-owned result table and the protected
+/// A complete Unit return through the caller-owned result table and the protected
 /// return address (the register form of `JALR`).
-fn baseline_unit_return() -> [u32; 4] {
+fn unit_return() -> [u32; 4] {
     [
         wide::encode_store(memory::STORE64, 12, 0, 0),
         wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
@@ -96,30 +90,23 @@ fn baseline_unit_return() -> [u32; 4] {
     ]
 }
 fn minimal_contract_artifact(abi_version: u8) -> (Vec<u8>, manifest::ContractManifest) {
-    let mut artifact = baseline_header(abi_version);
+    let mut artifact = program_header(abi_version);
     artifact.extend_from_slice(&minimal_contract_interface().encode_section());
-    for instruction in baseline_unit_return() {
+    for instruction in unit_return() {
         artifact.extend_from_slice(&instruction.to_le_bytes());
     }
     let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
         .expect("canonical manifest test contract");
     (artifact, verified.manifest)
 }
-/// [`minimal_contract_artifact`] whose body first invokes `syscall` through the baseline 8-bit
-/// `SCALL`.
+/// [`minimal_contract_artifact`] whose body first invokes `syscall`.
 fn minimal_contract_artifact_with_syscall(abi_version: u8, syscall: u32) -> Vec<u8> {
     let mut code = Vec::new();
-    code.extend_from_slice(
-        &wide::encode_sys(
-            system::SCALL,
-            u8::try_from(syscall).expect("the 8-bit SCALL carries numbers up to 0xFF"),
-        )
-        .to_le_bytes(),
-    );
-    for instruction in baseline_unit_return() {
+    code.extend_from_slice(&wide::encode_scall(syscall).to_le_bytes());
+    for instruction in unit_return() {
         code.extend_from_slice(&instruction.to_le_bytes());
     }
-    let mut out = baseline_header(abi_version);
+    let mut out = program_header(abi_version);
     out.extend_from_slice(&minimal_contract_interface().encode_section());
     out.extend_from_slice(&code);
     out
@@ -217,7 +204,7 @@ fn ivm_manifest_with_pre_commitment_abi_hash_rejected_at_admission() {
     );
     assert_manifest_abi_hash_rejected_at_admission(former);
 }
-/// Register a manifest that carries `wrong_abi` for a baseline artifact, then submit the
+/// Register a manifest that carries `wrong_abi` for an ABI V1 artifact, then submit the
 /// artifact: admission refuses it with the structured mismatch before execution.
 fn assert_manifest_abi_hash_rejected_at_admission(wrong_abi: [u8; 32]) {
     use iroha_core::{kura::Kura, query::store::LiveQueryStore};

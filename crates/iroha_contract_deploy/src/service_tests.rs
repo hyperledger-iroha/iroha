@@ -1342,7 +1342,7 @@ fn named_profile_artifact_verification_and_lifecycle_guidance_preserve_exact_ide
 {
     let artifact = kotodama_lang::compiler::Compiler::new_with_options(kotodama_lang::compiler::CompilerOptions {
         host_policy: ivm_abi::SyscallPolicy::AbiV1RuntimeLifecycle,
-        ..kotodama_lang::compiler::CompilerOptions::c10()
+        ..kotodama_lang::compiler::CompilerOptions::default()
     }).compile_source("seiyaku Named { hajimari(int initial) { let value = initial; } view fn read() authorize(anyone) -> int { 1 } }").map_err(|error| eyre!(error))?;
     let mut request = DeploymentRequest {
         artifact,

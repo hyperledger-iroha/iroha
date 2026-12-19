@@ -1,8 +1,0 @@
-
-        seiyaku NegativeQuantity {
-            fn main() -> quantity {
-                let quantity a = -1;
-                return a;
-            }
-        }
-    

@@ -94,7 +94,6 @@ impl ReleaseCatalog {
         &mut self,
         module: &str,
         service: ServiceEntryV1,
-        host: Option<DefinitionId>,
         event: Option<DefinitionId>,
         widen_replacements: bool,
     ) -> Result<BTreeMap<DefinitionId, Composition>, CatalogError> {
@@ -265,7 +264,7 @@ impl ReleaseCatalog {
                 Composition {
                     services,
                     replacements,
-                    active: host.into_iter().chain(event).collect(),
+                    active: event.into_iter().collect(),
                     addition: AdditionDefinitions {
                         module: base.module,
                         implementation,

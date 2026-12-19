@@ -3,6 +3,7 @@
 #![allow(unsafe_op_in_unsafe_fn)] // PyO3 generates historical wrappers that require this on edition 2024
 mod acceleration_bn254;
 mod acceleration_poseidon;
+mod anonymous_ballot_wallet;
 use acceleration_bn254::{bn254_add_many, bn254_mul_many, bn254_sub_many};
 mod committed_transaction_verification;
 mod confidential_wallet;
@@ -16440,6 +16441,7 @@ fn canonical_genesis_header_hash_v1_py(
 }
 #[pymodule]
 fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
+    anonymous_ballot_wallet::register(module)?;
     ironwood_inspection::register(module)?;
     module.add_class::<state_rows::PyStateProofSchema>()?;
     module.add_function(wrap_pyfunction!(

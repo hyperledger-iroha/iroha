@@ -601,6 +601,13 @@ an admission or status wait, interruption stops the local wait and preserves
 the thread's interrupt flag. A submission may already have reached Torii.
 Reconcile the local hash before deciding whether to submit again.
 
+Cancelling a transaction submission future asks the transport to cancel its
+active capabilities check or POST. Cancellation observed before dispatch,
+including in a request observer, prevents the POST. After dispatch, cancellation
+leaves the outcome uncertain. Retain the local hash for reconciliation.
+The capabilities check and all four submission forms reject redirects,
+conflicting response URLs and success responses carrying a rejection header.
+
 If `submitTransaction` cannot obtain an authoritative admission result, it fails with
 `AmbiguousTransactionSubmissionException`. Use its `hashHex` or `reconcileWith(client)` to query
 pipeline status. An external binary submission requires HTTP `202` and exactly one each of

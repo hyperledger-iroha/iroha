@@ -316,7 +316,8 @@ mod tests {
     #[test]
     fn private_frame_checks_individual_registers_bounds_and_readonly_calls() {
         run_with_compiler_stack(|| {
-            for options in [CompilerOptions::default(), CompilerOptions::c10()] {
+            {
+                let options = CompilerOptions::default();
                 let (program, bytes) = compiled(FIXTURE, options);
                 let mut image = Image::load(&bytes).expect("admitted");
                 let TypedItem::Function(f) = &program.items[0];
@@ -442,7 +443,8 @@ seiyaku Ranges {
     }
 }";
         run_with_compiler_stack(|| {
-            for options in [CompilerOptions::default(), CompilerOptions::c10()] {
+            {
+                let options = CompilerOptions::default();
                 let (program, bytes) = compiled(source, options);
                 let mut image = Image::load(&bytes).expect("admitted");
                 let TypedItem::Function(f) = &program.items[0];

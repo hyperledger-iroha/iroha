@@ -1,177 +1,37 @@
-//! Profile-engine boundary behind the one public [`IVM`] facade.
+//! The C10 interpreter shared by all named host profiles.
 //!
-//! [`IVM`] is the only VM type a host sees. What differs between execution profiles is supplied
-//! by a [`ProfileEngine`]: how an artifact is admitted and prepared, how the loaded program
-//! runs, how a failure is projected onto the wire, and which metering schedule prices it. The
-//! engine of a loaded image is the engine of its resolved profile
-//! ([`IvmProfileId::of_policy`] for a named policy). The caller resolves it before preparation; no
-//! function here chooses an engine from artifact bytes, and a refusal of one engine is never
-//! retried on another.
-//!
-//! Two engines exist: [`C10Engine`] and the frozen [`BaselineEngine`]. Their machine state
-//! (registers, memory, traces) is stored inline in [`IVM`], because hosts and tests across the
-//! workspace read those public fields: the register file is sized for the 256-register baseline
-//! and the C10 engine addresses its first 32, and the few values only the baseline reads live in
-//! [`super::baseline::BaselineMachine`].
+//! Preparation resolves the policy before installing an image. Execution selects only
+//! the observers required for this invocation, leaving the authenticated policy intact.
 
 use super::*;
-use crate::{IvmEngine, IvmProfileId};
-use iroha_data_model::executor::fault::IvmFaultKindV1;
 
-/// Operations one engine supplies behind the facade.
-pub(super) trait ProfileEngine {
-    /// Identity bound into profile and cache identities.
-    const ID: IvmEngine;
-
-    /// Admit and prepare `program` under `policy`, installing the image only when a VM is
-    /// supplied. Validation-only callers retire the admitted image without mutable VM storage.
-    fn prepare(
-        program: &[u8],
-        destination: Option<&mut IVM>,
-        profile: IvmProfileId,
-    ) -> Result<(), VMError>;
-
-    /// Execute the loaded program of `vm` from its current program counter.
-    fn run(
-        vm: &mut IVM,
-        host: &mut dyn IVMHost,
-        recorder: Option<&mut DiagnosticStepRecorder>,
-    ) -> Result<(), VMError>;
-
-    /// Wire fault kind of a failure this engine raised.
-    fn fault_kind(error: &VMError) -> Option<IvmFaultKindV1> {
-        Self::ID.fault_kind(error)
-    }
-
-    /// Hash of the metering schedule that prices this engine's instructions and syscalls.
-    fn metering_schedule_hash() -> iroha_crypto::Hash;
-}
-
-/// The consolidated interpreter: the engine of the runtime-lifecycle policy and of the explicit
-/// [`IvmProfileId::C10_ABI_V1`] profile.
-pub(super) struct C10Engine;
-
-impl ProfileEngine for C10Engine {
-    const ID: IvmEngine = IvmEngine::C10;
-
-    fn prepare(
-        program: &[u8],
-        destination: Option<&mut IVM>,
-        profile: IvmProfileId,
-    ) -> Result<(), VMError> {
-        program_load::prepare_c10(program, destination, profile)
-    }
-
-    fn run(
-        vm: &mut IVM,
-        host: &mut dyn IVMHost,
-        recorder: Option<&mut DiagnosticStepRecorder>,
-    ) -> Result<(), VMError> {
-        if vm.zk_mode && vm.zk_trace_enabled {
-            vm.run_with_host_ref(crate::registers::ScopedRegisters, host, recorder)
-        } else if recorder.is_some()
-            || vm.native_packets.is_some()
-            || vm.trace_mode != TraceMode::Off
-        {
-            vm.run_with_host_ref(super::run_observers::LocalObservers, host, recorder)
-        } else {
-            vm.run_with_host_ref(crate::registers::UnobservedRegisters, host, recorder)
-        }
-    }
-
-    fn metering_schedule_hash() -> iroha_crypto::Hash {
-        crate::gas::c10_schedule_hash()
-    }
-}
-
-/// The frozen pre-C10 interpreter of the installed baseline selection: the engine of
-/// [`crate::SyscallPolicy::AbiV1`].
-pub(super) struct BaselineEngine;
-
-impl ProfileEngine for BaselineEngine {
-    const ID: IvmEngine = IvmEngine::Baseline;
-
-    fn prepare(
-        program: &[u8],
-        destination: Option<&mut IVM>,
-        profile: IvmProfileId,
-    ) -> Result<(), VMError> {
-        program_load::prepare_baseline(program, destination, profile)
-    }
-
-    fn run(
-        vm: &mut IVM,
-        host: &mut dyn IVMHost,
-        recorder: Option<&mut DiagnosticStepRecorder>,
-    ) -> Result<(), VMError> {
-        vm.run_baseline(host, recorder)
-    }
-
-    fn metering_schedule_hash() -> iroha_crypto::Hash {
-        crate::gas::baseline::schedule_hash()
-    }
-}
-
-/// Prepare `program` with the engine of the caller's resolved profile.
-pub(super) fn prepare(
-    program: &[u8],
-    destination: Option<&mut IVM>,
-    profile: IvmProfileId,
-) -> Result<(), VMError> {
-    match profile.engine() {
-        IvmEngine::C10 => C10Engine::prepare(program, destination, profile),
-        IvmEngine::Baseline => BaselineEngine::prepare(program, destination, profile),
-    }
-}
-
-/// Run the loaded program with the engine of its installed image.
+/// Execute on this worker with the VM's own SIMD policy, also for nested calls.
 #[inline]
 pub(super) fn run(
     vm: &mut IVM,
     host: &mut dyn IVMHost,
     recorder: Option<&mut DiagnosticStepRecorder>,
 ) -> Result<(), VMError> {
-    match vm.engine() {
-        IvmEngine::C10 => C10Engine::run(vm, host, recorder),
-        IvmEngine::Baseline => BaselineEngine::run(vm, host, recorder),
-    }
-}
-
-/// Project a failure raised by `engine` onto the wire fault kind.
-pub(super) fn fault_kind(engine: IvmEngine, error: &VMError) -> Option<IvmFaultKindV1> {
-    match engine {
-        IvmEngine::C10 => C10Engine::fault_kind(error),
-        IvmEngine::Baseline => BaselineEngine::fault_kind(error),
-    }
-}
-
-/// Hash of the metering schedule of `engine`.
-pub(crate) fn metering_schedule_hash(engine: IvmEngine) -> iroha_crypto::Hash {
-    match engine {
-        IvmEngine::C10 => C10Engine::metering_schedule_hash(),
-        IvmEngine::Baseline => BaselineEngine::metering_schedule_hash(),
+    let _simd = vector::SimdOverrideGuard::install(vm.acceleration_policy().forced_simd());
+    if vm.zk_mode && vm.zk_trace_enabled {
+        vm.run_with_host_ref(crate::registers::ScopedRegisters, host, recorder)
+    } else if recorder.is_some() || vm.native_packets.is_some() || vm.trace_mode != TraceMode::Off {
+        vm.run_with_host_ref(super::run_observers::LocalObservers, host, recorder)
+    } else {
+        vm.run_with_host_ref(crate::registers::UnobservedRegisters, host, recorder)
     }
 }
 
 impl IVM {
     /// Compiled identity of the profile the loaded image runs under.
     ///
-    /// A VM without a loaded program reports the profile of the first-release interfaces.
+    /// A VM without a loaded program reports the profile of the ABI V1 interface.
     #[must_use]
     pub fn profile_id(&self) -> IvmProfileId {
         self.profile
     }
 
-    /// Engine that executes the loaded image.
-    #[must_use]
-    pub fn engine(&self) -> IvmEngine {
-        self.profile_id().engine()
-    }
-
     /// Set the absolute heap ceiling of this instance and clamp the active limit to it.
-    ///
-    /// Hosts apply the governed heap limit through the facade so that the call does not depend
-    /// on one engine's memory field.
     ///
     /// # Errors
     /// Refuses a ceiling below the allocated heap or above the ABI heap window.
@@ -188,9 +48,10 @@ impl IVM {
 
 #[cfg(test)]
 mod tests {
+    use super::program_load::prepare_for_profile;
     use super::*;
     use crate::encoding::wide::encode_halt;
-    use crate::error::{VmDeferral, VmTrap};
+    use crate::error::VmTrap;
 
     fn halting_program(policy: SyscallPolicy) -> Vec<u8> {
         let mut program = ProgramMetadata::default().encode_for_policy(policy);
@@ -198,41 +59,26 @@ mod tests {
         program
     }
 
-    fn baseline_halting_program() -> Vec<u8> {
-        let mut program = ivm_abi::baseline::encode_header(
-            &ProgramMetadata {
-                max_cycles: 1_000,
-                ..ProgramMetadata::default()
-            },
-            0,
-        );
-        program.extend_from_slice(&ivm_abi::baseline::encoding::encode_halt().to_le_bytes());
-        program
-    }
-
     #[test]
-    fn facade_reports_the_engine_and_profile_of_the_loaded_image() {
+    fn facade_reports_the_profile_of_the_loaded_image() {
         let mut vm = IVM::new(1_000);
         assert_eq!(
             vm.profile_id(),
             IvmProfileId::C10_ABI_V1,
             "an empty VM carries the explicit C10 profile of raw code"
         );
-        assert_eq!(vm.engine(), IvmEngine::C10);
         vm.load_program(&halting_program(SyscallPolicy::AbiV1))
             .expect("load a generic C10 program");
         assert_eq!(vm.profile_id(), IvmProfileId::C10_ABI_V1);
-        assert_eq!(vm.engine(), C10Engine::ID);
         assert_eq!(vm.code_len(), 4, "one halt instruction after the header");
-        vm.run().expect("the dispatched engine runs the program");
+        vm.run().expect("the loaded program runs");
     }
 
     #[test]
     fn preparation_dispatch_keeps_the_resolved_policy_and_never_retries_another() {
         let named = halting_program(SyscallPolicy::AbiV1RuntimeLifecycle);
-        // A named-profile header under C10's own ABI V1 profile fails at that engine's header
-        // check. The dispatcher reports that refusal and tries nothing else.
-        let refusal = prepare(&named, None, IvmProfileId::C10_ABI_V1)
+        // The ordinary ABI V1 profile rejects a lifecycle header before decoding code.
+        let refusal = prepare_for_profile(&named, None, IvmProfileId::C10_ABI_V1)
             .expect_err("the resolved profile does not match the header");
         assert!(
             matches!(
@@ -250,95 +96,49 @@ mod tests {
             format!("{refusal:?}"),
             "the public C10 validator is the same dispatch"
         );
-        prepare(
+        prepare_for_profile(
             &halting_program(SyscallPolicy::AbiV1),
             None,
             IvmProfileId::C10_ABI_V1,
         )
         .expect("the C10 profile admits its own header");
-        // The interface policy runs the baseline engine, which reads its own layout and refuses
-        // a C10 header without consulting C10.
-        assert!(
-            prepare(
-                &halting_program(SyscallPolicy::AbiV1),
-                None,
-                IvmProfileId::of_policy(SyscallPolicy::AbiV1),
-            )
-            .is_err()
-        );
-        prepare(
-            &baseline_halting_program(),
-            None,
-            IvmProfileId::of_policy(SyscallPolicy::AbiV1),
-        )
-        .expect("the interface policy admits a baseline header");
     }
 
     #[test]
-    fn interface_policy_loads_the_baseline_engine() {
-        let program = baseline_halting_program();
-        // The C10 convenience loader reads the C10 layout and refuses a baseline header.
-        assert!(IVM::validate_program(&program).is_err());
+    fn interface_policy_and_default_loader_admit_the_same_program() {
+        let program = halting_program(SyscallPolicy::AbiV1);
         let profile = IvmProfileId::of_policy(SyscallPolicy::AbiV1);
-        assert_eq!(profile, IvmProfileId::BASELINE_ABI_V1);
-        IVM::validate_program_for_policy(&program, SyscallPolicy::AbiV1)
-            .expect("baseline admits its header");
+        assert_eq!(profile, IvmProfileId::C10_ABI_V1);
+        IVM::validate_program(&program).unwrap();
+        IVM::validate_program_for_policy(&program, SyscallPolicy::AbiV1).unwrap();
         let mut vm = IVM::new(1_000);
         vm.load_program_for_policy(&program, SyscallPolicy::AbiV1)
-            .expect("load a baseline program");
+            .unwrap();
         assert_eq!(vm.profile_id(), profile);
-        assert_eq!(vm.engine(), IvmEngine::Baseline);
-        assert_eq!(vm.engine(), BaselineEngine::ID);
-        vm.run().expect("the baseline engine runs HALT");
-        assert_eq!(
-            metering_schedule_hash(IvmEngine::Baseline),
-            crate::gas::baseline::schedule_hash()
-        );
-        assert_eq!(
-            fault_kind(
-                IvmEngine::Baseline,
-                &VMError::Trap(VmTrap::VectorExtensionDisabled)
-            ),
-            Some(IvmFaultKindV1::VectorExtensionDisabled)
-        );
-        // Loading a C10 artifact again restores the C10 engine.
-        vm.load_program(&halting_program(SyscallPolicy::AbiV1))
-            .expect("load a C10 program");
-        assert_eq!(vm.engine(), IvmEngine::C10);
+        vm.run().unwrap();
     }
 
     #[test]
-    fn engine_projection_and_metering_identity_follow_the_engine() {
-        for error in [
-            VMError::Trap(VmTrap::OutOfGas),
-            VMError::Trap(VmTrap::AssertionFailed),
-        ] {
-            assert_eq!(fault_kind(IvmEngine::Baseline, &error), error.fault_kind());
+    fn generic_profiles_meter_the_same_instruction_and_report_the_same_fault() {
+        for profile in [IvmProfileId::C10_ABI_V1, IvmProfileId::C10_GENERIC_CARRIER] {
+            let mut image = ProgramMetadata::default().encode_for_profile(profile);
+            let add =
+                crate::encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 3, 0, 1);
+            image.extend_from_slice(&add.to_le_bytes());
+            image.extend_from_slice(&encode_halt().to_le_bytes());
+            let mut vm = IVM::new(0);
+            vm.load_program_for_profile(&image, profile).unwrap();
+            let error = vm.run().expect_err("ADDI consumes gas");
             assert_eq!(
-                fault_kind(IvmEngine::C10, &error),
-                fault_kind(IvmEngine::Baseline, &error)
+                error.fault_kind(),
+                Some(iroha_data_model::executor::fault::IvmFaultKindV1::OutOfGas)
             );
+            assert!(matches!(error, VMError::Trap(VmTrap::OutOfGas)));
         }
-        assert_eq!(
-            fault_kind(
-                IvmEngine::C10,
-                &VMError::Deferred(VmDeferral::HostUnavailable)
-            ),
-            None
-        );
-        assert_eq!(
-            metering_schedule_hash(IvmEngine::C10),
-            crate::gas::c10_schedule_hash()
-        );
-        assert_eq!(
-            crate::gas::schedule_hash_for(IvmEngine::C10),
-            crate::gas::c10_schedule_hash()
-        );
-        assert_eq!(
-            crate::gas::schedule_hash(),
-            crate::gas::baseline::schedule_hash(),
-            "the interface policy is priced by the baseline schedule"
-        );
+    }
+
+    #[test]
+    fn heap_ceiling_is_bounded_by_the_abi_window() {
         let mut vm = IVM::new(0);
         vm.set_heap_max_limit(Memory::HEAP_MAX_SIZE)
             .expect("the ABI heap window is a valid ceiling");

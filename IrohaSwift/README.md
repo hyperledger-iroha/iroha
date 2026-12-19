@@ -2480,8 +2480,9 @@ let recovery = try await operatorTorii.getPipelineRecovery(height: 42)
 let clock = try await operatorTorii.getTimeStatus()
 ```
 
-`ToriiPipelinePreflightPipeline` exposes the current
-`ivmMaxCyclesUpperBound` and `ivmAdmissionCycleLimit` values. Preflight fee
+`ToriiPipelinePreflightPipeline` exposes the ZK trace ceiling
+`ivmMaxCyclesUpperBound` and decoded instruction limit
+`ivmMaxDecodedInstructions` as `UInt64` values. Preflight fee
 accounts must be exact canonical I105 ids; alias-shaped `name@domain` values
 fail decoding.
 

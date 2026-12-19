@@ -1152,8 +1152,8 @@ A separate native producer component now owns a fresh ordinary IVM invocation
 from the original admitted artifact, selected public entrypoint and initial gas.
 Its sole constructor accepts no warmed VM, initial memory/register arrays, host,
 raw packet data or caller clocks. Coverage is restricted to empty public arguments,
-a Unit result, no child calls or syscalls, and bounded public scalar,
-LDI64/LOAD64/STORE64/root JALR execution with at most 64 total instructions
+a Unit or Bool result, no child calls or syscalls, and bounded public scalar,
+LDI64/LDLIT/LOAD64/STORE64/root JALR execution with at most 64 total instructions
 including the return. Packet
 backing for all 16,384 private slots is partitioned from
 original parent credit before execution. Native commit hooks capture actual
@@ -1176,7 +1176,7 @@ frame gas, registers, heap bounds, generation and protected frame/return words;
 absolute fetch PC and relative callable entry remain distinct. The initializer
 never derives expected values from captured observations or private-callable
 presence alone. Its bounded instruction workspace admits public scalar ALU,
-comparison, shift, rotate, multiply and bit-count operations, LDI64, public-root
+comparison, shift, rotate, multiply and bit-count operations, LDI64, LDLIT, public-root
 LOAD64/STORE64 and root JALR through
 the existing fetch/control/scalar relation. Additional native-source
 equations restrict the selected original code words to that subset and require
@@ -1232,11 +1232,12 @@ selected initialization bits; the result table remains write-only to guest code.
 Both read ports preserve their original values. The original atomic destination
 receives the selected half and a public tag, with no manufactured second tag event.
 An `r0` destination suppresses only the register write, preserving memory checks
-and the three-gas debit. LDI64 resolves its full 16-bit index through the same
-immutable prepared artifact's admitted scalar table; pointer entries cannot
-supply scalar coefficients or confer pointer provenance. Its one-gas debit and
-atomic destination remain in the same dispatcher and history. Neither operation
-increases packet or witness geometry. Memory equations have maximum degree three;
+and the three-gas debit. Each literal load resolves its full 16-bit index in
+the immutable prepared artifact. LDI64 takes only scalar bits. LDLIT takes only
+the admitted TLV start relative to the end of the fixed program header. The
+dispatcher binds the selected value, public destination tag and one-gas debit
+to the original packets. Writing `r0` skips the destination and keeps the debit.
+Neither load increases packet or witness geometry. Memory equations have maximum degree three;
 the composed instruction relation retains the existing maximum degree four.
 
 The artifact-selected public Unit/Bool root return consumes its actual public-entrypoint callable, original
@@ -1273,11 +1274,11 @@ Native gas/cycle summary getters are not expected-output coefficients. Final gas
 is derived from the constrained original gas packets; no external output or
 statement-authority constructor is added.
 
-This closes bounded initializer, fetch/control/public scalar arithmetic and bit operations, admitted scalar literals,
+This closes bounded initializer, fetch/control/public scalar arithmetic and bit operations, admitted literal loads,
 public-root LOAD64/STORE64, public Unit/Bool return, compact scheduling, successful padding and
 original-source history joins only. The successful private LOAD bank and native invocation both consume atomic
 destinations; diagnostic setter logs are compared to that completed native
-transition only in tests. General private/wide memory, pointer literals and other
+transition only in tests. General private/wide memory, pointer consumption and other
 instruction semantics, general typed validation and its staged gas, faults,
 terminal statement publication and masked transcript ownership remain open. Native output and history consistency
 grant no signed-intent/finalized-State authority or production proof admission.
@@ -1415,13 +1416,14 @@ native bindings and paired-host enrollment/transport remain open. Release fixtur
 and process diagnostics remain test/evidence-only. Matching ordinary-build,
 full-proof and resource validation of this API remains required.
 
-The [macOS maximum diagnostic](../docs/validation/maximum_x509_macos.md)
-for `e8688e55` produced and independently replayed 9,436,144 bytes on a
-loaded M1 Ultra at four and sixteen workers. Both runs met the 12 GiB RSS
-limit and rejected wrong genesis, all 32 nonce-byte changes and corruption.
-Proving took 2,432.563 and 2,258.690 s respectively. The full children took
-2,485.837 and 2,306.811 s. Both missed the deadline and undivided-phase bound.
-Linux address-space and named-host qualification remain open.
+The [macOS maximum diagnostics](../docs/validation/maximum_x509_macos.md)
+for `bcec5f69` on image `36a4b77e` each produced and independently
+replayed 9,436,144 bytes on a loaded M1 Ultra. Wrong genesis, all 32
+nonce-byte changes and corruption rejected. At four and sixteen workers
+respectively, proving took 1,272.221638 and 1,147.146707 s. Kernel child
+lifetimes were 1,279.827709 and 1,155.776672 s. Both stayed under 12 GiB
+RSS and failed the deadline and undivided-phase bound. Linux address-space
+and named-host qualification remain open.
 
 The retained Linux CPU maximum for `f5d2b994` uses q136 and produces 9,435,984 bytes under the
 unchanged 9,437,184-byte cap. Producer self-check, independent replay,
@@ -1449,11 +1451,10 @@ The current MAIN verifier uses 192 endpoint, 26 key/digest and public CRL,
 and 39 RFC lookup relations. Their current profile pin and deterministic
 IO/Projection goldens bind the sole merged descriptor. Complete current-candidate
 qualification remains required; earlier descriptor passes do not qualify it.
-The scoped DER/profile fixture repairs now pass the 137 ordinary RFC controls
-and both actual ignored auxiliary oracles on the preceding fixed candidate.
-The repaired current ordinary RFC namespace passes 148 controls and both actual
-ignored auxiliary oracles. Remaining accelerator coverage and a maximum proof
-within the time limit remain required.
+The ordinary RFC namespace has 206 passing controls. A separate release
+run exercises its six ignored cases, including both independent 280-column
+comparisons, key output multiplicity and full matrix replay. Remaining
+accelerator coverage and a maximum proof within the time limit are required.
 
 The applied composition repair preserves public coefficient extents through
 zero values and cancellation, with full initialized-allocation erasure. Arithmetic
@@ -1478,9 +1479,16 @@ adaptive shared-transcript simulation, quantum hiding, complete relation
 correspondence or resource compliance. The [X.3 argument](zk_x509_joint_private_relation.md#round-by-round-state-function-and-fiatshamir-lift)
 tracks weighted agreement through the two explicit terminals and gives a
 conditional classical reduction. It includes DER and P-256 multiplicities,
-partial commitments and a conditional serial hiding bound. Completing the
-bus census, checking concrete hash paths, establishing correlated opening
-privacy and bounding observable failures remain open. X509 consensus use returns the typed
+partial commitments and a serial hiding bound. The adaptive-statement
+extension permits changing CRL records under two additional ideal public
+digest assumptions. The [terminal correspondence](zk_x509_joint_private_relation.md#verifier-correspondence-for-both-terminal-cosets)
+accounts for the unshifted inverse FFT on both squared cosets. The
+[interleaving bound](zk_x509_joint_private_relation.md#interleaving-real-proving-calls-with-verification)
+counts real prover attempts in the classical game. Extending serial hiding
+to overlapping attempts requires invisible work and simulatable completion
+order. Completing the bus census, checking concrete hash
+paths, establishing correlated opening privacy and bounding observable
+failures remain open. X509 consensus use returns the typed
 `JointSecurityReductionIncomplete` failure. Component error arithmetic alone is insufficient.
 Reviewer signatures, soundness/resource capture pins and unrelated protocol
 qualification are not runtime validity authority. Fixed parameters, current

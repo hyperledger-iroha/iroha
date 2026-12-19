@@ -263,7 +263,6 @@ class _MockState:
                     "signature_batch_max_bls": 16,
                     "overlay_max_instructions": 0,
                     "ivm_max_cycles_upper_bound": 2_000_000,
-                    "ivm_admission_cycle_limit": 1_000_000,
                     "ivm_max_decoded_instructions": 1048576,
                 },
                 "queue": {"size": 0, "queued": 0, "inflight": 0},

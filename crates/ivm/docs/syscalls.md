@@ -2,7 +2,7 @@
 
 This document lists IVM syscall numbers and their ABI for `abi_version = 1`.
 The host and VM enforce the execution root's exact selected ABI V1 host profile.
-The baseline and the separately named `iroha.ivm.runtime_lifecycle.v1` profile use
+The ordinary and `iroha.ivm.runtime_lifecycle.v1` host profiles use
 the same syscall numbers and pointer type IDs. Unknown or disallowed syscall
 numbers are rejected with `E_SCALL_UNKNOWN` (mapped to `VmTrap::UnknownSyscall`).
 The number policy is centralized in `ivm::syscalls::is_syscall_allowed(policy, number)`.
@@ -20,10 +20,8 @@ ABI policy
   pointer mappings, caps, operation-specific state paths, and CNTR-bound read/write record validation.
   It also binds the generic-program discriminator, reserved transaction metadata,
   and exact sorted list of syscalls unavailable without an authenticated contract identity.
-  Display names and gas prices are not part of this digest. This is the frozen baseline digest
-  (`ivm::syscalls::compute_abi_hash`, `9efc1799…`). The C10 profile's digest
-  (`compute_c10_abi_hash`), which no root selects yet, also binds the 48-byte program header
-  layout and the instruction-set section: the word layout, the operand format of every admitted
+  Display names and gas prices are outside this digest.
+  `ivm::syscalls::compute_abi_hash` also binds the 48-byte header, word layout and operand format of every admitted
   opcode, the 32-register file, the ZK privacy-tag join rule and the instruction fault mapping
   (`Numeric(DivisionByZero)`, `Numeric(RegisterIntegerOverflow)`, `CallDepthExceeded`,
   `ControlFlowViolation`).
@@ -33,9 +31,9 @@ ABI policy
   generation rejects missing, duplicate, or extra rows instead of inventing an ABI signature from
   naming heuristics.
 - First release accepts only `abi_version = 1`. Each named host profile has an exact immutable
-  `abi_hash`; a root admits a contract only under a selected matching profile. The baseline
-  descriptor is unchanged by the separately published runtime lifecycle profile. Ordinary parser
-  entrypoints select the baseline; explicit policy-aware admission selects the named profile.
+  `abi_hash`. The default compiler, parser and loader use `iroha.ivm.c10.v1`.
+  A root admits a contract only under a matching selected policy. Changes to
+  the host surface belong in a new governed descriptor with explicit typed operations.
   Unknown hashes fail closed without a fallback. A selected descriptor's semantics never change.
 
 Contract error presentation
@@ -85,7 +83,14 @@ Admission/host guardrails
   (including manifest-backed programs), and manifest `abi_hash` enforcement across both metadata and
   WSV manifests to keep the ABI surface deterministic end-to-end.
 
-`SCALL` carries an 8-bit syscall number in bytecode. `SYSTEM` is the extended `SCALLX` form and carries a 24-bit syscall number for ABI V1 calls outside the `SCALL` range. Under the C10 profile, `SCALL` carries a 24-bit syscall number in bits 23..0 of its instruction word and there is no other syscall encoding. The host receives all syscall numbers as `u32`, and admission checks every encoding before execution. Structured arguments use the pointer‑ABI: canonical Norito TLVs may reside in INPUT, the allocated HEAP prefix, or at an exact loader-validated literal start. Stack, OUTPUT, unallocated HEAP, and arbitrary code offsets are not valid pointer provenance. Scalar values are passed in `r10+`. Return values are `u64` unless noted; pointer results are returned in `r10` and host-produced TLVs prefer INPUT before spilling to allocated HEAP.
+`SCALL` carries the full syscall number in the low 24 bits of a single word.
+Admission checks each encoding before execution. Hosts receive a `u32` number.
+Structured arguments must point to canonical Norito TLVs in INPUT, within
+the allocated HEAP prefix or at the exact start of a loader-validated literal.
+Stack, OUTPUT, unallocated HEAP and arbitrary code offsets are invalid.
+Scalar arguments start in `r10`. Results are `u64` unless specified otherwise.
+Hosts return pointers in `r10` and place TLVs in INPUT before spilling into
+allocated HEAP.
 
 Query syscall (Norito)
 - `0xA1` and extended `0x010000` expect `r10=&NoritoBytes(QueryRequest)` and return `r10=&NoritoBytes(QueryResponse)`. The authority is always the calling contract; embedded authorities are ignored.
@@ -94,7 +99,7 @@ Query syscall (Norito)
 - Gas is `base + per_item + per_byte`, with per-item cost multiplied when sorting is requested and an offset penalty applied for large pagination skips.
 
 Vendor syscall (Norito)
-- Under the baseline profile, `0xA0` expects `r10=&NoritoBytes(InstructionBox)` and a mandatory exact operation tag in `r11`: `1` for `SubmitBallot`, or `2` for `SubmitPrivacyZkX509CertificateV1`. Tag `0`, every other tag, and mismatched instruction types are rejected with `PermissionDenied`. The separately selected runtime lifecycle profile also defines tags `3` and `4` below. The X509 request contains its public statement with zero request intent digest and an existing signed action attachment reference (slot zero), never copied proof bytes. The authoritative host derives the original signed intent and queues the request. Its `r10` result is a local `PendingAction` ordinal; verification and effects become authoritative only in the final transaction receipt. Hosts without original signed attachment custody refuse tag `2`. In particular a contract cannot execute `RecordSccpMessage` under any tag: an outbound SCCP record executes only from signed transactions, directly or through a multisig proposal that signed approvals execute (`specs/sccp.md` §4.4).
+- Under the ordinary profile, `0xA0` expects `r10=&NoritoBytes(InstructionBox)` and a mandatory exact operation tag in `r11`: `1` for `SubmitBallot`, or `2` for `SubmitPrivacyZkX509CertificateV1`. Tag `0`, every other tag, and mismatched instruction types are rejected with `PermissionDenied`. The separately selected runtime lifecycle profile also defines tags `3` and `4` below. The X509 request contains its public statement with zero request intent digest and an existing signed action attachment reference (slot zero), never copied proof bytes. The authoritative host derives the original signed intent and queues the request. Its `r10` result is a local `PendingAction` ordinal; verification and effects become authoritative only in the final transaction receipt. Hosts without original signed attachment custody refuse tag `2`. In particular a contract cannot execute `RecordSccpMessage` under any tag: an outbound SCCP record executes only from signed transactions, directly or through a multisig proposal that signed approvals execute (`specs/sccp.md` §4.4).
 
 Ordering and OUTPUT
 - Syscalls execute in program order. Hosts must apply their side effects in the order received.
@@ -134,9 +139,7 @@ Gas enforcement (CoreHost)
 - Contract administration bridge syscalls charge `G_contract_admin + bytes`.
 - `CALL_CONTRACT` charges `G_call_contract + request bytes + return bytes` in
   the parent VM; child execution gas is consumed by the child VM.
-- A nested call stays within the caller's exact execution profile (engine and named host
-  policy). When the callee's authenticated prepared artifact runs another profile (the frozen
-  baseline and a C10 profile in either direction, or two C10 profiles), `CALL_CONTRACT` refuses
+- When the callee's authenticated host policy differs from the caller's, `CALL_CONTRACT` refuses
   it with `PermissionDenied`, projected onto the caller profile's fault, after the boundary charge
   and before any argument copy, runtime checkout, attachment or child execution. The charge does
   not depend on whether the callee was already prepared.
@@ -471,7 +474,7 @@ Smart‑contract helpers (Norito)
   - Executes the callee in a child VM. The parent escrows the available syscall gas and is charged the fixed request/return overhead plus all gas consumed by child instructions and child syscalls; unused escrow is refunded.
   - Every public callee has an explicit authorization policy and an authenticated permission declaration table. For a `kotoage fn` or `view fn`, `authorize(anyone)` opens invocation and `authorize(Role)` resolves the declared role. An instance role requires an exact address-and-name grant on the calling contract subject. An explicitly imported chain role requires that exact chain token with canonical JSON `null` payload; a typed built-in permission payload cannot satisfy it. Lifecycle hooks require the separate runtime address-and-hook token. Missing permission rejects the syscall with `PermissionDenied`. Invocation authority never supplies the separate permissions needed for ledger effects.
 
-Extended query/sysvar surface (numbers above `0xFF`: `SYSTEM` / SCALLX in the baseline)
+Extended query/sysvar surface (24-bit `SCALL` numbers above `0xFF`)
 - 0x010000 QUERY_EXECUTE_NORITO — Args: `r10=&NoritoBytes(QueryRequest)` → `ptr (&NoritoBytes(QueryResponse))` — Gas: G_scq
 - 0x010001 CORE_QUERY_GET — Args: `r10=CoreQueryEntityTagV1`, `r11=&typed entity id` → `r10=Option<View>` sum handle. The active projection is flattened in declaration order and contains exact typed leaf TLVs.
 - 0x010002 CORE_QUERY_PAGE — Args: `r10=CoreQueryEntityTagV1`, `r11=offset:i64 bits`, `r12=limit:1..=64` → `r10=List<View,64>` handle, `r11=Option<int>` sum handle. Pages preserve canonical ID order and expose a next offset only after a one-item lookahead proves another page exists.
@@ -759,10 +762,10 @@ Notes
 
 `iroha.ivm.runtime_lifecycle.v1` is a separate immutable host definition, selected
 through `iroha.runtime.contract_lifecycle.v1` after kernel lifecycle storage is
-installed. It retains ABI version `1`, every baseline syscall number and pointer
+installed. It retains ABI version `1`, every ordinary syscall number and pointer
 ID, and the same independently committed gas schedule. Its descriptor embeds the
-exact baseline descriptor and binds the additional operation tags, record schema
-identities, registration limits and authenticated kernel semantics. The baseline
+exact ordinary descriptor and binds the additional operation tags, record schema
+identities, registration limits and authenticated kernel semantics. The ordinary
 `0xA0` signature and generated table remain unchanged.
 
 | `0xA0/r11` | Canonical `r10` payload | Queued result |
@@ -854,15 +857,15 @@ exact host profile each contract requires.
 - ABI goldens (syscall list, ABI hash, pointer type IDs) are pinned to the current
   v1 surface and must be updated in the same change whenever the first-release
   surface intentionally changes.
-- Replacing the unreleased baseline ABI hash is a `contract_redeployment` cutover
+- Replacing the unreleased ordinary ABI hash is a `contract_redeployment` cutover
   ([`specs/first_release_history_cutover.md`](../../../specs/first_release_history_cutover.md)).
   Record the new hash under `declared_abi_cutover` in
   `specs/first_release_history_cutover.json` and regenerate, through its own
   generator, every artifact the `abi` surface lists as carrying it;
   `scripts/check_first_release_history.py` fails until the golden, the carriers
-  and the inventory agree. Publishing a distinct named profile keeps the baseline
+  and the inventory agree. Publishing a distinct named profile keeps the ordinary
   hash and its artifacts intact; the root must explicitly select the new definition.
-- Under the baseline profile, syscall `0xA0` defines two typed operation tags,
+- Under the ordinary profile, syscall `0xA0` defines two typed operation tags,
   `1=SubmitBallot` and `2=SubmitPrivacyZkX509CertificateV1`; every other tag is
   rejected. The runtime lifecycle profile additionally admits exactly tags `3`
   and `4` as specified above. Contracts cannot record outbound SCCP messages: an

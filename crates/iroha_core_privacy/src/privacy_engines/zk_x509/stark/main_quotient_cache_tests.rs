@@ -740,6 +740,11 @@ impl MainQuotientReplayCacheV1 {
         if output.capacity() != width {
             return Err(ZkX509StarkErrorV1::ProofTooLarge);
         }
+        // Keep the public stripe shift identical in both timed arms.
+        // The constructor census below measures FFT twiddles only.
+        let powers =
+            main_transform::PublicCosetPowersV1::shifted_v1(self.coefficient_count, stripe.shift)
+                .map_err(map_aggregate_error_v1)?;
         let mut retained = None;
         let mut constructors = 0;
         let mut peak_public_payload = 0;
@@ -747,29 +752,19 @@ impl MainQuotientReplayCacheV1 {
         for originals in cached.chunks(aggregate::MASKED_TRACE_LDE_COLUMN_BATCH_V1) {
             check_completion_v1(uncertain())?;
             let start = output.len();
-            for _ in originals {
-                let mut column = PrivateTableV1::new(Vec::new(), zeroize_fields_v1);
-                column
-                    .try_reserve_exact(stripe.rows)
-                    .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-                if column.capacity() != stripe.rows {
-                    return Err(ZkX509StarkErrorV1::ProofTooLarge);
-                }
-                column.resize(stripe.rows, F::ZERO);
-                output.push(column.into_vec());
-            }
-            let batch = &mut output[start..];
             let mut coefficients: [&[F]; aggregate::MASKED_TRACE_LDE_COLUMN_BATCH_V1] =
                 [&[]; aggregate::MASKED_TRACE_LDE_COLUMN_BATCH_V1];
             for (target, source) in coefficients.iter_mut().zip(originals) {
                 *target = source;
             }
-            batch
-                .par_iter_mut()
-                .zip(coefficients[..originals.len()].par_iter())
-                .try_for_each(|(values, coefficients)| stripe.fold_into_v1(coefficients, values))?;
+            append_folded_batch_v1(
+                &mut output,
+                &coefficients[..originals.len()],
+                stripe,
+                &powers,
+            )?;
             policy.diagnostic_reused_forward_v1(
-                batch,
+                &mut output[start..],
                 stripe.root,
                 &mut retained,
                 &mut constructors,
@@ -1810,12 +1805,13 @@ fn prepared_forward_grouping_preserves_source_refusal_order_quarantine_and_full_
         );
     }
     let mut output = PrivateTableV1::new(Vec::new(), zeroize_field_rows_v1::<Vec<F>>);
+    let table = main_transform::PublicCosetPowersV1::shifted_v1(1, stripe.shift).unwrap();
     assert_eq!(
-        append_folded_batch_v1(&mut output, &[], stripe),
+        append_folded_batch_v1(&mut output, &[], stripe, &table),
         Err(ZkX509StarkErrorV1::ProfileMismatch)
     );
     assert_eq!(
-        append_folded_batch_v1(&mut output, &[&[F::ONE]], stripe),
+        append_folded_batch_v1(&mut output, &[&[F::ONE]], stripe, &table),
         Err(ZkX509StarkErrorV1::ProofTooLarge)
     );
 }

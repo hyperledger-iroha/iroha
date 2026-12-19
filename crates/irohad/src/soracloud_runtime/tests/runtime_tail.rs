@@ -168,6 +168,23 @@ fn vm_deferrals_are_local_unavailable_and_never_deterministic_faults() -> Result
     Ok(())
 }
 #[test]
+fn vm_error_labels_distinguish_missing_and_unexpected_trace_bounds() {
+    for (mode, max_cycles, label) in [
+        (ivm::ivm_mode::ZK, 0, "missing_max_cycles"),
+        (0, 1, "max_cycles_without_zk"),
+    ] {
+        let mut program = ivm::ProgramMetadata {
+            mode,
+            max_cycles,
+            ..Default::default()
+        }
+        .encode();
+        program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        let error = IVM::validate_program(&program).expect_err("inconsistent trace bound");
+        assert_eq!(vm_error_label(&error), label);
+    }
+}
+#[test]
 fn vm_decode_deferral_retains_original_owner_and_refuses_durable_mailbox_results() -> Result<()> {
     let bytes = norito::encode_canonical(&vec![31_u8; 16]).unwrap();
     let original = norito::core::with_decode_limits_scope(

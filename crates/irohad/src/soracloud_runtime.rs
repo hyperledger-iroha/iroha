@@ -2173,8 +2173,6 @@ impl SoracloudPreparedRuntimeCache {
             ));
         }
         let artifact_bytes = fingerprint.bytes;
-        // Soracloud artifacts are ABI V1 contracts: they are prepared under the interface
-        // profile (the frozen baseline engine), as the anchor's unkeyed preparation did.
         let prepared = ivm::prepare_contract_for_policy(
             Arc::<[u8]>::from(artifact.into_boxed_slice()),
             ivm::SyscallPolicy::AbiV1,
@@ -12177,15 +12175,9 @@ fn vm_error_label(error: &VMError) -> &'static str {
         }
         VmErrorRef::Trap(VmTrap::MissingMaxCycles) => "missing_max_cycles",
         VmErrorRef::Trap(VmTrap::MaxCyclesWithoutZk { .. }) => "max_cycles_without_zk",
-        VmErrorRef::Trap(VmTrap::ProgramVectorLengthTooLarge { .. }) => {
-            "program_vector_length_too_large"
-        }
         VmErrorRef::Trap(VmTrap::ArtifactAbiHashMismatch { .. }) => "artifact_abi_hash_mismatch",
         VmErrorRef::Trap(VmTrap::GenericSyscallNotAllowed { .. }) => "generic_syscall_not_allowed",
-        VmErrorRef::Trap(VmTrap::InvalidVectorLength { .. }) => "invalid_vector_length",
         VmErrorRef::Trap(VmTrap::MissingHalt) => "missing_halt",
-        VmErrorRef::Trap(VmTrap::VectorExtensionDisabled) => "vector_disabled",
-        VmErrorRef::Trap(VmTrap::ZkExtensionDisabled) => "zk_disabled",
         VmErrorRef::Trap(VmTrap::NullifierAlreadyUsed) => "nullifier_used",
         VmErrorRef::Trap(VmTrap::PermissionDenied) => "permission_denied",
         VmErrorRef::Trap(VmTrap::PrivacyViolation) => "privacy_violation",

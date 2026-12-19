@@ -232,6 +232,8 @@ impl Journey<'_> {
             overlap::complete(&clean, &intermediate, &after, height + 4)?;
         }
         self.reconcile(recipient_store, received, &b.receipt, anchor)?;
+        // The SDK timestamps precede the independent replay and reopen checks.
+        self.wallet_ms.extend([a.end_to_end, b.end_to_end]);
         for applied in [&a, &b] {
             println!(
                 "APS_N16_FINALIZED_V1 height={} validators=16 proof_bytes={} exactly_once=true",

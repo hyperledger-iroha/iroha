@@ -15,10 +15,7 @@ use iroha_data_model::{account::NewAccount, prelude::*};
 use iroha_model_base::domain::DomainId;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 use ivm::{IVM, PointerType, ProgramMetadata, syscalls as ivm_sys};
-// Signed generic transactions are a live ABI V1 path, which parses and runs only the baseline
-// engine: programs carry the 49-byte baseline header and the baseline instruction encodings, and
-// the direct `CoreHost` runs read them under the same profile.
-use ivm_abi::baseline::{encoding, instruction};
+use ivm_abi::{encoding, instruction};
 use kotodama_lang::compiler::Compiler;
 use mv::storage::StorageReadOnly;
 use norito::NoritoSerialize;
@@ -37,12 +34,7 @@ fn quantity_tlv(value: &Quantity) -> Vec<u8> {
     ivm_abi::numeric_tlv::encode_quantity(value).expect("encode quantity pointer envelope")
 }
 fn select_kotodama_entrypoint(vm: &mut IVM, program: &[u8], name: &str) {
-    let metadata = ivm::ProgramMetadata::parse_for_profile(
-        program,
-        ivm::IvmProfileId::declared(program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("parse Kotodama V1 artifact");
+    let metadata = ivm::ProgramMetadata::parse(program).expect("parse Kotodama V1 artifact");
     let entrypoint = metadata
         .contract_interface
         .as_ref()
@@ -56,27 +48,9 @@ fn select_kotodama_entrypoint(vm: &mut IVM, program: &[u8], name: &str) {
     vm.set_program_counter(entrypoint_pc)
         .unwrap_or_else(|error| panic!("select Kotodama V1 entrypoint `{name}`: {error:?}"));
 }
-/// The baseline fixed header of a generic program, with its positive cycle bound.
-fn baseline_header() -> Vec<u8> {
-    ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        max_cycles: 1_000,
-        abi_version: 1,
-    }
-    .encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0)
-}
-/// The baseline 8-bit `SCALL` of a syscall number up to `0xFF`.
-fn baseline_scall(syscall: u32) -> u32 {
-    encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(syscall).expect("the 8-bit SCALL carries numbers up to 0xFF"),
-    )
-}
 /// Generic program whose pointer arguments are its authenticated literal-table TLVs.
 fn literal_program(literals: &[Vec<u8>], code: &[u32]) -> Vec<u8> {
-    let mut program = baseline_header();
+    let mut program = ProgramMetadata::default().encode();
     let data_offset = 16 + literals.len() * 8;
     let data_len: usize = literals.iter().map(Vec::len).sum();
     let pad = (4 - (data_offset + data_len) % 4) % 4;
@@ -179,7 +153,7 @@ fn apply_queued_isis_from_corehost_transfer_asset() {
             encoding::wide::encode_literal(instruction::wide::memory::LDLIT, 12, 2),
             encoding::wide::encode_literal(instruction::wide::memory::LDLIT, 13, 3),
             encoding::wide::encode_literal(instruction::wide::memory::LDLIT, 14, 4),
-            baseline_scall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED),
+            encoding::wide::encode_scall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED),
         ],
     );
     // Minimal world: domain 'wonderland', both accounts and the dataspace-restricted asset
@@ -233,12 +207,7 @@ fn apply_queued_isis_from_corehost_transfer_asset() {
         let mut host = CoreHostImpl::new(from.clone());
         host.set_query_state(&view);
         let mut vm = IVM::new(500_000);
-        vm.load_program_for_profile(
-            &program,
-            ivm::IvmProfileId::declared(&program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .unwrap();
+        vm.load_program(&program).unwrap();
         vm.run_with_host(&mut host).unwrap();
         let queued = host
             .drain_instructions()
@@ -321,11 +290,12 @@ fn apply_queued_isis_from_corehost_transfer_asset_with_env_encoded_ids() {
     let ptr_asset = ivm::Memory::INPUT_START + off_asset;
     let ptr_amount = ivm::Memory::INPUT_START + off_amount;
     let ptr_dataspace = ivm::Memory::INPUT_START + off_dataspace;
-    // This helper uses the same baseline header and encodings as the signed transaction test.
     let mut code = Vec::new();
-    code.extend_from_slice(&baseline_scall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED).to_le_bytes());
+    code.extend_from_slice(
+        &encoding::wide::encode_scall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED).to_le_bytes(),
+    );
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut program = baseline_header();
+    let mut program = ProgramMetadata::default().encode();
     program.extend_from_slice(&code);
     let mut vm = IVM::new(500_000);
     vm.set_host(CoreHost::new(from.clone()));
@@ -344,12 +314,7 @@ fn apply_queued_isis_from_corehost_transfer_asset_with_env_encoded_ids() {
     vm.memory
         .preload_input(off_dataspace, &dataspace_bytes)
         .expect("preload input");
-    vm.load_program_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .unwrap();
+    vm.load_program(&program).unwrap();
     vm.set_register(10, ptr_from);
     vm.set_register(11, ptr_to);
     vm.set_register(12, ptr_asset);
@@ -450,12 +415,7 @@ fn apply_queued_isis_from_compiled_json_driven_double_transfer() {
     let program = compiler.compile_source(&src).expect("compile");
     let mut vm = IVM::new(500_000);
     vm.set_host(CoreHost::new(authority.clone()));
-    vm.load_program_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("load");
+    vm.load_program(&program).expect("load");
     select_kotodama_entrypoint(&mut vm, &program, "main");
     vm.run().expect("run");
     let kura = Kura::blank_kura_for_testing();

@@ -17,6 +17,23 @@ swap = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(swap)
 
 
+def test_formal_lean_provisions_both_core_builds_before_cache_restore():
+    """The MIR and conformance jobs each need capacity on their own hosted VM."""
+    workflow = (ROOT / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
+    settings, jobs = workflow.split("\njobs:\n")
+    assert '"ci/provision_hosted_build_swap.py"' in settings
+    assert 'CARGO_BUILD_JOBS: "2"' in settings
+    lean, conformance = jobs.split("\n  conformance:\n")
+    for job, step in ((lean, "&reserve_core_capacity"), (conformance, "*reserve_core_capacity")):
+        assert job.index("actions/checkout@") < job.index(step) < job.index("Swatinem/rust-cache@")
+    reserve = lean.split("&reserve_core_capacity", 1)[1].split("\n      - ", 1)[0]
+    assert "RUNNER_ENVIRONMENT: ${{ runner.environment }}" in reserve
+    cleanup = reserve.index("sudo rm -rf --")
+    assert reserve.index('test "$RUNNER_ENVIRONMENT" = github-hosted') < cleanup
+    assert reserve.index('test "$RUNNER_OS" = Linux') < cleanup
+    assert cleanup < reserve.index("python3 -I -S ci/provision_hosted_build_swap.py")
+
+
 @pytest.fixture
 def hosted(monkeypatch, tmp_path):
     monkeypatch.setattr(swap.sys, "platform", "linux")

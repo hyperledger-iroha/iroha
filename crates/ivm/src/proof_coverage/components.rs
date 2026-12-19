@@ -93,7 +93,7 @@ const fn geometry(
 pub const COMPONENTS: &[ProofComponent] = &[
     ProofComponent {
         id: "public_alu_step",
-        summary: "Public single-step STARK adapter for wrapping add, subtract and bitwise operations with register or signed eight-bit immediate operands.",
+        summary: "Public single-step STARK adapter for wrapping add, subtract and bitwise operations with register or signed 14-bit immediate operands.",
         sources: &[
             "crates/iroha_core_privacy/src/execution_proofs/ivm_step_air.rs",
             "crates/iroha_core_privacy/src/execution_proofs/ivm_step_air/alu.rs",
@@ -328,7 +328,7 @@ pub const COMPONENTS: &[ProofComponent] = &[
     },
     ProofComponent {
         id: "private_dispatch",
-        summary: "Private canonical fetch and original call, memory, scalar, branch and control producers over one packet array.",
+        summary: "Private canonical fetch and original call, memory, literal, scalar, branch and control producers over one packet array.",
         sources: &[
             "crates/iroha_core_privacy/src/execution_proofs/ivm_step_air/machine_bus/private_dispatch.rs",
             "crates/iroha_core_privacy/src/execution_proofs/ivm_step_air/machine_bus/private_dispatch/code_words.rs",
@@ -405,6 +405,10 @@ pub const COMPONENTS: &[ProofComponent] = &[
                 "successful step composed with the private memory banks"
             ),
             cov!(memory::LDI64, "admitted scalar literal"),
+            cov!(
+                memory::LDLIT,
+                "exact address of an admitted pointer literal"
+            ),
             cov!(control::BEQ),
             cov!(control::BNE),
             cov!(control::BLT),
@@ -425,9 +429,9 @@ pub const COMPONENTS: &[ProofComponent] = &[
         referenced_opcodes: &[
             "ABS", "ADD", "AND", "BEQ", "BGE", "BGEU", "BLT", "BLTU", "BNE", "CLZ", "CMOV",
             "CMOVI", "CTZ", "DIV", "DIVU", "DIV_CEIL", "GCD", "ISQRT", "JAL", "JALR", "JALS",
-            "JMP", "LDI64", "LOAD64", "MAX", "MEAN", "MIN", "MUL", "MULH", "MULHSU", "MULHU",
-            "NEG", "NOT", "OR", "POPCNT", "REM", "REMU", "ROTL", "ROTL_IMM", "ROTR", "ROTR_IMM",
-            "SEQ", "SLL", "SLT", "SLTU", "SNE", "SRA", "SRL", "STORE64", "SUB", "XOR",
+            "JMP", "LDI64", "LDLIT", "LOAD64", "MAX", "MEAN", "MIN", "MUL", "MULH", "MULHSU",
+            "MULHU", "NEG", "NOT", "OR", "POPCNT", "REM", "REMU", "ROTL", "ROTL_IMM", "ROTR",
+            "ROTR_IMM", "SEQ", "SLL", "SLT", "SLTU", "SNE", "SRA", "SRL", "STORE64", "SUB", "XOR",
         ],
         traps: &[],
         restrictions: &[
@@ -619,20 +623,24 @@ pub const COMPONENTS: &[ProofComponent] = &[
             ),
             cov!(memory::LDI64, "admitted scalar literal"),
             cov!(
+                memory::LDLIT,
+                "exact address of an admitted pointer literal"
+            ),
+            cov!(
                 control::JALR,
                 "the single root return of a public Unit or Bool leaf"
             ),
         ],
         referenced_opcodes: &[
             "ADD", "ADDI", "AND", "ANDI", "BEQ", "BGE", "BGEU", "BLT", "BLTU", "BNE", "CLZ", "CTZ",
-            "JALR", "LDI64", "LOAD64", "MAX", "MIN", "MUL", "MULH", "MULHSU", "MULHU", "NEG",
-            "NOT", "OR", "ORI", "POPCNT", "ROTL", "ROTL_IMM", "ROTR", "ROTR_IMM", "SEQ", "SLL",
-            "SLT", "SLTU", "SNE", "SRA", "SRL", "STORE64", "SUB", "XOR", "XORI",
+            "JALR", "LDI64", "LDLIT", "LOAD64", "MAX", "MIN", "MUL", "MULH", "MULHSU", "MULHU",
+            "NEG", "NOT", "OR", "ORI", "POPCNT", "ROTL", "ROTL_IMM", "ROTR", "ROTR_IMM", "SEQ",
+            "SLL", "SLT", "SLTU", "SNE", "SRA", "SRL", "STORE64", "SUB", "XOR", "XORI",
         ],
         traps: &[],
         restrictions: &[
             "one fresh public root invocation with empty public arguments and a Unit or Bool result",
-            "no child calls, syscalls, private or wide memory, pointer literals, branches or faults",
+            "no child calls, syscalls, private or wide memory, pointer dereferences, branches or faults",
             "at most 64 executed instructions including the root return",
             "successful ZK padding only; no terminal statement publication or masked invocation transcript",
             "native capture is witness production; its operand-shape lookup bounds observation coverage, not AIR acceptance",

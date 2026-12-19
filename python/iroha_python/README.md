@@ -2387,8 +2387,8 @@ print("RTT buckets:", status.rtt.buckets)
 ```
 
 Pipeline preflight requires exactly the fields Torii serves, including the
-current `ivm_max_cycles_upper_bound` and `ivm_admission_cycle_limit` fields, and
-rejects any other field. Fee sink, sponsor custody, and fee-exempt authority
+ZK trace ceiling `ivm_max_cycles_upper_bound`. All integer fields must fit
+the unsigned 64-bit wire range. Fee sink, sponsor custody, and fee-exempt authority
 values must be exact canonical I105 account ids, never account aliases. Its
 `sumeragi` section carries only `block_cadence_ms`, the signed-genesis target
 block time. Torii serves no stall threshold, so `stall_threshold_ms` is derived
@@ -3003,7 +3003,10 @@ result = client.submit_iso_pacs008(
 Each submission and status poll generates a fresh timestamp and nonce and signs
 the exact method, path, sorted query, and body hash. Requests are dispatched
 once with transport retries and redirect following disabled. `profile` is a
-signed query parameter; bearer/API tokens, application-account auth headers,
+signed query parameter. Use a session without default query parameters or
+response hooks. The SDK checks the adapter for the prepared URL and rejects
+redirected responses, mismatched URLs and success responses carrying
+`x-iroha-reject-code`. Bearer/API tokens, application-account auth headers,
 the retired `X-Iroha-Iso-Profile` header, and precomputed operator headers are
 rejected before dispatch.
 

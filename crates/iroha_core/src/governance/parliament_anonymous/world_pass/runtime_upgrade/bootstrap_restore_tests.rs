@@ -321,7 +321,7 @@ fn assert_selection(world: &impl WorldReadOnly, expected: Option<&str>) {
             catalog::{ivm_c10, parliament_runtime_enactment},
             migration, multisig_registration, release_catalog,
         },
-        smartcontracts::ivm::profile::{ResolvedIvmProfile, is_selected},
+        smartcontracts::ivm::profile::{ResolvedIvmProfile, activates, is_selected},
     };
 
     let catalog = release_catalog().unwrap();
@@ -363,14 +363,14 @@ fn assert_selection(world: &impl WorldReadOnly, expected: Option<&str>) {
             );
         }
     }
-    assert!(is_selected(world, ResolvedIvmProfile::interface_default()));
-    assert_eq!(
-        is_selected(
-            world,
-            ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1)
-        ),
-        expected == Some(additions::IVM_C10.module)
-    );
+    // C10 opens a service on the existing ABI V1 host. Both the three-statement
+    // lapse and four-statement activation must preserve its published definition.
+    // The service, instruction bindings and storage are checked independently above.
+    let host = ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1);
+    assert_eq!(host, ResolvedIvmProfile::interface_default());
+    assert!(selection.active.contains(&host.definition_id()));
+    assert!(activates(world, &host.definition_id(), host));
+    assert!(is_selected(world, host));
 }
 
 fn check_governed_activation(module: &str) {

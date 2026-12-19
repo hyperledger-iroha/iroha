@@ -1061,7 +1061,8 @@ function normalizeMultisigProposalsResolveBody(value, context) {
 }
 
 function responseStatus(response) {
-  if (typeof response?.status === "number") return response.status;
+  const status = response?.status;
+  if (typeof status === "number") return status;
   return response?.ok === true ? 200 : 0;
 }
 
@@ -2083,7 +2084,7 @@ export class ToriiBrowserClient {
         if (typeof normalizedOptions.responseObserver !== FIELD_FUNCTION) {
           rejectType(`${method} ${path} responseObserver${TEXT_MUST_BE_A_2}function`);
         }
-        normalizedOptions.responseObserver(response);
+        normalizedOptions.responseObserver(response, status);
       }
       if (status === 404 && normalizedOptions.readNotFound !== undefined) {
         return await normalizedOptions.readNotFound(response, signal);
@@ -2346,8 +2347,8 @@ export class ToriiBrowserClient {
       successStatuses: [200, 404],
       maximumBodyBytes: PIPELINE_RESPONSE_MAX_BYTES,
       expectedEndpoint: "transaction status",
-      responseObserver: (response) => {
-        if (response.status !== 200) return;
+      responseObserver: (response, status) => {
+        if (status !== 200) return;
         requireNoRejectionCode((name) => response.headers?.get?.(name), context);
         if (!isExactJsonMediaType(response.headers?.get?.("content-type"))) {
           rejectType(`${context} must use application/json`);
@@ -2390,7 +2391,7 @@ export class ToriiBrowserClient {
     return pollPipelineTransactionStatus({
       ...pollOptions,
       subscribeAbort,
-      read: (signal) => this.getTransactionStatus(hash, { signal, scope: "global", headers }),
+      client: this, hash, headers,
       classify: (payload) => classifyGlobalPipelineStatusEnvelope(
         payload, hash, "pipeline transaction status",
       ),
@@ -2468,6 +2469,7 @@ export class ToriiBrowserClient {
       expectedEndpoint: "node capabilities",
       maximumBodyBytes: NODE_CAPABILITIES_JSON_MAX_BYTES,
       responseObserver: (response) => {
+        requireNoRejectionCode((name) => response.headers?.get?.(name), "node capabilities");
         if (!isExactJsonMediaType(response.headers?.get?.("content-type"))) {
           rejectType("node capabilities response must use application/json");
         }

@@ -226,38 +226,12 @@ declaration says no fresh genesis is needed. It compares bytes: it computes no
 ABI hash and admits no contract, which `abi_hash_versions` and the admission
 tests do.
 
-Fixtures of another engine profile carry that profile's hash, never the ABI V1
-hash. Each such hash is declared in `declared_profile_abi_hashes` with its
-golden, its engine (which fixes where the hash sits in the program header: bytes
-17..49 for the baseline, 16..48 for C10) and every carrier. C10's own ABI V1
-surface (`iroha.ivm.c10.v1`, the host profile of the release addition
-`iroha.runtime.ivm_c10.v1`) is declared with
-`53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5`, its golden in
-`crates/ivm_abi/tests/runtime_upgrade_abi_fixture.rs`; its carriers are the five
-Kotodama emission captures (`fixtures/kotodama/*/native_v1.tsv`, whose tests
-select the C10 target) and the `predecoder` rows of the artifact map. Every row
-of an artifact map carries exactly one declared hash: the ABI V1 carrier names
-its `carrier_owners`, and a profile carrier names the rest. A profile hash never
-sits in the pinned history, and declaring one is not an activation: no root
-selects C10 until a governed change set activates the addition.
-
-Declared ABI cutover: surface `abi`, cutover `contract_redeployment`. ABI V1 is
-the interface profile, the frozen baseline engine
-([IVM baseline and C10 host profiles](runtime/ivm_baseline_and_c10_profiles.md)).
-Its descriptor binds the 49-byte program header with its vector length and
-required `max_cycles`, the baseline instruction encodings and fault layout, and
-the compact CS1 callable schema, declared permissions, authenticated native
-events, typed contract-call records, generation-bound aliases, and the asset
-UID, linked-FI and controller-bound escrow operations. The C10 48-byte header
-and encodings are refused under ABI V1. The baseline hash is
-`9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623`, matching the
-[ABI header contract](ivm_header.md), the shared golden, the inventory and the
-live baseline selection. It moved from
-`7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7` at series
-step 5 of the account-ID commitment cutover
-([`account_id_commitment.md`](account_id_commitment.md) sections 6.6 and 9.4),
-when `ACCOUNT_RECOVERY_PROPOSE` began taking its replacement controller as
-`r11=&NoritoBytes(AccountController)`.
+The first-release ABI V1 descriptor belongs to the
+[ordinary IVM host profile](runtime/ivm_host_profiles.md). Its golden hash is
+`53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5`.
+The guard compares bytes 16..48 of each fixed [header](ivm_header.md) across every
+artifact-map row, including the predecoder, and all compiler emission captures.
+Changing the ABI requires recompiling the source and signing the resulting manifest.
 
 The baseline operation-tagged `0xA0` bridge accepts `1=SubmitBallot` and
 `2=SubmitPrivacyZkX509CertificateV1`. Tag 2 consumes original signed attachment

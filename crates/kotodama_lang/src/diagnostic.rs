@@ -1055,7 +1055,7 @@ mod tests {
                 "seiyaku Shadow { const int limit = 1; view fn run(int limit) authorize(anyone) -> int { return limit; } }",
             ),
         ] {
-            let diagnostics = CompilerSession::c10()
+            let diagnostics = CompilerSession::default()
                 .check(CompileRequest {
                     source,
                     source_name: Some("phase-parity.ko"),

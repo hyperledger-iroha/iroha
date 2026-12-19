@@ -125,6 +125,7 @@ RULES = {
         ));
     }
     let mut accepted = BTreeSet::new();
+    let mut pending_production = false;
     for (id, attempt) in attempts.iter() {
         if attempt.attempt().id != *id {
             return Err(Invalid(format!(
@@ -134,6 +135,16 @@ RULES = {
         attempt
             .validate_restored_height_v1(height)
             .map_err(|error| Invalid(format!("anonymous Parliament attempt {id:?}: {error}")))?;
+        if attempt.purpose().is_production() {
+            if !crate::governance::parliament_anonymous::supports_production_effect(
+                attempt.proposal(),
+            ) {
+                return Err(Invalid(format!(
+                    "production Parliament attempt {id:?} has no G3 effect owner"
+                )));
+            }
+            pending_production |= !attempt.is_terminal();
+        }
         accepted.extend(
             attempt
                 .generations()
@@ -141,6 +152,14 @@ RULES = {
                 .flat_map(|generation| generation.elections())
                 .flat_map(|election| election.accepted().iter().copied()),
         );
+    }
+    // Restore the same obligation that admission and activation enforce. A terminal
+    // attempt keeps its receipt but no longer needs an unrestricted handler.
+    if pending_production {
+        crate::runtime::catalog::parliament_runtime_enactment::require_production_support(
+            cut.runtime_selection(),
+        )
+        .map_err(Invalid)?;
     }
     // The due index is exactly the one the attempts and boards give.
     // SPEC: §13.4 HC808 — restore refuses a due index its tables do not give.
@@ -345,6 +364,8 @@ map to both validation passes, with separate observations for external services.
 -- Rust: {WORLD}::fn validate_sccp_proposals(
 -- Rust: {WORLD}::fn restore_attempt_refusal(
 -- Rust: {WORLD}::fn validate_runtime_enactments(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous.rs::pub(crate) fn supports_production_effect(
+-- Rust: crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn require_production_support(
 -- Rust: {WORLD}::fn restore_digest_refusal(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_parameters(
 -- Rust: {WORLD}::pub(crate) fn election_credentials(
@@ -479,11 +500,16 @@ structure WorldChecks (A : Type) where
   receipts : List (Nat × Nat)
   accepted : A → List Nat
   terminal : A → Bool
+  production : A → Bool
+  supportedKind : A → Bool
+  /-- Selected G3 owner and unrestricted production handlers on this cut. -/
+  productionSupport : Bool
   /-- The retry validator observes the exact predecessor in the same immutable map. -/
   retry : List (Nat × A) → A → Bool
   /-- Observations of the same cut's live budgets, due index and proposal projection. -/
   capacity : List (Nat × A) → List (Nat × List Nat) → Bool
   sccpProposals : Nat → List (Nat × A) → Bool
+  /-- Native receipt joins and admission in canonical order at each original height. -/
   enactments : Nat → List (Nat × A) → List (Nat × Nat) → Bool
   chain : Nat
   purpose : A → Option BootstrapId
@@ -536,6 +562,8 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
+    (attempts.all fun pair => !w.production pair.2 ||
+      (w.supportedKind pair.2 && (w.terminal pair.2 || w.productionSupport))) &&
     decide (w.due.length ≤ 16) &&
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&

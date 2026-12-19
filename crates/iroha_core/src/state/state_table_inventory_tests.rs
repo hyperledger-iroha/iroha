@@ -10727,6 +10727,9 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     // owner (slice 4) decides each signerless ballot of a block against the board recomputed
     // from World, through the board's own block execution, and the queue's ballot partition
     // admits a ballot through the board's own admission checks before claiming its nullifier.
+    // Its verifier uses the envelope and payload digests for local scheduling and keeps
+    // proof results only for identical frames and contexts. Neither the pool nor its
+    // admission test fixture owns a State table or contributes a World commitment.
     // The codec refusal adapter borrows the original local cause through typed ballot errors.
     assert_eq!(
         node_uses,
@@ -10758,6 +10761,14 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
             (
                 "crates/iroha_core/src/queue/anonymous_ballots.rs",
                 "use iroha_parliament_ballot::{"
+            ),
+            (
+                "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",
+                "use iroha_parliament_ballot::{"
+            ),
+            (
+                "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",
+                "use iroha_parliament_ballot::{ballot::precheck_admission_v1, board::BoardsAtAdmissionV1};"
             ),
         ],
         "the node uses a ballot crate differently: {REVIEW}"

@@ -31,23 +31,32 @@ pub(in super::super) fn artifact_bytes_with_literals(
     frame: u32,
     literals: &[u64],
 ) -> Vec<u8> {
+    artifact_with_table(body, frame, literals, &[])
+}
+
+pub(in super::super) fn artifact_with_table(
+    body: &[u32],
+    frame: u32,
+    literals: &[u64],
+    pointers: &[Vec<u8>],
+) -> Vec<u8> {
     let original = private_dispatch::tests::contract(&[], 64, ivm::ivm_mode::ZK);
     let mut interface = original.contract_interface().clone();
     interface.callables[0].frame_bytes = frame;
     let mut bytes = original.metadata().encode();
     bytes.extend(interface.encode_section());
-    if !literals.is_empty() {
+    let count = literals.len() + pointers.len();
+    if count != 0 {
         use ivm_abi::metadata::{LITERAL_SECTION_MAGIC, LiteralKindV1, encode_literal_descriptor};
         // Descriptors are relative to LTLB, while trailing code alignment is
         // relative to the fixed program header and includes the CNTR prefix.
-        let data_offset = 16 + literals.len() * 8;
-        let data_bytes = literals.len() * 8;
+        let data_offset = 16 + count * 8;
+        let scalar_bytes = core::mem::size_of_val(literals);
+        let data_bytes = scalar_bytes + pointers.iter().map(Vec::len).sum::<usize>();
         let post_pad =
             (4 - (bytes.len() - original.header_len() + data_offset + data_bytes) % 4) % 4;
         bytes.extend(LITERAL_SECTION_MAGIC);
-        bytes.extend(
-            (u32::try_from(literals.len()).expect("bounded fixture literals")).to_le_bytes(),
-        );
+        bytes.extend((u32::try_from(count).expect("bounded fixture literals")).to_le_bytes());
         bytes.extend((u32::try_from(post_pad).expect("alignment padding")).to_le_bytes());
         bytes.extend((u32::try_from(data_bytes).expect("bounded fixture bytes")).to_le_bytes());
         for index in 0..literals.len() {
@@ -57,7 +66,19 @@ pub(in super::super) fn artifact_bytes_with_literals(
                     .to_le_bytes(),
             );
         }
+        let mut offset = data_offset + scalar_bytes;
+        for pointer in pointers {
+            bytes.extend(
+                encode_literal_descriptor(LiteralKindV1::PointerTlv, offset as u64)
+                    .unwrap()
+                    .to_le_bytes(),
+            );
+            offset += pointer.len();
+        }
         bytes.extend(literals.iter().flat_map(|value| value.to_le_bytes()));
+        for pointer in pointers {
+            bytes.extend(pointer);
+        }
         bytes.resize(bytes.len() + post_pad, 0);
     }
     bytes.extend(body.iter().flat_map(|word| word.to_le_bytes()));

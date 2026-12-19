@@ -24,20 +24,19 @@
 
 use super::*;
 use crate::execution_attempt::ExecutionAttemptError;
+use crate::governance::parliament_anonymous::supports_production_effect;
 use iroha_data_model::governance::types::ProposalKind;
 
 mod sccp;
 
 /// The same eligibility for the keeper, the segment snapshot and the live recheck.
 pub(super) fn due_ms(attempt: &Attempt) -> Option<u64> {
-    match attempt.proposal() {
-        ProposalKind::RuntimeUpgrade(_) | ProposalKind::SccpRouteGovernance(_) => {
-            attempt.purpose().admits(attempt.proposal()).ok()?;
-            attempt.purpose().require_production().ok()?;
-            attempt.enactment_due_ms()
-        }
-        _ => None,
+    if !supports_production_effect(attempt.proposal()) {
+        return None;
     }
+    attempt.purpose().admits(attempt.proposal()).ok()?;
+    attempt.purpose().require_production().ok()?;
+    attempt.enactment_due_ms()
 }
 
 pub(super) fn items(
@@ -612,6 +611,36 @@ mod tests {
     }
 
     #[test]
+    fn sccp_g3_effect_support_does_not_confer_production_authority() {
+        use crate::{
+            governance::parliament_anonymous::test_driver::{network, proposal},
+            smartcontracts::isi::sccp::test_support::sample_proposal,
+        };
+        use iroha_data_model::governance::types::SccpRouteGovernanceProposal;
+
+        let sccp = ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
+            proposal: Box::new(sample_proposal(network())),
+        });
+        assert!(supports_production_effect(&sccp));
+        assert_eq!(
+            due_ms(&Driver::for_proposal(sccp, RiskTierV1::Constitutional).state),
+            None
+        );
+        // A candidate deployment can still finish at certification. No G3 handler
+        // could free the same slot for a certified production deployment.
+        let deployment = proposal();
+        assert!(!supports_production_effect(&deployment));
+        let mut driver =
+            Driver::for_proposal(deployment, RiskTierV1::Standard).drive_to_policy_reflection();
+        assert_eq!(
+            driver.close_ballot(ParliamentBody::PolicyJury, (20, 5, 0)),
+            Ok(AnonymousBallotDecisionV1::Certified)
+        );
+        assert!(driver.state.is_terminal());
+        assert_eq!(due_ms(&driver.state), None);
+    }
+
+    #[test]
     fn candidate_certificate_never_lists_a_runtime_enactment() {
         use iroha_data_model::{
             governance::types::RuntimeUpgradeProposal,
@@ -627,6 +656,7 @@ mod tests {
             },
             proposed_ms: 1_000_000,
         });
+        assert!(supports_production_effect(&proposal));
         let mut driver =
             Driver::for_proposal(proposal, RiskTierV1::Standard).drive_to_policy_reflection();
         assert_eq!(

@@ -1,6 +1,7 @@
 """Typed Torii HTTP client: collection queries, typed errors, governance and transaction-submission helpers."""
 
 from . import anonymous_ballot as _anonymous_ballot
+from . import anonymous_ballot_wallet as _anonymous_ballot_wallet
 from . import client as _client
 from . import collection as _collection
 from . import errors as _errors
@@ -12,6 +13,7 @@ from . import transaction_submission as _transaction_submission
 
 _MODULES = (
     _anonymous_ballot,
+    _anonymous_ballot_wallet,
     _client,
     _list_query,
     _collection,

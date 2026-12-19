@@ -1661,26 +1661,29 @@ function awaitStatusWithGuards(value, statusOptions, startedAt) {
     // Observe the underlying promise before any synchronous abort path can
     // settle this guard. A late rejection must never become unhandled merely
     // because cancellation won the race.
-    Promise.resolve(value).then(
-      (result) => {
-        if (settled) {
-          discard?.(result);
-          return;
+    const receive = (result) => {
+      if (settled) {
+        discard?.(result);
+        return;
+      }
+      // Snapshot in the first reaction, before a transport can recycle the
+      // record. Keep validation errors distinct from transport failures.
+      if (deadline !== null && performance.now() >= deadline) expire();
+      else if (!snapshot) finish(resolve, result);
+      else {
+        try {
+          finish(resolve, { original: result, value: snapshot(result) });
+        } catch (error) {
+          finish(resolve, { original: result, error });
         }
-        // Snapshot in the first reaction, before a transport can recycle the
-        // record. Keep validation errors distinct from transport failures.
-        if (deadline !== null && performance.now() >= deadline) expire();
-        else if (!snapshot) finish(resolve, result);
-        else {
-          try {
-            finish(resolve, { original: result, value: snapshot(result) });
-          } catch (error) {
-            finish(resolve, { original: result, error });
-          }
-        }
-      },
-      (error) => finish(reject, error),
-    );
+      }
+    };
+    if (snapshot && typeof value?.then !== "function") {
+      // A synchronous submitter can recycle its record in the next microtask.
+      receive(value);
+      return;
+    }
+    Promise.resolve(value).then(receive, (error) => finish(reject, error));
     if (signal !== null) {
       try {
         // An already returned acknowledgement still counts if the submitter
@@ -1921,7 +1924,7 @@ class BrowserToriiPipelineClient {
         addAbortSignalListener(signal, onAbort);
         return () => removeAbortSignalListener(signal, onAbort);
       },
-      read: (signal) => this.getTransactionStatus(hashHex, { scope: "global", signal }),
+      client: this, hash: hashHex,
       classify: (payload) => classifyPipelineStatus(payload, hashHex, "transaction status response"),
       statusError: (kind, payload) => new BrowserTransactionRejectedError(kind, payload),
       timeoutError: (attempts, payload, attemptsExhausted) => {

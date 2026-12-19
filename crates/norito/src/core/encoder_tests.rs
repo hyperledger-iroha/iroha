@@ -1155,6 +1155,63 @@ fn immutable_field_scratch_backpatches_after_the_preorder_table_is_full() {
 }
 
 #[test]
+fn nested_prefixes_use_the_written_length_in_buffers_and_scratch() {
+    struct Inner<'a>(WireLayout, &'a [u8]);
+    impl SerializePayload for Inner<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            let _layout = WireLayoutGuard::enter(self.0);
+            write_len_prefixed(writer, &Bytes(self.1))
+        }
+    }
+    struct Outer<'a>(Inner<'a>);
+    impl SerializePayload for Outer<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            writer.write_all(&[0x42])?;
+            write_fixed_len_prefixed(writer, &self.0)
+        }
+    }
+
+    // The outer length includes any bytes added while widening the inner prefix.
+    for (len, varint) in [
+        (0, &[0][..]),
+        (1, &[1]),
+        (127, &[0x7f]),
+        (128, &[0x80, 1]),
+        (16_383, &[0xff, 0x7f]),
+        (16_384, &[0x80, 0x80, 1]),
+    ] {
+        let body: Vec<_> = (0..len).map(|i| i as u8).collect();
+        let fixed = (len as u64).to_le_bytes();
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let prefix = if layout == WireLayout::Fixed {
+                &fixed[..]
+            } else {
+                varint
+            };
+            let outer = ((prefix.len() + len) as u64).to_le_bytes();
+            let expected = [&[0x42][..], &outer, prefix, &body].concat();
+            let value = Outer(Inner(layout, &body));
+            let mut out = Vec::new();
+            serialize_to_buffer(&value, &mut out).unwrap();
+            assert_eq!(out, expected);
+
+            let n = expected.len();
+            let mut scratch = vec![0xa5; n + 1];
+            // For a wide varint, the body fits but the final prefix does not.
+            assert_eq!(
+                Encoder::try_scratch(&value, &mut scratch[..n - 1]).unwrap(),
+                None
+            );
+            assert_eq!(scratch[n - 1], 0xa5);
+            let result = Encoder::try_scratch(&value, &mut scratch[..n]).unwrap();
+            assert_eq!(result, Some((n, layout != WireLayout::Fixed)));
+            assert_eq!(&scratch[..n], expected);
+            assert_eq!(scratch[n], 0xa5);
+        }
+    }
+}
+
+#[test]
 fn scratch_matches_bare_compact_at_prefix_boundaries_and_restores_the_layout() {
     use crate::codec::{encode_adaptive, encode_adaptive_into_scratch};
     let _layout = WireLayoutGuard::enter(WireLayout::Dense);

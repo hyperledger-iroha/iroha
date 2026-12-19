@@ -796,7 +796,6 @@ pub struct PipelinePreflightPipeline {
     pub signature_batch_max_bls: u64,
     pub overlay_max_instructions: u64,
     pub ivm_max_cycles_upper_bound: u64,
-    pub ivm_admission_cycle_limit: u64,
     pub ivm_max_decoded_instructions: u64,
 }
 ( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
@@ -6745,7 +6744,6 @@ pub fn build_pipeline_preflight_response(
             signature_batch_max_bls: usize_to_u64(pipeline.signature_batch_max_bls),
             overlay_max_instructions: usize_to_u64(pipeline.overlay_max_instructions),
             ivm_max_cycles_upper_bound: pipeline.ivm_max_cycles_upper_bound.get(),
-            ivm_admission_cycle_limit: state.ivm_admission_cycle_limit().get(),
             ivm_max_decoded_instructions: pipeline.ivm_max_decoded_instructions,
         },
         queue: PipelinePreflightQueue {
@@ -21683,7 +21681,7 @@ seiyaku PublicCallPayloadNormalizeTest { permission CanEnactGovernance;
                 .to_string();
         let settlement_asset =
             test_asset_definition_literal_from_hex("550e8400e29b41d4a7164466554400aa");
-        let parsed = ivm::ProgramMetadata::parse_for_profile(&code, ivm::IvmProfileId::declared(&code).unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1))).expect("compiled contract metadata");
+        let parsed = ivm::ProgramMetadata::parse(&code).expect("compiled contract metadata");
         let interface = parsed
             .contract_interface
             .expect("compiled contract interface");
@@ -45674,24 +45672,6 @@ pub mod validation_fee_torii_ingress_tests {
         ContractAddress::derive(state.network_id_ref(), user, 1, DataSpaceId::UNIVERSAL)
             .expect("derive original network pool address")
     }
-    /// Unit return in the frozen baseline encoding: genesis admits these ABI V1 fixture
-    /// contracts on the baseline engine.
-    fn unit_return_code() -> Vec<u8> {
-        use ivm_abi::baseline::{
-            encoding::wide,
-            instruction::wide::{arithmetic, control, memory},
-        };
-        [
-            wide::encode_store(memory::STORE64, 12, 0, 0),
-            wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
-            wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
-            // The baseline protected return is the register form of `JALR`.
-            wide::encode_rr(control::JALR, 0, 1, 0),
-        ]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect()
-    }
     fn reward_and_reference_accounts() -> Vec<AccountId> {
         [7, 10, 11, 12, 13, 14]
             .into_iter()
@@ -45708,13 +45688,11 @@ pub mod validation_fee_torii_ingress_tests {
         Vec<u8>,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     ) {
-        // Genesis admits ABI V1 contracts on the frozen baseline engine, whose header declares a
-        // positive cycle limit.
         let metadata = ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            max_cycles: 10_000,
+            max_cycles: 0,
             abi_version: 1,
         };
         let entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
@@ -45780,9 +45758,9 @@ pub mod validation_fee_torii_ingress_tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+        let mut artifact = metadata.encode();
         artifact.extend_from_slice(&interface.encode_section());
-        artifact.extend_from_slice(&unit_return_code());
+        artifact.extend_from_slice(&crate::test_utils::unit_return_code());
         let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
             .expect("valid payout contract artifact");
         (artifact, verified.manifest)
@@ -45791,13 +45769,11 @@ pub mod validation_fee_torii_ingress_tests {
         Vec<u8>,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     ) {
-        // Genesis admits ABI V1 contracts on the frozen baseline engine, whose header declares a
-        // positive cycle limit.
         let metadata = ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            max_cycles: 10_000,
+            max_cycles: 0,
             abi_version: 1,
         };
         let entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
@@ -45851,9 +45827,9 @@ pub mod validation_fee_torii_ingress_tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+        let mut artifact = metadata.encode();
         artifact.extend_from_slice(&interface.encode_section());
-        artifact.extend_from_slice(&unit_return_code());
+        artifact.extend_from_slice(&crate::test_utils::unit_return_code());
         let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
             .expect("valid pool contract artifact");
         (artifact, verified.manifest)
@@ -61082,17 +61058,10 @@ instructions: Vec<InstructionBox>,
         tx_instructions,
     }))
 }
-/// One `SCALL` and `HALT` for a trigger registered through the interface: the frozen baseline
-/// header and encoding, declaring the root's admission cycle limit (the anchor's program).
-fn ivm_syscall_program(syscall: u32, max_cycles: NonZeroU64) -> IvmBytecode {
-    use ivm_abi::baseline::{encoding::wide, instruction::wide::system};
-    let opcode = u8::try_from(syscall).expect("syscall opcode fits in u8");
-    let mut blob = ivm::ProgramMetadata {
-        max_cycles: max_cycles.get(),
-        ..ivm::ProgramMetadata::default()
-    }
-    .encode_for_profile(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1), 0);
-    blob.extend_from_slice(&wide::encode_sys(system::SCALL, opcode).to_le_bytes());
+fn ivm_syscall_program(syscall: u32) -> IvmBytecode {
+    use ivm_abi::encoding::wide;
+    let mut blob = ivm::ProgramMetadata::default().encode();
+    blob.extend_from_slice(&wide::encode_scall(syscall).to_le_bytes());
     blob.extend_from_slice(&wide::encode_halt().to_le_bytes());
     IvmBytecode::from_compiled(blob)
 }
@@ -61101,7 +61070,6 @@ fn build_billing_trigger(
     authority: AccountId,
     subscription_id: NftId,
     charge_at_ms: u64,
-    max_cycles: NonZeroU64,
 ) -> Trigger {
     use iroha_data_model::events::time::{ExecutionTime, Schedule, TimeEventFilter};
     let schedule = Schedule {
@@ -61118,7 +61086,6 @@ fn build_billing_trigger(
     let action = Action::new(
         Executable::Ivm(ivm_syscall_program(
             ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL,
-            max_cycles,
         )),
         Repeats::Exactly(1),
         authority,
@@ -61131,13 +61098,11 @@ fn build_billing_trigger(
 fn build_usage_trigger(
     trigger_id: TriggerId,
     authority: AccountId,
-    max_cycles: NonZeroU64,
 ) -> Trigger {
     use iroha_data_model::events::execute_trigger::ExecuteTriggerEventFilter;
     let action = Action::new(
         Executable::Ivm(ivm_syscall_program(
             ivm::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-            max_cycles,
         )),
         Repeats::Indefinitely,
         authority.clone(),
@@ -61283,7 +61248,6 @@ pub async fn handle_post_v1_subscription_create(
             authority.clone(),
             subscription_id.clone(),
             charge_at_ms,
-            state.ivm_admission_cycle_limit(),
         ),
     )));
     if let Some(ref usage_trigger_id) = usage_trigger_id {
@@ -61291,7 +61255,6 @@ pub async fn handle_post_v1_subscription_create(
             build_usage_trigger(
                 usage_trigger_id.clone(),
                 authority.clone(),
-                state.ivm_admission_cycle_limit(),
             ),
         )));
     }
@@ -61500,7 +61463,6 @@ pub async fn handle_post_v1_subscription_resume(
             authority.clone(),
             subscription_id.clone(),
             next_charge_ms,
-            state.ivm_admission_cycle_limit(),
         ),
     )));
     subscription_action_draft_response(
@@ -61728,7 +61690,6 @@ pub async fn handle_post_v1_subscription_charge_now(
             authority.clone(),
             subscription_id.clone(),
             charge_at_ms,
-            state.ivm_admission_cycle_limit(),
         ),
     )));
     subscription_action_draft_response(

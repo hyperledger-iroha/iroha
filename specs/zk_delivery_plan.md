@@ -947,9 +947,9 @@ Acceptance: Four-peer effects, restart/current-genesis replay, inclusion/absence
 
 ### M.1 Complete IVM semantic and proof coverage inventory
 
-Deliverable: Inventory all 90 currently listed opcodes, every current and added abi_syscall_list entry, ABI_V1_SYSCALL_METADATA/syscall_name, VmTrapKind and NumericFault against whole-invocation relation obligations.
+Deliverable: Inventory all 58 opcodes admitted by the single IVM instruction predicate (wide::is_valid_opcode), every current and added abi_syscall_list entry, ABI_V1_SYSCALL_METADATA/syscall_name, VmTrapKind and NumericFault against whole-invocation relation obligations.
 
-Acceptance: Default syscall exclusions are empty. Include typed values, initialization, ordering/pointers, calls/copyback, fault/gas/padding, vector/parallel/precompile/continuation/recursion and private masking. Distinguish prepare rejection, interpreter/syscall traps and host invariants; unknown/unmapped semantics keep completion open.
+Acceptance: Default syscall exclusions are empty. Include typed values, initialization, ordering/pointers, calls/copyback, fault/gas/padding, precompile/continuation/recursion and private masking. Distinguish prepare rejection, interpreter/syscall traps and host invariants; unknown/unmapped semantics keep completion open.
 
 ### M.2 Complete native IVM proved-invocation ISI
 
@@ -961,7 +961,7 @@ Acceptance: Recheck reads against current State before effects. VRF_EPOCH_SEED p
 
 Deliverable: Preserve r6's seeded minimums and measure scalar/memory/calls/crypto/storage/AXT representation before optimizing it.
 
-Acceptance: One million programs EACH for scalar/control, memory, calls, faults and whole invocation; at least 1,000 actual proofs per class;10,000 host comparisons per syscall plus an actual proof of each;100,000 random/edge precompile inputs and one million vector/parallel programs. Zero divergences, field/constraint mutations, hardware parity and operation-v1 four-peer invocation/restart; do not delete semantics to fit budgets.
+Acceptance: One million programs EACH for scalar/control, memory, calls, faults and whole invocation; at least 1,000 actual proofs per class;10,000 host comparisons per syscall plus an actual proof of each;100,000 random/edge precompile inputs and one million program comparisons across scalar and accelerated hosts. Zero divergences, field/constraint mutations, hardware parity and operation-v1 four-peer invocation/restart; do not delete semantics to fit budgets.
 
 ### R.0 RAM-LFE roles leakage classes and policy
 

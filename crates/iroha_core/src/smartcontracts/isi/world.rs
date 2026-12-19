@@ -279,7 +279,7 @@ pub mod isi {
             TimedOvnLifecycleStateV1, TimedOvnSessionPublicV1, timed_ovn_parameter_hash_v1,
         },
         smartcontracts::{
-            code::fetch_bound_contract_record,
+            code::{fetch_bound_contract_record, registered_manifest::RegisteredManifest},
             isi::triggers::{
                 isi::register_trigger_internal,
                 set::{ExecutableRef, SetReadOnly as _},
@@ -936,6 +936,10 @@ pub mod isi {
         if !has_triggers {
             return Ok(());
         }
+        ensure_new_c10_registration(
+            state_transaction,
+            iroha_data_model::ivm_c10::RegisterTriggerC10V1::WIRE_ID,
+        )?;
         let code_hash = manifest.code_hash.ok_or_else(|| {
             InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
                 "contract manifest missing code_hash for trigger registration".into(),
@@ -2621,33 +2625,39 @@ pub mod isi {
             Err(error) => invalid_smart_contract_parameter(error.to_string()),
         }
     }
-    fn verify_registered_contract_artifact_for_manifest(
-        world: &WorldTransaction<'_, '_>,
-        execution_budget: &iroha_allocation::AllocationBudget,
+    // A manifest can be registered or activated in a later block than its bytes.
+    // Recheck the current trace ceiling against the authenticated header in both cases.
+    fn verify_registered_contract_artifact_for_manifest<'a>(
+        tx: &'a StateTransaction<'_, '_>,
         artifact_id: &ContractArtifactId,
-        manifest: &ContractManifest,
-    ) -> Result<Vec<u8>, InstructionExecutionError> {
-        let code_bytes = world
-            .contract_code
-            .get(artifact_id)
-            .cloned()
-            .ok_or_else(|| {
-                InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                    "contract bytecode for manifest.code_hash not found".into(),
-                ))
-            })?;
-        let verified = crate::smartcontracts::ivm::verify_contract_in_world(
-            world,
-            &code_bytes,
-            execution_budget,
+        manifest: &RegisteredManifest<'_>,
+    ) -> Result<&'a [u8], InstructionExecutionError> {
+        let code_bytes = tx.world.contract_code.get(artifact_id).ok_or_else(|| {
+            invalid_smart_contract_parameter("contract bytecode for manifest.code_hash not found")
+        })?;
+        let profile = match manifest {
+            RegisteredManifest::Baseline(_) => {
+                crate::smartcontracts::ivm::artifact_profile(&tx.world, code_bytes)
+            }
+            RegisteredManifest::C10(_) => ivm::IvmProfileId::C10_ABI_V1,
+        };
+        let verified = ivm::verify_contract_artifact_with_memory_budget_for_profile(
+            code_bytes,
+            &tx.execution_budget(),
+            profile,
         )
-        .map_err(|error| artifact_admission_instruction_error(world, error))?;
+        .map_err(|error| artifact_admission_instruction_error(&tx.world, error))?;
+        crate::smartcontracts::ivm::validate_zk_trace_bound(
+            &verified.metadata,
+            tx.pipeline.ivm_max_cycles_upper_bound,
+        )
+        .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?;
         if verified.code_hash != artifact_id.code_hash {
             return Err(InstructionExecutionError::InvariantViolation(
                 "stored contract bytecode hash does not match manifest.code_hash".into(),
             ));
         }
-        if !manifest.same_signed_content(&verified.manifest) {
+        if !manifest.agrees_with(verified.profile, verified.manifest) {
             return Err(InstructionExecutionError::InvalidParameter(
                 InvalidParameterError::SmartContract(
                     "manifest payload does not match embedded contract artifact".into(),
@@ -5573,8 +5583,7 @@ pub mod isi {
             &state_transaction.execution_budget(),
         )
         .map_err(|error| artifact_admission_instruction_error(&state_transaction.world, error))?;
-        crate::smartcontracts::ivm::validate_cycle_ceiling_for(
-            verified.profile.engine(),
+        crate::smartcontracts::ivm::validate_zk_trace_bound(
             &verified.metadata,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
         )
@@ -5593,8 +5602,25 @@ pub mod isi {
                 ),
             ));
         }
-        if verified.profile == ivm::IvmProfileId::C10_ABI_V1 {
-            ensure_new_c10_registration(state_transaction)?;
+        // Only a first registration chooses a signing family. Closing the service leaves
+        // retained manifests and their exact profile bindings intact.
+        let captured = RegisteredManifest::captured_c10(&state_transaction.world, &key)
+            .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?;
+        if captured
+            || (verified.profile == ivm::IvmProfileId::C10_ABI_V1
+                && state_transaction
+                    .world
+                    .contract_manifests
+                    .get(&key)
+                    .is_none()
+                && crate::runtime::catalog::ivm_c10::selected(
+                    state_transaction.world.runtime_selection(),
+                ))
+        {
+            ensure_new_c10_registration(
+                state_transaction,
+                iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1::WIRE_ID,
+            )?;
             state_transaction.mark_c10_execution();
             let host =
                 crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_id(verified.profile)
@@ -5602,31 +5628,17 @@ pub mod isi {
             let mut manifest =
                 iroha_data_model::ivm_c10::ContractManifestC10V1::try_from(verified.manifest)
                     .map_err(invalid_smart_contract_parameter)?;
-            if state_transaction
-                .world
-                .contract_manifests
-                .get(&key)
-                .is_some()
-            {
-                return Err(invalid_smart_contract_parameter(
-                    "C10 artifact already has a baseline registration",
-                ));
-            }
             let existing = state_transaction.world.c10_contract_manifests.get(&key);
-            let binding = state_transaction.world.c10_contract_profiles.get(&key);
             if let Some(existing) = existing {
-                if binding != Some(&host) || !manifest.same_signed_content(existing) {
+                if verified.profile != ivm::IvmProfileId::C10_ABI_V1
+                    || !manifest.same_signed_content(existing)
+                {
                     return Err(invalid_smart_contract_parameter(
                         "governance C10 manifest or captured profile differs from the verified artifact",
                     ));
                 }
                 ensure_c10_manifest_signature(existing, state_transaction)?;
                 return Ok(false);
-            }
-            if binding.is_some() {
-                return Err(invalid_smart_contract_parameter(
-                    "orphan C10 profile binding",
-                ));
             }
             manifest.provenance = provenance.cloned();
             ensure_c10_manifest_signature(&manifest, state_transaction)?;
@@ -5884,50 +5896,22 @@ pub mod isi {
         state_transaction: &mut StateTransaction<'_, '_>,
         address: &iroha_data_model::smart_contract::ContractAddress,
         code_hash: iroha_crypto::Hash,
-    ) -> Result<
-        (
-            crate::smartcontracts::code::registered_manifest::RegisteredManifest<'static>,
-            Vec<u8>,
-        ),
-        Error,
-    > {
-        use crate::smartcontracts::code::registered_manifest::RegisteredManifest;
+    ) -> Result<(RegisteredManifest<'static>, Vec<u8>), Error> {
         let key = ContractArtifactId::for_address(address, code_hash)
             .map_err(|e| invalid_smart_contract_parameter(e.to_string()))?;
         let manifest = RegisteredManifest::get(&state_transaction.world, &key)
             .ok_or_else(|| invalid_smart_contract_parameter("manifest for code_hash not found"))?
             .into_owned();
-        let bytes = match &manifest {
-            RegisteredManifest::Baseline(m) => verify_registered_contract_artifact_for_manifest(
-                &state_transaction.world,
-                &state_transaction.execution_budget(),
-                &key,
-                m,
-            )?,
-            RegisteredManifest::C10(_) => {
-                ensure_new_c10_registration(state_transaction)?;
-                state_transaction.mark_c10_execution();
-                let bytes = state_transaction
-                    .world
-                    .contract_code
-                    .get(&key)
-                    .ok_or_else(|| invalid_smart_contract_parameter("C10 bytecode not found"))?;
-                let verified = ivm::verify_contract_artifact_with_memory_budget_for_profile(
-                    bytes,
-                    &state_transaction.execution_budget(),
-                    ivm::IvmProfileId::C10_ABI_V1,
-                )
-                .map_err(|e| artifact_admission_instruction_error(&state_transaction.world, e))?;
-                if verified.code_hash != code_hash
-                    || !manifest.agrees_with(verified.profile, verified.manifest)
-                {
-                    return Err(invalid_smart_contract_parameter(
-                        "C10 activation disagrees with its immutable registration",
-                    ));
-                }
-                bytes.clone()
-            }
-        };
+        if matches!(&manifest, RegisteredManifest::C10(_)) {
+            ensure_new_c10_registration(
+                state_transaction,
+                iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1::WIRE_ID,
+            )?;
+            state_transaction.mark_c10_execution();
+        }
+        let bytes =
+            verify_registered_contract_artifact_for_manifest(state_transaction, &key, &manifest)?
+                .to_vec();
         Ok((manifest, bytes))
     }
 
@@ -5937,9 +5921,8 @@ pub mod isi {
         address: &iroha_data_model::smart_contract::ContractAddress,
         subject: &AccountId,
         bytes: &[u8],
-        manifest: &crate::smartcontracts::code::registered_manifest::RegisteredManifest<'_>,
+        manifest: &RegisteredManifest<'_>,
     ) -> Result<(), Error> {
-        use crate::smartcontracts::code::registered_manifest::RegisteredManifest;
         match manifest {
             RegisteredManifest::Baseline(m) => {
                 register_manifest_triggers(authority, tx, address, subject, bytes, m)
@@ -5955,7 +5938,6 @@ pub mod isi {
         address: &iroha_data_model::smart_contract::ContractAddress,
         code_hash: iroha_crypto::Hash,
     ) -> Result<(), Error> {
-        use crate::smartcontracts::code::registered_manifest::RegisteredManifest;
         let key = ContractArtifactId::for_address(address, code_hash)
             .map_err(|e| invalid_smart_contract_parameter(e.to_string()))?;
         let Some(manifest) = RegisteredManifest::get(&tx.world, &key) else {
@@ -7974,11 +7956,9 @@ pub mod isi {
         code: Vec<u8>,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
+        // Both manifest types use the same bytecode. A successful upload leaves the
+        // result format to the instruction that registers the signed manifest.
         let profile = crate::smartcontracts::ivm::artifact_profile(&state_transaction.world, &code);
-        if profile == ivm::IvmProfileId::C10_ABI_V1 {
-            ensure_new_c10_registration(state_transaction)?;
-            state_transaction.mark_c10_execution();
-        }
         let code_len = u64::try_from(code.len()).map_err(|_| {
             invalid_smart_contract_parameter("contract artifact length exceeds u64 representation")
         })?;
@@ -8003,14 +7983,17 @@ pub mod isi {
         )
         .map_err(|error| {
             if profile == ivm::IvmProfileId::C10_ABI_V1
+                && crate::runtime::catalog::ivm_c10::selected(
+                    state_transaction.world.runtime_selection(),
+                )
                 && let Some(original) = error.c10_header_error()
             {
+                state_transaction.mark_c10_execution();
                 state_transaction.record_c10_admission_error(&original);
             }
             artifact_admission_instruction_error(&state_transaction.world, error)
         })?;
-        crate::smartcontracts::ivm::validate_cycle_ceiling_for(
-            verified.profile.engine(),
+        crate::smartcontracts::ivm::validate_zk_trace_bound(
             &verified.metadata,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
         )
@@ -14367,16 +14350,58 @@ pub mod isi {
         }
     }
 
-    fn ensure_new_c10_registration(tx: &StateTransaction<'_, '_>) -> Result<(), Error> {
-        crate::smartcontracts::ivm::host_profile::ensure_at_height(
-            &tx.world,
-            ivm::IvmProfileId::C10_ABI_V1,
-            tx.block_height(),
-        )
-        .map_err(|e| match e {
-            iroha_data_model::executor::ValidationFail::InstructionFailed(reason) => reason,
-            other => invalid_smart_contract_parameter(other.to_string()),
-        })
+    /// The ordinary ABI is always available. Registration belongs to the selected service.
+    fn c10_registration_binding<'a>(
+        selection: &'a iroha_data_model::runtime::definition::RootSelectionV1,
+        wire_id: &str,
+    ) -> Result<&'a iroha_data_model::runtime::definition::BindingV1, Error> {
+        use crate::runtime::catalog::{additions::IVM_C10, ivm_c10};
+        use iroha_data_model::runtime::lifecycle::RuntimeRejectionV1;
+
+        let inactive = || RuntimeRejectionV1::DefinitionInactive {
+            wire_id: wire_id.to_owned(),
+        };
+        if !ivm_c10::selected(selection) {
+            return Err(inactive().into());
+        }
+        let index = selection
+            .bindings
+            .binary_search_by(|binding| binding.wire_id.as_str().cmp(wire_id))
+            .map_err(|_| inactive())?;
+        let binding = &selection.bindings[index];
+        if !crate::runtime::release_catalog().is_ok_and(|catalog| {
+            catalog.native_module(&binding.implementation) == Some(IVM_C10.module)
+        }) {
+            return Err(RuntimeRejectionV1::ExpectationMismatch {
+                wire_id: Some(wire_id.to_owned()),
+            }
+            .into());
+        }
+        Ok(binding)
+    }
+
+    /// New work, including manifest callbacks and directly registered triggers, must satisfy
+    /// the registration interface and implementation restrictions at this height.
+    pub(crate) fn ensure_new_c10_registration(
+        tx: &StateTransaction<'_, '_>,
+        wire_id: &str,
+    ) -> Result<(), Error> {
+        use iroha_data_model::runtime::lifecycle::RuntimeRejectionV1;
+
+        let selection = tx.world.runtime_selection();
+        let binding = c10_registration_binding(selection, wire_id)?;
+        for definition in [binding.interface, binding.implementation] {
+            if let Some(restriction) =
+                crate::runtime::blocking_restriction(selection, &definition, tx.block_height())
+            {
+                return Err(RuntimeRejectionV1::DefinitionRestricted {
+                    definition,
+                    restriction,
+                }
+                .into());
+            }
+        }
+        Ok(())
     }
     impl Execute for iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1 {
         fn execute(
@@ -14385,9 +14410,10 @@ pub mod isi {
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
             use crate::smartcontracts::ivm::profile::ResolvedIvmProfile;
-            use iroha_data_model::ivm_c10::ContractManifestC10V1;
             let profile = ivm::IvmProfileId::C10_ABI_V1;
-            ensure_new_c10_registration(state_transaction)?;
+            // Instruction dispatch already resolved this exact binding, including any
+            // authority of a captured completion.
+            c10_registration_binding(state_transaction.world.runtime_selection(), Self::WIRE_ID)?;
             state_transaction.mark_c10_execution();
             ensure_contract_artifact_creation_authority(authority, state_transaction)?;
             let key = self.artifact_id;
@@ -14399,34 +14425,13 @@ pub mod isi {
                     "C10 manifest must bind its exact artifact and C10 ABI",
                 ));
             }
-            let budget = state_transaction.execution_budget();
             let provenance = ensure_c10_manifest_signature(&manifest, state_transaction)?;
             ensure_manifest_signer_authority(state_transaction, authority, provenance)?;
-            let bytes = state_transaction
-                .world
-                .contract_code
-                .get(&key)
-                .ok_or_else(|| {
-                    invalid_smart_contract_parameter("C10 contract bytecode not found")
-                })?;
-            let verified = ivm::verify_contract_artifact_with_memory_budget_for_profile(
-                bytes, &budget, profile,
-            )
-            .map_err(|error| {
-                artifact_admission_instruction_error(&state_transaction.world, error)
-            })?;
-            if verified.code_hash != key.code_hash || verified.profile != profile {
-                return Err(invalid_smart_contract_parameter(
-                    "stored C10 bytecode differs from the manifest binding",
-                ));
-            }
-            let expected = ContractManifestC10V1::try_from(verified.manifest)
-                .map_err(invalid_smart_contract_parameter)?;
-            if !expected.same_signed_content(&manifest) {
-                return Err(invalid_smart_contract_parameter(
-                    "C10 manifest differs from the authenticated compiler interface",
-                ));
-            }
+            verify_registered_contract_artifact_for_manifest(
+                state_transaction,
+                &key,
+                &RegisteredManifest::C10(std::borrow::Cow::Borrowed(&manifest)),
+            )?;
             if state_transaction
                 .world
                 .contract_manifests
@@ -14493,16 +14498,19 @@ pub mod isi {
                     InvalidParameterError::SmartContract("manifest.abi_hash missing".into()),
                 ));
             }
-            if manifest.abi_hash
-                == Some(iroha_crypto::Hash::prehashed(
-                    ivm::IvmProfileId::C10_ABI_V1.abi_hash(),
-                ))
-                && crate::runtime::catalog::ivm_c10::selected(
-                    state_transaction.world.runtime_selection(),
-                )
+            if state_transaction
+                .world
+                .c10_contract_manifests
+                .get(&key)
+                .is_some()
+                || state_transaction
+                    .world
+                    .c10_contract_profiles
+                    .get(&key)
+                    .is_some()
             {
                 return Err(invalid_smart_contract_parameter(
-                    "C10 artifacts require the C10 manifest registration interface",
+                    "artifact already has a governed manifest binding",
                 ));
             }
             let provenance = ensure_manifest_signature(
@@ -14511,11 +14519,10 @@ pub mod isi {
                 &state_transaction.execution_budget(),
             )?;
             ensure_manifest_signer_authority(state_transaction, authority, provenance)?;
-            let _code_bytes = verify_registered_contract_artifact_for_manifest(
-                &state_transaction.world,
-                &state_transaction.execution_budget(),
+            verify_registered_contract_artifact_for_manifest(
+                state_transaction,
                 &key,
-                &manifest,
+                &RegisteredManifest::Baseline(std::borrow::Cow::Borrowed(&manifest)),
             )?;
             if let Some(existing) = state_transaction.world.contract_manifests.get(&key) {
                 // Identical artifact content is shareable across independently signed deployments.
@@ -22523,22 +22530,19 @@ AccountEvent::PermissionRemoved(change))
                     DataSpaceId::UNIVERSAL,
                 )
                 .expect("derive governed contract address");
-                let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed contract subject");
-                seed.world.contract_subject_bindings.insert(
-                    contract_address.clone(),
-                    crate::smartcontracts::code::ContractSubjectBinding::new_parliament(
-                        &contract_address,
-                        ALICE_ID.clone(),
-                        [0x81; 32],
-                        [0x82; 32],
-                    ),
+                let binding = crate::smartcontracts::code::ContractSubjectBinding::new_parliament(
+                    &contract_address,
+                    ALICE_ID.clone(),
+                    [0x81; 32],
+                    [0x82; 32],
                 );
-                seed.world
-                    .contract_subject_addresses
-                    .insert(contract_subject, contract_address.clone());
+                super::ensure_contract_subject_binding(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                    Some(binding),
+                )
+                .expect("seed Parliament-owned contract subject");
                 let fixture = seed_due_parliament_certificate(
                     &mut seed,
                     ProposalKind::ContractLifecycleGovernance(
@@ -22693,20 +22697,17 @@ AccountEvent::PermissionRemoved(change))
                     DataSpaceId::UNIVERSAL,
                 )
                 .expect("derive governed contract address");
-                let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed contract subject");
-                seed.world.contract_subject_bindings.insert(
-                    contract_address.clone(),
-                    crate::smartcontracts::code::ContractSubjectBinding::new_direct(
-                        &contract_address,
-                        ALICE_ID.clone(),
-                    ),
+                let binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
+                    &contract_address,
+                    ALICE_ID.clone(),
                 );
-                seed.world
-                    .contract_subject_addresses
-                    .insert(contract_subject, contract_address.clone());
+                super::ensure_contract_subject_binding(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                    Some(binding),
+                )
+                .expect("seed account-owned contract subject");
                 scode::SetContractParliamentDelegation {
                     contract_address: contract_address.clone(),
                     expected_revision: 1,
@@ -22806,22 +22807,18 @@ AccountEvent::PermissionRemoved(change))
                 let contract_address =
                     ContractAddress::derive(seed.network_id(), &BOB_ID, 85, DataSpaceId::UNIVERSAL)
                         .expect("derive delegated contract address");
-                let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed delegated contract subject");
-                let mut binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
+                let binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
                     &contract_address,
                     BOB_ID.clone(),
-                );
-                binding.lifecycle.active_code_hash = Some(active_code_hash);
-                binding.lifecycle.retained_code_hash = Some(active_code_hash);
-                seed.world
-                    .contract_subject_bindings
-                    .insert(contract_address.clone(), binding);
-                seed.world
-                    .contract_subject_addresses
-                    .insert(contract_subject, contract_address.clone());
+                )
+                .with_active_code_hash(active_code_hash);
+                super::ensure_contract_subject_binding(
+                    &BOB_ID,
+                    &mut seed,
+                    &contract_address,
+                    Some(binding),
+                )
+                .expect("seed delegated contract subject");
                 seed.world
                     .contract_instances
                     .insert(contract_address.clone(), active_code_hash);
@@ -22958,22 +22955,18 @@ AccountEvent::PermissionRemoved(change))
                     DataSpaceId::UNIVERSAL,
                 )
                 .expect("derive contained contract address");
-                let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed contained contract subject");
-                let mut binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
+                let binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
                     &contract_address,
                     ALICE_ID.clone(),
-                );
-                binding.lifecycle.active_code_hash = Some(active_code_hash);
-                binding.lifecycle.retained_code_hash = Some(active_code_hash);
-                seed.world
-                    .contract_subject_bindings
-                    .insert(contract_address.clone(), binding);
-                seed.world
-                    .contract_subject_addresses
-                    .insert(contract_subject, contract_address.clone());
+                )
+                .with_active_code_hash(active_code_hash);
+                super::ensure_contract_subject_binding(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                    Some(binding),
+                )
+                .expect("seed contained contract subject");
                 seed.world
                     .contract_instances
                     .insert(contract_address.clone(), active_code_hash);
@@ -24307,6 +24300,7 @@ AccountEvent::PermissionRemoved(change))
         include!("world_parliament_sortition_retry_tests.rs");
         include!("world_parliament_attempt_cadence_tests.rs");
         include!("world_sccp_governance_tests.rs");
+        include!("world_c10_registration_tests.rs");
         include!("world_permission_association_tests.rs");
         include!("world_consensus_key_writes.rs");
         world_test!(set_parameter_rejects_malformed_governed_gas_rates_but_accepts_zero_rate {
@@ -26929,7 +26923,7 @@ AccountEvent::PermissionRemoved(change))
 
             // Keep retired fixture versions from changing the whole-State census.
             let _retirement_pin = crossbeam_epoch::pin();
-            let (code, manifest) = contract_artifact_with_max_cycles(1000);
+            let (code, manifest) = minimal_contract_artifact();
             let key = ContractArtifactId::new(DataSpaceId::UNIVERSAL, manifest.code_hash.unwrap());
             let mut world = World::default();
             world.contract_code.insert(key, code.clone());
@@ -26947,10 +26941,9 @@ AccountEvent::PermissionRemoved(change))
                 .try_reserve_bytes(budget.limit_bytes() - original)
                 .unwrap();
             let error = super::verify_registered_contract_artifact_for_manifest(
-                &transaction.world,
-                &budget,
+                &transaction,
                 &key,
-                &manifest,
+                &super::RegisteredManifest::Baseline(std::borrow::Cow::Borrowed(&manifest)),
             )
             .unwrap_err();
             assert!(matches!(
@@ -26995,10 +26988,9 @@ AccountEvent::PermissionRemoved(change))
             let retry_baseline = budget.reserved_bytes();
             assert_eq!(
                 super::verify_registered_contract_artifact_for_manifest(
-                    &retry.world,
-                    &budget,
+                    &retry,
                     &key,
-                    &manifest,
+                    &super::RegisteredManifest::Baseline(std::borrow::Cow::Borrowed(&manifest)),
                 )
                 .unwrap(),
                 code
@@ -27007,11 +26999,10 @@ AccountEvent::PermissionRemoved(change))
             assert_eq!(budget.reserved_bytes(), retry_baseline);
         }
 
-        fn contract_artifact_with_max_cycles(max_cycles: u64) -> (Vec<u8>, ContractManifest) {
-            let meta = ivm::ProgramMetadata {
-                max_cycles,
-                ..ivm::ProgramMetadata::default()
-            };
+        fn contract_artifact_with_header(
+            meta: ivm::ProgramMetadata,
+            features_bitmap: u64,
+        ) -> (Vec<u8>, ContractManifest) {
             let interface = ivm::EmbeddedContractInterfaceV1 {
                 events: Vec::new(),
                 enum_types: Vec::new(),
@@ -27025,7 +27016,7 @@ AccountEvent::PermissionRemoved(change))
                 seiyaku_name: "TestContract".to_owned(),
                 compiler_fingerprint: "world-isi-test".to_owned(),
                 abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-                features_bitmap: 0,
+                features_bitmap,
                 access_set_hints: None,
                 kotoba: Vec::new(),
                 entrypoints: vec![ivm::EmbeddedEntrypointDescriptor {
@@ -27049,44 +27040,15 @@ AccountEvent::PermissionRemoved(change))
                 error_types: Vec::new(),
                 states: Vec::new(),
             };
-            let mut code = Vec::new();
-            for instruction in [
-                ivm_abi::baseline::encoding::wide::encode_store(
-                    ivm_abi::baseline::instruction::wide::memory::STORE64,
-                    12,
-                    0,
-                    0,
-                ),
-                ivm_abi::baseline::encoding::wide::encode_ri(
-                    ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-                    10,
-                    12,
-                    0,
-                ),
-                ivm_abi::baseline::encoding::wide::encode_ri(
-                    ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-                    11,
-                    0,
-                    1,
-                ),
-                ivm_abi::baseline::encoding::wide::encode_rr(
-                    ivm_abi::baseline::instruction::wide::control::JALR,
-                    0,
-                    1,
-                    0,
-                ),
-            ] {
-                code.extend_from_slice(&instruction.to_le_bytes());
-            }
-            let mut artifact = crate::ivm_test_support::baseline_header(meta);
+            let mut artifact = meta.encode();
             artifact.extend_from_slice(&interface.encode_section());
-            artifact.extend_from_slice(&code);
+            artifact.extend_from_slice(&crate::ivm_test_support::unit_return());
             let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
                 .expect("valid test contract artifact");
             (artifact, verified.manifest)
         }
         fn minimal_contract_artifact() -> (Vec<u8>, ContractManifest) {
-            contract_artifact_with_max_cycles(4)
+            contract_artifact_with_header(ivm::ProgramMetadata::default(), 0)
         }
         fn governance_lifecycle_artifact() -> (Vec<u8>, ContractManifest) {
             let (artifact, _) = kotodama_lang::compiler::Compiler::new()
@@ -35745,7 +35707,14 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 .expect_execute(&ALICE_ID, &mut stx, "seed upload authority");
             grant_contract_lifecycle_authority(&mut stx, &ALICE_ID);
             stx.pipeline.ivm_max_cycles_upper_bound = NonZeroU64::new(1).unwrap();
-            let (artifact, manifest) = contract_artifact_with_max_cycles(2);
+            let (artifact, manifest) = contract_artifact_with_header(
+                ivm::ProgramMetadata {
+                    mode: ivm::ivm_mode::ZK,
+                    max_cycles: 2,
+                    ..ivm::ProgramMetadata::default()
+                },
+                ivm::CONTRACT_FEATURE_BIT_ZK,
+            );
             let code_hash = manifest.code_hash.expect("artifact code hash");
             let total_size = u64::try_from(artifact.len()).expect("artifact length fits u64");
             assert!(

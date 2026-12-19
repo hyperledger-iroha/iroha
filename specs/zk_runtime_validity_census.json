@@ -1618,14 +1618,14 @@
     }
    ],
    "sites": [
-    ["crates/iroha_core/src/executor.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 2],
+    ["crates/iroha_core/src/executor.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 1],
     ["crates/iroha_core/src/executor.rs", "node_policy_read", "pipeline.quarantine_tx_max_gas", 1],
     ["crates/iroha_core/src/executor_execution_effects.rs", "node_policy_read", "pipeline.overlay_max_bytes", 1],
     ["crates/iroha_core/src/executor_execution_effects.rs", "node_policy_read", "pipeline.overlay_max_instructions", 1],
     ["crates/iroha_core/src/query/snapshot/mod.rs", "node_policy_read", "pipeline.query_stored_min_gas_units", 3],
     ["crates/iroha_core/src/smartcontracts/isi/query/valid_query_request.rs", "node_policy_read", "pipeline.query_stored_min_gas_units", 1],
     ["crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 1],
-    ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 3],
     ["crates/iroha_core/src/state/output_network.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 2],
     ["crates/iroha_core/src/state/output_network.rs", "node_policy_read", "pipeline.quarantine_tx_max_gas", 2],
     ["crates/iroha_core/src/state/repair_rehearsal.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 1],
@@ -3375,7 +3375,7 @@
    "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
    "attribution": "path_rule",
    "sites": [
-    ["crates/ivm/src/proof_coverage/traps.rs", "unavailable", "local_resource", 12],
+    ["crates/ivm/src/proof_coverage/traps.rs", "unavailable", "local_resource", 11],
     ["crates/ivm/src/zk.rs", "unavailable", "local_resource", 1],
     ["crates/ivm/src/zk/cycle_roots.rs", "unavailable", "local_resource", 2],
     ["crates/ivm/src/zk/cycle_roots.rs", "unavailable", "unavailable", 3],

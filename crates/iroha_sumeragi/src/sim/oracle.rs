@@ -1510,9 +1510,22 @@ impl World {
         })
     }
 
-    /// End-of-run checks: progress, P1 p99, P2/P4 frequencies, P5, O-TXP, O-CQ, O-MEM of the
-    /// body stores.
+    /// End-of-run checks: O-HALT, progress, P1 p99, P2/P4 frequencies, P5, O-TXP, O-CQ
+    /// and O-MEM of the body stores.
     pub fn finish(&mut self) {
+        // Check the targeted replica independently of the live group. A missed
+        // injection or restart must not pass just because the other members commit.
+        if let Some((machine, instance, expected)) = self.checks.required_halt {
+            let actual = self
+                .replica_of(machine, instance)
+                .and_then(|r| self.replicas[r].host.core())
+                .and_then(|core| core.status().halted);
+            if actual != Some(expected) {
+                return self.fail(format!(
+                    "O-HALT: expected {expected:?} on machine {machine} instance {instance}, got {actual:?}"
+                ));
+            }
+        }
         self.amx_finish();
         let honest = self.honest();
         for &r in &honest {

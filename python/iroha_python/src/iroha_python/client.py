@@ -10690,7 +10690,6 @@ _PIPELINE_PREFLIGHT_SECTION_FIELDS: Dict[str, Tuple[str, ...]] = {
         "signature_batch_max_bls",
         "overlay_max_instructions",
         "ivm_max_cycles_upper_bound",
-        "ivm_admission_cycle_limit",
         "ivm_max_decoded_instructions",
     ),
     "queue": ("size", "queued", "inflight"),
@@ -10710,7 +10709,6 @@ _PIPELINE_PREFLIGHT_POSITIVE_FIELDS = frozenset(
     {
         ("sumeragi", "block_cadence_ms"),
         ("pipeline", "ivm_max_cycles_upper_bound"),
-        ("pipeline", "ivm_admission_cycle_limit"),
     }
 )
 _PIPELINE_PREFLIGHT_FEE_STRINGS = (
@@ -10792,6 +10790,8 @@ class ToriiPipelinePreflight:
             if value < minimum:
                 qualifier = "positive" if positive else "non-negative"
                 raise ValueError(f"{context} must be {qualifier}")
+            if value > (1 << 64) - 1:
+                raise ValueError(f"{context} must be an unsigned 64-bit integer")
             return value
 
         sections: Dict[str, Dict[str, Any]] = {}

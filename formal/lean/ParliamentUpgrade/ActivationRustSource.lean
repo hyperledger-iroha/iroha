@@ -72,6 +72,7 @@ inductive Support | refusal | missing | supported
 /-- Named observations at their exact call sites in the release-specific filter. The SoraFS
 flag represents the pair of returned results matching `(Ok(false), Ok(true))`. -/
 inductive NativeCheck where
+  | ballotCapacity
   | sccpAccounting
   | soracloud
   | scopeBefore
@@ -105,6 +106,7 @@ inductive NativeCheck where
   deriving DecidableEq
 
 def nativePass (n : NativeCheck → Bool) : Bool :=
+  n .ballotCapacity &&
   n .sccpAccounting &&
   n .soracloud &&
   (!n .scopeAfter || n .keyed) &&
@@ -137,6 +139,9 @@ structure Observations where
   migration : Bool
   sccpVerifiers : Bool
   stranded : Option Nat
+  /-- Release support followed by the first native call, installation_lapse. A local
+  refusal from either sets support_refusal. On a conclusive call, native .ballotCapacity
+  is true for Ok(None) (including no installation) and false for Ok(Some(reason)). -/
   support : Support
   native : NativeCheck → Bool
   /-- All three fallible activated-branch World writes return successfully. -/
@@ -164,7 +169,7 @@ def apply (s : Store) (r : Record) (x : Observations) : Option Candidate := do
 def common (x : Observations) : Bool :=
   x.capacity && x.transitions && x.migration && x.sccpVerifiers && x.stranded.isNone
 
-/-- A missing definition or an encoding refusal stops this node before any row writes.
+/-- A missing definition or a local refusal stops this node before any row writes.
 Only a supported selection reaches the native filter. -/
 def filterRelease (x : Observations) (candidate : Option Candidate) : Option (Option Candidate) :=
   match candidate with

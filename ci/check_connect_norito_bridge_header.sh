@@ -14,6 +14,8 @@ PLATFORM_JNI_RUST="${ROOT_DIR}/crates/connect_norito_bridge/src/platform_jni.rs"
 MODE="${1:-}"
 
 SELF_TESTS=(
+  --self-test-missing-parliament-jni-symbol
+  --self-test-bad-parliament-handle-width
   --self-test-missing-payment-jni-symbol
   --self-test-bad-payment-receipt-width
   --self-test-missing-wallet-jni-symbol
@@ -121,6 +123,7 @@ retail_model = Path(sys.argv[5]).read_text(encoding="utf-8")
 rust += "\n" + Path(sys.argv[6]).read_text(encoding="utf-8")
 jni_path = Path(sys.argv[7])
 rust += "\n" + (Path(sys.argv[1]).parent / "native_payment_ffi/mod.rs").read_text(encoding="utf-8")
+rust += "\n" + (jni_path.parent / "parliament_wallet.rs").read_text(encoding="utf-8")
 rust += "\n" + (jni_path.parent / "privacy_construction.rs").read_text(encoding="utf-8")
 rust += "\n" + (jni_path.parent / "transaction_layout.rs").read_text(encoding="utf-8")
 wallet_exports_path = jni_path.parent / "kagemusha_wallet_ffi/exports.rs"
@@ -318,7 +321,7 @@ KAGEMUSHA_WALLET_EXPORTS = {
 }
 KAGEMUSHA_WALLET_JNI_EXPORTS = {
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_" + method
-    for method in ("revision", "openBeginWithAccountKey__J_3B_3B_3B_3B_3B", "openFinishWithAccountKey__J_3B_3B", "openCancel", "close", "activity", "beginExchange", "endExchange", "call", "setup", "enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B", "enrollmentRefusal", "execute", "review", "executeReviewed", "discardReview", "snapshot", "suffixUnloadStatus", "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload", "suffixUnloadInstruction", "suffixUnloadAttemptOutcome", "suffixUnloadIngestFinality", "suffixUnloadSignedWire")
+    for method in ("revision", "finalityBounds", "openBeginWithAccountKey__J_3B_3B_3B_3B_3B", "openFinishWithAccountKey__J_3B_3B", "openCancel", "close", "activity", "beginExchange", "endExchange", "call", "setup", "enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B", "enrollmentRefusal", "execute", "review", "executeReviewed", "discardReview", "snapshot", "suffixUnloadStatus", "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload", "suffixUnloadInstruction", "suffixUnloadAttemptOutcome", "suffixUnloadIngestFinality", "suffixUnloadSignedWire")
 } | {
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_beginInstallation",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_registerInstallation",
@@ -360,7 +363,7 @@ def split_parameters(value: str) -> list[str]:
 
 def header_exports(prefix: str) -> set[str]:
     return set(re.findall(
-        rf'(?:int32_t|uint32_t|void)\s+({re.escape(prefix)}[a-z0-9_]+)\s*\(',
+        rf'(?:int32_t|uint32_t|int64_t|void)\s+({re.escape(prefix)}[a-z0-9_]+)\s*\(',
         header,
     ))
 
@@ -477,6 +480,7 @@ def canonical_rust_type(value: str) -> str:
         "u8": "uint8_t",
         "u16": "uint16_t",
         "u32": "uint32_t",
+        "i64": "int64_t",
         "u64": "uint64_t",
     }
     try:
@@ -518,7 +522,7 @@ def rust_signature(name: str) -> tuple[str, list[str]]:
 
 def c_signature(name: str) -> tuple[str, list[str]]:
     match = re.search(
-        rf'(int32_t|uint32_t|void)\s+{re.escape(name)}\s*\((.*?)\)\s*;',
+        rf'(int32_t|uint32_t|int64_t|void)\s+{re.escape(name)}\s*\((.*?)\)\s*;',
         header,
         re.S,
     )
@@ -567,7 +571,7 @@ def rust_parameter_names(name: str) -> list[str]:
 
 def c_parameter_names(name: str) -> list[str]:
     match = re.search(
-        rf'(?:int32_t|uint32_t|void)\s+{re.escape(name)}\s*\((.*?)\)\s*;',
+        rf'(?:int32_t|uint32_t|int64_t|void)\s+{re.escape(name)}\s*\((.*?)\)\s*;',
         header,
         re.S,
     )
@@ -672,6 +676,19 @@ exact("Rust KAGEMUSHA wallet", KAGEMUSHA_WALLET_EXPORTS, {
 })
 exact("C KAGEMUSHA wallet", KAGEMUSHA_WALLET_EXPORTS, header_exports("connect_norito_kagemusha_"))
 native_jni_exports = set(re.findall(r"\b(Java_[A-Za-z0-9_]*)\s*\(", native_rust))
+parliament_prefix = "connect_norito_parliament_wallet_"
+parliament_jni_prefix = "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_"
+parliament_calls = {"revision", "register", "disclosure", "vote", "finish", "cancel", "close"}
+PARLIAMENT_WALLET_EXPORTS = {
+    parliament_prefix + method + "_v1" for method in parliament_calls | {"registration_frame"}
+}
+exact("Rust Parliament wallet", PARLIAMENT_WALLET_EXPORTS, {
+    name for name in native_c_exports if name.startswith(parliament_prefix)
+})
+exact("C Parliament wallet", PARLIAMENT_WALLET_EXPORTS, header_exports(parliament_prefix))
+exact("JNI Parliament wallet", {
+    parliament_jni_prefix + method for method in parliament_calls | {"registrationFrame"}
+}, {name for name in native_jni_exports if name.startswith(parliament_jni_prefix)})
 exact("Rust native payments", NATIVE_PAYMENT_EXPORTS, {
     name for name in native_c_exports if name.startswith("connect_norito_native_payment_")
 })
@@ -682,7 +699,7 @@ exact("JNI native payments", NATIVE_PAYMENT_JNI_EXPORTS, {
 spartan_prefix = "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_"
 exact("Spartan JNI wallet", {
     spartan_prefix + method for method in (
-        "install", "prepare", "execute", "output", "verifyPayment", "discard",
+        "install", "prepare", "preparePq", "execute", "output", "verifyPayment", "verifyPqPayment", "discard",
         "beginAccountWithAccountKey__J_3B_3B_3B_3B_3B", "authorizeAccountWithAccountKey__J_3B_3B", "installBlacklist", "creditStatus", "epoch", "activationSettlement", "unloadSettlement", "issueOpenRequest", "time", "confirm",
     )
 }, {name for name in native_jni_exports if name.startswith(spartan_prefix)})
@@ -783,6 +800,7 @@ exact("C transaction layout", TRANSACTION_LAYOUT_EXPORTS, transaction_layout_exp
 
 require_signature_parity(
     PRIVACY_EXPORTS
+    | PARLIAMENT_WALLET_EXPORTS
     | NATIVE_PAYMENT_EXPORTS
     | SORAFS_REFERENCE_EXPORTS
     | DETACHED_EXPORTS
@@ -904,6 +922,7 @@ print(
     f"{len(SORAFS_REFERENCE_EXPORTS)} SoraFS, {len(DETACHED_EXPORTS)} detached, "
     f"{len(TRANSACTION_LAYOUT_EXPORTS)} transaction-layout, {len(RETAIL_EXPORTS)} retail-fee, "
     f"{len(PRIVATE_SETTLEMENT_EXPORTS)} private-settlement, "
+    f"{len(PARLIAMENT_WALLET_EXPORTS)} Parliament wallet, "
     f"{len(KAGEMUSHA_WALLET_EXPORTS)} KAGEMUSHA wallet, "
     f"and {len(TRANSACTION_SIGNER_EXPORTS)} transaction-signer exports"
 )
@@ -974,6 +993,8 @@ make_negative_workspace() {
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/iroha-bridge-header.XXXXXX")"
   cp "${RUST_LIB}" "${tmp}/lib.rs"
   cp -R "${ROOT_DIR}/crates/connect_norito_bridge/src/native_payment_ffi" "${tmp}/native_payment_ffi"
+  cp "${ROOT_DIR}/crates/connect_norito_bridge/src/parliament_wallet.rs" "${tmp}/parliament_wallet.rs"
+  cp -R "${ROOT_DIR}/crates/connect_norito_bridge/src/parliament_wallet" "${tmp}/parliament_wallet"
   cp "${PRIVATE_SETTLEMENT_RUST}" "${tmp}/private_settlement_ffi.rs"
   cp "${PLATFORM_JNI_RUST}" "${tmp}/platform_jni.rs"
   cp "${ROOT_DIR}/crates/connect_norito_bridge/src/transaction_layout.rs" "${tmp}/transaction_layout.rs"
@@ -1049,6 +1070,18 @@ if [[ "${MODE}" == --self-test-* ]]; then
       replace_regex_once "${tmp}/transaction_layout.rs" \
         '(fn connect_norito_transcode_instruction_v1\(.*?from_layout: )c_uchar' '\1c_ulong'
       expected_diagnostic="Rust/C FFI signature mismatch for connect_norito_transcode_instruction_v1"
+      ;;
+    --self-test-missing-parliament-jni-symbol)
+      replace_once "${tmp}/parliament_wallet/java.rs" \
+        "fn Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_cancel(" \
+        "fn removed_parliament_cancel("
+      expected_diagnostic="JNI Parliament wallet inventory mismatch"
+      ;;
+    --self-test-bad-parliament-handle-width)
+      replace_once "${tmp_header}" \
+        "connect_norito_parliament_wallet_finish_v1(int64_t job," \
+        "connect_norito_parliament_wallet_finish_v1(int32_t job,"
+      expected_diagnostic="Rust/C FFI signature mismatch for connect_norito_parliament_wallet_finish_v1"
       ;;
     --self-test-missing-payment-jni-symbol)
       replace_once "${tmp}/platform_jni/native_payment.rs" \

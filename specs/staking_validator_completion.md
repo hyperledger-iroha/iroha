@@ -363,8 +363,19 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   remainder is withdrawn after replacement and retained liability expiry, with
   separately settled native fees. The same owner separately nominates one XOR
   to a returning validator under matching signed capacity and commission terms.
-  The nomination must survive the owner's own slash and restart intact. An
-  expired plan must fail before the fresh plan pays the same retained request.
+  This fills the nominee's signed limit. A second returning operator who
+  accepted delegations keeps treasury and escrow observations available.
+  The exiting operator must refuse a new self bond. The nominee must refuse
+  another deposit while the first is active and while it is pending withdrawal,
+  including after restart. Only a typed refusal for the expected reason counts.
+  At the seven-voter restart, the owner's withdrawal and the nomination
+  withdrawal must identify the same certified tip on both sides of the
+  capacity refusal. Only the nomination plan's expiry may change. An expired
+  plan must fail before the fresh plan pays the same retained request.
+  At that payment tip the original nominee must have room for one XOR again.
+  Every subsequent preview of that bond must match the original request,
+  peer, activation height, amounts and custody accounts. Only its expiry
+  may advance with the observed height.
   A newly signed replay of the consumed nomination cannot pay it again. The
   final post-restart history must contain exactly one offence and one penalty.
   Before pruning, the restarted ingress must return the identical applied

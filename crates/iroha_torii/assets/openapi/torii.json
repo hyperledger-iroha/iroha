@@ -33122,11 +33122,6 @@
           "pipeline": {
             "additionalProperties": false,
             "properties": {
-              "ivm_admission_cycle_limit": {
-                "format": "uint64",
-                "minimum": 1,
-                "type": "integer"
-              },
               "ivm_max_cycles_upper_bound": {
                 "format": "uint64",
                 "minimum": 1,
@@ -33170,7 +33165,6 @@
               "signature_batch_max_bls",
               "overlay_max_instructions",
               "ivm_max_cycles_upper_bound",
-              "ivm_admission_cycle_limit",
               "ivm_max_decoded_instructions"
             ],
             "type": "object"

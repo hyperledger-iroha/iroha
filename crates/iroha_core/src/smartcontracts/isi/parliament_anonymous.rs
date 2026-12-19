@@ -62,7 +62,7 @@ use crate::{
     execution_attempt::ExecutionAttemptError,
     governance::parliament_anonymous::{
         AnonymousAttemptOriginV1, AnonymousParliamentAttemptStateV1, AnonymousParliamentErrorV1,
-        world_pass::casting_window_limit,
+        supports_production_effect, world_pass::casting_window_limit,
     },
     smartcontracts::{
         Execute,
@@ -400,6 +400,9 @@ fn create_attempt(
     }
     // A production attempt must be able to reach its terminal G3 receipt.
     if purpose.is_production() {
+        if !supports_production_effect(&request.proposal) {
+            return Err(refused("no G3 owner for this proposal kind"));
+        }
         crate::runtime::catalog::parliament_runtime_enactment::require_production_support(
             state.world.runtime_selection.get(),
         )

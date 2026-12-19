@@ -136,10 +136,8 @@ seiyaku VendorBridgeGate { permission CanUseVendorBridgeTest;
 ",
         )
         .expect("compile admitted vendor-bridge contract");
-    // The default compiler emits the baseline engine; `verify_contract_artifact` is the C10
-    // convenience, so inspect the artifact under the profile it declares.
-    let verified_contract = ivm::verify_contract_artifact_with_declared_profile(&contract_program)
-        .expect("verify vendor-bridge contract");
+    let verified_contract =
+        ivm::verify_contract_artifact(&contract_program).expect("verify vendor-bridge contract");
     let contract_code_hash = verified_contract.code_hash;
     RegisterSmartContractBytes {
         artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
@@ -211,11 +209,8 @@ seiyaku VendorBridgeGate { permission CanUseVendorBridgeTest;
     Grant::account_permission(contract_call_permission, authority.clone())
         .execute(&authority, &mut stx)
         .expect("grant vendor-bridge instance permission");
-    let contract_profile = ivm::IvmProfileId::declared(&contract_program)
-        .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-    let prepared_contract =
-        ivm::prepare_contract_for_profile(Arc::<[u8]>::from(contract_program), contract_profile)
-            .expect("prepare vendor-bridge contract");
+    let prepared_contract = ivm::prepare_contract(Arc::<[u8]>::from(contract_program))
+        .expect("prepare vendor-bridge contract");
     host.bind_authorized_deployed_contract_runtime_context(
         &stx,
         &contract_address,

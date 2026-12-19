@@ -2133,7 +2133,7 @@ mod tests {
         let artifact = kotodama_lang::compiler::Compiler::new_with_options(
             kotodama_lang::compiler::CompilerOptions {
                 host_policy: ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
-                ..kotodama_lang::compiler::CompilerOptions::c10()
+                ..kotodama_lang::compiler::CompilerOptions::default()
             },
         )
         .compile_source("seiyaku Named { view fn read() authorize(anyone) -> int { 1 } }")
@@ -2232,15 +2232,8 @@ mod tests {
         .expect("encode state int record")
     }
     fn minimal_program() -> Vec<u8> {
-        // A generic program under the interface profile: the baseline header (whose cycle limit
-        // is required) and the baseline `HALT`, as at the anchor.
-        let meta = ivm::ProgramMetadata {
-            max_cycles: 1,
-            ..ivm::ProgramMetadata::default()
-        };
-        let mut program =
-            meta.encode_for_profile(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1), 0);
-        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        let mut program = ivm::ProgramMetadata::default().encode();
+        program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
         program
     }
     fn minimal_view_contract_program() -> Vec<u8> {

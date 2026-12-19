@@ -457,8 +457,10 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   manifests use numeric version `1` with omitted optional fields. Retired
   defaults, aliases, numeric coercions, case folding, prefixed hashes, and bare
   asset-definition ids are rejected before use.
-- Hard-cut pipeline preflight to its current V1 shape: both IVM cycle limits
-  are required and fee-account fields accept only exact canonical I105 ids.
+- Pipeline preflight preserves the full unsigned 64-bit range of the IVM
+  instruction cap and positive ZK trace ceiling, using `bigint` above the safe
+  integer range. It rejects the retired admission cycle limit. Fee accounts
+  require canonical I105 ids.
   Live mutation fixtures now register universal accounts without domain input.
 - Hard-cut the Node/native signed-transaction boundary to the exact canonical
   `VersionedSignedTransaction` V1 wire. Native builders now emit that wire,

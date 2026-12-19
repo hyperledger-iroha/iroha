@@ -37,8 +37,6 @@ structure Context where
   ordinal : Nat
   txIdentity : Nat
   transitionHash : Nat → Nat → Nat → Option Nat → Nat → Nat
-  /-- Fixed header: magic matches, ABI version byte and advertised hash. -/
-  header : Code.Profile → Code.Bytes → Option (Bool × Nat × Nat)
   interface : Code.Content → Interface
 
 def artifactId (s : Context) (addr hash : Nat) : Check Code.Artifact := do
@@ -54,30 +52,24 @@ def manifest (s : Context) (addr hash : Nat) : Check Admission := do
   let k ← artifactId s addr hash
   let artifacts := s.core.artifacts
   let (c10,m) ← need (Instance.registered artifacts k)
-  if c10 then check artifacts.runtime.c10Open
+  if c10 then
+    check (artifacts.runtime.newC10Registration Code.codeWire s.core.triggers.consentContext.height) .closed
   let bytes ← need (artifacts.code k)
-  let p := if c10 then .c10 else Code.profile artifacts bytes
-  let v ← need (artifacts.verify.artifact p artifacts.budget bytes) .verification
+  let p := if c10 then .abiV1 else Code.profile artifacts bytes
+  let v ← need (artifacts.admit p bytes) .verification
+  check (artifacts.allowsTrace v) .policy
   check (v.hash == hash) .verification
-  if c10 then check (!v.containsBaselineRejectionFilter) .malformed
-  check (m.content == v.manifest) .verification
+  check ((!c10 || !v.containsBaselineRejectionFilter) && m.content == v.manifest) .verification
   return ⟨c10,m,bytes⟩
-
-def retiredABI (s : Context) (k : Code.Artifact) : Bool := Id.run do
-  let a := s.core.artifacts
-  let some b := a.code k | return false
-  let p := Code.profile a b
-  let some (magic,version,hash) := s.header p b | return false
-  return magic && version == 1 && hash != a.runtime.abiHash p
 
 def admittedInterface (s : Context) (k : Code.Artifact) : Check Interface := do
   let a := s.core.artifacts
   let (c10,m) ← need (Instance.registered a k)
   let b ← need (a.code k)
   let p := Code.profile a b
-  let v ← need (a.verify.artifact p a.budget b) .verification
-  check (v.hash == k.hash && c10 == (p == .c10) &&
-    (!c10 || !v.containsBaselineRejectionFilter) && m.content == v.manifest) .verification
+  let v ← need (a.admit p b) .verification
+  check (v.hash == k.hash && (!c10 || (p == .abiV1 && !v.containsBaselineRejectionFilter)) &&
+    m.content == v.manifest) .verification
   return s.interface v.manifest
 
 def compatible (old new : Interface) : Bool :=
@@ -90,12 +82,9 @@ def compatible (old new : Interface) : Bool :=
 def upgrade (s : Context) (addr old new : Nat) : Check Unit := do
   let prior ← artifactId s addr old
   let next ← artifactId s addr new
-  if retiredABI s prior then
-    let _ ← admittedInterface s next
-  else
-    let before ← admittedInterface s prior
-    let later ← admittedInterface s next
-    check (compatible before later)
+  let before ← admittedInterface s prior
+  let later ← admittedInterface s next
+  check (compatible before later)
 
 /-- `fetch_contract_lifecycle_binding` never treats an inconsistent retained
 binding or an orphaned active instance as a vacant address. -/

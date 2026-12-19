@@ -71,7 +71,6 @@ impl ReleaseCatalog {
                 reference_closure: iroha_crypto::Hash::new(CHILD_ADMIN_SERVICE_CLOSURE_V1).into(),
             },
             None,
-            None,
             true,
         )?;
         if !self.child_admin_compositions.is_empty() {

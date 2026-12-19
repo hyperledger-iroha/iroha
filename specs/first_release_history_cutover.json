@@ -994,12 +994,7 @@
           "artifact": "scripts/ivm_artifacts.tsv",
           "generator": "scripts/regenerate_kotodama_goldens.py",
           "mention": "ivm_artifacts.tsv",
-          "carries": "artifact_map",
-          "carrier_owners": [
-            "default",
-            "kotodama-standard",
-            "kotodama-zk"
-          ]
+          "carries": "artifact_map"
         },
         {
           "artifact": "demo/authority_probe.manifest.json",
@@ -1050,27 +1045,32 @@
         {
           "artifact": "fixtures/kotodama/compact_emission/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/compact_emission/native_pairs.rs",
-          "mention": "capture_actual_compact_emission_native_pairs"
+          "mention": "capture_actual_compact_emission_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "fixtures/kotodama/frame_emission/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/frame_emission/native_pairs.rs",
-          "mention": "capture_actual_frame_emission_native_pairs"
+          "mention": "capture_actual_frame_emission_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "fixtures/kotodama/local_emission/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/local_emission/native_pairs.rs",
-          "mention": "capture_actual_local_emission_native_pairs"
+          "mention": "capture_actual_local_emission_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "fixtures/kotodama/numeric_zero/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/numeric_zero/native_pairs.rs",
-          "mention": "capture_actual_numeric_zero_native_pairs"
+          "mention": "capture_actual_numeric_zero_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "fixtures/kotodama/private_single_use/native_v1.tsv",
           "generator": "crates/kotodama_lang/src/compiler/single_use_fixtures.rs",
-          "mention": "capture_private_single_use_native_pairs"
+          "mention": "capture_private_single_use_native_pairs",
+          "carries": "ivm_hex_rows"
         },
         {
           "artifact": "crates/ivm_abi/tests/fixtures/axt_golden.rs",
@@ -1327,57 +1327,16 @@
   "declared_abi_cutover": {
     "surface": "abi",
     "cutover": "contract_redeployment",
-    "abi_hash": "9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623",
+    "abi_hash": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
     "golden": {
       "path": "crates/iroha_data_model/tests/fixtures/abi_v1_hash.rs",
       "prefix": "pub const ABI_V1_HASH_GOLDEN: &str =\n    \""
     },
-    "change": "ABI V1 is the interface profile, the frozen baseline engine (specs/runtime/ivm_baseline_and_c10_profiles.md). Its descriptor binds the 49-byte program header with its vector length and required max_cycles, the baseline instruction encodings and fault layout, and the existing compact CS1 callable schema, declared permissions, authenticated native events, typed contract-call records, generation-bound aliases and asset UID, linked-FI and controller-bound escrow operations. The 0xA0 bridge retains tag 1 for SubmitBallot and tag 2 for SubmitPrivacyZkX509CertificateV1. Independently selecting iroha.ivm.runtime_lifecycle.v1 adds the exact runtime-obligation operations at tags 3 and 4 under its own authenticated C10 descriptor; it does not change the baseline hash or permit arbitrary instructions. The C10 48-byte header and encodings are refused under ABI V1. ABI version 1 remains the only version; the frozen baseline descriptor determines this declared hash, the hash the live baseline selection pins. ACCOUNT_RECOVERY_PROPOSE (0x010210) takes its replacement controller as r11=&NoritoBytes(AccountController), the canonical Norito controller, in place of &AccountId(replacement); that signature string moved the hash from 7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7 at series step 5 of the account-ID commitment cutover (specs/account_id_commitment.md sections 6.6 and 9.4).",
-    "redeployment": "Contracts compiled before this surface change carry an obsolete interface or abi_hash and are refused by decoding or admission. Recompile .ko to .to with the current compiler and deploy its manifest. There is no alias for former hashes or compatibility decoder.",
+    "change": "ABI V1 binds the 48-byte IVM header, the instruction encodings, 32 registers, ZK tag rules, syscall semantics and pointer types. All compiler captures, ordinary programs and predecoder fixtures carry the same descriptor.",
+    "redeployment": "Recompile contracts with the first-release compiler and publish the resulting bytecode and signed manifests together. Admission refuses any other layout or ABI hash.",
     "fresh_genesis": false,
     "fresh_genesis_reason": "The pinned history holds no contract and no runtime-ABI record: none of its frames contains the ABI hash, which the guard re-checks on every run. A history that holds either needs a fresh genesis with this cutover."
   },
-  "declared_profile_abi_hashes": [
-    {
-      "profile": "iroha.ivm.c10.v1",
-      "engine": "c10",
-      "abi_hash": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
-      "golden": {
-        "path": "crates/ivm_abi/tests/runtime_upgrade_abi_fixture.rs",
-        "prefix": "const C10_ABI_V1_HASH_GOLDEN: &str =\n    \""
-      },
-      "change": "C10's own ABI V1 surface (`IvmProfileId::C10_ABI_V1`), the host profile of the release addition iroha.runtime.ivm_c10.v1 (specs/runtime/ivm_baseline_and_c10_profiles.md). Its descriptor binds the 48-byte C10 program header (a max_cycles trace bound only for ZK artifacts), the C10 instruction encodings and the C10 fault layout. No root selects it until a governed change set activates the addition; every live ABI V1 path admits only the frozen baseline (`declared_abi_cutover`). Its carriers are the fixtures whose tests select the C10 target explicitly: the five Kotodama emission captures and the predecoder rows of the artifact map.",
-      "carriers": [
-        {
-          "artifact": "fixtures/kotodama/compact_emission/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "fixtures/kotodama/frame_emission/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "fixtures/kotodama/local_emission/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "fixtures/kotodama/numeric_zero/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "fixtures/kotodama/private_single_use/native_v1.tsv",
-          "carries": "ivm_hex_rows"
-        },
-        {
-          "artifact": "scripts/ivm_artifacts.tsv",
-          "carries": "artifact_map",
-          "carrier_owners": [
-            "predecoder"
-          ]
-        }
-      ]
-    }
-  ],
   "obsolete_history_evidence": {
     "tool": "scripts/first_release_history_evidence.py",
     "tool_test": "pytests/scripts/first_release_history_evidence_test.py",
@@ -1525,7 +1484,7 @@
       "id": "T1-A08",
       "owner": "R.6",
       "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs",
-      "anchor": "if program_policy.verification_mode == RamLfeVerificationMode::Proof {",
+      "anchor": "if policy.verification_mode == RamLfeVerificationMode::Proof {",
       "summary": "signed-receipt RAM-LFE verification mode is still admitted"
     },
     {

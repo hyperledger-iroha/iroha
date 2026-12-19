@@ -10,6 +10,8 @@ map to both validation passes, with separate observations for external services.
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn validate_sccp_proposals(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn restore_attempt_refusal(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn validate_runtime_enactments(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous.rs::pub(crate) fn supports_production_effect(
+-- Rust: crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn require_production_support(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn restore_digest_refusal(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_parameters(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn election_credentials(
@@ -144,11 +146,16 @@ structure WorldChecks (A : Type) where
   receipts : List (Nat × Nat)
   accepted : A → List Nat
   terminal : A → Bool
+  production : A → Bool
+  supportedKind : A → Bool
+  /-- Selected G3 owner and unrestricted production handlers on this cut. -/
+  productionSupport : Bool
   /-- The retry validator observes the exact predecessor in the same immutable map. -/
   retry : List (Nat × A) → A → Bool
   /-- Observations of the same cut's live budgets, due index and proposal projection. -/
   capacity : List (Nat × A) → List (Nat × List Nat) → Bool
   sccpProposals : Nat → List (Nat × A) → Bool
+  /-- Native receipt joins and admission in canonical order at each original height. -/
   enactments : Nat → List (Nat × A) → List (Nat × Nat) → Bool
   chain : Nat
   purpose : A → Option BootstrapId
@@ -201,6 +208,8 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
+    (attempts.all fun pair => !w.production pair.2 ||
+      (w.supportedKind pair.2 && (w.terminal pair.2 || w.productionSupport))) &&
     decide (w.due.length ≤ 16) &&
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&

@@ -368,9 +368,9 @@ node(l, r) = keccak256(ASCII("SCCP/NODE/V1") ‖ l ‖ r)
 destination that applies the newest leaf therefore holds both pause states
 exactly, whatever was lost or reordered before it (§5.1.6).
 
-- Track 1 (Parliament): `certificate_id = GovernanceCertificateId::derive_v1`
-  of the enacted certificate, and `effect_hash` is that certificate's
-  `effect_preimage_hash`.
+- For track 1 (Parliament), the adapter derives `certificate_id` with
+  `checked_anonymous_governance_certificate_id_v1` from the enacted certificate.
+  Its `effect_preimage_hash` supplies `effect_hash`.
 - Track 2 (fast pause): `certificate_id =
   SccpFastPauseCertificateId::derive_v1` and `effect_hash` is that
   certificate's `effect_preimage_hash` (§4.14.7).
@@ -804,8 +804,8 @@ produces no empty blocks and block counts have no wall-clock bound.
   the complete table and leave the operator slot untouched.
 - **Parliament coupling.** `parliament_sccp_attempt_latency_ms()` is provided
   by the Parliament pipeline (§10.1; ballot spec §11): the latency of one
-  full-track SCCP attempt, including a single sortition-retry generation,
-  derived from the committed windows. The ballot has no ballot retries, so the
+  full-track SCCP attempt, including every permitted sortition retry and
+  redraw, under the signed service contract and committed windows. The ballot has no ballot retries, so the
   hold covers one attempt; a longer outage, such as a rejected attempt followed
   by a retry attempt, is covered by renewing the fast pause before it lapses,
   which has no cooldown (§4.14.7). The Parliament's own parameter path MUST
@@ -2928,10 +2928,10 @@ general) is carried in `params`, `bootstrap` and `checkpoint` as opaque bytes
    §4.7.2), Core recomputes the head. A changed head marks the proposal
    `Superseded`. Otherwise Core calls `sccp::governance::enact(certificate_id,
    effect_hash, s0, proposal)` in the isolated effect transaction of that
-   certificate: `certificate_id` is the 32-byte
-   `GovernanceCertificateId::derive_v1`, computed by the Parliament adapter
-   after certificate validation; `effect_hash` is that certificate's
-   `effect_preimage_hash`, and `s0: GovernanceAnchorV1 { height, position,
+   certificate. The Parliament adapter validates the certificate and derives
+   the 32-byte `certificate_id` with `checked_anonymous_governance_certificate_id_v1`.
+   The certificate's `effect_preimage_hash` supplies `effect_hash`.
+   The `s0: GovernanceAnchorV1 { height, position,
    timestamp_ms }` is the casting-open anchor of the approving Policy Jury
    ballot behind the certificate (the height, the opening transition's position
    in that block's pass, and the block's time). A Confirmation Jury ballot,
@@ -3390,15 +3390,17 @@ time. Enactment always verifies the bootstrap again. A bootstrap rule that
 accepts a set that was fresh when proposed and then catches up is not adopted,
 because it reopens a long-range window of up to the proposal's age.
 
-**Latency.** A full-track round takes the invitation window, the public-finding
-bodies one after another (each bounded by its window), the vote notice and
-casting window of the binding ballot, a Confirmation Jury ballot when the
-approval is narrow, and the enactment delay, plus a sortition retry after a
-`NoRoster`. `parliament_sccp_attempt_latency_ms()` reports the configured total
-of one such attempt and bounds `fast_pause_hold_ms` (§4.1). Wall-clock time no longer depends on
-traffic, because due transitions run at block start and the keepalive produces
-their blocks. This is the latency of every full-track decision, including a
-Parliament pause; the fast pause track (§4.14.7) covers emergencies.
+**Latency.** A full-track attempt covers all permitted draws and retries,
+invitations and qualification, ordered public findings, notice and casting
+for the Policy Jury and any Confirmation Jury, and delayed enactment.
+The bound includes the successor block that starts each casting clock,
+clock margins and delays through the shared block-start pass.
+`parliament_sccp_attempt_latency_ms()` returns a bound only when the
+signed service assumptions match the active schedule and committed
+parameters (§10.2 and ballot §11). They must cover pulse availability,
+inclusion under load and an honest keeper on an idle chain. The hold
+must cover this bound (§4.1). The fast pause track (§4.14.7) covers
+emergencies.
 
 #### 4.14.6 Destination control messages
 
@@ -5617,7 +5619,7 @@ service refusal, never an empty list or a claim that source data was pruned.
 | `sccp.forgery_hold` | `GET /v1/sccp/forgery-hold?network=&revision=&after_network=&after_revision=&limit=` | `SccpForgeryHoldViewV1`: lexicographic `(network, revision)` pages, default/max 64 rows. `revision` requires `network`; both exclusive cursor fields are required together. The original admitted request funds row backing and encoding, retains the authenticated committed source and observes its deadline/cancellation. |
 | `sccp.fast_pause` | `GET /v1/sccp/fast-pause` | `SccpFastPauseViewV1` |
 | `sccp.light_clients` | `GET /v1/sccp/light-clients`, `/{network}`, `/{network}/sets`, `/{network}/checkpoints?covering=N` | the stored light clients; per network the record (params, head, freeze, `state_hash`), `usable` at the committed block time, weak-subjectivity deadline, `supported_until` of the active profile version (§4.13.2), the latest finalized source time (the L5 input, §4.8) and set/checkpoint summaries; the stored sets; for `covering=N` the nearest retained checkpoint ≥ N (the ancestry anchor) and the nearest permanent one, 404 while the head is below N and 410 when the head covers N but no checkpoint ≥ N is retained. Target: claim windows (§4.13.5) |
-| `sccp.governance` | `GET /v1/sccp/governance`, `/proposals?status&after`, `/proposals/{proposal_id}`, `/readiness` | Revisions per subject; open proposals oldest first with full body, subjects, base revisions, current preflight and newest attempt; detail in every phase with each retained attempt's original frozen expected head, stage/status and terminal outcome. `parameters_before` and the ordered proposal actions expose exact parameter comparisons. `activation_diff` lists requested activation changes against current committed state, resolving pause targets through preceding intents without predicting enactment success. Readiness exposes `[gov]` body sizes, the original active beacon session and exact ordered current-roster match, both launch legs (§10.2), qualified latency and every active/certified SCCP attempt. Until the Parliament owner supplies eligibility and next-due observations, `eligible_citizens` and due coordinates are null and `due_available` is false; unavailable never means zero or no work. |
+| `sccp.governance` | `GET /v1/sccp/governance`, `/proposals?status&after`, `/proposals/{proposal_id}`, `/readiness` | Revisions per subject; open proposals oldest first with full body, subjects, base revisions, current preflight and newest attempt; detail in every phase with each retained attempt's original frozen expected head, stage/status and terminal outcome. `parameters_before` and the ordered proposal actions expose exact parameter comparisons. `activation_diff` lists requested activation changes against current committed state, resolving pause targets through preceding intents without predicting enactment success. Readiness exposes `[gov]` body sizes, the original active beacon session and exact ordered current-roster match, both launch legs (§10.2), qualified latency and every active/certified SCCP attempt. When the binding ballot is available, `eligible_citizens` counts the initial anonymous electorate at the committed lifecycle bond floor. It remains null without that authority. This count grants no standing-panel eligibility. A pending pulse or unresolved board leaves the due coordinates null and `due_available` false. |
 
 Removed with the attestation transport: `/v1/sccp/rosters/*`,
 `/v1/sccp/attestations/*` and `/v1/sccp/bridge-keys`. `/v1/bridge/finality/*`
@@ -6602,8 +6604,8 @@ effect.
 The Parliament's ballot and certificates are owned by the Parliament workstream
 (`specs/parliament_private_ballot_design.md`). SCCP needs only:
 
-- the 32-byte `GovernanceCertificateId` (`derive_v1`) and the certificate's
-  32-byte `effect_preimage_hash`;
+- the 32-byte ID from `checked_anonymous_governance_certificate_id_v1` and
+  the certificate's 32-byte `effect_preimage_hash`;
 - `s0: GovernanceAnchorV1 { height, position, timestamp_ms }`, the casting-open
   anchor of the approving Policy Jury ballot behind the certificate (ballot
   spec §3.4, §11);
@@ -6619,7 +6621,8 @@ The Parliament's ballot and certificates are owned by the Parliament workstream
   pause panel;
 - a read-only iterator over due G1–G3 items for `governance_due`, whose
   predicate SCCP owns (§4.7.3);
-- `parliament_binding_ballot_available() -> bool` (§10.2).
+- the binding ballot decision from `parliament_binding_ballot_available`
+  on the executing World (§10.2). A local read failure defers execution.
 
 The Parliament adapter owns certificate validation and id derivation, retains
 all due-certificate, attempt, effect and expected-head checks, and supplies the
@@ -6673,6 +6676,15 @@ certificate and its original jury boards, and passes the Policy Jury
 opening to the isolated SCCP effect. The selected receipt owner commits
 the terminal outcome and proposal status together. A local refusal
 defers the occurrence. Timed-OVN certificates cannot enact SCCP.
+
+Production admission and restore require a G3 handler for the proposal
+kind. Only runtime upgrades and SCCP have one. Restore checks live service
+and handler selection for pending production attempts on the current
+and predecessor cuts. For each height it orders the retained receipts by
+pass position and reapplies the live timestamp, position, identity, size
+and count rules before joining the receipts to their attempts. The
+original restore pool funds this ordering. Local allocation refusal
+defers restoration.
 
 For Parliament governance, while `parliament_binding_ballot_available()` is false:
 

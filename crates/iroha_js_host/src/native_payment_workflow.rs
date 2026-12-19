@@ -136,7 +136,7 @@ impl<const MAXIMUM: usize> FromNapiValue for PaymentInputBytes<MAXIMUM> {
     }
 }
 impl<const MAXIMUM: usize> PaymentInputBytes<MAXIMUM> {
-    fn as_ref(&self) -> &[u8] {
+    pub(crate) fn as_ref(&self) -> &[u8] {
         self.0.as_ref()
     }
     fn len(&self) -> usize {

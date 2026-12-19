@@ -2414,6 +2414,31 @@ test("NexusAppClient preserves the local hash when cancellation interrupts an un
   }
 });
 
+test("NexusAppClient captures synchronous responses before the submitter can reuse them", async () => {
+  for (const phase of ["admission", "status"]) {
+    const { client } = finalizationHarness({
+      signedTransaction: fixtureSignedTransaction, hashHex: fixtureSignedTransactionHashHex,
+    });
+    const toriiClient = {
+      submitTransaction() {
+        const receipt = { accepted: phase === "status" };
+        queueMicrotask(() => { receipt.accepted = true; });
+        return receipt;
+      },
+      waitForTransactionStatus() {
+        const observed = authoritativeAppliedStatus();
+        if (phase === "status") observed.status.kind = "Rejected";
+        queueMicrotask(() => { observed.status.kind = "Applied"; });
+        return observed;
+      },
+    };
+    await assert.rejects(client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, { toriiClient }), {
+      code: phase === "admission" ? "invalid_submission_response" : "status_wait_non_applied",
+      signedTransactionHashHex: fixtureSignedTransactionHashHex,
+    });
+  }
+});
+
 test("NexusAppClient snapshots admission and finality in the first response callback", async () => {
   for (const phase of ["admission", "status"]) {
     const pending = Promise.withResolvers();

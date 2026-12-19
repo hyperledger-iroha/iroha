@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlencode
 
+import requests
+from iroha_torii_client.canonical_request_v1 import require_zero_retry_adapter
+
 _RETIRED_ISO_AUTH_HEADERS = frozenset(
     {
         "authorization",
@@ -436,9 +439,70 @@ def operator_post(
     )
 
 
-def _iso_response(client: Any, response: Any, context: str) -> Optional[Mapping[str, Any]]:
-    """Reject ambiguous responses before they reach either raw or typed callers."""
+def _iso_endpoint(client: Any, method: str, target: str, context: str) -> str:
+    """Check the URL Requests will send and the adapter selected for that URL."""
 
+    session = client._session
+    if getattr(session, "params", None):
+        raise ValueError(f"{context} forbids Session.params on a signed request target")
+    if any(getattr(session, "hooks", {}).values()):
+        raise ValueError(f"{context} forbids session response hooks that can repeat a request")
+    url = f"{client._base_url}{target}"
+    prepared = requests.Request(method, url).prepare()
+    if not prepared.url or prepared.path_url != target:
+        raise ValueError(f"{context} requires an exact request target")
+    # A normalized origin can select a different adapter from the raw URL
+    # checked by _signed_headers and the client's _request.
+    if prepared.url != url:
+        require_zero_retry_adapter(session, prepared.url)
+    return prepared.url
+
+
+def _request_iso_record(
+    client: Any,
+    target: str,
+    *,
+    payload: Optional[bytes] = None,
+    content_type: Optional[str] = None,
+    timeout: Optional[float],
+    context: str,
+) -> Optional[Mapping[str, Any]]:
+    """Bind one submission or status read to its exact signed endpoint."""
+
+    method = "GET" if payload is None else "POST"
+    endpoint = _iso_endpoint(client, method, target, context)
+    headers = _signed_headers(client, method, target, payload or b"", context)
+    headers["Accept"] = "application/json"
+    if payload is not None:
+        headers["Content-Type"] = (
+            content_type.strip()
+            if isinstance(content_type, str) and content_type.strip()
+            else "application/xml"
+        )
+    # A delegated signer can change the Session during signing.
+    if _iso_endpoint(client, method, target, context) != endpoint:
+        raise ValueError(f"{context} endpoint changed during signing")
+    response = client._request(
+        method,
+        target,
+        data=payload,
+        headers=headers,
+        timeout=timeout,
+        stream=True,
+        allow_retry=False,
+        allow_redirects=False,
+    )
+    try:
+        url = getattr(response, "url", None)
+        if getattr(response, "history", None) or (url is not None and url != endpoint):
+            raise RuntimeError(f"{context} response did not come from the requested endpoint")
+        if 200 <= response.status_code < 300 and "x-iroha-reject-code" in response.headers:
+            raise RuntimeError(f"{context} success response must not include x-iroha-reject-code")
+    except BaseException:
+        response.close()
+        raise
+
+    client._expect_status(response, (200,) if payload is None else (202,))
     record = client._bounded_strict_json_object_response(response, _ISO_RESPONSE_MAX_BYTES, context)
     if record is not None:
         message_id = record.get("message_id")
@@ -462,27 +526,14 @@ def submit_iso_message(
 
     profile_id = _require_profile(profile, f"{context}.profile")
     target = path if profile_id is None else f"{path}?{urlencode({'profile': profile_id})}"
-    headers = _signed_headers(client, "POST", target, payload, context)
-    headers.update(
-        {
-            "Content-Type": content_type.strip()
-            if isinstance(content_type, str) and content_type.strip()
-            else "application/xml",
-            "Accept": "application/json",
-        }
-    )
-    response = client._request(
-        "POST",
+    record = _request_iso_record(
+        client,
         target,
-        data=payload,
-        headers=headers,
+        payload=payload,
+        content_type=content_type,
         timeout=timeout,
-        stream=True,
-        allow_retry=False,
-        allow_redirects=False,
+        context=context,
     )
-    client._expect_status(response, (202,))
-    record = _iso_response(client, response, context)
     if record is not None:
         reported = record.get("payload_hash")
         if reported is not None and reported != hashlib.sha256(payload).hexdigest():
@@ -499,16 +550,4 @@ def get_iso_message_status(
 ) -> Optional[Any]:
     """Sign and dispatch one existing ISO status read exactly once."""
 
-    headers = _signed_headers(client, "GET", path, b"", context)
-    headers["Accept"] = "application/json"
-    response = client._request(
-        "GET",
-        path,
-        headers=headers,
-        timeout=timeout,
-        stream=True,
-        allow_retry=False,
-        allow_redirects=False,
-    )
-    client._expect_status(response, (200,))
-    return _iso_response(client, response, context)
+    return _request_iso_record(client, path, timeout=timeout, context=context)

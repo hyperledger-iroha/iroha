@@ -327,6 +327,8 @@ pub struct Checks {
     pub cq: bool,
     /// Machines allowed to halt (injected corruption or divergence), for O-HALT.
     pub may_halt: Vec<usize>,
+    /// Machine, instance and mandatory restart outcome for a targeted record fault.
+    pub required_halt: Option<(usize, usize, crate::api::HaltReason)>,
     /// Machines allowed to report executor failures or mismatches (injected divergence,
     /// O-FAULT).
     pub may_fault: Vec<usize>,
@@ -349,6 +351,7 @@ impl Default for Checks {
             txp: false,
             cq: false,
             may_halt: Vec::new(),
+            required_halt: None,
             may_fault: Vec::new(),
             no_view_change: false,
             stalled: Vec::new(),

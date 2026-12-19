@@ -2584,10 +2584,14 @@ actual signers, while retaining the complete original nonsigning account roster.
 Current signature authentication and revocation still apply. While the same
 authenticated World cut contains staged private-settlement locks, generic
 resource updates must preserve the fixed 4 MiB complete continuation frame,
-sixteen signer slots and the existing block reserve. Before queuing a Register,
-Torii checks the generic transaction and signature limits on the same committed
-view as the carrier reservation. Even a single-key Register creates a lock
-that requires the full cleanup allowance. Final-candidate validation sees
+sixteen signer slots and the existing block reserve. The dedicated Torii route
+and the shared transaction queue each check the generic limits and the Register
+reservation against one committed view. This also covers ordinary signed
+submissions that skip the dedicated route. Even a single-key Register requires
+the full cleanup allowance. A local allocation refusal while projecting the
+continuation defers admission so the same signed transaction can be retried.
+Finalize and Abort retain the fixed cleanup frame when the limit for new
+registrations falls. Final-candidate validation sees
 newly registered locks before publication. Snapshot checks use the matching
 current or predecessor cut. With no such obligations and no explicit extension,
 the immutable baseline does not impose new generic transaction/signature floors

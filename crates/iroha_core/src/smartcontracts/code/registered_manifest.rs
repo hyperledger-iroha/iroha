@@ -111,9 +111,7 @@ impl<'a> RegisteredManifest<'a> {
         embedded: ContractManifest,
     ) -> bool {
         match self {
-            Self::Baseline(m) => {
-                profile != ivm::IvmProfileId::C10_ABI_V1 && m.same_signed_content(&embedded)
-            }
+            Self::Baseline(m) => m.same_signed_content(&embedded),
             Self::C10(m) => {
                 profile == ivm::IvmProfileId::C10_ABI_V1
                     && ContractManifestC10V1::try_from(embedded)

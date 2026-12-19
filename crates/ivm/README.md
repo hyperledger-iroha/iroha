@@ -46,7 +46,7 @@ Kotodama smart contracts compile to IVM bytecode (`.to`); they do not target “
 ## Status
 
 - Implemented:
-  - Two engines selected by authenticated profile: the frozen baseline engine that ABI V1 selects (Taira's installed instruction set: 49-byte header, 256 registers, vector, cryptographic and zero-knowledge opcodes) and the C10 profile, which the following bullets describe.
+  - One ABI V1 interpreter for every selected host policy.
   - 32 general-purpose registers with privacy tags and a 32-leaf Merkle commitment; five-bit register fields.
   - Region-based memory with permissions and alignment checks; bulk copy helpers.
   - A 58-opcode instruction set (scalar arithmetic, 64-bit memory, typed literals, control flow and host calls) with no vector, cryptographic or zero-knowledge opcodes; contracts reach hashing and signature verification through syscalls.
@@ -87,17 +87,10 @@ High-level smart contract language targeting IVM bytecode:
 
 ## Features
 
-ABI V1, as every root selects it, runs the frozen baseline engine
-(`ivm::IvmProfileId::BASELINE_ABI_V1`): the 49-byte program header, 256 general-purpose registers,
-8-bit `SCALL` plus the 24-bit `SYSTEM`/`SCALLX` form, the vector, cryptographic and zero-knowledge
-opcodes, and a header `max_cycles` budget converted into gas. The instruction-set, register and
-gas descriptions in this section are those of the C10 profiles, which are selected separately:
-the runtime lifecycle profile, and C10's own ABI V1 surface (`iroha.ivm.c10.v1`, the
-`koto --host-profile iroha.ivm.c10.v1` target), which no root selects until a governed change set
-activates the release addition `iroha.runtime.ivm_c10.v1` (not yet published). A nested contract
-call never crosses profiles: `CALL_CONTRACT` refuses a callee of another profile; see
-[`docs/opcodes.md`](docs/opcodes.md) and
-[`specs/runtime/ivm_baseline_and_c10_profiles.md`](../../specs/runtime/ivm_baseline_and_c10_profiles.md).
+Kotodama and IVM use one instruction set and one [48-byte ABI V1 header](../../specs/ivm_header.md).
+The default compiler, loader and verifier use `iroha.ivm.c10.v1`. Each additional
+[host policy](../../specs/runtime/ivm_host_profiles.md) requires a matching committed
+selection and ABI hash. Nested contract calls stay within the caller's policy.
 
 - **Register-based ISA:** 32 general-purpose **64-bit** registers (`r0`–`r31`) with `r0` fixed at zero. In zero-knowledge mode each register carries a 1-bit privacy tag. The ISA supports arithmetic (ADD, SUB, MUL, DIV, etc.), logic (AND, OR, XOR), memory loads/stores, control flow (jumps and branches), and system calls.
 - **One Canonical Encoding:** Every executable instruction is one aligned 32-bit word. Program loading rejects compact and mixed-width streams before execution.
@@ -112,7 +105,7 @@ call never crosses profiles: `CALL_CONTRACT` refuses a callee of another profile
  - **Apple Metal (feature: `metal`, macOS-only):** When enabled and a compatible device is present, Metal kernels accelerate the host-side vector helpers (`vadd*`, `vand`, `vxor`, `vor`) and SHA‑256 compression. The code is not compiled on non-macOS targets and falls back to CPU/SIMD when Metal is unavailable or disabled.
  - **CUDA (feature: `cuda`):** Linux/Windows daemon dependencies select the existing CUDA feature automatically. One source-owned optional authenticated bundle retains exact bytes through admission and launch. Current absent approval permits CPU-capable ordinary builds in every profile; supplied unreviewed, incomplete or malformed material fails integrity. No ordinary build or startup invokes a CUDA compiler.
 - **ZK mode and execution proofs:** ZK mode tracks privacy tags, private memory and bounded diagnostic execution traces. Trace digests and Merkle logs do not prove execution correctness. Core rejects every `IvmProved` invocation and raw private-input access. Production private invocation requires the complete native STARK execution relation and authenticated finalized State foundation tracked in the [completion goals](../../specs/kotodama_ivm_completion.md).
-- **Program Hashing:** When a program is loaded the VM computes a SHA-256 hash of the code. It can be obtained via `IVM::code_hash()` and supplied as a public input so verifiers agree on the exact contract that was executed.
+- **Program hashing** uses `contract_code_hash` over the entire self-describing artifact including its header. `IVM::load_code` hashes the raw instruction image.
 - **Turing Complete & Gas-Limited:** Branching, jumping and memory operations allow any algorithm to be expressed. A contract must also supply a gas budget, ensuring execution halts deterministically.
 - **Optimised for Financial Operations:** Fast 64-bit arithmetic and register access keep asset calculations efficient, suitable for high-throughput ledgers.
 - **Bulk Memory Helpers:** `load_bytes` and `store_bytes` efficiently copy contiguous regions, speeding up cryptographic hashing and serialization.
@@ -154,33 +147,21 @@ unchanged memory.
 
 ## Opcode Reference
 
-IVM standardises on the wide encoding (8-bit primary opcode + three 8-bit operand slots). ABI V1 runs the baseline engine, whose primary opcode ranges are:
-
-- **0x01-0x2A:** Integer arithmetic and logical operations (`ADD`, `SUB`, `MULH`, `DIVU`, `ADDI`, `GCD`, `MEAN`, …).
-- **0x30-0x35:** Memory and indexed-literal access (`LOAD64`, `STORE64`, `LOAD128`, `STORE128`, `LDLIT`, `LDI64`).
-- **0x40-0x4B:** Control flow (`BEQ`, `BNE`, `JAL`, `JR`, `HALT`, `JMP`, `JALS`).
-- **0x60-0x62:** System helpers (`SCALL`, `GETGAS`, `SYSTEM`).
-- **0x70-0x78 / 0x80-0x8A:** Vector and cryptographic primitives (`VADD32`, `SETVL`, `PARBEGIN`, `SHA256BLOCK`, `POSEIDON6`, `AESENC`, `ED25519VERIFY`, …).
-- **0x8B-0x9F:** Unassigned and rejected in ABI V1.
-- **0xA0-0xA6:** Zero-knowledge field operations (`ASSERT`, `FADD`, `ASSERT_RANGE`).
-
-The C10 profile admits only these opcodes:
+The high byte of each 32-bit instruction identifies its opcode. The remaining 24 bits encode operands.
 
 - **0x01-0x2A:** Integer arithmetic and logical operations (`ADD`, `SUB`, `MULH`, `DIVU`, `ADDI`, `GCD`, `MEAN`, …).
 - **0x30, 0x31, 0x34, 0x35:** Memory and indexed-literal access (`LOAD64`, `STORE64`, `LDLIT`, `LDI64`).
 - **0x40-0x46, 0x48-0x4B:** Control flow (`BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU`, `JAL`, `JALR`, `HALT`, `JMP`, `JALS`).
 - **0x60:** Host call (`SCALL`, 24-bit syscall number).
 
-Under C10 every other opcode byte is unassigned and is rejected with `VMError::InvalidOpcode` carrying that byte, both at artifact admission and at runtime. The C10 instruction set has no vector, cryptographic or zero-knowledge opcodes: contracts reach hashing and signature verification through syscalls.
+Every other primary opcode is unassigned and rejected.
 
 See [`docs/opcodes.md`](docs/opcodes.md) for the full opcode tables, operand conventions, and encoding details. The canonical helpers in `encoding::wide` and `instruction::wide` cover the entire surface and are used throughout Kotodama and the runtime.
 
 ## Syscall Interface (ISI)
 
-Smart contracts interact with the host ledger through `SCALL` (opcode `0x60`)
-for 8-bit syscall ids and `SYSTEM`/`SCALLX` (opcode `0x62`) for 24-bit syscall
-ids; under the C10 profile, `SCALL`'s 24-bit operand is the syscall number. The number selects an "Iroha Special Instruction" (ISI) whose
-numeric assignments are listed in
+Contracts invoke ledger services through `SCALL` (opcode `0x60`). Its 24-bit
+operand selects a syscall. The numeric assignments are listed in
 [`syscalls.rs`](src/syscalls.rs).  The host implementation determines the exact
 semantics and gas costs of these calls. Before dispatch, each host provides a
 side-effect-free upper gas quote; the VM reserves it before entering host code
@@ -348,7 +329,7 @@ scheduling.
 
 ## Example Programs
 
-IVM programs consist of simple assembly instructions operating on 256
+IVM programs consist of simple assembly instructions operating on 32
 general‑purpose registers. Below are a few toy programs illustrating the style
 of assembly understood by the VM. Pseudocode labels are used for clarity.
 

@@ -380,8 +380,8 @@ fn ingress_status_retry_delay(error: &iroha::Error) -> Option<Duration> {
         _ => None,
     }
 }
-fn ingress_readiness_before_deadline(
-    latest: &[u64; INGRESS_OBSERVER_COUNT],
+fn ingress_readiness_before_deadline<const N: usize>(
+    latest: &[u64; N],
     target: u64,
     now: tokio::time::Instant,
     deadline: tokio::time::Instant,
@@ -390,7 +390,64 @@ fn ingress_readiness_before_deadline(
         now < deadline,
         "ingress applied readiness did not reach {target} before its deadline: {latest:?}"
     );
+    ensure!(N > 0 && target > 0, "missing readers or applied height");
     Ok(latest.iter().all(|height| *height >= target))
+}
+/// Observe every candidate reader in one successful round under the original
+/// absolute deadline. A busy response cannot reuse an earlier observation.
+async fn wait_for_applied_readers<const N: usize>(
+    readers: [&Client; N],
+    target: u64,
+    deadline: tokio::time::Instant,
+) -> Result<[u64; N]> {
+    let mut latest = [0_u64; N];
+    loop {
+        let mut delay = STATUS_POLL_INTERVAL;
+        let mut complete_snapshot = true;
+        for (index, client) in readers.into_iter().enumerate() {
+            ingress_readiness_before_deadline(
+                &latest,
+                target,
+                tokio::time::Instant::now(),
+                deadline,
+            )?;
+            let status = tokio::time::timeout_at(deadline, client.client().status().get())
+                .await
+                .wrap_err_with(|| format!("ingress applied readiness timed out: {latest:?}"))?;
+            ingress_readiness_before_deadline(
+                &latest,
+                target,
+                tokio::time::Instant::now(),
+                deadline,
+            )?;
+            match status {
+                Ok(status) => latest[index] = status.blocks,
+                Err(error) => match ingress_status_retry_delay(&error) {
+                    Some(retry_delay) => {
+                        complete_snapshot = false;
+                        delay = delay.max(retry_delay);
+                    }
+                    None => return Err(eyre!(error)),
+                },
+            }
+        }
+        let ready = ingress_readiness_before_deadline(
+            &latest,
+            target,
+            tokio::time::Instant::now(),
+            deadline,
+        )?;
+        if complete_snapshot && ready {
+            return Ok(latest);
+        }
+        tokio::time::sleep_until(
+            tokio::time::Instant::now()
+                .checked_add(delay)
+                .unwrap_or(deadline)
+                .min(deadline),
+        )
+        .await;
+    }
 }
 fn multilane_da_proof_policy_bundle() -> DaProofPolicyBundle {
     let lane_count = NonZeroU32::new(3).expect("lane count");
@@ -1154,9 +1211,25 @@ fn decode_transaction_submission_receipt(
     );
     decode_from_bytes(body).wrap_err("decode negotiated canonical Norito transaction receipt")
 }
+// This checks the proxy receipt's integrity and request identity. Only the
+// original ledger hash on the authoritative reader establishes execution.
+fn check_routed_receipt(
+    receipt: &TransactionSubmissionReceipt,
+    transaction: &SignedTransaction,
+) -> Result<()> {
+    receipt
+        .verify()
+        .wrap_err("invalid routed receipt signature")?;
+    ensure!(
+        receipt.payload.signed_transaction_hash == Some(transaction.hash())
+            && receipt.payload.entrypoint_hash == transaction.hash_as_entrypoint(),
+        "proxy receipt belongs to a different request"
+    );
+    Ok(())
+}
+
 async fn submit_transaction_and_expect_route(
     submitter: &Client,
-    _confirmation_client: &Client,
     transaction: &SignedTransaction,
     expected_lane_id: LaneId,
     expected_dataspace_id: DataSpaceId,
@@ -1200,6 +1273,7 @@ async fn submit_transaction_and_expect_route(
     let receipt = response
         .receipt
         .ok_or_else(|| eyre!("{context}: missing transaction submission receipt"))?;
+    check_routed_receipt(&receipt, transaction)?;
     Ok(receipt)
 }
 fn expect_proxy_route_headers(
@@ -1445,7 +1519,7 @@ fn require_manifest_publish_rejection(
     client: &Client,
     transaction: &SignedTransaction,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<(NonZeroU64, Instant)> {
     let timeout = deadline
         .checked_duration_since(Instant::now())
         .ok_or_else(|| eyre!("manifest rejection deadline exhausted"))?;
@@ -1470,10 +1544,18 @@ fn require_manifest_publish_rejection(
     };
     failure.validate_for_hash(transaction.hash())?;
     let status = &failure.response().status;
+    let height = status
+        .block_height
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| eyre!("manifest rejection has no committed height"))?;
     ensure!(
-        status.kind == "Rejected" && status.block_height.is_some_and(|height| height > 0),
+        status.kind == "Rejected",
         "expected a committed manifest publication rejection, got {status:?}"
     );
+    // Rejection details and the routed absence read share one observation
+    // window, bounded by the original transaction deadline.
+    let deadline = deadline.min(Instant::now() + STATUS_WAIT_TIMEOUT);
+    let observer = client.client().with_request_deadline(deadline);
     ensure!(
         Instant::now() < deadline,
         "manifest rejection details deadline exhausted"
@@ -1487,7 +1569,7 @@ fn require_manifest_publish_rejection(
         Instant::now() < deadline,
         "manifest rejection details arrived late"
     );
-    Ok(())
+    Ok((height, deadline))
 }
 fn account_assets_response_contains(
     body: &JsonValue,
@@ -1986,130 +2068,97 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
     // active routes; a downloaded Kura block or consensus tip is insufficient.
     rt.block_on(async {
         let deadline = tokio::time::Instant::now() + STATUS_WAIT_TIMEOUT;
-        let mut latest = [0_u64; INGRESS_OBSERVER_COUNT];
         loop {
-            let mut delay = STATUS_POLL_INTERVAL;
-            let mut complete_snapshot = true;
-            for (index, client) in [&bob_via_ds1, &alice_via_ds2].into_iter().enumerate() {
-                ingress_readiness_before_deadline(
-                    &latest,
-                    lane_sync_height,
-                    tokio::time::Instant::now(),
-                    deadline,
-                )?;
-                let status = tokio::time::timeout_at(deadline, client.client().status().get())
-                    .await
-                    .wrap_err_with(|| format!("ingress applied readiness timed out: {latest:?}"))?;
-                ingress_readiness_before_deadline(
-                    &latest,
-                    lane_sync_height,
-                    tokio::time::Instant::now(),
-                    deadline,
-                )?;
-                match status {
-                    Ok(status) => latest[index] = status.blocks,
-                    Err(error) => match ingress_status_retry_delay(&error) {
-                        Some(retry_delay) => {
-                            complete_snapshot = false;
-                            delay = delay.max(retry_delay);
-                        }
-                        None => return Err(eyre!(error)),
-                    },
-                }
-            }
-            let ready = ingress_readiness_before_deadline(
-                &latest,
+            let latest = wait_for_applied_readers(
+                [&bob_via_ds1, &alice_via_ds2],
                 lane_sync_height,
-                tokio::time::Instant::now(),
                 deadline,
-            )?;
-            if complete_snapshot && ready {
-                // Every possible authoritative peer must have the exact registered
-                // ingress identities before any delegated read can be dispatched.
-                // Share the original readiness deadline, including all query I/O.
-                let mut registered_everywhere = true;
-                for peer in network.all_peers() {
-                    ingress_readiness_before_deadline(
-                        &latest,
-                        lane_sync_height,
-                        tokio::time::Instant::now(),
-                        deadline,
-                    )?;
-                    let client = peer.client();
-                    let account = client.account_client();
-                    let mut rows = tokio::time::timeout_at(
-                        deadline,
-                        account
-                            .query(FindPeers)
-                            .with_fetch_size(FetchSize {
-                                fetch_size: NonZeroU64::new(
-                                    u64::try_from(TOTAL_PEERS + INGRESS_OBSERVER_COUNT)
-                                        .expect("fixture peer count fits u64"),
-                                ),
-                            })
-                            .execute(),
-                    )
-                    .await
-                    .wrap_err("ingress registry readiness timed out")??;
+            )
+            .await?;
+            // Every possible authoritative peer must have the exact registered
+            // ingress identities before any delegated read can be dispatched.
+            // Share the original readiness deadline, including all query I/O.
+            let mut registered_everywhere = true;
+            for peer in network.all_peers() {
+                ingress_readiness_before_deadline(
+                    &latest,
+                    lane_sync_height,
+                    tokio::time::Instant::now(),
+                    deadline,
+                )?;
+                let client = peer.client();
+                let account = client.account_client();
+                let mut rows = tokio::time::timeout_at(
+                    deadline,
+                    account
+                        .query(FindPeers)
+                        .with_fetch_size(FetchSize {
+                            fetch_size: NonZeroU64::new(
+                                u64::try_from(TOTAL_PEERS + INGRESS_OBSERVER_COUNT)
+                                    .expect("fixture peer count fits u64"),
+                            ),
+                        })
+                        .execute(),
+                )
+                .await
+                .wrap_err("ingress registry readiness timed out")??;
+                ensure!(
+                    !rows.has_more(),
+                    "ingress registry query must be one complete bounded page"
+                );
+                let mut registry = Vec::new();
+                while let Some(row) = rows.next().await {
+                    registry.push(row?);
                     ensure!(
-                        !rows.has_more(),
-                        "ingress registry query must be one complete bounded page"
-                    );
-                    let mut registry = Vec::new();
-                    while let Some(row) = rows.next().await {
-                        registry.push(row?);
-                        ensure!(
-                            registry.len() <= TOTAL_PEERS + INGRESS_OBSERVER_COUNT,
-                            "ingress registry exceeded the fixture's exact bound"
-                        );
-                    }
-                    ingress_readiness_before_deadline(
-                        &latest,
-                        lane_sync_height,
-                        tokio::time::Instant::now(),
-                        deadline,
-                    )?;
-                    registered_everywhere &=
-                        ingress_registry_matches(&registry, &expected_registry);
-                    let operator = client.client().with_request_deadline(deadline.into_std());
-                    let status = tokio::time::timeout_at(
-                        deadline,
-                        integration_tests::sync::run_on_dedicated_thread(move || {
-                            operator.get_sumeragi_status()
-                        }),
-                    )
-                    .await
-                    .wrap_err("ingress consensus role observation timed out")???;
-                    ingress_readiness_before_deadline(
-                        &latest,
-                        lane_sync_height,
-                        tokio::time::Instant::now(),
-                        deadline,
-                    )?;
-                    let expected_signer = network
-                        .validators()
-                        .iter()
-                        .any(|voter| voter.id() == peer.id())
-                        .then(|| peer.id().public_key().clone());
-                    ensure!(
-                        status.halted.is_none() && status.signer == expected_signer,
-                        "peer registration changed the current signing role for {}",
-                        peer.id()
+                        registry.len() <= TOTAL_PEERS + INGRESS_OBSERVER_COUNT,
+                        "ingress registry exceeded the fixture's exact bound"
                     );
                 }
-                if registered_everywhere {
-                    ingress_readiness_before_deadline(
-                        &latest,
-                        lane_sync_height,
-                        tokio::time::Instant::now(),
-                        deadline,
-                    )?;
-                    return Ok::<(), eyre::Report>(());
-                }
+                ingress_readiness_before_deadline(
+                    &latest,
+                    lane_sync_height,
+                    tokio::time::Instant::now(),
+                    deadline,
+                )?;
+                registered_everywhere &= ingress_registry_matches(&registry, &expected_registry);
+                let operator = client.client().with_request_deadline(deadline.into_std());
+                let status = tokio::time::timeout_at(
+                    deadline,
+                    integration_tests::sync::run_on_dedicated_thread(move || {
+                        operator.get_sumeragi_status()
+                    }),
+                )
+                .await
+                .wrap_err("ingress consensus role observation timed out")???;
+                ingress_readiness_before_deadline(
+                    &latest,
+                    lane_sync_height,
+                    tokio::time::Instant::now(),
+                    deadline,
+                )?;
+                let expected_signer = network
+                    .validators()
+                    .iter()
+                    .any(|voter| voter.id() == peer.id())
+                    .then(|| peer.id().public_key().clone());
+                ensure!(
+                    status.halted.is_none() && status.signer == expected_signer,
+                    "peer registration changed the current signing role for {}",
+                    peer.id()
+                );
+            }
+            if registered_everywhere {
+                ingress_readiness_before_deadline(
+                    &latest,
+                    lane_sync_height,
+                    tokio::time::Instant::now(),
+                    deadline,
+                )?;
+                return Ok::<(), eyre::Report>(());
             }
             tokio::time::sleep_until(
                 tokio::time::Instant::now()
-                    .checked_add(delay)
+                    .checked_add(STATUS_POLL_INTERVAL)
                     .unwrap_or(deadline)
                     .min(deadline),
             )
@@ -2181,7 +2230,6 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
         };
         submit_transaction_and_expect_route(
             &alice_via_ds2,
-            &alice_on_ds1,
             &alice_probe,
             ds1_lane_id,
             ds1_dataspace_id,
@@ -2213,7 +2261,6 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
         };
         submit_transaction_and_expect_route(
             &bob_via_ds1,
-            &bob_on_ds2,
             &bob_probe,
             ds2_lane_id,
             ds2_dataspace_id,
@@ -2424,16 +2471,32 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
         payload.fee_payment = quote.intent;
         Ok::<_, eyre::Report>(account.sign_transaction(payload)?)
     })?;
+    let finality_deadline = Instant::now() + bob_via_ds1.client().transaction_status_timeout();
     rt.block_on(submit_transaction_and_expect_route(
         &bob_via_ds1,
-        &bob_on_ds2,
         &unauthorized_publish_tx,
         ds2_lane_id,
         ds2_dataspace_id,
         "bob unauthorized manifest publish via ds1 ingress should reject on ds2",
     ))?;
-    let rejection_deadline = Instant::now() + STATUS_WAIT_TIMEOUT;
-    require_manifest_publish_rejection(&bob_on_ds2, &unauthorized_publish_tx, rejection_deadline)?;
+    let (rejection_height, rejection_deadline) = require_manifest_publish_rejection(
+        &bob_on_ds2,
+        &unauthorized_publish_tx,
+        finality_deadline,
+    )?;
+    // An empty pre-rejection State would give the same answer. Require the
+    // observer and every possible forwarding target to apply this carrier.
+    let readers: [Client; TOTAL_PEERS + INGRESS_OBSERVER_COUNT] = network
+        .all_peers()
+        .map(|peer| peer.client())
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| eyre!("unexpected manifest reader roster"))?;
+    rt.block_on(wait_for_applied_readers(
+        readers.each_ref(),
+        rejection_height.get(),
+        rejection_deadline.into(),
+    ))?;
     rt.block_on(require_manifest_api_absence(
         &alice_via_ds1,
         &manifest_uaid_literal,
@@ -2984,6 +3047,21 @@ mod tests {
         );
     }
     #[test]
+    fn manifest_absence_requires_every_reader_to_apply_the_rejection_before_deadline() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + super::STATUS_WAIT_TIMEOUT;
+        let mut heights = [7; super::TOTAL_PEERS + super::INGRESS_OBSERVER_COUNT];
+        for index in 0..heights.len() {
+            heights[index] = 6;
+            assert!(!super::ingress_readiness_before_deadline(&heights, 7, now, deadline).unwrap());
+            heights[index] = 8;
+        }
+        assert!(super::ingress_readiness_before_deadline(&heights, 7, now, deadline).unwrap());
+        assert!(super::ingress_readiness_before_deadline(&heights, 7, deadline, deadline).is_err());
+        assert!(super::ingress_readiness_before_deadline(&[], 7, now, deadline).is_err());
+        assert!(super::ingress_readiness_before_deadline(&heights, 0, now, deadline).is_err());
+    }
+    #[test]
     fn versioned_signed_transaction_encoder_prefixes_v1_and_roundtrips_payload() {
         let network_id = NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
@@ -3072,6 +3150,51 @@ mod tests {
         assert_eq!(request.headers()[CONTENT_TYPE], "application/x-norito");
         assert_eq!(request.headers().get_all(ACCEPT).iter().count(), 1);
         assert_eq!(request.headers()[ACCEPT], "application/x-norito");
+    }
+    #[test]
+    fn proxy_receipt_must_bind_the_original_entrypoint_and_signed_hash() {
+        use iroha_data_model::transaction::{
+            TransactionSubmissionReceipt, TransactionSubmissionReceiptPayload,
+        };
+        let network = NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+                b"receipt genesis",
+            )),
+        );
+        let tx = TransactionBuilder::new(
+            network,
+            ALICE_ID.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "receipt identity".to_owned())])
+        .sign(ALICE_KEYPAIR.private_key());
+        let payload = TransactionSubmissionReceiptPayload {
+            entrypoint_hash: tx.hash_as_entrypoint(),
+            signed_transaction_hash: Some(tx.hash()),
+            submitted_at_ms: 123,
+            submitted_at_height: 4,
+            signer: ALICE_KEYPAIR.public_key().clone(),
+        };
+        let sign =
+            |payload| TransactionSubmissionReceipt::try_sign(payload, &ALICE_KEYPAIR).unwrap();
+        let mut receipt = sign(payload.clone());
+        super::check_routed_receipt(&receipt, &tx).unwrap();
+        receipt.payload.submitted_at_height += 1;
+        assert!(super::check_routed_receipt(&receipt, &tx).is_err());
+        let mut wrong = payload.clone();
+        wrong.entrypoint_hash =
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"other entrypoint"));
+        assert!(super::check_routed_receipt(&sign(wrong), &tx).is_err());
+        for hash in [
+            None,
+            Some(iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(
+                b"other signed hash",
+            ))),
+        ] {
+            let mut wrong = payload.clone();
+            wrong.signed_transaction_hash = hash;
+            assert!(super::check_routed_receipt(&sign(wrong), &tx).is_err());
+        }
     }
     #[test]
     fn transaction_receipt_decoder_requires_declared_canonical_norito() {

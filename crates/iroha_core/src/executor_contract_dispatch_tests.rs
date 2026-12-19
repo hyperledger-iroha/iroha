@@ -1578,12 +1578,13 @@ fn migrate_fails_on_invalid_bytecode() {
     let mut prog = Vec::new();
     // Start with a fully valid authenticated header so rejection exercises the
     // oversized code section rather than an earlier metadata failure.
-    prog.extend_from_slice(&crate::ivm_test_support::baseline_header(
-        ivm::ProgramMetadata {
-            max_cycles: 1_000,
+    prog.extend_from_slice(
+        &ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default_for(1, 1, 1)
-        },
-    ));
+        }
+        .encode(),
+    );
     // Oversized code
     let heap_start =
         usize::try_from(ivm::Memory::HEAP_START).expect("HEAP_START fits within usize");

@@ -1,4 +1,4 @@
-//! Submit a registered baseline IVM contract with a normal account on a disposable Rust network.
+//! Submit a registered ABI V1 IVM contract with a normal account on a disposable Rust network.
 use std::{env, fs, num::NonZeroU64, path::Path};
 
 use eyre::{Result, ensure, eyre};

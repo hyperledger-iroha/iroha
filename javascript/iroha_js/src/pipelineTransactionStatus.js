@@ -27,7 +27,8 @@ export function captureTransactionWaiter(client, builtIn, subscribeAbort, timeou
     options, subscribeAbort, () => timeoutError(hash, options.timeoutMs),
     async (signal, checkDeadline) => {
       checkDeadline();
-      const result = await Reflect.apply(wait, client, [hash, { ...options, signal }]);
+      const pending = Reflect.apply(wait, client, [hash, { ...options, signal }]);
+      const result = typeof pending?.then === "function" ? await pending : pending;
       checkDeadline();
       // Rejections from the waiter retain their typed status and timeout details.
       // A fulfilled promise must still establish the requested transaction's result.
@@ -76,15 +77,22 @@ export function assertPipelineTransactionStatusMiss(text, contentType, hash, sco
 // observations and delays. They retain their own response and error types.
 export async function pollPipelineTransactionStatus({
   intervalMs, timeoutMs, maxAttempts, signal, onStatus,
-  read, classify, statusError, timeoutError, subscribeAbort,
+  client, hash, headers, classify, statusError, timeoutError, subscribeAbort,
 }) {
   let attempts = 0;
   let payload = null;
   const poll = async (readSignal, checkDeadline, delay) => {
     for (;;) {
       checkDeadline();
+      const read = client.getTransactionStatus;
+      // A delegated method lookup can cancel the operation or consume the budget.
+      checkDeadline();
+      const options = { signal: readSignal, scope: "global" };
+      if (headers !== undefined) options.headers = { ...headers };
       attempts += 1;
-      const observed = await read(readSignal);
+      const pending = Reflect.apply(read, client, [hash, options]);
+      // Awaiting a plain record would let a queued callback recycle it first.
+      const observed = typeof pending?.then === "function" ? await pending : pending;
       checkDeadline();
       // A delegated reader may reuse its record while an observer awaits.
       // Only a validated, on-time snapshot can replace the timeout diagnostic.

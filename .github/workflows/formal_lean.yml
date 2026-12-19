@@ -7,6 +7,8 @@ on:
     paths:
       - "formal/lean/**"
       - "ci/install_pinned_lean.sh"
+      - "ci/provision_hosted_build_swap.py"
+      - "scripts/tests/hosted_build_swap_test.py"
       - "ci/sumeragi_last_row.sh"
       - "scripts/tests/sumeragi_last_row_ci_test.py"
       - ".github/workflows/nightly_sumeragi_soak.yml"
@@ -125,6 +127,7 @@ on:
       - "crates/iroha_core/src/**"
       - "crates/iroha_data_model/src/**"
       - "crates/iroha_executor_data_model/src/**"
+      - "crates/ivm_abi/src/metadata/program_header.rs"
       - ".github/workflows/formal_lean.yml"
   workflow_dispatch:
 
@@ -135,12 +138,27 @@ concurrency:
   group: formal-lean-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+# Both the MIR translation and native conformance jobs compile iroha_core.
+env:
+  CARGO_BUILD_JOBS: "2"
+
 jobs:
   lean:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &reserve_core_capacity
+        name: Reserve capacity for the Core build
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          python3 -I -S ci/provision_hosted_build_swap.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
@@ -238,7 +256,7 @@ jobs:
       - name: Exercise the checkers' rejection controls
         run: |
           python3 -m pip install --disable-pip-version-check pytest
-          python3 -B -m pytest -q scripts/tests/sumeragi_last_row_ci_test.py
+          python3 -B -m pytest -q scripts/tests/hosted_build_swap_test.py scripts/tests/sumeragi_last_row_ci_test.py
           python3 -B -m pytest -q pytests/scripts/parliament_*_test.py
           python3 -B -m pytest -q pytests/scripts/isi_catalog_test.py pytests/scripts/isi_conformance_test.py
           python3 -B -m pytest -q scripts/fastpq/tests/test_deep_hiding_candidate.py -k current_q77_full_closure
@@ -263,6 +281,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *reserve_core_capacity
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:

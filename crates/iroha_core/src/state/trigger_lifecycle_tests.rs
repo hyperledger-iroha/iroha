@@ -441,11 +441,12 @@ fn lifecycle_executor_applies_create_enabled_and_remove_only_when_executed() {
     let mut block = state.block(header());
     // Bind the real signed-root budget required by the existing artifact apply
     // boundary. Host syscalls are driven directly below to isolate this seam.
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    }
+    .encode();
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let signed = TransactionBuilder::new(
         state.network_id,
         ALICE_ID.clone(),
@@ -573,12 +574,8 @@ fn lifecycle_compact_wire_identity_and_unchanged_ivm_abi() {
         "89515a0cd3212939c24bbd048a38ceb464e45623d5e6aca0d3318b0fded6479b"
     );
     assert_eq!(
-        abi,
-        [
-            0x9e, 0xfc, 0x17, 0x99, 0xb2, 0x41, 0xb8, 0x7b, 0x11, 0xae, 0x2a, 0x86, 0x70, 0xa1,
-            0x3a, 0xe6, 0x2a, 0xe5, 0x6f, 0xef, 0xb4, 0x7e, 0xfd, 0xb3, 0xdd, 0x51, 0xc1, 0xc5,
-            0x53, 0x96, 0x36, 0x23
-        ]
+        hex::encode(abi),
+        "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5"
     );
 }
 

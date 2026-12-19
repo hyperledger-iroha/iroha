@@ -115,6 +115,38 @@ typedef struct ConnectNoritoSorafsReferenceBundlePayload {
 // ---------------- Bridge ABI ----------------
 uint32_t connect_norito_bridge_abi_version(void);
 
+// Local Parliament wallet. Import the ABI-34 bridge and require wallet revision 1.
+// UTF-8 strings are length-delimited, without a terminator. Body, authenticated
+// seal and current whole board are canonical Norito bytes. Inputs are borrowed
+// only for the call. No signing key, credential, intent or proving tape crosses
+// this boundary. No function performs network I/O or grants production authority.
+// Register/vote return a positive single-use job or zero. At most four jobs are
+// live at once. Always finish or close. Buffer calls return zero on success,
+// nonzero on refusal, and clear both valid output slots on failure. Use
+// connect_norito_free on success. All output slots must be disjoint and writable.
+uint32_t connect_norito_parliament_wallet_revision_v1(void);
+int64_t connect_norito_parliament_wallet_register_v1(
+    const uint8_t* directory, size_t directory_len, const uint8_t* network, size_t network_len,
+    const uint8_t* account, size_t account_len, const uint8_t* body, size_t body_len,
+    const uint8_t* assignment_hex, size_t assignment_len);
+int32_t connect_norito_parliament_wallet_registration_frame_v1(
+    const uint8_t* json, size_t json_len, uint8_t** out, size_t* out_len);
+int32_t connect_norito_parliament_wallet_disclosure_v1(
+    const uint8_t* network, size_t network_len, const uint8_t* seal, size_t seal_len,
+    const uint8_t* board, size_t board_len, uint8_t** out, size_t* out_len);
+// Acknowledgement must echo the complete disclosure explicitly accepted by the voter.
+int64_t connect_norito_parliament_wallet_vote_v1(
+    const uint8_t* directory, size_t directory_len, const uint8_t* network, size_t network_len,
+    const uint8_t* seal, size_t seal_len, const uint8_t* board, size_t board_len,
+    const uint8_t* choice, size_t choice_len, const uint8_t* ack, size_t ack_len);
+// Finish waits and consumes the job, yielding the public registration JSON or
+// the stamped ballot frame. Cancel returns 1 if publication was suppressed.
+// Close drops the handle, cancelling outstanding work. If another thread is
+// finishing the job, join that call before assuming the worker has stopped.
+int32_t connect_norito_parliament_wallet_finish_v1(int64_t job, uint8_t** out, size_t* out_len);
+int32_t connect_norito_parliament_wallet_cancel_v1(int64_t job);
+void connect_norito_parliament_wallet_close_v1(int64_t job);
+
 // Independently signed runtime selects all six inputs. Authenticates historical Global tip only.
 // Output is bounded JSON {height:decimal-string,context_id:hex,block_hash:hex}; free with connect_norito_free.
 int32_t connect_norito_verify_fi_checkpoint_selection_v1(

@@ -12,6 +12,7 @@ import java.time.Duration
 import java.util.LinkedHashMap
 import java.util.Optional
 import java.util.Base64
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.Executor
@@ -162,8 +163,9 @@ class HttpClientTransport private constructor(
             config.wireFormatPreference().acceptHeader(),
             allowLocalDevelopmentHttp = config.allowLocalDevelopmentHttp(),
         )
-        return ensureTransactionSubmissionCompatibility()
-            .thenCompose { executeAccepted(request, "transaction JSON submit", 202, preserveUndispatchedFailure = true) }
+        return submitAfterCompatibility { submission ->
+            executeAccepted(request, "transaction JSON submit", 202, submission)
+        }
     }
 
     override fun submitTransactionEntrypoint(encodedVersionedEntrypoint: ByteArray): CompletableFuture<ClientResponse> {
@@ -175,9 +177,8 @@ class HttpClientTransport private constructor(
             config.wireFormatPreference().acceptHeader(),
             allowLocalDevelopmentHttp = config.allowLocalDevelopmentHttp(),
         )
-        return ensureTransactionSubmissionCompatibility().thenCompose {
-            notifyRequest(request)
-            executor.execute(request).handle { response, throwable ->
+        return submitAfterCompatibility { submission ->
+            dispatchObserved(request, submission).handle { response, throwable ->
                 if (throwable != null) {
                     val failure = unwrapCompletion(throwable)
                     val cause = if (failure is TransportRequestNotDispatchedException) failure.originalFailure else failure
@@ -186,18 +187,16 @@ class HttpClientTransport private constructor(
                     failed.completeExceptionally(cause)
                     return@handle failed
                 }
+                val context = "transaction entrypoint submit"
                 val statusCode = response.statusCode
-                if (statusCode != 202) {
-                    val error = ToriiApiException.fromResponse(
-                        statusCode,
-                        response.headers,
-                        response.body,
-                        "transaction entrypoint submit",
-                    )
-                    notifyFailure(request, error)
-                    return@handle CompletableFuture<ClientResponse>().also {
-                        it.completeExceptionally(error)
+                try {
+                    response.requireTransactionResponse(request.uri, context, 202)
+                    if (statusCode != 202) {
+                        throw ToriiApiException.fromResponse(statusCode, response.headers, response.body, context)
                     }
+                } catch (error: Exception) {
+                    notifyFailure(request, error)
+                    throw CompletionException(error)
                 }
                 val clientResponse = ClientResponse(
                     statusCode,
@@ -307,8 +306,9 @@ class HttpClientTransport private constructor(
             config.wireFormatPreference().acceptHeader(),
             allowLocalDevelopmentHttp = config.allowLocalDevelopmentHttp(),
         )
-        return ensureTransactionSubmissionCompatibility()
-            .thenCompose { executeAccepted(request, "transaction entrypoint JSON submit", 202, preserveUndispatchedFailure = true) }
+        return submitAfterCompatibility { submission ->
+            executeAccepted(request, "transaction entrypoint JSON submit", 202, submission)
+        }
     }
 
     override fun waitForTransactionStatus(hashHex: String, options: PipelineStatusOptions?): CompletableFuture<Map<String, Any>> {
@@ -2110,9 +2110,8 @@ class HttpClientTransport private constructor(
             allowLocalDevelopmentHttp = config.allowLocalDevelopmentHttp(),
         )
 
-        return ensureTransactionSubmissionCompatibility().thenCompose {
-            notifyRequest(request)
-            executor.execute(request).handle { response, throwable ->
+        return submitAfterCompatibility { submission ->
+            dispatchObserved(request, submission).handle { response, throwable ->
                 if (throwable != null) {
                     val cause = unwrapCompletion(throwable)
                     val error = if (cause is TransportRequestNotDispatchedException) {
@@ -2608,20 +2607,23 @@ class HttpClientTransport private constructor(
         return URI.create(if (base.endsWith("/")) base + normalized else "$base/$normalized")
     }
 
-    private fun ensureTransactionSubmissionCompatibility(): CompletableFuture<Unit> {
+    /** A cancelled dependent future alone cannot stop the active probe or POST. */
+    private fun submitAfterCompatibility(
+        submit: (CompletableFuture<ClientResponse>) -> CompletableFuture<ClientResponse>,
+    ): CompletableFuture<ClientResponse> {
+        val submission = CompletableFuture<ClientResponse>()
         val request = buildJsonGetRequest(
             "/v1/node/capabilities",
             emptyMap(),
             NODE_CAPABILITIES_RESPONSE_MAX_BYTES,
         )
-        return fetchJson(
+        fetchJson(
             request,
-            Function { payload ->
-                ToriiTransactionCompatibility.requireCompatible(payload)
-                Unit
-            },
+            Function(ToriiTransactionCompatibility::requireCompatible),
             "transaction submission compatibility",
             200,
+            requireDirectTransactionRead = true,
+            submission = submission,
         ).handle { _, throwable ->
             if (throwable != null) {
                 val cause = unwrapCompletion(throwable)
@@ -2630,8 +2632,25 @@ class HttpClientTransport private constructor(
                 }
                 throw CompletionException(ToriiTransactionCompatibilityProbeException(cause))
             }
-            Unit
+        }.thenCompose {
+            if (submission.isDone) submission else submit(submission)
+        }.whenComplete { receipt, failure ->
+            if (failure == null) submission.complete(receipt) else submission.completeExceptionally(failure)
         }
+        return submission
+    }
+
+    private fun dispatchObserved(
+        request: TransportRequest,
+        submission: CompletableFuture<ClientResponse>?,
+    ): CompletableFuture<TransportResponse> {
+        notifyRequest(request)
+        // A request observer can cancel the operation before the executor sees the bytes.
+        if (submission?.isDone == true) throw CancellationException("Submission stopped before dispatch")
+        val call = executor.execute(request)
+        // This also covers cancellation while the executor was acquiring the call.
+        submission?.whenComplete { _, _ -> if (submission.isCancelled) call.cancel(false) }
+        return call
     }
 
     private fun unwrapCompletion(throwable: Throwable): Throwable {
@@ -2646,10 +2665,10 @@ class HttpClientTransport private constructor(
         request: TransportRequest,
         errorContext: String,
         preserveUndispatchedFailure: Boolean = false,
+        submission: CompletableFuture<ClientResponse>? = null,
         consume: (TransportResponse) -> T,
     ): CompletableFuture<T> = CompletableFuture.completedFuture(Unit).thenCompose {
-        notifyRequest(request)
-        executor.execute(request)
+        dispatchObserved(request, submission)
     }.handle { response, failure ->
         try {
             if (failure != null) {
@@ -2674,8 +2693,9 @@ class HttpClientTransport private constructor(
         responseValidator: ((T, Int) -> T)? = null,
         exactJsonMediaType: Boolean = false,
         requireDirectTransactionRead: Boolean = false,
+        submission: CompletableFuture<ClientResponse>? = null,
     ): CompletableFuture<T> {
-        return executeResponse(request, errorContext) { response ->
+        return executeResponse(request, errorContext, submission = submission) { response ->
             if (requireDirectTransactionRead) response.requireTransactionRead(request.uri, errorContext)
             val maximumResponseBytes = request.maximumResponseBytes
             if (maximumResponseBytes != null && response.body.size.toLong() > maximumResponseBytes) {
@@ -3012,9 +3032,12 @@ class HttpClientTransport private constructor(
         request: TransportRequest,
         errorContext: String,
         acceptedStatus: Int,
-        preserveUndispatchedFailure: Boolean = false,
+        submission: CompletableFuture<ClientResponse>? = null,
     ): CompletableFuture<ClientResponse> {
-        return executeResponse(request, errorContext, preserveUndispatchedFailure) { response ->
+        return executeResponse(
+            request, errorContext, preserveUndispatchedFailure = submission != null, submission = submission,
+        ) { response ->
+            if (submission != null) response.requireTransactionResponse(request.uri, errorContext, acceptedStatus)
             val clientResponse = ClientResponse(response.statusCode, response.body, response.message, null, extractRejectCode(response))
             if (response.statusCode != acceptedStatus) {
                 throw ToriiApiException.fromResponse(response.statusCode, response.headers, response.body, errorContext)
@@ -3895,12 +3918,15 @@ private fun TransportResponse.matchesTransactionRequestUri(requestUri: URI): Boo
     return finalUri == null || finalUri == requestUri || finalUri == requestUri.toHttpUrlOrNull()?.toUri()
 }
 
-/** Check the destination even on errors. Only a successful read conflicts with a rejection header. */
-internal fun TransportResponse.requireTransactionRead(requestUri: URI, context: String) {
+internal fun TransportResponse.requireTransactionRead(requestUri: URI, context: String) =
+    requireTransactionResponse(requestUri, context, 200)
+
+/** Check the destination even on errors. Only a success conflicts with a rejection header. */
+private fun TransportResponse.requireTransactionResponse(requestUri: URI, context: String, successStatus: Int) {
     check(matchesTransactionRequestUri(requestUri)) {
         "$context response must come from the requested URI without redirects"
     }
-    check(statusCode != 200 || !headers.containsKey("x-iroha-reject-code")) {
+    check(statusCode != successStatus || !headers.containsKey("x-iroha-reject-code")) {
         "$context successful response carried x-iroha-reject-code"
     }
 }

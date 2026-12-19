@@ -1,4 +1,4 @@
-//! Admission, publication and restore share the casting guarantees of design §3.6 and §3.10.
+//! Admission, installation, publication and restore share the casting guarantees of §3.6 and §3.10.
 //! Read the proposed global budgets at their actual cadence. Each live attempt reserves
 //! one slot across both juries, even before either of its boards exists.
 
@@ -8,11 +8,42 @@ use iroha_data_model::{
         Parameters, ParliamentBallotParametersV1,
         system::BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES,
     },
+    runtime::definition::RootSelectionV1,
 };
 use mv::storage::StorageReadOnly;
 
 use super::world_pass::{AnonymousPassWorldErrorV1 as PassError, committed_ballot_parameters};
-use crate::state::WorldReadOnly;
+use crate::state::{StateStorageAdmissionError, WorldReadOnly};
+
+/// Until installation a root without an explicit policy need not reserve any ballot
+/// slots. Check the actual activation cut, including changes made during notice.
+/// Only a completed policy check can lapse the change. A local refusal aborts the
+/// disposable block-start overlay, leaving the same scheduled row for retry.
+pub(crate) fn installation_lapse(
+    world: &impl WorldReadOnly,
+    current: &RootSelectionV1,
+    successor: &RootSelectionV1,
+    height: u64,
+) -> Result<Option<&'static str>, StateStorageAdmissionError> {
+    let unsupported = |reason| StateStorageAdmissionError::UnsupportedRuntime { height, reason };
+    if crate::runtime::parliament_anonymous_installed(current).map_err(unsupported)?
+        || !crate::runtime::parliament_anonymous_installed(successor).map_err(unsupported)?
+    {
+        return Ok(None);
+    }
+    match validated_parameters(world) {
+        Ok(_) => Ok(None),
+        Err(PassError::Policy(reason)) => Ok(Some(reason)),
+        Err(PassError::Execution(original)) => match original.decode_refusal() {
+            Some(refusal) => Err(StateStorageAdmissionError::RuntimeSupportDecode(
+                refusal.clone(),
+            )),
+            None => Err(unsupported(original.to_string())),
+        },
+        Err(PassError::Storage(original)) => Err(original),
+        Err(other) => Err(unsupported(other.to_string())),
+    }
+}
 
 /// Check the current policy against the same obligations as a proposed successor.
 pub(crate) fn validated_parameters(

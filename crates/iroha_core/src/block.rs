@@ -6583,7 +6583,10 @@ pub(crate) mod valid {
             block: &SignedBlock,
             state_block: &StateBlock<'_>,
         ) -> Result<(), BlockValidationError> {
-            use crate::governance::parliament_anonymous::ballot_input::check_block_ballot_budget;
+            use crate::governance::parliament_anonymous::ballot_input::{
+                BallotBudgetErrorV1, check_block_ballot_budget,
+            };
+            use iroha_data_model::governance::anonymous_ballot::AnonymousBallotCodecErrorV1;
             let ballots = block
                 .network_entrypoints()
                 .filter_map(|entrypoint| match entrypoint {
@@ -6603,7 +6606,12 @@ pub(crate) mod valid {
                 ballots,
             )
             .map_err(|error| {
-                if error.is_local() {
+                if let BallotBudgetErrorV1::Unavailable(
+                    AnonymousBallotCodecErrorV1::DecodeUnavailable(original),
+                ) = error
+                {
+                    BlockValidationError::ExecutionDeferred(original.into())
+                } else if error.is_local() {
                     BlockValidationError::ExecutionDeferred(
                         ivm::error::ExecutionDeferral::VerifierArtifactsUnavailable.into(),
                     )

@@ -910,14 +910,8 @@ fn classify_observation(
 }
 
 struct Submission {
-    offer_ns: Option<i64>,
     response_ns: i64,
     result: Result<TransactionHash>,
-}
-#[derive(Clone, Copy)]
-struct Offered {
-    index: usize,
-    offset: i64,
 }
 
 fn retain_failure(record: &mut Record, failure: &mut Option<String>, message: impl Into<String>) {
@@ -928,27 +922,6 @@ fn retain_failure(record: &mut Record, failure: &mut Option<String>, message: im
     if failure.is_none() {
         *failure = Some(message);
     }
-}
-fn accept_offer(
-    record: &mut Record,
-    offered: Offered,
-    active: &mut BTreeSet<usize>,
-    polls: &mut Polls,
-) -> Result<()> {
-    if let Some(previous) = record.offer_ns {
-        if previous != offered.offset {
-            bail!("duplicate offer has conflicting observation time");
-        }
-        return Ok(());
-    }
-    record.offer_ns = Some(offered.offset);
-    active.insert(offered.index);
-    // Both observations start at the original offer. In particular, local proof
-    // may already be ready when global Applied or admission finishes at T+D.
-    for scope in [ObservationScope::Global, ObservationScope::Local] {
-        polls.push(Reverse((offered.offset, offered.index, scope)));
-    }
-    Ok(())
 }
 
 /// Prepared payload storage and the exact hashes already seen in this run.
@@ -1024,22 +997,11 @@ fn complete_submission<R: Recorder>(
         recorder,
         active,
         outstanding,
-        polls,
+        ..
     }: CompletionState<'_, R>,
     failure: &mut Option<String>,
-) -> Result<()> {
-    if let Some(offset) = completed.offer_ns {
-        accept_offer(
-            &mut records[index],
-            Offered { index, offset },
-            active,
-            polls,
-        )?;
-    }
+) {
     records[index].submission_finished = true;
-    if completed.offer_ns.is_none() {
-        outstanding.remove(&index);
-    }
     match completed.result {
         Ok(hash)
             if Some(hash) == records[index].hash
@@ -1070,7 +1032,6 @@ fn complete_submission<R: Recorder>(
         active.remove(&index);
         outstanding.remove(&index);
     }
-    Ok(())
 }
 
 fn status_diagnostic(
@@ -1206,7 +1167,6 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
     let mut active = BTreeSet::new();
     let mut outstanding = BTreeSet::new();
     let mut polls = BinaryHeap::new();
-    let (offer_tx, mut offer_rx) = tokio::sync::mpsc::channel::<Offered>(bounds.submissions * 2);
     // At most one start can be pending for each slot in the original combined
     // observation pool. These internal notifications are not new journal rows.
     let (observation_start_tx, mut observation_start_rx) =
@@ -1217,20 +1177,25 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
 
     loop {
         drain_observation_starts(records, &mut observation_start_rx)?;
-        // Completion timestamps are captured inside the futures. Process already
-        // ready work before evaluating a fixed-slot capacity or phase boundary.
-        while let Ok(offered) = offer_rx.try_recv() {
-            accept_offer(
-                &mut records[offered.index],
-                offered,
-                &mut active,
-                &mut polls,
-            )?;
-        }
-        while let Some(Some((index, completed))) = submissions.next().now_or_never() {
+        // Give a signed, due offer the first poll when both pools have space.
+        // At capacity and at phase close, consume ready replies first so their
+        // recorded completion times can release slots on this exact boundary.
+        let scheduled =
+            (next_offer < range.end).then(|| records[next_offer].plan.scheduled_offset_ns);
+        let offer_due =
+            || scheduled.is_some_and(|offset| (offset..deadline).contains(&clock.now()));
+        let dispatch_first = |submitting: usize, pending: usize| {
+            submitting < bounds.submissions
+                && pending < bounds.in_flight
+                && prepared.contains_key(&next_offer)
+                && offer_due()
+        };
+        while (failure.is_some() || !dispatch_first(submissions.len(), outstanding.len()))
+            && let Some(Some((index, completed))) = submissions.next().now_or_never()
+        {
             complete_submission(
                 index,
-                &(completed),
+                &completed,
                 CompletionState {
                     records,
                     schedule,
@@ -1241,28 +1206,11 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                     polls: &mut polls,
                 },
                 &mut failure,
-            )?;
+            );
         }
-        // A due, signed offer with free capacity must not wait behind a batch
-        // of unrelated status responses. If either pool is full, keep draining
-        // ready completions so they can release their slot on this boundary.
-        let scheduled =
-            (next_offer < range.end).then(|| records[next_offer].plan.scheduled_offset_ns);
-        let offer_due =
-            || scheduled.is_some_and(|offset| (offset..deadline).contains(&clock.now()));
-        loop {
-            if failure.is_none()
-                && outstanding.len() < bounds.in_flight
-                && submissions.len() < bounds.submissions
-                && prepared.contains_key(&next_offer)
-                && offer_due()
-            {
-                break;
-            }
-            let Some(Some((index, (scope, offset, result)))) = observations.next().now_or_never()
-            else {
-                break;
-            };
+        while (failure.is_some() || !dispatch_first(submissions.len(), outstanding.len()))
+            && let Some(Some((index, (scope, offset, result)))) = observations.next().now_or_never()
+        {
             // Polling a future may dispatch and complete a read in one step.
             drain_observation_starts(records, &mut observation_start_rx)?;
             complete_observation(
@@ -1346,45 +1294,63 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                     let payload = prepared
                         .remove(&index)
                         .ok_or_else(|| eyre!("prepared request disappeared"))?;
-                    let plan = records[index].plan.clone();
-                    let backend = backend.clone();
+                    // Poll this exact submission immediately. Enqueuing it first
+                    // would let older, already-woken futures run ahead of it.
+                    let offset = clock.now();
+                    let plan = &records[index].plan;
+                    let start = schedule.offer(plan, offset).and_then(|()| {
+                        recorder.record(norito::json!({
+                            "event": "offer", "index": index,
+                            "hash": (payload.hash.to_string()), "offset_ns": offset
+                        }))?;
+                        // A delayed journal must not authorize a late send.
+                        schedule.offer(plan, clock.now())
+                    });
+                    if let Err(error) = start {
+                        retain_failure(&mut records[index], &mut failure, error.to_string());
+                        continue;
+                    }
+                    let request = backend.clone().submit(payload);
                     let clock = clock.clone();
-                    let recorder = recorder.clone();
-                    let offer_tx = offer_tx.clone();
-                    let schedule = schedule.clone();
-                    submissions.push(
-                        async move {
-                            let start = (|| -> Result<i64> {
-                                let permit = offer_tx
-                                    .try_reserve()
-                                    .map_err(|_| eyre!("bounded offer event queue unavailable"))?;
-                                let offset = clock.now();
-                                schedule.offer(&plan, offset)?;
-                                recorder
-                                    .record(norito::json!({"event": "offer", "index": index,
-                                "hash": (payload.hash.to_string()), "offset_ns": offset}))?;
-                                permit.send(Offered { index, offset });
-                                Ok(offset)
-                            })();
-                            let (offer_ns, result) = match start {
-                                Ok(offset) => (Some(offset), backend.submit(payload).await),
-                                Err(error) => (None, Err(error)),
-                            };
-                            (
-                                index,
-                                Submission {
-                                    offer_ns,
-                                    response_ns: clock.now(),
-                                    result,
-                                },
-                            )
-                        }
-                        .boxed(),
-                    );
+                    let mut submission = async move {
+                        let result = request.await;
+                        (
+                            index,
+                            Submission {
+                                response_ns: clock.now(),
+                                result,
+                            },
+                        )
+                    }
+                    .boxed();
+                    let immediate = submission.as_mut().now_or_never();
+                    records[index].offer_ns = Some(offset);
+                    active.insert(index);
                     outstanding.insert(index);
+                    for scope in [ObservationScope::Global, ObservationScope::Local] {
+                        polls.push(Reverse((offset, index, scope)));
+                    }
+                    if let Some((_, completed)) = immediate {
+                        // A first poll can finish at the next offer boundary.
+                        // Account for any known failure before admitting more.
+                        complete_submission(
+                            index,
+                            &completed,
+                            CompletionState {
+                                records,
+                                schedule,
+                                cohort,
+                                recorder: recorder.as_ref(),
+                                active: &mut active,
+                                outstanding: &mut outstanding,
+                                polls: &mut polls,
+                            },
+                            &mut failure,
+                        );
+                    } else {
+                        submissions.push(submission);
+                    }
                     next_offer += 1;
-                    // Poll the submission before starting more reads. Its first
-                    // poll still checks the actual clock and journals that time.
                     continue;
                 }
             }
@@ -1469,16 +1435,23 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
             wake = wake.min(*due);
         }
         let timer = clock.clone().sleep(wake.max(now));
+        // The timer below wakes this task. Recheck the clock on every poll:
+        // a select guard alone only runs before the first sleep, so a reply
+        // waking alongside the offer timer could otherwise take precedence.
+        let prioritize_offer = failure.is_none()
+            && prepared.contains_key(&next_offer)
+            && submissions.len() < bounds.submissions
+            && outstanding.len() < bounds.in_flight;
         tokio::select! {
             biased;
+            () = std::future::poll_fn(|_| {
+                if offer_due() { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+            }), if prioritize_offer => continue,
             Some(started) = observation_start_rx.recv() => {
                 record_observation_start(records, started)?;
             }
-            Some(offered) = offer_rx.recv() => {
-                accept_offer(&mut records[offered.index], offered, &mut active, &mut polls)?;
-            }
             Some((index, completed)) = submissions.next(), if !submissions.is_empty() => {
-                complete_submission(index, &(completed), CompletionState { records, schedule, cohort, recorder: recorder.as_ref(), active: &mut active, outstanding: &mut outstanding, polls: &mut polls }, &mut failure)?;
+                complete_submission(index, &completed, CompletionState { records, schedule, cohort, recorder: recorder.as_ref(), active: &mut active, outstanding: &mut outstanding, polls: &mut polls }, &mut failure);
             }
             Some((index, result)) = preparations.next(), if !preparations.is_empty() => {
                 complete_preparation(index, result, records, PreparationState { prepared: &mut prepared, seen_hashes },
@@ -1565,11 +1538,24 @@ fn publish_trace(
     Ok(published)
 }
 
+fn load_client(config: Config) -> Result<Client> {
+    // Bursts of status reads leave pooled HTTP/1 connections idle. A later
+    // scheduled read can race Torii closing one at its next-header deadline.
+    // Keep the SDK context and close each exchange instead of retrying a
+    // failed observation or an ambiguous signed submission.
+    Ok(Client::builder(config)
+        .headers(std::collections::HashMap::from([(
+            "Connection".to_owned(),
+            "close".to_owned(),
+        )]))
+        .build()?)
+}
+
 fn local_observer_client(observer: Config, source: &Config) -> Result<Client> {
     if observer.network_id != source.network_id || observer.chain != source.chain {
         bail!("local observer changes the selected chain or genesis network");
     }
-    Ok(Client::builder(observer).build()?)
+    load_client(observer)
 }
 
 impl Run for Args {
@@ -1618,7 +1604,7 @@ impl Run for Args {
             {
                 bail!("account pool changes the selected network");
             }
-            let client = Client::builder(config).build()?;
+            let client = load_client(config)?;
             let account = client
                 .account_client()
                 .map_err(|_| eyre!("account context cannot be bound"))?;

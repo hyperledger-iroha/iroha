@@ -814,12 +814,32 @@
         {
           "stage": "torii",
           "path": "crates/iroha_torii/src/private_settlement.rs",
-          "contains": "let reserved = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1( &transaction, register, ) .map_err(|_| invalid())?; if reserved > config.max_carrier_bytes { return Err(invalid()); }"
+          "contains": "let reserved = norito::core::classify_decode_attempt(|| { iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1( &transaction, register, ) })"
+        },
+        {
+          "stage": "torii",
+          "path": "crates/iroha_torii/src/private_settlement.rs",
+          "contains": "if reserved > config.max_carrier_bytes { return Err(invalid()); }"
+        },
+        {
+          "stage": "queue",
+          "path": "crates/iroha_core/src/queue.rs",
+          "contains": "if let Err(error) = state_access.check_private_settlement_carrier(transaction) { return Err(Self::refused(error, checked)); }"
+        },
+        {
+          "stage": "queue",
+          "path": "crates/iroha_core/src/queue.rs",
+          "contains": "policy.current_limits.max_carrier_bytes }; binding .check_size(limit) .map_err(|error| reject(error.to_string()))"
         },
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/private_settlement/carrier.rs",
-          "contains": "binding.required_continuation_bytes = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1( transaction, carrier, )"
+          "contains": "binding.required_continuation_bytes = norito::core::classify_decode_attempt(|| { iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1( transaction, carrier, ) })"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/private_settlement/carrier.rs",
+          "contains": "self.check_size(max_signed_transaction_bytes)?;"
         },
         {
           "stage": "follower",
@@ -857,7 +877,7 @@
           "name": "original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope"
         }
       ],
-      "test_note": "Core and Torii accept the exact continuation reservation and refuse a cap one byte below it. The signed fixtures use synthetic proof bytes. P.20 still requires genuine maximum-proof generation and complete network settlement."
+      "test_note": "The dedicated Torii route, ordinary queue admission and Core execution refuse a Register one byte below its continuation reservation. The exact reservation passes. The signed fixtures use synthetic proof bytes. P.20 still requires genuine maximum-proof generation and complete network settlement."
     },
     {
       "id": "transaction.ivm_bytecode_size",
@@ -6679,8 +6699,7 @@
         {
           "stage": "vm",
           "path": "crates/ivm_abi/src/metadata/program_header.rs",
-          "contains": "if image_len > MAX_PROGRAM_IMAGE_BYTES_V1 {",
-          "count": 2
+          "contains": "if image_len > MAX_PROGRAM_IMAGE_BYTES_V1 {"
         }
       ],
       "tests": [
@@ -6693,7 +6712,7 @@
           "name": "whole_artifact_image_limit_precedes_section_resource_admission"
         }
       ],
-      "test_note": "The header module holds the check twice: in the C10 header parser and in the header parser of the frozen baseline engine (parse_baseline), which reads every ABI V1 artifact on the consensus path. Both named tests drive the C10 parser (ProgramMetadata::parse); neither places a baseline artifact at or above the limit."
+      "test_note": "All profiles use the same fixed header parser. Both tests exercise the image limit before section decoding."
     },
     {
       "id": "guest_memory.max_call_frame_bytes",
@@ -7419,7 +7438,7 @@
     {
       "id": "work_budget.fuel",
       "group": "work_budget",
-      "what": "Governance gas quantity of one smart-contract execution. Gas is the only execution budget and the caller owns it (signed gas limit within the block's remaining gas); since C10 no artifact cycle bound is compared with this value.",
+      "what": "Governance gas quantity for one smart-contract execution. The caller's signed gas limit within the block's remaining gas determines the execution budget. No artifact cycle bound is compared with this value.",
       "unit": "gas",
       "value": 55000000,
       "source": "committed",
@@ -7441,7 +7460,7 @@
       ],
       "unenforced": {
         "owner": "I.4",
-        "summary": "C10 removed the comparison of an artifact's max_cycles with smart_contract.fuel: max_cycles is only a ZK trace bound and gas is the sole budget. No execution reads this committed value; I.4 decides whether it becomes a per-invocation gas cap of the unified charge or is retired."
+        "summary": "The artifact's max_cycles bounds only the ZK trace. No execution reads smart_contract.fuel. I.4 decides whether to apply this committed value as a per-invocation gas cap or retire it."
       }
     },
     {
@@ -7913,8 +7932,28 @@
         {
           "stage": "vm",
           "path": "crates/iroha_core/src/pipeline/overlay.rs",
-          "contains": "summary.profile().engine(), state_ro.pipeline().ivm_max_cycles_upper_bound, &meta, )?;",
+          "contains": "enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;",
           "count": 9
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+          "contains": "crate::smartcontracts::ivm::validate_zk_trace_bound( &verified.metadata, tx.pipeline.ivm_max_cycles_upper_bound, )"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+          "contains": "self.ensure_nested_contract_policy(contract)?;"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+          "contains": "self.ensure_nested_contract_policy(&contract)?;"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+          "contains": "crate::executor::validate_prepared_ivm_execution_policy(state, contract.metadata())?;"
         }
       ],
       "catalog": {
@@ -7927,8 +7966,16 @@
           "name": "register_code_rejects_cycle_ceiling_above_committed_policy"
         },
         {
+          "path": "crates/iroha_core/src/smartcontracts/isi/world_c10_registration_tests.rs",
+          "name": "stored_bytes_recheck_the_trace_ceiling_at_registration_and_activation"
+        },
+        {
           "path": "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs",
           "name": "trigger_registration_rejects_zero_and_over_ceiling_ivm_headers"
+        },
+        {
+          "path": "crates/iroha_core/src/smartcontracts/ivm/host/nested_profile_tests.rs",
+          "name": "deployed_zk_calls_and_view_binding_recheck_the_committed_trace_limit"
         },
         {
           "path": "crates/iroha_core/src/state/authority_registry/pipeline_policy.rs",
@@ -9735,7 +9782,7 @@
     {
       "id": "decoded_scratch.config_ivm_max_decoded_instructions",
       "group": "decoded_scratch",
-      "what": "Largest number of decoded Kotodama instructions a transaction's bytecode expands to (0 = unlimited); above it the transaction is rejected with DecodedInstructionCountExceeded.",
+      "what": "Maximum number of 32-bit words in the admitted executable region of a transaction (0 = unlimited). Exceeding it returns DecodedInstructionCountExceeded.",
       "unit": "count",
       "value": 1048576,
       "source": "committed",
@@ -9773,6 +9820,10 @@
           "name": "validate_ivm_instruction_limit_enforced"
         },
         {
+          "path": "crates/iroha_core/src/tx.rs",
+          "name": "validate_ivm_warm_admission_counts_only_code_without_a_second_decode"
+        },
+        {
           "path": "crates/iroha_core/src/state/authority_registry/pipeline_policy.rs",
           "name": "every_pipeline_execution_limit_changes_projection"
         }
@@ -9781,7 +9832,7 @@
     {
       "id": "decoded_scratch.config_ivm_max_decoded_bytes",
       "group": "decoded_scratch",
-      "what": "Largest decoded byte length of a transaction's bytecode after instruction expansion (0 = unlimited); above it the transaction is rejected with DecodedCodeSizeExceeded.",
+      "what": "Maximum size of the admitted executable region, excluding the header, interface and literals (0 = unlimited). Exceeding it returns DecodedCodeSizeExceeded.",
       "unit": "bytes",
       "value": 4194304,
       "source": "committed",
@@ -9817,6 +9868,10 @@
         {
           "path": "crates/iroha_core/src/tx.rs",
           "name": "validate_ivm_decoded_byte_limit_enforced"
+        },
+        {
+          "path": "crates/iroha_core/src/tx.rs",
+          "name": "validate_ivm_warm_admission_counts_only_code_without_a_second_decode"
         },
         {
           "path": "crates/iroha_core/src/state/authority_registry/pipeline_policy.rs",
@@ -12608,6 +12663,11 @@
           "stage": "torii",
           "path": "crates/iroha_torii/src/private_settlement.rs",
           "contains": "validate_private_settlement_continuation_context( limits.max_tx_bytes(), limits.max_signatures(), &config, ) .map_err(|_| invalid())?;"
+        },
+        {
+          "stage": "queue",
+          "path": "crates/iroha_core/src/queue.rs",
+          "contains": "validate_private_settlement_continuation_context( limits.max_tx_bytes(), limits.max_signatures(), &policy.current_limits, ) .map_err(|error| reject(error.to_string()))?;"
         }
       ],
       "tests": [
@@ -13095,7 +13155,7 @@
     {
       "id": "transaction.generic_carrier_artifact_bytes",
       "group": "transaction",
-      "what": "Maximum complete raw C10 executable image, including header and all code sections, accepted by the separately selected generic artifact staging service and by validation or snapshot restore of retained artifact State. Presence in the review catalog does not enable this dormant service.",
+      "what": "Maximum complete raw IVM executable image, including header and all code sections, accepted by the separately selected generic artifact staging service and by validation or snapshot restore of retained artifact State. Presence in the review catalog does not enable this dormant service.",
       "unit": "bytes",
       "value": 1048576,
       "source": "constant",
@@ -13925,17 +13985,27 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/tx.rs",
-          "contains": "crate::resource_coherence::validate_final_policy( &state_transaction.world, state_transaction.block_height(), )"
+          "contains": "crate::resource_coherence::validate_invocation_policy( &state_transaction.world, state_transaction.block_height(), )"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/resource_coherence.rs",
+          "contains": "validate_final_policy(world, height)?; staking::validate_invocation(world)?;"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/resource_coherence.rs",
+          "contains": "validate_final_policy(world, height)?; if let Some(change) = world.parameters.touched_value() {"
         },
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/state/output_internal.rs",
-          "contains": "crate::resource_coherence::validate_final_policy(&tx.world, height)"
+          "contains": "crate::resource_coherence::validate_invocation_policy(&tx.world, height)"
         },
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/sumeragi/schedule/execution.rs",
-          "contains": "crate::resource_coherence::validate_final_policy(&self.world, source.height)"
+          "contains": "crate::resource_coherence::validate_block_policy(&self.world, source.height)"
         },
         {
           "stage": "follower",
@@ -17349,20 +17419,8 @@
         }
       },
       {
-        "path": "crates/ivm/src/prebuilt_fixtures.rs",
-        "reason": "Builders of checked-in executor and trigger fixtures: the cycle limit their baseline headers declare (the anchor's compiler default) and the signed 8-bit immediate range of the baseline ADDI chunking; fixture shape only, admitted under the committed ceiling like any program.",
-        "symbols": [
-          "DEFAULT_MAX_CYCLES",
-          "WIDE_IMM_MAX"
-        ],
-        "exprs": {
-          "DEFAULT_MAX_CYCLES": "1_000_000",
-          "WIDE_IMM_MAX": "127"
-        }
-      },
-      {
         "path": "crates/ivm_abi/src/metadata.rs",
-        "reason": "Program-header layout (the offset of the C10 header's ZK trace-bound field) and the debug-section decode allocation: metadata shape bounds inside guest_memory.max_program_image_bytes; the debug section is never executed.",
+        "reason": "The offset of the IVM header's ZK trace bound and the debug-section decode allocation describe metadata within guest_memory.max_program_image_bytes. The debug section is never executed.",
         "symbols": [
           "HEADER_BUDGET_OFFSET",
           "CONTRACT_DEBUG_MAX_DECODE_ALLOCATION_BYTES_V1",
@@ -18501,53 +18559,6 @@
         }
       },
       {
-        "reason": "Header layout and vector geometry of the frozen baseline engine, the pre-C10 engine that executes every ABI V1 artifact on the consensus path (specs/runtime/ivm_baseline_and_c10_profiles.md): the offset of the max_cycles field in its 49-byte header, and the largest logical vector length (64 lanes) a header may declare and SETVL may select. Every validator refuses a larger header value at admission (VectorLengthTooLarge) and faults a larger SETVL request (InvalidVectorLength). They are the frozen ABI's layout and the lane width of one vector instruction, not a size, count or work budget a transaction spends along this path: the image is bounded by guest_memory.max_program_image_bytes and the baseline gas schedule charges a vector instruction by its lane count inside work_budget.*. LOGICAL_VECTOR_MAX is the interpreter's alias of VECTOR_LENGTH_MAX.",
-        "files": [
-          {
-            "path": "crates/ivm_abi/src/baseline.rs",
-            "symbols": [
-              "HEADER_BUDGET_OFFSET",
-              "VECTOR_LENGTH_MAX"
-            ],
-            "exprs": {
-              "HEADER_BUDGET_OFFSET": "8",
-              "VECTOR_LENGTH_MAX": "64"
-            }
-          },
-          {
-            "path": "crates/ivm/src/ivm/baseline.rs",
-            "symbols": [
-              "LOGICAL_VECTOR_MAX"
-            ],
-            "exprs": {
-              "LOGICAL_VECTOR_MAX": "ivm_abi::baseline::VECTOR_LENGTH_MAX as usize"
-            }
-          }
-        ]
-      },
-      {
-        "path": "crates/ivm/src/gas/baseline.rs",
-        "reason": "Request shape bounds of the ED25519BATCHVERIFY opcode of the frozen baseline engine, the pre-C10 engine that executes every ABI V1 artifact on the consensus path: the entries, the encoded request bytes and the Norito decode budget of one request the opcode reads from guest memory. They are named parameters of the frozen baseline gas schedule, so every validator applies the same values, and an over-limit request makes the opcode return its failure result to the contract; it rejects no transaction. The request is bounded by guest_memory.* and its bytes and entries are charged gas before the work inside work_budget.*, so these are not bounds between the stages of this path. ED25519_BATCH_DECODE_LIMITS is the decode-limit structure assembled from the others and defines no value of its own. M.1 owns the semantic inventory of the opcode; its opcode table today (crates/ivm/src/proof_coverage/opcodes.rs) lists the C10 instruction set, which has no such opcode.",
-        "symbols": [
-          "ED25519_BATCH_MAX_ENTRIES",
-          "ED25519_BATCH_MAX_PAYLOAD_BYTES",
-          "ED25519_BATCH_MAX_SEQUENCE_ELEMENTS",
-          "ED25519_BATCH_MAX_TOTAL_ELEMENTS",
-          "ED25519_BATCH_MAX_DECODE_ALLOCATION_BYTES",
-          "ED25519_BATCH_MAX_DECODE_DEPTH",
-          "ED25519_BATCH_DECODE_LIMITS"
-        ],
-        "exprs": {
-          "ED25519_BATCH_MAX_ENTRIES": "512",
-          "ED25519_BATCH_MAX_PAYLOAD_BYTES": "512 * 1024",
-          "ED25519_BATCH_MAX_SEQUENCE_ELEMENTS": "64 * 1024",
-          "ED25519_BATCH_MAX_TOTAL_ELEMENTS": "ED25519_BATCH_MAX_PAYLOAD_BYTES",
-          "ED25519_BATCH_MAX_DECODE_ALLOCATION_BYTES": "2 * ED25519_BATCH_MAX_PAYLOAD_BYTES",
-          "ED25519_BATCH_MAX_DECODE_DEPTH": "8",
-          "ED25519_BATCH_DECODE_LIMITS": "norito::DecodeLimits::new( ED25519_BATCH_MAX_SEQUENCE_ELEMENTS, ED25519_BATCH_MAX_PAYLOAD_BYTES, ED25519_BATCH_MAX_TOTAL_ELEMENTS, ED25519_BATCH_MAX_DECODE_ALLOCATION_BYTES, ED25519_BATCH_MAX_DECODE_DEPTH, )"
-        }
-      },
-      {
         "reason": "Limits of host helpers that work on data already inside guest memory or a host payload: the ISO 20022 XML reader, the Ed25519 batch geometry and the state scan candidate count (an alias of the ABI constant). Each bounds one syscall's input, which is bounded by guest_memory.* and charged by work_budget.*; M.1 owns the per-syscall inventory.",
         "files": [
           {
@@ -18691,7 +18702,7 @@
         ]
       },
       {
-        "reason": "Not limits: lists of reserved identifiers and prefixes, the instruction-encoding field ranges of the C10 table (signed 14-bit immediate, 19-bit JAL and 24-bit JMP/JALS offsets, 24-bit syscall number, 6-bit rotate amount), the opcode number of the MAX instruction (0x1F in the C10 table and in the frozen baseline table; a name, not a ceiling), the largest first input register of the POSEIDON6 opcode of the frozen baseline table (its six consecutive input registers must lie inside the 256-register file; artifact admission and the baseline decoder refuse any other encoding on every validator) and two minimum capacities. Their names contain a limit word. The baseline table is the instruction set of the frozen baseline engine, which executes every ABI V1 artifact on the consensus path (specs/runtime/ivm_baseline_and_c10_profiles.md).",
+        "reason": "Reserved identifiers and prefixes, instruction field ranges, the MAX opcode number and two minimum capacities describe namespaces, encodings or minimum sizes. They impose no resource ceiling.",
         "files": [
           {
             "path": "crates/ivm_abi/src/access_hints.rs",
@@ -18721,17 +18732,6 @@
               "OFFSET24_MAX": "(1 << 23) - 1",
               "SYSCALL_NUMBER_MAX": "0x00ff_ffff",
               "ROTATE_AMOUNT_MAX": "63"
-            }
-          },
-          {
-            "path": "crates/ivm_abi/src/baseline/instruction.rs",
-            "symbols": [
-              "MAX",
-              "POSEIDON6_MAX_INPUT_BASE"
-            ],
-            "exprs": {
-              "MAX": "0x1F",
-              "POSEIDON6_MAX_INPUT_BASE": "u8::MAX - (POSEIDON6_INPUTS as u8 - 1)"
             }
           },
           {
@@ -33171,6 +33171,17 @@
               "path": "crates/iroha_data_model/src/parameter/parliament_ballot.rs",
               "sites": {
                 "payload.get().len() > 512": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The SCCP service latency calculation counts the initial and Confirmation draws plus per-body retries, capped by the initial draw plus the committed redraw allowance. The two draws enter the time estimate for one governance attempt (specs/parliament_private_ballot_design.md \u00a711) and impose no proof or transaction byte limit.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs",
+              "sites": {
+                ".checked_add(1)? .min(bodies.checked_mul(retries)?.checked_add(2)?)": 1
               }
             }
           ]
