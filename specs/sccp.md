@@ -5339,6 +5339,40 @@ value returns to `response`.
   line for the bounce step: a refused transfer bounces with what the recipient
   did not spend of that value, its storage among it, which pays the step at
   ordinary price relations.
+- **Prices in flight.** Each step of a burn is paid from the value its message
+  carries, so a price rise between steps can leave a step without the gas or
+  the forward fee it needs. Two rules keep the tokens of a burn in that case.
+  The minter first checks that a `burn_notification` carries its own lines of
+  `burn_required_value()` (minter step, event, excess and bounce step) at the
+  prices of the moment and refuses with `NotEnoughValue` before anything
+  else, so the refusal costs about 1,400 gas and the bounce restores the
+  tokens. The wallet's bounce step raises its gas limit to its 6,000-gas line
+  before it does anything else and pays what the bounce no longer buys from
+  the wallet's balance. A burn of the minimal value and a 1,024-byte recipient
+  then survives a rise of the gas prices of 25 times, or of the gas and
+  forwarding prices of 20 times, between the wallet's step and the minter's,
+  and a rise of the gas prices of 50 times between the minter's refusal and
+  the bounce; with a client margin of 0.05 TON, a rise of both of 200 times.
+  Beyond that the tokens are lost: a bounce that cannot pay the wallet's code
+  prologue (about 1,100 gas) before its gas limit is raised, or a refusal the
+  minter cannot pay, sends nothing back. No contract rule removes that bound,
+  as every step is funded by its message. A transfer has the same kind of
+  bound, set by the recipient wallet's storage line: a rise of both of 30
+  times loses a transfer of the minimal value.
+- **Bounce flags.** The sender's wallet sets the bounce flag of the message it
+  sends, whatever a client asked for. A minter or wallet step that refuses a
+  message that cannot bounce keeps no value: it restores the data the step
+  found, drops the step's actions, returns the value above its prior balance
+  (the wallet: above the reserve of a bounce's return) to the sender as
+  non-bounceable `excesses` with the message's `query_id`, commits that, and
+  ends with the refusal's exit code. A refused `excesses` is kept, so two
+  contracts that refuse each other's returns do not pass value back and
+  forth, and so is a `burn_notification` below its value check, which carries
+  less than the minter's step. A refused message that can bounce throws and
+  bounces as before. Buckets act only on messages from the minter, which
+  sends them bounceable, and are unchanged: a stranger's refused message to a
+  bucket stays there. A step that runs out of gas or whose action phase fails
+  cannot return anything.
 - **Quotes.** The `*_required_value` get methods return `step + max(0,
   MINTER_FLOOR − balance) + grace`, where a get method's balance is exactly
   `stored`, so a quote does not go stale as time passes. `grace` is

@@ -14,6 +14,7 @@ import "sccp-fees"
 import "sccp-messages"
 import "sccp-recovery"
 import "sccp-recovery-wire"
+import "sccp-refusal"
 import "sccp-storage"
 
 contract SccpTairaXorWallet {
@@ -65,8 +66,14 @@ fun returnAboveReserve(to: address, queryId: int, incomingValue: coins) {
 /// errors, so custody never depends on the return: a bounce too poor to pay
 /// for it still restores the balance. [returnAboveReserve] keeps the wallet's
 /// prior balance, so a bounce pays out only value it carried.
-/// `sccpBurnRequiredValue` has a line for this step.
+///
+/// `sccpBurnRequiredValue` has a line for this step, and the step raises its
+/// gas limit to that line first: when prices rose in flight and the bounce no
+/// longer buys the step, the wallet pays the rest from its balance rather than
+/// lose the tokens (§5.3.5). Only messages this wallet sent bounce here, and
+/// it sends no bounceable message that a stranger can cause.
 fun onBouncedMessage(in: InMessageBounced) {
+    setGasLimit(SCCP_GAS_WALLET_BOUNCE);
     in.bouncedBody.skipBouncedPrefix();
 
     if (in.bouncedBody.preloadUint(32) == 0x53435244) {
@@ -86,73 +93,69 @@ fun onBouncedMessage(in: InMessageBounced) {
     returnAboveReserve(storage.ownerAddress, queryId, in.valueCoins);
 }
 
+/// A refused message that can bounce goes back with its value: the step
+/// throws. One that cannot bounce would leave its value here for good, as no
+/// wallet step releases TON it holds: it is refused all the same, with its
+/// exit code, but with the data the step found and with one action,
+/// [returnAboveReserve] to its sender (`sccp-refusal.tolk`).
 fun onInternalMessage(in: InMessage) {
-    val msg = lazy WalletMessage.fromSlice(in.body);
+    val data = contract.getData();
+    try {
+        dispatchWalletMessage(in.senderAddress, in.valueCoins, in.originalForwardFee, in.body);
+    } catch (exitCode) {
+        if (!sccpReturnsRefusal(in.body)) {
+            throw exitCode;
+        }
+        contract.setData(data);
+        sccpDropActions();
+        returnAboveReserve(in.senderAddress, sccpQueryIdOf(in.body), in.valueCoins);
+        commitContractDataAndActions();
+        throw exitCode;
+    }
+}
+
+@inline
+fun dispatchWalletMessage(
+    senderAddress: address,
+    valueCoins: coins,
+    originalForwardFee: coins,
+    body: slice,
+) {
+    val msg = lazy WalletMessage.fromSlice(body);
 
     match (msg) {
-        SccpRecoveryDispatch => {
-            var storage = WalletStorage.load();
-            assert (in.senderAddress == storage.minterAddress) throw SccpErrors.NotMinter;
+        AskToTransfer => {
+            msg.forwardPayload.checkIsCorrectTlbEither();
+            assert (sccpIsBasechainStd(msg.transferRecipient)) throw SccpErrors.WrongWorkchain;
             assert (
-                (msg.stage == SCCP_RECOVERY_MINT) & (msg.operationId > 0)
-            ) throw SccpErrors.BadRecovery;
-            assert (
-                (msg.amount > 0) & (msg.amount < SCCP_TON_AMOUNT_LIMIT)
-            ) throw SccpErrors.BadAmount;
-            var receipts = storage.recovery.load();
-            val existing = receipts.existing(msg.operationId, msg.stage, msg.attempt);
-            if (existing == null) {
-                assert (
-                    contract.getOriginalBalance() >=
-                    sccpWalletRecoveryFloor() + sccpGasFee(SCCP_GAS_WALLET_RECEIVE)
-                ) throw SccpErrors.NotEnoughValue;
-                receipts.record(msg.operationId, msg.stage, msg.attempt, SCCP_RECEIPT_APPLIED);
-                storage.jettonBalance += msg.amount;
-                storage.recovery = receipts.toCell();
-                storage.save();
-            }
-            sccpReserveFloor(sccpWalletRecoveryFloor(), in.valueCoins);
-            sccpSendRecoveryAck(
-                storage.minterAddress,
-                msg.operationId,
-                msg.stage,
-                msg.attempt,
-                SCCP_RECEIPT_APPLIED,
-                msg.queryId,
-                msg.response,
-            );
-        }
-        SccpRecoveryConfirm => {
-            val storage = WalletStorage.load();
-            assert (in.senderAddress == storage.minterAddress) throw SccpErrors.NotMinter;
-            val result = storage.recovery.load().confirm(msg.operationId, msg.stage, msg.attempt);
-            sccpReservePriorBalance(in.valueCoins);
-            sccpSendRecoveryAck(
-                storage.minterAddress,
-                msg.operationId,
-                msg.stage,
-                msg.attempt,
-                result,
-                msg.queryId,
-                msg.response,
-            );
-        }
-        SccpRecoveryDrop => {
-            var storage = WalletStorage.load();
-            assert (in.senderAddress == storage.minterAddress) throw SccpErrors.NotMinter;
-            var receipts = storage.recovery.load();
-            receipts.drop(msg.operationId, msg.stage, msg.attempt);
-            storage.recovery = receipts.toCell();
+                valueCoins > sccpTransferRequiredValue(msg.forwardTonAmount, originalForwardFee)
+            ) throw SccpErrors.NotEnoughValue;
+
+            var storage = lazy WalletStorage.load();
+            assert (senderAddress == storage.ownerAddress) throw SccpErrors.NotOwner;
+            assert (storage.jettonBalance >= msg.jettonAmount) throw SccpErrors.BalanceError;
+            storage.jettonBalance -= msg.jettonAmount;
             storage.save();
-            sccpReservePriorBalance(in.valueCoins);
-            sccpSendRecoveryAck(
-                storage.minterAddress,
-                msg.operationId,
-                msg.stage,
-                msg.attempt,
-                SCCP_RECEIPT_DROPPED,
-                msg.queryId,
-                msg.response,
+
+            val deployMsg = createMessage({
+                bounce: BounceMode.Only256BitsOfBody,
+                dest: sccpWalletDeployment(
+                    msg.transferRecipient,
+                    storage.minterAddress,
+                    contract.getCode(),
+                ),
+                value: 0,
+                body: InternalTransferStep {
+                    queryId: msg.queryId,
+                    jettonAmount: msg.jettonAmount,
+                    transferInitiator: storage.ownerAddress,
+                    sendExcessesTo: msg.sendExcessesTo,
+                    forwardTonAmount: msg.forwardTonAmount,
+                    forwardPayload: msg.forwardPayload,
+                },
+            });
+            deployMsg.send(
+                SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_BOUNCE_ON_ACTION_FAIL,
             );
         }
 
@@ -161,7 +164,7 @@ fun onInternalMessage(in: InMessage) {
             {
                 assert (msg.transferInitiator != null) throw SccpErrors.NotValidWallet;
                 assert (
-                    in.senderAddress ==
+                    senderAddress ==
                     sccpWalletAddress(
                         msg.transferInitiator!,
                         storage.minterAddress,
@@ -190,44 +193,8 @@ fun onInternalMessage(in: InMessage) {
             }
 
             if (msg.sendExcessesTo != null) {
-                returnAboveReserve(msg.sendExcessesTo, msg.queryId, in.valueCoins);
+                returnAboveReserve(msg.sendExcessesTo, msg.queryId, valueCoins);
             }
-        }
-
-        AskToTransfer => {
-            msg.forwardPayload.checkIsCorrectTlbEither();
-            assert (sccpIsBasechainStd(msg.transferRecipient)) throw SccpErrors.WrongWorkchain;
-            assert (
-                in.valueCoins >
-                sccpTransferRequiredValue(msg.forwardTonAmount, in.originalForwardFee)
-            ) throw SccpErrors.NotEnoughValue;
-
-            var storage = lazy WalletStorage.load();
-            assert (in.senderAddress == storage.ownerAddress) throw SccpErrors.NotOwner;
-            assert (storage.jettonBalance >= msg.jettonAmount) throw SccpErrors.BalanceError;
-            storage.jettonBalance -= msg.jettonAmount;
-            storage.save();
-
-            val deployMsg = createMessage({
-                bounce: BounceMode.Only256BitsOfBody,
-                dest: sccpWalletDeployment(
-                    msg.transferRecipient,
-                    storage.minterAddress,
-                    contract.getCode(),
-                ),
-                value: 0,
-                body: InternalTransferStep {
-                    queryId: msg.queryId,
-                    jettonAmount: msg.jettonAmount,
-                    transferInitiator: storage.ownerAddress,
-                    sendExcessesTo: msg.sendExcessesTo,
-                    forwardTonAmount: msg.forwardTonAmount,
-                    forwardPayload: msg.forwardPayload,
-                },
-            });
-            deployMsg.send(
-                SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_BOUNCE_ON_ACTION_FAIL,
-            );
         }
 
         AskToBurn => {
@@ -238,10 +205,10 @@ fun onInternalMessage(in: InMessage) {
             // entire ordinary canonical snake before debiting or forwarding.
             sccpParseBurnToTaira(sccpPayload);
             assert (msg.jettonAmount > 0) throw SccpErrors.BadAmount;
-            assert (in.valueCoins > sccpBurnRequiredValue()) throw SccpErrors.NotEnoughValue;
+            assert (valueCoins > sccpBurnRequiredValue()) throw SccpErrors.NotEnoughValue;
 
             var storage = lazy WalletStorage.load();
-            assert (in.senderAddress == storage.ownerAddress) throw SccpErrors.NotOwner;
+            assert (senderAddress == storage.ownerAddress) throw SccpErrors.NotOwner;
             assert (storage.jettonBalance >= msg.jettonAmount) throw SccpErrors.BalanceError;
             storage.jettonBalance -= msg.jettonAmount;
             storage.save();
@@ -260,6 +227,72 @@ fun onInternalMessage(in: InMessage) {
             });
             notifyMinterMsg.send(
                 SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_BOUNCE_ON_ACTION_FAIL,
+            );
+        }
+
+        SccpRecoveryDispatch => {
+            var storage = WalletStorage.load();
+            assert (senderAddress == storage.minterAddress) throw SccpErrors.NotMinter;
+            assert (
+                (msg.stage == SCCP_RECOVERY_MINT) & (msg.operationId > 0)
+            ) throw SccpErrors.BadRecovery;
+            assert (
+                (msg.amount > 0) & (msg.amount < SCCP_TON_AMOUNT_LIMIT)
+            ) throw SccpErrors.BadAmount;
+            var receipts = storage.recovery.load();
+            val existing = receipts.existing(msg.operationId, msg.stage, msg.attempt);
+            if (existing == null) {
+                assert (
+                    contract.getOriginalBalance() >=
+                    sccpWalletRecoveryFloor() + sccpGasFee(SCCP_GAS_WALLET_RECEIVE)
+                ) throw SccpErrors.NotEnoughValue;
+                receipts.record(msg.operationId, msg.stage, msg.attempt, SCCP_RECEIPT_APPLIED);
+                storage.jettonBalance += msg.amount;
+                storage.recovery = receipts.toCell();
+                storage.save();
+            }
+            sccpReserveFloor(sccpWalletRecoveryFloor(), valueCoins);
+            sccpSendRecoveryAck(
+                storage.minterAddress,
+                msg.operationId,
+                msg.stage,
+                msg.attempt,
+                SCCP_RECEIPT_APPLIED,
+                msg.queryId,
+                msg.response,
+            );
+        }
+        SccpRecoveryConfirm => {
+            val storage = WalletStorage.load();
+            assert (senderAddress == storage.minterAddress) throw SccpErrors.NotMinter;
+            val result = storage.recovery.load().confirm(msg.operationId, msg.stage, msg.attempt);
+            sccpReservePriorBalance(valueCoins);
+            sccpSendRecoveryAck(
+                storage.minterAddress,
+                msg.operationId,
+                msg.stage,
+                msg.attempt,
+                result,
+                msg.queryId,
+                msg.response,
+            );
+        }
+        SccpRecoveryDrop => {
+            var storage = WalletStorage.load();
+            assert (senderAddress == storage.minterAddress) throw SccpErrors.NotMinter;
+            var receipts = storage.recovery.load();
+            receipts.drop(msg.operationId, msg.stage, msg.attempt);
+            storage.recovery = receipts.toCell();
+            storage.save();
+            sccpReservePriorBalance(valueCoins);
+            sccpSendRecoveryAck(
+                storage.minterAddress,
+                msg.operationId,
+                msg.stage,
+                msg.attempt,
+                SCCP_RECEIPT_DROPPED,
+                msg.queryId,
+                msg.response,
             );
         }
 
