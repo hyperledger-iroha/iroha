@@ -5253,6 +5253,21 @@ Any failure, including an event that cannot be sent, aborts the minter's
 transaction, and the standard bounce of `burn_notification` restores the wallet
 balance.
 
+The bounce also carries the unspent TON of the burn. The wallet sends it on to
+its owner as a non-bounceable `excesses` with the burn's `query_id`: the owner
+sent the burn, 256 bounced bits cannot carry `response_destination`, and no
+other wallet step releases TON the wallet holds. In order, the bounce handler
+restores the token balance and commits it (`COMMIT`), reserves (`raw_reserve`,
+mode 2) the greater of the wallet's balance before the bounce and its five-year
+storage minimum, and sends the rest with mode `128 + 2`. Custody therefore
+never depends on the return: a bounce that pays for the token update and not
+for the return still restores the tokens, and a return that cannot be sent is
+dropped. A bounce pays out only
+value it carried, never the wallet's own balance. A bounced `internal_transfer`
+is handled identically: the sender's tokens are restored, and the transfer's
+unspent TON, its `forward_ton_amount` included, returns to the sending wallet's
+owner. A bounced recovery ACK changes nothing and keeps its value (§5.3.5).
+
 **Checkpoint and apply control.** These follow §5.1.2–§5.1.3 and §5.1.6 with
 keys read from storage, after the entry value check of §5.3.5. A key-changing
 rotation hashes `next_keys` against `X.next_committee_root` and replaces the
@@ -5307,6 +5322,21 @@ value returns to `response`.
   `response`. The minter bounces a genuine ACK only when the ACK's value cannot
   pay the step it advances, as after a price increase. A funded retry then
   completes the operation.
+- **Refused burns and transfers.** A wallet forwards the whole value of a burn
+  or transfer. When the minter or the peer wallet refuses, the wallet returns
+  the bounce's value to its owner, above the greater of its prior balance and
+  its five-year storage minimum (§5.3.4 "Burn"). `burn_required_value()` is
+  the wallet step (15,000 gas), the maximal `burn_notification`, the minter
+  step (48,000 gas), the event, the excess return and the wallet's bounce step
+  (6,000 gas). The last line makes the refused path funded at any price
+  configuration that does not change in flight: the bounce can always run the
+  step that restores the tokens. A refusal costs the minter at most its step
+  and sends neither the event nor the excess, whose two forward fees cover the
+  bounce and the return, which cost one lump price each. An accepted burn
+  returns the line with the excess. The required value of a transfer has no
+  line for the bounce step: a refused transfer bounces with what the recipient
+  did not spend of that value, its storage among it, which pays the step at
+  ordinary price relations.
 - **Quotes.** The `*_required_value` get methods return `step + max(0,
   MINTER_FLOOR − balance) + grace`, where a get method's balance is exactly
   `stored`, so a quote does not go stale as time passes. `grace` is
@@ -5457,7 +5487,9 @@ rows/receipts. Every measurement is checked against the corresponding limit
 used by the current-price required-value calculation. Recovery transitions
 have an 80,000-gas bound, including the 63-fork dictionary path; deployment admission for 16 buckets has an 800,000-gas
 bound. Certificate-step bounds are 250,000/550,000/535,000/260,000 for
-checkpoint/finalize/void/control. These are compute bounds, not fixed TON fees.
+checkpoint/finalize/void/control. A burn is bounded by 15,000 gas at the wallet
+and 48,000 at the minter, and the wallet's bounce step of a refused burn or
+transfer by 6,000 (§5.3.5). These are compute bounds, not fixed TON fees.
 
 For committees of 4 / 7 / 31, a signed heartbeat costs
 98,965 / 106,069 / 163,045 gas and a signed key change costs
@@ -7172,7 +7204,10 @@ because only `iroha_crypto` produces that transcript.
   `sccp_consumed` or `sccp_already_consumed`, recorded retries, and a mint in
   flight across a latch; TON value safety (burns and controls below
   `MINTER_FLOOR`, quotes taken before time advances, an event that cannot be
-  sent); plain-burn rejection, the workchain rejection, and the
+  sent, and the value of a refused burn or transfer returned to the wallet's
+  owner at the minimal value under shifted gas and forwarding prices, with
+  forged, repeated and underfunded bounces); plain-burn rejection, the
+  workchain rejection, and the
   canonical-calldata rejections of `transferToTaira` and `voidFrozen`, driven
   by `calldata_conformance`; `applyControl` (both tracks, stale and equal
   nonces rejected, a nonce gap accepted, a checkpoint-based control, the
