@@ -880,7 +880,8 @@ fn write_array_to<'a, T: JsonSerialize + 'a>(
     })
 }
 
-impl<T: JsonSerialize> JsonSerialize for Vec<T> {
+// Byte slices use numeric arrays. Fixed-size [u8; N] values retain their hex spelling.
+impl<T: JsonSerialize> JsonSerialize for [T] {
     fn json_serialize(&self, output: &mut String) {
         write_array(self, output);
     }
@@ -888,6 +889,16 @@ impl<T: JsonSerialize> JsonSerialize for Vec<T> {
         write_array_to(self, output)
     }
 }
+
+impl<T: JsonSerialize> JsonSerialize for Vec<T> {
+    fn json_serialize(&self, output: &mut String) {
+        self.as_slice().json_serialize(output);
+    }
+    fn json_serialize_to(&self, output: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        self.as_slice().json_serialize_to(output)
+    }
+}
+
 macro_rules! impl_unsigned_fast_json {
     ($($ty:ty),+ $(,)?) => {$(impl_unsigned_fast_json!(@one $ty);)+};
     (@one $ty:ty) => {
@@ -1443,13 +1454,22 @@ mod tests {
             ordinary
         );
     }
-    fn assert_json_bytes(value: &impl JsonSerialize, expected: &str) {
+    fn assert_json_bytes(value: &(impl JsonSerialize + ?Sized), expected: &str) {
         assert_eq!(super::super::to_json(value).unwrap(), expected);
         assert_eq!(to_json_bounded(value, expected.len()).unwrap(), expected);
         assert_eq!(
             to_json_bounded(value, expected.len() - 1),
             Err(BoundedJsonError::BodyTooLarge)
         );
+    }
+
+    #[test]
+    fn slices_share_vector_json_and_keep_fixed_byte_arrays_hexadecimal() {
+        let bytes = [0_u8, 1, 0xfe, 0xff];
+        assert_json_bytes(&bytes, r#""0001FEFF""#);
+        assert_json_bytes(&bytes[..], "[0,1,254,255]");
+        assert_json_bytes(&bytes[..0], "[]");
+        assert_json_bytes(&[bytes, bytes][..], r#"["0001FEFF","0001FEFF"]"#);
     }
 
     #[test]
@@ -1493,7 +1513,6 @@ mod tests {
         assert_json_bytes(&HashSet::from([19_u64, 1, 7, 3]), "[1,3,7,19]");
         assert_json_bytes(&BTreeSet::from([19_u64, 1, 7, 3]), "[1,3,7,19]");
         assert_json_bytes(&HashSet::<u64>::new(), "[]");
-        assert_json_bytes(&[0_u8, 1, 0xfe, 0xff], r#""0001FEFF""#);
         assert_json_bytes(&std::time::Duration::new(9, 17), r#"{"secs":9,"nanos":17}"#);
         assert_json_bytes(&Box::new(vec![Some(1_u64), None]), "[1,null]");
     }

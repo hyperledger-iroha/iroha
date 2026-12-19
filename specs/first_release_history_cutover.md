@@ -247,9 +247,9 @@ The owning compiler, admission tool and fixture generators regenerate the
 bundled executor, contracts, manifests, compiler captures and SDK carriers.
 Artifacts with the former header, retired vector/system modes or an obsolete
 ABI hash are refused; their owners must recompile and redeploy. ABI V1 remains
-the sole version, with no alternate decoder or hash alias. The pinned history
-contains no contract or runtime-ABI record, so this ABI cutover alone does not
-require its replacement. A history containing either requires fresh genesis.
+the sole version, with no alternate decoder or hash alias. The synthetic
+history also commits the host through the initial runtime selection.
+The guard's byte search cannot detect that indirect dependency.
 This local artifact update authorizes no live network change.
 
 Declared cutover, 2026-10-05 (ZK delivery plan task F.4): surfaces `genesis` and
@@ -452,6 +452,20 @@ No previous note verifier or layout decoder is selected on failure. See
 the argument. These changes introduce no ABI version and grant no authority
 to replace a live selection or restart a network. An already selected definition
 remains immutable under the [governed rules](live_runtime_upgrades.md).
+
+**IVM host and certificate framing, 2026-12-20.** The synthetic fixture takes
+`fresh_genesis` for `genesis`, `execution_root` and `wire`. The
+[baseline catalog](runtime_baseline_catalog.json) selects the single ABI V1
+host definition `76021031…` in selection `65da3500…`. Re-executing the
+previous test genesis changes its certified result even though the fixture
+deploys no contract. The successor CommitQCs also require the
+[length-prefixed signature bytes](../crates/iroha_sumeragi/src/types/signatures.rs).
+The four-validator capture replaces all three frames together. Execution
+outputs alone leave the genesis header hash unchanged, so the new signed
+test genesis sets the payload retry interval to 250 ms. Its genesis hash
+and derived `NetworkId` must differ from the previous fixture's. This local
+test history grants no authority to change an installed definition, activate
+a signing suite or reset a live network.
 
 Classify by effect on the stored history, not by intent. When unsure, run the
 pinned-history test and the read-only probes against a store written by the

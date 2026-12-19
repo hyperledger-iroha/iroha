@@ -620,6 +620,55 @@ fn submit(driver: &Driver, transition: Transition) -> SubmitAnonymousParliamentT
 }
 
 #[test]
+fn anonymous_bond_guard_observes_the_transaction_and_rolls_back_with_the_request() {
+    use crate::state::parliament_anonymous_tables::retains_citizenship_bond;
+    use iroha_data_model::isi::governance::UnregisterCitizen;
+
+    let mut driver = Driver::new(RiskTierV1::Standard, 40);
+    driver.qualify();
+    let (world, below) = world_with(&driver);
+    let state = state(world);
+    let mut block = state.block(header(driver.height + 1, driver.now_ms + 1));
+    let owner = &driver.citizens[0];
+    {
+        let mut tx = block.transaction();
+        assert!(!retains_citizenship_bond(&tx.world, owner));
+        run(
+            &mut tx,
+            &below,
+            submit(&driver, Transition::RegisterInitialSortition),
+        )
+        .expect("freeze the entire eligible snapshot");
+        assert!(retains_citizenship_bond(&tx.world, owner));
+        assert!(!retains_citizenship_bond(&tx.world, &below));
+        let original = tx.world.citizens.get(owner).unwrap().clone();
+        let error = run(
+            &mut tx,
+            owner,
+            UnregisterCitizen {
+                owner: owner.clone(),
+            },
+        )
+        .expect_err("pending sortition retains the bond");
+        assert!(
+            error.contains("retained by an active or certified Parliament attempt"),
+            "{error}"
+        );
+        assert_eq!(tx.world.citizens.get(owner), Some(&original));
+    }
+    let mut tx = block.transaction();
+    assert!(
+        !retains_citizenship_bond(&tx.world, owner),
+        "the dropped request holds no bond"
+    );
+    tx.world.parliament_anonymous_attempts.remove(driver.id());
+    assert!(
+        retains_citizenship_bond(&tx.world, owner),
+        "a dangling live row cannot release a bond"
+    );
+}
+
+#[test]
 fn transitions_record_facts_and_intents_under_their_authorities() {
     let mut driver = Driver::new(RiskTierV1::Standard, 40);
     driver.qualify();

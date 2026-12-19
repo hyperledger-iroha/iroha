@@ -78,6 +78,85 @@ fn seats(driver: &Driver, body: ParliamentBody, count: usize) -> Vec<(Assignment
 }
 
 #[test]
+fn anonymous_bond_tracks_open_generations_then_only_sealed_seats_until_termination() {
+    let mut driver = drawn(40);
+    let body = ParliamentBody::PolicyJury;
+    assert!(
+        driver
+            .citizens
+            .iter()
+            .all(|member| driver.state.retains_citizenship_bond(member))
+    );
+    driver.answer(body, Answer::Primaries);
+    // Other bodies fail to seat. Their snapshots release when they close, even while
+    // they can retry. The sealed jury alone retains its assigned members.
+    driver.step();
+    let jurors = seats(&driver, body, usize::from(JURY_SEATS));
+    assert_eq!(jurors.len(), usize::from(JURY_SEATS));
+    for member in &driver.citizens {
+        assert_eq!(
+            driver.state.retains_citizenship_bond(member),
+            jurors.iter().any(|(_, juror)| juror == member)
+        );
+    }
+    let released = driver
+        .citizens
+        .iter()
+        .find(|member| !driver.state.retains_citizenship_bond(member))
+        .unwrap()
+        .clone();
+    driver.citizens.retain(|member| member != &released);
+    driver
+        .register_retry()
+        .expect("retry only the failed bodies");
+    assert!(!driver.state.retains_citizenship_bond(&released));
+    assert!(
+        driver
+            .citizens
+            .iter()
+            .all(|member| driver.state.retains_citizenship_bond(member))
+    );
+
+    for votes in [(20, 5, 0), (0, 0, 0)] {
+        let mut driver = Driver::at_policy_reflection(RiskTierV1::Standard);
+        let (_, juror) = seats(&driver, body, 1).pop().unwrap();
+        assert!(driver.state.retains_citizenship_bond(&juror));
+        driver
+            .close_ballot(body, votes)
+            .expect("close candidate ballot");
+        assert!(driver.state.is_terminal());
+        assert!(!driver.state.retains_citizenship_bond(&juror));
+    }
+}
+
+#[test]
+fn anonymous_bond_singleton_ends_at_supersession_or_exhaustion() {
+    let mut driver = bounded(16, 2, 1);
+    driver.qualify();
+    driver.register_initial();
+    let sole = driver.citizens[0].clone();
+    assert!(driver.state.retains_citizenship_bond(&sole));
+    driver.block(1);
+    driver.citizens = test_driver::citizens(2);
+    driver
+        .register_retry()
+        .expect("the second snapshot supersedes the singleton");
+    assert!(
+        driver
+            .citizens
+            .iter()
+            .all(|member| !driver.state.retains_citizenship_bond(member))
+    );
+    driver.block(1);
+    driver.citizens = vec![sole.clone()];
+    driver.register_retry().expect("last capacity evidence");
+    assert!(driver.state.retains_citizenship_bond(&sole));
+    driver.block(1);
+    assert!(driver.state.is_terminal());
+    assert!(!driver.state.retains_citizenship_bond(&sole));
+}
+
+#[test]
 fn qualification_starts_after_creation_and_ends_at_its_deadline_or_an_earlier_intent() {
     let mut driver = Driver::new(RiskTierV1::Standard, 40);
     let id = driver.id();

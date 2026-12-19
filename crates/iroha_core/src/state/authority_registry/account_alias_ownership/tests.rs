@@ -207,10 +207,10 @@ fn physical_absent_preimages_are_charged_and_equal_dependency_writes_are_detecte
         BTreeMap::from([(alias("transient"), None)]),
     );
     // The original row-only boundary was 11. Full controller/alias comparisons,
-    // complete lookup tails and both tombstone scans cost 796, independently:
-    // unchanged two-account fixture 722 + 2*((1+17+18) + 1).
+    // complete lookup tails and both tombstone scans cost 1052, independently:
+    // unchanged two-account fixture 978 + 2*((1+17+18) + 1).
     let exact = test_support::exact_world_work(&world);
-    assert_eq!(exact, 796);
+    assert_eq!(exact, 1052);
     for bound in 0..exact {
         assert_eq!(
             without_allocations(|| CheckedAccountAliases::capture(&world, bound))

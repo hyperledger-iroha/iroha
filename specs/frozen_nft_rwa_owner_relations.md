@@ -12,21 +12,21 @@ controller validity or embedded identifier authority.
 Each physical advance is prepaid. Predecessor masks scan every undo key and
 retain absent/noop entries; lookup and member scans continue after matches.
 Typed equality prepays both complete original operands: domain name+dataspace,
-NFT name, RWA hash32, borrowed AccountId controller/member/key geometry,
+NFT name, RWA hash32, the fixed 50-byte AccountId commitment,
 Option status tag+active Name bytes and bool1. It uses borrowed typed equality,
 never point lookup, Ord, parsing, surrogate hashes or reconstructed production
 maps. Work refusal remains local preparation refusal, separate from physical
 allocation refusal and index inconsistency.
 
 For a no-undo singleton group the two-image cost is `8+8*ID+8*group`.
-The original fixture has domain16, NFT ID19, RWA ID48, Single Ed25519 account34,
-None status1 and bool1: NFT `432+288=720`, RWA `664+400+400=1464`; active
-Name6 status7 gives RWA1512. A Name6 absent NFT undo adds `4*44`, giving896;
-an absent RWA undo adds `6*99`, giving2058. Local per-row schedules4320/4608
+The original fixture has domain16, NFT ID19, RWA ID48, account ID50,
+None status1 and bool1: NFT `560+288=848`, RWA `792+400+400=1592`; active
+Name6 status7 gives RWA1640. A Name6 absent NFT undo adds `4*44`, giving1024;
+an absent RWA undo adds `6*99`, giving2186. Local per-row schedules4448/4736
 refer only to singleton/no-undo geometry with two domain components63, NFT
-Name63 or RWA Some(Name63), and Single Ed25519. They are not worst-case bounds,
+Name63 or RWA Some(Name63), and one 50-byte owner ID. They are not worst-case bounds,
 name or physical limits, numeric gas, or ledger validity rules. Larger retained
-names, controllers, memberships and undo images can require more admitted work.
+names, memberships and undo images can require more admitted work.
 
 Committed capture materializes all three NFT or four RWA native currentness
 Results before propagation. It holds the actual row encoder Result and original

@@ -391,6 +391,8 @@ The advertised layout determines every length prefix.
   or fallback decoder is admitted.
 - `Vec<u8>` and borrowed `&[u8]` use `[count][raw bytes]` in all layouts.
   Borrowed slices stream without copying their backing bytes.
+  In JSON, byte slices and vectors serialize as arrays of numbers. Fixed-size
+  `[u8; N]` values serialize as uppercase hexadecimal strings.
 - Other sequences use `[len][payload]` for each element, except for the
   [dense byte sequences](#dense-layout-header-minor-1) described above.
   `write_element_slice` reads byte runs directly from the source slice.
@@ -442,7 +444,9 @@ destination:
   after its exact prefix, so a wide compact length needs no payload shift.
   The encoder checks the actual byte count of each recorded child against
   its own length, even when changes to siblings would cancel out. The complete
-  field must also match its measurement. Larger fields stream
+  field must also match its measurement. If a serializer replaces the
+  destination of a measured field in scratch, the enclosing write fails
+  with `LengthMismatch` even if the serializer ignores the error. Larger fields stream
   through their measured bounds. Once the table fills, an unrecorded
   descendant can still use the shared slice. Its emitted byte count supplies
   the length prefix, and both prefix and payload must fit the enclosing
@@ -1120,6 +1124,12 @@ same decision. Unknown fields then use the same strict iterative subtree
 grammar, so an individually valid subtree cannot exceed the global limit by
 hiding beneath a typed outer object or array.
 
+Lexical preflight keeps one fixed-stack entry per open array or object. Each
+entry records the container kind, starting offset and entry count. Document
+and single-value scans reject trailing commas immediately. When counting
+entries for a typed visitor, the scanner leaves that error to the visitor
+so it can report it at the same point in the input.
+
 JSON decoding also enforces every active `DecodeLimits` nesting budget against
 the complete structure before allocating decoder storage. The root requires no
 additional depth: a scalar or empty container fits a zero-depth budget, while
@@ -1485,6 +1495,13 @@ hash and signatures; the CommitQC-certified execution result `R`
 transition. State's private execution seals
 are not additional proposal claims or a second finality authority.
 
+Sumeragi encodes each [signature and quorum signature](crates/iroha_sumeragi/src/types/signatures.rs)
+as a Norito sequence length followed by that many raw bytes. A BLS signature
+or aggregate occupies 96 payload bytes. An ML-DSA-65 signature occupies 3,309
+payload bytes. An ML-DSA-65 quorum bundle concatenates signatures in signer
+order, with at most 31 signatures. Verification checks the committee's suite
+and the exact signer count. This framing also applies inside stored CommitQCs.
+
 The complete network-input projection comes from physical external inputs,
 with no synthetic Time inputs. Physical `external_*` APIs keep their named
 payload-field semantics. The header input Merkle root remains physical external
@@ -1785,6 +1802,11 @@ canonical pointer representation removes fractional trailing zeroes and stores
 zero at scale zero. `quantity` applies the same canonical representation and
 additionally requires a non-negative mantissa. Arithmetic never rounds unless
 an explicitly rounded operation supplies a scale and rounding mode.
+
+In JSON, `BigInt`, `Numeric` and their V1 wrappers use quoted canonical
+decimal text. The decoder compares the decoded string with the exact decimal
+spelling, including its sign and fractional digits. For example, `"1.25"`
+is a valid decimal, while `"1.250"`, `"+1.25"` and `"-0"` are rejected.
 
 Kotodama V1 numeric pointers carry one complete, uncompressed, schema-bound
 Norito frame. Numeric frames always use header flags `0`, compression `None`,

@@ -1288,9 +1288,10 @@ chain's ordinary carrier only, in this order under the shared budget
 `gov.governance_block_start_work_units` (default 64, range 43–4 096; genesis
 and parameter updates enforce the range). The minimum funds, in one pass, one
 recurring height-progress ticket (1 unit), the largest Parliament item, a
-complete generation draw (32), all six possible SCCP conclusions (1 each) and
-one enactment (4): 1 + 32 + 6 + 4 = 43. It does not promise that every
-enactment fits a busy pass; the maximum bounds the work of one block start.
+complete generation draw (32), six SCCP conclusions (1 each) and one
+enactment (4). Four registered external networks allow eight panel rounds.
+With the ticket, draw and eight conclusions, 41 units are spent and a
+43-unit pass must defer enactment. Deferred rounds retain their due flags.
 
 - **Prelude** `EstablishCastingClock`: for every casting window opened in the
   parent block, `closing_ms = t(B) + casting_window_ms` at `h_open + 1`
@@ -3617,6 +3618,13 @@ against a later state. Preconditions, checked at admission and at execution:
   lazy and not due work. When the round's endorsers who still hold a seat and
   are eligible reach `quorum(k)`, `certify_due` is set; that is a G2 rank-3
   item due at `t(B)`, so the keepalive becomes due (§4.7.3).
+  The final Global overlay also sets this flag on an unexpired current-head
+  round when a bond returns, a restriction lapses, or a seat changes and the
+  existing signatures suffice. Check at most eight rounds of 27 signers with
+  one shared eligibility observation of the drawn accounts. This neither
+  creates a timer nor closes a round. A latched flag survives subsequent loss
+  of quorum until the positioned pass rechecks it. Local refusal rolls back
+  the overlay, including all flags.
 - **Both panels decide.** The first round to reach quorum certifies, and the
   other round of the network ends when the head changes at enactment. Failover
   to the backup is therefore automatic and unconditional: the backup can

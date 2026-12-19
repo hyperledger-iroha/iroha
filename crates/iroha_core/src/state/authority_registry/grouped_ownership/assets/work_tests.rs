@@ -10,7 +10,7 @@ use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 #[test]
 fn independent_balance_reference_and_original_fixture_boundaries_are_exact() {
-    for (context, exact) in [(false, 1570), (true, 2258)] {
+    for (context, exact) in [(false, 1954), (true, 2770)] {
         let world = fixture(context);
         assert_eq!(world_work(&world), exact);
         assert_eq!(
@@ -35,15 +35,16 @@ fn independent_balance_reference_and_original_fixture_boundaries_are_exact() {
         .build(&ALICE_ID),
     );
     world.rebuild_asset_definition_indexes().unwrap();
-    // No undo: definition source136/inverse136; references847; domain390;
-    // holder102; nonzero103; count69, with actual domain geometry63+63.
+    // No undo: definition source168/inverse168; references943; domain422;
+    // holder134; nonzero135; count69, with actual domain geometry63+63 and
+    // 50-byte account IDs.
     assert_eq!(
         ASSET_BALANCE_WORK_PER_ROW,
-        2 * (272 + 847 + 390 + 102 + 103 + 69)
+        2 * (336 + 943 + 422 + 134 + 135 + 69)
     );
-    assert_eq!(world_work(&world), 3566);
-    assert_eq!(check(&world, 3565), Err(GroupedOwnershipError::WorkLimit));
-    assert_eq!(check(&world, 3566), Ok(()));
+    assert_eq!(world_work(&world), 4078);
+    assert_eq!(check(&world, 4077), Err(GroupedOwnershipError::WorkLimit));
+    assert_eq!(check(&world, 4078), Ok(()));
     world.asset_definitions.insert(
         definition("coin"),
         AssetDefinition::numeric(
@@ -55,9 +56,9 @@ fn independent_balance_reference_and_original_fixture_boundaries_are_exact() {
         .build(&ALICE_ID),
     );
     // Original Restricted condition accesses its first Option before the always-accessed second Option.
-    assert_eq!(world_work(&world), 3566 + 2);
-    assert_eq!(check(&world, 3567), Err(GroupedOwnershipError::WorkLimit));
-    assert_eq!(check(&world, 3568), Ok(()));
+    assert_eq!(world_work(&world), 4078 + 2);
+    assert_eq!(check(&world, 4079), Err(GroupedOwnershipError::WorkLimit));
+    assert_eq!(check(&world, 4080), Ok(()));
 }
 #[test]
 fn every_asset_physical_mask_lookup_and_member_tail_is_prepaid() {
@@ -78,7 +79,7 @@ fn every_asset_physical_mask_lookup_and_member_tail_is_prepaid() {
         (view.current_entries().len(), view.undo_entries().len()),
         (2, 2)
     );
-    let physical = 2 + 4 * (1 + 51 + 51) + 2 * 2;
+    let physical = 2 + 4 * (1 + 67 + 67) + 2 * 2;
     let mut seen = 0;
     assert_eq!(
         visit_original(
@@ -103,7 +104,7 @@ fn every_asset_physical_mask_lookup_and_member_tail_is_prepaid() {
         Err(GroupedOwnershipError::WorkLimit)
     );
     for key in [&first, &second] {
-        let exact = physical + 2 * (51 + 51);
+        let exact = physical + 2 * (67 + 67);
         assert_eq!(
             lookup(
                 &view,
@@ -136,7 +137,7 @@ fn every_asset_physical_mask_lookup_and_member_tail_is_prepaid() {
                 GroupImage::Current,
                 &first,
                 key,
-                &mut AssetBalanceWork::bounded(2 * (206) - 3)
+                &mut AssetBalanceWork::bounded(2 * (270) - 3)
             ),
             Err(GroupedOwnershipError::WorkLimit)
         );
@@ -146,7 +147,7 @@ fn every_asset_physical_mask_lookup_and_member_tail_is_prepaid() {
                 GroupImage::Current,
                 &first,
                 key,
-                &mut AssetBalanceWork::bounded(2 * (206) - 2)
+                &mut AssetBalanceWork::bounded(2 * (270) - 2)
             ),
             Ok(true)
         );
@@ -184,9 +185,9 @@ fn complete_asset_account_domain_scope_geometry_preserves_refusal() {
         AssetBalanceScope::Dataspace(DataSpaceId::new(7)),
     );
     for (left, right, exact, truth) in [
-        (&global, &global, 102, true),
-        (&global, &scoped, 110, false),
-        (&scoped, &scoped, 118, true),
+        (&global, &global, 134, true),
+        (&global, &scoped, 142, false),
+        (&scoped, &scoped, 150, true),
     ] {
         assert_eq!(
             equal(left, right, &mut AssetBalanceWork::bounded(exact - 1)),
@@ -207,7 +208,8 @@ fn complete_asset_account_domain_scope_geometry_preserves_refusal() {
         )
         .unwrap(),
     );
-    let exact = 2 * (12 + 2 + 2 * (3 + 32));
+    // A multisig controller is a 50-byte commitment like any other account ID.
+    let exact = 2 * 50;
     assert_eq!(
         equal(
             &multisig,
@@ -254,7 +256,7 @@ fn predecessor_partition_search_funds_masked_absent_and_matching_full_tails() {
                 &ALICE_ID,
                 &definition("coin"),
                 nonzero,
-                &mut AssetBalanceWork::bounded(218)
+                &mut AssetBalanceWork::bounded(282)
             ),
             Err(GroupedOwnershipError::WorkLimit)
         );
@@ -265,7 +267,7 @@ fn predecessor_partition_search_funds_masked_absent_and_matching_full_tails() {
                 &ALICE_ID,
                 &definition("coin"),
                 nonzero,
-                &mut AssetBalanceWork::bounded(1 + 103 + 111 + 4)
+                &mut AssetBalanceWork::bounded(1 + 135 + 143 + 4)
             ),
             Ok(false)
         );
@@ -280,7 +282,7 @@ fn predecessor_partition_search_funds_masked_absent_and_matching_full_tails() {
     let view = rows.try_committed_view_nonblocking().unwrap();
     for key in [&global, &second] {
         for nonzero in [false, true] {
-            let exact = 2 + 2 * (34 + 34 + 16 + 16) + u64::from(nonzero);
+            let exact = 2 + 2 * (50 + 50 + 16 + 16) + u64::from(nonzero);
             assert_eq!(
                 has_partition(
                     &view,
@@ -352,9 +354,8 @@ fn asset_group_reference_and_image_phases_keep_original_failure_precedence() {
 }
 #[test]
 fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let account = AccountId::new(key);
+    let account =
+        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
     let asset = AssetId::new(definition("coin"), account.clone());
     let mut world = fixture(false);
     world.accounts = Storage::default();
@@ -373,11 +374,11 @@ fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
     world.rebuild_asset_definition_indexes().unwrap();
     assert_eq!(check(&world, 16_777_216), Ok(()));
     assert_eq!(
-        equal(&account, &account, &mut AssetBalanceWork::bounded(3)),
+        equal(&account, &account, &mut AssetBalanceWork::bounded(99)),
         Err(GroupedOwnershipError::WorkLimit)
     );
     assert_eq!(
-        equal(&account, &account, &mut AssetBalanceWork::bounded(4)),
+        equal(&account, &account, &mut AssetBalanceWork::bounded(100)),
         Ok(true)
     );
     let source = include_str!("../assets.rs");
@@ -466,7 +467,7 @@ fn first_busy_balance_source_keeps_original_release_before_later_changed_sources
 
 #[test]
 fn additional_absent_global_source_undo_has_exact_five_and_six_visit_boundaries() {
-    for (context, base, delta) in [(false, 1570, 5 * 105), (true, 2258, 6 * 105)] {
+    for (context, base, delta) in [(false, 1954, 5 * 137), (true, 2770, 6 * 137)] {
         let world = fixture(context);
         assert_eq!(world_work(&world), base);
         {

@@ -19,6 +19,24 @@ pub(in crate::state) fn prepay_account_id<E>(
     prepay(ACCOUNT_ID_LEN)
 }
 
+/// A well-formed single-key ID whose digest commits to no key a fixture holds: what a
+/// malformed or unknown controller is once every account ID is a 50-byte commitment.
+#[cfg(test)]
+pub(in crate::state) fn unknown_account_commitment() -> AccountId {
+    use iroha_data_model::account::AccountAddress;
+    let mut bytes = AccountAddress::from_account_id(&iroha_test_samples::ALICE_ID)
+        .expect("sample account address")
+        .canonical_bytes()
+        .expect("canonical account bytes");
+    // Keep the header and curve bytes; flip the digest.
+    for byte in &mut bytes[2..] {
+        *byte ^= 0xFF;
+    }
+    AccountAddress::from_canonical_bytes(&bytes)
+        .and_then(|address| address.to_account_id())
+        .expect("any digest under a valid header is an account ID")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +79,19 @@ mod tests {
             );
             assert_eq!((calls, total), (1, ACCOUNT_ID_LEN));
         }
+    }
+
+    #[test]
+    fn unknown_commitment_is_a_distinct_fixed_size_account() {
+        let unknown = unknown_account_commitment();
+        assert_ne!(unknown, *ALICE_ID);
+        let mut total = 0;
+        prepay_account_id(&unknown, |amount| {
+            total += amount;
+            Ok::<_, core::convert::Infallible>(())
+        })
+        .unwrap();
+        assert_eq!(total, ACCOUNT_ID_LEN);
     }
 
     #[test]

@@ -348,7 +348,7 @@ mod tests {
     fn founding_runtime_selection_matches_the_original_world_cell() {
         assert_eq!(
             baseline_runtime_selection().unwrap(),
-            "58c67be9f7e7c326b8dfb0222d0174a597989b52205a7a81d2adb832bc8c7d8b"
+            "35b99cb742bb0d1b0fba5eed9884a8e9daa9f6df2d967f5645b1bcd5d077a721"
         );
     }
 
@@ -357,7 +357,7 @@ mod tests {
     const NEXT: &[u8] = include_bytes!("../../../fixtures/core/first_release_history/block-2.wire");
     const THIRD: &[u8] =
         include_bytes!("../../../fixtures/core/first_release_history/block-3.wire");
-    const PIN: &str = "b6fbb15d1ca0259dcdbd5f55b06687c3e36665e3a11de9aa13f1c55871c6cb99";
+    const PIN: &str = "572e2081d33bcec4eec03309a65b7e37a3551ba0cf879bd65556fc2b9c7adf1d";
 
     #[test]
     fn reconstructs_every_captured_checkpoint_field_from_published_evidence() -> Result<()> {

@@ -22,21 +22,20 @@ filtering predecessor iterator, allocating error conversion or scratch map occur
 in the production relation.
 
 Each comparison admits both complete keys before Eq. UAID and opaque keys cost
-the existing Hash::LENGTH (32) per operand. AccountId controller geometry is shared
+the existing Hash::LENGTH (32) per operand. AccountId work is shared
 with the domain relation through `borrowed_controller_work::prepay_account_id`:
-variant 1; Single tag 1 plus actual retained payload; Multisig version 1/threshold 2/
-count 8, all member advances, and each tag 1/payload/weight 2. The helper preserves
-exact existing domain charging order and the callback's original typed refusal.
-Malformed typed compact keys remain exact equality inputs without being granted
-validity or producing Ord's fallible key error allocation.
+every account ID is the fixed 50-byte commitment, so each operand is one 50-unit
+prepayment whatever its controller. The helper preserves the callback's original
+typed refusal. An ID that commits to no known controller remains an exact equality
+input without being granted validity or producing Ord's fallible key error allocation.
 
-One Single Ed25519 account with one UAID and one opaque costs 264 forward +134
-UAID reverse +200 opaque reverse per image, or 1196 over both images without undo.
-The explicit-plus-implicit fixture costs 1474; one two-member Ed25519 multisig
-costs 1796; one discarded compact controller costs 812. Two opaque members cost 2376,
+One account with one UAID and one opaque costs 296 forward +166 UAID reverse
++232 opaque reverse per image, or 1388 over both images without undo.
+The explicit-plus-implicit fixture costs 1794; one two-member Ed25519 multisig and
+one unknown commitment each cost 1388, as a single key does. Two opaque members cost 2632,
 including the tail after a reverse match. Exact-1/exact tests bind these to actual
-physical scans. The named committed descriptor 1196 is a local reference only.
-Wider controllers, long vectors and quadratic cuts can defer for a larger admitted
+physical scans. The named committed descriptor 1388 is a local reference only.
+Long vectors and quadratic cuts can defer for a larger admitted
 allowance. No controller/member/row/gas/codec/ledger validity limit is changed.
 
 Committed capture retains all three original readers. All three native identity

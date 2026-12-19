@@ -157,18 +157,17 @@ fn full_alias_bytes_options_dataspaces_and_controller_members_are_funded() {
         .unwrap(),
     );
     assert_eq!(
-        without_allocations(|| equal(&multi, &*ALICE_ID, &mut Work(84 + 34 - 1))),
+        without_allocations(|| equal(&multi, &*ALICE_ID, &mut Work(50 + 50 - 1))),
         Err(AliasOwnershipError::WorkLimit)
     );
     assert_eq!(
-        without_allocations(|| equal(&multi, &*ALICE_ID, &mut Work(84 + 34))),
+        without_allocations(|| equal(&multi, &*ALICE_ID, &mut Work(50 + 50))),
         Ok(false)
     );
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let discarded = AccountId::new(key);
+    // An ID that commits to no known controller costs the same 50 bytes.
+    let discarded = super::super::borrowed_controller_work::unknown_account_commitment();
     assert_eq!(
-        without_allocations(|| equal(&discarded, &*ALICE_ID, &mut Work(2 + 34))),
+        without_allocations(|| equal(&discarded, &*ALICE_ID, &mut Work(50 + 50))),
         Ok(false)
     );
     let mut world = World::new();
@@ -187,12 +186,12 @@ fn full_alias_bytes_options_dataspaces_and_controller_members_are_funded() {
 #[test]
 fn committed_alias_reference_and_full_fixture_work_have_independent_boundaries() {
     let world = fixture();
-    assert_eq!(exact_world_work(&world), 722);
+    assert_eq!(exact_world_work(&world), 978);
     assert_eq!(
-        without_allocations(|| CheckedAccountAliases::capture(&world, 721)).err(),
+        without_allocations(|| CheckedAccountAliases::capture(&world, 977)).err(),
         Some(AliasOwnershipError::WorkLimit)
     );
-    without_allocations(|| CheckedAccountAliases::capture(&world, 722)).unwrap();
+    without_allocations(|| CheckedAccountAliases::capture(&world, 978)).unwrap();
     let label = AccountAlias::new(
         "a".repeat(255).parse().unwrap(),
         Some(AccountAliasDomain::new("d".repeat(255).parse().unwrap())),
@@ -209,10 +208,10 @@ fn committed_alias_reference_and_full_fixture_work_have_independent_boundaries()
         .account_aliases_by_account
         .insert(ALICE_ID.clone(), BTreeSet::from([label]));
     let key = 255 + 1 + 255 + 8;
-    let accounts = 1 + 1 + 255 + (1 + 2 * key) + 2 * 34;
-    let aliases = 1 + 255 + (1 + 2 * 34) + (1 + 2 * 34) + (1 + 2 * key);
-    let reverse = 1 + 1 + 1 + (1 + 2 * key) + 2 * 34;
-    assert_eq!((accounts, aliases, reverse), (1364, 1433, 1110));
+    let accounts = 1 + 1 + 255 + (1 + 2 * key) + 2 * 50;
+    let aliases = 1 + 255 + (1 + 2 * 50) + (1 + 2 * 50) + (1 + 2 * key);
+    let reverse = 1 + 1 + 1 + (1 + 2 * key) + 2 * 50;
+    assert_eq!((accounts, aliases, reverse), (1396, 1497, 1142));
     let exact = 2 * (accounts + aliases + reverse);
     assert_eq!(exact, ACCOUNT_ALIAS_WORK_PER_ROW);
     assert_eq!(exact_world_work(&world), exact);

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using Hyperledger.Iroha.Http;
 using Hyperledger.Iroha.Torii;
 using Hyperledger.Iroha.Transactions;
@@ -53,10 +54,7 @@ public sealed class ToriiTransactionSubmissionContractTests
             Assert.Equal(transaction.SignedTransactionBytes, transaction.VersionedNoritoBytes[1..]);
             Assert.Equal(transaction.VersionedNoritoBytes, buffer.ToArray());
 
-            return new HttpResponseMessage(HttpStatusCode.Accepted)
-            {
-                Content = new ByteArrayContent(Array.Empty<byte>()),
-            };
+            return Admission(transaction.TransactionHashHex);
         });
 
         using var client = CreateAuthenticatedClient(handler);
@@ -65,6 +63,102 @@ public sealed class ToriiTransactionSubmissionContractTests
             cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal(["/v1/node/capabilities", "/v1/pipeline/transactions"], requestPaths);
+    }
+
+    private static HttpResponseMessage Admission(string hash)
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.Accepted);
+        response.Headers.Add("x-iroha-entrypoint-hash", hash);
+        response.Headers.Add("x-iroha-signed-transaction-hash", hash);
+        return response;
+    }
+
+    [Theory]
+    [InlineData("transaction_submission_receipt_v1.json", false)]
+    [InlineData("nexus_connect_transfer_ml_dsa_v1.json", true)]
+    public async Task SubmitTransactionAsyncSnapshotsRawInputBeforePreflight(string fixture, bool nested)
+    {
+        using var document = JsonDocument.Parse(
+            File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Fixtures", fixture)));
+        var expected = nested ? document.RootElement.GetProperty("expected") : document.RootElement;
+        var hash = expected.GetProperty("signed_transaction_hash_hex").GetString()!;
+        var original = Convert.FromHexString(expected.GetProperty("signed_transaction_versioned_hex").GetString()!);
+        var wire = original.ToArray();
+        var posts = 0;
+        using var handler = new RecordingHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/v1/node/capabilities")
+            {
+                Array.Clear(wire);
+                return JsonResponse(ToriiClientTests.TransactionSubmissionCapabilitiesJson());
+            }
+            posts++;
+            using var posted = request.Content!.ReadAsStream();
+            using var buffer = new MemoryStream();
+            posted.CopyTo(buffer);
+            Assert.Equal(original, buffer.ToArray());
+            return Admission(hash);
+        });
+        using var client = CreateAuthenticatedClient(handler);
+        await client.SubmitTransactionAsync(wire, TestContext.Current.CancellationToken);
+        Assert.Equal(1, posts);
+    }
+
+    [Fact]
+    public async Task SubmitTransactionAsyncRequiresOneCompleteSignedWireBeforePreflight()
+    {
+        var wire = ValidSignedTransactionEnvelope().VersionedNoritoBytes;
+        using var handler = new RecordingHandler(_ => throw new InvalidOperationException("unexpected request"));
+        using var client = CreateAuthenticatedClient(handler);
+        var token = TestContext.Current.CancellationToken;
+        await Assert.ThrowsAsync<ArgumentException>(() => client.SubmitTransactionAsync(wire[..^1], token));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.SubmitTransactionAsync(wire.Append((byte)0).ToArray(), token));
+    }
+
+    [Theory]
+    [InlineData("x-iroha-signed-transaction-hash", "missing")]
+    [InlineData("x-iroha-signed-transaction-hash", "wrong")]
+    [InlineData("x-iroha-entrypoint-hash", "missing")]
+    [InlineData("x-iroha-entrypoint-hash", "duplicate")]
+    [InlineData("x-iroha-reject-code", "blank")]
+    [InlineData("x-iroha-reject-code", "rejected")]
+    [InlineData(null, "redirect")]
+    public async Task SubmitTransactionAsyncRequiresMatchingAdmission(string? header, string variation)
+    {
+        var transaction = ValidSignedTransactionEnvelope();
+        var posts = 0;
+        using var handler = new RecordingHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/v1/node/capabilities")
+            {
+                return JsonResponse(ToriiClientTests.TransactionSubmissionCapabilitiesJson());
+            }
+            posts++;
+            var response = Admission(transaction.TransactionHashHex);
+            if (header is null)
+            {
+                response.RequestMessage = new HttpRequestMessage(HttpMethod.Post, "https://torii.example/other");
+            }
+            else
+            {
+                if (variation != "duplicate") response.Headers.Remove(header);
+                if (variation != "missing")
+                {
+                    response.Headers.TryAddWithoutValidation(header, variation switch
+                    {
+                        "duplicate" => transaction.TransactionHashHex,
+                        "blank" => "",
+                        "wrong" => new string('1', 64),
+                        _ => "route_unavailable",
+                    });
+                }
+            }
+            return response;
+        });
+        using var client = CreateAuthenticatedClient(handler);
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.SubmitTransactionAsync(transaction, TestContext.Current.CancellationToken));
+        Assert.Equal(1, posts);
     }
 
     [Theory]
@@ -167,6 +261,7 @@ public sealed class ToriiTransactionSubmissionContractTests
     [Fact]
     public async Task SubmitTransactionAsyncFetchesFreshCapabilitiesBeforeEveryPost()
     {
+        var transaction = ValidSignedTransactionEnvelope();
         var requestPaths = new List<string>();
         var capabilitiesRequests = 0;
         using var handler = new RecordingHandler(request =>
@@ -184,13 +279,9 @@ public sealed class ToriiTransactionSubmissionContractTests
             }
 
             Assert.Equal("/v1/pipeline/transactions", path);
-            return new HttpResponseMessage(HttpStatusCode.Accepted)
-            {
-                Content = new ByteArrayContent(Array.Empty<byte>()),
-            };
+            return Admission(transaction.TransactionHashHex);
         });
         using var client = CreateAuthenticatedClient(handler);
-        var transaction = ValidSignedTransactionEnvelope();
 
         await client.SubmitTransactionAsync(
             transaction,

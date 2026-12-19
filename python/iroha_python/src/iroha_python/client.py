@@ -11675,6 +11675,43 @@ class TransactionStatusError(RuntimeError):
         super().__init__(f"transaction {hash_hex} reported failure status {status_repr}")
 
 
+def _invoke_transaction_waiter(
+    waiter: Callable[..., Any],
+    hash_hex: str,
+    options: Mapping[str, Any],
+    *,
+    deadline: Optional[float],
+    clock: Callable[[], float],
+) -> Any:
+    """Keep a delegated waiter's result separate from its observer's copy."""
+    observer = options.get("on_status")
+    if observer is None:
+        return waiter(hash_hex, **options)
+
+    def notify(kind: Optional[str], payload: Any, attempt: int) -> None:
+        if observer is None or (deadline is not None and clock() >= deadline):
+            return
+        snapshot = None if payload is None else _normalize_public_pipeline_status(payload, hash_hex)
+        if snapshot is not None and snapshot["scope"] != "global":
+            raise ValueError("transaction status observer requires global scope")
+        observed_kind = _extract_pipeline_status_kind(snapshot)
+        if kind != observed_kind:
+            raise ValueError("transaction status observer kind does not match its observation")
+        # Copying a delegated mapping can consume the remaining time. A worker
+        # can also finish its clock check after the waiter has closed.
+        if deadline is not None and clock() >= deadline:
+            return
+        callback = observer
+        if callback is not None:
+            callback(observed_kind, snapshot, attempt)
+
+    try:
+        return waiter(hash_hex, **{**options, "on_status": notify})
+    finally:
+        # A custom waiter may retain the callback even after cancellation.
+        observer = None
+
+
 def _wait_for_submitted_transaction(
     waiter: Callable[..., Any],
     hash_hex: str,
@@ -11693,7 +11730,10 @@ def _wait_for_submitted_transaction(
 
     try:
         try:
-            observation = waiter(hash_hex, timeout=timeout, **options)
+            observation = _invoke_transaction_waiter(
+                waiter, hash_hex, {**options, "timeout": timeout},
+                deadline=deadline, clock=time.monotonic,
+            )
             check_deadline()
             status = _normalize_public_pipeline_status(observation, hash_hex)
         except TimeoutError:

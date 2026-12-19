@@ -10800,6 +10800,10 @@ pub mod isi {
             .get(owner)
             .copied()
             .is_some_and(crate::state::ParliamentMemberReferenceCountsV1::retains_citizenship_bond)
+            || crate::state::parliament_anonymous_tables::retains_citizenship_bond(
+                &state_transaction.world,
+                owner,
+            )
         {
             return Err(InstructionExecutionError::InvariantViolation(
                 "citizenship bond cannot be released while retained by an active or certified Parliament attempt"
@@ -23133,9 +23137,14 @@ AccountEvent::PermissionRemoved(change))
                 )
                 .expect("derive reviewed contract address");
                 let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed reviewed contract subject");
+                // Only the initial genesis registers a protocol account
+                // (`ProtocolAccountRegistration`); materialize the subject directly.
+                seed.world.accounts.insert(
+                    contract_subject.clone(),
+                    iroha_data_model::account::AccountValue::new(
+                        iroha_data_model::account::AccountDetails::default(),
+                    ),
+                );
                 let mut binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
                     &contract_address,
                     ALICE_ID.clone(),
@@ -32074,7 +32083,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             );
             assert_contains!(
                 smart_contract_instruction_error_message(error),
-                "invalid BLS proof-of-possession"
+                "invalid consensus proof-of-possession"
             );
             assert!(stx.world.peers().iter().all(|peer| peer != &peer_id));
             assert!(
@@ -33205,7 +33214,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             let msg = smart_contract_error_message(err);
             assert_eq!(
                 msg,
-                "consensus key algorithm ed25519 is not allowed; allowed: [bls_normal]"
+                "consensus key algorithm ed25519 is not allowed; allowed: [bls_normal, ml-dsa]"
             );
         });
         world_test!(register_consensus_key_persists_in_authoritative_world_state {

@@ -4,6 +4,9 @@
 use eyre::{Result, eyre};
 use hex::encode as hex_encode;
 use integration_tests::sandbox::start_network_async_or_skip;
+use iroha::client::{
+    canonical_request_account_header_value, canonical_request_public_key_header_value,
+};
 use iroha_config::parameters::actual::DaReplicationPolicy;
 use iroha_crypto::Signature;
 use iroha_data_model::{
@@ -23,8 +26,8 @@ use iroha_model_base::topology::LaneId;
 use iroha_test_network::{Network, NetworkBuilder};
 use iroha_test_samples::ALICE_KEYPAIR;
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method, Uri,
-    canonical_network_request_signature_message, signature_header_value,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    Uri, canonical_network_request_signature_message, signature_header_value,
 };
 use norito::{
     json::{self, Value},
@@ -269,7 +272,14 @@ async fn post_da_ingest_once(
         .post(ingest_url.clone())
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .header(HEADER_ACCOUNT, request.owner.to_canonical_hex()?)
+        .header(
+            HEADER_ACCOUNT,
+            canonical_request_account_header_value(&request.owner)?,
+        )
+        .header(
+            HEADER_PUBLIC_KEY,
+            canonical_request_public_key_header_value(ALICE_KEYPAIR.public_key())?,
+        )
         .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
         .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
         .header(HEADER_NONCE, nonce)

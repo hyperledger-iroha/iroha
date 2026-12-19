@@ -190,14 +190,18 @@ fn pin_accounting_key_ignores_ambient_norito_layout() {
         hex::encode(blake3_hash(&canonical).as_bytes()),
     ))
     .expect("expected authority accounting key");
-    let mut distinct_layout = false;
     for flags in 0..=u8::MAX {
         if norito::core::validate_header_flags(flags).is_err() {
             continue;
         }
         let _ambient = norito::core::DecodeFlagsGuard::enter(flags);
         let before = norito::to_bytes(&authority).expect("ambient account identity");
-        distinct_layout |= before != canonical;
+        // An account ID is 50 fixed bytes (`specs/account_id_commitment.md` section 2), so no
+        // ambient layout changes the identity the key hashes.
+        assert_eq!(
+            before, canonical,
+            "account identity bytes are layout-independent"
+        );
         assert_eq!(
             pin_authority_usage_key(&authority).expect("accounting key"),
             expected
@@ -211,7 +215,6 @@ fn pin_accounting_key_ignores_ambient_norito_layout() {
             before
         );
     }
-    assert!(distinct_layout);
 }
 
 #[test]

@@ -4024,6 +4024,9 @@ impl<'s> Worker<'s> {
             .1;
         reads.reserve_direct_inputs(|| {
             self.queue.as_ref().map_or(0, |queue| {
+                // A full mandatory prefix skips direct selection entirely.
+                // Retire due expirations before freezing the request's offer.
+                let _ = queue.cull_expired_entries_if_due();
                 queue.reserved_ballot_slots(current_view.world().parameters())
             })
         });

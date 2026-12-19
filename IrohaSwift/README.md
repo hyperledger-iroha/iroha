@@ -1812,8 +1812,9 @@ of the idempotency key prevents dispatch.
 
 Status polling treats HTTP `404` as pending only when Torii returns
 `pipeline_transaction_status_not_found` and the requested hash and global scope in
-`details.pipeline_transaction_status_not_found`. Other `404` responses throw and
-cannot trigger a detached transfer replay.
+`details.pipeline_transaction_status_not_found`. If present, `x-iroha-reject-code`
+must contain that same code exactly once. Other `404` responses throw and cannot
+trigger a detached transfer replay.
 Pipeline submissions include an `Idempotency-Key` header derived from the transaction
 hash. This deduplication hint does not authorize replay after an ambiguous outcome;
 reconcile the exact hash first. Override `sdk.pipelineSubmitOptions.idempotencyKeyFactory`
@@ -2624,7 +2625,8 @@ keeps every other event as a `.data` or `.other` notice, so new event kinds neve
 fail a stream. Statuses are typed from their variant names
 (`PipelineTransactionState`, `ToriiPipelineBlockEvent.Status`); a rejected
 transaction carries a `ToriiTransactionRejectionCode` and a fixed public
-`rejectionReason`. Event filters use the same builder over `ToriiEventFields`,
+`rejectionReason`. The codes `ivm_fault` and `anonymous_ballot` decode as
+`.ivmFault` and `.anonymousBallot`. Event filters use the same builder over `ToriiEventFields`,
 restricted to what subscriptions can match: `==` and `in` combined with `&&` and
 `||`, `!` only over a status equality, and `txBlockHeight.isNull`. Other built
 filters are rejected locally with `invalid_filter`; `streamEvents(filterText:)`

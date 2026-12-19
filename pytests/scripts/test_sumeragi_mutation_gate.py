@@ -7159,18 +7159,22 @@ def assert_original_native_decoder(acquisition):
     measured_handoff = """
         let initial_read = self.source.is_none();
         self.read_original()?;
-        if initial_read && let Some(kura) = parent
-            && let Some(resident) = kura.resident_parent(self.index)
-            && resident.hash() == self.expected
-            && resident.header().height().get() == self.index.get() as u64
+        let fresh_parent = parent.filter(|_| initial_read).map(|kura| {
+            let resident = kura.resident_parent(self.index).filter(|body| {
+                body.hash() == self.expected
+                    && body.header().height().get() == self.index.get() as u64
+                    && body.belongs_to(&self.budget)
+            });
+            (kura, resident)
+        });
+        if let Some((kura, Some(resident))) = &fresh_parent
             && let Some(body) = kura.parent_frames.reuse_prepared(
-                resident, self.bytes.as_ref().expect("").charged_source(), &self.budget,
+                resident.clone(), self.bytes.as_ref().expect("").charged_source(), &self.budget,
             )
         {
             self.delivered = true;
             return Ok(body);
         }
-        let fresh_parent = parent.filter(|_| initial_read);
         let body = self.decode_into(fresh_parent, |checked, shell| match parent {
             Some(kura) => checked.into_measured_parent(shell, &kura.parent_frames),
             None => checked.into_measured(shell),
@@ -7191,7 +7195,9 @@ def assert_original_native_decoder(acquisition):
         let source = self.bytes.as_ref().expect("").charged_source();
         let decoder = self.decoder.as_mut().expect("");
         let result = match fresh_parent {
-            Some(kura) => kura.parent_frames.decode_prepared(height, decoder, source),
+            Some((kura, resident)) => {
+                kura.parent_frames.decode_prepared(height, decoder, source, resident.as_ref())
+            }
             None => CheckedWire::decode_prepared(decoder, source),
         };
     """)
@@ -7207,64 +7213,114 @@ def assert_original_native_decoder(acquisition):
 def assert_native_parent_witness(wire, parent, signatures):
     """A prepared witness only authenticates the same full wire, registry and allocation pool."""
     assert_decoder_fragment(named_rust_function(wire, "decode_prepared"),
-                            "{ Self::decode_prepared_inner(decoder, input, None) }")
-    assert_decoder_fragment(named_rust_function(parent, "decode_prepared"),
-                            "{ CheckedWire::decode_prepared_inner(decoder, input, Some((self, height))) }")
+                            "{ Self::decode_prepared_inner(decoder, input, ResultOverlap::Serial) }")
+    # A cold resident can only authorize a comparison. Neither that comparison
+    # nor a matching ordinary witness replaces the strict prepared decoder.
+    assert_decoder_fragment(named_rust_function(parent, "decode_prepared"), """
+        let wire = input.as_slice();
+        if wire.len() < MIN_OVERLAP_BYTES
+            || !eligible_context(wire.len())
+            || wire.first() != Some(&SignedBlock::WIRE_VERSION)
+        {
+            return CheckedWire::decode_prepared(decoder, input);
+        }
+        let registry = Registry::capture();
+        if let Some(overlap) = self.checked_for_overlap(height, wire, &registry) {
+            return CheckedWire::decode_prepared_inner(decoder, input, overlap);
+        }
+        let overlap = resident
+            .filter(|body| body.header().height().get() == height && eligible(body))
+            .map_or(ResultOverlap::Serial, ResultOverlap::Compare);
+        let (checked, projections) = project_during(wire, false, || {
+            CheckedWire::decode_prepared_inner(decoder, input, overlap)
+        });
+        let mut checked = checked?;
+        if registry.current() {
+            checked.provisional = projections.map(|(ids, _)| ids);
+        }
+        Ok(checked)
+    """)
     assert_decoder_fragment(named_rust_function(parent, "eligible_context"), """
         core::unmetered_encode_root() && core::effective_decode_flags().is_none()
             && len as u64 <= core::max_archive_len()
     """)
     assert_decoder_fragment(named_rust_function(parent, "eligible"),
                             "MeasuredBlockWire::projectable(block) && closed_transfer_body(block)")
-    # A matching ordinary read can schedule work. The original prepared
-    # decoder must still check the entire charged frame in both paths.
     assert_decoder_fragment(named_rust_function(wire, "decode_prepared_inner"), """
         let wire = input.as_slice();
         let prepared_registry = core::unmetered_encode_root().then(parent::Registry::capture);
-        let overlap_result = parent.zip(prepared_registry.as_ref())
-            .is_some_and(|((cache, height), registry)| {
-                wire.len() >= parent::MIN_OVERLAP_BYTES
-                    && cache.checked_for_overlap(height, wire, registry)
-            });
         let block = decoder.decode_with_parent_result(
             input, core::SequenceSpan { start: 0, end: wire.len(), },
             norito::canonical_decode_limits(wire.len()), overlap_result,
         )?;
-        Ok(Self { block, wire, prepared_registry, })
+        Ok(Self { block, wire, prepared_registry, provisional: None, })
     """)
     overlap = named_rust_function(parent, "checked_for_overlap")
-    assert_decoder_fragment(overlap, "if !eligible_context(wire.len()) { return false; }")
     assert_decoder_fragment(overlap, """
-        slot.as_ref().is_some_and(|old| {
-            old.ordinary && old.registry.same_installation(registry) && old.wire.as_slice() == wire
-        })
+        if !eligible_context(wire.len()) { return None; }
+        let slot = self.0[(height & 1) as usize].try_lock().ok()?;
+        let old = slot.as_ref()?;
+        (old.ordinary && old.registry.same_installation(registry) && old.wire.as_slice() == wire)
+            .then_some(ResultOverlap::Checked(wire, old.source_digest))
+    """)
+    assert_decoder_fragment(named_rust_function(parent, "project_during"), """
+        let ids = MeasuredBlockWire::identities(wire)?;
+        Some((ids, digest.then(|| Hash::new(wire))))
     """)
     assert_decoder_fragment(named_rust_function(signatures, "decode_with_parent_result"), """
         if !input.belongs_to(&self.budget) { return Err(PreparedSignatureBlockError::Source); }
-        let overlap_result = overlap_result && self.source.is_none()
+        let overlap = if self.source.is_none()
+            && !matches!(overlap_result, ResultOverlap::Compare(body) if !body.belongs_to(&self.budget))
+            && !matches!(overlap_result, ResultOverlap::Checked(bytes, _) if !std::ptr::eq(bytes, input.as_slice()))
             && norito::core::unmetered_encode_root()
-            && norito::core::effective_decode_flags().is_none();
-        crate::block::prepared_source::with_borrow(input.as_slice(), || {
-            self.decode_borrowed(input, span, limits, overlap_result)
+            && norito::core::effective_decode_flags().is_none()
+        {
+            overlap_result
+        } else {
+            ResultOverlap::Serial
+        };
+        let digest = match overlap {
+            ResultOverlap::Checked(_, digest) => digest,
+            _ => None,
+        };
+        crate::block::prepared_source::with_source_digest(input.as_slice(), digest, || {
+            self.decode_borrowed(input, span, limits, overlap)
         })
     """)
     borrowed = rust_index.mask(named_rust_function(signatures, "decode_borrowed"))
     assert "if !source.matches(input.as_slice(), span)" in borrowed
     assert ".decode_canonical_archive_into::<SignedBlock, _>(framed, limits, &mut destination)" in borrowed
-    prepared = rust_index.mask(named_rust_function(parent, "reuse_prepared"))
-    assert "if !source.belongs_to(pool)" in prepared
-    assert "self.reuse(resident, source.as_slice(), pool, true)" in prepared
-    reuse = rust_index.mask(named_rust_function(parent, "reuse"))
-    for guard in ("!resident.belongs_to(pool)", "!eligible_context(wire.len())", "!eligible(&resident)",
-                  "prepared && !prepared_children(&resident, pool)",
-                  "if prepared { old.prepared } else { old.ordinary }",
-                  "!old.registry.same_installation(&registry)", "old.wire.as_slice() != wire",
-                  "norito::verify_exact_canonical_frame(resident.as_ref(), frame).ok()?",
-                  "registry.current().then_some(MeasuredBlockWire"):
-        assert guard in reuse
+    assert_decoder_fragment(named_rust_function(parent, "reuse_prepared"), """
+        if !source.belongs_to(pool) { return None; }
+        self.reuse(resident, source.as_slice(), pool, true)
+    """)
+    reuse = named_rust_function(parent, "reuse")
+    assert_decoder_fragment(reuse, """
+        if !resident.belongs_to(pool) || !eligible_context(wire.len())
+            || (prepared && !prepared_children(&resident, pool))
+        { return None; }
+        let registry = Registry::capture();
+        let identities = {
+            let slot = self.slot(&resident).try_lock().ok()?;
+            let old = slot.as_ref()?;
+            let accepted = if prepared { old.prepared } else { old.ordinary };
+            if !accepted || !old.registry.same_installation(&registry) || old.wire.as_slice() != wire
+            { return None; }
+            old.identities.clone()
+        };
+        if !eligible(&resident) { return None; }
+        let frame = wire.strip_prefix(&[SignedBlock::WIRE_VERSION])?;
+        norito::verify_exact_canonical_frame(resident.as_ref(), frame).ok()?;
+        registry.current().then_some(MeasuredBlockWire {
+            block: resident, identities: Some(identities),
+        })
+    """)
     assert_decoder_fragment(named_rust_function(parent, "into_measured_parent"), """
         match self.prepared_registry.take() {
-            Some(registry) => cache.measure_checked(self, shell, registry, true, None),
+            Some(registry) => {
+                let provisional = self.provisional.take().map(|ids| (ids, None));
+                cache.measure_checked(self, shell, registry, true, provisional)
+            }
             None => self.into_measured(shell),
         }
     """)
@@ -7277,10 +7333,31 @@ def assert_native_parent_witness(wire, parent, signatures):
     """)
     assert_decoder_fragment(measure, "&& old.merge(wire, &registry, prepared)")
     assert_decoder_fragment(measure, """
-        None => checked.into_measured(shell),
+        let (measured, digest) = match provisional {
+            Some((identities, digest)) => (
+                MeasuredBlockWire {
+                    block: shell.initialize(checked.block),
+                    identities: Some(identities),
+                },
+                digest,
+            ),
+            None => (checked.into_measured(shell), None),
         };
-        self.observe(&measured, wire, registry, prepared);
+        self.observe(&measured, wire, registry, prepared, digest);
         measured
+    """)
+    observe = named_rust_function(parent, "observe")
+    assert_decoder_fragment(observe, """
+        let Some(ids) = measured.reusable() else { return; };
+        if !eligible_context(wire.len()) || !registry.current() { return; }
+    """)
+    assert_decoder_fragment(observe, """
+        let Ok(mut saved) = ChargedBuffer::new(wire.len(), pool) else { return; };
+        if saved.append(wire).is_err() { return; }
+        *slot = Some(Witness {
+            wire: saved, registry, identities: ids.clone(), source_digest,
+            ordinary: !prepared, prepared,
+        });
     """)
     assert_decoder_fragment(named_rust_function(parent, "merge"), """
         if !self.registry.same_installation(registry) || self.wire.as_slice() != wire {
@@ -7295,17 +7372,22 @@ def assert_native_parent_witness(wire, parent, signatures):
     "shell.initialize(checked.into_block())",
     "self.complete_measured_with_parent(None)",
     "let initial_read = self.source.is_none()",
-    "resident.hash() == self.expected",
-    "resident.header().height().get() == self.index.get() as u64",
     "parent.filter(|_| initial_read)",
+    "kura.resident_parent(self.index)",
+    "body.hash() == self.expected",
+    "body.header().height().get() == self.index.get() as u64",
+    "body.belongs_to(&self.budget)",
+    "Some((kura, Some(resident))) = &fresh_parent",
+    "resident.clone()",
     "self.decode_into(fresh_parent,",
-    "kura.parent_frames.decode_prepared(height, decoder, source)",
+    ".decode_prepared(height, decoder, source, resident.as_ref())",
     "CheckedWire::decode_prepared(decoder, source)",
     "checked.into_measured_parent(shell, &kura.parent_frames)",
     "checked.into_measured(shell)",
     "PreparedSignedBlockSignaturesDecode::new(&self.budget)",
     ".charged_source()",
     "block.hash() != self.expected",
+    "block.header().height().get() != height",
 ])
 def test_original_native_decoder_rejects_broken_handoffs(link):
     acquisition = (ROOT / "crates/iroha_core/src/sumeragi/certified_chain/native_acquisition.rs").read_text()
@@ -7315,17 +7397,33 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
 
 
 @pytest.mark.parametrize("link", [
-    "Self::decode_prepared_inner(decoder, input, None)",
-    "CheckedWire::decode_prepared_inner(decoder, input, Some((self, height)))",
+    "Self::decode_prepared_inner(decoder, input, ResultOverlap::Serial)",
+    "wire.len() < MIN_OVERLAP_BYTES",
+    "wire.first() != Some(&SignedBlock::WIRE_VERSION)",
+    "return CheckedWire::decode_prepared(decoder, input)",
+    "self.checked_for_overlap(height, wire, &registry)",
+    "return CheckedWire::decode_prepared_inner(decoder, input, overlap)",
+    "body.header().height().get() == height && eligible(body)",
+    "map_or(ResultOverlap::Serial, ResultOverlap::Compare)",
+    "project_during(wire, false, ||",
+    "let mut checked = checked?",
+    "if registry.current()",
+    "checked.provisional = projections.map(|(ids, _)| ids)",
     "core::SequenceSpan {",
     "norito::canonical_decode_limits(wire.len())",
     "core::unmetered_encode_root().then(parent::Registry::capture)",
-    "cache.checked_for_overlap(height, wire, registry)",
     "old.ordinary && old.registry.same_installation(registry)",
     "old.wire.as_slice() == wire",
+    "ResultOverlap::Checked(wire, old.source_digest)",
+    "MeasuredBlockWire::identities(wire)?",
+    "digest.then(|| Hash::new(wire))",
     "input.belongs_to(&self.budget)",
     "self.source.is_none()",
-    "self.decode_borrowed(input, span, limits, overlap_result)",
+    "ResultOverlap::Compare(body) if !body.belongs_to(&self.budget)",
+    "std::ptr::eq(bytes, input.as_slice())",
+    "ResultOverlap::Checked(_, digest) => digest",
+    "with_source_digest(input.as_slice(), digest, ||",
+    "self.decode_borrowed(input, span, limits, overlap)",
     "source.matches(input.as_slice(), span)",
     "decode_canonical_archive_into::<SignedBlock, _>(framed, limits, &mut destination)",
     "source.belongs_to(pool)",
@@ -7335,11 +7433,19 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     "eligible_context(wire.len())",
     "eligible(&resident)",
     "prepared_children(&resident, pool)",
+    "if prepared { old.prepared } else { old.ordinary }",
+    "if !accepted",
     "old.registry.same_installation(&registry)",
     "old.wire.as_slice() != wire",
     "norito::verify_exact_canonical_frame(resident.as_ref(), frame)",
-    "cache.measure_checked(self, shell, registry, true, None)",
-    "self.observe(&measured, wire, registry, prepared)",
+    "registry.current().then_some(MeasuredBlockWire",
+    "self.provisional.take().map(|ids| (ids, None))",
+    "cache.measure_checked(self, shell, registry, true, provisional)",
+    "eligible(&checked.block)",
+    "old.merge(wire, &registry, prepared)",
+    "self.observe(&measured, wire, registry, prepared, digest)",
+    "saved.append(wire)",
+    "ordinary: !prepared",
     "self.registry.same_installation(registry)",
     "self.wire.as_slice() != wire",
     "self.prepared |= prepared",

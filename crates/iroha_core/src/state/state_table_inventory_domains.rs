@@ -398,7 +398,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, native payment return allowances, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root",
+        reason: "Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, Parliament citizen restrictions, native payment return allowances, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root",
         literals: &[
             r"asset_fi_link_attestation_v1/",
             r"asset_fi_link_v1/",
@@ -412,6 +412,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"asset_uid_usage_v1/",
             r"sc/native/asset_escrow_scope_v1/",
             r"sc/native/asset_fi_transfer_receipt_v1/",
+            r"sc/native/parliament_citizen_v1/",
             r"sc/native/payment_return_v1/",
         ],
     },
@@ -1047,6 +1048,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:beacon-sortition:v1:parliament:policy_jury|",
             r"iroha:beacon-sortition:v1:parliament:review|",
             r"iroha:beacon-sortition:v1:parliament:rules|",
+            r"iroha:beacon-sortition:v1:sccp:pause-panel|",
             r"iroha:contract-address:v1",
             r"iroha:direct-execution:v1\0",
             r"iroha:lane-relay:committee-member:v1",

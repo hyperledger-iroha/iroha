@@ -5,6 +5,11 @@ blocks from four validators. The manifest pins their bytes, block hashes,
 complete World root and execution tip. Strict replay must reproduce every
 stored certificate and the pinned State.
 
+The synthetic genesis selects the [ABI V1 host](../../../specs/runtime/ivm_host_profiles.md)
+through the baseline runtime catalog. The two successors carry CommitQCs
+with length-prefixed signature bytes. The capture exercises both the initial
+World commitment and the certificate decoder.
+
 The history uses the fixed 221-byte SCCP finality header followed by the canonical
 execution-result body. Its World schema includes SCCP committee generations,
 liability clock, degradation state, retained anchor state, `merge_hint_roots`

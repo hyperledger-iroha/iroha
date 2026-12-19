@@ -20,7 +20,7 @@ use harness::*;
 fn autonomous_two_bank_paid_pvp_survives_all_root_restart_without_successor_traffic() -> Result<()>
 {
     let exchange = Exchange::start(InitialRelays::All)?;
-    let (transaction, approvals) = exchange.begin(300, 0xA1, false)?;
+    let (transaction, approvals) = exchange.begin(VOTED_DECISION_EXPIRY_SECS, 0xA1, false)?;
     let first = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Commit, [true; 2])?;
     let heights = exchange.quiescent_fee_heights()?;
     // A deliberately stale locator exercises the actual authenticated progress

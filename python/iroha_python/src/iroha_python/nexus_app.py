@@ -1499,7 +1499,11 @@ class NexusAppClient:
         options: Mapping[str, Any],
     ) -> NexusTransferReceipt:
         """Dispatch once and reconcile only the original transaction hash."""
-        from .client import ToriiClient, _normalize_public_pipeline_status
+        from .client import (
+            ToriiClient,
+            _invoke_transaction_waiter,
+            _normalize_public_pipeline_status,
+        )
 
         try:
             if isinstance(torii, ToriiClient):
@@ -1526,7 +1530,9 @@ class NexusAppClient:
                     raise wait_error("status_wait_failed", message) from TimeoutError(message)
 
             try:
-                observation = waiter(hash_hex, **options)
+                observation = _invoke_transaction_waiter(
+                    waiter, hash_hex, options, deadline=deadline, clock=time.monotonic
+                )
             except Exception as exc:
                 check_deadline()
                 raise wait_error("status_wait_failed", str(exc)) from exc

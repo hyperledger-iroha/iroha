@@ -11,9 +11,9 @@ use crate::state::{
 use iroha_data_model::account::{AccountAlias, AccountRekeyRecord, AccountValue};
 const TABLE: &str = "world.account_rekey_records";
 const INDEX: &str = "world.account_rekey_records_by_account";
-/// Local reference: two Single accounts, label255/domain255 and one reassignment, no undo.
+/// Local reference: two Single accounts (50-byte IDs), label255/domain255 and one reassignment, no undo.
 /// This is neither a worst-case bound, physical allowance nor a validity rule.
-pub(in crate::state) const ACCOUNT_REKEY_WORK_PER_ROW: u64 = 19_078;
+pub(in crate::state) const ACCOUNT_REKEY_WORK_PER_ROW: u64 = 19_910;
 /// Canonical histories with their original four reference/occurrence owners.
 pub(in super::super) struct CheckedAccountRekeys<'world> {
     world: &'world World,

@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3782,
+  "proved": 3783,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -221,6 +221,8 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_governance(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_oracle(",
     "crates/iroha_core/src/smartcontracts/isi/multisig/parliament_rekey.rs::pub(super) fn ensure_account_rekey_preserves_bindings(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/sns.rs::fn prepare_all_account_alias_lease_rekeys(",
     "crates/iroha_core/src/smartcontracts/isi/bond.rs::pub(crate) fn rekey_bond_references(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn preflight_c10_rekey(",
@@ -309,6 +311,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId}\n  {target : Iroha.Isi.Account.Rekey.Admission.Controller} {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State},\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) →\n    Iroha.Isi.Registry.Multisig.candidates c.multisig old w.fam.proposals = [] ∧\n      c.members.account target ≠ old ∧\n        w.ledger.account (c.members.account target) = false ∧\n          Iroha.Isi.Account.Rekey.Retention.custody w.fam.custody old = Except.ok () ∧\n            Iroha.Isi.Account.Rekey.Retention.receiptsClear w.fam.receipts old = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Rekey.Whole.replace_anonymous_clear",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId}\n  {target : Iroha.Isi.Account.Rekey.Admission.Controller} {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State},\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) →\n    w.fam.parliament.anonymousRetained old ≠ true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -22701,6 +22717,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UnregisterCitizen",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_citizenship_bond_releasable(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_verified_governance_numeric_movement("
    ],
    "obligations": [

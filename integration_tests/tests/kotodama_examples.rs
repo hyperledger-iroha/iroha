@@ -57,18 +57,17 @@ fn root() -> PathBuf {
         .unwrap()
         .to_path_buf()
 }
-/// Compile one example into `target/examples` and return the artifact path.
-fn compile(koto: &Path, example: &str) -> PathBuf {
-    let root = root();
-    let source = root.join(format!("examples/{example}/{example}.ko"));
-    let out = root.join(format!("target/examples/{example}.to"));
-    fs::create_dir_all(out.parent().unwrap()).unwrap();
+/// Keep each build private until its consumer finishes, even for the same example.
+fn compile(koto: &Path, example: &str) -> (tempfile::TempDir, PathBuf) {
+    let source = root().join(format!("examples/{example}/{example}.ko"));
+    let dir = tempfile::tempdir().expect("create private Kotodama output directory");
+    let out = dir.path().join(format!("{example}.to"));
     let mut command =
         iroha_test_network::development_process_command(koto).expect("select development tool");
     command.arg("build").arg(&source).arg("--out").arg(&out);
     let status = status_with_timeout(command, process_timeout()).expect("failed to spawn koto");
     assert!(status.success(), "koto build failed: {status:?}");
-    out
+    (dir, out)
 }
 /// Run one entrypoint locally and require the debugger to report success.
 fn debug_call(iroha: &Path, artifact: &Path, entrypoint: &str) {
@@ -92,11 +91,23 @@ fn debug_call(iroha: &Path, artifact: &Path, entrypoint: &str) {
     );
 }
 #[test]
+fn builds_of_the_same_example_have_independent_outputs() {
+    let Some(koto) = tool("KOTO_BIN", "koto") else {
+        return;
+    };
+    let (first_dir, first) = compile(&koto, "hello");
+    let (_second_dir, second) = compile(&koto, "hello");
+    assert_ne!(first, second);
+    let bytes = fs::read(&first).unwrap();
+    first_dir.close().unwrap();
+    assert_eq!(fs::read(&second).unwrap(), bytes);
+}
+#[test]
 fn compile_and_run_hello() {
     let (Some(koto), Some(iroha)) = (tool("KOTO_BIN", "koto"), tool("IROHA_BIN", "iroha")) else {
         return;
     };
-    let artifact = compile(&koto, "hello");
+    let (_dir, artifact) = compile(&koto, "hello");
     debug_call(&iroha, &artifact, "hajimari");
 }
 #[test]
@@ -104,7 +115,7 @@ fn inspect_hello() {
     let (Some(koto), Some(iroha)) = (tool("KOTO_BIN", "koto"), tool("IROHA_BIN", "iroha")) else {
         return;
     };
-    let artifact = compile(&koto, "hello");
+    let (_dir, artifact) = compile(&koto, "hello");
     let mut command =
         iroha_test_network::development_process_command(&iroha).expect("select development tool");
     command
@@ -131,6 +142,6 @@ fn compile_and_run_nft() {
     let (Some(koto), Some(iroha)) = (tool("KOTO_BIN", "koto"), tool("IROHA_BIN", "iroha")) else {
         return;
     };
-    let artifact = compile(&koto, "nft");
+    let (_dir, artifact) = compile(&koto, "nft");
     debug_call(&iroha, &artifact, "create");
 }

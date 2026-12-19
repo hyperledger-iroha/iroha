@@ -44,14 +44,14 @@ fn independent_nft_rwa_reference_and_original_fixture_work_are_exact() {
     // Both images of a no-undo singleton: 8 + 8*complete ID + 8*group key.
     assert_eq!(
         NFT_WORK_PER_ROW,
-        (8 + 8 * 189 + 8 * 34) + (8 + 8 * 189 + 8 * 126)
+        (8 + 8 * 189 + 8 * 50) + (8 + 8 * 189 + 8 * 126)
     );
     assert_eq!(
         RWA_WORK_PER_ROW,
-        (8 + 8 * 158 + 8 * 34) + (8 + 8 * 158 + 8 * 64) + (8 + 8 * 158 + 8)
+        (8 + 8 * 158 + 8 * 50) + (8 + 8 * 158 + 8 * 64) + (8 + 8 * 158 + 8)
     );
     let world = fixture();
-    for (rwa, exact) in [(false, 720), (true, 1464)] {
+    for (rwa, exact) in [(false, 848), (true, 1592)] {
         assert_eq!(world_work(&world, rwa), exact);
         assert_eq!(
             without_allocations(|| if rwa {
@@ -74,16 +74,16 @@ fn independent_nft_rwa_reference_and_original_fixture_work_are_exact() {
     reference.rwas = [(rwa, rwa_value)].into_iter().collect();
     reference.rebuild_nft_owner_index();
     reference.rebuild_rwa_indexes();
-    assert_eq!(world_work(&reference, false), 4320);
-    assert_eq!(world_work(&reference, true), 4608);
-    assert!(CheckedNfts::capture(&reference, 4320).is_ok());
+    assert_eq!(world_work(&reference, false), 4448);
+    assert_eq!(world_work(&reference, true), 4736);
+    assert!(CheckedNfts::capture(&reference, 4448).is_ok());
     assert!(matches!(
-        CheckedNfts::capture(&reference, 4319),
+        CheckedNfts::capture(&reference, 4447),
         Err(GroupedOwnershipError::WorkLimit)
     ));
-    assert!(CheckedRwas::capture(&reference, 4608).is_ok());
+    assert!(CheckedRwas::capture(&reference, 4736).is_ok());
     assert!(matches!(
-        CheckedRwas::capture(&reference, 4607),
+        CheckedRwas::capture(&reference, 4735),
         Err(GroupedOwnershipError::WorkLimit)
     ));
     let mut active = fixture();
@@ -91,10 +91,10 @@ fn independent_nft_rwa_reference_and_original_fixture_work_are_exact() {
     value.status = Some("active".parse().unwrap());
     active.rwas.insert(rwa_id(), value);
     active.rebuild_rwa_indexes();
-    assert_eq!(world_work(&active, true), 1512);
-    assert!(CheckedRwas::capture(&active, 1512).is_ok());
+    assert_eq!(world_work(&active, true), 1640);
+    assert!(CheckedRwas::capture(&active, 1640).is_ok());
     assert!(matches!(
-        CheckedRwas::capture(&active, 1511),
+        CheckedRwas::capture(&active, 1639),
         Err(GroupedOwnershipError::WorkLimit)
     ));
 }
@@ -291,13 +291,13 @@ fn both_complete_id_domain_name_hash_operands_precede_equal_or_unequal_keys() {
 #[test]
 fn borrowed_controller_geometry_preserves_every_tag_member_payload_admission() {
     let wide = multisig();
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let discarded = AccountId::new(key);
-    exact_equality(&*ALICE_ID, &*ALICE_ID, 68, true);
-    exact_equality(&wide, &wide, 168, true);
-    exact_equality(&*ALICE_ID, &wide, 118, false);
-    exact_equality(&discarded, &discarded, 4, true);
+    let discarded =
+        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
+    // Every account ID, multisig or unknown, is a 50-byte commitment.
+    exact_equality(&*ALICE_ID, &*ALICE_ID, 100, true);
+    exact_equality(&wide, &wide, 100, true);
+    exact_equality(&*ALICE_ID, &wide, 100, false);
+    exact_equality(&discarded, &discarded, 100, true);
     // The same shared borrowed-controller owner preserves every original callback.
     let mut admissions = Vec::new();
     assert_eq!(
@@ -307,7 +307,7 @@ fn borrowed_controller_geometry_preserves_every_tag_member_payload_admission() {
         }),
         Ok(())
     );
-    assert_eq!(admissions.iter().sum::<usize>(), 84);
+    assert_eq!(admissions.iter().sum::<usize>(), 50);
     for stop in 0..admissions.len() {
         let mut calls = 0;
         assert_eq!(
@@ -393,23 +393,23 @@ fn masked_absent_noop_and_matching_predecessor_tails_keep_actual_callbacks() {
         block.remove(absent);
         block.commit();
     }
-    assert_eq!(world_work(&world, false), 896);
+    assert_eq!(world_work(&world, false), 1024);
     assert!(matches!(
-        CheckedNfts::capture(&world, 895),
+        CheckedNfts::capture(&world, 1023),
         Err(GroupedOwnershipError::WorkLimit)
     ));
-    assert!(CheckedNfts::capture(&world, 896).is_ok());
+    assert!(CheckedNfts::capture(&world, 1024).is_ok());
     {
         let mut block = world.rwas.block();
         block.remove(RwaId::generated(domain(), Hash::new(b"absent RWA")));
         block.commit();
     }
-    assert_eq!(world_work(&world, true), 2058);
+    assert_eq!(world_work(&world, true), 2186);
     assert!(matches!(
-        CheckedRwas::capture(&world, 2057),
+        CheckedRwas::capture(&world, 2185),
         Err(GroupedOwnershipError::WorkLimit)
     ));
-    assert!(CheckedRwas::capture(&world, 2058).is_ok());
+    assert!(CheckedRwas::capture(&world, 2186).is_ok());
 }
 #[test]
 fn nft_owner_domain_and_rwa_owner_status_frozen_phases_keep_first_failure() {
@@ -473,7 +473,7 @@ fn publish(world: &World, rwa: bool, source: usize) {
 #[test]
 fn all_original_nft_rwa_results_precede_actual_native_refusal_propagation() {
     let world = fixture();
-    let checked = CheckedNfts::capture(&world, 720).unwrap();
+    let checked = CheckedNfts::capture(&world, 848).unwrap();
     publish(&world, false, 0);
     let detached = world
         .nfts_by_owner
@@ -497,7 +497,7 @@ fn all_original_nft_rwa_results_precede_actual_native_refusal_propagation() {
     drop(prepared);
     assert_eq!(check(&world, false), Ok(()));
     let world = fixture();
-    let checked = CheckedRwas::capture(&world, 1464).unwrap();
+    let checked = CheckedRwas::capture(&world, 1592).unwrap();
     publish(&world, true, 0);
     publish(&world, true, 2);
     let detached = world
@@ -538,7 +538,7 @@ fn changed_original_sources_precede_stable_work_or_corruption_results() {
                     )),
                 };
                 if rwa {
-                    let checked = CheckedRwas::capture(&world, 1464).unwrap();
+                    let checked = CheckedRwas::capture(&world, 1592).unwrap();
                     publish(&world, true, source);
                     assert!(matches!(
                         checked.finish_validation(result),
@@ -547,7 +547,7 @@ fn changed_original_sources_precede_stable_work_or_corruption_results() {
                         ))
                     ));
                 } else {
-                    let checked = CheckedNfts::capture(&world, 720).unwrap();
+                    let checked = CheckedNfts::capture(&world, 848).unwrap();
                     publish(&world, false, source);
                     assert!(matches!(
                         checked.finish_validation(result),
@@ -563,9 +563,8 @@ fn changed_original_sources_precede_stable_work_or_corruption_results() {
 #[test]
 fn unused_record_fields_and_unknown_accounts_domains_add_no_authority() {
     let mut world = fixture();
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let discarded = AccountId::new(key);
+    let discarded =
+        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
     let mut nft = world.nfts.view().get(&nft_id()).unwrap().clone();
     nft.owned_by = discarded.clone();
     let mut rwa = world.rwas.view().get(&rwa_id()).unwrap().clone();

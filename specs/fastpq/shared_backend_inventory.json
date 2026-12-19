@@ -980,6 +980,7 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_cache_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_denominator_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_stripes.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_residue_fold.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resource_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resources.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sample_commit_tests.rs",

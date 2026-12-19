@@ -5,7 +5,7 @@ package org.hyperledger.iroha.sdk.offline.wallet
 import java.io.Closeable
 import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLedgerSelectionV1
 
-/** Retain the managed transport ceiling even when the native certificate reader has more capacity. */
+/** Bound the retained copy by the same ledger frame limit as Torii and Native. */
 @JvmSynthetic
 internal fun suffixFinalityOriginal(finality: ByteArray): ByteArray {
     require(finality.size in 1..ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES) {

@@ -12,7 +12,7 @@ mod initial_publication_admission {
     use iroha_config::parameters::actual::Nexus;
     use iroha_data_model::nexus::{DataSpaceCatalog, DataSpaceMetadata, LaneCatalog, LaneConfig};
     use iroha_data_model::{
-        account::Account,
+        account::{Account, AuthorityWitness},
         asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
         block::consensus::RootFeePolicy,
         domain::Domain,
@@ -303,7 +303,9 @@ mod initial_publication_admission {
                 view.pipeline(),
                 &view.zk().gas,
                 builder.payload(),
-                &iroha_test_samples::sample_account_witness(&builder.payload().authority),
+                // The signer is the single-key account of `key(seed)`.
+                &AuthorityWitness::try_from_key(key(seed).public_key())
+                    .expect("fixture keys expose their payload"),
                 view.authenticated_query_ledger_time_ms().unwrap(),
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                     .expect("original committed fixture time"),

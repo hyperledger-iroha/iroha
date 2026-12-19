@@ -450,6 +450,56 @@ pub(super) fn vectors(
     vec![opening, converted, accrued, claimed]
 }
 
+/// Credit the newest page at height 18 and its predecessor before the claims at 19.
+pub(super) fn two_page_vectors(
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+) -> Vec<Vec<FeeEvidenceRecordV1>> {
+    use FeeEvidencePayloadV1::*;
+    let mut blocks = vectors(binding);
+    for row in blocks.iter_mut().flatten() {
+        match &mut row.payload {
+            RewardAllocation(a) | RewardAllocationSource(a) => {
+                a.service_blocks.insert(account(1), 2);
+            }
+            RewardService(s) => {
+                s.service_blocks.insert(account(1), 2);
+            }
+            _ => (),
+        }
+    }
+    let mut previous = Vec::new();
+    for row in &mut blocks[2] {
+        match &mut row.payload {
+            RewardExposure(page) => {
+                previous.push(record(19, row.key.clone(), RewardExposure(page.clone())));
+                page.page_index = 1;
+                row.key = validation_fee_exposure_page_key(
+                    binding,
+                    page.earning_period_start_ms,
+                    &page.validator,
+                    1,
+                )
+                .unwrap();
+            }
+            RewardEntitlement(e) => {
+                for amount in e.shares.values_mut() {
+                    *amount /= 2;
+                }
+                let mut first = e.clone();
+                first.recorded_at_height = 19;
+                previous.push(record(19, row.key.clone(), RewardEntitlement(first)));
+                e.page_index = 1;
+                e.service_start = 1;
+                e.service_end = 2;
+                row.key = validation_fee_entitlement_key(binding, 0, &e.validator, 1).unwrap();
+            }
+            _ => (),
+        }
+    }
+    blocks[3].extend(previous);
+    blocks
+}
+
 // Independent three-leaf sparse-tree construction. All writes are genuinely
 // included in the exact native finality commitment created by the public fixture.
 fn siblings(writes: &[ExecKv], key: &[u8]) -> Vec<Hash> {

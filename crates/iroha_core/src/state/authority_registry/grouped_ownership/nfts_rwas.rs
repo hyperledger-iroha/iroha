@@ -112,12 +112,12 @@ impl<'world> CheckedRwas<'world> {
         Ok(rows && owners && statuses && frozen)
     }
 }
-/// No-undo singleton NFT reference: domain63+63, Name63, Single Ed25519 owner.
+/// No-undo singleton NFT reference: domain63+63, Name63, Single Ed25519 owner (50-byte ID).
 /// This local schedule is not a worst-case bound, physical limit or validity rule.
-pub(in crate::state) const NFT_WORK_PER_ROW: u64 = 4320;
-/// No-undo singleton RWA reference: domain63+63, Some(Name63), Single Ed25519 owner.
+pub(in crate::state) const NFT_WORK_PER_ROW: u64 = 4448;
+/// No-undo singleton RWA reference: domain63+63, Some(Name63), Single Ed25519 owner (50-byte ID).
 /// Larger actual geometry may need more admitted local work without changing validity.
-pub(in crate::state) const RWA_WORK_PER_ROW: u64 = 4608;
+pub(in crate::state) const RWA_WORK_PER_ROW: u64 = 4736;
 struct NftRwaWork(u64);
 impl NftRwaWork {
     fn bounded(max_work: u64) -> Self {

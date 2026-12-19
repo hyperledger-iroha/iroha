@@ -121,6 +121,50 @@ fn certified_automatic_rewards_verify_delayed_funding_sources_and_recovered_clai
 }
 
 #[test]
+fn certified_reward_pages_follow_archive_predecessors_across_checkpoints() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let records = two_page_vectors(&binding);
+    let (proof, anchor) = prove(prefix.clone(), records.clone());
+    proof.verify(&anchor).unwrap();
+    let (suffix, later) = after_conversion(&proof, &anchor);
+    suffix.verify(&later).unwrap();
+    let (tail, checkpoint) = after_conversion(&suffix, &later);
+    tail.verify(&checkpoint).unwrap();
+
+    // Both pages still independently match their service and award amounts.
+    // Swapping them contradicts the order of the native archive cursor.
+    let mut reversed = records;
+    let (before, last) = reversed.split_at_mut(3);
+    for row in &mut before[2] {
+        if !matches!(
+            row.payload,
+            FeeEvidencePayloadV1::RewardExposure(_) | FeeEvidencePayloadV1::RewardEntitlement(_)
+        ) {
+            continue;
+        }
+        let other = last[0]
+            .iter_mut()
+            .find(|r| std::mem::discriminant(&r.payload) == std::mem::discriminant(&row.payload))
+            .unwrap();
+        std::mem::swap(&mut row.payload, &mut other.payload);
+        std::mem::swap(&mut row.key, &mut other.key);
+        for record in [row, other] {
+            if let FeeEvidencePayloadV1::RewardEntitlement(e) = &mut record.payload {
+                e.recorded_at_height = record.recorded_at_height;
+            }
+        }
+    }
+    let (invalid, anchor) = prove(prefix, reversed);
+    assert!(
+        invalid
+            .verify(&anchor)
+            .unwrap_err()
+            .contains("exposure page gap")
+    );
+}
+
+#[test]
 fn certified_claim_then_refill_preserves_full_width_reserve() {
     let prefix = prefix();
     let binding = binding(&prefix.network_id());

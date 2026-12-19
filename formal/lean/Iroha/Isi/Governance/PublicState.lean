@@ -98,7 +98,10 @@ structure State (P : Type) where
   genesis : Bool
   cfg : Config
   citizens : Table AccountId Citizen
-  /-- `parliament_member_reference_counts[..].retains_citizenship_bond()`. -/
+  /-- The disjunction of the baseline member reference count's bond flag and
+  `parliament_anonymous_tables::retains_citizenship_bond` in the same transaction.
+  The projection assumes an exact live-attempt index and the corresponding frozen
+  candidates and sealed assignments. A standing SCCP pause seat alone retains no bond. -/
   retained : AccountId → Bool
   locks : Table (RefId × AccountId) Lock
   referenda : RefId → Option Referendum

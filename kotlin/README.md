@@ -594,8 +594,10 @@ the local transaction to reconcile, even when the response was lost or carried
 a different hash. Check that identity before signing a replacement. The hash
 alone does not prove admission. A delegated client must return HTTP `202`
 without a rejection code. When final status is requested, the facade checks
-and retains the same global, state-resolved `Applied` observation. The polling
-budget starts after admission and includes time spent inside the delegated
+and retains the same global, state-resolved `Applied` observation. Status observers
+receive immutable snapshots, even if a delegated client reuses a mutable map for
+its final result. The facade ignores retained callbacks after the wait has ended.
+The polling budget starts after admission and includes time spent inside the delegated
 waiter. The facade cancels a pending future on timeout and discards a late
 result if the waiter blocked before returning its future.
 An interrupted caller skips dispatch if the interrupt is already set. During
@@ -609,6 +611,11 @@ including in a request observer, prevents the POST. After dispatch, cancellation
 leaves the outcome uncertain. Retain the local hash for reconciliation.
 The capabilities check and all four submission forms reject redirects,
 conflicting response URLs and success responses carrying a rejection header.
+Pipeline submissions and status reads accept a base URI with a path prefix.
+They reject a base query or fragment before dispatch, because either would
+prevent the pipeline route from reaching the server as part of the path.
+These calls set their own `Accept` header, and submissions also set `Content-Type`.
+Omit those headers from the client defaults.
 
 If `submitTransaction` cannot obtain an authoritative admission result, it fails with
 `AmbiguousTransactionSubmissionException`. Use its `hashHex` or `reconcileWith(client)` to query
@@ -1359,7 +1366,9 @@ a `ToriiEvent`: `Transaction` (`TransactionEventStatus` plus
 `TransactionRejectionCode` and the public `rejectionReason` when rejected),
 `Block` (`BlockEventStatus`, block `rejectionCode`), `Warning`, `Witness`,
 `ProofVerified`/`ProofRejected`/`ProofPruned`, `DataChange` (`DataEventKind`
-plus a diagnostic `summary`) and `Other`. Payloads with an unknown `event` or
+plus a diagnostic `summary`) and `Other`. Rejections with `ivm_fault` and
+`anonymous_ballot` are transaction events with codes `IVM_FAULT` and
+`ANONYMOUS_BALLOT`. Payloads with an unknown `event` or
 status arrive as `ToriiEvent.Unknown` and never fail the stream; a terminal
 `stream_error` frame reaches `onStreamError`. `openEventStream(filter,
 listener)` delivers the raw `ServerSentEvent`s instead

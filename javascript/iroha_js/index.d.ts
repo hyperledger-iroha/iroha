@@ -2265,8 +2265,9 @@ export type ToriiTransactionRejectionCode =
   | "limit_check"
   | "validation"
   | "instruction_execution"
-  | "ivm_execution"
-  | "trigger_execution";
+  | "ivm_fault"
+  | "trigger_execution"
+  | "anonymous_ballot";
 
 /** Fields shared by every transaction event. */
 export interface ToriiPipelineTransactionEventFields {
@@ -2291,6 +2292,8 @@ export interface ToriiPipelineTransactionRejectedEvent
   extends ToriiPipelineTransactionEventFields {
   readonly status: "Rejected";
   readonly rejection_code: ToriiTransactionRejectionCode;
+  /** Execution details supplied for an `ivm_fault` rejection. */
+  readonly fault?: IvmFaultV1;
   /** Fixed public text for `rejection_code`. */
   readonly rejection_reason: string;
 }
@@ -12993,7 +12996,8 @@ export function submitSignedTransaction(
   options?: {
     waitForCommit?: boolean;
     pollIntervalMs?: number;
-    timeoutMs?: number;
+    timeoutMs?: number | null;
+    signal?: AbortSignal;
   } & (
     | { privateKey?: undefined; networkId?: undefined }
     | {

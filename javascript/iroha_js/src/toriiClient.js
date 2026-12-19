@@ -5530,7 +5530,7 @@ export class ToriiClient {
         { signal },
       );
       assertPipelineTransactionStatusMiss(
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
         this._getHeader(response, "content-type"),
         normalizedHash,
         scope,
@@ -5543,7 +5543,7 @@ export class ToriiClient {
       response,
       PIPELINE_STATUS_JSON_MAX_BYTES,
       "pipeline transaction status response",
-      { signal },
+      { signal, preserveBom: true },
     );
     return assertPipelineTransactionStatusIdentity(
       normalizePipelineTransactionStatus(payload),
@@ -5681,40 +5681,57 @@ export class ToriiClient {
         // The exact signed bytes may already be queued or committed.
         if (!isIdempotentSubmissionRejection(error, transactionHash)) throw error;
       }
-      return await wait(transactionHash, pollOptions);
-    } catch (error) {
-      if (observer && error instanceof TransactionStatusError && error.status === "Rejected") {
-        const details = await observer.read();
-        if (details) {
-          error.rejectionCode = details.rejectionCode;
-          error.rejectionReason = details.rejectionReason;
-          error.blockHeight ??= details.blockHeight;
-        }
-        try {
-          const timeout = AbortSignal.timeout(5_000);
-          const signal = pollOptions.signal ? AbortSignal.any([pollOptions.signal, timeout]) : timeout;
-          const durable = await readExplorerTransactionRejection(async () => {
-            const response = await this._request("GET", `/v1/explorer/transactions/${transactionHash}`, {
-              headers: JSON_ACCEPT_HEADERS, signal, canonicalAuth: this.#canonicalRequestAuth,
-              enforceFetchSignal: true,
-            });
-            await this._expectStatus(response, [200], { signal });
-            return this._maybeBoundedJson(response, 64 * 1024, "transaction rejection detail", { signal });
-          }, transactionHash);
-          if (durable) {
-            error.rejectionReason = durable.rejectionReason;
-            error.blockHeight ??= durable.blockHeight;
+      try {
+        return await wait(transactionHash, pollOptions);
+      } catch (error) {
+        if (observer) {
+          try {
+            await this.#attachRejectionDetails(error, transactionHash, observer, pollOptions.signal);
+          } catch {
+            // A delegated error may be immutable or throw while being inspected.
           }
-        } catch {
-          // A diagnostic read must not replace the authoritative rejection.
         }
-        if (error.rejectionReason) {
-          error.message += `: ${error.rejectionCode ? `${error.rejectionCode}: ` : ""}${error.rejectionReason}`;
-        }
+        throw error;
       }
-      throw error;
     } finally {
       await observer?.close();
+    }
+  }
+
+  async #attachRejectionDetails(error, hash, observer, callerSignal) {
+    const matches = () => {
+      if (signalIsAborted(callerSignal) && signalAbortReason(callerSignal) === error) return false;
+      if (!(error instanceof TransactionStatusError) || error.hashHex !== hash ||
+          error.status !== "Rejected" || !Object.isExtensible(error)) return false;
+      const { kind, resolvedFrom } = classifyPipelineTransactionStatusResolution(
+        error.payload, hash, "transaction rejection",
+      );
+      return kind === "Rejected" && resolvedFrom === "state";
+    };
+    if (!matches()) return;
+    const details = await observer.read();
+    let durable;
+    try {
+      const timeout = AbortSignal.timeout(5_000);
+      const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+      durable = await readExplorerTransactionRejection(async () => {
+        const response = await this._request("GET", `/v1/explorer/transactions/${hash}`, {
+          headers: JSON_ACCEPT_HEADERS, signal, canonicalAuth: this.#canonicalRequestAuth,
+          enforceFetchSignal: true,
+        });
+        await this._expectStatus(response, [200], { signal });
+        return this._maybeBoundedJson(response, 64 * 1024, "transaction rejection detail", { signal });
+      }, hash);
+    } catch {
+      // Event details are still useful when the explorer is unavailable.
+    }
+    // The waiter may have reused the error while the diagnostic reads were pending.
+    if ((!details && !durable) || !matches()) return;
+    if (details) error.rejectionCode = details.rejectionCode;
+    error.rejectionReason = durable?.rejectionReason ?? details?.rejectionReason;
+    error.blockHeight ??= details?.blockHeight ?? durable?.blockHeight ?? null;
+    if (error.rejectionReason) {
+      error.message += `: ${error.rejectionCode ? `${error.rejectionCode}: ` : ""}${error.rejectionReason}`;
     }
   }
 
@@ -10387,7 +10404,8 @@ export class ToriiClient {
     response,
     maxBytes,
     context,
-    { signal, plainObjects = false, includeSourceBytes = false, floatingPointPaths, allowEmptyBody = false } = {},
+    { signal, plainObjects = false, includeSourceBytes = false, floatingPointPaths,
+      allowEmptyBody = false, preserveBom = false } = {},
   ) {
     let contentType;
     try {
@@ -10415,7 +10433,7 @@ export class ToriiClient {
     if (allowEmptyBody && bytes.byteLength === 0) return null;
     let text;
     try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: preserveBom }).decode(bytes);
     } catch (error) {
       cancelReadableBodyBestEffort(body, `${context} rejected invalid UTF-8`);
       rejectType(`${context} must be valid UTF-8`, { cause: error });
@@ -11247,11 +11265,14 @@ export class ToriiClient {
 
 
   static _captureTransactionWaiter(client) {
-    return captureTransactionWaiter(client, builtInTransactionWaiter, subscribeAbort,
+    return captureTransactionWaiter(
+      client, builtInTransactionWaiter, subscribeAbort,
       (hash, timeoutMs) => new TransactionTimeoutError(
         `Transaction ${hash} did not reach state-resolved Applied finality within ${timeoutMs}ms`,
         hash, 0, null,
-      ));
+      ),
+      classifyPipelineTransactionStatusResolution,
+    );
   }
 
   static _normalizeTransactionStatusPollOptions(options, context = "transaction status options") {

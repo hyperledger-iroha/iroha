@@ -68,11 +68,12 @@ impl From<PublicationPreparationError<Infallible>> for IdentityOwnershipError {
     }
 }
 
-/// Local reference for one Single Ed25519 account, one UAID and one opaque id.
-/// Both original images cost 2 * (264 + 134 + 200) without undo. Wider keys,
-/// longer member vectors and quadratic cuts may need a larger local allowance;
-/// this is never a controller, row, gas, ledger or identifier validity limit.
-pub(super) const ACCOUNT_IDENTITY_WORK_PER_ROW: u64 = 2 * (264 + 134 + 200);
+/// Local reference for one account (a 50-byte ID of any class), one UAID and one
+/// opaque id. Both original images cost 2 * (296 + 166 + 232) without undo: each
+/// phase compares two account IDs. Longer member vectors and quadratic cuts may
+/// need a larger local allowance; this is never a controller, row, gas, ledger or
+/// identifier validity limit.
+pub(super) const ACCOUNT_IDENTITY_WORK_PER_ROW: u64 = 2 * (296 + 166 + 232);
 
 struct Work(u64);
 impl Work {

@@ -29,27 +29,26 @@ native get/contains/Ord, clone, parsing, source reconstruction or sorting scratc
 
 Each Eq prepays both full operands. Alias geometry is actual label bytes + domain
 option1 + actual domain-name bytes when present + dataspace8. The shared borrowed
-controller helper remains byte-identical, including its admission order and three
-tests: Single controller2 + actual payload; multisig12 + actual member count +
-sum(member3 + actual payload). Malformed typed compact keys are compared through
+controller helper charges every account ID its fixed 50-byte commitment, whatever
+its controller. An ID that commits to no known controller is compared through
 prepaid Eq without Ord or parse/error allocation. The primary-label option costs1;
 the empty-bucket guard costs1. Each unchanged PII call admits its entire actual
 label-byte scan, even when the predicate returns early.
 
-The original two-account/one-merchant fixture costs 722 for both images. Its one
+The original two-account/one-merchant fixture costs 978 for both images. Its one
 physical absent transient alias preimage adds 37 to the alias pass and37 to the
-reverse lookup, for 796. Each extra 37 is (1+17+18) mask work plus one final absent
+reverse lookup, for 1052. Each extra 37 is (1+17+18) mask work plus one final absent
 undo advance. Exact-minus-one and exact boundaries keep those complete tails.
 These replace the old row-only fixture boundary 11, preserving every original
 semantic/refusal/assertion and mutation control. The old fixture allowance 128 is
 replaced by a high test allowance so geometry refusal cannot mask semantic tests.
 
-The committed descriptor 7814 is a local full-geometry reference: one Single
-Ed25519 account with a 255-byte primary label, a 255-byte alias-domain segment,
-and its reverse member. Alias width 519; per image accounts 1364 + aliases 1433 +
-reverse 1110 = 3907. Both images without undo cost 7814. Independent test arithmetic
+The committed descriptor 8070 is a local full-geometry reference: one 50-byte
+account ID with a 255-byte primary label, a 255-byte alias-domain segment,
+and its reverse member. Alias width 519; per image accounts 1396 + aliases 1497 +
+reverse 1142 = 4035. Both images without undo cost 8070. Independent test arithmetic
 asserts this exact reference without calling production acceptance to calculate
-it. Wider controllers, implicit accounts, member sets and quadratic predecessor
+it. Implicit accounts and quadratic predecessor
 cuts can need a larger local allowance; this changes no name/account/row/gas,
 protocol/configuration or ledger-validity limit.
 

@@ -75,8 +75,9 @@ This crate hosts cross-component tests for Iroha.
 - The child runtime administrator gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api child_runtime_admin::four_validators_authorize_support_activate_and_restart_child_runtime -- --exact --nocapture --test-threads=1`.
   It starts four validators from signed child-foundation genesis, rejects a foreign
-  root and consumed nonce, schedules and cancels through threshold certificates,
-  proves that three validator support signatures lapse, and activates with all four.
+  root, a consumed nonce and an uncompiled restricted-read predecessor, then
+  schedules and cancels derived multisig registration through threshold certificates.
+  Support from three validators lapses and support from all four activates the change.
   It verifies the certified child history on every peer before and after restart,
   then exercises the persisted rotated administrator threshold. The test requires
   actual sockets and same-candidate daemon/client artifacts. Qualification requires
@@ -227,6 +228,12 @@ the transaction identifier and reject a second successful Prepare or Settle.
 The fee audit authenticates principal supply and checks the full inventory of
 asset keys for residual escrow or an unexpected holder.
 
+Cases decided by votes (paid PvP, the ten crash cuts and both refusal cases)
+sign `VOTED_DECISION_EXPIRY_SECS`, which outlasts every phase deadline before
+Global consumes the deciding vote. A slow host then fails at the phase that
+overran instead of letting signed time pass and turning the expected Commit or
+refusal into an expiry Abort. Only the silent-bank case signs a short expiry.
+
 The refusal case gives bank B an approved debit larger than its balance. It
 interrupts the resulting signed No while only two Global voters are available.
 Bank A replaces its grant with changed terms after Yes. Its escrow survives
@@ -324,8 +331,12 @@ Run all six staking scenarios on Unix from the workspace root with
 python3 scripts/validator_staking_network.py
 ```
 
-This builds the optimized daemon, ceremony executable and disposable broker
-separately from the debug test harness. It runs the two cases above, retention
+The runner builds the optimized daemon, ceremony executable, disposable broker
+and debug test harness in sequence with one Cargo job. It checks the identity
+of all four executables before and after the scenarios and rejects a changed
+binary. Each scenario uses its own network seed. The runner disables tracing
+on the test process and uses libtest output capture so network warnings cannot
+split a test name from its verdict. It runs the two cases above, retention
 with five and eleven candidates, missing incumbent custody with eight candidates,
 and missing target custody after successful DKG. The runner requires each exact
 test to execute and pass, uses a private temporary directory under the user's

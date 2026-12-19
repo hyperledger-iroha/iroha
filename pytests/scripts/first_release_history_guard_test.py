@@ -591,7 +591,7 @@ def test_current_inventory_declares_the_abi_cutover_and_every_carrier() -> None:
     assert errors == []
     declaration = data["declared_abi_cutover"]
     assert (declaration["surface"], declaration["cutover"]) == ("abi", "contract_redeployment")
-    assert declaration["fresh_genesis"] is False
+    assert declaration["fresh_genesis"] is True
     golden = (ROOT / declaration["golden"]["path"]).read_text(encoding="utf-8")
     assert f'{declaration["golden"]["prefix"]}{declaration["abi_hash"]}"' in golden
     surface = next(
@@ -640,6 +640,27 @@ def test_current_inventory_declares_the_abi_cutover_and_every_carrier() -> None:
     assert len(rows) == 61
     assert {row[0] for row in rows} == {"default", "kotodama-standard", "kotodama-zk", "predecoder"}
     assert all(GUARD.ivm_program_abi_hash((ROOT / row[2]).read_bytes()) == raw for row in rows)
+
+
+def test_ivm_host_cutover_changes_the_signed_genesis_identity() -> None:
+    data, errors = GUARD.load_inventory(ROOT)
+    assert errors == []
+    cutover = next(
+        entry for entry in data["declared_cutovers"]
+        if entry["id"] == "ivm_host_and_certificate_framing"
+    )
+    assert cutover["fresh_genesis"] is True
+    assert {s["surface"]: s["cutover"] for s in cutover["surfaces"]} == {
+        "genesis": "fresh_genesis",
+        "execution_root": "fresh_genesis",
+        "wire": "fresh_genesis",
+    }
+    manifest = json.loads((ROOT / data["pinned_history"]["manifest"]).read_bytes())
+    genesis = manifest["blocks"][0]
+    assert genesis["height"] == 1
+    # The header hash fixes NetworkId. Replacing only the execution result
+    # changes the frame digest while leaving that identity untouched.
+    assert bytes.fromhex(genesis["block_hash"]) != bytes.fromhex(cutover["previous_genesis_hash"])
 
 
 def test_current_inventory_retired_the_headerless_block_decoder() -> None:

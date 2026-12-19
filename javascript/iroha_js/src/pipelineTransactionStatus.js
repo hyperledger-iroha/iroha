@@ -23,20 +23,30 @@ export function followAbortSignal(signal) {
 }
 
 /** A delegated waiter can reuse a status as its result and retain its callback. */
-export function createStatusObserver(onStatus, active) {
+export function createStatusObserver(onStatus, active, classify) {
   return {
     notify: onStatus && ((kind, payload, attempt) => {
       if (!onStatus || !active()) return;
       const snapshot = structuredClone(payload);
       // Copying a delegated record can itself cancel the wait or consume its budget.
-      if (onStatus && active()) return onStatus(kind, snapshot, attempt);
+      if (!onStatus || !active()) return;
+      // Built-in polls derive the kind from their validated snapshot. A delegated
+      // waiter supplies the two independently, including null for an absence.
+      if (classify) {
+        const observed = snapshot === null ? null : classify(snapshot).kind;
+        if (observed !== kind) {
+          throw new TypeError("Transaction status callback kind does not match its observation");
+        }
+        if (!onStatus || !active()) return;
+      }
+      return onStatus(kind, snapshot, attempt);
     }),
     close() { onStatus = null; },
   };
 }
 
 /** Resolve a delegated waiter before dispatch and bind its result to the signed bytes. */
-export function captureTransactionWaiter(client, builtIn, subscribeAbort, timeoutError) {
+export function captureTransactionWaiter(client, builtIn, subscribeAbort, timeoutError, classify) {
   const wait = client.waitForTransactionStatus;
   if (typeof wait !== "function") {
     throw new TypeError("waitForTransactionStatus is required before submitting with a wait");
@@ -48,19 +58,24 @@ export function captureTransactionWaiter(client, builtIn, subscribeAbort, timeou
   }
   return (hash, options) => withStatusDeadline(
     options, subscribeAbort, () => timeoutError(hash, options.timeoutMs),
-    async (signal, checkDeadline, onStatus) => {
+    async (signal, checkDeadline, observer) => {
       checkDeadline();
-      const pending = Reflect.apply(wait, client, [hash, { ...options, signal, onStatus }]);
-      const result = typeof pending?.then === "function" ? await pending : pending;
+      let result;
+      try {
+        const pending = Reflect.apply(wait, client, [hash, { ...options, signal, onStatus: observer.notify }]);
+        result = typeof pending?.then === "function" ? await pending : pending;
+      } finally {
+        // Result getters and queued tasks can still hold the waiter's callback.
+        observer.close();
+      }
       checkDeadline();
       // Rejections from the waiter retain their typed status and timeout details.
       // A fulfilled promise must still establish the requested transaction's result.
       let snapshot;
       try {
         snapshot = structuredClone(result);
-        if (snapshot?.hash !== hash || snapshot.scope !== "global" || snapshot.resolved_from !== "state"
-            || snapshot.status?.kind !== "Applied" || !Number.isSafeInteger(snapshot.status.block_height)
-            || snapshot.status.block_height <= 0) {
+        const { kind, resolvedFrom } = classify(snapshot, hash, "waitForTransactionStatus result");
+        if (kind !== "Applied" || resolvedFrom !== "state") {
           throw new TypeError("Missing or inconsistent global execution status");
         }
       } catch (cause) {
@@ -72,6 +87,7 @@ export function captureTransactionWaiter(client, builtIn, subscribeAbort, timeou
       Object.freeze(snapshot.status);
       return Object.freeze(snapshot);
     },
+    (payload) => classify(payload, hash, "transaction status callback"),
   );
 }
 
@@ -111,7 +127,7 @@ export async function pollPipelineTransactionStatus({
     waitFailures.set(error, Object.freeze({ hash, status, payload }));
     return error;
   };
-  const poll = async (readSignal, checkDeadline, notify, delay) => {
+  const poll = async (readSignal, checkDeadline, { notify }, delay) => {
     for (;;) {
       checkDeadline();
       const read = client.getTransactionStatus;
@@ -153,7 +169,7 @@ export async function pollPipelineTransactionStatus({
   );
 }
 
-async function withStatusDeadline({ signal, timeoutMs, onStatus }, subscribeAbort, expire, run) {
+async function withStatusDeadline({ signal, timeoutMs, onStatus }, subscribeAbort, expire, run, classify) {
   // Wall-clock corrections must never extend a wait or invalidate an on-time result.
   const deadline = timeoutMs === null ? Infinity : performance.now() + timeoutMs;
   const controller = timeoutMs === null ? null : new AbortController();
@@ -199,11 +215,13 @@ async function withStatusDeadline({ signal, timeoutMs, onStatus }, subscribeAbor
     } while (remaining > 0);
   };
   const unsubscribe = signal ? subscribeAbort(signal, interrupt) : undefined;
-  const observer = createStatusObserver(onStatus, () => interruption === undefined && performance.now() < deadline);
+  const observer = createStatusObserver(
+    onStatus, () => interruption === undefined && performance.now() < deadline, classify,
+  );
   try {
     if (controller) armDeadline();
     // An injected transport or observer may ignore cancellation entirely.
-    return await Promise.race([interrupted, run(readSignal, checkDeadline, observer.notify, delay)]);
+    return await Promise.race([interrupted, run(readSignal, checkDeadline, observer, delay)]);
   } catch (error) {
     // A read or observer can throw after consuming the remaining budget
     // without yielding to the deadline timer.

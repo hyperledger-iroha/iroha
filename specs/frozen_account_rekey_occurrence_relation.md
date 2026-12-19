@@ -13,19 +13,20 @@ permission, economic, identity-hash or finalized-execution authority.
 Local source work prepays native advances, complete predecessor masks, complete
 lookup/member/history tails and both typed equality operands. AccountAlias uses
 its actual label/domain bytes, active Option tag and eight dataspace bytes;
-AccountId delegates to the unchanged shared controller geometry. Before canonical
+AccountId delegates to the shared helper, which charges every account ID its fixed
+50-byte commitment. Before canonical
 provenance inspection, both u64 lengths and every maximum provenance advance/u32
 tag are admitted:16+5P. Local work funds inspection, not native Vec backing or
 snapshot reconstruction scratch.
 
-Independent no-undo fixture phases536+238+344+108 cost2452 for both images. The
-original redundant source undo costs2848; an absent-only source undo costs2650.
-Bootstrap and genuine retired-rekey singletons cost1088 and2594. The local row
-reference is19078 for label255/domain255, two Single Ed25519 accounts and one
-reassignment. It is not a worst-case bound, a new physical/row/name/history limit,
+Independent no-undo fixture phases728+334+472+108 cost3284 for both images. The
+original redundant source undo costs3680; an absent-only source undo costs3482.
+Bootstrap and genuine retired-rekey singletons cost1408 and3490. The local row
+reference is19910 for label255/domain255, two Single Ed25519 accounts (50-byte IDs)
+and one reassignment. It is not a worst-case bound, a new physical/row/name/history limit,
 ledger validity predicate or gas tariff. Dense128 repeated reassignment costs
-84494; one reference row refuses locally while the unchanged sixteen-row retry
-admits305248. The original16MiB pool and LeafLimits remain unchanged.
+117838; one reference row refuses locally while the unchanged sixteen-row retry
+admits318560. The original16MiB pool and LeafLimits remain unchanged.
 
 Committed capture retains all four native readers, materializes all currentness
 Results before propagation, holds the real encoder Result, drops readers, then

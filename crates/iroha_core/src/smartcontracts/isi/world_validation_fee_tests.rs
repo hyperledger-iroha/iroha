@@ -1367,12 +1367,12 @@ fn prospective_fee_sponsor_enrollment_funds_only_exact_self_bootstrap() {
         },
         transaction::{FeePaymentIntent, TransactionDomain, signed::TransactionPayload},
     };
+    // Kept in the sample registry, which supplies the fee quote's witness.
     let fresh = |seed| {
-        AccountId::new(
+        iroha_test_samples::sample_account_of(
             iroha_crypto::KeyPair::try_from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519)
                 .expect("derive prospective beneficiary")
-                .public_key()
-                .clone(),
+                .public_key(),
         )
     };
     let beneficiary = fresh(0x71);

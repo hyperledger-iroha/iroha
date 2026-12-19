@@ -39,23 +39,22 @@ complete tail after a match. Optional-domain and policy tags are funded before
 inspection. Every comparison funds the complete two operands even if an
 initial field differs. The asset ID callback admits its existing sixteen UUID bytes;
 domain keys admit both complete label byte lengths. Account comparisons reuse the
-unchanged borrowed controller helper, including all actual nested member advances,
-algorithm/weight fields and public-key bytes. Heights cost eight and counts four.
+shared borrowed helper, which charges every account ID its fixed 50-byte commitment. Heights cost eight and counts four.
 Pending policy inspection funds mode and pending tag (2), then new mode, height,
 previous mode, transition ID and window tag (43), and an actual window (8). No absent
 window, unused policy feature payload, Domain body or unrelated quantity is scanned.
 Checked conversion/subtraction is local WorkLimit, distinct from ledger validity.
 
-The named committed allowance uses one Single Ed25519 owner (34), one existing
+The named committed allowance uses one Single Ed25519 owner (50-byte ID), one existing
 maximum 63+63-byte domain (126), one definition and all one-row inverses, and one
 valid pending-window policy (53), with no undo: both images cost
-`2 * (831 context/reference + 204 owner + 575 domain + 318 policy) = 3856`.
-The original no-pending fixture costs 428 without context and 1206 with its actual
+`2 * (831 context/reference + 268 owner + 575 domain + 318 policy) = 3984`.
+The original no-pending fixture costs 556 without context and 1334 with its actual
 25-byte domain. One absent definition undo increases those fixtures by 175 and 245.
 The original standalone policy fixture costs 1710; a source no-op plus absent
 preimage adds 808, an absent transition preimage adds 300 and an absent count
 preimage adds 57. Independent fixture equations use the original maps, not discovery
-by trying production allowances. Wider controllers and quadratic current/undo or
+by trying production allowances. Quadratic current/undo or
 inverse cuts can need more local admitted work; this reference introduces no row,
 controller, gas, codec, configuration or policy validity limit.
 

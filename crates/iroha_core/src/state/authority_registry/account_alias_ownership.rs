@@ -63,12 +63,12 @@ impl From<PublicationPreparationError<Infallible>> for AliasOwnershipError {
     }
 }
 
-/// Local full-geometry reference for one Single Ed25519 account, one 255-byte
-/// primary label with a 255-byte alias-domain segment, and its reverse member.
-/// Both images cost 2 * (1364 + 1433 + 1110) without undo. Wider controllers,
-/// extra implicit accounts and quadratic physical cuts may require more local
-/// work; this is never a name, controller, row, gas or ledger validity limit.
-pub(super) const ACCOUNT_ALIAS_WORK_PER_ROW: u64 = 2 * (1364 + 1433 + 1110);
+/// Local full-geometry reference for one account (a 50-byte ID of any class), one
+/// 255-byte primary label with a 255-byte alias-domain segment, and its reverse
+/// member. Both images cost 2 * (1396 + 1497 + 1142) without undo. Extra implicit
+/// accounts and quadratic physical cuts may require more local work; this is never
+/// a name, controller, row, gas or ledger validity limit.
+pub(super) const ACCOUNT_ALIAS_WORK_PER_ROW: u64 = 2 * (1396 + 1497 + 1142);
 
 struct Work(u64);
 impl Work {

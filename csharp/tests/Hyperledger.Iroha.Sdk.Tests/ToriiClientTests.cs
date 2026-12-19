@@ -8058,7 +8058,7 @@ public sealed partial class ToriiClientTests
     public async Task RegisterSoraFsPinManifestAsyncPostsOnlySignedNoritoAndReturnsAdmission()
     {
         var transaction = ValidSignedTransactionEnvelope();
-        var transactionHashHex = new string('a', 64);
+        var transactionHashHex = transaction.TransactionHashHex;
         var manifestDigestHex = new string('b', 64);
         using var handler = new RecordingHandler(request =>
         {
@@ -8086,6 +8086,62 @@ public sealed partial class ToriiClientTests
         Assert.Equal("submitted", admission.Status);
         Assert.Equal(transactionHashHex, admission.TxHashHex);
         Assert.Equal(manifestDigestHex, admission.ManifestDigestHex);
+    }
+
+    [Theory]
+    [InlineData("identity")]
+    [InlineData("header")]
+    [InlineData("rejection")]
+    [InlineData("redirect")]
+    [InlineData("media")]
+    [InlineData("oversize")]
+    public async Task RegisterSoraFsPinManifestAsyncRejectsUnboundAdmission(string variation)
+    {
+        var transaction = ValidSignedTransactionEnvelope();
+        var other = new string('1', 64);
+        var calls = 0;
+        using var handler = new RecordingHandler(_ =>
+        {
+            calls++;
+            var body = new JsonObject
+            {
+                ["status"] = "submitted",
+                ["tx_hash_hex"] = variation == "identity" ? other : transaction.TransactionHashHex,
+                ["manifest_digest_hex"] = new string('b', 64),
+            }.ToJsonString();
+            var response = JsonResponse(body, HttpStatusCode.Accepted);
+            switch (variation)
+            {
+                case "header":
+                    response.Headers.Add("x-iroha-entrypoint-hash", other);
+                    break;
+                case "rejection":
+                    response.Headers.Add(ToriiApiException.RejectCodeHeaderName, "route_unavailable");
+                    break;
+                case "redirect":
+                    response.RequestMessage = new HttpRequestMessage(HttpMethod.Post, "https://torii.example/other");
+                    break;
+                case "media":
+                    response.Content.Headers.ContentType = new("text/plain");
+                    break;
+                case "oversize":
+                    response.Content.Headers.ContentLength = 1_048_577;
+                    break;
+            }
+            return response;
+        });
+        using var client = new ToriiClient(
+            new Uri("https://torii.example"), new HttpClient(handler), options: null,
+            TransactionSubmissionTransportAssurance.OneShotWithoutRedirectsOrRetries);
+        var exception = variation switch
+        {
+            "identity" or "media" => typeof(JsonException),
+            "oversize" => typeof(InvalidDataException),
+            _ => typeof(HttpRequestException),
+        };
+        await Assert.ThrowsAsync(exception, () =>
+            client.RegisterSoraFsPinManifestAsync(transaction, TestContext.Current.CancellationToken));
+        Assert.Equal(1, calls);
     }
 
     [Theory]
@@ -10937,6 +10993,142 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         Assert.True(status.IsTerminal);
     }
 
+    private const string StatusMissCode = "pipeline_transaction_status_not_found";
+
+    private static string StatusMiss(string hash, string scope) => $$"""
+        {
+          "code": "{{StatusMissCode}}",
+          "message": "No status available.",
+          "details": {"{{StatusMissCode}}": {"hash": "{{hash}}", "scope": "{{scope}}"} }
+        }
+        """;
+
+    [Theory]
+    [InlineData("local", null)]
+    [InlineData("global", StatusMissCode)]
+    public async Task GetPipelineTransactionStatusAsyncAcceptsOnlyScopedAbsence(string scope, string? header)
+    {
+        var hash = new string('1', 64);
+        using var handler = new RecordingHandler(_ =>
+        {
+            var response = JsonResponse(StatusMiss(hash, scope).PadRight(4096), HttpStatusCode.NotFound);
+            response.Content.Headers.ContentType!.Parameters.Add(new("profile", "\"a,b\""));
+            if (header is not null)
+            {
+                response.Headers.Add(ToriiApiException.RejectCodeHeaderName, header);
+            }
+            return response;
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        Assert.Null(await client.GetPipelineTransactionStatusAsync(hash, scope, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData("route")]
+    [InlineData("hash")]
+    [InlineData("scope")]
+    [InlineData("code")]
+    [InlineData("extra")]
+    [InlineData("duplicate")]
+    [InlineData("media")]
+    [InlineData("blank-header")]
+    [InlineData("conflicting-header")]
+    [InlineData("repeated-header")]
+    public async Task GetPipelineTransactionStatusAsyncPropagatesUnrelatedNotFound(string variation)
+    {
+        var hash = new string('1', 64);
+        using var handler = new RecordingHandler(_ =>
+        {
+            var json = StatusMiss(hash, "global");
+            var body = variation switch
+            {
+                "route" => """{"code":"route_unavailable","message":"No route"}""",
+                "hash" => StatusMiss(new string('3', 64), "global"),
+                "scope" => StatusMiss(hash, "local"),
+                "code" => json.Replace(StatusMissCode, "other_code", StringComparison.Ordinal),
+                "extra" => json.Insert(1, "\"extra\":true,"),
+                "duplicate" => json.Insert(1, "\"message\":\"duplicate\","),
+                _ => json,
+            };
+            var response = JsonResponse(body, HttpStatusCode.NotFound);
+            if (variation == "media")
+            {
+                response.Content.Headers.ContentType = new("text/plain");
+            }
+            if (variation.EndsWith("-header", StringComparison.Ordinal))
+            {
+                string[] codes = variation switch
+                {
+                    "blank-header" => [""],
+                    "repeated-header" => [StatusMissCode, StatusMissCode],
+                    _ => ["route_unavailable"],
+                };
+                response.Headers.TryAddWithoutValidation(ToriiApiException.RejectCodeHeaderName, codes);
+            }
+            return response;
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var error = await Assert.ThrowsAsync<ToriiApiException>(() =>
+            client.GetPipelineTransactionStatusAsync(hash, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(HttpStatusCode.NotFound, error.StatusCode);
+        if (variation == "route")
+        {
+            Assert.Equal("route_unavailable", error.Code);
+        }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, "oversize")]
+    [InlineData(HttpStatusCode.NotFound, "oversize")]
+    [InlineData(HttpStatusCode.OK, "length")]
+    [InlineData(HttpStatusCode.NotFound, "length")]
+    [InlineData(HttpStatusCode.OK, "redirect")]
+    [InlineData(HttpStatusCode.NotFound, "redirect")]
+    [InlineData(HttpStatusCode.OK, "rejection")]
+    [InlineData(HttpStatusCode.OK, "bom")]
+    public async Task GetPipelineTransactionStatusAsyncRejectsInvalidTransport(
+        HttpStatusCode statusCode, string variation)
+    {
+        var hash = new string('1', 64);
+        using var handler = new RecordingHandler(_ =>
+        {
+            var body = statusCode == HttpStatusCode.NotFound ? StatusMiss(hash, "global") : $$"""
+                {
+                  "hash": "{{hash}}", "status": {"kind": "Applied", "block_height": 9},
+                  "scope": "global", "resolved_from": "state"
+                }
+                """;
+            var response = JsonResponse(variation switch
+            {
+                "oversize" => body.PadRight(statusCode == HttpStatusCode.NotFound ? 4097 : 65537),
+                "bom" => "\uFEFF" + body,
+                _ => body,
+            }, statusCode);
+            if (variation == "length")
+            {
+                response.Content.Headers.ContentLength = body.Length + 1;
+            }
+            if (variation == "redirect")
+            {
+                response.RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://torii.example/other");
+            }
+            if (variation == "rejection")
+            {
+                response.Headers.Add(ToriiApiException.RejectCodeHeaderName, "route_unavailable");
+            }
+            return response;
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var exception = variation switch
+        {
+            "redirect" => typeof(HttpRequestException),
+            "rejection" or "bom" => typeof(JsonException),
+            _ => typeof(InvalidDataException),
+        };
+        await Assert.ThrowsAsync(exception, () =>
+            client.GetPipelineTransactionStatusAsync(hash, cancellationToken: TestContext.Current.CancellationToken));
+    }
+
     [Fact]
     public async Task GetPipelineTransactionStatusAsyncAcceptsExactLocalScope()
     {
@@ -11029,6 +11221,8 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             HttpContent content = mediaType is null
                 ? new ByteArrayContent("{}"u8.ToArray())
                 : new StringContent("{}", Encoding.UTF8, mediaType);
+            // Reject invalid media before attempting to read or size the body.
+            content.Headers.ContentLength = long.MaxValue;
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         });
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));

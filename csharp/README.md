@@ -314,6 +314,25 @@ Do not mutate and reuse a builder as shared concurrent state. The guided flow pr
 an in-flight operation by taking its own snapshot, but a builder remains a simple
 single-operation construction object.
 
+The ledger checks `Timeout` and `PollInterval` before requesting a quote or
+submitting a transaction. Both must fit the timer range of 1 to 4,294,967,294
+whole milliseconds. The polling deadline starts when the wait begins. A response
+that arrives at or after the deadline cannot establish finality.
+
+`SubmitTransactionAsync` snapshots the signed bytes before the capabilities
+check. A direct HTTP 202 must have a single `x-iroha-entrypoint-hash` and
+`x-iroha-signed-transaction-hash`, both matching the submitted transaction.
+For SoraFS pin registration the admission identifies the transaction in
+`tx_hash_hex` and any supplied hash headers must agree. A rejection header
+contradicts either admission. Reconcile an ambiguous outcome using the original
+transaction hash before considering another submission.
+
+`GetPipelineTransactionStatusAsync` returns `null` only for an HTTP 404 JSON
+envelope with code `pipeline_transaction_status_not_found` and the exact
+requested hash and scope in its details. Any rejection header must agree.
+Other 404s surface as errors. Status JSON is limited to 64 KiB and absence
+envelopes to 4096 bytes.
+
 ## Errors, cancellation, and transport ownership
 
 - Every SDK error with a stable code derives from `IrohaException` (`Code`, `StatusCode`,

@@ -51,7 +51,7 @@ final class KagemushaWalletSetupV1Tests: XCTestCase {
     XCTAssertEqual(read.first, Data(repeating: 9, count: 65_536))
     XCTAssertEqual(ingest.second, Data([7]))
     XCTAssertEqual(retain.first, read.first)
-    XCTAssertNoThrow(try KagemushaWalletSetupInputV1(selector: 36, first: wire, second: Data(repeating: 1, count: 1_327_104)))
+    XCTAssertNoThrow(try KagemushaWalletSetupInputV1(selector: 36, first: wire, second: Data(repeating: 1, count: 2_113_536)))
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 35, first: wire))
     for selector in [UInt32(36), 37, 46] {
       let second = selector == 36 ? Data([1]) : Data()
@@ -62,7 +62,7 @@ final class KagemushaWalletSetupV1Tests: XCTestCase {
       XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: selector, amount: .init(low: 1, high: 0), first: wire, second: second))
     }
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 36, first: wire))
-    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 36, first: wire, second: Data(repeating: 1, count: 1_327_105)))
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 36, first: wire, second: Data(repeating: 1, count: 2_113_537)))
     for selector in [UInt32(37), 46] {
       XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: selector, first: wire, second: Data([1])))
     }
@@ -448,10 +448,12 @@ final class KagemushaWalletSetupV1Tests: XCTestCase {
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 33, first: Data([1]), second: Data([2]), third: Data([3])))
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 33, first: Data(repeating: 1, count: 16_385), second: Data([2])))
     XCTAssertNoThrow(try KagemushaWalletSetupInputV1(selector: 34, first: Data([1]), second: Data([2]), third: Data([3])))
-    XCTAssertNoThrow(try KagemushaWalletSetupInputV1(selector: 34, first: Data([1]), second: Data([2]), third: Data(repeating: 3, count: 1_327_104)))
+    XCTAssertNoThrow(try KagemushaWalletSetupInputV1(selector: 34,
+      first: Data(repeating: 1, count: 16_384), second: Data(repeating: 2, count: 65_536),
+      third: Data(repeating: 3, count: 2_113_536)))
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 34, identity: id, first: Data([1]), second: Data([2]), third: Data([3])))
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 34, first: Data([1]), second: Data([2])))
-    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 34, first: Data([1]), second: Data([2]), third: Data(repeating: 3, count: 1_327_105)))
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 34, first: Data([1]), second: Data([2]), third: Data(repeating: 3, count: 2_113_537)))
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 31, first: Data([1])))
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 31))
   }

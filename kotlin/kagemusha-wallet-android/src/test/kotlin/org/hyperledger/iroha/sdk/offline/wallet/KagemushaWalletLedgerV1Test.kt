@@ -97,8 +97,8 @@ class KagemushaWalletLedgerV1Test {
         assertContentEquals(ByteArray(65_536) { 9 }, read.first())
         assertContentEquals(read.first(), retained.first())
         assertContentEquals(byteArrayOf(7), ingest.second())
-        KagemushaWalletSetupInputV1(36, first = wire, second = ByteArray(1_327_104))
-        assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(36, first = wire, second = ByteArray(1_327_105)) }
+        KagemushaWalletSetupInputV1(36, first = wire, second = ByteArray(2_113_536))
+        assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(36, first = wire, second = ByteArray(2_113_537)) }
         for (selector in listOf(36, 37, 46)) {
             val second = if (selector == 36) byteArrayOf(1) else byteArrayOf()
             assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(selector, second = second) }
@@ -120,8 +120,8 @@ class KagemushaWalletLedgerV1Test {
         assertContentEquals(ByteArray(16_384) { 3 }, read.first())
         assertContentEquals(ByteArray(65_536) { 5 }, ingest.second())
         assertContentEquals(byteArrayOf(4, 5), ingest.third())
-        KagemushaWalletSetupInputV1(34, first = read.first(), second = read.second(), third = ByteArray(1_327_104))
-        assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(34, first = read.first(), second = read.second(), third = ByteArray(1_327_105)) }
+        KagemushaWalletSetupInputV1(34, first = read.first(), second = read.second(), third = ByteArray(2_113_536))
+        assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(34, first = read.first(), second = read.second(), third = ByteArray(2_113_537)) }
         for (selector in listOf(33, 34)) {
             val third = if (selector == 34) byteArrayOf(1) else byteArrayOf()
             assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(selector, identity = ByteArray(32) { 7 }, first = read.first(), second = read.second(), third = third) }

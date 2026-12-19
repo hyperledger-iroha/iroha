@@ -111,10 +111,10 @@ impl<'world> CheckedDomainOwnership<'world> {
     }
 }
 
-/// Local descriptor for one single Ed25519 owner at maximum existing domain text.
-/// Wider controllers and quadratic cuts may require a larger admitted allowance;
+/// Local descriptor for one owner (a 50-byte account ID of any class) at maximum
+/// existing domain text. Quadratic cuts may require a larger admitted allowance;
 /// this is never a controller, ledger row, gas or validity limit.
-pub(super) const DOMAIN_OWNER_WORK_PER_ROW: u64 = 8 + 8 * (34 + 2 * 63);
+pub(super) const DOMAIN_OWNER_WORK_PER_ROW: u64 = 8 + 8 * (50 + 2 * 63);
 
 struct Work(u64);
 impl Work {

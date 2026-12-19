@@ -523,6 +523,9 @@ fn canonical_asset(value: &str, field: &str) -> Result<AssetDefinitionId, String
 
 /// Decode a committed canonical receiver without consulting node address prefixes.
 pub fn receiver_id(value: &str) -> Result<AccountId, norito::Error> {
+    // A committed receiver literal is charged to the active decode scope like
+    // every committed account literal (`sccp_operator::account_id`).
+    iroha_data_model::account::reserve_account_literal_decode(value)?;
     let decode = || AccountAddress::parse_encoded(value, None)?.to_account_id();
     decode().map_err(receiver_error)
 }

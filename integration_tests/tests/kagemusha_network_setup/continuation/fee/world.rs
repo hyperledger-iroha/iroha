@@ -6,7 +6,7 @@
 use super::*;
 use iroha::client::{
     canonical_network_request_signature_message, canonical_request_account_header_value,
-    canonical_request_signature_header_value,
+    canonical_request_public_key_header_value, canonical_request_signature_header_value,
 };
 use iroha_data_model::{
     asset::AssetValue,
@@ -74,7 +74,8 @@ async fn read_cut(
         timestamp,
         &nonce,
     )?;
-    let signature = iroha_crypto::Signature::new(key(41).private_key(), &message);
+    let signer = key(41);
+    let signature = iroha_crypto::Signature::try_new(signer.private_key(), &message)?;
     let mut response = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?
@@ -84,6 +85,10 @@ async fn read_cut(
         .header(
             "x-iroha-account",
             canonical_request_account_header_value(&account(41))?,
+        )
+        .header(
+            "x-iroha-public-key",
+            canonical_request_public_key_header_value(signer.public_key())?,
         )
         .header(
             "x-iroha-signature",

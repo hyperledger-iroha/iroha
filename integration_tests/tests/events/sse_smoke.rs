@@ -211,9 +211,12 @@ fn sse_smoke_scenarios() -> Result<()> {
     Ok(())
 }
 fn signed_sse_headers(client: &iroha::blocking::Client) -> Result<String> {
+    use iroha::client::{
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
+    };
     use iroha_torii::{
-        HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method, Uri,
-        canonical_network_request_signature_message, signature_header_value,
+        HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+        Method, Uri, canonical_network_request_signature_message, signature_header_value,
     };
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let timestamp = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
@@ -230,8 +233,9 @@ fn signed_sse_headers(client: &iroha::blocking::Client) -> Result<String> {
     let signature =
         iroha_crypto::Signature::try_new(client.client().key_pair().private_key(), &message)?;
     Ok(format!(
-        "{HEADER_ACCOUNT}: {}\r\n{HEADER_SIGNATURE}: {}\r\n{HEADER_TIMESTAMP_MS}: {timestamp}\r\n{HEADER_NONCE}: {nonce}\r\n",
-        client.account_client().authority().to_canonical_hex()?,
+        "{HEADER_ACCOUNT}: {}\r\n{HEADER_PUBLIC_KEY}: {}\r\n{HEADER_SIGNATURE}: {}\r\n{HEADER_TIMESTAMP_MS}: {timestamp}\r\n{HEADER_NONCE}: {nonce}\r\n",
+        canonical_request_account_header_value(client.account_client().authority())?,
+        canonical_request_public_key_header_value(client.client().key_pair().public_key())?,
         signature_header_value(&signature)?
     ))
 }

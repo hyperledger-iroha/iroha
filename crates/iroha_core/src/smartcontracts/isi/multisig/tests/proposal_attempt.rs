@@ -32,7 +32,11 @@ fn signed_xor_transfer_retry(check_body_binding: bool) {
         |block, authority, _, _| {
             let network_id = block.network_id;
             let signer = KeyPair::from_seed(vec![55; 32], Algorithm::Ed25519);
-            assert_eq!(*authority, AccountId::new(signer.public_key().clone()));
+            // The member key is read back through the sample registry.
+            assert_eq!(
+                *authority,
+                iroha_test_samples::sample_account_of(signer.public_key())
+            );
             let spec = spec_with_ttl(
                 BTreeMap::from([(authority.clone(), 1)]),
                 1,
@@ -404,7 +408,11 @@ fn terminal_decode_retry(expired: bool) {
         |block, authority, _, _| {
             let network_id = block.network_id;
             let signer = KeyPair::from_seed(vec![55; 32], Algorithm::Ed25519);
-            assert_eq!(*authority, AccountId::new(signer.public_key().clone()));
+            // The member key is read back through the sample registry.
+            assert_eq!(
+                *authority,
+                iroha_test_samples::sample_account_of(signer.public_key())
+            );
             let spec = spec_with_ttl(
                 BTreeMap::from([(authority.clone(), 1)]),
                 1,

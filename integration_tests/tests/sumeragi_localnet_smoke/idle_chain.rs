@@ -456,6 +456,7 @@ pub(super) async fn run() -> Result<()> {
             .wrap_err("register single-attempt proposal-work scheduled trigger")?;
         let registration_height = external_height.saturating_add(1);
         let internal_height = registration_height.saturating_add(1);
+        let progress_deadline = Instant::now() + PROGRESS_TIMEOUT;
         wait_for_converged_height(&network, internal_height, PROGRESS_TIMEOUT).await?;
         let mut registration_block_hash = None;
         let mut internal_block_hash = None;
@@ -558,16 +559,28 @@ pub(super) async fn run() -> Result<()> {
             alice.metadata().get(&marker_key) == Some(&marker_value),
             "single-attempt scheduled carrier did not apply its queryable state effect"
         );
-        let post_work_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
         let expected_non_empty = baseline_non_empty.saturating_add(3);
-        ensure!(
-            post_work_statuses.iter().all(|status| {
-                status.blocks == internal_height
-                    && status.blocks_non_empty == expected_non_empty
-                    && status.queue_size == 0
-            }),
-            "external, registration, and native scheduled carriers did not converge exactly: {post_work_statuses:?}"
-        );
+        // The executor publishes the applied height before retiring committed
+        // queue entries. Require all four queues to drain at that exact height
+        // within the original progress deadline, then observe a full idle window.
+        let post_work_statuses = loop {
+            let remaining = progress_deadline.saturating_duration_since(Instant::now());
+            let statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT.min(remaining)).await?;
+            ensure!(
+                statuses.len() == 4 && statuses.iter().all(|status| {
+                    status.blocks == internal_height && status.blocks_non_empty == expected_non_empty
+                }),
+                "external, registration, and native scheduled carriers did not converge exactly: {statuses:?}"
+            );
+            if statuses.iter().all(|status| status.queue_size == 0) {
+                break statuses;
+            }
+            ensure!(
+                Instant::now() + TIP_POLL < progress_deadline,
+                "queues did not drain at carrier height {internal_height} within {PROGRESS_TIMEOUT:?}: {statuses:?}"
+            );
+            sleep(TIP_POLL).await;
+        };
         let post_work_tips = query_tips().await?;
         let expected_internal_hash = internal_block_hash
             .ok_or_else(|| eyre!("four-peer gate observed no internal carrier hash"))?;

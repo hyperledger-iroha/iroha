@@ -13,14 +13,13 @@ predicate. It never repairs either native image.
 Each physical current/undo row is prepaid before its actual iterator advance. Empty iterators consume no work. Predecessor masking scans all
 original undo candidates by equality, including every candidate after an equal
 key, then visits all undo entries including absent preimages. Full DomainId name
-and dataspace UTF-8 bytes for both operands are funded before equality. Full
-AccountId controller geometry for both operands is funded before equality:
-variant 1; Single compact tag 1 plus actual retained payload; Multisig version 1,
-threshold 2, count 8, and every member advance 1, compact tag 1, actual payload and
-weight 2. The known member count is admitted before traversal. No fallible key
+and dataspace UTF-8 bytes for both operands are funded before equality. Both
+AccountId operands are funded before equality. Every account ID is the fixed
+50-byte commitment (`ACCOUNT_ID_LEN`), so a single-key, multisig or protocol owner
+costs one 50-unit prepayment and reads no key or member list. No fallible key
 parse, tree lookup, allocating Ord, clone, sort or scratch allocation occurs.
-Malformed typed compact keys preserve exact membership semantics and error
-categories; measuring them grants no key validity or authority.
+An ID that commits to no known controller preserves exact membership semantics and
+error categories; measuring it grants no key validity or authority.
 
 Every domain scans every original membership row, funding both complete owner
 and domain comparisons even when one differs. Every membership row scans every
@@ -29,13 +28,13 @@ match boolean is retained until each scan ends. Checked conversion/subtraction
 refuses with WorkLimit before unadmitted work, without a validity verdict.
 
 One domain/membership row with owner geometry A and domain geometry D costs
-`8 + 8*(A+D)` over both images without undo. The Single Ed25519 `live.universal`
-fixture costs 384 (A=34,D=13); an equal no-op pair costs 632; an inserted pair with
-absent preimages costs 318; two otherwise empty maps each retaining an absent undo
+`8 + 8*(A+D)` over both images without undo. The `live.universal`
+fixture costs 512 (A=50,D=13); an equal no-op pair costs 824; an inserted pair with
+absent preimages costs 414; two otherwise empty maps each retaining an absent undo
 row cost 2. Tests bind exact-1/exact and allocation-free results to those formulas.
-The named committed descriptor is 1288=`8+8*(34+126)`, for a single Ed25519 owner
+The named committed descriptor is 1416=`8+8*(50+126)`, for one 50-byte owner ID
 and the two existing maximum 63-byte DomainId components. Runtime funding uses
-actual borrowed bytes. Wider controllers, multiple rows and quadratic predecessor
+actual borrowed bytes. Multiple rows and quadratic predecessor
 scans may defer for a larger admitted local allowance. This changes no controller,
 ledger row, codec, gas, execution or validity limit.
 

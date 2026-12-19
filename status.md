@@ -83,7 +83,8 @@ Parameter changes preserve a qualified service. Both snapshot cuts check
 pending production handlers and replay receipt admission by height.
 G0 draws the independent pause panel from the original global pulse and
 parent electorate. Endorsement, certification and enactment check current
-eligibility. The owner-signed record, reviewed service and reconciliation
+eligibility. A restored quorum sets a due flag in the final Global overlay
+for the next pass. The owner-signed record, reviewed service and reconciliation
 evidence remain missing. Both launch predicates remain false and no attempt
 bound is qualified.
 Component contract and Core results do not establish deployment readiness.
@@ -482,11 +483,11 @@ Core’s release, snapshot and trigger checks pin the compiled wire identity
 still requires qualification of the changed signature schemas, availability
 frame bound and certified result bounds. The recorded rollout pin is `89515a0c…`.
 
-The KAGEMUSHA ledger-finality test rejects the 2,113,536-byte frame
-derived from the current Sumeragi certificate limit. The [wallet wire
-contract](specs/kagemusha_wallet_wire_v1.md) caps the
-frame at 1,327,104 bytes. [Sumeragi consumer qualification](specs/sumeragi_pq_finality.md)
-must reconcile the certificate and envelope limits across Torii and SDKs.
+The [KAGEMUSHA wallet wire contract](specs/kagemusha_wallet_wire_v1.md)
+and Torii now cap ledger finality at 2,113,536 bytes. The certificate and
+the output row each have an independent 1 MiB limit. [Sumeragi consumer
+qualification](specs/sumeragi_pq_finality.md) remains open for the combined
+native and SDK release.
 
 The daemon and Nexus harness build with the optimized compiler settings, but
 both exceed the 20-minute target. On macOS with Cargo's default job count,
@@ -735,13 +736,13 @@ passes.
 
 - **Consensus/staking:** complete [Sumeragi S1–S9](specs/sumeragi_goals.md), signed
   RS16 availability at whole-node/network scope, DS-local State/AMX and E+2/beacon
-  custody. [Paid 4→7→4 transitions](specs/staking_validator_completion.md) with
-  restart, exits, a slash while unbonding and withdrawal of the slashed remainder pass
-  on one frozen working-tree candidate, with the retention and missing-signer
-  scenarios. Repeat these on the committed candidate with nomination exits and
-  readiness renewal. Historical lots and suspended readiness change pinned staking
-  layouts and require governed adoption. Funded staking rewards need an authentically aged network (thirty days of
-  enactment notice and a closed earning month); a disposable run cannot qualify them.
+  custody. All six [staking scenarios](specs/staking_validator_completion.md)
+  pass with the daemons from `4690653e56` and a local test-port lease correction.
+  They cover paid 4→7→4 rotation, nomination exit, a slash during unbonding,
+  remainder withdrawal, restart, retention and readiness renewal. Repeat with
+  the harness and daemons from one committed release candidate. Historical
+  lots and suspended readiness require governed adoption. Funded claims need
+  thirty days of enactment notice and a closed earning month on a real network.
 - **Privacy/crypto:** no retained joint X509 maximum run for the current
   profile qualifies the 300-second deadline and all resource limits.
   Current Linux address-space enforcement, complete platform/delivery checks,
@@ -770,7 +771,8 @@ passes.
   unconditional unavailable boundary is deleted. Slice 5 adds the account- and
   session-free `POST /v1/gov/anonymous-ballots` with its own `iroha_config`
   ingress bounds, public board and attempt reads, and Rust SDK and CLI paths.
-  The stored proposal, account-authenticated drafts, Rust credential and voting
+  Active anonymous candidate and seat obligations also block citizenship
+  release and controller rekey. The stored proposal, account-authenticated drafts, Rust credential and voting
   wallets, cross-SDK transports and independent certified-interval reader are
   implemented. Four disposable validators activated the candidate under a
   separate signed-genesis grant, unanimous consent and ordinary support.

@@ -4,6 +4,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use integration_tests::{sandbox, sync::run_on_dedicated_thread};
 use iroha::{
     blocking::Client,
+    client::{canonical_request_account_header_value, canonical_request_public_key_header_value},
     collections::{Collection, ListQuery},
     data_model::{
         parameter::SumeragiParameter,
@@ -22,8 +23,8 @@ use iroha_primitives::nonzero;
 use iroha_test_network::*;
 use iroha_test_samples::ALICE_ID;
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method, Uri,
-    canonical_network_request_signature_message, signature_header_value,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    Uri, canonical_network_request_signature_message, signature_header_value,
 };
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -859,7 +860,11 @@ fn authenticated_get(
         .get(url)
         .header(
             HEADER_ACCOUNT,
-            client.account_client().authority().to_canonical_hex()?,
+            canonical_request_account_header_value(client.account_client().authority())?,
+        )
+        .header(
+            HEADER_PUBLIC_KEY,
+            canonical_request_public_key_header_value(client.client().key_pair().public_key())?,
         )
         .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
         .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())

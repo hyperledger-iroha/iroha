@@ -522,6 +522,25 @@ class ToriiEventStreamClientTest {
     }
 
     @Test
+    fun transactionRejectionsKeepTheirTypedPipelineEvent() {
+        val hash = "ab".repeat(32)
+        val codes = mapOf(
+            "ivm_fault" to TransactionRejectionCode.IVM_FAULT,
+            "anonymous_ballot" to TransactionRejectionCode.ANONYMOUS_BALLOT,
+        )
+        for ((wire, code) in codes) {
+            val json = """
+                {"category":"Pipeline","event":"Transaction","hash":"$hash","lane_id":0,
+                 "dataspace_id":7,"block_height":9,"status":"Rejected","rejection_code":"$wire"}
+            """.trimIndent()
+            val event = assertIs<ToriiEvent.Transaction>(ToriiEvent.parse(json))
+            assertEquals(TransactionEventStatus.REJECTED, event.status)
+            assertEquals(code, event.rejectionCode)
+            assertEquals(hash, event.hash)
+        }
+    }
+
+    @Test
     fun eventsCutOffByTheEndOfTheStreamAreDiscarded() {
         val body = "data: one\n\n" +
             "event: ping\nid: 7\n\n" +

@@ -13,7 +13,10 @@ use iroha_data_model::{
 };
 use iroha_sccp::{
     ton_watch,
-    v1::{destination_abi::*, evm_abi::decode_committee_state_return},
+    v1::{
+        destination_abi::*,
+        evm_abi::{CommitteeViewV1, decode_committee_state_return},
+    },
 };
 use iroha_sccp_rpc::{
     evm::{BlockId, BlockTag, EvmCallRequest, EvmLog, decode_certificate},
@@ -23,6 +26,8 @@ use iroha_sccp_rpc::{
 use super::*;
 
 const SCAN_PAGE: usize = 64;
+const EVM_PAGE_BLOCKS: u64 = 2_048;
+const EVM_RECHECK_BLOCKS: u64 = 64;
 const CURSOR_POOL_BYTES: usize = 8 << 20;
 const SOURCE_POOL_BYTES: usize = 128 << 20;
 const ALERT_LEAD_MS: u64 = 3 * 24 * 60 * 60 * 1000;
@@ -33,24 +38,12 @@ fn send_alert_due(now_ms: u64, last_send_ms: Option<u64>) -> bool {
     last_send_ms.is_none_or(|last| now_ms >= last.saturating_sub(ALERT_LEAD_MS))
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EvmCursor {
+    /// First block of the next recent scan, including the reorganisation overlap.
     next: Option<u64>,
+    /// Last block still pending in the independent descending scan.
     older: Option<u64>,
-}
-
-impl EvmCursor {
-    fn ranges(&mut self, head: u64) -> [Option<(u64, u64)>; 2] {
-        if self.next.is_none() {
-            let first = head.saturating_sub(2047);
-            self.next = Some(first);
-            self.older = first.checked_sub(1);
-        }
-        let first = self.next.expect("initialized");
-        let recent = (first <= head).then_some((first, first.saturating_add(2047).min(head)));
-        let older = self.older.map(|end| (end.saturating_sub(2047), end));
-        [recent, older]
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -90,6 +83,48 @@ struct Row {
 }
 
 impl Row {
+    /// Publish only completed pages. The first RPC head can be wrong, and
+    /// failover can return a head below even the retained overlap. Re-read a
+    /// bounded window there, preserving any older work still below it.
+    fn scan_evm(
+        &mut self,
+        head: u64,
+        committee: CommitteeViewV1,
+        mut inspect_range: impl FnMut(u64, u64) -> eyre::Result<bool>,
+    ) -> eyre::Result<()> {
+        let first = self
+            .evm
+            .next
+            .filter(|&next| next <= head)
+            .unwrap_or_else(|| head.saturating_sub(EVM_PAGE_BLOCKS - 1));
+        let last = first.saturating_add(EVM_PAGE_BLOCKS - 1).min(head);
+        if !inspect_range(first, last)? {
+            return Ok(());
+        }
+        let older = match (self.evm.next, self.evm.older) {
+            (None, _) => first.checked_sub(1),
+            (_, Some(end)) if end >= first => first.checked_sub(1),
+            (_, pending) => pending,
+        };
+        self.evm = EvmCursor {
+            next: Some(last.saturating_sub(EVM_RECHECK_BLOCKS - 1)),
+            older,
+        };
+        // The view was read at head. A partial catch-up page cannot
+        // justify changing the last observed expiry at an unseen height.
+        if last == head {
+            self.generation = committee.generation;
+            self.until_ms = committee.until_ms;
+        }
+        if let Some(end) = older {
+            let start = end.saturating_sub(EVM_PAGE_BLOCKS - 1);
+            if inspect_range(start, end)? {
+                self.evm.older = start.checked_sub(1);
+            }
+        }
+        Ok(())
+    }
+
     // Apply only to a tentative copy until the entire linked page passes.
     fn observe_ton(&mut self, progress: ton_watch::Progress) {
         match progress {
@@ -400,12 +435,9 @@ impl Lane {
             BlockId::Tag(BlockTag::Number(head)),
         )?;
         let committee = decode_committee_state_return(&state)?;
-        row.generation = committee.generation;
-        row.until_ms = committee.until_ms;
-        for (position, range) in row.evm.ranges(head).into_iter().enumerate() {
-            let Some((first, last)) = range else {
-                continue;
-            };
+        let revision = row.revision;
+        row.scan_evm(head, committee, |first, last| {
+            check(control)?;
             let logs = client.destination_logs(
                 address,
                 first,
@@ -417,20 +449,10 @@ impl Lane {
                     TOPIC_LATCHED,
                 ],
             )?;
-            if !inspect_evm_page(&logs, self.network, row.revision, control, |evidence| {
+            inspect_evm_page(&logs, self.network, revision, control, |evidence| {
                 inspect(host, evidence, &self.work, control)
-            })? {
-                return Ok(());
-            }
-            if position == 0 {
-                // Revisit a bounded recent overlap: event positions are untrusted and an
-                // ordinary destination reorganisation must not hide replacement logs.
-                row.evm.next = Some(last.saturating_sub(63));
-            } else {
-                row.evm.older = first.checked_sub(1);
-            }
-        }
-        Ok(())
+            })
+        })
     }
 
     fn poll_ton(
@@ -552,6 +574,8 @@ fn inspect_evm_page(
     if let Some(error) = malformed {
         return Err(error.into());
     }
+    // Empty responses and the last inspection can also exhaust the poll.
+    check(control)?;
     Ok(true)
 }
 
@@ -692,6 +716,15 @@ mod tests {
         assert_eq!(refusal.to_string(), "native refusal");
         stop.store(true, Ordering::Release);
         assert!(inspect_evm_page(&logs, network, 1, control, |_| panic!("cancelled")).is_err());
+        assert!(inspect_evm_page(&[], network, 1, control, |_| unreachable!()).is_err());
+        stop.store(false, Ordering::Release);
+        assert!(
+            inspect_evm_page(&logs[1..2], network, 1, control, |_| {
+                stop.store(true, Ordering::Release);
+                Ok(true)
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -748,23 +781,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recent_watch_and_older_backfill_have_independent_bounded_progress() {
-        let mut cursor = EvmCursor::default();
-        assert_eq!(EvmCursor::default().ranges(0), [Some((0, 0)), None]);
-        assert_eq!(cursor.ranges(5000), [Some((2953, 5000)), Some((905, 2952))]);
-        cursor.next = Some(5001);
-        cursor.older = Some(904);
-        assert_eq!(cursor.ranges(5001), [Some((5001, 5001)), Some((0, 904))]);
-        cursor.older = None;
-        cursor.next = Some(5002);
-        assert_eq!(cursor.ranges(5001), [None, None]);
-    }
-
-    #[test]
-    fn original_cursor_pool_refuses_before_allocating_rows() {
-        let mut rows = Rows::default();
-        let row = Row {
+    fn evm_row() -> Row {
+        Row {
             revision: 1,
             deployment: SccpDeploymentV1::Evm(
                 iroha_data_model::sccp::deployment::SccpEvmDeploymentV1 {
@@ -776,7 +794,109 @@ mod tests {
             until_ms: 100,
             evm: EvmCursor::default(),
             ton: TonCursor::default(),
-        };
+        }
+    }
+
+    const COMMITTEE: CommitteeViewV1 = CommitteeViewV1 {
+        generation: 2,
+        until_ms: 200,
+        root: [3; 32],
+        start: 10,
+        high: 15,
+    };
+
+    #[test]
+    fn first_evm_refusal_or_queued_evidence_cannot_pin_the_next_endpoint() {
+        for queued in [false, true] {
+            let mut row = evm_row();
+            let result = row.scan_evm(u64::MAX, COMMITTEE, |first, last| {
+                assert_eq!((first, last), (u64::MAX - 2047, u64::MAX));
+                eyre::ensure!(queued, "refused page");
+                Ok(false)
+            });
+            assert_eq!(result.is_ok(), queued);
+            assert_eq!(row.evm, EvmCursor::default());
+            assert_eq!((row.generation, row.until_ms), (1, 100));
+            let mut calls = Vec::new();
+            row.scan_evm(5000, COMMITTEE, |first, last| {
+                calls.push((first, last));
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(calls, [(2953, 5000), (905, 2952)]);
+            assert_eq!((row.generation, row.until_ms), (2, 200));
+            assert_eq!((row.evm.next, row.evm.older), (Some(4937), Some(904)));
+        }
+    }
+
+    #[test]
+    fn recent_watch_and_older_backfill_have_independent_bounded_progress() {
+        for queued in [false, true] {
+            let mut row = evm_row();
+            let result = row.scan_evm(5000, COMMITTEE, |first, last| {
+                if (first, last) == (2953, 5000) {
+                    return Ok(true);
+                }
+                assert_eq!((first, last), (905, 2952));
+                eyre::ensure!(queued, "refused backfill");
+                Ok(false)
+            });
+            assert_eq!(result.is_ok(), queued);
+            assert_eq!((row.generation, row.until_ms), (2, 200));
+            assert_eq!((row.evm.next, row.evm.older), (Some(4937), Some(2952)));
+            let newer = CommitteeViewV1 {
+                generation: 3,
+                until_ms: 300,
+                ..COMMITTEE
+            };
+            let mut calls = Vec::new();
+            row.scan_evm(8000, newer, |first, last| {
+                calls.push((first, last));
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(calls, [(4937, 6984), (905, 2952)]);
+            assert_eq!((row.generation, row.until_ms), (2, 200));
+            calls.clear();
+            row.scan_evm(8000, newer, |first, last| {
+                calls.push((first, last));
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(calls, [(6921, 8000), (0, 904)]);
+            assert_eq!((row.generation, row.until_ms), (3, 300));
+            assert_eq!(row.evm.older, None);
+        }
+    }
+
+    #[test]
+    fn evm_head_regression_rechecks_the_tip_without_skipping_pending_history() {
+        for (head, expected) in [
+            (4500, vec![(2453, 4500), (0, 904)]),
+            (2500, vec![(453, 2500), (0, 452)]),
+            (0, vec![(0, 0)]),
+        ] {
+            let mut row = evm_row();
+            row.scan_evm(5000, COMMITTEE, |_, _| Ok(true)).unwrap();
+            let before = row.evm;
+            row.scan_evm(head, COMMITTEE, |_, _| Ok(false)).unwrap();
+            assert_eq!(row.evm, before);
+            let mut calls = Vec::new();
+            row.scan_evm(head, COMMITTEE, |first, last| {
+                calls.push((first, last));
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(calls, expected);
+            assert_eq!(row.evm.next, Some(head.saturating_sub(63)));
+            assert_eq!(row.evm.older, None);
+        }
+    }
+
+    #[test]
+    fn original_cursor_pool_refuses_before_allocating_rows() {
+        let mut rows = Rows::default();
+        let row = evm_row();
         assert!(rows.insert(&row, &AllocationBudget::new(0)).is_err());
         assert!(rows.rows.is_empty());
         let budget = AllocationBudget::new(CURSOR_POOL_BYTES);

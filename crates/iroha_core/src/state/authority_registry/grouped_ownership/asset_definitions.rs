@@ -127,10 +127,10 @@ impl<'world> CheckedAssetDefinitions<'world> {
     }
 }
 
-/// One-row Single Ed25519/domain126/pending-window reference over both images.
+/// One-row Single Ed25519 (50-byte ID)/domain126/pending-window reference over both images.
 /// Wider controllers and quadratic cuts may need more local admitted work; this
 /// is not a row, policy, controller, gas, schema or ledger-validity maximum.
-pub(in super::super) const ASSET_DEFINITION_WORK_PER_ROW: u64 = 3856;
+pub(in super::super) const ASSET_DEFINITION_WORK_PER_ROW: u64 = 3984;
 
 /// Prepay the existing fixed sixteen UUID bytes before copying/comparing them.
 /// The callback preserves the caller's exact local refusal and never reparses an id.

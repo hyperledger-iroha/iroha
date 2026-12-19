@@ -670,6 +670,10 @@ fn signed_rekey_larger_owner_cannot_exceed_committed_native_renewal_allowance() 
         block::{BlockHeader, builder::BlockBuilder},
         isi::Mint,
     };
+    // Acquisition and renewal share the same per-entry ceiling. With fixed-width
+    // account IDs, use a larger balance for the new owner so the renewal's
+    // before/after quantities take more bytes than the paid acquisition's.
+    let funding_amount = Quantity::from(1_000_000_u32);
     let prepare_current_owner = |fixture: &mut RekeyFixture| {
         let original = fixture.stored();
         assert!(
@@ -687,14 +691,32 @@ fn signed_rekey_larger_owner_cannot_exceed_committed_native_renewal_allowance() 
         assert_eq!(configured.owner, fixture.current_owner);
         assert_eq!(configured.revision, original.revision + 1);
         assert_eq!(configured.config, original.config);
-        assert!(
-            norito::canonical_frame_len(&configured).unwrap()
-                > norito::canonical_frame_len(&original).unwrap()
+        // Adding a signatory grows the stored controller. The renewal state
+        // carries only the owner's fixed-width account commitment.
+        {
+            let view = fixture.chain.state().view();
+            let old = view.world().account_controller(&original.owner).unwrap();
+            let current = view.world().account_controller(&configured.owner).unwrap();
+            assert!(
+                norito::canonical_frame_len(current).unwrap()
+                    > norito::canonical_frame_len(old).unwrap()
+            );
+        }
+        // Reconfiguration also clears suspension state. Vary only the owner
+        // when measuring its contribution to the renewal frame.
+        assert_eq!(configured.suspended_reason, None);
+        let with_old_owner = AliasAutoRenewStateV1 {
+            owner: original.owner,
+            ..configured.clone()
+        };
+        assert_eq!(
+            norito::canonical_frame_len(&configured).unwrap(),
+            norito::canonical_frame_len(&with_old_owner).unwrap()
         );
         let funding = fixture.chain.sign(
             &fixture.admin_key,
             [Mint::asset_quantity(
-                Quantity::from(2_u32),
+                funding_amount.clone(),
                 AssetId::of(fixture.payment.clone(), fixture.current_owner.clone()),
             )
             .into()],
@@ -710,10 +732,7 @@ fn signed_rekey_larger_owner_cannot_exceed_committed_native_renewal_allowance() 
                 .block()
                 .network_output_at(0)
         );
-        assert_eq!(
-            fixture.balance(&fixture.current_owner),
-            Quantity::from(2_u32)
-        );
+        assert_eq!(fixture.balance(&fixture.current_owner), funding_amount);
         configured
     };
     let due_source = |fixture: &RekeyFixture, configured: &AliasAutoRenewStateV1| {
@@ -748,7 +767,7 @@ fn signed_rekey_larger_owner_cannot_exceed_committed_native_renewal_allowance() 
     drop(block);
     drop(recording);
     assert_eq!(sizing.stored(), configured);
-    assert_eq!(sizing.balance(&sizing.current_owner), Quantity::from(2_u32));
+    assert_eq!(sizing.balance(&sizing.current_owner), funding_amount);
     let mut source_policy = sizing
         .chain
         .state()

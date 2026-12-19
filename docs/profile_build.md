@@ -249,6 +249,38 @@ transitive build helpers found through the recorded PATH and hostile processes
 with access to unrelated absolute host paths remain outside its guarantee.
 
 
+## Daemon and Nexus build comparisons
+
+Use a separate empty target for each source cut. Run the daemon first, then
+reuse that target for the Nexus harness. Keep the job count fixed across cuts.
+These are two Cargo invocations because test-only executor fixtures must stay
+out of the production daemon.
+
+```sh
+export CARGO_TARGET_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iroha-products.XXXXXXXX")"
+export CARGO_BUILD_JOBS=4 CARGO_FAST_TIMINGS=1
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+  build --locked --profile local-release -p irohad --bin iroha3d
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+  test --locked --profile local-release -p integration_tests --test nexus_and_streaming --no-run
+```
+
+Report the second build as a follow-on. Compare Cargo units by profile, features
+and dependency artifacts. A package can compile again under the same name.
+Use the emitted test executable with `--list` and then `--exact` to check actual
+discovery and execution. For independent cold release measurements, use the
+isolated profiler with separate targets, `--jobs 1` and the same Cargo selections
+with `--release` in place of `--profile local-release`. Record a compiler rejected
+by the lockfile as a failed attempt and label any toolchain change separately.
+
+Measure compiler work in consumers as well as in the defining crate. Norito
+shares frame checks and archived address handling, and selects scalar readers
+at compile time. The allocation guard releases its physical owner before one
+concrete notification destructor runs. Core owns the block used for a certified
+World snapshot while the caller supplies the response callback. Check the
+aggregate model, Core and Torii for changes in elapsed time and peak RSS.
+Generated code size can help explain a change but cannot establish a speedup.
+
 ## Cold architecture qualification
 
 Freeze the intended baseline and candidate input trees before measuring. A

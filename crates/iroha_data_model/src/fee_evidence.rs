@@ -975,7 +975,7 @@ fn verify_entitlement_sources(
             .iter()
             .try_fold(0u64, |sum, cohort| sum.checked_add(cohort.service_blocks))
             .ok_or("historical exposure service overflow")?;
-        if allocation.converted_at_height > entitlement.recorded_at_height
+        if allocation.converted_at_height >= entitlement.recorded_at_height
             || entitlement.service_start.checked_add(count) != Some(entitlement.service_end)
             || allocate_page(*gross, *total_service, entitlement.service_start, page)?
                 != entitlement.shares
@@ -1079,6 +1079,204 @@ fn verify_beneficiary_sources(
     }
     Ok(())
 }
+
+// Core credits one archive page before transactions. It follows predecessor
+// links within a validator, then starts the next validator at its newest page.
+// A conversion at the end of the block can only start a new cursor.
+enum ExposureCursor<'a> {
+    Unobserved,
+    Next {
+        allocation: &'a ValidationFeeRewardAllocation,
+        validator: &'a crate::account::AccountId,
+        page: Option<u64>,
+        service_end: u64,
+    },
+    Complete,
+}
+
+impl<'a> ExposureCursor<'a> {
+    // Uncredited pages are still reserved. Earlier validators have finished,
+    // the current one retains its chronological prefix and later ones have
+    // their full gross awards outstanding.
+    fn uncredited(&self) -> Result<u128, String> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let Self::Next {
+            allocation,
+            validator,
+            service_end,
+            ..
+        } = *self
+        else {
+            return Ok(0);
+        };
+        let gross = allocation
+            .gross_shares
+            .get(validator)
+            .ok_or("missing gross award")?;
+        let total = allocation
+            .service_blocks
+            .get(validator)
+            .ok_or("missing validator service")?;
+        let prefix = crate::validation_fee_rewards::cumulative_reward(*gross, service_end, *total)?;
+        allocation
+            .gross_shares
+            .range((Excluded(validator), Unbounded))
+            .try_fold(prefix, |sum, (_, amount)| sum.checked_add(*amount))
+            .ok_or_else(|| "outstanding reward allocation overflow".into())
+    }
+
+    fn advance(
+        &mut self,
+        records: &'a [FeeEvidenceRecordV1],
+        next_allocation: u64,
+    ) -> Result<Option<&'a ValidationFeeRewardEntitlement>, String> {
+        let mut funding = None;
+        let mut entitlement = None;
+        for record in records {
+            match &record.payload {
+                FeeEvidencePayloadV1::RewardAllocation(a) if funding.replace(a).is_some() => {
+                    return Err("multiple funded conversions in one block".into());
+                }
+                FeeEvidencePayloadV1::RewardEntitlement(e) if entitlement.replace(e).is_some() => {
+                    return Err("multiple automatic reward pages in one block".into());
+                }
+                _ => (),
+            }
+        }
+        if entitlement.is_none() && matches!(self, Self::Next { .. }) {
+            return Err("missing automatic reward page for an unfinished allocation".into());
+        }
+        if let Some(e) = entitlement {
+            let before_conversion = funding.map_or(next_allocation, |a| a.sequence);
+            // A trusted checkpoint may begin midway through a conversion. Its
+            // first visible receipt establishes the remaining predecessor chain.
+            let contiguous = match self {
+                Self::Unobserved => true,
+                Self::Next {
+                    validator,
+                    page,
+                    service_end,
+                    ..
+                } => {
+                    *validator == &e.validator
+                        && page.is_none_or(|index| index == e.page_index)
+                        && *service_end == e.service_end
+                }
+                Self::Complete => false,
+            };
+            if !contiguous
+                || e.allocation_sequence.checked_add(1) != Some(before_conversion)
+                || e.service_start < e.page_index
+                || (e.page_index == 0 && e.service_start != 0)
+            {
+                return Err(
+                    "automatic reward entitlement has a replay or exposure page gap".into(),
+                );
+            }
+            let source = records
+                .iter()
+                .find_map(|r| match &r.payload {
+                    FeeEvidencePayloadV1::RewardAllocationSource(a)
+                        if a.sequence == e.allocation_sequence =>
+                    {
+                        Some(a)
+                    }
+                    _ => None,
+                })
+                .ok_or("automatic reward entitlement has no funded allocation source")?;
+            *self = if let Some(previous) = e.page_index.checked_sub(1) {
+                Self::Next {
+                    allocation: source,
+                    validator: &e.validator,
+                    page: Some(previous),
+                    service_end: e.service_start,
+                }
+            } else {
+                use std::ops::Bound::{Excluded, Unbounded};
+                match source
+                    .service_blocks
+                    .range((Excluded(&e.validator), Unbounded))
+                    .next()
+                {
+                    Some((validator, &service_end)) => Self::Next {
+                        allocation: source,
+                        validator,
+                        page: None,
+                        service_end,
+                    },
+                    None => Self::Complete,
+                }
+            };
+        }
+        if let Some(a) = funding {
+            if matches!(self, Self::Next { .. })
+                || a.sequence.checked_add(1) != Some(next_allocation)
+            {
+                return Err("conversion overlaps an unfinished automatic allocation".into());
+            }
+            let (validator, &service_end) = a
+                .service_blocks
+                .first_key_value()
+                .ok_or("funded conversion lacks validator service")?;
+            *self = Self::Next {
+                allocation: a,
+                validator,
+                page: None,
+                service_end,
+            };
+        }
+        Ok(entitlement)
+    }
+}
+
+#[derive(Default)]
+struct BeneficiaryCredit {
+    known: u128,
+    drained: bool,
+}
+
+#[derive(Default)]
+struct WindowCredits<'a>(
+    std::collections::BTreeMap<&'a crate::account::AccountId, BeneficiaryCredit>,
+);
+
+impl<'a> WindowCredits<'a> {
+    fn accrue(&mut self, page: &'a ValidationFeeRewardEntitlement) -> Result<u128, String> {
+        let mut total = 0u128;
+        for (historical, &amount) in &page.shares {
+            let beneficiary = page
+                .beneficiaries
+                .get(historical)
+                .ok_or("automatic reward entitlement lacks a beneficiary")?;
+            let credit = self.0.entry(beneficiary).or_default();
+            credit.known = credit
+                .known
+                .checked_add(amount)
+                .ok_or("automatic entitlement balance overflow")?;
+            total = total
+                .checked_add(amount)
+                .ok_or("automatic entitlement page overflow")?;
+        }
+        Ok(total)
+    }
+
+    // Return only the amount that must come from before this window. A claim
+    // drains all credit for the original beneficiary, including after recovery.
+    fn drain(&mut self, claim: &'a ValidationFeeRewardClaim) -> Result<u128, String> {
+        let credit = self.0.entry(&claim.beneficiary_id).or_default();
+        let excess = claim
+            .xor_minor
+            .checked_sub(credit.known)
+            .ok_or("claim leaves unpaid credit for its beneficiary")?;
+        if credit.drained && excess != 0 {
+            return Err("claim exceeds automatic entitlement after an earlier full claim".into());
+        }
+        credit.known = 0;
+        credit.drained = true;
+        Ok(excess)
+    }
+}
+
 fn verify_conservation_records<'records, Records>(blocks: Records) -> Result<(), String>
 where
     Records: IntoIterator<Item = &'records [FeeEvidenceRecordV1]>,
@@ -1094,14 +1292,28 @@ where
             .unwrap_or_default()
     };
     let mut blocks = blocks.into_iter();
-    let mut expected = state_of(blocks.next().ok_or("missing opening custody")?);
+    let opening = blocks.next().ok_or("missing opening custody")?;
+    let mut expected = state_of(opening);
+    let mut cursor = ExposureCursor::Unobserved;
     let opening_allocation_sequence = expected.next_allocation;
-    // An arbitrary trusted opening checkpoint authenticates aggregate prior
-    // claims and unfinished allocation work. Newly created entitlements below
-    // have exact beneficiaries; only the opening amount can remain unattributed.
-    let mut opening_unattributed = expected.reserved_xor;
-    let mut claimable = BTreeMap::<crate::account::AccountId, u128>::new();
-    let mut exposure_cursors = BTreeMap::<(u64, crate::account::AccountId), (u64, u64)>::new();
+    // The checkpoint is post-block. Reserve any visible unpaid opening page
+    // for its true beneficiaries, without debiting opening claims a second time.
+    let mut credits = WindowCredits::default();
+    if let Some(page) = cursor.advance(opening, opening_allocation_sequence)? {
+        credits.accrue(page)?;
+    }
+    for record in opening {
+        if let FeeEvidencePayloadV1::RewardClaim(claim) = &record.payload {
+            credits.drain(claim)?;
+        }
+    }
+    let mut opening_unattributed = credits
+        .0
+        .values()
+        .try_fold(expected.reserved_xor, |sum, credit| {
+            sum.checked_sub(credit.known)
+        })
+        .ok_or("opening entitlement exceeds trusted opening reward reserve")?;
     for records in blocks {
         // Records are grouped by type below, while native claims precede the
         // scheduled conversion. A valid claim-and-refill block can therefore
@@ -1113,7 +1325,6 @@ where
             _ => None,
         });
         let mut allocations = BTreeMap::new();
-        let mut entitlements = BTreeMap::new();
         let mut claims = BTreeMap::new();
         if let Some(custody) = custody {
             verify_entitlement_sources(records, &custody.binding)?;
@@ -1151,16 +1362,6 @@ where
                 FeeEvidencePayloadV1::RewardAllocation(a) => {
                     if allocations.insert(a.sequence, a).is_some() {
                         return Err("duplicate allocation sequence".into());
-                    }
-                }
-                FeeEvidencePayloadV1::RewardEntitlement(entitlement) => {
-                    let key = (
-                        entitlement.allocation_sequence,
-                        entitlement.validator.clone(),
-                        entitlement.page_index,
-                    );
-                    if entitlements.insert(key, entitlement).is_some() {
-                        return Err("duplicate automatic reward entitlement".into());
                     }
                 }
                 FeeEvidencePayloadV1::RewardClaim(c) if claims.insert(c.sequence, c).is_some() => {
@@ -1202,48 +1403,13 @@ where
             reserved_xor = reserved_xor
                 .checked_add(&iroha_primitives::bigint::BigInt::from(a.xor_minor))
                 .map_err(|error| format!("XOR allocation audit overflow: {error}"))?;
-            for validator in a.service_blocks.keys() {
-                exposure_cursors.insert((sequence, validator.clone()), (0, 0));
-            }
         }
-        for ((sequence, validator, page_index), entitlement) in entitlements {
-            if sequence >= expected.next_allocation {
-                return Err("automatic entitlement precedes funded allocation".into());
-            }
-            let cursor = exposure_cursors
-                .entry((sequence, validator))
-                .or_insert_with(|| {
-                    // The trusted checkpoint may lie halfway through an older
-                    // allocation. Preserve its first observed native continuation.
-                    (page_index, entitlement.service_start)
-                });
-            if *cursor != (page_index, entitlement.service_start)
-                || (page_index == 0 && entitlement.service_start != 0)
-            {
-                return Err(
-                    "automatic reward entitlement has a replay or exposure page gap".into(),
-                );
-            }
-            *cursor = (
-                page_index
-                    .checked_add(1)
-                    .ok_or("exposure page index overflow")?,
-                entitlement.service_end,
-            );
-            for (historical, amount) in &entitlement.shares {
-                let beneficiary = entitlement
-                    .beneficiaries
-                    .get(historical)
-                    .ok_or("automatic reward entitlement lacks a beneficiary")?;
-                if sequence < opening_allocation_sequence {
-                    opening_unattributed = opening_unattributed
-                        .checked_sub(*amount)
-                        .ok_or("old entitlement exceeds trusted opening reward reserve")?;
-                }
-                let credit = claimable.entry(beneficiary.clone()).or_default();
-                *credit = credit
-                    .checked_add(*amount)
-                    .ok_or("automatic entitlement balance overflow")?;
+        if let Some(entitlement) = cursor.advance(records, expected.next_allocation)? {
+            let accrued = credits.accrue(entitlement)?;
+            if entitlement.allocation_sequence < opening_allocation_sequence {
+                opening_unattributed = opening_unattributed
+                    .checked_sub(accrued)
+                    .ok_or("old entitlement exceeds trusted opening reward reserve")?;
             }
         }
         for (sequence, c) in claims {
@@ -1257,15 +1423,7 @@ where
             {
                 return Err("claim violates governed lifecycle or retained-dust threshold".into());
             }
-            let credit = claimable.entry(c.beneficiary_id.clone()).or_default();
-            let from_known = (*credit).min(c.xor_minor);
-            *credit = credit
-                .checked_sub(from_known)
-                .ok_or("claim balance underflow")?;
-            let from_opening = c
-                .xor_minor
-                .checked_sub(from_known)
-                .ok_or("claim amount underflow")?;
+            let from_opening = credits.drain(c)?;
             opening_unattributed = opening_unattributed
                 .checked_sub(from_opening)
                 .ok_or("claim exceeds automatic entitlement and trusted opening reward balance")?;
@@ -1294,6 +1452,14 @@ where
                 "native fee complete-window conservation differs from closing custody".into(),
             );
         }
+    }
+    // Until a new conversion occurs the opening reserve must still back
+    // every unfinished page of the old allocation. New funding cannot
+    // overlap a pending cursor, so it never enters the unattributed pool.
+    if expected.next_allocation == opening_allocation_sequence
+        && cursor.uncredited()? > opening_unattributed
+    {
+        return Err("uncredited reward pages exceed the remaining opening reserve".into());
     }
     Ok(())
 }
@@ -1594,6 +1760,14 @@ mod tests {
         opening.last_conversion_ms = Some(at);
         opening.conversion_day = (at + 39_600_000) / 86_400_000;
         opening.converted_today_sbd = 50;
+        let FeeEvidencePayloadV1::RewardAllocation(value) = &allocation.payload else {
+            unreachable!()
+        };
+        let source = FeeEvidenceRecordV1 {
+            key: allocation.key.clone(),
+            recorded_at_height: 4,
+            payload: FeeEvidencePayloadV1::RewardAllocationSource(value.clone()),
+        };
         let exposure = FeeEvidenceRecordV1 {
             key: crate::validation_fee_rewards::validation_fee_exposure_page_key(
                 &binding(),
@@ -1602,7 +1776,7 @@ mod tests {
                 0,
             )
             .unwrap(),
-            recorded_at_height: 3,
+            recorded_at_height: 4,
             payload: FeeEvidencePayloadV1::RewardExposure(ValidationFeeExposurePage {
                 earning_period_start_ms: period,
                 validator: account(1),
@@ -1625,25 +1799,19 @@ mod tests {
                 0,
             )
             .unwrap(),
-            recorded_at_height: 3,
+            recorded_at_height: 4,
             payload: FeeEvidencePayloadV1::RewardEntitlement(ValidationFeeRewardEntitlement {
                 allocation_sequence: 0,
                 validator: account(1),
                 page_index: 0,
                 service_start: 0,
                 service_end: 1,
-                recorded_at_height: 3,
+                recorded_at_height: 4,
                 shares: BTreeMap::from([(account(1), 100)]),
                 beneficiaries: BTreeMap::from([(account(1), account(1))]),
             }),
         };
-        let converted = vec![
-            attempt(3, at),
-            allocation,
-            custody_record(3, opening),
-            exposure,
-            entitlement,
-        ];
+        let converted = vec![attempt(3, at), allocation, custody_record(3, opening)];
         opening.reserved_xor = 1;
         opening.next_claim = 1;
         let claim = FeeEvidenceRecordV1 {
@@ -1668,7 +1836,13 @@ mod tests {
             opening_records,
             failed,
             converted,
-            vec![claim, custody_record(4, opening)],
+            vec![
+                claim,
+                custody_record(4, opening),
+                source,
+                exposure,
+                entitlement,
+            ],
         ]
     }
     #[test]
@@ -1710,9 +1884,9 @@ mod tests {
 
     #[test]
     fn automatic_entitlement_requires_funded_allocation_and_exact_exposure_sources() {
-        let records = conservation_vectors().remove(2);
+        let records = conservation_vectors().remove(3);
         verify_entitlement_sources(&records, &binding()).unwrap();
-        for missing in [1, 3] {
+        for missing in [2, 3] {
             let mut invalid = records.clone();
             invalid.remove(missing);
             assert!(verify_entitlement_sources(&invalid, &binding()).is_err());
@@ -1731,7 +1905,7 @@ mod tests {
             BTreeMap::from([(account(2), iroha_primitives::numeric::Quantity::one())]);
         assert!(verify_entitlement_sources(&invalid, &binding()).is_err());
         let mut vectors = conservation_vectors();
-        vectors[2].remove(4);
+        vectors[3].remove(4);
         assert!(
             verify_conservation_records(vectors.iter().map(Vec::as_slice)).is_err(),
             "gross funding alone must not authorize a beneficiary claim"
@@ -1740,22 +1914,8 @@ mod tests {
 
     #[test]
     fn delayed_allocation_sources_do_not_reserve_twice_or_replay_conversion() {
-        let mut vectors = conservation_vectors();
-        let mut entitlement = vectors[2].remove(4);
-        let mut exposure = vectors[2].remove(3);
-        let mut source = vectors[2][1].clone();
-        let FeeEvidencePayloadV1::RewardAllocation(value) = source.payload else {
-            unreachable!()
-        };
-        source.payload = FeeEvidencePayloadV1::RewardAllocationSource(value);
-        source.recorded_at_height = 4;
-        exposure.recorded_at_height = 4;
-        entitlement.recorded_at_height = 4;
-        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut entitlement.payload else {
-            unreachable!()
-        };
-        value.recorded_at_height = 4;
-        vectors[3].extend([source.clone(), exposure, entitlement]);
+        let vectors = conservation_vectors();
+        let mut source = vectors[3][2].clone();
         verify_conservation_records(vectors.iter().map(Vec::as_slice)).unwrap();
         let mut retained = BTreeMap::new();
         retain_immutable_payload(&source, &mut retained).unwrap();
@@ -1776,74 +1936,199 @@ mod tests {
             unreachable!()
         };
         value.service_blocks.insert(account(1), 2);
-        let mut source = vectors[2][1].clone();
-        let FeeEvidencePayloadV1::RewardAllocation(value) = source.payload else {
-            unreachable!()
-        };
-        source.payload = FeeEvidencePayloadV1::RewardAllocationSource(value);
-        source.recorded_at_height = 4;
-        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut vectors[2][4].payload else {
+        vectors[3][2].payload = FeeEvidencePayloadV1::RewardAllocationSource(value.clone());
+        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut vectors[3][4].payload else {
             unreachable!()
         };
         value.shares.insert(account(1), 50);
-        let mut exposure = vectors[2][3].clone();
-        let FeeEvidencePayloadV1::RewardExposure(value) = &mut exposure.payload else {
+        value.recorded_at_height = 5;
+        let mut tail = vectors[3][2..].to_vec();
+        for r in &mut vectors[3] {
+            r.recorded_at_height = 5;
+            if let FeeEvidencePayloadV1::RewardClaim(c) = &mut r.payload {
+                c.claimed_at_height = 5;
+            }
+        }
+        let FeeEvidencePayloadV1::RewardExposure(value) = &mut tail[1].payload else {
             unreachable!()
         };
         value.page_index = 1;
-        exposure.key = crate::validation_fee_rewards::validation_fee_exposure_page_key(
+        tail[1].key = crate::validation_fee_rewards::validation_fee_exposure_page_key(
             &binding(),
             value.earning_period_start_ms,
             &value.validator,
             1,
         )
         .unwrap();
-        exposure.recorded_at_height = 4;
-        let mut entitlement = vectors[2][4].clone();
-        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut entitlement.payload else {
+        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut tail[2].payload else {
             unreachable!()
         };
         value.page_index = 1;
         value.service_start = 1;
         value.service_end = 2;
         value.recorded_at_height = 4;
-        entitlement.key = crate::validation_fee_rewards::validation_fee_entitlement_key(
+        tail[2].key = crate::validation_fee_rewards::validation_fee_entitlement_key(
             &binding(),
             0,
             &account(1),
             1,
         )
         .unwrap();
-        entitlement.recorded_at_height = 4;
-        vectors[3].extend([source, exposure, entitlement]);
-        verify_conservation_records(vectors.iter().map(Vec::as_slice)).unwrap();
-        verify_conservation_records(vectors[2..].iter().map(Vec::as_slice)).unwrap();
+        let mut custody = vectors[2][2].clone();
+        custody.recorded_at_height = 4;
+        tail.push(custody);
+        vectors.insert(3, tail);
+        for start in [0, 2, 3] {
+            verify_conservation_records(vectors[start..].iter().map(Vec::as_slice)).unwrap();
+        }
+        let mut paused = vectors[..3].to_vec();
+        paused.push(vec![vectors[3][3].clone()]);
+        assert!(
+            verify_conservation_records(paused.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("missing automatic reward page")
+        );
+        let mut stolen = vectors[2..4].to_vec();
+        let mut payment = vectors[4][0].clone();
+        payment.recorded_at_height = 4;
+        let FeeEvidencePayloadV1::RewardClaim(c) = &mut payment.payload else {
+            unreachable!()
+        };
+        c.claimed_at_height = 4;
+        c.beneficiary_id = account(2);
+        c.account_id = account(2);
+        c.xor_minor = 50;
+        let FeeEvidencePayloadV1::RewardCustody(state) = &mut stolen[1][3].payload else {
+            unreachable!()
+        };
+        state.state.reserved_xor -= 50;
+        state.state.next_claim = 1;
+        stolen[1].push(payment);
+        assert!(
+            verify_conservation_records(stolen.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("uncredited reward pages")
+        );
         let mut duplicate = vectors.clone();
-        duplicate[3].push(vectors[3][4].clone());
+        duplicate[3].push(vectors[3][2].clone());
         assert!(verify_conservation_records(duplicate.iter().map(Vec::as_slice)).is_err());
-        let FeeEvidencePayloadV1::RewardExposure(value) = &mut vectors[3][3].payload else {
+        let mut missing_tail = vectors.clone();
+        missing_tail.remove(3);
+        assert!(
+            verify_conservation_records(missing_tail.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("exposure page gap")
+        );
+        let mut replay = vectors.clone();
+        replay.insert(4, vectors[3].clone());
+        for start in [0, 3] {
+            assert!(
+                verify_conservation_records(replay[start..].iter().map(Vec::as_slice))
+                    .unwrap_err()
+                    .contains("exposure page gap")
+            );
+        }
+        let mut early = vectors[2].clone();
+        for mut row in vectors[3][1..=2].iter().cloned() {
+            row.recorded_at_height = 3;
+            if let FeeEvidencePayloadV1::RewardEntitlement(e) = &mut row.payload {
+                e.recorded_at_height = 3;
+            }
+            early.push(row);
+        }
+        assert!(verify_entitlement_sources(&early, &binding()).is_err());
+    }
+
+    #[test]
+    fn exposure_cursor_finishes_validators_in_order_before_refunding() {
+        let vectors = conservation_vectors();
+        let mut funding = vectors[2][1].clone();
+        let FeeEvidencePayloadV1::RewardAllocation(a) = &mut funding.payload else {
             unreachable!()
         };
-        value.page_index = 2;
-        vectors[3][3].key = crate::validation_fee_rewards::validation_fee_exposure_page_key(
-            &binding(),
-            value.earning_period_start_ms,
-            &value.validator,
-            2,
-        )
-        .unwrap();
-        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut vectors[3][4].payload else {
+        let mut validators = [account(1), account(2)];
+        validators.sort();
+        let [first, second] = validators;
+        a.service_blocks = BTreeMap::from([(first.clone(), 1), (second.clone(), 3)]);
+        a.gross_shares = BTreeMap::from([(first.clone(), 25), (second.clone(), 75)]);
+        let mut source = vectors[3][2].clone();
+        source.payload = FeeEvidencePayloadV1::RewardAllocationSource(a.clone());
+        let page = |validator, service_end| {
+            let mut receipt = vectors[3][4].clone();
+            let FeeEvidencePayloadV1::RewardEntitlement(e) = &mut receipt.payload else {
+                unreachable!()
+            };
+            e.validator = validator;
+            e.service_end = service_end;
+            [source.clone(), receipt]
+        };
+        let first_page = page(first, 1);
+        let last_page = page(second, 3);
+        let mut cursor = ExposureCursor::Unobserved;
+        cursor.advance(std::slice::from_ref(&funding), 1).unwrap();
+        assert_eq!(cursor.uncredited().unwrap(), 100);
+        assert!(cursor.advance(&last_page, 1).is_err());
+        cursor.advance(&first_page, 1).unwrap();
+        assert_eq!(cursor.uncredited().unwrap(), 75);
+        assert!(cursor.advance(&first_page, 1).is_err());
+        cursor.advance(&last_page, 1).unwrap();
+        assert_eq!(cursor.uncredited().unwrap(), 0);
+        assert!(cursor.advance(&last_page, 1).is_err());
+    }
+
+    #[test]
+    fn claims_drain_known_credits_and_cannot_reuse_opening_dust_after_recovery() {
+        let vectors = conservation_vectors();
+        let mut partial = vectors.clone();
+        let FeeEvidencePayloadV1::RewardClaim(claim) = &mut partial[3][0].payload else {
             unreachable!()
         };
-        value.page_index = 2;
-        vectors[3][4].key = crate::validation_fee_rewards::validation_fee_entitlement_key(
-            &binding(),
-            0,
-            &account(1),
-            2,
-        )
-        .unwrap();
-        assert!(verify_conservation_records(vectors.iter().map(Vec::as_slice)).is_err());
+        claim.xor_minor = 99;
+        let FeeEvidencePayloadV1::RewardCustody(custody) = &mut partial[3][1].payload else {
+            unreachable!()
+        };
+        custody.state.reserved_xor = 2;
+        assert!(
+            verify_conservation_records(partial.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("unpaid credit")
+        );
+
+        let mut repeat = vectors;
+        let mut next = repeat[3][..2].to_vec();
+        for record in &mut next {
+            record.recorded_at_height = 5;
+        }
+        let FeeEvidencePayloadV1::RewardClaim(claim) = &mut next[0].payload else {
+            unreachable!()
+        };
+        claim.claimed_at_height = 5;
+        claim.sequence = 1;
+        claim.xor_minor = 1;
+        claim.account_id = account(2);
+        claim.beneficiary_revision = 1;
+        next[0].key =
+            crate::validation_fee_rewards::validation_fee_reward_state_key(&binding(), "Claim/1")
+                .unwrap();
+        let FeeEvidencePayloadV1::RewardCustody(custody) = &mut next[1].payload else {
+            unreachable!()
+        };
+        custody.state.reserved_xor = 0;
+        custody.state.next_claim = 2;
+        repeat.push(next);
+        for start in [0, 3] {
+            assert!(
+                verify_conservation_records(repeat[start..].iter().map(Vec::as_slice))
+                    .unwrap_err()
+                    .contains("earlier full claim")
+            );
+        }
+        let FeeEvidencePayloadV1::RewardClaim(claim) = &mut repeat[4][0].payload else {
+            unreachable!()
+        };
+        claim.beneficiary_id = account(2);
+        claim.beneficiary_revision = 0;
+        verify_conservation_records(repeat.iter().map(Vec::as_slice)).unwrap();
     }
 
     #[test]
@@ -1896,7 +2181,7 @@ mod tests {
             revision(1, middle.clone(), Some(original.clone()), 3),
             revision(2, latest, Some(middle.clone()), 4),
             claim,
-            conservation_vectors()[2][4].clone(),
+            conservation_vectors()[3][4].clone(),
         ];
         assert!(records.iter().all(FeeEvidenceRecordV1::is_valid));
         verify_beneficiary_sources(&records, &binding).unwrap();

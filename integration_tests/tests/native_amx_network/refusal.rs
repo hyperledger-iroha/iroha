@@ -148,7 +148,7 @@ fn revoked_before_signing_preserves_unsigned_prepare_until_exact_owner_regrant()
 fn run_revocation(exchange: &Exchange) -> Result<()> {
     let global = &exchange.roots[0];
     let bank = &exchange.roots[2];
-    let (transaction, approvals) = exchange.begin(420, 0xA5, false)?;
+    let (transaction, approvals) = exchange.begin(VOTED_DECISION_EXPIRY_SECS, 0xA5, false)?;
     let tx = transaction.id()?;
     let mut changed = transaction.clone();
     changed.expires_at_ms -= 1;
@@ -293,7 +293,7 @@ fn run_refusal(exchange: &Exchange) -> Result<()> {
     let [global, first, second] = exchange.roots.as_slice() else {
         return Err(eyre!("expected Global and two independent bank roots"));
     };
-    let (mut transaction, mut approvals) = exchange.intent(420, 0xA4)?;
+    let (mut transaction, mut approvals) = exchange.intent(VOTED_DECISION_EXPIRY_SECS, 0xA4)?;
     // Exact consent is present at both banks. Only B's principal is insufficient.
     let mut leg: AmxTransferLegV1 = norito::decode_canonical(&transaction.legs[1].payload)?;
     leg.amount = (PRINCIPAL + 1).into();

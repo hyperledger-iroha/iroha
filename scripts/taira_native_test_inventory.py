@@ -548,6 +548,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'pending_parliament_slots_create_no_native_control_demand_and_never_block_unrelated_work',
         'npos_boundary_pulse_stays_mandatory_with_or_without_pending_parliament_slots',
         'sccp_panel_draw_reads_the_original_pulse_at_its_actual_carrying_height',
+        'sccp_native_g0_seats_the_parent_electorate_only_at_term_without_due_work',
     )),
     ('native frozen epoch schedule', 'sumeragi/schedule.rs', 'sumeragi/schedule/tests.rs', 'tests', 'sumeragi::schedule::tests', (
         'chain_params_record_round_trips_the_core_and_on_chain_forms',
@@ -733,11 +734,13 @@ NATIVE_CORE_TEST_OWNERS = (
         'an_anchor_the_node_has_not_applied_is_never_a_verdict',
     )),
     ('native lane original execution and first Prepare custody', 'sumeragi/lanes/executor.rs', 'sumeragi/lanes/executor/native_decode_tests.rs', 'native_decode_tests', 'sumeragi::lanes::executor::native_decode_tests', (
+        'live_and_recovered_lane_admission_agree_at_committed_closing_anchor',
         'signed_four_validator_lane_execution_refusal_never_caches_invalid_or_publishes',
         'anchor_read_refusal_retains_original_lane_body_until_capacity_returns',
         'signed_four_validator_lane_recovery_keeps_available_phase_and_exact_original_owners',
         'signed_lane_clock_retains_original_admission_until_exact_boundary_and_certified_replay',
         'signed_lane_clock_wait_cannot_reuse_a_foreign_anchor_identity',
+        'cached_lane_verdict_requires_its_original_anchor_before_execution_or_preparation',
         'native_lane_first_prepare_rechecks_pinned_clock_after_execution',
         'native_lane_first_prepare_admission_binds_original_source_and_retains_its_charge',
         'native_lane_first_prepare_owner_refusal_preserves_original_decoded_admission',

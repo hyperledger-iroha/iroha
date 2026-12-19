@@ -161,7 +161,11 @@ end RegisterCitizen
 
 namespace UnregisterCitizen
 isi "iroha.instruction.v1::governance::UnregisterCitizen" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UnregisterCitizen", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_citizenship_bond_releasable(", "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_verified_governance_numeric_movement("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UnregisterCitizen",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_citizenship_bond_releasable(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_verified_governance_numeric_movement("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

@@ -306,6 +306,20 @@ impl PendingOrderIndex {
                 &mut self.scan_from,
                 max - ballot_limit.min(self.ballots.len()),
             );
+            // SPEC: §13.4 HC1003 — offset pages must not wake each other forever.
+            // Park a finished partition just past its tail until the other
+            // finishes. Its next page still visits the oldest rows and any
+            // later admissions. Both cursors reset when the sweep ends.
+            if ballot_more != ordinary_more && !cfg!(all(test, sumeragi_core_mutation = "HC1003")) {
+                let (finished, cursor) = if ballot_more {
+                    (&self.ordinary, &mut self.scan_from)
+                } else {
+                    (&self.ballots, &mut self.ballot_from)
+                };
+                // At the last representable admission, revisiting that one
+                // handle is safe and cannot restart the completed sweep.
+                *cursor = finished.last().map(|id| id.saturating_add(1));
+            }
             return (window, ballot_more || ordinary_more, false);
         }
         let start = self
@@ -496,6 +510,60 @@ mod tests {
         index.remove(9).unwrap();
         assert!(index.ballots.is_empty());
         assert_eq!(hashes(&index.next_window(4, 2).0), [2, 3, 4]);
+    }
+
+    #[test]
+    fn mixed_sweep_at_the_final_admission_does_not_restart_a_finished_page() {
+        let mut index = PendingOrderIndex::default();
+        for id in 1_u8..=7 {
+            let mut row = entry(id, None);
+            if id >= 5 {
+                row.partition = ResidentPartition::Ballot;
+            }
+            let incarnation = if id == 7 { u64::MAX } else { u64::from(id) };
+            assert!(index.insert(incarnation, row));
+        }
+        assert!(index.next_window(4, 2).1);
+        assert!(index.next_window(4, 2).1);
+        let (last, more, _) = index.next_window(4, 2);
+        assert_eq!(hashes(&last), [5, u64::MAX, 1, 4]);
+        assert!(!more);
+    }
+
+    #[test]
+    fn mixed_retries_stop_after_both_partitions_finish_a_sweep() {
+        for late in [ResidentPartition::Ballot, ResidentPartition::Ordinary] {
+            let mut index = PendingOrderIndex::default();
+            for id in 1_u8..=5 {
+                let mut row = entry(id, None);
+                if id <= 2 || (id == 3 && late == ResidentPartition::Ordinary) {
+                    row.partition = ResidentPartition::Ballot;
+                }
+                assert!(index.insert(u64::from(id), row));
+            }
+            // One partition has a single page, the other has two. A late
+            // admission makes both need two pages, offset by one retry.
+            let (first, more, _) = index.next_window(4, 2);
+            assert!(more);
+            assert_eq!(first.len(), 4);
+            let mut row = entry(6, None);
+            row.partition = late;
+            assert!(index.insert(6, row));
+            let (last, more, _) = index.next_window(4, 2);
+            assert!(
+                !more,
+                "offset partition cursors must not rearm each other forever"
+            );
+            let expected = match late {
+                ResidentPartition::Ballot => [1, 6, 3, 5],
+                ResidentPartition::Ordinary => [1, 3, 4, 6],
+            };
+            assert_eq!(hashes(&last), expected);
+            let (again, more, _) = index.next_window(4, 2);
+            assert_eq!(hashes(&again), hashes(&first));
+            assert!(more);
+            assert!(!index.next_window(4, 2).1);
+        }
     }
 
     #[test]

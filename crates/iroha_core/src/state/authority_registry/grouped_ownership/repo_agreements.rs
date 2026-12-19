@@ -79,9 +79,9 @@ impl<'world> CheckedRepoAgreements<'world> {
     }
 }
 
-/// Fifteen-byte Name and three Single Ed25519 participant groups on both images, no undo.
+/// Fifteen-byte Name and three Single Ed25519 (50-byte ID) participant groups on both images, no undo.
 /// This local scheduling reference is neither a validity limit nor a worst-case bound.
-pub(in crate::state) const REPO_AGREEMENT_WORK_PER_ROW: u64 = 1204;
+pub(in crate::state) const REPO_AGREEMENT_WORK_PER_ROW: u64 = 1588;
 
 struct RepoWork(u64);
 impl RepoWork {

@@ -21,8 +21,8 @@ preimages and a found borrow until traversal finishes. Complete key equality is
 paid before Eq; no native get/contains/Ord, key parse, filtered predecessor
 iterator, copied row or allocating scratch occurs in bounded validation.
 
-Account controller geometry uses the existing domain/account helper, whose body,
-charging order and tests are unchanged. Address comparisons admit both original
+Account IDs use the shared domain/account helper, which charges every account ID
+its fixed 50-byte commitment. Address comparisons admit both original
 spellings. Stored subject geometry and derived expected bytes are admitted before
 the original single-Ed25519 check. Every hash-to-point attempt admits its exact
 hash bytes and strict curve check first. Lifecycle validation admits the fixed

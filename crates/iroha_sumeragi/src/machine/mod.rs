@@ -323,6 +323,8 @@ impl Via {
     fn trusted(self) -> bool {
         matches!(self, Self::Formed | Self::Sync)
             || (cfg!(sumeragi_mutation = "MS21") && matches!(self, Self::Status | Self::ParentQc))
+            // MS21b: a `Qc` message, the route a non-voting set-B member commits by.
+            || (cfg!(sumeragi_mutation = "MS21b") && self == Self::Qc)
     }
 
     /// Entering the next height from this `CommitQC` is a late entry (§6.8 step 5).

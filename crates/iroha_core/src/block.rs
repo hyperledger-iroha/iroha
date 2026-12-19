@@ -11430,6 +11430,12 @@ pub(crate) mod tests {
             )
             .expect("completed fixture gas quote");
             assert!(expected_gas > 0, "the fixture must consume gas");
+            // The authority has no controller record yet, so its first transaction also reserves write 3,
+            // which counts toward the block (`specs/account_id_commitment.md` section 7.1, open
+            // item 21).
+            let record_gas = crate::gas::account_controller_record_gas(
+                &iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
+            );
             let accepted = [0_u64, 1_u64, 2_u64]
                 .into_iter()
                 .map(|creation_time_ms| {
@@ -11462,7 +11468,7 @@ pub(crate) mod tests {
             let (mut state_block, state_block_recorder) =
                 crate::block::ValidBlock::start_component_execution(&block.clone().into(), state)
                     .expect("original writer-first component execution");
-            state_block.gas_limit_per_block = expected_gas;
+            state_block.gas_limit_per_block = expected_gas + record_gas;
 
             let valid = block
                 .validate_and_record_transactions(&mut state_block, state_block_recorder)
@@ -11502,7 +11508,8 @@ pub(crate) mod tests {
                 "every overlay after the cap must fail before execution with parallel_apply={parallel_apply}: {results:?}"
             );
             assert_eq!(
-                state_block.gas_used_in_block, expected_gas,
+                state_block.gas_used_in_block,
+                expected_gas + record_gas,
                 "the rejected overlay must fail its base-gas reservation before executing work"
             );
         }
@@ -11530,6 +11537,12 @@ pub(crate) mod tests {
         )
         .expect("completed fixture gas quote");
         assert!(expected_gas > 0, "the fixture must consume gas");
+        // The authority has no controller record yet, so its first transaction also reserves write 3,
+        // which counts toward the block (`specs/account_id_commitment.md` section 7.1, open
+        // item 21).
+        let record_gas = crate::gas::account_controller_record_gas(
+            &iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
+        );
         let transaction = TransactionBuilder::new(
             state.network_id,
             authority,
@@ -11574,7 +11587,8 @@ pub(crate) mod tests {
             .map(|(_, _, result)| result.0.clone())
             .collect::<Vec<_>>();
         assert!(matches!(results.as_slice(), [Err(_)]), "{results:?}");
-        assert_eq!(state_block.gas_used_in_block, expected_gas);
+        // The accountable rejection carries the write-3 reservation once.
+        assert_eq!(state_block.gas_used_in_block, expected_gas + record_gas);
     }
     fn add_pipeline_metadata_trigger(
         state: &State,

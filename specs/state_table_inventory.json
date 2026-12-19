@@ -19,7 +19,7 @@
     "table_catalog_readers": 247,
     "commitments": 40,
     "application_accumulators": 6,
-    "classified_domain_literals": 1397,
+    "classified_domain_literals": 1399,
     "construction_users": 58,
     "state_hash_functions": 286,
     "protocol_carriers": 12,
@@ -1181,6 +1181,7 @@
       {"literal":"iroha:beacon-sortition:v1:parliament:policy_jury|","owner":"use:seed","sources":{"crates/iroha_core/src/governance/draw.rs":1}},
       {"literal":"iroha:beacon-sortition:v1:parliament:review|","owner":"use:seed","sources":{"crates/iroha_core/src/governance/draw.rs":1}},
       {"literal":"iroha:beacon-sortition:v1:parliament:rules|","owner":"use:seed","sources":{"crates/iroha_core/src/governance/draw.rs":1}},
+      {"literal":"iroha:beacon-sortition:v1:sccp:pause-panel|","owner":"use:seed","sources":{"crates/iroha_core/src/governance/draw/checked.rs":1}},
       {"literal":"iroha:bond:vault:v1","owner":"use:seed","sources":{"crates/iroha_data_model/src/account/protocol_domains.rs":1}},
       {"literal":"iroha:conditional-escrow-evidence:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/escrow.rs":1}},
       {"literal":"iroha:confidential-policy:v1","owner":"root:confidential_feature_digest","sources":{"crates/iroha_core/src/state.rs":1}},
@@ -1679,13 +1680,14 @@
       {"literal":"sc/contract/sorafs_reserve_state_v1","owner":"use:name","sources":{"crates/iroha_data_model/src/sorafs/reserve/history.rs":1}},
       {"literal":"sc/native/asset_escrow_scope_v1/","owner":"use:name","sources":{"crates/iroha_data_model/src/escrow/scoped.rs":1}},
       {"literal":"sc/native/asset_fi_transfer_receipt_v1/","owner":"use:name","sources":{"crates/iroha_core/src/state/asset_fi.rs":1}},
+      {"literal":"sc/native/parliament_citizen_v1/","owner":"use:name","sources":{"crates/iroha_core/src/governance/pause_panel.rs":1}},
       {"literal":"sc/native/payment_return_v1/","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/settlement/payment_return.rs":1}},
       {"literal":"sccp/anchor-leaf/v1","owner":"application_accumulator:sccp_anchor_accumulator","sources":{"crates/iroha_data_model/src/sccp/generation.rs":1}},
       {"literal":"sccp/anchor-node/v1","owner":"application_accumulator:sccp_anchor_accumulator","sources":{"crates/iroha_data_model/src/sccp/generation.rs":1}},
       {"literal":"sccp/pause-endorsements/v1","owner":"use:record","sources":{"crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/certification.rs":1}},
       {"literal":"sccp/pause-incidents/v1","owner":"use:record","sources":{"crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/certification.rs":1}},
       {"literal":"sccp/pause-panel-id/v1","owner":"use:seed","sources":{"crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/draw.rs":2}},
-      {"literal":"sccp/pause-panel/v1","owner":"use:seed","sources":{"crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/draw.rs":1}},
+      {"literal":"sccp/pause-panel/v1","owner":"use:seed","sources":{"crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/draw.rs":1,"crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs":1}},
       {"literal":"schema:voting:stark:v1","owner":"use:name","sources":{"crates/iroha_core/src/smartcontracts/isi/world.rs":3}},
       {"literal":"schema:voting:v1","owner":"use:name","sources":{"crates/iroha_core/src/smartcontracts/isi/world.rs":10}},
       {"literal":"schema:voting:v2","owner":"use:name","sources":{"crates/iroha_core/src/smartcontracts/isi/world.rs":1}},
@@ -2037,7 +2039,7 @@
       {"use":"block_content","reason":"Digest of the complete canonical proof-free X.509 request statement, with its derived transaction intent still zero, bound into the original signed action's public inputs. It reads no State and proves no table membership; current trust-anchor, policy, CRL, proof and nullifier checks remain separate execution obligations","literals":[
         "iroha.privacy.zk-x509-request-public-inputs.v1"
       ]},
-      {"use":"name","reason":"Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, native payment return allowances, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root","literals":[
+      {"use":"name","reason":"Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, Parliament citizen restrictions, native payment return allowances, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root","literals":[
         "asset_fi_link_attestation_v1/",
         "asset_fi_link_v1/",
         "asset_fi_v1/",
@@ -2050,6 +2052,7 @@
         "asset_uid_usage_v1/",
         "sc/native/asset_escrow_scope_v1/",
         "sc/native/asset_fi_transfer_receipt_v1/",
+        "sc/native/parliament_citizen_v1/",
         "sc/native/payment_return_v1/"
       ]},
       {"use":"name","reason":"Exact wire identity of the native off-chain signing key instruction, including its built-in dispatch entry. It selects the instruction layout; neither the identifier nor its registration computes a digest or grants the instruction authority","literals":[
@@ -2479,6 +2482,7 @@
         "iroha:beacon-sortition:v1:parliament:policy_jury|",
         "iroha:beacon-sortition:v1:parliament:review|",
         "iroha:beacon-sortition:v1:parliament:rules|",
+        "iroha:beacon-sortition:v1:sccp:pause-panel|",
         "iroha:contract-address:v1",
         "iroha:direct-execution:v1\\0",
         "iroha:lane-relay:committee-member:v1",

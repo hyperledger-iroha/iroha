@@ -228,6 +228,12 @@ pub fn finalize_block(
     let mut stx = state_block
         .try_transaction()
         .map_err(BlockValidationError::StateStorageAdmission)?;
+    // Retain only a due flag here. Certification and enactment stay in the
+    // next block-start pass. Preserve original local admission failures.
+    let latch = super::fast_pause::latch_restored_quorums(&mut stx);
+    stx.require_storage_admission()
+        .map_err(BlockValidationError::StateStorageAdmission)?;
+    latch.map_err(|error| BlockValidationError::ExecutionContextInvalid(error.to_string()))?;
     commitment::commit_block(&mut stx, height)?;
     let budget = stx.execution_budget();
     let mut failure = None;

@@ -462,7 +462,9 @@ impl<'a> Encoder<'a> {
         };
         let used = match child.sink {
             EncoderSink::Scratch(field) => field.used,
-            _ => unreachable!(),
+            // A serializer can replace its encoder. Treat the lost scratch
+            // destination like an overflow, even if the caller ignores the error.
+            _ => usize::MAX,
         };
         self.rejected_write |= child.rejected_write || used == usize::MAX;
         let result = if self.rejected_write {

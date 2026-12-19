@@ -274,6 +274,23 @@ fn invalid_account_id_json() -> norito::json::Error {
     }
 }
 
+/// Reserve, in the active Norito decode scope, the scratch an I105 parse of `literal` retains.
+///
+/// [`AccountId::parse_encoded`] charges no decode allocation of its own. A decoder that reads a
+/// committed account literal outside this crate's JSON codec, which reserves it the same way,
+/// calls this first, so the parse is charged as a JSON decode of that literal is.
+///
+/// # Errors
+///
+/// The active scope's original refusal, or [`norito::json::Error::DecodeResourceLimit`] when the
+/// bound overflows.
+pub fn reserve_account_literal_decode(literal: &str) -> Result<(), norito::Error> {
+    let bytes = commitment::i105_decode_scratch(literal).ok_or(norito::Error::Json(
+        norito::json::Error::DecodeResourceLimit,
+    ))?;
+    norito::core::reserve_decode_allocation(bytes)
+}
+
 pub(super) fn reserve_account_literal_json_decode(
     literal: &str,
 ) -> Result<(), norito::json::Error> {
@@ -2455,6 +2472,36 @@ mod json_tests {
         assert_eq!(value.as_str(), Some(literal.as_str()));
         drop(original);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn committed_literal_reservation_charges_the_parser_scratch() {
+        let _chain = guard_chain_discriminant();
+        let literal = AccountId::new(
+            checked_keypair_from_seed(vec![0x5c; 32])
+                .public_key()
+                .clone(),
+        )
+        .canonical_i105()
+        .unwrap();
+        let limits = |bytes| {
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX)
+        };
+        let (reserved, usage) =
+            norito::core::with_decode_limits_measured(limits(usize::MAX), || {
+                reserve_account_literal_decode(&literal)
+            });
+        reserved.unwrap();
+        assert_eq!(
+            Some(usage.total_allocated_bytes()),
+            commitment::i105_decode_scratch(&literal)
+        );
+        norito::with_decode_limits_scope(limits(0), || {
+            let refusal = reserve_account_literal_decode(&literal).unwrap_err();
+            assert!(norito::core::decode_error_matches_active_limits(&refusal));
+        });
+        // Outside a decode scope nothing is charged.
+        reserve_account_literal_decode(&literal).unwrap();
     }
 
     #[test]

@@ -1,34 +1,34 @@
 {
   "blocks": [
     {
-      "block_hash": "6428032e39e6362dbafcf5aca4f0957d2e3f2140d0c25ea5111b1cc4b5ab0237",
+      "block_hash": "572e2081d33bcec4eec03309a65b7e37a3551ba0cf879bd65556fc2b9c7adf1d",
       "bytes": 19198,
       "file": "block-1.wire",
       "height": 1,
-      "sha256": "f50e56c7771ad2d6d474423bae7b8299170734a7aea44a0aec79492f91ae6d4a"
+      "sha256": "21cd5e52d1c97d5e3f5870c0f9de1c7329e71f4f6ba18e7c0b2263282665c4b1"
     },
     {
-      "block_hash": "c88aae1e880558fe73ccd091e14ac70717e2b42c6c9be7f6ae4403d662446b35",
-      "bytes": 13567,
+      "block_hash": "ea1b5351c8d21713ef1019b19d9a28ec13140ac1b54ce62479dbe5c57cb5339d",
+      "bytes": 13516,
       "file": "block-2.wire",
       "height": 2,
-      "sha256": "8d4f16f56bd6d902cafe0d58db732cf9b1758b8142585ba83f67e47e3a474705"
+      "sha256": "2842a68377b074c622c1f182ae883303cced1423a4619039a76f25824832b59e"
     },
     {
-      "block_hash": "0b03bd31b3fc32ef0c9809641de1ad3068bfc636e6ceb39cc3f9773dd5f8e7dd",
-      "bytes": 13950,
+      "block_hash": "4e618778d5f0325d3de6852413abf5ed6033671303797fb56b1b2a77d32bb13b",
+      "bytes": 13906,
       "file": "block-3.wire",
       "height": 3,
-      "sha256": "bc180b168b011741ec8c1a18281d0d33900f2c4673e7ed2905b8f117d776ce02"
+      "sha256": "31cce7a763510a903b36f7dc7e6d45b32e3d5e0208597e7f8d0198b92e9bb52e"
     }
   ],
   "chain_id": "sumeragi-node-test",
   "execution_tip": {
-    "core_hash": "0F5B767953BD72DE6490CDED7FE918EFB39BEAF01BD6D96EC5417A41485F9C4D",
-    "creation_time_ms": 1797124152984,
+    "core_hash": "5C869DC94CC7F4B8FCE748EF8A1E1D28F4EB6924BEC5E171C089BA74C564D919",
+    "creation_time_ms": 1797722558433,
     "height": 3,
-    "iroha_hash": "hash:0B03BD31B3FC32EF0C9809641DE1AD3068BFC636E6CEB39CC3F9773DD5F8E7DD#27B5",
-    "result": "087A898F207B6C319E2A6E6CE53D9265594B0A488A3D0F63378527E21C5A166C",
+    "iroha_hash": "hash:4E618778D5F0325D3DE6852413ABF5ED6033671303797FB56B1B2A77D32BB13B#760C",
+    "result": "840E63D6F7DA623DEAF16B2E83541BC4C7264DB170AC86AADE5855BA0005EFE4",
     "root_scope": {
       "kind": "global",
       "value": null
@@ -39,7 +39,7 @@
     "path": "crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests.rs",
     "test": "sumeragi::node::tests::history_cutover_tests::capture_pinned_first_release_history"
   },
-  "history_sha256": "8e9e95fdc8f2f4bc43e2b774e70046f72ddf383a7282c65da528c6783e80814a",
+  "history_sha256": "b3c5265f65befc41a575f885925f8611a0a02fbcccb7b7c21b98290b85d731c2",
   "validators": 4,
-  "world_state_root": "cb14f1ddb59e501ccff5f56e422ec3f65e0c00019982c288abdd6ad4117bab3b"
+  "world_state_root": "735c2493822b6842687de32355582280b0be3327fd8452d70e5cc7c1d30893f5"
 }

@@ -1501,41 +1501,31 @@ fn remote_spend_claim_rejects_alias_account_text() {
 #[test]
 fn canonical_remote_account_preserves_enclosing_parse_allocation_budget() {
     let literal = iroha_test_samples::ALICE_ID.canonical_i105().unwrap();
-    let unrestricted =
-        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 32);
-    let (parsed, usage) = norito::core::with_decode_limits_measured(unrestricted, || {
-        AccountId::parse_encoded(&literal)
+    let limits = |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, 32);
+    let (reserved, usage) = norito::core::with_decode_limits_measured(limits(usize::MAX), || {
+        iroha_data_model::account::reserve_account_literal_decode(&literal)
     });
-    let expected = parsed.expect("canonical account parses");
-    assert!(usage.total_allocated_bytes() > 0);
-    let exact_parse = norito::DecodeLimits::new(
-        usize::MAX,
-        usize::MAX,
-        usize::MAX,
-        usage.total_allocated_bytes(),
-        32,
-    );
-    assert!(
-        norito::core::with_decode_limits_scope(exact_parse, || AccountId::parse_encoded(&literal))
-            .is_ok()
-    );
-    let result = norito::core::with_decode_limits_scope(exact_parse, || {
+    reserved.unwrap();
+    let exact = usage.total_allocated_bytes();
+    assert!(exact > 0);
+    let (result, usage) = norito::core::with_decode_limits_measured(limits(exact), || {
         canonical_remote_account(&literal, "from")
     });
-    assert_eq!(
-        result.expect("exact inbound parse budget is sufficient"),
-        expected
-    );
-    let exhausted = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32);
-    let rejected = norito::core::with_decode_limits_scope(exhausted, || {
-        canonical_remote_account(&literal, "from")
-    });
-    assert!(
-        matches!(rejected, Err(Error::InvalidAxtBinding { details }) if details.contains("is not canonical I105"))
-    );
+    assert_eq!(result.unwrap(), *iroha_test_samples::ALICE_ID);
+    assert_eq!(usage.total_allocated_bytes(), exact);
+    for available in [0, exact - 1] {
+        norito::core::with_decode_limits_scope(limits(available), || {
+            let error = canonical_remote_account(&literal, "to").unwrap_err();
+            assert!(matches!(
+                error,
+                Error::TransferMetadataDecode { source }
+                    if norito::core::decode_error_matches_active_limits(&source)
+            ));
+        });
+    }
     assert_eq!(
         canonical_remote_account(&literal, "from").unwrap(),
-        expected
+        *iroha_test_samples::ALICE_ID
     );
 }
 

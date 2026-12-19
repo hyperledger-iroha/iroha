@@ -1627,7 +1627,7 @@ function requireAuthoritativeAppliedStatus(snapshot, expectedHash, context) {
   return Object.freeze(snapshot);
 }
 
-function awaitStatusWithGuards(value, statusOptions, startedAt) {
+function awaitStatusWithGuards(value, statusOptions, startedAt, observer) {
   const { signal, timeoutMs, snapshot, discard, preferReady } = statusOptions;
   if (!snapshot && signal === null && timeoutMs === null) return Promise.resolve(value);
   return new Promise((resolve, reject) => {
@@ -1664,6 +1664,8 @@ function awaitStatusWithGuards(value, statusOptions, startedAt) {
     // settle this guard. A late rejection must never become unhandled merely
     // because cancellation won the race.
     const receive = (result) => {
+      // Close progress in the first reaction, before even reading result getters.
+      observer?.close();
       if (settled) {
         discard?.(result);
         return;
@@ -1685,7 +1687,10 @@ function awaitStatusWithGuards(value, statusOptions, startedAt) {
       receive(value);
       return;
     }
-    Promise.resolve(value).then(receive, (error) => finish(reject, error));
+    Promise.resolve(value).then(receive, (error) => {
+      observer?.close();
+      finish(reject, error);
+    });
     if (signal !== null) {
       try {
         // An already returned acknowledgement still counts if the submitter
@@ -2890,9 +2895,12 @@ export class NexusAppClient {
       // propagation, and a local deadline should also stop its pending read.
       const signals = [statusOptions.signal, deadlineController?.signal].filter(Boolean);
       const signal = signals.length ? AbortSignal.any(signals) : null;
-      const observer = createStatusObserver(statusOptions.onStatus, () =>
-        (signal === null || !abortSignalState(signal).aborted) &&
-        (timeoutMs === null || performance.now() - startedAt < timeoutMs));
+      const observer = createStatusObserver(
+        statusOptions.onStatus,
+        () => (signal === null || !abortSignalState(signal).aborted) &&
+          (timeoutMs === null || performance.now() - startedAt < timeoutMs),
+        (payload) => classifyPipelineStatus(payload, finalized.hashHex, "transaction status callback"),
+      );
       const waiterOptions = Object.freeze({
         ...statusOptions,
         signal,
@@ -2908,6 +2916,7 @@ export class NexusAppClient {
           pendingStatus,
           { ...statusOptions, snapshot: structuredClone },
           startedAt,
+          observer,
         );
       } catch (error) {
         throwIfStatusWaitAborted(statusOptions, true, waitContext);

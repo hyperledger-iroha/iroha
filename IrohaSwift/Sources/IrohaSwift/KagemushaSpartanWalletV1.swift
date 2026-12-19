@@ -35,7 +35,7 @@ public final class KagemushaSpartanWalletV1: KagemushaWalletCleanupResourceV1, @
   /// Passing an empty proof reads the previously selected local decision.
   public func unloadSettlement(operationId: Data, signedTransaction: Data, finality: Data = Data()) throws -> KagemushaSpartanUnloadSettlementV1 {
     guard !retainedOutputsOnly, operationId.count == 32, (1...65_536).contains(signedTransaction.count),
-          finality.count <= 1_327_104 else { throw KagemushaWalletErrorV1.invalidInput }
+          finality.count <= ToriiKagemushaWalletLedgerSelectionV1.finalityMaximumBytes else { throw KagemushaWalletErrorV1.invalidInput }
     let handle = try owner.handle()
     let function = try driver.settlementFunction()
     let reply = try driver.call { out in
@@ -60,7 +60,8 @@ public final class KagemushaSpartanWalletV1: KagemushaWalletCleanupResourceV1, @
 
   /// Check finality for this exact account-signed activation, or read its durable decision with an empty proof.
   public func activationSettlement(signedTransaction: Data, finality: Data = Data()) throws -> KagemushaSpartanActivationSettlementV1 {
-    guard !retainedOutputsOnly, (1...65_536).contains(signedTransaction.count), finality.count <= 1_327_104 else {
+    guard !retainedOutputsOnly, (1...65_536).contains(signedTransaction.count),
+          finality.count <= ToriiKagemushaWalletLedgerSelectionV1.finalityMaximumBytes else {
       throw KagemushaWalletErrorV1.invalidInput
     }
     let handle = try owner.handle()
@@ -80,7 +81,9 @@ public final class KagemushaSpartanWalletV1: KagemushaWalletCleanupResourceV1, @
 
   /// Verify the incumbent committee's final certificate and retain its successor under the wallet marker.
   public func ingestEpochBoundary(expectedEpoch: UInt64, original: Data) throws -> KagemushaWalletEpochProgressV1 {
-    guard (1...262_144).contains(original.count) else { throw KagemushaWalletErrorV1.invalidInput }
+    guard (1...ToriiKagemushaWalletLedgerSelectionV1.epochMaximumBytes).contains(original.count) else {
+      throw KagemushaWalletErrorV1.invalidInput
+    }
     return try exchangeEpoch(expectedEpoch, original)
   }
 

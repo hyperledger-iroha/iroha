@@ -967,7 +967,10 @@ fn write_pinned_history(
 #[ignore = "explicit capture of the pinned first-release history, not a qualification gate"]
 fn capture_pinned_first_release_history() {
     let _scenario = real_node_scenario_guard();
-    let chain = chain(4, 200);
+    // Execution outputs do not enter the genesis header hash. Give the ABI V1
+    // host and certificate cutover a distinct signed payload retry interval
+    // so its test history also has a fresh NetworkId.
+    let chain = chain(4, 250);
     let disks = stored_disks(&chain);
     let validators = start_all(&chain, &disks, true);
     // Read the policies actually installed by the original signed genesis.

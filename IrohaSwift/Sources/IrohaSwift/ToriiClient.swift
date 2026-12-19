@@ -23682,7 +23682,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         try await requireCurrentOwner()
         let request = try makeKagemushaWalletLoadEpochRequestV1(
             selection: selection, boundaryHeight: boundaryHeight, canonicalAuth: canonicalAuth)
-        return try await readKagemushaLedgerOriginal(request, maximum: 256 * 1024,
+        return try await readKagemushaLedgerOriginal(request,
+            maximum: ToriiKagemushaWalletLedgerSelectionV1.epochMaximumBytes,
             requireCurrentOwner: requireCurrentOwner)
     }
 
@@ -24150,8 +24151,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             requireDirectTransactionResponse: true
         )
         if response.statusCode == 404 {
-            try ensureResponseMediaType(response, equals: "application/json")
-            try validatePipelineStatusAbsence(data, expectedHash: normalizedHash)
+            try validatePipelineStatusAbsence(data, response: response, expectedHash: normalizedHash)
             return nil
         }
         try ensureStatus(response, equals: 200, responseBody: data)
@@ -24165,10 +24165,17 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         return status
     }
 
-    private func validatePipelineStatusAbsence(_ data: Data, expectedHash: String) throws {
+    private func validatePipelineStatusAbsence(
+        _ data: Data, response: HTTPURLResponse, expectedHash: String
+    ) throws {
         // A route failure must never be treated as permission to replay a persisted request.
-        try rejectDuplicateJSONKeys(data, context: "pipeline transaction status absence")
         let code = "pipeline_transaction_status_not_found"
+        // Check the raw field so empty and comma-folded values cannot count as absent.
+        if let reject = response.value(forHTTPHeaderField: "x-iroha-reject-code"), reject != code {
+            throw ToriiClientError.invalidPayload("pipeline status HTTP 404 has a conflicting x-iroha-reject-code.")
+        }
+        try ensureResponseMediaType(response, equals: "application/json")
+        try rejectDuplicateJSONKeys(data, context: "pipeline transaction status absence")
         guard let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               envelope.count == 3, envelope["code"] as? String == code, envelope["message"] is String,
               let details = envelope["details"] as? [String: Any], details.count == 1,

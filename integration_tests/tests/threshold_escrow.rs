@@ -380,6 +380,12 @@ fn signed_contract_state_request(
             iroha::client::canonical_request_account_header_value(context.account())?,
         )
         .header(
+            "x-iroha-public-key",
+            iroha::client::canonical_request_public_key_header_value(
+                context.key_pair().public_key(),
+            )?,
+        )
+        .header(
             "x-iroha-signature",
             iroha::client::canonical_request_signature_header_value(&signature)?,
         )

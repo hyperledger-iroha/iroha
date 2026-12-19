@@ -164,6 +164,33 @@ fn exhausted_validation_fee_attempt_for_rekey_test(
 }
 
 #[test]
+fn account_rekey_rejects_anonymous_juror_while_the_ballot_is_open() {
+    use crate::governance::parliament_anonymous::ballot_input::tests::CastingFixtureV1;
+
+    let fixture = CastingFixtureV1::open();
+    let state = fixture.state();
+    let mut block = state.block(fixture.next_header(fixture.closing_ms() - 1));
+    let tx = block.transaction();
+    let (_, attempt) = tx
+        .world
+        .parliament_anonymous_attempts
+        .iter()
+        .next()
+        .unwrap();
+    let juror = &attempt.body(ParliamentBody::PolicyJury).unwrap().seats()[0].member;
+    let error = parliament_rekey::ensure_account_rekey_preserves_bindings(&tx, juror)
+        .expect_err("the rekey preflight must retain the sealed juror");
+    assert!(
+        error
+            .to_string()
+            .contains("retained by an active or certified Parliament attempt"),
+        "{error}"
+    );
+    parliament_rekey::ensure_account_rekey_preserves_bindings(&tx, &rekey_fixture_account())
+        .expect("an unrelated identity may rekey");
+}
+
+#[test]
 fn account_rekey_rejects_active_parliament_candidate_without_partial_mutation() {
     use crate::governance::parliament::{ParliamentDecisionModeV1, RequiredParliamentBodyV1};
 

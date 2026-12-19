@@ -241,9 +241,12 @@ fn reservation_defers_a_lane_singleton_without_early_global_rescue() {
     );
     assert_eq!(queue.active_len(), 3);
     clock.advance(Duration::from_millis(96_001));
-    assert_eq!(queue.cull_expired_entries_if_due(), 2);
+    assert_eq!(
+        candidates().0,
+        [tx],
+        "the culling scan must release its own expired ballot reservation"
+    );
     assert_eq!(queue.active_len(), 1);
-    assert_eq!(candidates().0, [tx]);
 }
 
 #[test]

@@ -500,6 +500,10 @@ mod tests {
         let verified = verify(proof, anchor, true).unwrap();
         let value: norito::json::Value = norito::json::from_str(&verified).unwrap();
         assert_eq!(value["checks"][STAKING_CLAIMS_CHECK].as_bool(), Some(true));
+        let prefix = fixture::prefix();
+        let binding = fixture::binding(&prefix.network_id());
+        let (paged, checkpoint) = fixture::prove(prefix, fixture::two_page_vectors(&binding));
+        verify(&paged, &checkpoint, true).expect("both archive pages fund all three full claims");
         // A later independently verified checkpoint still authenticates the
         // recovered claim but omits the actual conversion.
         let (suffix, later) = fixture::after_conversion(proof, anchor);

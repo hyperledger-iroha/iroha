@@ -2355,6 +2355,7 @@ export class ToriiBrowserClient {
       successStatuses: [200, 404],
       maximumBodyBytes: PIPELINE_RESPONSE_MAX_BYTES,
       expectedEndpoint: "transaction status",
+      preserveBom: true,
       responseObserver: (response, status) => {
         if (status !== 200) return;
         requireNoRejectionCode((name) => response.headers?.get?.(name), context);
@@ -2368,6 +2369,7 @@ export class ToriiBrowserClient {
           PIPELINE_STATUS_MISS_MAX_BYTES,
           `${context} HTTP 404`,
           signal,
+          true,
         );
         assertPipelineTransactionStatusMiss(
           text, response.headers.get("content-type"), hash, scope, response.headers.get("x-iroha-reject-code"),
@@ -2446,6 +2448,7 @@ export class ToriiBrowserClient {
     }
     const wait = captureTransactionWaiter(
       this, builtInTransactionWaiter, subscribeAbort, transactionTimeoutError,
+      classifyGlobalPipelineStatusEnvelope,
     );
     const submit = this.submitTransaction;
     if (typeof submit !== "function") rejectType("submitTransaction is required");

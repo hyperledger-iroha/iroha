@@ -79,9 +79,9 @@ impl<'world> CheckedEscrows<'world> {
     }
 }
 
-/// Single Ed25519 seller/buyer and three singleton groups on both images, no undo.
+/// Single Ed25519 seller/buyer (50-byte IDs) and three singleton groups on both images, no undo.
 /// This local scheduling reference is neither a validity limit nor a worst-case bound.
-pub(in crate::state) const ESCROW_WORK_PER_ROW: u64 = 1348;
+pub(in crate::state) const ESCROW_WORK_PER_ROW: u64 = 1604;
 
 struct EscrowWork(u64);
 impl EscrowWork {

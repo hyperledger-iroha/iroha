@@ -829,7 +829,7 @@ mod tests {
             LedgerOriginal::Finality.frame_limit(),
             KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1
         );
-        assert_eq!(LedgerOriginal::Finality.frame_limit(), 1_327_104);
+        assert_eq!(LedgerOriginal::Finality.frame_limit(), 2_113_536);
         assert_eq!(
             LedgerOriginal::Epoch(2).frame_limit(),
             MAX_COMMIT_CERTIFICATE_BYTES_V1

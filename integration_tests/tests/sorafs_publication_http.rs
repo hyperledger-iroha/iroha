@@ -1,10 +1,13 @@
 //! Bounded canonical account transport and independent publication verification for real peers.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eyre::{Result, WrapErr as _, ensure};
 use futures_util::future::try_join_all;
 use iroha::{
     blocking::Client,
+    client::{
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
+        canonical_request_signature_header_value,
+    },
     crypto::{KeyPair, Signature},
 };
 use iroha_data_model::{
@@ -153,9 +156,16 @@ async fn post_with_headers(
         .header("Accept-Encoding", "identity")
         .header(
             "X-Iroha-Account",
-            AccountId::new(key.public_key().clone()).to_canonical_hex()?,
+            canonical_request_account_header_value(&AccountId::new(key.public_key().clone()))?,
         )
-        .header("X-Iroha-Signature", STANDARD.encode(signature.payload()))
+        .header(
+            "X-Iroha-Public-Key",
+            canonical_request_public_key_header_value(key.public_key())?,
+        )
+        .header(
+            "X-Iroha-Signature",
+            canonical_request_signature_header_value(&signature)?,
+        )
         .header("X-Iroha-Timestamp-Ms", timestamp.to_string())
         .header("X-Iroha-Nonce", nonce)
         .body(body);

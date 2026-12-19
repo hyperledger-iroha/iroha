@@ -256,9 +256,10 @@ fn malformed_subject_envelopes_and_nested_owner_comparisons_remain_allocation_fr
         MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1).unwrap(),
     ];
     let multi = AccountId::new_multisig(MultisigPolicy::new(1, members).unwrap());
-    let mut discarded = ALICE_KEYPAIR.public_key().clone();
-    discarded.zeroize_for_confidential_discard();
-    for subject in [AccountId::new(discarded), multi.clone()] {
+    for subject in [
+        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment(),
+        multi.clone(),
+    ] {
         let mut world = world();
         let mut bad = binding();
         bad.subject = subject;
@@ -270,9 +271,11 @@ fn malformed_subject_envelopes_and_nested_owner_comparisons_remain_allocation_fr
     bad.lifecycle.owner = ContractLifecycleOwnerV1::Account(multi.clone());
     bad.lifecycle.pending_owner = Some(ContractLifecycleOwnerV1::Account(multi));
     malformed(&mut world, bad, false);
-    assert_eq!(check(&world, 1_000), Err(GroupedOwnershipError::WorkLimit));
+    // Both owners are 50-byte commitments: the comparison is reached only once its
+    // work is paid, and a multisig owner costs no more than a single key.
+    assert_eq!(check(&world, 228), Err(GroupedOwnershipError::WorkLimit));
     assert!(matches!(
-        check(&world, 100_000),
+        check(&world, 229),
         Err(GroupedOwnershipError::Source {
             reason: "pending contract owner must differ from current owner",
             ..

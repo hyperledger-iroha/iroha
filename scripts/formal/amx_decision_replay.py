@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Compare native AMX restore, pruning and admission with Lean and independent bounds."""
+"""Compare native AMX restore, pruning, handoffs and admission with Lean and independent bounds."""
 
 from __future__ import annotations
 
-from itertools import combinations
+from itertools import combinations, product
 from pathlib import Path
 import re
 import subprocess
@@ -44,10 +44,62 @@ fn context(first_height: u64, last_height: u64) -> ValidatorEpochContextV1 {
 }
 """
 
+# The handoff rows start after certificate verification. Supply only live source
+# epochs. The opaque boundary validator has the same verdict as Crypto.successor.
+HANDOFF = """
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Context { epoch: u64, authorization: Bounds, identity: u64 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Bounds { last_height: u64 }
+struct Boundary { next: Context, valid: bool }
+struct Schedule { boundary: Option<Boundary> }
+struct ResultBody { schedule: Schedule }
+struct Certified { epoch: u64, height: u64, certified_result: ResultBody }
+struct Tracker { previous: Context, current: Context }
+impl ResultBody {
+    fn into_parts(self) -> ((), Self) { ((), self) }
+}
+fn need(ok: bool, message: AmxError) -> Result<(), AmxError> {
+    if ok { Ok(()) } else { Err(message) }
+}
+fn proof_error(message: AmxError) -> AmxError { message }
+impl Boundary {
+    fn validate_against(&self, source: &Context) -> Result<(), AmxError> {
+        need(self.valid && self.next.epoch == source.epoch + 1, "invalid boundary")
+    }
+}
+impl Tracker {
+    fn epoch(&self) -> u64 { self.current.epoch }
+    fn context(&self, epoch: u64) -> Result<&Context, AmxError> {
+        [&self.previous, &self.current].into_iter().find(|e| e.epoch == epoch).ok_or("epoch")
+    }
+    fn classify(&self, verified: Certified) -> Result<Option<Context>, AmxError> {
+"""
+
 DRIVER = """
 fn main() {
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
+        if let Some(handoff) = line.strip_prefix("handoff ") {
+            let values: Vec<u64> = handoff.split_whitespace().map(|s| s.parse().unwrap()).collect();
+            let [epoch, height, identity, valid] = values[..] else { panic!() };
+            let context = |epoch, identity| Context {
+                epoch, authorization: Bounds { last_height: 10 * (epoch + 1) }, identity,
+            };
+            let tracker = Tracker { previous: context(0, 1), current: context(1, 2) };
+            let boundary = (identity != 0).then(|| Boundary {
+                next: context(epoch + 1, identity), valid: valid == 1,
+            });
+            let result = tracker.classify(Certified {
+                epoch, height, certified_result: ResultBody { schedule: Schedule { boundary } },
+            });
+            match result {
+                Err(_) => println!("reject"),
+                Ok(None) => println!("stale"),
+                Ok(Some(next)) => println!("advance {}", next.identity),
+            }
+            continue;
+        }
         if let Some(slots) = line.strip_prefix("slots ") {
             let values: Vec<u64> = slots.split_whitespace().map(|s| s.parse().unwrap()).collect();
             let [n, prior, incoming, deadline, at, state] = values[..] else { panic!() };
@@ -122,7 +174,24 @@ def harness() -> str:
     constants = re.findall(r"^pub const MAX_AMX_(?:PENDING|DEADLINE_WINDOW): [^;]+;", module, re.M)
     if len(constants) != 2:
         raise ValueError("missing AMX table or window bound")
-    return "\n".join([TYPES, *constants, helpers, "impl Participant {", methods, "}", DRIVER])
+    handoff = rust_item("crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_handoff(")[2]
+    _, verified = handoff.split("let verified = self.verify_block(&proof.block)?;")
+    return "\n".join([TYPES, *constants, helpers, "impl Participant {", methods, "}",
+                       HANDOFF, verified, "}", DRIVER])
+
+
+def handoff_cases():
+    """Both live epochs, early and final blocks, missing or conflicting successors."""
+    for epoch, early, successor, valid in product(range(2), range(2), range(4), range(2)):
+        identity = successor + epoch + 1 if successor else 0
+        height = 10 * (epoch + 1) - early
+        result = "reject"
+        if not early and valid and identity:
+            if epoch == 1:
+                result = f"advance {identity}"
+            elif identity == 2:
+                result = "stale"
+        yield f"handoff {epoch} {height} {identity} {valid}", result, "stale" if epoch == 0 else result
 
 
 def cases():
@@ -193,6 +262,9 @@ def main():
     slots, expected_slots, mutated_slots = zip(*capacity_cases())
     rows.extend(slots)
     answers.extend(expected_slots)
+    handoffs, expected_handoffs, mutated_handoffs = zip(*handoff_cases())
+    rows.extend(handoffs)
+    answers.extend(expected_handoffs)
     data = "\n".join(rows) + "\n"
     subprocess.run(["lake", "build", "Amx.DecisionCoverage", "Amx.DecisionContext"], cwd=lean, check=True)
     with tempfile.TemporaryDirectory(prefix="amx-decision-") as directory:
@@ -210,14 +282,19 @@ def main():
             for row, want, got in zip(rows, answers, output, strict=True):
                 if want != got:
                     raise ValueError(f"{name} decision replay {row}: expected {want!r}, got {got!r}")
-        subprocess.run(["rustc", "--edition=2024", "--cfg", "test", "--cfg",
-                        'sumeragi_model_mutation="DM61"', str(source), "-o", str(binary)],
-                       cwd=ROOT, check=True)
-        mutant = subprocess.check_output([binary], input="\n".join(slots) + "\n", text=True).splitlines()
-        if tuple(mutant) != mutated_slots or mutated_slots == expected_slots:
-            raise ValueError("DM61 did not reproduce the original full-table refusal")
+        for rule, inputs, normal, mutated in (
+            ("DM61", slots, expected_slots, mutated_slots),
+            ("DM62", handoffs, expected_handoffs, mutated_handoffs),
+        ):
+            subprocess.run(["rustc", "--edition=2024", "--cfg", "test", "--cfg",
+                            f'sumeragi_model_mutation="{rule}"', str(source), "-o", str(binary)],
+                           cwd=ROOT, check=True)
+            mutant = subprocess.check_output([binary], input="\n".join(inputs) + "\n", text=True).splitlines()
+            if tuple(mutant) != mutated or mutated == normal:
+                raise ValueError(f"{rule} did not reproduce its expected regression")
     print(f"Rust and Lean matched coverage and retained epochs on {len(corpus)} AMX histories.")
     print(f"Matched Prepare and hold on {len(slots)} capacity cases and detected DM61.")
+    print(f"Matched {len(handoffs)} certified handoff cases and detected DM62.")
 
 
 if __name__ == "__main__":

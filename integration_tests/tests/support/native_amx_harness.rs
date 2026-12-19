@@ -60,6 +60,14 @@ pub const FINALITY_READ_BOUND: Duration = Duration::from_secs(60);
 // Fixed principal terms shared by the successful intent and its independent bank audits.
 pub(crate) const LEG_AMOUNTS: [u32; 2] = [125, 250];
 
+/// Signed expiry, in seconds after the intent, for every case whose decision must
+/// come from the banks' votes rather than from `ExpireAmxV1`. It exceeds the sum of
+/// the phase deadlines that may run before Global consumes the deciding vote, so a
+/// slow host fails at the phase that overran. A shorter expiry could instead let
+/// signed time pass first, and Global would then correctly abort a case that expects
+/// Commit or a bank refusal. It stays inside the admitted Begin window.
+pub(crate) const VOTED_DECISION_EXPIRY_SECS: u64 = 3_600;
+
 /// Read one finality proof, backing off on the node's bounded query-capacity refusals.
 pub async fn finality_proof(
     client: &iroha::client::Client,
@@ -284,6 +292,26 @@ fn first_escrow_balance_must_finish_within_its_observation_deadline() -> Result<
     )?;
     let late = require_timely_approval(tokio::time::Instant::now(), None, context).unwrap_err();
     assert_eq!(late.to_string(), context);
+    Ok(())
+}
+
+#[test]
+fn voted_decision_expiry_outlasts_the_refusal_phases_within_the_admitted_window() -> Result<()> {
+    let window = iroha_data_model::sumeragi_amx::amx_max_time_window_ms(CADENCE_MS)
+        .map_err(|error| eyre!("{error:?}"))?;
+    ensure!(
+        VOTED_DECISION_EXPIRY_SECS * 1_000 < window,
+        "Global admission refuses a Begin whose expiry exceeds its time window"
+    );
+    // The quorum-loss refusal has the longest bounded path before Global consumes
+    // the deciding vote: three 180 s submissions (concurrent approvals, Begin and
+    // the regrant), two 120 s root restarts, a 120 s service pause and restart,
+    // two 90 s escrow reads, the 120 s interruption and two 240 s Global reads.
+    let refusal_phases = 3 * 180 + 2 * 120 + 2 * 120 + 2 * 90 + 120 + 2 * 240;
+    ensure!(
+        VOTED_DECISION_EXPIRY_SECS > refusal_phases,
+        "signed time must not expire inside the phase deadlines it is meant to outlast"
+    );
     Ok(())
 }
 

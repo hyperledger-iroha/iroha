@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, time::Duration};
 
-use eyre::{Result, ensure};
+use eyre::{Result, WrapErr, ensure};
 use futures_util::future::try_join_all;
 use integration_tests::sandbox::SerializedNetwork;
 use iroha_config_base::toml::WriteExt as _;
@@ -14,13 +14,15 @@ use iroha_genesis::GenesisBlock;
 use iroha_test_network::PeerLifecycleEvent;
 use iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_KEYPAIR;
 
+// The deadline covers launching all four processes and replaying genesis on each.
+const REJECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Require every validator to reject a signed instruction mutation for its exact semantic cause.
 pub(super) async fn assert_rejected_by_all_peers(
     network: &SerializedNetwork,
     placeholder: &InstructionBox,
     invalid_instruction: InstructionBox,
     expected_cause: &str,
-    startup_timeout: Duration,
 ) -> Result<()> {
     let original = network.genesis();
     let invalid = replace_instruction(&original, placeholder, invalid_instruction)?;
@@ -66,7 +68,7 @@ pub(super) async fn assert_rejected_by_all_peers(
             }
         })
         .collect::<Vec<_>>();
-    tokio::time::timeout(startup_timeout, async {
+    tokio::time::timeout(REJECTION_TIMEOUT, async {
         for peer in network.peers() {
             peer.start(
                 network
@@ -78,7 +80,10 @@ pub(super) async fn assert_rejected_by_all_peers(
         }
         try_join_all(exits).await
     })
-    .await??;
+    .await
+    .wrap_err_with(|| {
+        format!("validators did not all reject genesis within {REJECTION_TIMEOUT:?} for {expected_cause}")
+    })??;
     for peer in network.peers() {
         let stderr_path = peer
             .latest_stderr_log_path()

@@ -3,6 +3,7 @@ use eyre::{Result, WrapErr, eyre};
 use integration_tests::sandbox::{
     self, start_network_async_or_skip as sandbox_start_network_async_or_skip,
 };
+use iroha::collections::{ListQuery, Page};
 use iroha::data_model::{
     isi::{
         SetKeyValue,
@@ -423,6 +424,60 @@ fn explorer_account_qr_url(base: &reqwest::Url, account_literal: &str) -> reqwes
     }
     url
 }
+/// Genesis includes validator accounts, so Alice may appear after the first page.
+/// Read the unfiltered collection and validate every returned identifier.
+async fn canonical_account_ids(
+    endpoint: &reqwest::Url,
+    method: reqwest::Method,
+    limit: u32,
+) -> Result<Vec<String>> {
+    let http = http_client();
+    let mut query = ListQuery::new().limit(limit).include_total();
+    let mut ids = Vec::new();
+    loop {
+        let request = match method {
+            reqwest::Method::GET => {
+                let mut url = endpoint.join("/v1/accounts")?;
+                url.query_pairs_mut().extend_pairs(query.to_query_pairs()?);
+                http.get(url)
+            }
+            reqwest::Method::POST => http
+                .post(endpoint.join("/v1/accounts/query")?)
+                .header("Content-Type", "application/json")
+                .body(norito::json::to_vec(&query)?),
+            _ => return Err(eyre!("unsupported accounts method {method}")),
+        };
+        let response = request
+            .header("Accept", "application/json")
+            .send()
+            .await?
+            .error_for_status()?;
+        let page: Page<norito::json::Value> = norito::json::from_str(&response.text().await?)?;
+        let total = page.total.ok_or_else(|| eyre!("missing account count"))?;
+        assert!(page.items.len() <= limit as usize);
+        for item in &page.items {
+            let id = item
+                .get("id")
+                .and_then(norito::json::Value::as_str)
+                .ok_or_else(|| eyre!("missing account id in {item:?}"))?;
+            let account = AccountId::parse_encoded(id)
+                .wrap_err_with(|| format!("account id {id} should parse as canonical I105"))?;
+            assert_eq!(account.to_string(), id);
+            ids.push(id.to_owned());
+        }
+        let Some(next) = query.next_page(&page) else {
+            assert_eq!(ids.len() as u64, total);
+            return Ok(ids);
+        };
+        assert!(
+            !page.items.is_empty() && (ids.len() as u64) < total,
+            "unexpected continuation after {} of {total} accounts",
+            ids.len()
+        );
+        query = next;
+    }
+}
+
 #[tokio::test]
 async fn accounts_listing_emits_i105_identifiers() -> Result<()> {
     let Some(network) = Box::pin(start_network_async_or_skip(
@@ -434,26 +489,12 @@ async fn accounts_listing_emits_i105_identifiers() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    let http = http_client();
-    let url = network
-        .client()
-        .client()
-        .endpoint()
-        .join("/v1/accounts?limit=32")
-        .expect("join accounts url");
-    let resp = http
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success listing accounts, got {}",
-        resp.status()
-    );
-    let body = resp.text().await?;
-    let parsed: norito::json::Value = norito::json::from_str(&body)?;
-    let ids = extract_account_ids(&parsed);
+    let ids = canonical_account_ids(
+        network.client().client().endpoint(),
+        reqwest::Method::GET,
+        32,
+    )
+    .await?;
     let expected = ALICE_ID.to_string();
     assert!(
         ids.iter().any(|id| id == &expected),
@@ -606,34 +647,17 @@ async fn accounts_listing_supports_i105_response() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    let http = http_client();
-    let url = network
-        .client()
-        .client()
-        .endpoint()
-        .join("/v1/accounts?limit=8")
-        .expect("join accounts url");
-    let resp = http
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success from accounts listing with I105 response, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let ids = extract_account_ids(&parsed);
+    let ids = canonical_account_ids(
+        network.client().client().endpoint(),
+        reqwest::Method::GET,
+        8,
+    )
+    .await?;
     let expected = i105_alice_literal();
     assert!(
         ids.iter().any(|id| id == &expected),
         "I105 literal {expected} missing from response {ids:?}"
     );
-    for id in &ids {
-        AccountId::parse_encoded(id)
-            .wrap_err_with(|| format!("account id {id} should parse as canonical I105"))?;
-    }
     Ok(())
 }
 #[tokio::test]
@@ -647,28 +671,12 @@ async fn accounts_query_supports_i105_response() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    let body = r#"{"limit":8}"#;
-    let http = http_client();
-    let url = network
-        .client()
-        .client()
-        .endpoint()
-        .join("/v1/accounts/query")
-        .expect("join accounts query url");
-    let resp = http
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(body)
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success from accounts query with I105 response, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let ids = extract_account_ids(&parsed);
+    let ids = canonical_account_ids(
+        network.client().client().endpoint(),
+        reqwest::Method::POST,
+        8,
+    )
+    .await?;
     let expected = i105_alice_literal();
     assert!(
         ids.iter().any(|id| id == &expected),
@@ -1957,7 +1965,15 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
         .post(query_url)
         .header(
             iroha_torii::HEADER_ACCOUNT,
-            client.account_client().authority().to_canonical_hex()?,
+            iroha::client::canonical_request_account_header_value(
+                client.account_client().authority(),
+            )?,
+        )
+        .header(
+            iroha_torii::HEADER_PUBLIC_KEY,
+            iroha::client::canonical_request_public_key_header_value(
+                client.client().key_pair().public_key(),
+            )?,
         )
         .header(
             iroha_torii::HEADER_SIGNATURE,

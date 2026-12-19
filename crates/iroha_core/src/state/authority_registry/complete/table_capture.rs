@@ -1364,6 +1364,13 @@ mod tests {
         TWO_TABLES[1],
         ONE_TABLE[0],
     ];
+    /// The domain and account sources and the alias group, without the controller table
+    /// the catalog lists between them.
+    const FIRST_THREE_MATERIALIZERS: &[TableMaterializer] = &[
+        TABLE_MATERIALIZERS[0],
+        TABLE_MATERIALIZERS[1],
+        ALIAS_MATERIALIZER,
+    ];
 
     /// Bounds of `id` in a fresh State: the definitions table holds the founded catalog.
     fn limits_for(id: &str) -> LeafLimits {
@@ -2718,7 +2725,7 @@ mod tests {
         let first_three = capture_tables_once(
             &state,
             FIRST_THREE_TABLES,
-            &TABLE_MATERIALIZERS[..3],
+            FIRST_THREE_MATERIALIZERS,
             policy(limits()),
         )
         .expect("three bounded actual tables")
@@ -2743,7 +2750,7 @@ mod tests {
             capture_tables_once(
                 &state,
                 FIRST_THREE_TABLES,
-                &TABLE_MATERIALIZERS[..3],
+                FIRST_THREE_MATERIALIZERS,
                 policy(LeafLimits {
                     max_rows: 1,
                     ..limits()

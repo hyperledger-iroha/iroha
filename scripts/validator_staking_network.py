@@ -2,7 +2,8 @@
 """Build and exercise all six disposable validator staking networks in series.
 
 Requires Python 3.11+, Unix, the workspace Rust toolchain and local TCP sockets.
-Uses CARGO_TARGET_DIR or target/ by default. No external network or signer input
+Uses CARGO_TARGET_DIR or target/ by default. Checks each executable's file
+identity before and after the scenarios. No external network or signer input
 is needed. This diagnostic cannot establish funded monthly reward eligibility.
 """
 
@@ -45,7 +46,7 @@ def build(root: Path, target: Path, kind: str, name: str, *features: str) -> str
         args = ["test", "--no-run", "-p", "integration_tests", "--test", name]
     else:
         args = ["build", "--profile", "local-release", "-p", "irohad", "--bin", name, *features]
-    command = [str(root / "scripts/cargo_fast.sh"), "--target-dir", str(target), "--",
+    command = [str(root / "scripts/cargo_fast.sh"), "--target-dir", str(target), "--jobs", "1", "--",
                *args, "--locked", "--message-format=json-render-diagnostics"]
     result = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, text=True, check=True)
     matches = []
@@ -59,9 +60,16 @@ def build(root: Path, target: Path, kind: str, name: str, *features: str) -> str
                 and event["profile"]["test"] == (kind == "test")
                 and event.get("executable")):
             matches.append(event["executable"])
-    if len(matches) != 1 or not os.access(matches[0], os.X_OK):
+    if len(matches) != 1 or not os.path.isfile(matches[0]) or not os.access(matches[0], os.X_OK):
         raise native.CheckError(f"expected one executable for {name} from Cargo")
     return matches[0]
+
+
+def require_unchanged(outputs: list[tuple[str, list[int]]]) -> None:
+    """Reject a shared target that changed after any of the serial builds."""
+    for executable, identity in outputs:
+        if native.native_test_output_identity(os.stat(executable)) != identity:
+            raise native.CheckError(f"executable changed after build: {executable}")
 
 
 def run_networks(root: Path, target: Path, daemon: str, ceremony: str, broker: str, harness: str) -> None:
@@ -80,7 +88,13 @@ def run_networks(root: Path, target: Path, daemon: str, ceremony: str, broker: s
             "IROHA_FAIL_ON_SANDBOX_SKIP": "1",
             "IROHA_TEST_SERIALIZE_NETWORKS": "1",
             "RUST_TEST_THREADS": "1",
+            # The network tracing subscriber writes directly into libtest's
+            # stdout, even between the test name and its verdict.
+            "RUST_LOG": "off",
         }
+        env.pop("RUST_TEST_NOCAPTURE", None)
+        # Each case defines its own reproducible genesis and election inputs.
+        env.pop("IROHA_TEST_NETWORK_BASE_SEED", None)
         native.run_stages(harness, root / "integration_tests", env, SCENARIOS, ())
 
 
@@ -91,12 +105,18 @@ def main() -> int:
                         default=Path(os.environ.get("CARGO_TARGET_DIR", root / "target")))
     target = parser.parse_args().target_dir.resolve()
     try:
-        daemon = build(root, target, "bin", "iroha3d")
-        ceremony = build(root, target, "bin", "iroha3d_taira")
-        broker = build(root, target, "bin", "iroha_test_runtime_provider_broker",
-                       "--features", "test-network-disposable-broker")
-        harness = build(root, target, "test", HARNESS)
-        run_networks(root, target, daemon, ceremony, broker, harness)
+        outputs = []
+        for args in (
+            ("bin", "iroha3d"),
+            ("bin", "iroha3d_taira"),
+            ("bin", "iroha_test_runtime_provider_broker", "--features", "test-network-disposable-broker"),
+            ("test", HARNESS),
+        ):
+            executable = build(root, target, *args)
+            outputs.append((executable, native.native_test_output_identity(os.stat(executable))))
+        require_unchanged(outputs)
+        run_networks(root, target, *(executable for executable, _ in outputs))
+        require_unchanged(outputs)
     except (native.CheckError, OSError, subprocess.CalledProcessError) as error:
         print(f"validator staking network check failed: {error}", file=sys.stderr)
         return 1
