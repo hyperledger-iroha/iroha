@@ -89,17 +89,24 @@ pub(super) fn resolve_profiles(
     policy_hash: [u8; 32],
 ) -> Result<SccpChainProfilesV1> {
     let catalog = SccpLcProfileCatalogV1::compiled();
-    eyre::ensure!(
-        rows.len() == SCCP_LC_PROFILE_NETWORKS_V1.len(),
-        "capabilities must name all {} light-client profiles",
-        SCCP_LC_PROFILE_NETWORKS_V1.len()
-    );
     let mut active = catalog.genesis();
+    eyre::ensure!(
+        rows.len() <= SCCP_LC_PROFILE_NETWORKS_V1.len()
+            && rows
+                .iter()
+                .all(|row| SCCP_LC_PROFILE_NETWORKS_V1.contains(&row.network)),
+        "invalid active profile inventory"
+    );
     for network in SCCP_LC_PROFILE_NETWORKS_V1 {
         let mut matching = rows.iter().filter(|row| row.network == network);
-        let row = matching
-            .next()
-            .ok_or_else(|| eyre!("missing {} active profile", network.profile_key()))?;
+        let Some(row) = matching.next() else {
+            eyre::ensure!(
+                active.get(network).is_none(),
+                "missing {} active profile",
+                network.profile_key()
+            );
+            continue;
+        };
         eyre::ensure!(matching.next().is_none(), "duplicate active profile");
         active = active.with(
             network,

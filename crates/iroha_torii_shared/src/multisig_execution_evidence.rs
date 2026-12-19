@@ -13,6 +13,7 @@ use iroha_data_model::{
 use iroha_executor_data_model::isi::multisig::MultisigProposalId;
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
 
+pub mod dictionary;
 mod path;
 pub use path::MULTISIG_EXECUTION_EVIDENCE_PATH_V1;
 /// A complete bounded World snapshot plus room for up to three 64 KiB records,

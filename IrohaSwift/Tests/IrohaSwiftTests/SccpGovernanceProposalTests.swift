@@ -247,6 +247,15 @@ final class SccpGovernanceProposalTests: XCTestCase {
             proposal("open_reconciliation", replacing(payload("open_reconciliation"), ["window_ms"], safeMaximum)))
     }
 
+    func testFirstTonTestnetProfile() throws {
+        let tag = "activate_light_client_profile"
+        var body = payload(tag, "ton_testnet")
+        body["version"] = 1
+        try accepted(proposal(tag, body, "ton_testnet"))
+        body["version"] = 0
+        try rejected(proposal(tag, body, "ton_testnet"))
+    }
+
     func testDeploymentAmountAndTonBoundaries() throws {
         for name in networks {
             var body = payload("register_route", name)

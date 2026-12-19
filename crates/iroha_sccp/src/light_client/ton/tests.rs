@@ -22,7 +22,7 @@ const OWNER: [u8; 32] = [0x0a; 32];
 const LATER_MS: u64 = (T0 as u64 + 2_000) * 1_000;
 
 pub(super) fn profiles() -> SccpChainProfilesV1 {
-    *SccpChainProfilesV1::genesis()
+    *SccpChainProfilesV1::latest()
 }
 
 fn params() -> SccpLightClientParamsV1 {

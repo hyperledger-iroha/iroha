@@ -330,6 +330,15 @@ for (const [action, field, minimum, maximum] of [
   });
 }
 
+test("SCCP permits the first governed TON testnet profile", () => {
+  const action = "activate_light_client_profile";
+  const value = actionFixture(action, { ...actionPayload(action, "ton_testnet"), version: 1 });
+  value.payload.proposal.base_revisions[0].subject = subject("light_client", "ton_testnet");
+  assert.doesNotThrow(() => normalizeGovernanceProposalWireV1(value));
+  value.payload.proposal.actions[0].payload.version = 0;
+  assert.throws(() => normalizeGovernanceProposalWireV1(value));
+});
+
 test("SCCP profile activation cannot reactivate the genesis version", () => {
   const value = actionFixture("activate_light_client_profile");
   value.payload.proposal.actions[0].payload.version = 1;

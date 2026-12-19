@@ -8,7 +8,7 @@
 //! **Versions.** Each network's profiles are append-only and numbered from 1: version `v` is
 //! element `v − 1` of [`ETHEREUM_MAINNET_VERSIONS`], [`BSC_MAINNET_VERSIONS`],
 //! [`TON_MAINNET_VERSIONS`] or [`TON_TESTNET_VERSIONS`], and a release only ever appends a version, never edits one.
-//! Version 1 ([`GENESIS_PROFILE_VERSION`]) is active from genesis. A later version (a
+//! The three original networks start at version 1. TON testnet requires a governed first activation. A later version (a
 //! source-chain hard fork or a `supported_until` extension) becomes active only when the
 //! Parliament enacts `ActivateLightClientProfile` with its
 //! [`profile hash`](EthereumChainProfileV1::profile_hash); world state then records the version,
@@ -439,15 +439,22 @@ impl TonChainProfileV1 {
     pub fn policy_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(130);
         out.extend_from_slice(b"SCCP/LC/PROFILE/TON/V1");
-        out.extend_from_slice(
-            &self
-                .network
-                .ton_global_id()
-                .expect("compiled TON profile")
-                .to_be_bytes(),
-        );
-        out.extend_from_slice(&self.zerostate_root_hash);
-        out.extend_from_slice(&self.zerostate_file_hash);
+        // Taira's signed V1 preimage predates the network discriminator. Its TON
+        // network identity is fixed. Every other identity commits its full domain.
+        if self.network != SccpNetworkV1::TonMainnet
+            || self.zerostate_root_hash != TON_MAINNET.zerostate_root_hash
+            || self.zerostate_file_hash != TON_MAINNET.zerostate_file_hash
+        {
+            out.extend_from_slice(
+                &self
+                    .network
+                    .ton_global_id()
+                    .expect("compiled TON profile")
+                    .to_be_bytes(),
+            );
+            out.extend_from_slice(&self.zerostate_root_hash);
+            out.extend_from_slice(&self.zerostate_file_hash);
+        }
         for value in [self.freshness_margin_ms, self.supported_until_ms] {
             out.extend_from_slice(&value.to_be_bytes());
         }
@@ -476,15 +483,15 @@ pub struct SccpChainProfilesV1 {
     /// TON mainnet.
     pub ton: TonChainProfileV1,
     /// TON testnet.
-    pub ton_testnet: TonChainProfileV1,
+    pub ton_testnet: Option<TonChainProfileV1>,
 }
 
-/// Version 1 of every network: the profiles active from genesis.
+/// Profiles committed in the original signed genesis.
 pub const GENESIS_PROFILES: SccpChainProfilesV1 = SccpChainProfilesV1 {
     ethereum: ETHEREUM_MAINNET_VERSIONS[0],
     bsc: BSC_MAINNET_VERSIONS[0],
     ton: TON_MAINNET_VERSIONS[0],
-    ton_testnet: TON_TESTNET_VERSIONS[0],
+    ton_testnet: None,
 };
 
 /// The newest compiled version of every network.
@@ -492,7 +499,7 @@ pub const LATEST_PROFILES: SccpChainProfilesV1 = SccpChainProfilesV1 {
     ethereum: ETHEREUM_MAINNET_VERSIONS[ETHEREUM_MAINNET_VERSIONS.len() - 1],
     bsc: BSC_MAINNET_VERSIONS[BSC_MAINNET_VERSIONS.len() - 1],
     ton: TON_MAINNET_VERSIONS[TON_MAINNET_VERSIONS.len() - 1],
-    ton_testnet: TON_TESTNET_VERSIONS[TON_TESTNET_VERSIONS.len() - 1],
+    ton_testnet: Some(TON_TESTNET_VERSIONS[TON_TESTNET_VERSIONS.len() - 1]),
 };
 
 impl SccpChainProfilesV1 {
@@ -501,7 +508,7 @@ impl SccpChainProfilesV1 {
     pub fn ton_for(&self, network: SccpNetworkV1) -> Option<&TonChainProfileV1> {
         let profile = match network {
             SccpNetworkV1::TonMainnet => &self.ton,
-            SccpNetworkV1::TonTestnet => &self.ton_testnet,
+            SccpNetworkV1::TonTestnet => self.ton_testnet.as_ref()?,
             _ => return None,
         };
         (profile.network() == network).then_some(profile)
@@ -529,7 +536,10 @@ impl SccpChainProfilesV1 {
             SccpNetworkV1::EthereumMainnet => self.ethereum.supported_until_ms(),
             SccpNetworkV1::BscMainnet => self.bsc.supported_until_ms.checked_add(1),
             SccpNetworkV1::TonMainnet => self.ton.supported_until_ms.checked_add(1),
-            SccpNetworkV1::TonTestnet => self.ton_testnet.supported_until_ms.checked_add(1),
+            SccpNetworkV1::TonTestnet => match self.ton_testnet {
+                Some(profile) => profile.supported_until_ms.checked_add(1),
+                None => None,
+            },
             SccpNetworkV1::SoraTaira => None,
         }
     }
@@ -553,7 +563,7 @@ impl SccpChainProfilesV1 {
     pub const fn with_ton(mut self, ton: TonChainProfileV1) -> Self {
         match ton.network {
             SccpNetworkV1::TonMainnet => self.ton = ton,
-            SccpNetworkV1::TonTestnet => self.ton_testnet = ton,
+            SccpNetworkV1::TonTestnet => self.ton_testnet = Some(ton),
             _ => panic!("expected TON profile"),
         }
         self
@@ -637,7 +647,7 @@ impl SccpLcProfileCatalogV1<'_> {
         }
     }
 
-    /// Version 1 of every network with its hash: the active selection of a state that records
+    /// Original genesis profiles and their hashes: the active selection of a state that records
     /// no activation. A catalog without version 1 of a network yields a zero hash, which
     /// [`Self::resolve`] refuses.
     #[must_use]
@@ -652,7 +662,7 @@ impl SccpLcProfileCatalogV1<'_> {
             ethereum: genesis(SccpNetworkV1::EthereumMainnet),
             bsc: genesis(SccpNetworkV1::BscMainnet),
             ton: genesis(SccpNetworkV1::TonMainnet),
-            ton_testnet: genesis(SccpNetworkV1::TonTestnet),
+            ton_testnet: None,
         }
     }
 
@@ -721,12 +731,17 @@ impl SccpLcProfileCatalogV1<'_> {
                 active.ton,
                 TonChainProfileV1::profile_hash,
             )?,
-            ton_testnet: pick(
-                self.ton_testnet,
-                SccpNetworkV1::TonTestnet,
-                active.ton_testnet,
-                TonChainProfileV1::profile_hash,
-            )?,
+            ton_testnet: active
+                .ton_testnet
+                .map(|profile| {
+                    pick(
+                        self.ton_testnet,
+                        SccpNetworkV1::TonTestnet,
+                        profile,
+                        TonChainProfileV1::profile_hash,
+                    )
+                })
+                .transpose()?,
         })
     }
 }
@@ -759,7 +774,7 @@ pub struct SccpLcActiveProfilesV1 {
     /// TON mainnet.
     pub ton: SccpLcProfileRefV1,
     /// TON testnet.
-    pub ton_testnet: SccpLcProfileRefV1,
+    pub ton_testnet: Option<SccpLcProfileRefV1>,
 }
 
 impl SccpLcActiveProfilesV1 {
@@ -770,7 +785,7 @@ impl SccpLcActiveProfilesV1 {
             SccpNetworkV1::EthereumMainnet => Some(self.ethereum),
             SccpNetworkV1::BscMainnet => Some(self.bsc),
             SccpNetworkV1::TonMainnet => Some(self.ton),
-            SccpNetworkV1::TonTestnet => Some(self.ton_testnet),
+            SccpNetworkV1::TonTestnet => self.ton_testnet,
             SccpNetworkV1::SoraTaira => None,
         }
     }
@@ -782,7 +797,7 @@ impl SccpLcActiveProfilesV1 {
             SccpNetworkV1::EthereumMainnet => self.ethereum = profile,
             SccpNetworkV1::BscMainnet => self.bsc = profile,
             SccpNetworkV1::TonMainnet => self.ton = profile,
-            SccpNetworkV1::TonTestnet => self.ton_testnet = profile,
+            SccpNetworkV1::TonTestnet => self.ton_testnet = Some(profile),
             SccpNetworkV1::SoraTaira => {}
         }
         self
@@ -936,7 +951,7 @@ mod tests {
     #[test]
     fn ton_testnet_profile_hash_binds_its_zerostate_and_global_id() {
         let swapped = SccpChainProfilesV1 {
-            ton_testnet: TON_MAINNET,
+            ton_testnet: Some(TON_MAINNET),
             ..GENESIS_PROFILES
         };
         assert!(swapped.ton_for(SccpNetworkV1::TonTestnet).is_none());
@@ -1024,11 +1039,15 @@ mod tests {
         for (network, inclusive) in [
             (SccpNetworkV1::BscMainnet, BSC_MAINNET_SUPPORTED_UNTIL_MS),
             (SccpNetworkV1::TonMainnet, TON_MAINNET_SUPPORTED_UNTIL_MS),
-            (SccpNetworkV1::TonTestnet, TON_TESTNET.supported_until_ms),
         ] {
             assert_eq!(genesis.supported_until_ms(network), Some(inclusive + 1));
         }
         assert_eq!(genesis.supported_until_ms(SccpNetworkV1::SoraTaira), None);
+        assert_eq!(genesis.supported_until_ms(SccpNetworkV1::TonTestnet), None);
+        assert_eq!(
+            LATEST_PROFILES.supported_until_ms(SccpNetworkV1::TonTestnet),
+            TON_TESTNET.supported_until_ms.checked_add(1)
+        );
         assert_eq!(
             genesis
                 .with_ton(TON_MAINNET.with_supported_until_ms(u64::MAX))
@@ -1054,8 +1073,9 @@ mod tests {
             Some(ETHEREUM_MAINNET.profile_hash())
         );
         assert_eq!(
-            GENESIS_PROFILES, LATEST_PROFILES,
-            "one version per network today"
+            GENESIS_PROFILES.with_ton(TON_TESTNET),
+            LATEST_PROFILES,
+            "TON testnet first requires an explicit activation"
         );
         assert_eq!(*SccpChainProfilesV1::latest(), LATEST_PROFILES);
         assert_eq!(compiled.resolve(&compiled.genesis()), Ok(GENESIS_PROFILES));
@@ -1069,6 +1089,57 @@ mod tests {
                 "appending a version never changes an earlier one"
             );
         }
+    }
+
+    #[test]
+    fn retained_taira_genesis_and_first_ton_testnet_activation() {
+        let catalog = SccpLcProfileCatalogV1::compiled();
+        let genesis = catalog.genesis();
+        assert_eq!(
+            genesis.policy_hash(),
+            [
+                0x89, 0xc9, 0x65, 0x37, 0x9c, 0x9d, 0x2e, 0x94, 0xb0, 0xd6, 0x03, 0x10, 0xd1, 0xea,
+                0xfd, 0x1a, 0x98, 0x2b, 0x0c, 0x5d, 0x29, 0x74, 0xd8, 0x66, 0x4f, 0x88, 0x78, 0x3d,
+                0x52, 0x42, 0x61, 0x15
+            ]
+        );
+        assert_eq!(
+            TON_MAINNET.profile_hash(),
+            [
+                0x38, 0x2b, 0x26, 0xfc, 0x66, 0x4b, 0x20, 0x1b, 0x57, 0xfd, 0x26, 0xe2, 0x2a, 0xe1,
+                0x26, 0xe2, 0x4c, 0x66, 0x1f, 0xe8, 0x11, 0x9b, 0xa9, 0x59, 0x9c, 0xb5, 0xa7, 0x65,
+                0x7c, 0x12, 0x74, 0xca
+            ]
+        );
+        let network = SccpNetworkV1::TonTestnet;
+        assert!(
+            catalog
+                .resolve(&genesis)
+                .unwrap()
+                .ton_for(network)
+                .is_none()
+        );
+        let v1 = SccpLcProfileRefV1 {
+            version: 1,
+            profile_hash: TON_TESTNET.profile_hash(),
+        };
+        let activated = genesis.with(network, v1);
+        assert_ne!(activated.policy_hash(), genesis.policy_hash());
+        assert_eq!(
+            catalog.resolve(&activated).unwrap().ton_for(network),
+            Some(&TON_TESTNET)
+        );
+        assert!(
+            catalog
+                .resolve(&genesis.with(
+                    network,
+                    SccpLcProfileRefV1 {
+                        profile_hash: [0; 32],
+                        ..v1
+                    }
+                ))
+                .is_err()
+        );
     }
 
     #[test]

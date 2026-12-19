@@ -743,6 +743,17 @@ fn initialize_light_client_is_checked() {
 fn activate_light_client_profile_is_checked() {
     assert_eq!(validate(vec![activate_profile(ETH, 2)]), Ok(()));
     assert_eq!(validate(vec![activate_profile(TON, u32::MAX)]), Ok(()));
+    let testnet = SccpNetworkV1::TonTestnet;
+    assert_eq!(validate(vec![activate_profile(testnet, 1)]), Ok(()));
+    assert_eq!(
+        validate(vec![activate_profile(testnet, 0)]),
+        Err(
+            SccpGovernanceStaticError::GenesisLightClientProfileVersion {
+                action: 0,
+                version: 0
+            }
+        )
+    );
     for version in [0, 1] {
         assert_eq!(
             validate(vec![activate_profile(ETH, version)]),
@@ -769,7 +780,7 @@ fn activate_light_client_profile_is_checked() {
     assert!(
         error
             .to_string()
-            .contains("version 1 is active from genesis")
+            .contains("must exceed the version committed at genesis")
     );
 }
 

@@ -1360,7 +1360,7 @@ fn lc_profile_action(
     use iroha::data_model::sccp::governance::{
         SccpActivateLightClientProfileActionV1, SccpGovernanceActionV1,
     };
-    use iroha_sccp::light_client::profile::GENESIS_PROFILE_VERSION;
+    use iroha::data_model::sccp::light_client::sccp_genesis_profile_version;
     let version = version.unwrap_or_else(|| catalog.latest_version(network));
     let profile_hash = catalog.profile_hash(network, version).ok_or_else(|| {
         eyre!(
@@ -1368,7 +1368,7 @@ fn lc_profile_action(
             network.profile_key()
         )
     })?;
-    if version == GENESIS_PROFILE_VERSION {
+    if version <= sccp_genesis_profile_version(network) {
         return Err(eyre!(
             "{} light-client profile v1 is active from genesis and requires no activation",
             network.profile_key()
@@ -1569,7 +1569,7 @@ mod tests {
         let error = lc_profile_action(&catalog, SccpNetworkV1::EthereumMainnet, None)
             .expect_err("this release compiles only version 1");
         assert!(error.to_string().contains("active from genesis"), "{error}");
-        for network in [SccpNetworkV1::TonMainnet, SccpNetworkV1::TonTestnet] {
+        for network in [SccpNetworkV1::BscMainnet, SccpNetworkV1::TonMainnet] {
             let error = lc_profile_action(&catalog, network, Some(1)).expect_err("genesis");
             assert!(error.to_string().contains("active from genesis"), "{error}");
         }
@@ -1590,6 +1590,21 @@ mod tests {
         use iroha_sccp::light_client::profile::TON_TESTNET;
 
         let next = TON_TESTNET.with_supported_until_ms(TON_TESTNET.supported_until_ms + 1);
+        assert_eq!(
+            lc_profile_action(
+                &SccpLcProfileCatalogV1::compiled(),
+                SccpNetworkV1::TonTestnet,
+                Some(1)
+            )
+            .unwrap(),
+            SccpGovernanceActionV1::ActivateLightClientProfile(
+                SccpActivateLightClientProfileActionV1 {
+                    network: SccpNetworkV1::TonTestnet,
+                    version: 1,
+                    profile_hash: TON_TESTNET.profile_hash()
+                }
+            )
+        );
         let versions = [TON_TESTNET, next];
         let catalog = SccpLcProfileCatalogV1 {
             ton_testnet: &versions,

@@ -28,6 +28,7 @@ pub struct PrefixCheckpoint {
     height: u64,
     block_hash: HashOf<IrohaHeader>,
     wire: (u64, Hash),
+    proof_bytes: usize,
     schedule: schedule::RetainedConsensusSchedule,
     authority: ChargedShared<RetainedQueryAuthority>,
     proof_source: Hash,
@@ -39,6 +40,10 @@ impl PrefixCheckpoint {
     /// Height of the retained frame.
     pub(crate) fn height(&self) -> u64 {
         self.height
+    }
+    /// Extent of the last individually verified proof and identity of its original frame.
+    pub(crate) fn verified_tip(&self) -> (usize, (u64, Hash)) {
+        (self.proof_bytes, self.wire)
     }
     /// Original source fence immediately before this retained frame.
     pub(crate) fn join_start(&self) -> (u64, Hash) {
@@ -98,6 +103,22 @@ impl FinalityPrefixCheckpoints {
             .partition_point(|entry| entry.height < height);
         at.checked_sub(1)
             .map(|index| entries.as_slice()[index].clone())
+    }
+    /// Find the exact completed frame in this State's funded ladder.
+    pub(crate) fn exact(
+        &self,
+        height: u64,
+        budget: &AllocationBudget,
+    ) -> Option<ChargedShared<PrefixCheckpoint>> {
+        let entries = self.entries.lock();
+        let entries = entries
+            .as_ref()
+            .filter(|entries| entries.belongs_to(budget))?;
+        let at = entries
+            .as_slice()
+            .binary_search_by_key(&height, |entry| entry.height)
+            .ok()?;
+        Some(entries.as_slice()[at].clone())
     }
     /// Retire the changed retained frame and every later point.
     pub(crate) fn forget_from(&self, height: u64, budget: &AllocationBudget) {
@@ -262,6 +283,7 @@ impl QueryCertifiedChain<'_> {
     pub(crate) fn proof_prefix_checkpoint(
         &self,
         parent_source: Hash,
+        proof_bytes: usize,
     ) -> Result<Option<ChargedShared<PrefixCheckpoint>>, ExecutionDeferred> {
         if self.proof_source_genesis.is_none() {
             return Ok(None);
@@ -306,6 +328,7 @@ impl QueryCertifiedChain<'_> {
             height,
             block_hash: prefix.tip.iroha_hash,
             wire,
+            proof_bytes,
             schedule,
             authority,
             proof_source,

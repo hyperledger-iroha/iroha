@@ -777,7 +777,7 @@ def _sccp_action(
             raise TypeError(f"{context}.paused must be a boolean")
     elif action == "activate_light_client_profile":
         version = _uint(record["version"], f"{context}.version", 0xFFFF_FFFF, positive=True)
-        if version < 2:
+        if version == 1 and name != "ton_testnet":
             raise TypeError(
                 f"{context}.version must be at least 2; version 1 is active from genesis"
             )

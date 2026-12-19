@@ -46,6 +46,16 @@ class SccpGovernanceProposalV1Test {
     }
 
     @Test
+    fun firstTonTestnetProfile() {
+        val value = SccpProposalFixtures.proposal("activate_light_client_profile", "ton_testnet")
+        val body = SccpProposalFixtures.body(value)
+        body["version"] = 1
+        read(value)
+        body["version"] = 0
+        assertFailsWith<IllegalArgumentException> { read(value) }
+    }
+
+    @Test
     fun envelopeOrderMultiplicityAndExactIntegerSpelling() {
         val value = SccpProposalFixtures.proposal("remove_staged")
         val proposal = SccpProposalFixtures.inner(value)

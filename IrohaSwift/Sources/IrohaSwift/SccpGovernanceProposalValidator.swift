@@ -153,7 +153,7 @@ struct SccpGovernanceProposalValidator {
         case "set_parameters":
             try parameters(body["next"], "\(label).next")
         case "activate_light_client_profile":
-            try uint(body["version"], "\(label).version", 2...UInt64(UInt32.max))
+            try uint(body["version"], "\(label).version", (Self.networks[net] == "ton_testnet" ? 1 : 2)...UInt64(UInt32.max))
             try bytes(body["profile_hash"], "\(label).profile_hash", nonzero: true)
         case "attest_deployment_progress":
             try progress(body["at"], "\(label).at")

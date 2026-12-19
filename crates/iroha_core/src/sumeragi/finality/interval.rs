@@ -75,6 +75,71 @@ impl<'source> NativeFinalityProofSource<'source> {
         }
     }
 
+    /// Rejoin the exact originally certified frame for a receipt-only read.
+    ///
+    /// Reauthenticates signed genesis in the caller's network, validates the retained
+    /// native authority and frame in the pinned cut, and then rereads its raw source.
+    /// No proof graph or request allocation from the earlier operation survives.
+    pub(crate) fn retained_tip_wire(
+        &self,
+        checkpoint: &ChargedShared<PrefixCheckpoint>,
+        state_budget: &AllocationBudget,
+        owner: &NativeFinalityProofBudget,
+        limits: &NativeFinalityProofIntervalLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<(u64, Hash)>, NativeFinalityProofIntervalError> {
+        let frames = owner.frames();
+        frames.with_deferred_refund_notifications(|_| {
+            let mut progress = || limits.check(cancelled);
+            progress()?;
+            let workspace = owner.workspace()?;
+            let mut cursor = ChargedBuffer::<QueryCertifiedChain<'_>>::new(1, frames)?;
+            let reader = workspace.stage(|| {
+                QueryCertifiedChain::new(
+                    self.chain_id,
+                    self.network,
+                    self.hashes,
+                    self.kura,
+                    frames,
+                    limits.maximum_wire_bytes,
+                )
+            })?;
+            reader.configure_query_cache(QueryCacheOwner::new(state_budget.clone()));
+            cursor.push_reserved(reader);
+            let reader = &cursor.as_slice()[0];
+            progress()?;
+            if checkpoint.height() != limits.to
+                || !workspace.stage(|| reader.resume_proof_prefix(checkpoint))?
+            {
+                return Ok(None);
+            }
+            let (proof_bytes, wire) = checkpoint.verified_tip();
+            if proof_bytes > limits.maximum_response_bytes {
+                return Err(NativeFinalityProofIntervalError::Request);
+            }
+            let (height, source_digest) = reader
+                .proof_source_cut()
+                .ok_or(NativeFinalityProofIntervalError::Source { height: limits.to })?;
+            if height != limits.to {
+                return Err(NativeFinalityProofIntervalError::Source { height });
+            }
+            #[cfg(not(all(test, sumeragi_core_mutation = "HC211")))]
+            join_source(
+                self,
+                owner,
+                limits,
+                checkpoint.join_start(),
+                source_digest,
+                &mut progress,
+                &workspace,
+            )?;
+            #[cfg(all(test, sumeragi_core_mutation = "HC211"))]
+            let _ = source_digest;
+            progress()?;
+            Ok(Some(wire))
+        })
+    }
+
     /// Resume walks from, and retain completed walks in, the owning State's ladder.
     /// Each checkpoint is rechecked against this source's pinned cut before use.
     pub(crate) fn with_checkpoints(
@@ -434,6 +499,7 @@ fn build_interval_in_cache_scope(
                 .map_err(|_| NativeFinalityProofIntervalError::Request)?;
             let mut proofs = ChargedBuffer::new(count, budget)?;
             let mut response_bytes = 0usize;
+            let mut final_proof_bytes = 0;
             let reader = &cursor.as_slice()[0];
             // Continue from the nearest retained prefix below the first target. A frame
             // that no longer matches its checkpoint retires that region and the walk
@@ -478,6 +544,7 @@ fn build_interval_in_cache_scope(
                 progress()?;
                 let length = norito::canonical_frame_len(&retained.proof)
                     .map_err(|_| NativeFinalityProofIntervalError::Request)?;
+                final_proof_bytes = length;
                 response_bytes = response_bytes
                     .checked_add(length)
                     .ok_or(NativeFinalityProofIntervalError::Request)?;
@@ -519,7 +586,7 @@ fn build_interval_in_cache_scope(
             // Optional persistent retention is independent of this proof's validity.
             let checkpoint = match parent_source.zip(source.checkpoints) {
                 Some((parent, (checkpoints, budget))) => {
-                    match reader.proof_prefix_checkpoint(parent) {
+                    match reader.proof_prefix_checkpoint(parent, final_proof_bytes) {
                         Ok(original) => original.map(|original| (checkpoints, budget, original)),
                         Err(original) => {
                             reader.refuse_query_cache(original);

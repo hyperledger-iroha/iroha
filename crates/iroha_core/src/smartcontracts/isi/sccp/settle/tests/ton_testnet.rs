@@ -98,6 +98,17 @@ fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
         0,
     ));
     let mut setup = block.transaction_for_fastpq_testing(Hash::new(b"ton-testnet-escrow"));
+    // This fixture starts after Parliament activated the compiled profile at height 4.
+    store::light_client_profiles::insert(
+        &mut setup,
+        (network, 1),
+        iroha_data_model::sccp::light_client::SccpLcProfileActivationV1 {
+            profile_hash: iroha_sccp::light_client::profile::TON_TESTNET.profile_hash(),
+            activation_height: 4,
+            proposal_id: [4; 32],
+        },
+    )
+    .unwrap();
     install_value_route(
         &mut setup,
         network,

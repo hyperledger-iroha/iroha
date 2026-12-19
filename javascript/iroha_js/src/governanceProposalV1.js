@@ -470,7 +470,7 @@ function normalizeSccpActionPayload(action, value, network, context) {
       break;
     case "activate_light_client_profile":
       result.version = sccpUint32(record.version, `${context}.version`);
-      if (result.version < 2) {
+      if (result.version === 1 && network.network !== "ton_testnet") {
         throw new TypeError(`${context}.version must be at least 2; version 1 is active from genesis`);
       }
       result.profile_hash = byteArray(record.profile_hash, 32, `${context}.profile_hash`, {

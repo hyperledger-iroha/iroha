@@ -346,7 +346,14 @@ mod tests {
         let mut stx = block.transaction();
         let genesis = light_client_profiles(&*stx.world, 4);
         let networks: Vec<_> = genesis.iter().map(|status| status.network).collect();
-        assert_eq!(networks, SCCP_LC_PROFILE_NETWORKS_V1.to_vec());
+        assert_eq!(
+            networks,
+            [
+                SccpNetworkV1::EthereumMainnet,
+                SccpNetworkV1::BscMainnet,
+                SccpNetworkV1::TonMainnet
+            ]
+        );
         let catalog = SccpLcProfileCatalogV1::compiled();
         for status in &genesis {
             assert_eq!(status.version, 1);

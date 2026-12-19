@@ -337,14 +337,15 @@ pub async fn prepare(
     .await
 }
 
-/// Keep this node's verified finality prefixes within one ladder step of its tip.
+/// Keep this node's finite, verified finality ladder warm through its committed tip.
 ///
 /// Retained prefixes are process-local and never persisted: each carries the native
 /// authority that its own walk from signed genesis verified. A restarted node starts
 /// cold, so its first read near the tip would walk the whole chain, which can outlast
 /// the route deadline. From startup on, this worker reads the proof one ladder step
 /// above the nearest retained prefix, under its own heavy-query admission and route
-/// deadline, until the tip is within one step; then it follows the tip. Every step is
+/// deadline, including a final partial step to the current tip. It then sleeps until
+/// a committed height advances. Every step is
 /// an ordinary authenticated read, and client reads resume from each completed one.
 pub async fn keep_prefix_ladder_warm(
     app: SharedAppState,
@@ -363,33 +364,35 @@ async fn keep_prefix_ladder_warm_in_steps(
     let mut pause = LADDER_STEP_RETRY;
     loop {
         let tip = u64::try_from(app.state.committed_height()).unwrap_or(u64::MAX);
-        let floor = app.state.finality_ladder_floor(tip);
-        if tip.saturating_sub(floor) <= step {
+        let next_height = tip.saturating_add(1);
+        let floor = app.state.finality_ladder_floor(next_height);
+        if floor >= tip {
             if !reported {
                 reported = true;
                 iroha_logger::info!(
                     tip,
                     floor,
                     elapsed_ms = started.elapsed().as_millis(),
-                    "finality prefix ladder is within one step of the committed tip"
+                    "finality prefix ladder reached the committed tip"
                 );
             }
             tokio::select! {
                 () = shutdown.receive() => return ToriiCriticalWorkerExit::StoppedByShutdown,
-                () = app.state.wait_for_committed_height(floor + step + 1) => continue,
+                () = app.state.wait_for_committed_height(next_height) => continue,
             }
         }
+        let target = tip.min(floor.saturating_add(step));
         let result = tokio::select! {
             () = shutdown.receive() => return ToriiCriticalWorkerExit::StoppedByShutdown,
-            result = ladder_step(&app, floor + step) => result,
+            result = ladder_step(&app, target) => result,
         };
-        if result.is_ok() && app.state.finality_ladder_floor(tip) > floor {
+        if result.is_ok() && app.state.finality_ladder_floor(next_height) > floor {
             pause = LADDER_STEP_RETRY;
             continue;
         }
         let refusal = result.err().map(|error| error.to_string());
         iroha_logger::warn!(
-            height = floor + step,
+            height = target,
             retry_ms = pause.as_millis(),
             refusal = refusal.as_deref().unwrap_or("its prefix was not retained"),
             "finality prefix ladder step kept no prefix"

@@ -37,6 +37,13 @@ pub const fn route_id_for(network: SccpNetworkV1) -> Option<&'static str> {
     }
 }
 
+/// The three route escrows created by the original signed Taira genesis.
+pub const SCCP_GENESIS_ROUTE_NETWORKS_V1: [SccpNetworkV1; 3] = [
+    SccpNetworkV1::EthereumMainnet,
+    SccpNetworkV1::BscMainnet,
+    SccpNetworkV1::TonMainnet,
+];
+
 /// The external networks with a route, in registry order (§2.3, §4.14.1).
 pub const SCCP_ROUTE_NETWORKS_V1: [SccpNetworkV1; 4] = [
     SccpNetworkV1::EthereumMainnet,

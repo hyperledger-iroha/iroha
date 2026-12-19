@@ -444,6 +444,16 @@ def test_rejects_invalid_static_action_values(action, path, invalid):
         read(value)
 
 
+def test_first_ton_testnet_profile():
+    value = fixture("activate_light_client_profile", "ton_testnet")
+    body = value["payload"]["proposal"]["actions"][0]["payload"]
+    body["version"] = 1
+    read(value)
+    body["version"] = 0
+    with pytest.raises(TypeError):
+        read(value)
+
+
 @pytest.mark.parametrize("name", NETWORKS)
 def test_registration_and_light_client_network_boundaries(name):
     value = fixture("register_route", name)

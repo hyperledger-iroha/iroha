@@ -183,7 +183,7 @@ enacts, and the fast pause panel for pauses only.
 | Failed transfers | Outbound: each message carries a destination-time `deadline_ms`. After it, or once the destination is frozen, anyone voids the nonce on the destination, and Taira refunds on proof of the void (§4.16, §5.1.8). Inbound: prove, then settle; a proof is recorded whenever the revision is not `Staged`, and settlement retries without a proof (§4.12). Undecodable or uncreditable recipients bounce | No value is stranded by a paused, held, retired or frozen destination, or by a temporarily unsettleable claim |
 | New-user claims | Settlement registers a missing recipient account. A recipient with no XOR self-claims fee-exempt, and the fee is deducted from the proceeds (§4.12.4) | No faucet, sponsor program or hosted onboarding |
 | Light-client liveness | Permissionless proof-carrying advances; the in-node keeper, enabled by default, with compiled default public RPC lists; Parliament re-initialization and trusted checkpoints as a last resort (§4.13.4) | Light clients have weak-subjectivity bounds that idle lanes would otherwise exceed. The keeper adds liveness, never trust |
-| Escrow | One core-created escrow account per route, derived without the revision, created at genesis. Core rejects every non-SCCP debit, credit, registration or unregistration of it. `balance(escrow(route)) = Σ_r liability(r) + stranded(route)` (§4.15) | Registration cannot be front-run, and upgradable executor code cannot drain escrow |
+| Escrow | One core-created escrow account per route, derived without the revision. Genesis creates the three original escrows. The first enacted TON testnet profile creates its empty escrow. Core rejects every non-SCCP debit, credit, registration or unregistration of it. `balance(escrow(route)) = Σ_r liability(r) + stranded(route)` (§4.15) | Registration cannot be front-run, and upgradable executor code cannot drain escrow |
 | Governance | In production, a bonded citizen or a holder of `CanProposeSccpRouteGovernance` submits `ProposeSccpRouteGovernance`. A binding jury approves it and the resulting certificate authorizes block-start enactment. The expected head is scoped per SCCP subject. `RegisterRoute` pins a retained committee generation. Taira recomputes the TON and EVM deployment addresses. SCCP attempts and their progress transitions are permissionless and core-derived. Parliament registration requires the binding ballot and reconciliation (§10.2). On a test network, the operator selected by Global genesis may register a route directly under §4.14.8. | In production, citizens govern routes through Parliament. Per-subject heads keep independent proposals from superseding each other |
 | Destination pause | Two tracks reach destinations as control leaves that carry the revision's complete pause state: track 1 (Parliament) and track 2 (fast pause). The effective pause is the Parliament pause or an unexpired fast pause; fast pauses expire on the destination by time alone. Burns, checkpoints, rotations, voids and controls are never paused (§3.4, §5.1.6) | One authority per track, no privileged key on the destination, and lapses need no relay |
 | Fast pause | Pause-only. A standing panel, a disjoint backup and a reserve are drawn from the epoch-boundary beacon pulse outside the Parliament attempt reducer. Either panel decides by public, account-signed endorsements; pauses lapse automatically and can be renewed; the Parliament can lift, confirm or suspend (§4.14.7) | A brake whose latency is minutes rather than a full Parliament round, that cannot do anything but delay |
@@ -2121,6 +2121,12 @@ sccp_light_client_profiles:    (SccpNetworkV1, u32 version) → SccpLcProfileAct
 
 #### 4.13.2 Instructions and weak subjectivity
 
+Taira's signed genesis commits the Ethereum, BSC and TON mainnet V1 profiles in that
+order. A validator may compile the TON testnet profile before Parliament enacts
+`ActivateLightClientProfile(TonTestnet, 1, profile_hash)`. Its hash first enters the
+active selection in the following block. Before that height its verifier is unavailable.
+The TON mainnet V1 profile retains its original network identity and byte encoding.
+
 | Instruction | Permission | Effect |
 |---|---|---|
 | `InitializeLightClient` | Parliament-enacted action only (§4.14.3) | Installs params and a bootstrap set (weak-subjectivity checkpoint). Used when a route is first registered, after a freeze, after staleness and after every Taira reset |
@@ -2144,30 +2150,34 @@ compiled chain profile (`iroha_sccp::light_client::profile`), never to
 `params`. Each network's profiles are versioned and append-only: version `v` is
 the `v`-th compiled profile, a release only ever appends a version, and the
 profile hash of a version is the keccak of its canonical policy bytes (every
-profile field and the verifier's fixed bounds). Version 1 is active from
-genesis on each external network, including TON testnet. Parliament initializes the
-testnet client from a fresh masterchain key block with `InitializeLightClient`. A later version (a new fork, or a later `supported_until`) becomes
-active only through a Parliament-enacted `ActivateLightClientProfile { network,
-version, profile_hash }` (§4.14.3), which records
+profile field and the verifier's fixed bounds). Taira's signed genesis activates
+version 1 for Ethereum mainnet, BSC mainnet and TON mainnet. TON testnet
+has no active version at genesis. Parliament enacts its first version through
+`ActivateLightClientProfile { network, version, profile_hash }` (§4.14.3).
+That enactment also installs the empty, deterministic route escrow.
+Once that version is active, Parliament can initialize the client from a fresh
+masterchain key block with `InitializeLightClient`. Every subsequent profile
+upgrade also requires this activation action. Enactment records
 `sccp_light_client_profiles[(network, version)]` with `activation_height =
 enacting block + 1`; the enacting block itself still runs the previous version.
 At Taira height `h` a network's active version is its highest recorded version
-with `activation_height ≤ h`, else version 1. Every advance, proof,
+with `activation_height ≤ h`. An empty history selects the genesis version for
+the original three networks and leaves TON testnet unavailable. Every advance, proof,
 equivocation report, bootstrap and usability check executing at `h` runs under
 the versions active at `h`. Any advance or proof signed beyond the active
 version's `supported_until` fails closed; once an extending version is
 activated, the same light client continues with no freeze or re-initialization.
 
 Every block's confidential feature digest binds the active version and profile
-hash of every network at its height (version 1's compiled hash when none is
-recorded), not the compiled profiles themselves. A release that only appends a
+hash of each active network at its height. The first enacted TON testnet
+profile extends this commitment from its activation height. A release that only appends a
 version not yet activated therefore computes the same digest, accepts the same
 blocks and replays historical blocks unchanged; mixed releases agree until an
 activation. The profile hash covers profile fields and fixed bounds, not
 verifier code, so a release that changes what an already-numbered version
 accepts must append a new version instead of editing the verifier under the old
 number. Height-independent identities (the p2p handshake, genesis signing and
-snapshot identities) bind the version-1 hashes rather than the active ones, so
+snapshot identities) bind the three original version-1 hashes, so
 peers at different heights still connect across an activation. Activation is a
 release obligation: every validator must run a release that compiles the
 version, with exactly the recorded hash, before the enactment height. A release
@@ -3541,8 +3551,10 @@ are operator-governed.
 
 - **One escrow per route.** It is `sccp_route_escrow_account_id_v1(network_id,
   route_id, "xor")`, derived without the revision and non-signable.
-  `InitializeSccpV1` creates it in genesis for all four routes, so it cannot
-  be front-run. Core rejects every ordinary `Register<Account>` and
+  `InitializeSccpV1` creates the three original escrows in genesis. The first
+  enacted TON testnet profile creates its empty escrow and route atomically.
+  The upgrade reserves its derived account ID against ordinary registration.
+  An occupied account on retained history causes the enactment to fail. Core rejects every ordinary `Register<Account>` and
   `Unregister<Account>` of an escrow id, whatever the executor.
 - **Core custody guards.** `ensure_not_sccp_escrow_source` and
   `ensure_not_sccp_escrow_destination` in
@@ -3749,7 +3761,7 @@ changed. Deleted: `SubjectCreated`, `AttestationSigned`, `BlockAttested`,
   token metadata and the wallet UI ("Taira test XOR; redeemable only on Taira
   network `<NetworkId>`").
 - **Genesis and the reset configuration MUST seed** `InitializeSccpV1`
-  (creating generation 1 and the four escrows, and no route) and everything
+  (creating generation 1 and the three original escrows, and no route) and everything
   the Parliament needs (§4.14.5). A test network MAY also set the separate
   custom chain parameter `sccp_test_network_operator` (§4.14.8):
   - in genesis: each citizen's account, bond, fee float and `RegisterCitizen`,

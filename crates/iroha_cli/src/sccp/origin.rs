@@ -1120,7 +1120,7 @@ fn authenticate_light_client_profiles(
     policy_hash: [u8; 32],
 ) -> Result<iroha_sccp::light_client::profile::SccpChainProfilesV1> {
     use iroha::data_model::sccp::light_client::SccpLcProfileActivationV1;
-    use iroha_sccp::light_client::profile::GENESIS_PROFILE_VERSION;
+    use iroha::data_model::sccp::light_client::sccp_genesis_profile_version;
     ensure!(
         committed_height == world.height(),
         "profile discovery is not at the selected original cut"
@@ -1132,7 +1132,8 @@ fn authenticate_light_client_profiles(
         .ok_or_else(|| eyre!("next profile height overflows"))?;
     let mut domain = Vec::new();
     for selected in selected_profiles {
-        if selected.version == GENESIS_PROFILE_VERSION {
+        let genesis_version = sccp_genesis_profile_version(selected.network);
+        if selected.version == genesis_version {
             ensure!(
                 selected.activation_height.is_none() && selected.proposal_id.is_none(),
                 "genesis profile carries an invented activation"
@@ -1159,8 +1160,7 @@ fn authenticate_light_client_profiles(
         }
         // resolve_profiles bounded this version by the finite locally compiled catalog.
         domain.extend(
-            ((GENESIS_PROFILE_VERSION + 1)..=selected.version)
-                .map(|version| (selected.network, version)),
+            ((genesis_version + 1)..=selected.version).map(|version| (selected.network, version)),
         );
     }
     world.verify_table_keys_within("world.sccp_light_client_profiles", &domain)?;
@@ -1184,16 +1184,16 @@ mod profile_tests {
         let active = catalog.genesis();
         let rows: Vec<_> = SCCP_LC_PROFILE_NETWORKS_V1
             .into_iter()
-            .map(|network| {
-                let profile = active.get(network).unwrap();
-                iroha_sccp::api::SccpLcProfileStatusV1 {
+            .filter_map(|network| {
+                let profile = active.get(network)?;
+                Some(iroha_sccp::api::SccpLcProfileStatusV1 {
                     network,
                     version: profile.version,
                     profile_hash: profile.profile_hash,
                     activation_height: None,
                     proposal_id: None,
                     supported_until_ms: None,
-                }
+                })
             })
             .collect();
         let authenticate = |entries| {

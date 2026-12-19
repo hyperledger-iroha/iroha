@@ -52,6 +52,14 @@ pub const SCCP_LC_DEFAULT_MAX_PROOF_BYTES_V1: u32 = 1_048_576;
 /// Compiled light-client profile version every network runs before any activation (§4.13.2).
 pub const SCCP_LC_GENESIS_PROFILE_VERSION_V1: u32 = 1;
 
+/// Highest profile version committed before any governed activation on the original chain.
+pub const fn sccp_genesis_profile_version(network: SccpNetworkV1) -> u32 {
+    match network {
+        SccpNetworkV1::TonTestnet | SccpNetworkV1::SoraTaira => 0,
+        _ => SCCP_LC_GENESIS_PROFILE_VERSION_V1,
+    }
+}
+
 /// Stored parameters of one light client (§4.13.1).
 ///
 /// The source-chain fork schedule and its `supported_until` belong to a compiled chain profile

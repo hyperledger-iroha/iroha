@@ -39,7 +39,7 @@ use iroha_data_model::{
     asset::{AssetDefinition, AssetDefinitionId},
     sumeragi_finality::{
         MAX_WORLD_STATE_SNAPSHOT_BYTES_V1, MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1,
-        WorldStateSnapshotEntryV1, WorldStateSnapshotV1,
+        WorldStateRootReferenceV1, WorldStateSnapshotEntryV1, WorldStateSnapshotV1,
     },
 };
 use iroha_model_base::state_path::StatePath;
@@ -445,6 +445,15 @@ fn reconstruct(
     cut: &CutCapsule,
     budget: &AllocationBudget,
 ) -> Result<CapturedSnapshot, WorldStateSnapshotError> {
+    reconstruct_with_reference(captured, cut, budget, None)
+}
+
+fn reconstruct_with_reference(
+    captured: &CapturedSnapshot,
+    cut: &CutCapsule,
+    budget: &AllocationBudget,
+    reference: Option<&WorldStateRootReferenceV1>,
+) -> Result<CapturedSnapshot, WorldStateSnapshotError> {
     let count = usize::try_from(cut.entries).map_err(|e| e.to_string())?;
     let mut collector = SnapshotCollector::new(budget, count, 0)?;
     let mut seen = ChargedBuffer::new(cut.changes().len(), budget)?;
@@ -486,7 +495,11 @@ fn reconstruct(
     // Selections change at block start, never in an apply-time tail, so the cut keeps the
     // captured World's schema.
     let reconstructed = collector.finish(captured.snapshot.schema_hash)?;
-    if reconstructed.snapshot.root().map_err(|e| e.to_string())? != cut.root {
+    let root = match reference {
+        Some(reference) => reference.root_for(&reconstructed.snapshot),
+        None => reconstructed.snapshot.root(),
+    };
+    if root.map_err(|error| error.to_string())? != cut.root {
         return Err("World cut complete preimages do not reconstruct certified R".into());
     }
     Ok(reconstructed)
@@ -1257,12 +1270,32 @@ impl State {
             Option<&Vec<u8>>,
         ) -> Result<T, String>,
     ) -> Result<T, WorldStateSnapshotError> {
+        self.with_native_multisig_execution_snapshot_with_reference_v1(tip, keys, budget, None, consume)
+    }
+
+    /// Publish the same complete certified cut with optional precomputed World arithmetic.
+    ///
+    /// # Errors
+    /// Propagates the original tip, state, acquisition, allocation and consumer checks.
+    pub fn with_native_multisig_execution_snapshot_with_reference_v1<T>(
+        &self,
+        tip: &CommittedBlock,
+        keys: &[iroha_model_base::state_path::StatePath; 2],
+        budget: &AllocationBudget,
+        reference: Option<&WorldStateRootReferenceV1>,
+        consume: impl FnOnce(
+            &WorldStateSnapshotV1,
+            Option<&Vec<u8>>,
+            &Vec<u8>,
+            Option<&Vec<u8>>,
+        ) -> Result<T, String>,
+    ) -> Result<T, WorldStateSnapshotError> {
         use crate::smartcontracts::isi::multisig::multisig_proposal_terminal_execution_state_key;
         use iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus;
         if keys[0] == keys[1] {
             return Err("World snapshot target keys must differ".into());
         }
-        self.with_native_world_state_snapshot_cut_v1(tip, None, budget, |snapshot, world| {
+        self.with_native_world_state_snapshot_cut_with_reference_v1(tip, None, budget, reference, |snapshot, world| {
             let _decode_scratch = budget.try_reserve_bytes(512 * 1024)?;
             let original =
                 |key: &iroha_model_base::state_path::StatePath| -> Result<&Vec<u8>, String> {
@@ -1421,6 +1454,20 @@ impl State {
             &WorldBlock<'_>,
         ) -> Result<T, WorldStateSnapshotError>,
     ) -> Result<T, WorldStateSnapshotError> {
+        self.with_native_world_state_snapshot_cut_with_reference_v1(tip, read_authority, budget, None, consume)
+    }
+
+    fn with_native_world_state_snapshot_cut_with_reference_v1<T>(
+        &self,
+        tip: &impl SnapshotCut,
+        read_authority: Option<&AccountId>,
+        budget: &AllocationBudget,
+        reference: Option<&WorldStateRootReferenceV1>,
+        consume: impl FnOnce(
+            &WorldStateSnapshotV1,
+            &WorldBlock<'_>,
+        ) -> Result<T, WorldStateSnapshotError>,
+    ) -> Result<T, WorldStateSnapshotError> {
         let publication_release = self.view_publication_release();
         let generation = self.state_view_generation();
         if !generation.is_multiple_of(2) {
@@ -1475,7 +1522,7 @@ impl State {
                 require_names_read_authority(&world, authority)?;
             }
             let captured = capture(&world, expected, budget)?;
-            let certified = reconstruct(&captured, &cut, budget)?;
+            let certified = reconstruct_with_reference(&captured, &cut, budget, reference)?;
             consume(&certified.snapshot, &world)
         };
         finish_snapshot_result(result, || {

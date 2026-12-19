@@ -281,7 +281,8 @@ internal object ParliamentProposalValidatorV1 {
             "set_taira_paused", "set_destination_paused" ->
                 require(value["paused"] is Boolean) { "$label.paused must be a boolean" }
             "activate_light_client_profile" -> {
-                sccpUint(value["version"], "$label.version", 2, 0xffff_ffffL)
+                val firstVersion = if (network == "ton_testnet") 1L else 2L
+                sccpUint(value["version"], "$label.version", firstVersion, 0xffff_ffffL)
                 bytes(value["profile_hash"], 32, "$label.profile_hash", true)
             }
             "install_trusted_checkpoint" -> {
