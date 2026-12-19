@@ -96,14 +96,17 @@ pub(super) fn serialize<T: SerializePayload + Ord>(
         *bytes = start..arena_bytes;
     }
     let mut arena = exact_scratch::<u8>(arena_bytes)?;
-    arena.resize(arena_bytes, 0);
+    // The measured ranges are contiguous. Append each key under its own
+    // exact bound and verify the destination before using its range.
     for (index, bytes) in tied_slots(&mut keys) {
-        let mut destination = &mut arena[bytes.clone()];
         write_counted_payload(
             items[index],
-            &mut Encoder::new(&mut destination),
+            &mut Encoder::for_buffer(&mut arena),
             bytes.len(),
         )?;
+        if arena.len() != bytes.end {
+            return Err(Error::LengthMismatch);
+        }
     }
     // Framed bytes still use the admitted keys, but equal u8 values always
     // have identical payloads and are already in canonical order.

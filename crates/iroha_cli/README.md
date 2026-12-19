@@ -1149,6 +1149,16 @@ The low-level `iroha contract` commands inspect artifacts, derive addresses,
 manage aliases, perform calls and views, and run local bytecode diagnostics.
 They do not own another project manifest or package build workflow.
 
+### Generate a minimal contract manifest
+
+`iroha tools ivm manifest-gen --file contract.to` verifies the compiled
+contract, including its embedded interface and executable instructions, and
+prints its `code_hash` and `abi_hash`. Generic IVM programs have no contract
+manifest. The command checks the artifact's declared host profile offline.
+Execution still requires that profile to be admitted by the target root.
+Manifest generation, local debugging and simulation accept at most the
+48-byte header plus a 1 MiB program image, including for Base64 input.
+
 ### Execute IVM transaction
 
 Use `--path` to submit an IVM bytecode file (typically a `.to` file produced by

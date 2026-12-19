@@ -25,7 +25,7 @@ def test_checked_in_compile_time_assets_and_preimages_are_exact() -> None:
     assert counts == MODULE.AuditCounts(
         manifests=10,
         assets=82,
-        bytes=320_569,
+        bytes=322_249,
         source_preimages=89,
     )
 

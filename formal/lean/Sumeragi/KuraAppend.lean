@@ -178,6 +178,26 @@ def appendOutputMerkle (f : Frame) (prepared : Option PreparedIdentity) (eligibl
       cases eligible <;> simp [appendOutputMerkle, Frame.outputMerkleOk, usePrepared, p.nodes]
     · simp [appendOutputMerkle, Frame.outputMerkleOk, usePrepared, h]
 
+/-- The index borrows the staged graph and its preparation through one store call.
+Their identities can differ on substitution. A public store or reload supplies none. -/
+structure IndexWitness where
+  staged : Frame
+  prepared : PreparedIdentity
+
+/-- Check both allocation links at the index boundary. Eligibility here includes
+the current archive limit, an unspecialized unmetered codec root and closed Network
+rows. It is independent of eligibility before durable I/O. -/
+def indexOutputsValid (f : Frame) (witness : Option IndexWitness) (eligible : Bool) : Bool :=
+  let prepared := witness.bind fun w => if w.staged == f then some w.prepared else none
+  f.hasResults && f.proposalCommitmentsOk && appendOutputMerkle f prepared eligible
+
+/-- For every fresh append or exact retry, the index's complete output verdict
+agrees with full validation, including when the witness or current scope differs. -/
+theorem indexOutputsValid_exact (f : Frame) (witness : Option IndexWitness) (eligible : Bool) :
+    indexOutputsValid f witness eligible =
+      (f.hasResults && f.proposalCommitmentsOk && f.outputMerkleOk) := by
+  simp [indexOutputsValid]
+
 structure Env where
   pool : Nat
   instanceId : Nat
@@ -567,11 +587,14 @@ private def publicationControls : Prop :=
     write {env with preparedIdentity := some prepared, reuseEligible := true} b qc =
       .ok (.appended f) ∧
     appendOutputMerkle badTree (some prepared) true = false ∧
+    indexOutputsValid badTree (some ⟨f,prepared⟩) true = false ∧
+    indexOutputsValid badTree (some ⟨badTree,prepared⟩) true = false ∧
+    indexOutputsValid badStructure (some ⟨badStructure,structurePrepared⟩) true = false ∧
     validate {env with preparedIdentity := some structurePrepared, reuseEligible := true}
       badStructure = .error invalid
 
 example : publicationControls := by
-  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
 private def Part.rustCheck : Part → String
   | .header => "norito::verify_exact_canonical_frame(body.header(), certificate.consensus_header())
@@ -628,8 +651,12 @@ private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &
         if !matches_payload(executed, body.payload().as_slice())? {
             return Err(invalid(\"staged proposal differs from the original signed payload\").into());
         }
+        let witness = prepared.as_ref().map(|prepared| PreparedIndexWitness {
+            block: executed,
+            prepared,
+        });
         self.kura
-            .store_block(executed.clone())
+            .store_block_with_index_witness(executed.clone(), witness)
             .map_err(io::Error::other)?;
         self.staging.record_append(&staged, identity);
         Ok(())
@@ -647,10 +674,16 @@ then holds. The `*_exact` theorems show that each Rust order returns exactly wha
 original order returns, including every refusal and its first error. The laws, as
 discharged in Rust:
 
-* `Seal`: only `attach_execution_outputs` mints one, right after `set_execution_outputs`
-  accepted the value under the frozen write-once limits (it builds the output tree from
-  the actual leaves and checks rows, structure, proposal commitments and the frame
-  limit). The identity is measured on that value before any other change.
+* `Seal` is minted by `attach_execution_outputs` after `OutputProposal::install`
+  accepts the value under the frozen write-once limits. The exclusive owner lends
+  only a shared proposal through the last commitment check. Reuse requires only
+  External entries with memoized intents and an unmetered root without ambient
+  decode flags on that same borrow. In particular the registry-sensitive outer hash
+  of a sealed reveal is always checked again. The consuming install
+  validates the actual rows, structure, policy and frame limit. Its optional scheduler
+  can only run the supplied job. Each indexed leaf uses its original row, and each
+  parent reads the same ordered pair after both children have joined. Declined jobs
+  rebuild serially. The identity is measured before any other change.
 * `structure_canonical`, `rows_canonical`, `leaves_canonical`: those checks read only
   values that the canonical certificate-free wire carries. The cached internal nodes
   are not on the wire; `parentsOk` checks them.
@@ -1084,6 +1117,30 @@ end SealBound
 /-- Token-checked complete methods from the global Kura publication path. -/
 def rustRules : List (String × String) := [
   ("kuraWrite", writeRust),
+  ("kuraIndexWitness", r#"pub(crate) fn covers(&self, indexed: &SignedBlock) -> bool {
+        use iroha_data_model::block::execution_output::ExecutionOutputV1;
+
+        std::ptr::eq(self.block.as_ref(), indexed)
+            && self.prepared.for_block(self.block).is_some()
+            && norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+            && indexed.execution_outputs().iter().all(|output| {
+                matches!(output, ExecutionOutputV1::Network(row)
+                    if matches!(&*row.result, Ok(steps) if steps.is_empty())
+                        && row.result.batch_transfer_outcomes().is_empty()
+                        && row.result.contract_events().is_empty()
+                        && row.completions.is_empty())
+            })
+    }"#),
+  ("kuraIndexValidation", r#"fn index_outputs_valid(block: &SignedBlock, witness: Option<PreparedIndexWitness<'_>>) -> bool {
+        if witness.is_some_and(|witness| witness.covers(block)) {
+            #[cfg(test)]
+            INDEX_TREE_REUSES.set(INDEX_TREE_REUSES.get() + 1);
+            block.validate_execution_result_structure().is_ok()
+        } else {
+            block.validate_output_merkle_cache().is_ok()
+        }
+    }"#),
   ("kuraAppendDelegate", "fn append(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
         self.write(body, qc)
     }"),

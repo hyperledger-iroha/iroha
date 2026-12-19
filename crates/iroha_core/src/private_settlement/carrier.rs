@@ -14,7 +14,7 @@ use iroha_data_model::{
         RegisterAtomicPrivateSettlementPrepareV1,
     },
     nexus::PrivateSettlementCommitBundleV1,
-    transaction::{Executable, SignedTransaction},
+    transaction::{Executable, SignedTransaction, signed::EncodeRefusal},
 };
 use thiserror::Error;
 
@@ -137,6 +137,39 @@ impl PrivateSettlementCarrierBindingV1 {
     }
 }
 
+/// Classify while the caller's encode-work scope is still active, as in transaction admission.
+fn carrier_encoding_error(
+    part: &str,
+    error: norito::Error,
+) -> ExecutionAttemptError<ValidationFail> {
+    if let Some(reason) = crate::tx::encode_refusal_deferral(EncodeRefusal::classify(&error)) {
+        return ExecutionAttemptError::Deferred(reason.into());
+    }
+    ValidationFail::InternalError(format!(
+        "failed to encode private-settlement {part}: {error}"
+    ))
+    .into()
+}
+
+/// Count the complete canonical signed frame for a private-settlement carrier.
+///
+/// This measures the original transaction without granting a binding or checking its authority.
+///
+/// # Errors
+/// Local resource refusals defer admission. An unencodable frame or overflow fails closed.
+pub fn private_settlement_carrier_frame_bytes_v1(
+    transaction: &SignedTransaction,
+) -> Result<u64, ExecutionAttemptError<ValidationFail>> {
+    let wire = transaction
+        .wire_plan_v1()
+        .map_err(|error| carrier_encoding_error("carrier transaction", error))?;
+    SignedTransaction::canonical_frame_len_from_wire_len_v1(wire.wire_length())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(|| {
+            ValidationFail::InternalError("private carrier frame length overflows".into()).into()
+        })
+}
+
 /// Derive the optional one-shot carrier identity from a signed transaction.
 ///
 /// Ordinary transactions return `Ok(None)`. If a carrier is present, the
@@ -189,17 +222,9 @@ pub fn signed_private_settlement_carrier_binding_v1(
             .validate_shape()
             .map_err(|_| not_permitted())?;
         let payload_digest = private_settlement_commit_bundle_digest_v1(&carrier.commit_bundle)
-            .map_err(|error| {
-                ValidationFail::InternalError(format!(
-                    "failed to encode private-settlement commit bundle: {error}"
-                ))
-            })?;
+            .map_err(|error| carrier_encoding_error("commit bundle", error))?;
         let instruction_digest = private_settlement_carrier_instruction_digest_v1(carrier)
-            .map_err(|error| {
-                ValidationFail::InternalError(format!(
-                    "failed to encode private-settlement carrier: {error}"
-                ))
-            })?;
+            .map_err(|error| carrier_encoding_error("carrier", error))?;
         (manifest, payload_digest, instruction_digest)
     } else if let Some(carrier) =
         instruction.downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
@@ -215,14 +240,9 @@ pub fn signed_private_settlement_carrier_binding_v1(
         {
             return Err(not_permitted());
         }
-        let instruction_digest = private_settlement_prepare_lock_carrier_instruction_digest_v1(
-            carrier,
-        )
-        .map_err(|error| {
-            ValidationFail::InternalError(format!(
-                "failed to encode private-settlement Prepare-lock carrier: {error}"
-            ))
-        })?;
+        let instruction_digest =
+            private_settlement_prepare_lock_carrier_instruction_digest_v1(carrier)
+                .map_err(|error| carrier_encoding_error("Prepare-lock carrier", error))?;
         (
             &carrier.barrier.manifest,
             carrier.barrier.prepared_bundle_digest,
@@ -230,17 +250,12 @@ pub fn signed_private_settlement_carrier_binding_v1(
         )
     } else if let Some(carrier) = instruction.downcast_ref::<AbortAtomicPrivateSettlementV1>() {
         carrier.manifest.validate().map_err(|_| not_permitted())?;
-        let payload_digest = carrier.manifest.manifest_digest().map_err(|error| {
-            ValidationFail::InternalError(format!(
-                "failed to encode private-settlement abort manifest: {error}"
-            ))
-        })?;
+        let payload_digest = carrier
+            .manifest
+            .manifest_digest()
+            .map_err(|error| carrier_encoding_error("abort manifest", error))?;
         let instruction_digest = private_settlement_abort_carrier_instruction_digest_v1(carrier)
-            .map_err(|error| {
-                ValidationFail::InternalError(format!(
-                    "failed to encode private-settlement abort carrier: {error}"
-                ))
-            })?;
+            .map_err(|error| carrier_encoding_error("abort carrier", error))?;
         (&carrier.manifest, payload_digest, instruction_digest)
     } else {
         return Err(not_permitted());
@@ -253,20 +268,7 @@ pub fn signed_private_settlement_carrier_binding_v1(
     {
         return Err(not_permitted());
     }
-    let wire = transaction.wire_plan_v1().map_err(|error| {
-        ValidationFail::InternalError(format!(
-            "failed to encode private-settlement carrier transaction: {error}"
-        ))
-    })?;
-    let canonical_bytes =
-        SignedTransaction::canonical_frame_len_from_wire_len_v1(wire.wire_length()).ok_or_else(
-            || ValidationFail::InternalError("private carrier frame length overflows".into()),
-        )?;
-    let signed_transaction_bytes = u64::try_from(canonical_bytes).map_err(|_| {
-        ValidationFail::InternalError(
-            "private-settlement carrier transaction is too large".to_owned(),
-        )
-    })?;
+    let signed_transaction_bytes = private_settlement_carrier_frame_bytes_v1(transaction)?;
     let mut binding = PrivateSettlementCarrierBindingV1::new(
         payload_digest,
         instruction_digest,
@@ -559,6 +561,51 @@ pub(crate) mod tests {
         assert_eq!(
             binding.consume(bundle_digest, instruction_digest, 1024),
             Err(PrivateSettlementCarrierBindingErrorV1::AlreadyConsumed)
+        );
+    }
+
+    #[test]
+    fn carrier_frame_measurement_defers_local_work_and_rejects_unencodable_values() {
+        use ivm::error::ExecutionDeferral;
+        use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+
+        let (bundle, sponsor) = certified_commit_bundle_fixture();
+        let transaction = TransactionBuilder::new(
+            bundle.manifest.network_id,
+            bundle.manifest.sponsor().clone(),
+            bundle.manifest.public_fee_intent.clone(),
+        )
+        .with_instructions([FinalizeAtomicPrivateSettlementV1::new(bundle)])
+        .sign(sponsor.private_key());
+        let exhausted = EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: usize::MAX,
+        };
+        let mut failure = None;
+        let result = with_bounded_encode_work(exhausted, || {
+            failure = private_settlement_carrier_frame_bytes_v1(&transaction).err();
+            assert!(matches!(
+                carrier_encoding_error("carrier", norito::Error::NonCanonicalEncoding),
+                ExecutionAttemptError::Rejected(ValidationFail::InternalError(_))
+            ));
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(matches!(
+            failure,
+            Some(ExecutionAttemptError::Deferred(original))
+                if original.reason() == ExecutionDeferral::ActiveMemoryCapacity
+        ));
+        assert!(matches!(
+            carrier_encoding_error("carrier", norito::Error::AllocationFailed { bytes: 64 }),
+            ExecutionAttemptError::Deferred(original)
+                if original.reason() == ExecutionDeferral::AllocationUnavailable
+        ));
+        assert_eq!(
+            private_settlement_carrier_frame_bytes_v1(&transaction).unwrap(),
+            transaction.canonical_frame_len().unwrap() as u64,
         );
     }
 

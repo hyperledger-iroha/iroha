@@ -15,7 +15,10 @@ Recompile source and sign a new manifest when changing the ABI.
 
 The [profile registry](../../crates/ivm_abi/src/profile.rs) maps each named policy
 to its descriptor. Runtime lifecycle and generic carrier operations require
-the corresponding committed selection. A declared hash alone grants no permission.
+the corresponding committed selection. The lifecycle host requires a deployable
+contract with a `CNTR` interface. The generic carrier host accepts only raw
+programs without `CNTR` or `DBG1`. Kotodama test harnesses use the ordinary
+host. A declared hash alone grants no permission.
 A nested call requires the same policy at both ends. A prepared cache entry for
 a different policy cannot satisfy a request, even on an identical code hash.
 Manifest registration and instance activation recheck the current ZK trace

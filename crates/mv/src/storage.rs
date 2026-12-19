@@ -8,8 +8,11 @@ use concread::bptree::{
     BptreeMapReadTxn, BptreeMapWriteTxn, Iter, MapMode, NodeCloning, OwnedWriteError, RangeIter,
     Untracked,
 };
-use std::{borrow::Borrow, collections::BTreeSet, ops::RangeBounds};
+use std::{borrow::Borrow, ops::RangeBounds};
 
+#[path = "storage/ordinary_touches.rs"]
+mod ordinary_touches;
+use ordinary_touches::OrdinaryTouches;
 #[path = "storage/detached_publication.rs"]
 mod detached_publication;
 #[path = "storage/frozen_read.rs"]
@@ -1154,7 +1157,7 @@ mod block {
     // owning variant drops its keys before the parent guard, in field order.
     pub(super) enum TransactionChanges<'block, K: Key> {
         Unopened(Option<&'block mut bool>),
-        Untracked(BTreeSet<K>, ParentFailure<'block>),
+        Untracked(OrdinaryTouches<K>, ParentFailure<'block>),
         Admitted(super::touches::SortedTouches<K>, ParentFailure<'block>),
     }
     impl<'block, K: Key> TransactionChanges<'block, K> {
@@ -1165,7 +1168,7 @@ mod block {
             }
         }
 
-        fn untracked_iter(&self) -> std::collections::btree_set::Iter<'_, K> {
+        fn untracked_iter(&self) -> super::ordinary_touches::Iter<'_, K> {
             match self {
                 Self::Unopened(_) => Default::default(),
                 Self::Untracked(touches, _) => touches.iter(),
@@ -1175,10 +1178,10 @@ mod block {
             }
         }
 
-        fn untracked_mut(&mut self) -> &mut BTreeSet<K> {
+        fn untracked_mut(&mut self) -> &mut OrdinaryTouches<K> {
             if let Self::Unopened(parent) = self {
                 let parent = parent.take().expect("original parent");
-                *self = Self::Untracked(BTreeSet::new(), ParentFailure::new(parent));
+                *self = Self::Untracked(OrdinaryTouches::default(), ParentFailure::new(parent));
             }
             let Self::Untracked(touches, _) = self else {
                 panic!("untracked transaction requires its original touch mode")
@@ -2425,7 +2428,7 @@ mod quantity_write_observation_tests {
         assert!(catch_unwind(AssertUnwindSafe(|| child.insert(FailingKey, 1))).is_err());
         // Failure preceded both tree edits, but already installed the cleanup guard.
         assert!(
-            matches!(&child.changes, TransactionChanges::Untracked(keys, _) if keys.is_empty())
+            matches!(&child.changes, TransactionChanges::Untracked(keys, _) if keys.iter().len() == 0)
         );
         assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
         assert_eq!(block.write_observation(), (false, 0));

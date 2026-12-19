@@ -53,9 +53,9 @@ pub(crate) use ordinary_iterable::predicate_json_value_for_execution as ordinary
 pub use ordinary_memory::{
     ORDINARY_ABI_VERSION_SOURCE_BYTES, ORDINARY_NAME_ID_SOURCE_BYTES,
     ORDINARY_QUERY_FIXED_CONTAINER_OVERHEAD_BYTES, ORDINARY_QUERY_RETAINED_ITEM_OVERHEAD_BYTES,
-    OrdinaryQueryExecutionLimitError, OrdinaryQueryExecutionLimits, OrdinaryQueryMemoryLease,
-    OrdinaryQueryMemoryReservation, SIGNED_QUERY_SHAPE_NOT_ADMITTED, TORII_COLLECTION_ENDPOINTS,
-    signed_query_shape_not_admitted,
+    ORDINARY_TRIGGER_SOURCE_BYTES, OrdinaryQueryExecutionLimitError, OrdinaryQueryExecutionLimits,
+    OrdinaryQueryMemoryLease, OrdinaryQueryMemoryReservation, SIGNED_QUERY_SHAPE_NOT_ADMITTED,
+    TORII_COLLECTION_ENDPOINTS, signed_query_shape_not_admitted,
 };
 pub(crate) use ordinary_memory::{
     OrdinaryQueryCursorBinding, OrdinaryQueryCursorMemory, OrdinaryQueryCursorPolicy,

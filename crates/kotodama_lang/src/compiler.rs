@@ -1701,6 +1701,8 @@ pub struct CompilerOptions {
     /// Force ZK mode bit in header even if program does not use ZK operations.
     pub force_zk: bool,
     /// Exact named ABI V1 host profile required by the generated artifact.
+    /// Generic carriers accept only raw programs. Kotodama emits contracts
+    /// for the ordinary or lifecycle host and test harnesses for the ordinary host.
     /// This compiler option grants no root permission; governance must select the same profile.
     pub host_policy: crate::SyscallPolicy,
     /// Trace bound written into the header of a ZK-mode artifact: one built with `force_zk` or
@@ -3054,16 +3056,23 @@ impl Compiler {
         typed: TypedProgram,
         source_name: Option<&str>,
     ) -> Result<LoweredCompilation, DiagnosticBundle> {
-        if self.opts.mode == CompilerMode::Test
-            && self.opts.host_policy != crate::SyscallPolicy::AbiV1
-        {
+        let incompatible = match (self.opts.host_policy, self.opts.mode) {
+            (crate::SyscallPolicy::AbiV1GenericCarrier, _) => Some(
+                "the generic carrier host accepts only raw IVM programs without a contract interface or test harness",
+            ),
+            (crate::SyscallPolicy::AbiV1RuntimeLifecycle, CompilerMode::Test) => {
+                Some("the contract lifecycle host profile requires a deployable CNTR artifact")
+            }
+            (crate::SyscallPolicy::AbiV1RuntimeLifecycle, CompilerMode::Production)
+            | (crate::SyscallPolicy::AbiV1, _) => None,
+        };
+        if let Some(message) = incompatible {
             return Err(native_diagnostic_bundle(
                 "K4001",
                 DiagnosticPhase::Artifact,
                 source_name,
                 None,
-                "the contract lifecycle host profile requires a deployable CNTR artifact"
-                    .to_owned(),
+                message.to_owned(),
             ));
         }
         if typed.unit.kind != SourceUnitKind::Seiyaku {

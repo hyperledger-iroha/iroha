@@ -8,12 +8,70 @@
 use std::collections::BTreeMap;
 
 use iroha_crypto::Hash;
-use iroha_data_model::fastpq::{TransferTranscript, TransferTranscriptBundle};
+use iroha_data_model::{
+    block::consensus::ExecWitness,
+    fastpq::{TransferTranscript, TransferTranscriptBundle},
+};
 
 use super::{
     FastpqSourceInventoryV1,
     public_seal::{SourceTranscriptSeal, seal_public_transcript_bundles, seal_public_transcripts},
 };
+
+/// One checked drain. Synthetic writes can only edit the ordinary part.
+/// The original bundles move directly from the recorder to the final witness.
+pub(in crate::state) struct DrainedWitness<'a> {
+    inventory: Option<&'a FastpqSourceInventoryV1>,
+    bundles: Vec<TransferTranscriptBundle>,
+    pub(in crate::state) ordinary: ExecWitness,
+}
+
+impl<'a> DrainedWitness<'a> {
+    pub(in crate::state) fn drain(inventory: &'a FastpqSourceInventoryV1) -> Result<Self, String> {
+        // The recorder holds its lock through validation and moves each
+        // (key, Vec) in BTreeMap order, preserving even the private paths.
+        let mut ordinary = crate::exec_witness::drain_exec_witness_checked(|transcripts| {
+            inventory.verify_finalized_transcript_map(transcripts)
+        })?;
+        Ok(Self {
+            inventory: Some(inventory),
+            bundles: std::mem::take(&mut ordinary.fastpq_transcripts),
+            ordinary,
+        })
+    }
+
+    /// Only the original inventory may reuse the exact ordered map preflight
+    /// and public seal. Preserve every codec charge and nested depth check.
+    pub(in crate::state) fn finish(
+        mut self,
+        inventory: &FastpqSourceInventoryV1,
+    ) -> Result<ExecWitness, String> {
+        if !self.ordinary.fastpq_transcripts.is_empty() {
+            return Err("synthetic witness writes supplied FASTPQ transcript bundles".into());
+        }
+        if !self
+            .inventory
+            .is_some_and(|original| std::ptr::eq(original, inventory))
+            || !norito::core::unmetered_encode_root()
+        {
+            inventory.verify_ordinary_witness_bundles(&self.bundles)?;
+        }
+        self.ordinary.fastpq_transcripts = self.bundles;
+        Ok(self.ordinary)
+    }
+}
+
+/// Independently supplied witnesses exercise the full ordinary bundle verifier.
+#[cfg(test)]
+impl From<ExecWitness> for DrainedWitness<'_> {
+    fn from(mut ordinary: ExecWitness) -> Self {
+        Self {
+            inventory: None,
+            bundles: std::mem::take(&mut ordinary.fastpq_transcripts),
+            ordinary,
+        }
+    }
+}
 
 impl FastpqSourceInventoryV1 {
     /// Verify the exact finalized recorder map before any digest repair or witness publication.

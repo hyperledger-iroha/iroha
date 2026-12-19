@@ -5134,7 +5134,8 @@ def require_encrypted_beacon_dkg_source(model: str, core: str) -> None:
 
 
 def require_signed_deferred_authority_and_native_fees(
-    fee: str, authority: str, retail: str, asset: str, transaction: str, core: str
+    fee: str, authority: str, retail: str, asset: str, transaction: str, core: str,
+    admission_source: str,
 ) -> None:
     """Bind signed staking authority and fees to their separate current owners.
 
@@ -5147,6 +5148,7 @@ def require_signed_deferred_authority_and_native_fees(
     retail_path = "crates/iroha_core/src/retail_fee.rs"
     asset_path = "crates/iroha_core/src/smartcontracts/isi/asset.rs"
     tx_path = "crates/iroha_core/src/tx.rs"
+    admission_path = "crates/iroha_core/src/tx/authority_admission.rs"
     core_path = "crates/iroha_core/src/lib.rs"
 
     def item(source: str, declaration: str, path: str) -> str:
@@ -5247,18 +5249,48 @@ def require_signed_deferred_authority_and_native_fees(
         "if let Some(instruction_wire_id) = monetary_staking_wire_id(instruction)",
         "return Err(OpaqueDeferredAuthorityError::StakingOperation {instruction_index, instruction_wire_id,});",
     ))
+    # The shared observer must cover both Ironwood parsing and classification.
+    # A local refusal inside a nested envelope must survive the return to the scan.
+    tx_code = mask_rust(transaction)
+    for declaration in ("mod authority_admission;", "pub(crate) use authority_admission::{"):
+        if live_item_attributes(tx_code, declaration, tx_path):
+            raise RuntimeError(f"{tx_path}: multisig admission must be unconditional")
+    require(tx_path, re.sub(r"\s+", "", tx_code), (
+        "pub(crate) use authority_admission::{"
+        "instructions_allow_multisig_envelope_authority_with_selection, multisig_envelope_attempt,"
+        "multisig_instruction_attempt,};",
+    ))
+    observer = "pub(crate) fn multisig_instruction_attempt("
+    if live_item_attributes(mask_rust(admission_source), observer, admission_path):
+        raise RuntimeError(f"{admission_path}: multisig admission must be unconditional")
+    require(admission_path, item(admission_source, observer, admission_path), (
+        "Result<MultisigInstructionBox, ExecutionAttemptError<norito::Error>> {"
+        "let observed = norito::core::classify_decode_attempt(|| {Ok::<_, norito::Error>("
+        "crate::runtime::ironwood::admission::multisig_instruction(instruction, selection)"
+        ".map_err(|error| {crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt("
+        "error, std::convert::identity,) }),) });"
+        "match observed {Ok(outcome) => outcome,"
+        "Err(attempt) => Err(crate::execution_attempt::canonical_decode_attempt_error("
+        "attempt, norito::core::DecodeAttemptError::into_error,)),}}",
+    ))
     recursive = item(authority, "fn reject_opaque_committee_operations_with<'a, F>(", authority_path)
+    proposal_scan = (
+        "reject_opaque_committee_operations_with("
+        "proposal.instructions.iter(), visited, depth + 1, resolve, selection,)?;"
+    )
     require(authority_path, recursive, (
         "if depth > MAX_OPAQUE_DEFERRED_PROPOSAL_DEPTH {return Err(OpaqueDeferredAuthorityError::ProposalDepthExceeded.into());}",
         "reject_opaque_committee_operation(instruction, index)?;",
-        "crate::runtime::ironwood::admission::multisig_instruction(instruction, selection)",
-        "MultisigInstructionBox::Propose(proposal)",
-        "reject_opaque_committee_operations_with(proposal.instructions.iter(), visited, depth + 1, resolve, selection,)?;",
+        "if let Some(proposal) = instruction.as_any().downcast_ref::<ProposeCurrentBindingMultisigV1>() {"
+        + proposal_scan + "continue;}",
+        "let multisig = match crate::tx::multisig_instruction_attempt(instruction, selection) {"
+        "Ok(multisig) => Some(multisig),"
+        "Err(Attempt::Deferred(reason)) => return Err(Attempt::Deferred(reason)),"
+        "Err(Attempt::Rejected(_)) => None,};"
+        "if let Some(multisig) = multisig {match multisig {"
+        "MultisigInstructionBox::Propose(proposal) => {" + proposal_scan + "}",
         "MultisigInstructionBox::Approve(approval)",
         "Result<(), Attempt<OpaqueDeferredAuthorityError>>",
-        "multisig_instruction_decode_attempt(error, |_| ())",
-        "Attempt::Deferred(reason) => return Err(Attempt::Deferred(reason))",
-        "Attempt::Rejected(()) => None",
         "let Some((authority, instructions)) = resolve(&approval).map_err(|error| {"
         "error.map_rejection(|error| {OpaqueDeferredAuthorityError::ProposalReadFailed(error.to_string())})})?else",
         "reject_opaque_committee_operations_with(instructions.iter(), visited, depth + 1, resolve, selection,)?;",
@@ -8981,6 +9013,7 @@ def main() -> int:
         read('crates/iroha_core/src/smartcontracts/isi/asset.rs'),
         read('crates/iroha_core/src/tx.rs'),
         read('crates/iroha_core/src/lib.rs'),
+        read('crates/iroha_core/src/tx/authority_admission.rs'),
     )
     require_beacon_parliament_pulse_fixtures(
         beacon_state,

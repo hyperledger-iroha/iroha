@@ -15,7 +15,7 @@ use super::*;
 use crate::queue::RoutingDecision;
 use crate::state::output_publication::{ExternalEventSeal, FinalizedPublicationSurface};
 use crate::sumeragi::block_store::{AppendedWireIdentity, can_reuse_publication_wire};
-use iroha_data_model::block::SharedSignedBlock;
+use iroha_data_model::block::{OutputProposal, SharedSignedBlock};
 
 #[cfg(test)]
 thread_local! {
@@ -753,13 +753,18 @@ impl StateBlock<'_> {
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
     ) -> Result<(), ExecutionOutputSealError<E>> {
-        self.execute_and_seal_ordinary_outputs_with_amx(block, genesis, finalize, None)
-            .map(drop)
+        self.execute_and_seal_ordinary_outputs_with_amx(
+            OutputProposal::new(block),
+            genesis,
+            finalize,
+            None,
+        )
+        .map(drop)
     }
 
     pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>(
         &mut self,
-        block: &mut SignedBlock,
+        proposal: OutputProposal<'_>,
         genesis: Option<&crate::block::AuthenticatedGenesisOutputSource>,
         finalize: impl FnOnce(
             &mut Self,
@@ -768,7 +773,8 @@ impl StateBlock<'_> {
         ) -> Result<ExecutionOutputSealMetadata, E>,
         mut amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
     ) -> Result<Option<(u64, Hash)>, ExecutionOutputSealError<E>> {
-        self.reserve_ordinary_execution_outputs(block)?;
+        let block = ProposalRef::Exclusive(&proposal);
+        self.reserve_proposal_outputs(block)?;
         let execution =
             self.execute_ordinary_output_plan_with_amx(block, genesis, amx_legs.as_deref_mut());
         self.require_storage_admission()
@@ -796,7 +802,7 @@ impl StateBlock<'_> {
         // The unmerged native execution owner still holds the original funded wire.
         // Output attachment checks it against the entire live proposal before borrowing.
         let proposal_wire = amx_legs.and_then(|bank| bank.proposal_wire());
-        let attachment = self.attach_execution_outputs(block, finalize, proposal_wire)?;
+        let attachment = self.attach_execution_outputs(proposal, finalize, proposal_wire)?;
         // The seal was just minted from this very attachment, under the same immutable
         // borrow, after `set_execution_outputs` accepted it (`bound_seal`).
         let bound = self.bound_seal(&attachment);
@@ -822,7 +828,7 @@ impl StateBlock<'_> {
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
     ) -> Result<(), ExecutionOutputSealError<E>> {
-        self.attach_execution_outputs(block, finalize, None)
+        self.attach_execution_outputs(OutputProposal::new(block), finalize, None)
             .map(drop)
     }
 
@@ -831,7 +837,7 @@ impl StateBlock<'_> {
     /// precede transcript sealing and the checked model attachment.
     fn attach_execution_outputs<'block, E>(
         &mut self,
-        block: &'block mut SignedBlock,
+        proposal: OutputProposal<'block>,
         finalize: impl FnOnce(
             &mut Self,
             &SignedBlock,
@@ -859,10 +865,12 @@ impl StateBlock<'_> {
             finished: false,
         };
         let state = &mut *owner.state;
-        let result = (|block: &'block mut SignedBlock| {
+        let result = (|proposal: OutputProposal<'block>| {
             // Reauthenticate auxiliary proposal bodies before any finalizer work;
             // equal headers and Network roots alone do not bind those bytes.
-            let input_root = ExecutionSource::checked(block)?.input_root();
+            let source = ProposalRef::Exclusive(&proposal).validate()?;
+            let block = source.block();
+            let input_root = source.input_root();
             if retained.proposal != block.hash()
                 || block.header() != state._curr_block
                 || retained.input_root != input_root
@@ -990,8 +998,8 @@ impl StateBlock<'_> {
                     rows = leading;
                 }
             }
-            let installed = block
-                .set_execution_outputs_measured(
+            let (block, installed) = proposal
+                .install(
                     rows,
                     fragments,
                     transcripts,
@@ -1000,6 +1008,11 @@ impl StateBlock<'_> {
                     transitions,
                     &limits,
                     proposal_wire,
+                    |job| {
+                        if let Some(pool) = state.state_ref.pipeline_parallelism().pool() {
+                            pool.install(job);
+                        }
+                    },
                 )
                 .map_err(|error| error.to_string())?;
             if let Some(ledgers) = retained.lifecycle_custody {
@@ -1032,7 +1045,7 @@ impl StateBlock<'_> {
                 wire_bytes: attachment.wire_bytes,
             };
             Ok((sealed, attachment))
-        })(block);
+        })(proposal);
         match result {
             Ok((sealed, attachment)) => {
                 state

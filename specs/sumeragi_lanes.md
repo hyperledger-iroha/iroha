@@ -794,8 +794,13 @@ gossip message of admission identities before resolving any routes. A
 concurrent retry cannot fill a different admission's retired position.
 Temporarily unroutable admissions move to the tail, so the next poll can
 reach the remaining work without retaining the lifecycle view across polls.
-Each send still checks the resident identity, committed route and destination
-authority.
+Before each directed send or public broadcast, the sender checks every
+sampled admission and its expiry under the Queue mutation fence. The same
+stable State publication must span route, visibility and recipient selection
+through this check. The fence is released before transport. A stale batch
+receives no new send credit. Delayed retries store the original Queue
+incarnations and resolve routes again when sampled. Removing an admission
+and adding the same hash cannot transfer its retry to the new admission.
 
 Each pass covers only admissions present when it starts. An entirely ineligible window with
 more entries schedules the same worker's bounded retry, without advancing another builder's

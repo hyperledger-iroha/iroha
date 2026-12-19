@@ -28,6 +28,11 @@ use std::{
 /// the owned string, the identifier wrapper, and allocator bookkeeping before
 /// post-processing can measure the exact encoded row.
 pub const ORDINARY_NAME_ID_SOURCE_BYTES: u64 = 1_024;
+/// Conservative resident charge for one full trigger source row.
+///
+/// A trigger retains its executable, filter and metadata besides its name, so
+/// full-trigger pages use this separate allowance, not the name/id one.
+pub const ORDINARY_TRIGGER_SOURCE_BYTES: u64 = 4 * 1_024;
 /// Conservative resident charge for the fixed-width ABI-version result.
 pub const ORDINARY_ABI_VERSION_SOURCE_BYTES: u64 = 64;
 /// Fixed resident charge for query/cursor containers, allocator metadata, and

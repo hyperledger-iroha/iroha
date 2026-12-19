@@ -56,6 +56,9 @@ This crate hosts cross-component tests for Iroha.
 - Release acceptance must require its network fixtures instead of accepting sandbox-related skips.
   Run the dynamic-access serialization gate with
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test -p integration_tests --test core_api contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers -- --exact --nocapture`.
+  Two callers prepare at different peers, sign their own drafts, and submit
+  both writes in one batch. The test checks both applied heights match and
+  every peer reports the sum at the same contract address and map key.
   The Kotodama/IVM V1 release gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test core_api contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart -- --exact --nocapture --test-threads=1`.
   It authenticates the signed NPoS/mandatory-DA genesis contract, requires
@@ -63,6 +66,11 @@ This crate hosts cross-component tests for Iroha.
   inclusion on every peer, decodes the canonical `int`
   result and persisted state on all four peers, then repeats both reads through
   a cold-restarted validator.
+  The ordinary ABI V1 probe uses caller-signed gas and has no ZK trace bound.
+  Its offline checks require the probe to reject both a lifecycle contract
+  and a raw generic carrier before genesis signing or call preparation. Run
+  `cargo test --locked -p integration_tests --test core_api -- contracts::contract_v1_probe_ contracts::contract_v1_four_validator_probe_compiles_final_syntax contracts::ivm_proved::counter_fixture_uses_real_v1_interface_and_zk_mode`
+  to check the ordinary and ZK fixtures without starting validators.
   The pull-request test job sets this switch; ordinary developer runs keep the existing sandbox-skip behavior.
 - The child runtime administrator gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api child_runtime_admin::four_validators_authorize_support_activate_and_restart_child_runtime -- --exact --nocapture --test-threads=1`.

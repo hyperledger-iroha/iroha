@@ -561,6 +561,28 @@ fn byte_element_array_decode_preserves_every_malformed_rejection() {
 }
 
 #[test]
+fn invalid_byte_array_element_records_its_prefix_without_charging_its_body() {
+    for flags in layouts() {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let mut bytes = encode_everywhere(&[0x11_u8, 0x22]);
+        let second = bytes.len() / 2;
+        let prefix_end = bytes.len() - 1;
+        bytes[second] = 2;
+        bytes.push(0x33);
+        for input in [&bytes[..prefix_end], &bytes[..prefix_end + 1], &bytes[..]] {
+            with_payload_ctx_flags(input, flags, || {
+                let limits = DecodeLimits::new(0, 2, 0, 0, 0);
+                let (result, usage) =
+                    with_decode_limits_measured(limits, || <[u8; 2]>::decode_from_slice(input));
+                assert!(matches!(result, Err(Error::LengthMismatch)));
+                assert_eq!(payload_ctx_max_access(), Some(prefix_end));
+                assert_eq!(usage.total_allocated_bytes(), 0);
+            });
+        }
+    }
+}
+
+#[test]
 fn byte_array_late_bad_prefix_defers_field_limits_to_the_element_decoder() {
     let hash = core::array::from_fn::<_, 32, _>(|i| (i * 13 + 5) as u8);
     for flags in layouts() {

@@ -245,18 +245,7 @@ async fn snapshot_over_ten_million_byte_items_publishes_restarts_and_preserves_u
 
 #[test]
 fn snapshot_accounting_keeps_release_wire_and_abi_pins() {
-    let wire = hex::encode(crate::release_identity::wire_schema_hash());
-    let abi = hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1));
-    // The release identity commits to the compiled schema roots and the ordinary ABI V1 descriptor.
-    assert_eq!(
-        wire,
-        "89515a0cd3212939c24bbd048a38ceb464e45623d5e6aca0d3318b0fded6479b"
-    );
-    assert_eq!(
-        abi,
-        "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5"
-    );
-    eprintln!("snapshot-byte-accounting: wire={wire} abi={abi}");
+    crate::release_identity::assert_compiled_wire_and_abi();
 }
 
 /// Local diagnostic only: no signatures are trusted and no State is installed.

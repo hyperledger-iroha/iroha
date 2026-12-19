@@ -8570,6 +8570,22 @@ fn runtime_obligation_named_host_requires_explicit_policy_and_binds_artifact_man
 }
 
 #[test]
+fn generic_carrier_rejects_contract_and_test_compilation_before_emission() {
+    for mode in [CompilerMode::Production, CompilerMode::Test] {
+        let error = Compiler::new_with_options(CompilerOptions {
+            mode,
+            host_policy: SyscallPolicy::AbiV1GenericCarrier,
+            ..CompilerOptions::default()
+        })
+        .compile_source("seiyaku Profile { view fn read() authorize(anyone) -> int { 1 } }")
+        .unwrap_err();
+        assert!(error.contains("K4001"), "{error}");
+        assert!(error.contains("only raw IVM programs"), "{error}");
+        assert!(!error.contains("compiler defect"), "{error}");
+    }
+}
+
+#[test]
 fn target_profile_follows_the_host_policy() {
     for (host_policy, expected) in [
         (SyscallPolicy::AbiV1, IvmProfileId::C10_ABI_V1),

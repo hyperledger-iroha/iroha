@@ -107,6 +107,13 @@ fn state_with_asset_definitions_and_nfts(
         Account::new(subscriber_account.account().clone()).build(subscriber),
     ];
     let mut world = World::with_assets([domain], accounts, asset_definitions, [], nfts);
+    // Plan and usage drafts carry no key. Quote each against the controller
+    // recorded by the corresponding fixture account's earlier transactions.
+    world.record_account_controllers_for_tests([provider, subscriber].map(|id| {
+        iroha_data_model::account::AccountController::single(
+            iroha_test_samples::sample_account_key(id).expect("subscription fixture account key"),
+        )
+    }));
     crate::test_utils::bind_fixture_root(
         &mut world,
         iroha_data_model::block::consensus::SumeragiRootScope::Global,
@@ -117,6 +124,26 @@ fn state_with_asset_definitions_and_nfts(
         LiveQueryStore::start_test(),
     ))
 }
+#[tokio::test]
+async fn subscription_draft_witnesses_require_recorded_controllers() {
+    let state = state_with_plans_and_subscriptions(&ALICE_ID, &BOB_ID, Vec::new(), Vec::new());
+    for authority in [&*ALICE_ID, &*BOB_ID] {
+        let witness = app_api_authority_witness(&state, authority, None, "/v1/subscriptions")
+            .expect("recorded subscription authority");
+        assert_eq!(
+            witness,
+            iroha_test_samples::sample_account_witness(authority)
+        );
+    }
+    let unrecorded = &*iroha_test_samples::CARPENTER_ID;
+    assert!(matches!(
+        app_api_authority_witness(&state, unrecorded, None, "/v1/subscriptions"),
+        Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+            iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+        ))) if message.contains("no controller record")
+    ));
+}
+
 #[tokio::test]
 async fn handle_v1_subscription_plans_filters_provider() {
     let provider = ALICE_ID.clone();

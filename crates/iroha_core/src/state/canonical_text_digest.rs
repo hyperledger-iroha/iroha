@@ -123,19 +123,33 @@ pub(crate) fn definition_within<const N: usize>(definition: &AssetDefinitionId) 
 }
 
 /// Check the current overlay, including uncommitted writes and deletions.
-/// StatePath orders its borrowed strings lexicographically, so a single
-/// lower bound proves the entire prefix absent.
+/// StatePath orders its borrowed strings lexicographically. Live extrema
+/// often settle the query without constructing a bidirectional range.
 pub(super) fn has_prefix(
     state: &impl mv::storage::StorageReadOnly<StatePath, Vec<u8>>,
     prefix: &str,
 ) -> bool {
     use std::ops::Bound::{Included, Unbounded};
 
-    !state.is_empty()
-        && state
-            .range::<str>((Included(prefix), Unbounded))
-            .next()
-            .is_some_and(|(first, _)| first.as_ref().starts_with(prefix))
+    let Some((first, _)) = state.first_key_value() else {
+        return false;
+    };
+    if first.as_ref() >= prefix {
+        return first.as_ref().starts_with(prefix);
+    }
+    if let Some((last, _)) = state.last_key_value() {
+        if last.as_ref() < prefix {
+            return false;
+        }
+        if last.as_ref().starts_with(prefix) {
+            return true;
+        }
+    }
+    // Both extrema can lie outside a nonempty matching interval.
+    state
+        .range::<str>((Included(prefix), Unbounded))
+        .next()
+        .is_some_and(|(first, _)| first.as_ref().starts_with(prefix))
 }
 
 /// Look up a digest-keyed row in the current overlay. Every key produced by
@@ -180,6 +194,42 @@ pub(crate) fn retail_activation_path(
 mod tests {
     use super::*;
     use iroha_crypto::KeyPair;
+
+    #[test]
+    fn prefix_matches_a_live_scan_across_edge_changes_and_rollback() {
+        use mv::storage::StorageReadOnly;
+
+        fn compare(rows: &impl StorageReadOnly<StatePath, Vec<u8>>) {
+            for prefix in ["", "a", "b", "b/", "b/1", "b/2", "b/9", "b0", "z", "zz"] {
+                assert_eq!(
+                    has_prefix(rows, prefix),
+                    rows.iter().any(|(k, _)| k.as_ref().starts_with(prefix)),
+                    "{prefix:?}"
+                );
+            }
+        }
+        let storage = mv::storage::Storage::<StatePath, Vec<u8>>::new();
+        let mut block = storage.block();
+        compare(&block);
+        for key in ["b/1", "b/3", "a", "z"] {
+            block.insert(key.parse().unwrap(), vec![]);
+            compare(&block);
+        }
+        for commit in [false, true] {
+            let mut tx = block.transaction();
+            for key in ["a", "b/1", "b/3", "z"] {
+                tx.remove(key.parse().unwrap());
+                compare(&tx);
+            }
+            if commit {
+                tx.apply();
+            } else {
+                drop(tx);
+            }
+            compare(&block);
+            assert_eq!(has_prefix(&block, "b/"), !commit);
+        }
+    }
 
     #[test]
     fn lookup_requires_the_exact_row_and_observes_live_overlay_changes() {

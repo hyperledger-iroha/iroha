@@ -631,6 +631,97 @@ fn det_s32d_f24_requires_the_forged_parent_to_halt_on_restart() {
 }
 
 #[test]
+fn det_s32e_f24_restarts_from_the_forged_parent_at_r5() {
+    use super::scenario::Fault;
+
+    for seed in (2..66).step_by(8) {
+        let scenario = scenarios::f24(seed);
+        let (at, machine) = scenario
+            .script
+            .iter()
+            .find_map(|(time, fault)| match fault {
+                Fault::ForgeRecordParent(machine, 0) => Some((*time, *machine)),
+                _ => None,
+            })
+            .expect("F24 forged-parent slot");
+        let mut world = World::new(scenario);
+        world.run_until(at);
+        let r = world.replica_of(machine, 0).expect("forged replica");
+        let replica = &world.replicas[r];
+        assert!(!world.machines[machine].up);
+        let durable = replica
+            .records
+            .values()
+            .next()
+            .expect("durable safety record");
+        let tip = replica.store.last().map_or(0, |(_, qc)| qc.height);
+        assert_eq!(
+            durable.record.height,
+            tip + 2,
+            "F24 must place the forged parent at R5 for seed {seed}"
+        );
+        let parent = durable
+            .record
+            .parent_commit_qc
+            .as_ref()
+            .expect("record parent");
+        assert_eq!(parent.height, tip + 1);
+        assert_eq!(parent.block_hash, crate::types::Hash32([0x66; 32]));
+        assert_eq!(durable.bytes, durable.record.encode(&world.hasher).unwrap());
+    }
+}
+
+#[test]
+fn det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit() {
+    use super::scenario::Fault;
+    use crate::safety::{RecordError, SafetyRecord};
+
+    // This victim led a round and persisted a proposal signature before the crash.
+    let scenario = scenarios::f24(10);
+    let (at, machine) = scenario
+        .script
+        .iter()
+        .find_map(|(time, fault)| match fault {
+            Fault::ForgeRecordParent(machine, 0) => Some((*time, *machine)),
+            _ => None,
+        })
+        .expect("F24 forged-parent slot");
+    let mut world = World::new(scenario);
+    world.run_until(at - 1);
+    let r = world.replica_of(machine, 0).unwrap();
+    let original = world.replicas[r]
+        .records
+        .values()
+        .next()
+        .unwrap()
+        .record
+        .clone();
+    let signature = original
+        .proposal_signature
+        .clone()
+        .expect("seed 10 retained a signed proposal");
+    assert!(original.proposal_signature_verifies(&world.hasher));
+
+    world.run_until(at);
+    let durable = world.replicas[r].records.values().next().unwrap();
+    assert!(
+        SafetyRecord::decode(&world.hasher, &durable.bytes).is_ok(),
+        "F24 must reach R5 even if the victim signed a proposal"
+    );
+    let mut expected = original;
+    expected.proposal_signature = None;
+    expected.parent_commit_qc.as_mut().unwrap().block_hash = crate::types::Hash32([0x66; 32]);
+    assert_eq!(durable.record, expected);
+    // Retaining the successful proposal evidence makes this an R1 fault instead.
+    expected.proposal_signature = Some(signature);
+    let bytes = expected.encode(&world.hasher).unwrap();
+    assert_eq!(
+        SafetyRecord::decode(&world.hasher, &bytes),
+        Err(RecordError::Inconsistent)
+    );
+}
+
+#[test]
 fn f24_record_corruption_and_loss() {
     sweep("F24", scenarios::f24, |world| {
         assert_f24_restored_keys(world);

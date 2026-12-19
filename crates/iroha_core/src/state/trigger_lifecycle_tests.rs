@@ -562,21 +562,8 @@ fn lifecycle_callback_failure_removes_already_executed_business_effects_from_tra
 
 #[test]
 fn lifecycle_compact_wire_identity_and_unchanged_ivm_abi() {
-    // Compact frames live in existing opaque bytes under a selected service; they leave
-    // the release wire graph and ABI V1 identities (pinned with their history in
-    // `snapshot_accounting_keeps_release_wire_and_abi_pins`) unchanged.
-    let wire = crate::release_identity::wire_schema_hash();
-    let abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-    println!("wire_schema_hash={}", iroha_crypto::Hash::prehashed(wire));
-    println!("ivm_abi_hash={}", iroha_crypto::Hash::prehashed(abi));
-    assert_eq!(
-        hex::encode(wire),
-        "89515a0cd3212939c24bbd048a38ceb464e45623d5e6aca0d3318b0fded6479b"
-    );
-    assert_eq!(
-        hex::encode(abi),
-        "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5"
-    );
+    // Compact lifecycle frames stay in opaque bytes under the selected service.
+    crate::release_identity::assert_compiled_wire_and_abi();
 }
 
 #[test]

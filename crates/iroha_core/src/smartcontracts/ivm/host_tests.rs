@@ -4114,7 +4114,7 @@ fn resolve_account_alias_syscall_reads_current_alias_binding() {
     let mut tx = block.transaction();
     seed_test_call_hash(&mut tx, 0xA1);
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     let alias = AccountAlias::domainless("merchant".parse().expect("alias label"), paynet);
     tx.world_mut_for_testing().add_account_permission(
         &authority,
@@ -4192,7 +4192,7 @@ fn resolve_account_alias_syscall_rejects_invalid_alias_literal_without_trimming(
     let mut tx = block.transaction();
     seed_test_call_hash(&mut tx, 0xA3);
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     tx.apply();
     block
         .commit_world_overlay_for_testing()
@@ -4227,7 +4227,7 @@ fn resolve_account_alias_syscall_requires_authoritative_alias_binding() {
     let mut tx = block.transaction();
     seed_test_call_hash(&mut tx, 0xA4);
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     tx.world_mut_for_testing().add_account_permission(
         &authority,
         Permission::from(CanResolveAccountAlias {
@@ -4273,7 +4273,7 @@ fn resolve_account_alias_syscall_requires_dataspace_permission() {
     let mut tx = block.transaction();
     seed_test_call_hash(&mut tx, 0xB1);
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     tx.world_mut_for_testing().add_account_permission(
         &authority,
         Permission::from(CanManageAccountAlias {
@@ -4351,7 +4351,7 @@ fn resolve_account_alias_syscall_reads_current_domain_qualified_binding() {
     let mut block = state.block(header);
     let mut tx = block.transaction();
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     seed_test_call_hash(&mut tx, 0xF1);
     SeedTestAccountAliasLease::new(
         alias.clone(),
@@ -4483,7 +4483,7 @@ fn resolve_account_alias_syscall_requires_domain_permission_for_domain_qualified
     let mut block = state.block(header);
     let mut tx = block.transaction();
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     seed_test_call_hash(&mut tx, 0xF2);
     tx.world_mut_for_testing().add_account_permission(
         &authority,
@@ -4590,7 +4590,7 @@ fn resolve_account_alias_syscall_accepts_domain_permission_without_dataspace_per
     let mut block = state.block(header);
     let mut tx = block.transaction();
     tx.nexus.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = state.nexus.read().dataspace_catalog.clone();
     seed_test_call_hash(&mut tx, 0xF3);
     tx.world_mut_for_testing().add_account_permission(
         &authority,
@@ -7225,7 +7225,7 @@ fn seed_alias_contract_case(
         seed_test_call_hash(&mut tx, seed);
     }
     tx.nexus.dataspace_catalog = fixture.state.nexus.read().dataspace_catalog.clone();
-    tx.world.dataspace_catalog = fixture.state.nexus.read().dataspace_catalog.clone();
+    *tx.world.dataspace_catalog = fixture.state.nexus.read().dataspace_catalog.clone();
     let mut rebound_alias = None;
     match case.setup {
         AliasContractSetupV1::DomainlessCurrent

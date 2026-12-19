@@ -85,6 +85,10 @@ pub struct DriveArgs {
 
 /// One driver submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    variant_size_differences,
+    reason = "the driver holds one step per poll; boxing the sortition intent saves nothing"
+)]
 enum DriveStep {
     /// Create the first attempt of an admissible proposal.
     CreateAttempt(Box<ProposalKind>),

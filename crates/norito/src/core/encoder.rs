@@ -71,6 +71,40 @@ enum EncoderSink<'a> {
     /// Compares every byte with an expected encoding instead of storing it.
     Compare(Comparison<'a>),
 }
+
+// The encoder owns the work budget and length checks. Its sink only
+// delivers admitted bytes, preserving an external writer's specializations.
+impl Write for EncoderSink<'_> {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Buffer(buffer) => buffer.write(bytes),
+            Self::Scratch(field) => field.append(bytes).map(|()| bytes.len()),
+            Self::Writer(writer) => writer.write(bytes),
+            Self::Counting(counter) => counter.write(bytes),
+            Self::Compare(comparison) => comparison.exact.write(bytes),
+        }
+    }
+
+    #[inline(always)]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Buffer(buffer) => buffer.write_all(bytes),
+            Self::Writer(writer) => writer.write_all(bytes),
+            Self::Counting(counter) => counter.write_all(bytes),
+            Self::Scratch(_) | Self::Compare(_) => self.write(bytes).map(|_| ()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Self::Writer(writer) = self {
+            writer.flush()
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// The stream already measured this field. Framing nested children in place
 /// avoids measuring them again when the fixed preorder table runs out.
 struct FieldScratch<'a> {
@@ -964,19 +998,7 @@ impl<'a> Encoder<'a> {
         }
         // Keep the unbounded entry small enough to inline direct destinations.
         // Only active exact scopes need successful-prefix accounting.
-        match &mut self.sink {
-            EncoderSink::Buffer(buffer) => {
-                buffer.extend_from_slice(bytes);
-                Ok(())
-            }
-            EncoderSink::Scratch(field) => field.append(bytes),
-            EncoderSink::Writer(writer) => writer.write_all(bytes),
-            EncoderSink::Counting(counter) => counter.write_all(bytes),
-            EncoderSink::Compare(comparison) => {
-                comparison.exact.compare(bytes);
-                Ok(())
-            }
-        }
+        self.sink.write_all(bytes)
     }
     /// Write a fixed-width value, such as a little-endian scalar.
     ///
@@ -1003,57 +1025,25 @@ impl<'a> Encoder<'a> {
     }
     fn write_all_bounded(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         let end = self.admitted_end(bytes.len())?;
-        match &mut self.sink {
-            EncoderSink::Buffer(buffer) => {
-                buffer.extend_from_slice(bytes);
-                self.written = end;
-            }
-            EncoderSink::Counting(counter) => {
-                counter.write_all(bytes)?;
-                self.written = end;
-            }
-            EncoderSink::Scratch(field) => {
-                field.append(bytes)?;
-                self.written = end;
-            }
-            EncoderSink::Compare(comparison) => {
-                comparison.exact.compare(bytes);
-                self.written = end;
-            }
-            EncoderSink::Writer(_) => {
-                // Delegating write_all loses the successful prefix length if
-                // the destination writes partially and then returns an error.
-                // Account for each actual write, including Interrupted retry.
-                while !bytes.is_empty() {
-                    match self.write_bounded(bytes) {
-                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                        Ok(written) => bytes = &bytes[written..],
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(error) => return Err(error),
-                    }
-                }
+        if !matches!(self.sink, EncoderSink::Writer(_)) {
+            self.sink.write_all(bytes)?;
+            self.written = end;
+            return Ok(());
+        }
+
+        // Keep the accepted prefix even if a later write fails.
+        while !bytes.is_empty() {
+            match self.write_admitted(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => bytes = &bytes[written..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(())
     }
-    fn write_bounded(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.admitted_end(bytes.len())?;
-        let written = match &mut self.sink {
-            EncoderSink::Buffer(buffer) => {
-                buffer.extend_from_slice(bytes);
-                bytes.len()
-            }
-            EncoderSink::Scratch(field) => {
-                field.append(bytes)?;
-                bytes.len()
-            }
-            EncoderSink::Writer(writer) => writer.write(bytes)?,
-            EncoderSink::Counting(counter) => counter.write(bytes)?,
-            EncoderSink::Compare(comparison) => {
-                comparison.exact.compare(bytes);
-                bytes.len()
-            }
-        };
+    fn write_admitted(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.sink.write(bytes)?;
         if written > bytes.len() {
             return Err(self.reject_overrun());
         }
@@ -1071,33 +1061,16 @@ impl Write for Encoder<'_> {
             return Err(self.reject_overrun());
         }
         if self.limit.is_some() {
-            return self.write_bounded(bytes);
+            self.admitted_end(bytes.len())?;
+            return self.write_admitted(bytes);
         }
-        match &mut self.sink {
-            EncoderSink::Buffer(buffer) => {
-                buffer.extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            EncoderSink::Scratch(field) => field.append(bytes).map(|()| bytes.len()),
-            EncoderSink::Writer(writer) => writer.write(bytes),
-            EncoderSink::Counting(counter) => counter.write(bytes),
-            EncoderSink::Compare(comparison) => {
-                comparison.exact.compare(bytes);
-                Ok(bytes.len())
-            }
-        }
+        self.sink.write(bytes)
     }
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         Encoder::write_all(self, bytes)
     }
     fn flush(&mut self) -> io::Result<()> {
         super::encode_work::charge(0)?;
-        match &mut self.sink {
-            EncoderSink::Buffer(_)
-            | EncoderSink::Scratch(_)
-            | EncoderSink::Counting(_)
-            | EncoderSink::Compare(_) => Ok(()),
-            EncoderSink::Writer(writer) => writer.flush(),
-        }
+        self.sink.flush()
     }
 }

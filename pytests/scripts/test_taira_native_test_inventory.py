@@ -169,7 +169,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 688)
+        self.assertEqual(len(names), 692)
 
     def test_authenticated_epoch_schedule_stays_in_exact_boundary_census(self):
         owner, = (row for row in inventory.NATIVE_CORE_TEST_OWNERS
@@ -347,6 +347,7 @@ class NativeInventoryTests(unittest.TestCase):
             'native publication custody': (
                 ('sumeragi/executor.rs', 'sumeragi/executor_publication_tests.rs', 'publication_tests', 'sumeragi::executor::publication_tests'),
                 (
+                    'kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope',
                     'published_execution_result_binds_the_original_header_and_body_digest',
                     'original_worker_world_cut_physical_allocator_refusal_retains_tail_and_publication',
                     'replay_completion_retirement_keeps_exact_source_and_original_pool_retry',
@@ -758,6 +759,7 @@ class NativeInventoryTests(unittest.TestCase):
             ('native original proposal work and captured time', 'sumeragi/payload.rs', 'sumeragi/payload/work_tests.rs', 'work_tests', 'sumeragi::payload::work_tests', (
                 'native_lane_merge_is_work_without_a_direct_network_execution_leaf',
                 'outputs_and_empty_context_cannot_create_proposal_work',
+                'reserved_proposal_keeps_canonical_bytes_and_exact_backing_across_retry',
                 'fresh_proposal_progress_recheck_uses_captured_time_with_original_signed_input',
                 'merge_floor_avoids_duplicate_original_parent_build_with_exact_wire_parity',
                 'empty_work_and_cadence_overflow_refuse_before_any_parent_build',

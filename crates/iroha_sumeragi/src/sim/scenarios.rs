@@ -1097,7 +1097,32 @@ fn f24_forged_parent(seed: u64) -> Scenario {
     let a = rng.index(n);
     let t1 = rng.range(6_000, 15_000);
     sc.script.push((t1, Fault::Crash(a)));
-    sc.script.push((t1 + 200, Fault::TruncateStore(a, 0, 1)));
+    // The victim can apply blocks without signing every round. Dropping a
+    // fixed number of blocks can leave its last record at R4 or already past.
+    // R5 needs the stored tip immediately below this record's certified parent.
+    let loss = if cfg!(sumeragi_mutation = "MS32e") {
+        Fault::TruncateStore(a, 0, 1)
+    } else {
+        Fault::Custom(Box::new(move |world| {
+            let r = world.replica_of(a, 0).expect("F24 committee member");
+            let replica = &mut world.replicas[r];
+            let Some(keep) = replica
+                .records
+                .values()
+                .next()
+                .and_then(|d| d.record.parent_commit_qc.as_ref())
+                .and_then(|qc| qc.height.checked_sub(1))
+                .and_then(|height| usize::try_from(height).ok())
+            else {
+                return world.fail(format!("F24: no durable parent on machine {a}"));
+            };
+            if keep > replica.store.len() {
+                return world.fail(format!("F24: store already behind R5 on machine {a}"));
+            }
+            replica.store.truncate(keep);
+        }))
+    };
+    sc.script.push((t1 + 200, loss));
     sc.script.push((t1 + 300, Fault::ForgeRecordParent(a, 0)));
     sc.script.push((t1 + 800, Fault::Restart(a)));
     sc.checks.may_halt = vec![a];

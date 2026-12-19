@@ -2023,8 +2023,11 @@ as release additions and activated by a governed change set:
     outside the frozen baseline bindings. All four scheduled validators in
     order sign the domain-separated canonical Norito plan containing the
     chain, genesis-derived network, complete change set, notice, ordered keys
-    and expiry in committed milliseconds. Core recomputes the exact release
-    addition against State. It checks the committed notice, provenance,
+    and expiry in committed milliseconds. Core authenticates the Global
+    root, excludes child administrator state and recomputes the exact
+    release addition against the committed selection. A local codec
+    refusal defers the transaction, preserving the grant for retry.
+    Core checks the committed notice, provenance,
     projection and support window before recording the schedule and certificate
     together. A committed schedule consumes the grant even if activation lapses.
   - The signatures replace only the initial approval of this testing addition.
@@ -2447,6 +2450,10 @@ the candidate on its own signed schedule. Binding production use stays disabled
   original-genesis consent, scheduling, support, activation, a stored proposal,
   mined ballots, refusals, restart and independent replay. The candidate-only
   control keeps the baseline epoch and omits the activation grant.
+  The positive fixture signs ten minutes for invitations, five minutes for
+  public findings and thirty minutes for casting. Restart consumes ordinary
+  casting time. The test requires the exact open board on all four peers
+  before resubmission and fails if a catch-up block already closed it.
   `governed_activation::four_validators_activate_the_anonymous_ballot_candidate_and_replay`
   in the `core_api` integration target checks the original signed proposal on
   all four validators and requires two exact committed registration refusals

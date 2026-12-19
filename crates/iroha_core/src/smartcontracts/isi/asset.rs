@@ -2324,12 +2324,16 @@ pub mod isi {
         )
     }
     fn ensure_not_kagemusha_reserve_source(
-        world: &impl WorldReadOnly,
+        world: &WorldTransaction<'_, '_>,
         source: &AssetId,
     ) -> Result<(), Error> {
-        if crate::kagemusha_wallet_v1::custody::reserve_registration(world, source)
-            .map_err(|value| kagemusha_custody_error(&value))?
-            .is_some()
+        if crate::kagemusha_wallet_v1::custody::reserve_registration_for_payment(
+            world,
+            source,
+            world.payment_keys,
+        )
+        .map_err(|value| kagemusha_custody_error(&value))?
+        .is_some()
         {
             return Err(InstructionExecutionError::InvariantViolation(
                 "KAGEMUSHA reserve requires a verified native payout capability".into(),
@@ -9965,6 +9969,53 @@ pub mod isi {
         }
     }
 
+    /// An ordinary, empty-binding burn preimage. No mutable supply, fee policy,
+    /// permission or execution verdict belongs to this block-local projection.
+    pub(crate) struct OrdinaryBurnFrame {
+        id: AssetId,
+        mantissa: u64,
+        scale: u32,
+        digest: Hash,
+    }
+
+    fn supply_frame_digest(
+        plan: &crate::fastpq::PreparedTransferDigests,
+        frame: &quantity_authorization::SupplyFrame<'_>,
+    ) -> Option<Hash> {
+        let compute = || quantity_authorization::supply_context(frame);
+        if frame.mint
+            || frame.purpose != "ordinary-burn"
+            || !matches!(
+                &frame.binding,
+                quantity_authorization::SupplyBinding::Bytes([])
+            )
+            || frame.authority != frame.id.account()
+        {
+            return compute();
+        }
+        let Some(slot) = plan.burn_frame(frame.authority) else {
+            return compute();
+        };
+        let Some(mantissa) = frame.amount.mantissa().try_to_u64() else {
+            return compute();
+        };
+        let scale = frame.amount.scale();
+        if let Some(row) = slot.get() {
+            if &row.id == frame.id && row.mantissa == mantissa && row.scale == scale {
+                return Some(row.digest);
+            }
+            return compute();
+        }
+        let digest = compute()?;
+        let _ = slot.set(OrdinaryBurnFrame {
+            id: frame.id.clone(),
+            mantissa,
+            scale,
+            digest,
+        });
+        Some(digest)
+    }
+
     /// Observe supply only under the exact existing invocation; unsupported direct
     /// protocol supply keeps business semantics and poisons this candidate export.
     fn apply_with_supply_quantity_candidate<T>(
@@ -9980,14 +10031,17 @@ pub mod isi {
         ) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let context = purpose.1.and_then(|binding| {
-            quantity_authorization::supply_context(&quantity_authorization::SupplyFrame {
-                mint,
-                purpose: purpose.0,
-                binding,
-                authority,
-                id,
-                amount,
-            })
+            supply_frame_digest(
+                state.prepared_transfer_digests,
+                &quantity_authorization::SupplyFrame {
+                    mint,
+                    purpose: purpose.0,
+                    binding,
+                    authority,
+                    id,
+                    amount,
+                },
+            )
         });
         let original = PreparedNumericSupplyChange::prepare(state, id, amount, mint);
         let prepared = match (state.tx_call_hash, context, &original) {
@@ -11197,6 +11251,72 @@ pub mod isi {
         use super::*;
         use iroha_model_base::domain::DomainId;
         include!("asset/prepared_source_additional_owner_tests.rs");
+        #[test]
+        fn ordinary_burn_digest_matches_original_frame_for_changes_in_every_input() {
+            use iroha_data_model::isi::Transfer;
+            use iroha_data_model::transaction::{FeePaymentIntent, TransactionBuilder};
+            use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+            let definition = AssetDefinitionId::parse_address_literal(
+                &iroha_config::parameters::defaults::nexus::fees::fee_asset_id(),
+            )
+            .unwrap();
+            let id = AssetId::of(definition.clone(), ALICE_ID.clone());
+            let other = AssetId::of(definition, BOB_ID.clone());
+            let signed = TransactionBuilder::new(
+                iroha_data_model::NetworkId::from_genesis_hash(
+                    iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"net")),
+                ),
+                ALICE_ID.clone(),
+                FeePaymentIntent::authority(vec![], None),
+            )
+            .with_instructions([Transfer::asset_quantity(
+                id.clone(),
+                Quantity::one(),
+                BOB_ID.clone(),
+            )])
+            .sign(ALICE_KEYPAIR.private_key());
+            let plan = crate::fastpq::PreparedTransferDigests::from_signed(
+                (0_u8..8).map(|i| (Hash::new([i]), &signed)),
+                None,
+            );
+            let one = Quantity::one();
+            let two = Quantity::from(2_u32);
+            let mut frame = quantity_authorization::SupplyFrame {
+                mint: false,
+                purpose: "ordinary-burn",
+                binding: quantity_authorization::SupplyBinding::Bytes(&[]),
+                authority: &ALICE_ID,
+                id: &id,
+                amount: &one,
+            };
+            let compare = |frame: &quantity_authorization::SupplyFrame<'_>| {
+                assert_eq!(
+                    supply_frame_digest(&plan, frame),
+                    quantity_authorization::supply_context(frame)
+                );
+            };
+            compare(&frame);
+            assert!(plan.burn_frame(&ALICE_ID).unwrap().get().is_some());
+            compare(&frame);
+            frame.amount = &two;
+            compare(&frame);
+            frame.amount = &one;
+            frame.id = &other;
+            compare(&frame);
+            frame.id = &id;
+            frame.authority = &BOB_ID;
+            compare(&frame);
+            frame.authority = &ALICE_ID;
+            frame.mint = true;
+            compare(&frame);
+            frame.mint = false;
+            frame.purpose = "different";
+            compare(&frame);
+            frame.purpose = "ordinary-burn";
+            frame.binding = quantity_authorization::SupplyBinding::Bytes(b"bound");
+            compare(&frame);
+        }
+
         #[test]
         fn quantity_preimage_measurement_refuses_before_frame_allocation() {
             let value = vec![7_u8; 1024];
@@ -13265,7 +13385,7 @@ pub mod query {
             block.admit_fastpq_source_for_testing(Hash::prehashed([0xB9; Hash::LENGTH]));
             let mut stx = block.transaction();
             stx.nexus.dataspace_catalog = catalog.clone();
-            stx.world.dataspace_catalog = catalog;
+            *stx.world.dataspace_catalog = catalog;
             stx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
             stx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
             seed_test_call_hash(&mut stx, 0xB9);

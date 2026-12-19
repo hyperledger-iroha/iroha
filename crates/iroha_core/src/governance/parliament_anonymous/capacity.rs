@@ -396,8 +396,7 @@ mod tests {
             for phase in &mut body.phases {
                 phase.early_close_ms = Some(u64::MAX);
             }
-            let mut charge = BODY_BYTES + BINDING_SEAT_BYTES * 1_000;
-            if let AnonymousBodyResultV1::PublicFinding(result) = &mut binding.result {
+            let charge = if let AnonymousBodyResultV1::PublicFinding(result) = &mut binding.result {
                 let finding = body.finding.as_mut().unwrap();
                 finding.endorsements = witness.iter().map(|id| (*id, FINDING_ROOT)).collect();
                 finding.decision.as_mut().unwrap().verdict = AnonymousFindingVerdictV1::Quorum {
@@ -405,8 +404,10 @@ mod tests {
                     witness: witness.clone(),
                 };
                 result.finding.endorsing_assignments.clone_from(&witness);
-                charge = BODY_BYTES + PUBLIC_SEAT_BYTES * 1_000;
-            }
+                BODY_BYTES + PUBLIC_SEAT_BYTES * 1_000
+            } else {
+                BODY_BYTES + BINDING_SEAT_BYTES * 1_000
+            };
             assert!(
                 canonical_frame_len(&body).unwrap() + 2 * canonical_frame_len(&binding).unwrap()
                     <= charge as usize

@@ -708,7 +708,7 @@ pub struct BuildManifestArgs {
 }
 impl Run for BuildManifestArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let code = load_code_bytes(self.code_file.clone(), self.code_b64.clone())?;
+        let code = load_code_bytes(self.code_file.as_deref(), self.code_b64.as_deref())?;
         let verified = verify_contract_from_bytes(&code)?;
         let mut signing_owner = self
             .sign_with
@@ -816,17 +816,36 @@ fn write_manifest_output(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
         iroha_fs::PublishMode::Replace,
     )
 }
-fn load_code_bytes(code_file: Option<PathBuf>, code_b64: Option<String>) -> Result<Vec<u8>> {
-    if let Some(path) = code_file {
-        let bytes = std::fs::read(&path).wrap_err_with(|| format!("read {}", path.display()))?;
-        Ok(bytes)
-    } else if let Some(s) = code_b64 {
-        base64::engine::general_purpose::STANDARD
-            .decode(s.as_bytes())
-            .wrap_err("decode base64 code payload")
-    } else {
-        Err(eyre!("either --code-file or --code-b64 must be provided"))
+/// Bound the complete input before admission, including the fixed header exactly once.
+pub(crate) fn load_code_bytes(code_file: Option<&Path>, code_b64: Option<&str>) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    use ivm_abi::metadata::{HEADER_SIZE, MAX_PROGRAM_IMAGE_BYTES_V1};
+
+    const LIMIT: usize = HEADER_SIZE + MAX_PROGRAM_IMAGE_BYTES_V1;
+    let bytes = match (code_file, code_b64) {
+        (Some(path), None) => {
+            let mut bytes = Vec::new();
+            fs::File::open(path)
+                .and_then(|file| file.take(LIMIT as u64 + 1).read_to_end(&mut bytes))
+                .wrap_err_with(|| format!("read {}", path.display()))?;
+            bytes
+        }
+        (None, Some(encoded)) => {
+            if encoded.len() > LIMIT.div_ceil(3) * 4 {
+                return Err(eyre!("IVM artifact exceeds {LIMIT} bytes"));
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .wrap_err("decode base64 code payload")?
+        }
+        _ => return Err(eyre!("provide exactly one of --code-file or --code-b64")),
+    };
+    // A final padded base64 group can represent one, two or three bytes.
+    if bytes.len() > LIMIT {
+        return Err(eyre!("IVM artifact exceeds {LIMIT} bytes"));
     }
+    Ok(bytes)
 }
 fn resolve_contract_dataspace_id_hint(
     dataspace: &str,
@@ -1171,7 +1190,7 @@ fn execute_local_contract_debug_view<C: RunContext>(
     args: DebugViewArgs,
     authority: AccountId,
 ) -> Result<LocalContractDebugViewResponse> {
-    let code = load_code_bytes(args.code_file.clone(), args.code_b64.clone())?;
+    let code = load_code_bytes(args.code_file.as_deref(), args.code_b64.as_deref())?;
     let verified = verify_contract_from_bytes(&code)?;
     let summary = program_summary_from_bytes(&code)?;
     let executable_len = code
@@ -1343,7 +1362,7 @@ fn execute_local_contract_debug_call<C: RunContext>(
     args: DebugCallArgs,
     authority: AccountId,
 ) -> Result<LocalContractDebugCallResponse> {
-    let code = load_code_bytes(args.code_file.clone(), args.code_b64.clone())?;
+    let code = load_code_bytes(args.code_file.as_deref(), args.code_b64.as_deref())?;
     let verified = verify_contract_from_bytes(&code)?;
     let summary = program_summary_from_bytes(&code)?;
     let executable_len = code
@@ -1973,6 +1992,29 @@ mod tests {
     use ivm_abi::error::VmTrap;
     use kotodama_lang::session::{CompileRequest, CompilerSession};
     use url::Url;
+
+    #[test]
+    fn code_input_limits_include_one_header_for_files_and_base64() {
+        use ivm_abi::metadata::{HEADER_SIZE, MAX_PROGRAM_IMAGE_BYTES_V1};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.to");
+        let mut bytes = vec![0; HEADER_SIZE + MAX_PROGRAM_IMAGE_BYTES_V1];
+        fs::write(&path, &bytes).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert_eq!(load_code_bytes(Some(&path), None).unwrap(), bytes);
+        assert_eq!(load_code_bytes(None, Some(&encoded)).unwrap(), bytes);
+        assert!(load_code_bytes(Some(&path), Some(&encoded)).is_err());
+        assert!(load_code_bytes(None, None).is_err());
+        bytes.push(0);
+        fs::write(&path, &bytes).unwrap();
+        assert!(load_code_bytes(Some(&path), None).is_err());
+        let oversized = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert_eq!(oversized.len(), encoded.len());
+        assert!(load_code_bytes(None, Some(&oversized)).is_err());
+        assert!(load_code_bytes(None, Some(&format!("{encoded}AAAA"))).is_err());
+    }
+
     #[test]
     fn contract_artifact_identity_requires_exact_hash_and_keeps_full_dataspace() {
         let hash = iroha_crypto::Hash::new(b"CLI artifact identity");
@@ -3823,7 +3865,7 @@ impl Run for SimulateArgs {
         let authority = crate::resolve_account_id(context, &self.authority)
             .wrap_err("failed to resolve --authority")?;
         let private_key: PrivateKey = self.private_key.parse().wrap_err("invalid --private-key")?;
-        let code = load_code_bytes(self.code_file.clone(), self.code_b64.clone())?;
+        let code = load_code_bytes(self.code_file.as_deref(), self.code_b64.as_deref())?;
         let summary = match iroha_core::smartcontracts::ivm::cache::IvmCache::new()
             .summarize_executable(&code)
             .map_err(|err| eyre!("failed to prepare IVM program: {err}"))?

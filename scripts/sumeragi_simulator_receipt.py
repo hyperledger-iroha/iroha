@@ -29,6 +29,7 @@ REGRESSIONS = {
     "sim::tests::f24_two_deleted_records_reanchor_with_only_five_responders",
     "sim::tests::det_s31f_f24_requires_the_corrupted_record_to_halt_on_restart",
     "sim::tests::det_s32d_f24_requires_the_forged_parent_to_halt_on_restart",
+    "sim::tests::det_s32e_f24_restarts_from_the_forged_parent_at_r5",
     "sim::world::clock_guard::tests::clock_guard_committed_parent_wait_retains_work_until_clock_recovery",
     "sim::world::clock_guard::tests::clock_guard_completed_payload_waits_after_build_latency_backstep",
     "sim::world::clock_guard::tests::clock_guard_fresh_proposal_waits_after_authored_queue_backstep",

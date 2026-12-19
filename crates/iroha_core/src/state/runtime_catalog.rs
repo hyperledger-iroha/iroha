@@ -686,7 +686,7 @@ impl StateTransaction<'_, '_> {
             &self.lane_incarnations,
             &lifecycle_update.updated_lane_incarnations,
         );
-        let dataspace_catalog = prospective_nexus.dataspace_catalog.clone();
+        let dataspace_catalog = Box::new(prospective_nexus.dataspace_catalog.clone());
         let lane_privacy_registry =
             LanePrivacyRegistry::try_from_manifest_registry(updated_lane_manifests.as_ref(), pool)
                 .map_err(LaneLifecycleError::ParameterDeferred)?;
@@ -743,7 +743,9 @@ impl StateTransaction<'_, '_> {
         prepared: PreparedConsensusCatalogTransition,
     ) {
         self.world.axt_authorization_transitioned = prepared.axt_authorization_transitioned;
-        self.world.dataspace_catalog = prepared.dataspace_catalog;
+        self.world
+            .dataspace_catalog
+            .stage(prepared.dataspace_catalog);
         self.world.parameters.replace(prepared.parameters);
         self.nexus.stage(prepared.nexus);
         self.lane_manifests = prepared.lane_manifests;
@@ -764,7 +766,7 @@ impl StateTransaction<'_, '_> {
 /// Parameter graph charges remain attached to the original retained successor.
 struct PreparedConsensusCatalogTransition {
     axt_authorization_transitioned: BTreeSet<DataSpaceId>,
-    dataspace_catalog: DataSpaceCatalog,
+    dataspace_catalog: Box<DataSpaceCatalog>,
     parameters: RetainedStateParameters,
     nexus: Box<iroha_config::parameters::actual::Nexus>,
     lane_manifests: LaneManifestRegistryHandle,

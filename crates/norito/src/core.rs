@@ -1373,14 +1373,19 @@ impl Drop for EncodeValueDepthGuard {
     }
 }
 
+/// Whether a canonical writer is outside all nested value guards.
+/// This alone does not exclude decode budgets or encode work meters.
+#[doc(hidden)]
+pub fn at_encode_value_root() -> bool {
+    ENCODE_VALUE_NESTING_DEPTH.get() == 0
+}
+
 /// Whether replacing an entire top-level encoding would leave codec budgets
 /// and nesting checks unchanged. The caller must still prove the same layout,
 /// bytes, error behavior and any independent allocation limits.
 #[doc(hidden)]
 pub fn unmetered_encode_root() -> bool {
-    ENCODE_VALUE_NESTING_DEPTH.get() == 0
-        && !encode_work::thread_accounting_active()
-        && !decode_limits_active()
+    at_encode_value_root() && !encode_work::thread_accounting_active() && !decode_limits_active()
 }
 
 /// Run a decode operation with limits scoped to the current thread.
@@ -3241,32 +3246,22 @@ fn decode_element_framed_byte_array<const N: usize>(
     decode_element_framed_byte_array_by_element::<N>(bytes)
 }
 
-/// Original per-element `[u8; N]` decoder, used for every non-canonical input.
+/// Check each element in wire order when the canonical byte-array probe fails.
 fn decode_element_framed_byte_array_by_element<const N: usize>(
     bytes: &[u8],
 ) -> Result<([u8; N], usize), Error> {
-    let mut tmp = [0u8; N];
-    let mut offset = 0usize;
-    for slot in &mut tmp {
-        let remaining = bytes.get(offset..).ok_or_else(|| Error::LengthMismatch)?;
-        // Each byte is copied directly into the final stack array.
-        // Its borrowed element prefix checks length without a heap charge.
-        let (elem_len, elem_hdr) = inspect_len_from_slice(remaining)?;
-        offset = offset
-            .checked_add(elem_hdr)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        if elem_len != 1 {
+    let mut out = [0; N];
+    let mut offset = 0;
+    for slot in &mut out {
+        let (field, end) = take_length_prefixed_field(bytes, offset)?;
+        let &[byte] = field else {
             return Err(Error::LengthMismatch);
-        }
-        let byte_pos = offset;
-        offset = offset
-            .checked_add(elem_len)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        let byte = *bytes.get(byte_pos).ok_or_else(|| Error::LengthMismatch)?;
+        };
         *slot = byte;
+        offset = end;
     }
     record_slice_access(bytes, offset);
-    Ok((tmp, offset))
+    Ok((out, offset))
 }
 
 /// Decode a vector from the front of a slice. Only `Vec<u8>` uses raw bytes

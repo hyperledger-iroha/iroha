@@ -838,6 +838,72 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
     );
 }
 
+/// All permitted X.509 usages and disclosures fit the one-member ML-DSA-87 reservation.
+#[test]
+fn signed_x509_full_disclosures_pin_the_one_signer_reservation() {
+    use iroha_data_model::privacy::{
+        PrivacyAttributeDigestV1, PrivacyX509ExtendedKeyUsageV1, PrivacyZkX509DisclosedAttributeV1,
+        ZK_X509_MAX_DISCLOSED_ATTRIBUTES_V1, ZK_X509_MAX_EXTENDED_KEY_USAGES_V1,
+    };
+
+    let mut limits = PrivacyConsensusLimitsV1::taira_default();
+    let mut envelope = ceiling_x509_envelope(&limits);
+    let (sample_charge, sample_frame) = multisig_transport_bytes(&envelope, Algorithm::MlDsa87, 1);
+    let PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement) = &mut envelope.statement
+    else {
+        unreachable!("selected X.509 fixture")
+    };
+    statement.extended_key_usages = vec![
+        PrivacyX509ExtendedKeyUsageV1::ClientAuthentication,
+        PrivacyX509ExtendedKeyUsageV1::DocumentSigning,
+        PrivacyX509ExtendedKeyUsageV1::WalletIdentity,
+    ];
+    assert_eq!(
+        statement.extended_key_usages.len(),
+        ZK_X509_MAX_EXTENDED_KEY_USAGES_V1
+    );
+    statement.disclosed_attributes = (0..ZK_X509_MAX_DISCLOSED_ATTRIBUTES_V1)
+        .map(|index| {
+            let index = u8::try_from(index).unwrap();
+            PrivacyZkX509DisclosedAttributeV1 {
+                index,
+                attribute_digest: PrivacyAttributeDigestV1::new([index + 1; 32]),
+            }
+        })
+        .collect();
+    envelope.statement_digest = envelope.statement.digest().unwrap();
+    envelope.validate_with_limits(&limits).unwrap();
+    let (charged, frame) = multisig_transport_bytes(&envelope, Algorithm::MlDsa87, 1);
+    assert!(charged > sample_charge);
+    assert_eq!(frame - sample_frame, u64::from(charged - sample_charge));
+
+    // A single multisig member has no spare allowance from later signers.
+    // Only the four possible outer prefix expansions remain above this frame.
+    let required = frame + 4;
+    let signers = NonZeroU64::MIN;
+    assert_eq!(
+        maximal_action_transaction_bytes(charged, signers),
+        Some(required)
+    );
+    limits.max_action_bytes = charged;
+    limits.max_privacy_bytes_per_transaction = charged;
+    limits.validate().unwrap();
+    let check =
+        |cap| validate_privacy_action_context(NonZeroU64::new(cap).unwrap(), signers, &limits);
+    assert_eq!(check(required), Ok(()));
+    assert_eq!(
+        check(required - 1),
+        Err(
+            ResourceCoherenceError::PrivacyActionContextExceedsTransaction {
+                max_action_bytes: charged,
+                max_signatures: 1,
+                required_transaction_bytes: required,
+                max_transaction_bytes: required - 1,
+            }
+        )
+    );
+}
+
 /// Check signed X.509 frames across witness prefix boundaries and both
 /// sides of the maximum signer cap a default-sized action can reserve.
 #[test]

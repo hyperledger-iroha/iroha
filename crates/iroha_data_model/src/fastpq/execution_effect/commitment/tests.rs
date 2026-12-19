@@ -361,3 +361,18 @@ fn borrowed_supply_payload_and_both_tags_preserve_the_owned_bytes() {
         }
     }
 }
+
+#[test]
+fn empty_chain_binds_only_the_supplied_context_at_digest_time() {
+    let mut tape = frames();
+    tape.effects.clear();
+    for height in [1, 2, u64::MAX] {
+        tape.context.source.height = height;
+        let journal = FastpqExecutionEffectCommitmentV1::new(tape.context);
+        assert_eq!(
+            journal.chain,
+            Hash::new(b"fastpq:execution-effects:v1:empty|")
+        );
+        assert_eq!(journal.digest().unwrap(), owned_oracle(&tape));
+    }
+}

@@ -20,6 +20,7 @@ use crate::telemetry::StateTelemetry;
 use crate::{
     block::CommittedBlock,
     secure_file_metadata::{self, SecureMetadata},
+    sumeragi::block_store::PreparedIndexWitness,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use block_hash_range::checked_block_hash_read_range;
@@ -140,6 +141,7 @@ include!("kura/bound_progress_and_retained_support.rs");
 include!("kura/windows_evidence.rs");
 #[cfg(test)]
 std::thread_local! {
+    pub(crate) static INDEX_TREE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static AUTONOMOUS_ATTEMPT_FRAME_DECODES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SIDECAR_DIRECTORY_CANONICALIZATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static AUTONOMOUS_ARTIFACT_VALIDATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -558,12 +560,34 @@ impl Kura {
         height: NonZeroUsize,
         block: &SignedBlock,
     ) {
+        Self::index_transaction_entrypoints(index, height, block, None);
+    }
+
+    fn index_outputs_valid(block: &SignedBlock, witness: Option<PreparedIndexWitness<'_>>) -> bool {
+        if witness.is_some_and(|witness| witness.covers(block)) {
+            // The original execution witness verified every leaf and internal
+            // node before the certificate-only move. Recheck all fallible
+            // proposal, output, fee and policy structure in this invocation.
+            #[cfg(test)]
+            INDEX_TREE_REUSES.set(INDEX_TREE_REUSES.get() + 1);
+            block.validate_execution_result_structure().is_ok()
+        } else {
+            block.validate_output_merkle_cache().is_ok()
+        }
+    }
+
+    fn index_transaction_entrypoints(
+        index: &mut TransactionEntrypointIndex,
+        height: NonZeroUsize,
+        block: &SignedBlock,
+        witness: Option<PreparedIndexWitness<'_>>,
+    ) {
         Self::remove_transaction_entrypoint_height(index, height);
         if u64::try_from(height.get()).ok() != Some(block.header().height().get())
             || block
                 .execution_context()
                 .is_some_and(|context| !context.has_current_version())
-            || block.validate_output_merkle_cache().is_err()
+            || !Self::index_outputs_valid(block, witness)
             || u32::try_from(block.network_entrypoint_count()).is_err()
         {
             index.incomplete_heights.insert(height);
@@ -834,12 +858,13 @@ impl Kura {
         height: usize,
         block: &SignedBlock,
         chain_len: usize,
+        witness: Option<PreparedIndexWitness<'_>>,
     ) {
         let Some(height) = NonZeroUsize::new(height) else {
             return;
         };
         let mut index = self.transaction_entrypoint_index.lock();
-        Self::insert_transaction_entrypoint_heights(&mut index, height, block);
+        Self::index_transaction_entrypoints(&mut index, height, block, witness);
         index.complete =
             index.incomplete_heights.is_empty() && index.indexed_heights.len() == chain_len;
     }
@@ -6536,7 +6561,16 @@ impl Kura {
     /// conflict with the durable chain, append capacity is unavailable, or canonical
     /// encoding, storage accounting, or durable I/O fails.
     pub fn store_block(&self, block: iroha_data_model::block::SharedSignedBlock) -> Result<()> {
-        let result = self.store_block_durable(&block);
+        self.store_block_with_index_witness(block, None)
+    }
+    /// The global executor may lend its exact output-tree witness to the
+    /// reverse index. Persistence and all capacity checks are unconditional.
+    pub(crate) fn store_block_with_index_witness(
+        &self,
+        block: iroha_data_model::block::SharedSignedBlock,
+        witness: Option<PreparedIndexWitness<'_>>,
+    ) -> Result<()> {
+        let result = self.store_block_durable(&block, witness);
         // This consuming entry point retires its shared handle after the persistence attempt.
         drop(block);
         result
@@ -10882,6 +10916,22 @@ impl BlockStore {
         let start_height = self.read_index_count()?;
         self.append_block_batch_at(start_height, blocks, 0)
     }
+    // With the exclusive writer still held, a successful inline append
+    // normally establishes the exact data and index lengths itself. Only
+    // trust the same open regular file after write and flush. A stale tail,
+    // failed observation or staged rewrite keeps the original resize and
+    // its error. This is never a substitute for a journal or marker sync.
+    fn finish_append_extent(file: &std::fs::File, end: u64, staged: bool) -> std::io::Result<()> {
+        if !staged
+            && file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == end)
+        {
+            return Ok(());
+        }
+        file.set_len(end)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn append_block_batch_at<B: core::ops::Deref<Target = SignedBlock>>(
         &mut self,
@@ -11024,7 +11074,7 @@ impl BlockStore {
             );
             data_file.try_io(|file| {
                 file.seek(SeekFrom::Start(end_pos))?;
-                file.set_len(end_pos)
+                Self::finish_append_extent(file, end_pos, rewrite_stage.is_some())
             })?;
             let hashes_file = self.ensure_hashes_file()?;
             let start_location = start_height * SIZE_OF_BLOCK_HASH;
@@ -11056,8 +11106,7 @@ impl BlockStore {
                     file.write_all(&bytes)?;
                 }
                 file.flush()?;
-                file.set_len(new_index_len)?;
-                Ok(())
+                Self::finish_append_extent(file, new_index_len, rewrite_stage.is_some())
             })?;
             debug!(
                 start_height,

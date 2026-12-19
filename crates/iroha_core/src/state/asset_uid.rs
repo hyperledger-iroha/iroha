@@ -561,7 +561,11 @@ fn beneficial_policy<T>(
     if let Some(value) = read(id.account())? {
         return Ok(Some(value));
     }
-    for (_, escrow) in world.asset_escrows().iter() {
+    let escrows = world.asset_escrows();
+    if escrows.is_empty() {
+        return Ok(None);
+    }
+    for (_, escrow) in escrows.iter() {
         if escrow.asset_definition == *id.definition()
             && escrow.custody == *id.account()
             && !escrow.remaining_amount.is_zero()
@@ -878,6 +882,7 @@ fn check_movements(
         } else {
             None
         };
+        // Debit first so a self-transfer credits the same updated balance.
         for (id, debit) in [(movement.source, true), (movement.destination, false)] {
             let index = balances
                 .as_slice()
@@ -908,6 +913,49 @@ fn check_movements(
         activity::charge_activity(world, movement, now_ms, &mut activities)?;
     }
     Ok(activities)
+}
+
+#[cfg(test)]
+#[test]
+fn last_uid_leg_still_checks_ordered_debits_aliases_and_credit_overflow() {
+    use crate::smartcontracts::isi::sccp::test_support::{authority, blank_state, header};
+    use iroha_data_model::asset::AssetValue;
+
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    let definition = iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id();
+    let a = AssetId::of(definition.clone(), authority(1));
+    let b = AssetId::of(definition.clone(), authority(2));
+    let full = AssetId::of(definition, authority(3));
+    let one = Quantity::from(1_u32);
+    // One bit belongs to the sign of the canonical mantissa.
+    let max = (1..iroha_primitives::numeric::MAX_MANTISSA_BITS).fold(Quantity::zero(), |q, _| {
+        q.checked_add(&q).unwrap().checked_add(&one).unwrap()
+    });
+    tx.world
+        .assets
+        .insert(a.clone(), AssetValue::new(one.clone()));
+    tx.world.assets.insert(full.clone(), AssetValue::new(max));
+    let leg = |source, destination| Movement {
+        source,
+        destination,
+        amount: &one,
+        activity: MovementActivity::Payment,
+    };
+    let check = |rows: &[Movement<'_>]| prepare_movements(tx.world(), rows, 1);
+    assert!(check(&[leg(&a, &b), leg(&b, &a)]).unwrap().is_empty());
+    assert_eq!(
+        check(&[leg(&a, &b), leg(&a, &b)]).unwrap_err(),
+        Error::from(MathError::NotEnoughQuantity)
+    );
+    assert_eq!(
+        check(&[leg(&a, &full)]).unwrap_err(),
+        Error::from(MathError::Overflow)
+    );
+    assert!(check(&[leg(&full, &full)]).unwrap().is_empty());
+    assert_eq!(tx.world.assets.get(&a).unwrap().as_ref(), &one);
+    assert!(tx.world.assets.get(&b).is_none());
 }
 
 /// Retain the allowed beneficial holding ceiling before funding new custody.

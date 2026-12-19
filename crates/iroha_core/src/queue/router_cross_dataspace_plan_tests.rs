@@ -1,4 +1,108 @@
 #[test]
+fn direct_transfer_routing_matches_view_scopes_and_first_conflict() {
+    let (sender, _) = gen_account_in("wonderland");
+    let (receiver, _) = gen_account_in("wonderland");
+    let home = DataSpaceId::new(7);
+    let other = DataSpaceId::new(8);
+    let domain = DomainId::try_new("cash", "home").unwrap();
+    let id = |name: &str| {
+        AssetDefinitionId::derive_from_components(domain.clone(), name.parse().unwrap())
+    };
+    let global = id("global");
+    let restricted = id("restricted");
+    let absent =
+        AssetDefinitionId::parse_address_literal(&id("absent").canonical_address()).unwrap();
+    let mut state = state_with_asset_definitions(
+        vec![
+            AssetDefinition::numeric(global.clone(), "global", AssetBalancePolicy::Global, None)
+                .build(&sender),
+            AssetDefinition::numeric(
+                restricted.clone(),
+                "restricted",
+                AssetBalancePolicy::DataspaceRestricted,
+                Some(domain),
+            )
+            .build(&sender),
+        ],
+        dataspace_catalog(&[(home, "home"), (other, "other")]),
+        catalog_with_lane_dataspaces(&[
+            (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
+            (LaneId::new(2), home),
+            (LaneId::new(3), other),
+        ]),
+    );
+    for (account, space) in [(&sender, home), (&receiver, other)] {
+        let (id, value) = Account::new(account.clone())
+            .build(account)
+            .into_key_value();
+        state.world.accounts.insert(id, value);
+        scope_account_to_dataspace(&mut state, account, space);
+    }
+    let view = state.view();
+    let catalog = Some(&view.nexus().dataspace_catalog);
+    let now = Some(state_view_ledger_time_ms(&view));
+    let overlay = FxCorridorRoutingOverlay::default();
+    // The StateView implementation independently resolves the collapsed scope,
+    // concrete scopes and coordinator. Compare the partially merged prefix on
+    // rejection too, including a conflict with an earlier instruction.
+    for definition in [global, restricted, absent] {
+        for scope in [
+            AssetBalanceScope::Global,
+            AssetBalanceScope::Dataspace(DataSpaceId::UNIVERSAL),
+            AssetBalanceScope::Dataspace(home),
+            AssetBalanceScope::Dataspace(other),
+        ] {
+            let instruction = InstructionBox::from(Transfer::asset_quantity(
+                AssetId::with_scope(definition.clone(), sender.clone(), scope),
+                1_u32,
+                receiver.clone(),
+            ));
+            for (prefix, strict) in [
+                (None, false),
+                (None, true),
+                (Some(other), true),
+                (Some(DataSpaceId::UNIVERSAL), false),
+            ] {
+                let mut expected = TransactionDataspaceTarget::default();
+                merge_transaction_target_dataspace(&mut expected, prefix, strict).unwrap();
+                let mut actual = expected.clone();
+                let reference = merge_top_level_instruction_dataspace_target(
+                    &mut expected,
+                    &*instruction,
+                    1,
+                    &[],
+                    catalog,
+                    Some(&view),
+                    strict,
+                );
+                let result = merge_top_level_instruction_dataspace_target_with_world(
+                    &mut actual,
+                    &*instruction,
+                    1,
+                    &[],
+                    (catalog, view.world(), now),
+                    strict,
+                    &overlay,
+                );
+                match (result, reference) {
+                    (Ok(()), Ok(())) => {}
+                    (Err(error), Err(expected)) => assert_completed_routing_error_eq(
+                        &error,
+                        &expected,
+                        format_args!("{definition} {scope:?} {prefix:?} {strict}"),
+                    ),
+                    outcomes => panic!("different transfer routing outcomes: {outcomes:?}"),
+                }
+                assert_eq!(actual.dataspace_id, expected.dataspace_id);
+                assert_eq!(actual.participants, expected.participants);
+                assert_eq!(actual.has_universal_target, expected.has_universal_target);
+                assert_eq!(actual.coordinator_route, expected.coordinator_route);
+            }
+        }
+    }
+}
+
+#[test]
 fn opaque_asset_transfer_with_universal_and_private_account_scope_uses_default_route() {
     let (sender_id, sender_keypair) = gen_account_in("wonderland");
     let (receiver_id, _) = gen_account_in("wonderland");

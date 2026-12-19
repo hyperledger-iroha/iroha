@@ -2050,7 +2050,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/commitment.rs",
-        uses: &[("MerkleTree", 8), ("smt::", 1)],
+        uses: &[("MerkleTree", 12), ("smt::", 1)],
         owner: UseOwner::Roots(&["execution_witness_roots"]),
     },
     ConstructionUse {
@@ -2109,6 +2109,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
+        ),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/block/output_proposal.rs",
+        uses: &[("MerkleTree", 3)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Builds the block's execution output tree in row order and checks it against serial construction",
         ),
     },
     ConstructionUse {
@@ -3662,7 +3670,7 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/state.rs",
-                "|| state.retain_quantity_source_witness(witness),",
+                "|| state.retain_quantity_source_witness(drained),",
             ),
             (FINALIZED_SOURCE, "perm_root: self.permission_root,"),
         ],
@@ -10570,7 +10578,8 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// slices 2 and 3): its reducer drives the board's registration ledger and seal, its
 /// lifecycle adapters and its positioned pass drive the board's schedule, opening, casting
 /// clock and closure, and the `iroha.governance.parliament.anonymous.v1` addition keeps its
-/// attempts, credentials and boards in exactly three tables. Every tag above hashes one
+/// attempts, credentials and boards in exactly three tables. The node separately binds
+/// the SCCP service statement and reconciliation review. Each ballot model tag hashes one
 /// record or message those tables keep as content (a roster, a registration mapping, a corpus
 /// entry, a closure, and in a lifecycle receipt an attempt State or a board record); none
 /// computes a State commitment, which remains the World root, so every tag keeps its record
@@ -10596,7 +10605,28 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     const REVIEW: &str = "review the anonymous-ballot tag classification";
     let record = DomainOwner::Other(Use::Record);
     let fixture_use = DomainOwner::Other(Use::Test);
-    let tags: Vec<(&str, DomainOwner)> = domain_owners()
+    // The node owns these two qualification records. Only the service statement
+    // shares the ballot model's PARL prefix.
+    let mut owners = domain_owners();
+    for (tag, path) in [
+        (
+            "PARL/SCCP/SERVICE/v1",
+            "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs",
+        ),
+        (
+            "SCCP/RECONCILIATION/v1",
+            "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs",
+        ),
+    ] {
+        assert_eq!(owners.remove(tag), Some(record), "{tag}");
+        let text = source(path);
+        let scan = scan_sources([(path, text.as_str())]);
+        assert_eq!(
+            scan.literal_uses[tag],
+            BTreeMap::from([(path.to_owned(), 1)])
+        );
+    }
+    let tags: Vec<(&str, DomainOwner)> = owners
         .into_iter()
         .filter(|(literal, _)| literal.starts_with("PARL/"))
         .collect();

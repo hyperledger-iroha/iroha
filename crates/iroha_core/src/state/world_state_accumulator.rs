@@ -780,8 +780,9 @@ impl crate::state::StateBlock<'_> {
                 .root(self.world.runtime_selection.get_before_block())?
                 .into(),
             world_state_root: post.root(self.world.runtime_selection.get())?.into(),
-            event_commitment: crate::sumeragi::commitment::event_commitment(
+            event_commitment: crate::sumeragi::commitment::event_commitment_on_pool(
                 &self.world.external_event_buf,
+                self.state_ref.pipeline_parallelism().pool().as_deref(),
             )
             .map_err(|error| error.to_string())?,
         })

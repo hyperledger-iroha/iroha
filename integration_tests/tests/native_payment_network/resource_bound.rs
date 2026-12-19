@@ -814,6 +814,22 @@ fn submit_maximum_payments(
     })
 }
 
+// Walk each journal once per validator, without competing for the same
+// validator's finality capacity or opening the same journal twice at once.
+fn recovery_pairs<T>(clients: &[T]) -> Result<impl Iterator<Item = (&T, &T)>> {
+    ensure!(clients.len() >= 2, "recovery needs distinct validators");
+    Ok(clients.iter().zip(clients.iter().cycle().skip(1)))
+}
+
+#[test]
+fn native_payment_recovery_visits_each_validator_once_per_journal() -> Result<()> {
+    assert!(recovery_pairs(&[0]).is_err());
+    let clients = [0, 1, 2, 3];
+    let pairs: Vec<_> = recovery_pairs(&clients)?.map(|(&a, &b)| (a, b)).collect();
+    assert_eq!(pairs, [(0, 1), (1, 2), (2, 3), (3, 0)]);
+    Ok(())
+}
+
 #[inline(never)]
 fn recover_maximum_payments(
     network: &Network,
@@ -831,6 +847,11 @@ fn recover_maximum_payments(
     )??;
     bounded(rt, deadline, network.ensure_blocks(3))??;
     bounded(rt, deadline, wait_for_applied_height(network, 3))??;
+    let start = deadline - CASE_TIMEOUT;
+    eprintln!(
+        "native_payment_elapsed_ms restarted={}",
+        start.elapsed().as_millis()
+    );
     let restarted_pids = transport::processes(network, rt, deadline)?;
     ensure!(
         restarted_pids
@@ -840,7 +861,9 @@ fn recover_maximum_payments(
     );
     let initial = verifier(&case.wire, &case.selected)?;
     ensure!(initial.authenticated_height().is_none());
-    for (peer, history) in network.validators().iter().zip(&case.histories) {
+    ensure!(network.validators().len() == case.histories.len());
+    let clients = read_pairs(network.validators(), deadline, |index, peer| {
+        let history = &case.histories[index];
         let resumed = peer
             .client_for(payer, key(0x76).private_key().clone())
             .with_request_deadline(deadline)?;
@@ -860,13 +883,35 @@ fn recover_maximum_payments(
             ensure!(tip.height() == 3 && tip.context_id() == case.success_context);
             exact_payment(&tip, case.success_hash)?;
         }
+        Ok(resumed)
+    })?;
+    eprintln!(
+        "native_payment_elapsed_ms challenged={}",
+        start.elapsed().as_millis()
+    );
+    for (resumed, rejected) in recovery_pairs(&clients)? {
         let success = resumed.account_client().native_payment(
             case.request.clone(),
             Arc::new(FileWorkflowStorage::open_or_create(stores.join("success"))?),
             payment_finality(stores.join("success-finality"))?,
             initial.clone(),
         )?;
-        let receipt = bounded(rt, deadline, success.recover(&case.options))??
+        let failure = rejected.account_client().native_payment(
+            case.rejected.clone(),
+            Arc::new(FileWorkflowStorage::open_or_create(
+                stores.join("rejected"),
+            )?),
+            payment_finality(stores.join("rejected-finality"))?,
+            initial.clone(),
+        )?;
+        // Both calls finish before either store is reopened by the next pair.
+        let (paid, refused) = bounded(rt, deadline, async {
+            tokio::join!(
+                success.recover(&case.options),
+                failure.recover(&case.options)
+            )
+        })?;
+        let receipt = paid?
             .receipt
             .ok_or_else(|| eyre!("maximum receipt absent after restart"))?;
         ensure!(
@@ -884,15 +929,7 @@ fn recover_maximum_payments(
                     notification_pending: true
                 }
         );
-        let failure = resumed.account_client().native_payment(
-            case.rejected.clone(),
-            Arc::new(FileWorkflowStorage::open_or_create(
-                stores.join("rejected"),
-            )?),
-            payment_finality(stores.join("rejected-finality"))?,
-            initial.clone(),
-        )?;
-        let recovery = bounded(rt, deadline, failure.recover(&case.options))??;
+        let recovery = refused?;
         ensure!(recovery.receipt.is_none());
         let recovered_carrier = recovery
             .carrier
@@ -900,6 +937,8 @@ fn recover_maximum_payments(
             .ok_or_else(|| eyre!("rejected carrier missing"))?;
         let recovered_identity = rejected_payment::rejected_identity(recovered_carrier)?;
         ensure!(recovered_identity == case.identity);
+    }
+    for resumed in clients {
         ensure!(bounded(rt, deadline, resumed.client().status().get())??.blocks == 3);
     }
     check_balances(network, payer, recipient, 2, 250_000, deadline)?;

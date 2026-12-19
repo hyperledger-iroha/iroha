@@ -575,6 +575,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
+        reason: "The SCCP service statement binds service evidence, committed timing and resource parameters, and the computed attempt latency bound for comparison with the qualified statement digest",
+        literals: &[r"PARL/SCCP/SERVICE/v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
         reason: "Anonymous Parliament lifecycle receipt digests bind the one attempt State or ballot board record that a positioned block-start item left, as its committed governance block-start output names it. A reader recomputes each from that record; the anonymous tables themselves are committed by the World root. They are record identities in a block output, not a State root, accumulator or State-read authority",
         literals: &[r"PARL/ATTEMPT-STATE/v1", r"PARL/BOARD-RECORD/v1"],
     },
@@ -646,6 +651,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Name,
         reason: "Exact magic of the fixed-width native finality header X. It selects the sole header layout; X is bound by the certified result, but this literal itself is not a State hash domain",
         literals: &[r"SCCP/FINALITY/V1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The SCCP reconciliation review binds independent evidence to the exact ballot qualification digest covered by the review",
+        literals: &[r"SCCP/RECONCILIATION/v1"],
     },
     OtherDomains {
         usage: Use::Record,

@@ -73,6 +73,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 
 INVENTORY = "specs/first_release_history_cutover.json"
@@ -163,9 +164,9 @@ ABI_HASH_FORMS = (
     "ivm_hex_rows",
     "ivm_base64",
 )
-# The ABI hash occupies the last 32 bytes of the fixed 48-byte header.
+# specs/ivm_header.md: magic, major, minor, mode, ZK trace bound, ABI version and hash.
 IVM_MAGIC = b"IVM\0"
-IVM_ABI_HASH_SPAN = (16, 48)
+IVM_HEADER = struct.Struct("<4sBBBQB32s")
 HEX_WRAPPING = re.compile(rb'[\s"]+')
 IVM_MAGIC_HEX = IVM_MAGIC.hex()
 HEX_TEXT = re.compile(r"(?:[0-9a-f]{2})+\Z")
@@ -1243,11 +1244,15 @@ def check_surfaces(root: Path, inventory: dict) -> list[str]:
 
 
 def ivm_program_abi_hash(program: bytes) -> bytes | None:
-    """Read the ABI hash at its sole header offset."""
-    start, end = IVM_ABI_HASH_SPAN
-    if len(program) < end or not program.startswith(IVM_MAGIC):
+    """Read the ABI hash only from a well-formed fixed IVM 1.1 header."""
+    if len(program) < IVM_HEADER.size:
         return None
-    return program[start:end]
+    magic, major, minor, mode, bound, abi_version, abi_hash = IVM_HEADER.unpack_from(program)
+    if magic != IVM_MAGIC or (major, minor, abi_version) != (1, 1, 1):
+        return None
+    if mode not in (0, 1) or (mode == 1) != (bound != 0):
+        return None
+    return abi_hash
 
 
 def abi_carrier_errors(

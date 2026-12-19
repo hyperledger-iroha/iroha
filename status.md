@@ -474,11 +474,11 @@ migration](specs/runtime_upgrades.md#release-additions). The
 [account ID cutover](specs/account_id_commitment.md) does not authorize
 these changes.
 
-The Core snapshot release check rejects the compiled wire identity
-`439e0a6d…` against the [coordinated decoder rollout](specs/ironwood_runtime_transition.md#mandatory-decoder-rollout-gate)
-pin `89515a0c…`. The identity covers the changed signature schemas,
-availability frame bound, certified result bounds and first-release IVM ABI V1
-hash `53704f53…`.
+Core’s release, snapshot and trigger checks pin the compiled wire identity
+`439e0a6d…` and first-release IVM ABI V1 hash `53704f53…`.
+[Coordinated decoder rollout](specs/ironwood_runtime_transition.md#mandatory-decoder-rollout-gate)
+still requires qualification of the changed signature schemas, availability
+frame bound and certified result bounds. The recorded rollout pin is `89515a0c…`.
 
 The KAGEMUSHA ledger-finality test rejects the 2,113,536-byte frame
 derived from the current Sumeragi certificate limit. The [wallet wire
@@ -938,8 +938,9 @@ passes.
   The typed envelope and maximal structurally valid context fit their separate
   wire caps. Final integrated ingress/work/allocation certificates and the named
   validator/phone baselines remain open; Intel measurements are deferred to the owner.
-  Nothing is wired into Core. Selection is
-  blocked: no section 5 gate is discharged. The review's arguments
+  Core enforces the candidate's verification and capacity checks. The standalone
+  resource evidence cannot qualify integrated execution. Production selection
+  remains blocked because no section 5 gate is discharged. The review's arguments
   ([arguments record](specs/parliament_ballot_proof_arguments.md)) are
   written, conditional and awaiting independent review; they rest on two
   unproved credential assumptions (pseudorandomness with public leakage,

@@ -543,6 +543,10 @@ fn singleton_and_atomic_transfers_keep_distinct_before_and_after_balances() {
         };
         assert_eq!(leg.source.account, *alice.account());
         assert_eq!(leg.destination.account, *bob.account());
+        assert_eq!(leg.source.asset, leg.destination.asset);
+        assert_eq!(leg.source.asset.definition, *alice.definition());
+        assert_eq!(leg.source.scope, *alice.scope());
+        assert_eq!(leg.destination.scope, *bob.scope());
         assert_eq!(leg.amount, Quantity::from(amount));
         assert_eq!(leg.source_before, Quantity::from(10 - paid));
         assert_eq!(leg.destination_before, Quantity::from(paid));

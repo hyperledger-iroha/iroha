@@ -5078,7 +5078,7 @@ impl StateBlock<'_> {
         }
         if genesis.is_none() {
             match enforce_fraud_policy(
-                &state_transaction.fraud_monitoring,
+                state_transaction.fraud_monitoring,
                 tx.metadata(),
                 telemetry_handle,
                 &lane_assignment,
@@ -6535,9 +6535,7 @@ fn enforce_lane_policies(
             &lane_alias,
         )?
     };
-    if !publishes_space_directory_manifest
-        && let Some(engine) = state_transaction.lane_compliance.as_ref()
-    {
+    if !publishes_space_directory_manifest && let Some(engine) = state_transaction.lane_compliance {
         let (uaid_value, capability_tags) = lane_identity;
         let authority_domains = extract_lane_authority_domains(
             &state_transaction.world,

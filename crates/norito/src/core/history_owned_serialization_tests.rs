@@ -632,6 +632,34 @@ fn heap_tie_key_arena_rejects_ignored_second_pass_growth_and_refunds() {
 }
 
 #[test]
+fn heap_tie_keys_must_fill_the_original_destination() {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Redirect;
+
+    impl SerializePayload for Redirect {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            if writer.is_counting() {
+                writer.write_all(&[7])?;
+                return Ok(());
+            }
+            // A serializer can replace the encoder. Give the replacement a
+            // one-byte exact child so its own offset matches the measurement.
+            // Sink is zero-sized and owns no resources.
+            *writer = Encoder::new(Box::leak(Box::new(std::io::sink())));
+            write_len_prefixed(writer, &7_u8)
+        }
+    }
+
+    let heap = BinaryHeap::from([Redirect, Redirect]);
+    let mut out = Vec::new();
+    assert!(matches!(
+        serialize_to_buffer(&heap, &mut out),
+        Err(Error::LengthMismatch)
+    ));
+    assert!(out.is_empty());
+}
+
+#[test]
 fn heap_tie_real_nested_count_work_remains_finitely_bounded() {
     // Key measurement visits each four-byte payload once. Constructing each
     // real key also measures its two one-byte child fields. Incorporating the

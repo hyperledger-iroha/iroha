@@ -75,9 +75,13 @@ Read-only checks run on at most two validators at a time. Each starts with
 an empty decision history derived from the authenticated genesis and verifies
 H1 through H3 in order. Live row evidence must belong to the same process run
 before and after reading its bounded log prefix. Each stopped store receives
-another independent proof walk. Access to the shared SDK journal and bank
-inbox remains serial. The test reports cumulative elapsed milliseconds by
-phase, all measured against the original deadline.
+another independent proof walk. After restart, each validator must answer a
+fresh challenge before SDK recovery begins. Recovery pairs the success on one
+validator with the rejection on the next, wrapping from the last to the first.
+Every validator checks both carriers. Each journal, finality store and bank
+inbox has only one user at a time. The test reports cumulative elapsed
+milliseconds by phase, including State readiness and challenge verification,
+all measured against the original deadline.
 
 The native verifier prepays the deep storage that can survive a decoding stage.
 It covers signed genesis, two result schedules, two three-slot prefixes and

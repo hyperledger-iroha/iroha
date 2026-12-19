@@ -776,6 +776,55 @@ fn later_privacy_increase_is_checked_by_final_candidates_and_restores() {
 }
 
 #[test]
+fn later_private_carrier_increase_is_checked_by_final_candidates_and_restores() {
+    use iroha_data_model::privacy::{PrivateSettlementPolicyUpdateV1, PrivateSettlementPolicyV1};
+
+    // With no staged locks and no general privacy update, only the private
+    // extension introduces a boundary beyond the two scheduled block caps.
+    let world = scheduled_world([4 * MIB; 3]);
+    set_privacy(
+        &world,
+        PrivacyConsensusPolicyV1 {
+            current_limits: lower_limits(2 * MIB, 3 * MIB),
+            pending_update: None,
+        },
+    );
+    let mut policy = PrivateSettlementPolicyV1::protocol_default();
+    policy.current_limits.max_carrier_bytes = u64::from(2 * MIB);
+    let mut next_limits = policy.current_limits;
+    next_limits.max_carrier_bytes = u64::from(3 * MIB);
+    let effective_height = 3 + policy.current_limits.max_expiry_blocks;
+    policy.pending_update = Some(PrivateSettlementPolicyUpdateV1 {
+        scheduled_at_height: 2,
+        effective_at_height: effective_height,
+        next_limits,
+    });
+    let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        Parameter::Custom(policy.to_custom_parameter().unwrap()),
+        world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+
+    let required = next_limits.max_carrier_bytes;
+    set_caps(&world, required, 4 * MIB);
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
+    set_caps(&world, required - 1, 4 * MIB);
+    let expected = PolicyCoherenceError::Effective(SuccessorResourceCoherenceError::AtHeight {
+        effective_height,
+        error: ResourceCoherenceError::PrivateSettlementCarrierExceedsTransaction {
+            max_carrier_bytes: required,
+            max_transaction_bytes: required - 1,
+        },
+    });
+    assert_eq!(validate_final_policy(&world.view(), 2), Err(expected));
+    assert_eq!(validate_restored_policy(&world.view(), 2), Err(expected));
+}
+
+#[test]
 fn later_privacy_increase_rolls_back_atomically_and_a_coherent_retry_applies() {
     let mut chain = CertifiedTestChain::start(genesis_config(Some(2))).unwrap();
     let current = lower_limits(6 * MIB, 7 * MIB);

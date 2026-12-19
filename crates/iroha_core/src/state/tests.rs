@@ -1566,8 +1566,6 @@ ledger::nft::create_for_all_users();
         iroha_genesis::GENESIS_DOMAIN_ID.clone(),
         Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&contract_authority),
     );
-    Register::account(Account::new(contract_authority.clone()))
-        .execute(&authority, &mut state_transaction).expect("register exact native-network contract subject");
     let_row! { entrypoint_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanUseContractPermission {
         contract: contract_address.clone(), permission: "CanInvokeContractEntrypoint".parse().expect("valid contract permission name"),
     }.into() };
@@ -5369,7 +5367,7 @@ state_test! { sync account_scope_hierarchy_tracks_dataspaces_and_domains
     let retail_dataspace = DataSpaceId::new(17);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata { id: DataSpaceId::UNIVERSAL, alias: "universal".to_string(), description: None, fault_tolerance: 1, }, iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     Register::account(Account::new(authority.clone()))
@@ -5436,7 +5434,7 @@ state_test! { sync account_scope_directory_tracks_alias_bind_and_unbind
     let retail_dataspace = DataSpaceId::new(17);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     Register::account(Account::new(authority.clone()))
@@ -5832,7 +5830,7 @@ state_test! { sync account_scope_directory_uses_primary_label_materialization_fo
     let retail_dataspace = DataSpaceId::new(17);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let private_domain = DomainId::try_new("treasury", "retail").expect("domain");
@@ -5885,7 +5883,7 @@ state_test! { sync account_scope_directory_tracks_manifest_driven_uaid_binding_c
     let treasury_dataspace = DataSpaceId::new(18);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, iroha_data_model::nexus::DataSpaceMetadata { id: treasury_dataspace, alias: "treasury".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::account-scope-refresh"));

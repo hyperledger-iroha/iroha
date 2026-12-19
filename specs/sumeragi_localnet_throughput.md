@@ -58,10 +58,30 @@ taking at least twice the hint immediately limits proposals to the rate of
 the slowest sample or the current cap, whichever is smaller. An aggregate
 overrun also prevents growth. If every attempt at the largest size misses
 the hint, its fastest rate and the aggregate rate both constrain the cap.
-Under backlog, a lower cap can then adopt only a size two other executions
-in that rotation served within budget. Every miss also bounds that growth
-by its own rate. This requires the entire rotation to fit in the eight-sample
-history.
+With backlog and no competing work, the worker can then adopt a size
+two other executions in that rotation served within budget. Every miss
+bounds growth by its own rate. This requires the entire rotation to fit
+in the eight-sample history.
+
+A rotating leader can repeatedly see two affordable executions at its own
+cap followed by a larger miss. If the second largest affordable size equals
+the learned cap and the rotation has spare time, two positive-duration
+multi-input samples at or above the cap and strictly below the hint can
+support a probe. Take the smaller of their second highest rate and every
+missed rate. Add one eighth of the positive headroom above the cap,
+rounded down and limited to one eighth of the cap. The aggregate, largest
+batch and recent saturation ceilings still apply. A cold start, competing
+work or an overrun at twice the hint precludes this probe.
+
+Small first batches can make setup look like a high per-input cost. For
+the first multi-input estimate under backlog, the worker can also use the
+fastest singleton duration `s` in its eight-sample history. This approximates
+setup plus one input. The remaining `N − k` inputs took `T − k × s`, giving
+an estimate of `1 + floor((N − k) × (B − s) / (T − k × s))`. This estimate
+can raise the initial rate only up to twice the largest served batch. It
+requires a nonzero `s < B`, more than half the elapsed time left after
+subtracting `k × s`, every current sample below the hint and demand above
+the cold limit. Replacement and competing work still prevent a probe.
 
 For a healthy rotation with more pending work than the learned cap, a full
 batch or repeated follower service can justify growth from the aggregate
@@ -73,7 +93,26 @@ Clipping `F` to the shortest fitted and current duration gives `f`. The
 setup-adjusted estimate is `floor(N × (B − f) / (T − k × f))`. With positive
 measured variable work and slope, the proposer also projects capacity using
 `m` and the greater of `F` and the current mean residual. These estimates
-can support a probe only with remaining time in the rotation.
+can support a probe only with remaining time in the rotation. If at least
+two multi-input samples in the history missed the hint at sizes no larger
+than the aggregate rate supports, a single fast run may overstate headroom.
+In that case the fit can exceed the aggregate rate only up to the second
+highest rate from multi-input samples with positive duration below the hint.
+If the fitted size reaches a recent multi-input sample that took more than
+125% of the hint, the fitted projection is also capped at 125% of the
+aggregate rate. Both bounds preserve the directly observed aggregate rate.
+
+The last three multi-input services can identify a recent cost change.
+In increasing batch-size order, both elapsed time and size must strictly
+increase. Round each adjacent slope up to nanoseconds per input. The
+larger slope `m` must be at most 9/8 of the smaller. If the full fit lacks
+observations and the rotation and all three services met the hint, use
+the largest observed batch `n` and duration `t` to probe up to
+`n + floor((B − t) / m)` under the growth bounds below. With a learned
+cap and a miss below twice the hint, two saturated observations can
+reduce the next size further toward `n − ceil((t − B) / m)`, by at most
+one additional halving. A remembered miss at the very next count
+suppresses an unsupported rounding-only increment above a multi-input cap.
 
 A probe can at most double its starting size or the largest batch in the
 rotation, whichever is smaller. The starting size is the learned cap.
@@ -112,14 +151,21 @@ scheduled in those windows that reached authenticated finality by the drain.
 
 The `10k-permissioned` and `10k-npos` presets use the same reservation formula
 with 1,024 signed inputs per 100 ms, for a nominal 10,240 inputs per second.
-The proposer scans 4,096 queue candidates for small blocks. For larger
+The proposer captures up to 4,096 queue identities for small blocks. For larger
 blocks the scan grows with usable input slots up to 32,768. The global
 proposer applies the local execution hint and reserves merged transactions
 before sizing the window. If the remaining FIFO suffix is shorter than the
 available slots, it adds distinct entries from the front in admission order,
 within the scan ceiling. Only the original suffix advances the retry cursor.
-The lease has the same hard ceiling. Routing,
-expiry, byte budgets and the committed input policies still govern selection.
+The lease has the same hard ceiling. For an entire window of external
+single asset transfers, the proposer resolves eligibility in chunks of
+256 through the first chunk that can fill the slots. Skips resume the
+same window. Every chunk checks the original admission incarnations under
+the Queue mutation fence and releases it before routing. Mixed windows
+retain the full scan, including ballot, exemption and newest keepalive
+selection. Expiry, replay, byte budgets and committed input policies
+still govern selection. Shared handles carry the selected inputs through
+lease capture. The owning block builder copies the accepted inputs.
 Transaction gossip can select 500 queue entries per poll. Kagami and the
 payment harness take both transfer profiles' settings from
 `benchmark_paid_transfer_gossip`. It fits the five batches of a short block
@@ -312,12 +358,24 @@ combined inputs once, computing exactly `n - 1` internal hashes for `n > 0`
 inputs. Commitments still bind the actual leaf count. Inclusion proofs
 retain the full tree.
 
-The output producer validates every proposal commitment before borrowing
-the input root. It retains that root through the same immutable input borrow.
-The execution commitment also reuses the verified root and counts the actual
-inputs after checking the output cache or the exact sealed body. A new
-attachment must pass validation again. Under codec accounting the original
-traversals still run at their original comparison points.
+An exclusive `OutputProposal` holds the signed payload from the first
+commitment check through reservation, production and attachment. It lends
+only shared references. For entirely external inputs, a successful check at
+an unmetered codec root with no ambient decode flags covers later checks in
+that same context on that borrow. Other input kinds retain each traversal.
+In particular a sealed reveal re-encodes its signed transaction under the
+current instruction registry on every outer hash. Every nested or metered check
+runs at its original position. Consuming the owner ends reuse before
+returning mutable access. A new attachment validates afresh.
+
+After checking rows, transcripts, policy and byte limits, the scheduler
+can build the tree for at least 256 simple successful network rows in its
+retained breadth-first allocation. Each worker hashes the original row
+at its index. A level completes before its parents read adjacent pairs.
+Padding, promotion, retained capacity and the canonical tree match serial
+collection. Worker codec scopes or unavailable resources keep the serial
+traversal. The scheduler can run only the supplied job. The wire check
+still validates every internal node.
 
 For a batch of signed inputs, the preparation workers derive replay
 identities on a local evidence miss only after the block's input gate has
@@ -443,14 +501,27 @@ A matching type still requires complete equality with the signed instruction.
 
 For digest-keyed asset UID, enrollment and retail fee records, the first visible key
 at or above the namespace prefix determines whether the namespace is empty.
-String ordering makes all keys with that prefix contiguous. If any exist,
-execution still constructs and reads the exact canonical key. Retry validation
-checks each recorded read in order, including absences.
+String ordering makes all keys with that prefix contiguous. Each lookup
+checks the current overlay's extrema first. If neither edge decides the
+answer, the original lower bound locates the first possible match. If any
+exist, execution still constructs and reads the exact canonical key. Retry
+validation checks each recorded read in order, including absences. Custody
+checks skip iterator construction only for empty live escrow, lease or
+route tables. Even a closed escrow still blocks an ordinary debit.
 
 The quantity journal reserves physical parent backing before applying each
 child. With sufficient headroom it doubles capacity, so 2,048 distinct payments
 need 12 parent allocations. When the larger allocation is refused, it requests
-the exact capacity required. A mutable journal maintains three sorted runs.
+the exact capacity required. At 128 or more network inputs an empty journal
+can append directly into that backing. A scratch table holds one-based
+positions and checks the complete key on every lookup. The table holds at
+most 65,536 slots and stays at most half full. At freeze, the same table
+holds a key-sorted permutation. Each cycle of length `k` requires
+`k − 1` swaps without allocating or cloning any retained payload.
+
+When the table reaches its limit or a probe exceeds 48 slots, the journal
+orders all existing entries before inserting the new key. From then on, or
+when no scratch table was admitted, it maintains three sorted runs.
 New rows enter a short tail. After roughly `t` insertions it merges into
 the middle run, which merges into the prefix after roughly `t²` insertions.
 With spare backing, amortized row movement scales as `O(t + n/t²)` for `n`
@@ -567,6 +638,13 @@ A refused pass discards its rows and replays in source order to report
 the original first failure. Serial and parallel passes use the same
 inventory order and allocation credit.
 
+The recorder moves checked transcript bundles in key order into a private
+owner. Synthetic State writes can edit only the ordinary witness. An
+unmetered finish with the identical inventory can consume that check once.
+A different inventory or active meter repeats bundle verification. A dense
+sealed projection still compares all current data space bindings and the
+transaction-set hash on every access. The independent proof checks remain.
+
 Before sealing outputs, State independently remeasures the retained rows
 against the producer's byte counter. At an unmetered root with at least 256
 rows, the pipeline pool can sum canonical lengths in chunks of 64 without
@@ -612,7 +690,10 @@ patch lengths and checksum in the reserved destination. A size mismatch,
 merged suffix or active codec budget uses the ordinary writer. This
 preserves the original custody and availability checks.
 
-A State transaction reads the block's pipeline, Nexus, ZK and three lane
+A State transaction borrows the block’s fixed fraud policy and transport
+settings, settlement engine and optional compliance engine. The child cannot
+replace these predecessor snapshots. It reads the block's pipeline, Nexus,
+ZK and three lane
 incarnation tables in place. The first mutable access stages a private copy.
 Prepared catalog transitions supply their own replacements before publication.
 Discard leaves every original intact. Apply promotes ZK edits and promotes
@@ -629,11 +710,26 @@ exclusive use of its block. Shared reads, views and history iterators borrow
 the original parent until the first mutable access opens the ordinary
 journal with its cleanup and rollback guards. An unopened child has no
 private touches. Applying it advances the checked parent counter exactly
-once, including after read-only accesses. Prepaid maps, cells, triggers and quantity
-journals retain their existing reservation and rollback paths.
-When opening a child, State supplies the effective data space catalog directly
-so the child copies one catalog. Directory refresh and expiry use the child's
-active lane map and slot without copying the full lane configuration.
+once, including after read-only accesses. The ten ordinary trigger stores
+use the same slots. They retain independent preimages, the existing lifecycle
+journal and reverse apply order. Prepaid maps, cells and quantity journals
+retain their existing reservation and rollback paths.
+After admission the output owner installs its State child in the rollback
+slot. Other callers can consume it by value without first filling a slot.
+Ordinary maps retain the first key for each ordered equivalence class.
+The first edit reserves three keys for the source, destination and fee
+balance. Up to four keys fit in a sorted buffer. Larger journals move these
+keys into a tree.
+Both expose the same preimages and no-op touches. The guard covers key
+cloning, promotion and destruction. Prepaid touches retain their original
+funding.
+
+A child reads a matching World data space catalog in place. A different
+effective catalog or the first edit stages a private copy. Only World apply
+publishes that copy. A prepared catalog transition supplies the replacement
+before publication. Directory refresh and expiry use the child's active
+lane map and slot. For one active configured lane the child keeps the
+height-filtered binding inline until a directory operation needs the map.
 
 A block's transfer digest plan can also retain up to 256 distinct source
 identities, their authority digests and multisig lookup paths within the
@@ -647,6 +743,59 @@ The controller write quote is zero whenever the original record exists,
 including conflicts. Execution still checks that record against the
 bound witness. Root-only account routing uses the directory keys directly.
 An entry containing domains must still qualify all of them.
+
+Each admitted payer row can store two KAGEMUSHA reserve lookup keys,
+so the principal and fee assets can each reuse a key. Both slots count
+against the original preparation budget. The account, asset definition
+and scope must match. A changed encoding layout, meter, unknown account
+or additional asset uses the original derivation. Custody still reads
+the current index and validates each registration.
+
+Routing a direct top-level asset transfer can use a single live definition
+and both account lookups for the concrete targets and coordinator decision.
+Even a global asset must resolve both accounts and preserve any deferral.
+A caller-owned codec meter retains individual reads. Multisig proposals
+and native AMX reconciliation keep their own checks.
+
+An authority-paid ordinary burn can reuse one digest per payer when its
+resolved asset, scope, authority, amount and scale match the empty-binding
+burn frame. Supply policy, custody, balance, fee and receipt checks run for
+each operation. A mint, another purpose, changed binding or active codec
+meter computes the frame from the original fields.
+
+### Ordered numeric execution
+
+For at least eight network inputs in unmodified source order, a prefix of
+up to 128 inputs executes normally. In subsequent windows of up to 1,024
+inputs, the executor reads the last 256 applied source positions. A prior
+transfer and fee burn can seed a prediction for the same payer, asset,
+destination and amount. Each global balance has one running value. The scan
+debits principal, credits the recipient, then debits the fee and its supply
+in order. Shared recipients, self-transfers and a common fee and principal
+asset retain each intermediate value. This optimization covers inline
+whole quantities and single-key Ed25519 accounts. A missing pattern or
+arithmetic boundary stops the scan. After executing the gap, the executor
+can resume once in the same window using up to 512 recent applied positions,
+including standalone fee burns. It inspects at most 768 history positions
+across both passes and computes at most 1,024 commitment pairs. A second
+miss leaves the rest of the window to ordinary execution.
+
+Workers compute canonical effect frames and ordered commitment prefixes
+from these values. Only a live, authorized singleton effect matching the
+input position, entry and source context, prior commitment, both digests,
+operation, physical balances, incarnations, amounts and all before and after
+values can consume the result. Execution still checks arithmetic, live
+lifecycle, writes and reservation limits. Any miss uses the original
+calculation. Each child keeps its own apply, rollback, fee and event boundary.
+Within an authorized transfer, the two balance projections share a lookup
+of their identical definition and incarnation. Account and scope stay
+separate. UID accounting checks each debit and credit, including a credit
+back to the debited bucket. It retains temporary balances only for a later
+movement or a post-credit holdings check. Membership and daily activity
+reads still occur in their original order.
+The executor drops the window on success or error. A separate 16 MiB
+process budget covers window backing and position indexes. Failure to
+reserve that scratch leaves the original State admission path available.
 
 At an unmetered compact V1 root the first single-delta occurrence with
 empty witness paths can reuse its measured lengths by the sum of the
@@ -702,6 +851,10 @@ tree separately hashes the bare bytes of each leaf. Each traversal
 can stage a small data or time event in one reusable buffer. Larger
 events stream through the original encoder. Neither digest authorizes
 the other. Active work, count or decode limits retain ordinary encoding.
+For at least 2,048 events, workers can compute contiguous subtrees of the
+bare event root. Each split has a perfect left subtree. Joining uses the
+ordinary ordered pair hash and promotes an unmatched right child unchanged.
+Any incomplete subtree restarts the serial traversal.
 For at least 256 events, a pool worker can hash the publication vector while
 State retains the quantity witness. Reuse requires an unmetered encoding
 root, the same archive limit and the same ordered data payloads and time
@@ -833,6 +986,13 @@ each height in order against the independently selected root, parent, schedule
 and payload availability. A gap, failed check or expired original request
 leaves that height unpublished. Later candidates in the batch are discarded.
 
+The observer emits aggregate `proof_observer` counters and at most 64
+numeric `proof_retry` records after observation. They distinguish status
+polls from proof attempts, fetch failures from preparation failures, and
+candidates consumed in order from discarded work. A typed timeout and
+finishing after the shared deadline are distinct observations. Concurrent
+attempt durations overlap and cannot be summed as elapsed block time.
+
 Per-block timings separate HTTP fetch, independent preparation, waiting for
 earlier heights, ordered admission and signed outcome matching. The reported
 verification time adds preparation and admission. These times can overlap
@@ -859,6 +1019,17 @@ the first two length-prefixed fields and the execution retains the first
 three. Norito emits each absent field and regenerates each header and
 checksum. Only the proposal hash includes the Sumeragi payload domain.
 
+For a large parent (at least 1 MiB), one process-wide worker may compute
+provisional identities during ordinary strict decoding. These identities
+are discarded unless the exact frame and registry pass their original
+checks. On a prepared read of the identical successful transfer frame,
+the result may decode alongside the payload. At most two speculative
+result counters can be live. The reader checks the exact borrowed result
+slice, remaining limits and cumulative charges at the original field
+position before adopting it. Payload errors retain priority. A miss or
+refusal runs the original field decoder and the complete frame comparison
+remains mandatory.
+
 These measurements stay with one immutable block. When the successor check
 adopts the parent that the same attempt has already read, it can use both
 measurements on that exact shared body. It still checks the storage owner,
@@ -867,7 +1038,10 @@ always acquires the original bytes. For simple successful transfers it
 can reuse a resident graph only after the same strict decoder mode has
 accepted the identical complete frame under the same instruction registry.
 It compares the entire graph to the current frame again and checks pool
-ownership. The two height slots per store share a process-wide 64 MiB
+ownership. After independent strict decodes, ordinary and prepared readers
+can share the two hash projections for identical bytes and registry. Each
+decoded graph retains its own pool and decoder-mode requirements.
+The two height slots per store share a process-wide 64 MiB
 ceiling for these optional frame copies. A miss runs the original decoder.
 The measurements
 confer no certificate or ancestry authority. The reader checks both
@@ -876,6 +1050,14 @@ different image, a lane merge, codec accounting or a tight archive limit
 uses the ordinary encoder. Requests for the actual proposal still fund and
 capture its bytes. The history walk releases the source buffer before
 reserving the receipt slots and reads every original again on a new walk.
+
+The native finality query can derive the stored, proposal and executed
+identities of a closed successful transfer block from the original strict
+decode. It retains the source budget and checks the installed registry.
+Targets, intermediate heights and checkpoints still require their native
+authority, certificate and source joins. A gap releases the raw buffer
+before payload admission and re-encodes the required proposal from its
+graph. A caller already under a codec budget retains the original walks.
 
 State measures the certificate-free frame while sealing the actual execution
 outputs. Attachment validates the proposal, output leaves and cached Merkle
@@ -909,6 +1091,20 @@ through metadata finalization. A replacement graph, a missing measurement, an
 active codec budget or an archive limit close to the measured length takes the
 ordinary validation path. State still checks the durable header, certificate,
 proposal, output tree and World delta before publication.
+
+Under Kura's exclusive writer, an unstaged append can omit a post-flush
+resize only when metadata from the same open regular file reports the
+exact required data or index length. A stale tail, staged rewrite or
+failed observation still calls `set_len`. Hash-file sizing, disk quota,
+sidecars, sync order, marker confirmation, recovery and the publication
+barrier are unchanged.
+
+After durable append or exact durable retry, the Kura transaction index can
+reuse the checked output tree only on that same immutable allocation for
+simple successful network rows under the original unmetered codec conditions.
+It repeats all structural, fee, proposal and policy checks. Public stores,
+startup, other graphs and other row shapes validate the full tree. No file
+write, sync, retry check or publication barrier depends on this optimization.
 
 When reserving, opening or sealing the ordinary output plan, State validates the
 proposal header against its actual entrypoints and auxiliary payloads. It can
@@ -977,6 +1173,9 @@ authenticated-height line in the client log includes the candidate's
 The separate `packing` series records successful fresh builds, including
 attempts that can later be superseded. Compare available slots with queue
 candidates, byte skips, initial selection and the count after wire fitting.
+The candidate counter records eligible handles materialized, including
+unused lookahead. An unresolved suffix of a transfer-only window contributes
+no candidates. A count below the scan ceiling cannot establish an empty queue.
 The pending counter is an approximate snapshot. Height and view alone cannot
 identify a committed candidate. The `custody` series records each body's
 arrival time, source, proposer and byte count.

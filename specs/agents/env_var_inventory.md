@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1386** · Unique variables: **393**
+Total references: **1376** · Unique variables: **386**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -1626,40 +1626,9 @@ Total references: **1386** · Unique variables: **393**
 
 - test: crates/ivm/src/cuda.rs — `if std::env::var_os("IVM_CUDA_SELFTEST_TRACE").is_some() {`
 
-## IVM_DEBUG_AED_ASSET_DEFINITION (test: 1)
-
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `let aed_asset_raw = std::env::var("IVM_DEBUG_AED_ASSET_DEFINITION").unwrap_or_else(|_| {`
-
-## IVM_DEBUG_ASSET_DEFINITION (test: 1)
-
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `let asset_raw = std::env::var("IVM_DEBUG_ASSET_DEFINITION")`
-
-## IVM_DEBUG_CBDC_ASSET_DEFINITION (test: 1)
-
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `let cbdc_asset_raw = std::env::var("IVM_DEBUG_CBDC_ASSET_DEFINITION").unwrap_or_else(|_| {`
-
-## IVM_DEBUG_DOMAIN (test: 2)
-
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `let domain_raw = std::env::var("IVM_DEBUG_DOMAIN").unwrap_or_else(|_| "centralbank".to_owned());`
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `std::env::var("IVM_DEBUG_DOMAIN").unwrap_or_else(|_| "centralbank.universal".to_owned());`
-
-## IVM_DEBUG_FROM_ACCOUNT (test: 2)
-
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `std::env::var("IVM_DEBUG_FROM_ACCOUNT").expect("IVM_DEBUG_FROM_ACCOUNT must be set");`
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `std::env::var("IVM_DEBUG_FROM_ACCOUNT").expect("IVM_DEBUG_FROM_ACCOUNT must be set");`
-
 ## IVM_DEBUG_METAL_SELFTEST (prod: 1)
 
 - prod: crates/ivm/src/vector.rs — `std::env::var("IVM_DEBUG_METAL_SELFTEST")`
-
-## IVM_DEBUG_RATIO (test: 1)
-
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `let ratio_raw = std::env::var("IVM_DEBUG_RATIO").unwrap_or_else(|_| "76".to_owned());`
-
-## IVM_DEBUG_TO_ACCOUNT (test: 2)
-
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `let to_raw = std::env::var("IVM_DEBUG_TO_ACCOUNT").expect("IVM_DEBUG_TO_ACCOUNT must be set");`
-- test: crates/iroha_core/tests/ivm_pointer_abi_apply.rs — `let dst_raw = std::env::var("IVM_DEBUG_TO_ACCOUNT").expect("IVM_DEBUG_TO_ACCOUNT must be set");`
 
 ## IVM_DISABLE_CUDA (test: 2)
 

@@ -204,7 +204,9 @@ regeneration target of the `abi` surface that states how it `carries` the hash,
 and the inventory agree, so a regenerated hash is always a declared cutover with
 its listed carriers. How a carrier is read depends on its form:
 
-- A compiled program is read at its header. The artifact map
+- A compiled program must carry the 48-byte IVM 1.1 header with ABI V1.
+  Ordinary mode requires a zero trace bound. ZK mode requires a positive
+  bound. Reserved mode bits are rejected. The artifact map
   `scripts/ivm_artifacts.tsv` lists the program files; a compiler capture
   (`fixtures/kotodama/*/native_v1.tsv`) is read row by row, both programs of
   every row; a fixture that embeds a program as base64 is decoded.

@@ -66,6 +66,10 @@ mod native_results;
 pub use lifecycle_custody::LifecycleOutputCustody;
 /// Explicit applying output policy and bounded reservation arithmetic.
 pub mod output_budget;
+#[cfg(any(test, feature = "transparent_api"))]
+mod output_proposal;
+#[cfg(any(test, feature = "transparent_api"))]
+pub use output_proposal::OutputProposal;
 #[cfg(test)]
 pub(crate) mod output_test_support;
 #[doc = "Payload container types shared between block variants."]
@@ -486,8 +490,36 @@ impl SignedBlock {
         limits: &output_budget::ExecutionOutputLimits,
         proposal_wire: Option<&[u8]>,
     ) -> Result<Option<(u64, Hash)>, SetExecutionOutputsError> {
-        self.validate_proposal_commitments()
-            .map_err(SetExecutionOutputsError::InvalidProposal)?;
+        OutputProposal::new(self)
+            .install(
+                outputs,
+                committed_fragment_count,
+                fastpq_transcripts,
+                axt_envelopes,
+                axt_policy_snapshot,
+                axt_transitioned_dataspaces,
+                limits,
+                proposal_wire,
+                |_| {},
+            )
+            .map(|(_, measured)| measured)
+    }
+
+    // Only called by the consuming owner of the checked, unchanged proposal.
+    #[cfg(any(test, feature = "transparent_api"))]
+    #[allow(clippy::too_many_arguments)]
+    fn install_checked_outputs(
+        &mut self,
+        outputs: Vec<ExecutionOutputV1>,
+        committed_fragment_count: u64,
+        fastpq_transcripts: BTreeMap<Hash, Vec<TransferTranscript>>,
+        axt_envelopes: Vec<crate::nexus::AxtEnvelopeRecord>,
+        axt_policy_snapshot: crate::nexus::AxtPolicySnapshot,
+        axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
+        limits: &output_budget::ExecutionOutputLimits,
+        proposal_wire: Option<&[u8]>,
+        schedule: impl FnOnce(&mut (dyn FnMut() + Send)),
+    ) -> Result<Option<(u64, Hash)>, SetExecutionOutputsError> {
         self.validate_output_rows(&outputs, &fastpq_transcripts)
             .map_err(SetExecutionOutputsError::InvalidOutputs)?;
         axt_policy_snapshot
@@ -496,7 +528,7 @@ impl SignedBlock {
         limits
             .validate_outputs(&outputs)
             .map_err(SetExecutionOutputsError::InvalidLimits)?;
-        let output_merkle = outputs.iter().map(payload::output_leaf_hash).collect();
+        let output_merkle = output_proposal::output_tree(&outputs, schedule);
         let result = BlockResult {
             outputs,
             output_merkle,

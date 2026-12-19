@@ -123,6 +123,7 @@ and wire definitions below describe that candidate, not a claim of release or li
    |---|---|---|
    | Sumeragi kinds `0x01`–`0x05`; RS16 statements | `DST_SIG` | `SHA-256(P)`, allowlist only |
    | Consensus-key proof of possession | w3f transcript | `H("iroha:bls:pop:v1" ‖ pk)` |
+   | Parliament candidate testing consent ([§12.3](parliament_private_ballot_design.md#123-shipping-under-the-live-upgrade-foundation)) | w3f transcript | `PARLIAMENT_CANDIDATE_ACTIVATION_SIGNATURE_DOMAIN_V1` followed by the canonical Norito plan. Verify four individual signatures in roster order. |
    | P2P handshake and relay digests; Torii finality attestation; block-header signatures; `SignatureOf`; genesis signature; consensus-key lifecycle certificates; private settlement; jurisdiction; BLS account controllers; SoraFS | w3f transcript (unchanged) | unchanged bytes |
 
    Only the consensus API hashes under `DST_SIG`, so no signature obtained in another context (a
@@ -4191,7 +4192,14 @@ partitions · F24 rotates each corruption, deletion and forged-parent slot throu
 4, 7, 5 and 22 members over four eight-seed cycles. It exercises injected
 safety-record corruption and forged parents. O-HALT requires the targeted Core to
 restart and report `SafetyRecordCorrupt` or `SafetyRecordInconsistent`, respectively,
-while the other members continue. Other cases include record
+while the other members continue. For R5, truncate the crashed replica's block
+store to the height immediately below its durable parent certificate. The record
+must then be two heights above the retained tip. A one-block cut can instead
+exercise R4 or leave an older record outside the restart path. The simulator
+models a proposal reservation without a successful signature for this fault.
+An existing proposal signature authenticates the original parent. Seed 10
+checks that retaining it after the parent changes fails the earlier R1 check.
+Other cases include record
 deletion (that key is unanchored until its probe succeeds), including two simultaneous
 deletions at `n = 7` during a 10× delay spike with exactly five other members available
 to answer probes (MS31c, MS31d, seed 1); record deletion together with Kura
@@ -4345,6 +4353,8 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS32b | `restore` step 3 — R6 classified as R3 | `det_s32b_store_behind_record`: record at t+5 with a Commit (lock) at (t+5, v); Kura at t; restart → X signs nothing below t+5 and resumes at t+5 with the lock | F27 Kura tail loss | O-SIGN, O-AGR |
 | MS32c | `on_body` (§6.9 rule 6) — the parent-link check of the `pending_apply` flush deleted | `det_s32c_r5_block_not_extending_tip`: R5 with a harness-valid CommitQC(t+1) whose block's parent is not the local tip (simulated block-store corruption) → `Halt(SafetyRecordInconsistent)` when the body arrives, no `CommitBlock` | — | expects `Halt` |
 | MS32d | F24 allows but does not require the forged record parent to halt the targeted replica | `det_s32d_f24_requires_the_forged_parent_to_halt_on_restart`: seed 2 omits only the forged record parent. O-HALT must detect the missing `SafetyRecordInconsistent` outcome even if the other members progress | deterministic | O-HALT |
+| MS32e | F24 always drops one block before forging the parent | `det_s32e_f24_restarts_from_the_forged_parent_at_r5` checks the retained tip, parent height, forged hash and durable encoding before restart. Seed 2 leaves height 13 at R4 after a one-block cut. | deterministic | R5 |
+| MS32f | F24 keeps a successful proposal signature bound to the old parent | `det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit` checks both R1 outcomes at seed 10. The reservation retains all voting constraints and reaches the parent check. | deterministic | R1, R5 |
 | MS33a | fake driver record store — one file per instance for all keys | `det_s33_key_rotation_restart` (a): rotation K1 → K2 at h_new, restarts at h_new − 1 and h_new → each key keeps its own record, no halt, no double signature | F28 | O-SIGN, O-HALT |
 | MS33b | `enter_height` — `signer` = the first configured key, regardless of membership in `C_h` | `det_s33_key_rotation_restart` (a): X signs at h_new with K2, never with K1 | F28 | O-SIGN, O-LIVE |
 | MS33c | `restore` — keys classified against the pre-R5 tip rather than the advanced tip | `det_s33_key_rotation_restart` (b): one authenticated committee, K1 retired after its real height-t+1 round, active K2 with a real record at t+2; truncate the store to t and retain both original records → start in round t+2 from K2's record, exactly one `CommitBlock` for t+1, the tip never moves back | F28 with R4/R5 splits | O-AGR, O-SIGN |
@@ -5065,6 +5075,8 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC895 | Discard a historical read on a concurrent Global append | `concurrent_append_retries_the_original_carrier_but_stable_absence_fails` | A cache miss during growth retains the exact reader. Stable absence fails and a retry must authenticate the original tip. |
 | HC896 | Leave a stale gossip position after retirement | `queue::pending_order::tests::gossip_fifo_retains_one_position_per_live_admission` | Each resident owns at most one position in the gossip FIFO. Removal releases it immediately, even before the first send. |
 | HC997 | Reuse a retired position for a concurrent resend | `gossip_retry_cannot_replace_another_position_in_the_same_poll` | One poll consumes only its sampled admission identities. A retry remains available for a subsequent poll. |
+| HC1000 | Dispatch against a superseded State publication | `gossip_dispatch_rechecks_original_publication_before_each_target` | Each transport handoff requires the original stable publication covering route, visibility and target selection. |
+| HC1001 | Transfer a prepared frame to a later admission of the same hash | `gossip_dispatch_and_delayed_retry_cannot_adopt_same_hash_readmission` | Dispatch checks the original Queue incarnation. Delayed retries schedule only that admission. |
 | HC259 | Global and routing-lane selection includes future signed inputs | `proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time`; `lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advance` | A valid queued input one millisecond ahead of the injected proposer clock remains resident and unselected; advancing to its exact time selects its unchanged identity, and rewinding withholds it again. |
 | HC260 | Publish an original canonical payload before its proposer clock boundary | `proposer_clock_retains_final_input_and_canonical_output_until_due`; `proposer_clock_retains_certified_lane_floor_and_completed_original` | Genuine signed Queue inputs and certified lane ranges wait through canonical assembly and completed output reuse. Advancing the injected clock releases the same original backing; rewinding withholds it again. `clock_ahead_payload_retries_without_another_queue_notification` separately checks the actual scheduler's timed retry with no new input. |
 | HC264 | Routing lane builder collapses a clock wait into an empty answer | `sumeragi::lanes::executor::tests::future_only_lane_work_retries_without_an_empty_answer_or_new_traffic` | Future-only work yields a local retry and no empty callback. Advancing the injected clock lets the unchanged queue source produce the same signed transaction without another admission event. |

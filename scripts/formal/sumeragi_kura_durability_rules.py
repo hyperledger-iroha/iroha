@@ -29,6 +29,7 @@ WIRING = {
     "kuraWireIdentity": (WIRE, "Kura", "fn canonical_block_wire_identity("),
     "kuraIsEvicted": (KURA, "BlockIndex", "fn is_evicted("),
     "kuraReadCount": (KURA, "BlockStore", "fn read_exact_durable_index_count("),
+    "kuraAppendExtent": (KURA, "BlockStore", "fn finish_append_extent("),
     "kuraAppendBatch": (KURA, "BlockStore", "fn append_block_batch_at<B:"),
     "kuraFlushPending": (KURA, "BlockStore", "fn flush_pending_fsync("),
     "kuraCommitPending": (KURA, "BlockStore", "fn commit_pending_marker("),

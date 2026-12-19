@@ -467,7 +467,7 @@ fn attach_ok_results_to_block(block: &mut SignedBlock) {
 fn storage_reads_keep_indexed_heights_and_reverse_index_updates_are_idempotent() {
     let kura = Kura::blank_kura_for_testing();
     let first = network_index_block_at(1, vec![network_index_signal_input(1)]);
-    kura.set_transaction_entrypoint_index_entry(1, &first, 2);
+    kura.set_transaction_entrypoint_index_entry(1, &first, 2, None);
     kura.mark_transaction_entrypoint_index_incomplete_unless_indexed(2, 2);
     {
         let index = kura.transaction_entrypoint_index.lock();
@@ -487,7 +487,7 @@ fn storage_reads_keep_indexed_heights_and_reverse_index_updates_are_idempotent()
         );
     }
     let second = network_index_block_at(2, vec![network_index_signal_input(2)]);
-    kura.set_transaction_entrypoint_index_entry(2, &second, 2);
+    kura.set_transaction_entrypoint_index_entry(2, &second, 2, None);
     kura.mark_transaction_entrypoint_index_incomplete_unless_indexed(2, 2);
     assert!(kura.transaction_entrypoint_index.lock().complete);
 

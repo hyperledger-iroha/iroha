@@ -715,6 +715,8 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (895, "sumeragi/runtime_availability/history.rs"),
     (896, "queue/pending_order.rs"),
     (997, "queue/pending_order.rs"),
+    (1000, "queue.rs"),
+    (1001, "queue.rs"),
     (890, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -7135,12 +7137,21 @@ def test_terminal_verification_slot_kill_requires_complete_native_accounting(
         }
 
 
+def assert_decoder_fragment(function, fragment):
+    """Match a contiguous handoff in executable Rust across formatting changes."""
+    assert re.sub(r"\s+", "", fragment) in re.sub(r"\s+", "", rust_index.mask(function))
+
+
 def assert_original_native_decoder(acquisition):
     """Both delivery paths retain the original charged source across decode and reuse."""
     assert "decode_framed_signed_block(" not in acquisition
     ordinary = named_rust_function(acquisition, "decode_original_body")
     measured = named_rust_function(acquisition, "complete_measured")
-    assert "self.decode_into(|checked, shell| shell.initialize(checked.into_block()))" in ordinary
+    assert_decoder_fragment(ordinary, """
+        self.decoded = Some(self.decode_into(None, |checked, shell| {
+            shell.initialize(checked.into_block())
+        })?);
+    """)
     assert rust_index.mask(measured).strip().endswith("self.complete_measured_with_parent(None)\n    }")
     delivery = named_rust_function(acquisition, "complete_measured_with_parent")
     # Only the first parent read may reuse a resident. A retry must resume the
@@ -7159,62 +7170,125 @@ def assert_original_native_decoder(acquisition):
             self.delivered = true;
             return Ok(body);
         }
-        let body = self.decode_into(|checked, shell| match parent {
+        let fresh_parent = parent.filter(|_| initial_read);
+        let body = self.decode_into(fresh_parent, |checked, shell| match parent {
             Some(kura) => checked.into_measured_parent(shell, &kura.parent_frames),
             None => checked.into_measured(shell),
         })?;
         self.delivered = true;
         Ok(body)
     """
-    assert re.sub(r"\s+", "", measured_handoff) in re.sub(r"\s+", "", rust_index.mask(delivery))
+    assert_decoder_fragment(delivery, measured_handoff)
     decoder = named_rust_function(acquisition, "decode_into")
+    assert '.expect("original complete native frame")' in decoder
+    assert '.expect("original retained model decoder")' in decoder
     constructor = "PreparedSignedBlockSignaturesDecode::new(&self.budget)"
     assert decoder.count(constructor) == 1
     assert ".charged_source()" in decoder
     assert decoder.index("self.decoder = Some(") < decoder.index(constructor) < decoder.index(".charged_source()")
-    assert decoder.index(".charged_source()") < decoder.index("let result = CheckedWire::decode_prepared(")
-    handoff = """
-        let source = self.bytes.as_ref().expect("original complete native frame").charged_source();
-        let result = CheckedWire::decode_prepared(
-            self.decoder.as_mut().expect("original retained model decoder"), source,
-        );
-    """
-    assert re.sub(r"\s+", "", handoff) in re.sub(r"\s+", "", decoder)
+    assert decoder.index(".charged_source()") < decoder.index("let result = match fresh_parent")
+    assert_decoder_fragment(decoder, """
+        let source = self.bytes.as_ref().expect("").charged_source();
+        let decoder = self.decoder.as_mut().expect("");
+        let result = match fresh_parent {
+            Some(kura) => kura.parent_frames.decode_prepared(height, decoder, source),
+            None => CheckedWire::decode_prepared(decoder, source),
+        };
+    """)
     assert "if block.hash() != self.expected || block.header().height().get() != height" in decoder
-    wire = (ROOT / "crates/iroha_data_model/src/sumeragi_finality/checked_wire.rs").read_text()
-    parent = (ROOT / "crates/iroha_data_model/src/sumeragi_finality/checked_wire/parent.rs").read_text()
-    assert_native_parent_witness(wire, parent)
+    model = ROOT / "crates/iroha_data_model/src"
+    assert_native_parent_witness(
+        (model / "sumeragi_finality/checked_wire.rs").read_text(),
+        (model / "sumeragi_finality/checked_wire/parent.rs").read_text(),
+        (model / "block/prepared_signatures.rs").read_text(),
+    )
 
 
-def assert_native_parent_witness(wire, parent):
+def assert_native_parent_witness(wire, parent, signatures):
     """A prepared witness only authenticates the same full wire, registry and allocation pool."""
-    decode = named_rust_function(wire, "decode_prepared")
-    full_span = """
+    assert_decoder_fragment(named_rust_function(wire, "decode_prepared"),
+                            "{ Self::decode_prepared_inner(decoder, input, None) }")
+    assert_decoder_fragment(named_rust_function(parent, "decode_prepared"),
+                            "{ CheckedWire::decode_prepared_inner(decoder, input, Some((self, height))) }")
+    assert_decoder_fragment(named_rust_function(parent, "eligible_context"), """
+        core::unmetered_encode_root() && core::effective_decode_flags().is_none()
+            && len as u64 <= core::max_archive_len()
+    """)
+    assert_decoder_fragment(named_rust_function(parent, "eligible"),
+                            "MeasuredBlockWire::projectable(block) && closed_transfer_body(block)")
+    # A matching ordinary read can schedule work. The original prepared
+    # decoder must still check the entire charged frame in both paths.
+    assert_decoder_fragment(named_rust_function(wire, "decode_prepared_inner"), """
         let wire = input.as_slice();
         let prepared_registry = core::unmetered_encode_root().then(parent::Registry::capture);
-        let block = decoder.decode(
+        let overlap_result = parent.zip(prepared_registry.as_ref())
+            .is_some_and(|((cache, height), registry)| {
+                wire.len() >= parent::MIN_OVERLAP_BYTES
+                    && cache.checked_for_overlap(height, wire, registry)
+            });
+        let block = decoder.decode_with_parent_result(
             input, core::SequenceSpan { start: 0, end: wire.len(), },
-            norito::canonical_decode_limits(wire.len()),
+            norito::canonical_decode_limits(wire.len()), overlap_result,
         )?;
         Ok(Self { block, wire, prepared_registry, })
-    """
-    assert re.sub(r"\s+", "", full_span) in re.sub(r"\s+", "", rust_index.mask(decode))
+    """)
+    overlap = named_rust_function(parent, "checked_for_overlap")
+    assert_decoder_fragment(overlap, "if !eligible_context(wire.len()) { return false; }")
+    assert_decoder_fragment(overlap, """
+        slot.as_ref().is_some_and(|old| {
+            old.ordinary && old.registry.same_installation(registry) && old.wire.as_slice() == wire
+        })
+    """)
+    assert_decoder_fragment(named_rust_function(signatures, "decode_with_parent_result"), """
+        if !input.belongs_to(&self.budget) { return Err(PreparedSignatureBlockError::Source); }
+        let overlap_result = overlap_result && self.source.is_none()
+            && norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none();
+        crate::block::prepared_source::with_borrow(input.as_slice(), || {
+            self.decode_borrowed(input, span, limits, overlap_result)
+        })
+    """)
+    borrowed = rust_index.mask(named_rust_function(signatures, "decode_borrowed"))
+    assert "if !source.matches(input.as_slice(), span)" in borrowed
+    assert ".decode_canonical_archive_into::<SignedBlock, _>(framed, limits, &mut destination)" in borrowed
     prepared = rust_index.mask(named_rust_function(parent, "reuse_prepared"))
     assert "if !source.belongs_to(pool)" in prepared
     assert "self.reuse(resident, source.as_slice(), pool, true)" in prepared
     reuse = rust_index.mask(named_rust_function(parent, "reuse"))
-    for guard in ("!resident.belongs_to(pool)", "!eligible(&resident, wire.len())",
+    for guard in ("!resident.belongs_to(pool)", "!eligible_context(wire.len())", "!eligible(&resident)",
                   "prepared && !prepared_children(&resident, pool)",
                   "if prepared { old.prepared } else { old.ordinary }",
                   "!old.registry.same_installation(&registry)", "old.wire.as_slice() != wire",
                   "norito::verify_exact_canonical_frame(resident.as_ref(), frame).ok()?",
                   "registry.current().then_some(MeasuredBlockWire"):
         assert guard in reuse
-    publish = rust_index.mask(named_rust_function(parent, "into_measured_parent"))
-    assert "let wire = self.wire;" in publish
-    assert "let registry = self.prepared_registry.take();" in publish
-    assert "let measured = self.into_measured(shell);" in publish
-    assert "cache.observe(&measured, wire, registry, true);" in publish
+    assert_decoder_fragment(named_rust_function(parent, "into_measured_parent"), """
+        match self.prepared_registry.take() {
+            Some(registry) => cache.measure_checked(self, shell, registry, true, None),
+            None => self.into_measured(shell),
+        }
+    """)
+    measure = named_rust_function(parent, "measure_checked")
+    assert_decoder_fragment(measure, """
+        let wire = checked.wire;
+        if !eligible_context(wire.len()) || !eligible(&checked.block) || !registry.current() {
+            return checked.into_measured(shell);
+        }
+    """)
+    assert_decoder_fragment(measure, "&& old.merge(wire, &registry, prepared)")
+    assert_decoder_fragment(measure, """
+        None => checked.into_measured(shell),
+        };
+        self.observe(&measured, wire, registry, prepared);
+        measured
+    """)
+    assert_decoder_fragment(named_rust_function(parent, "merge"), """
+        if !self.registry.same_installation(registry) || self.wire.as_slice() != wire {
+            return false;
+        }
+        self.ordinary |= !prepared;
+        self.prepared |= prepared;
+    """)
 
 
 @pytest.mark.parametrize("link", [
@@ -7223,6 +7297,10 @@ def assert_native_parent_witness(wire, parent):
     "let initial_read = self.source.is_none()",
     "resident.hash() == self.expected",
     "resident.header().height().get() == self.index.get() as u64",
+    "parent.filter(|_| initial_read)",
+    "self.decode_into(fresh_parent,",
+    "kura.parent_frames.decode_prepared(height, decoder, source)",
+    "CheckedWire::decode_prepared(decoder, source)",
     "checked.into_measured_parent(shell, &kura.parent_frames)",
     "checked.into_measured(shell)",
     "PreparedSignedBlockSignaturesDecode::new(&self.budget)",
@@ -7237,24 +7315,45 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
 
 
 @pytest.mark.parametrize("link", [
+    "Self::decode_prepared_inner(decoder, input, None)",
+    "CheckedWire::decode_prepared_inner(decoder, input, Some((self, height)))",
     "core::SequenceSpan {",
+    "norito::canonical_decode_limits(wire.len())",
     "core::unmetered_encode_root().then(parent::Registry::capture)",
+    "cache.checked_for_overlap(height, wire, registry)",
+    "old.ordinary && old.registry.same_installation(registry)",
+    "old.wire.as_slice() == wire",
+    "input.belongs_to(&self.budget)",
+    "self.source.is_none()",
+    "self.decode_borrowed(input, span, limits, overlap_result)",
+    "source.matches(input.as_slice(), span)",
+    "decode_canonical_archive_into::<SignedBlock, _>(framed, limits, &mut destination)",
     "source.belongs_to(pool)",
     "resident.belongs_to(pool)",
+    "len as u64 <= core::max_archive_len()",
+    "MeasuredBlockWire::projectable(block) && closed_transfer_body(block)",
+    "eligible_context(wire.len())",
+    "eligible(&resident)",
     "prepared_children(&resident, pool)",
     "old.registry.same_installation(&registry)",
     "old.wire.as_slice() != wire",
     "norito::verify_exact_canonical_frame(resident.as_ref(), frame)",
-    "cache.observe(&measured, wire, registry, true)",
+    "cache.measure_checked(self, shell, registry, true, None)",
+    "self.observe(&measured, wire, registry, prepared)",
+    "self.registry.same_installation(registry)",
+    "self.wire.as_slice() != wire",
+    "self.prepared |= prepared",
 ])
 def test_original_native_decoder_rejects_substituted_parent_witness(link):
-    base = ROOT / "crates/iroha_data_model/src/sumeragi_finality"
-    wire = (base / "checked_wire.rs").read_text()
-    parent = (base / "checked_wire/parent.rs").read_text()
-    assert_native_parent_witness(wire, parent)
+    model = ROOT / "crates/iroha_data_model/src"
+    wire = (model / "sumeragi_finality/checked_wire.rs").read_text()
+    parent = (model / "sumeragi_finality/checked_wire/parent.rs").read_text()
+    signatures = (model / "block/prepared_signatures.rs").read_text()
+    assert_native_parent_witness(wire, parent, signatures)
     with pytest.raises(AssertionError):
         assert_native_parent_witness(wire.replace(link, "different_source()"),
-                                     parent.replace(link, "different_source()"))
+                                     parent.replace(link, "different_source()"),
+                                     signatures.replace(link, "different_source()"))
 
 
 @pytest.mark.parametrize("mid,name,retirement", [

@@ -1976,10 +1976,12 @@ use only that array, since equal bytes always have identical payloads.
 For other heaps, the encoder identifies contiguous equal-priority groups
 before calling any element serializer. Each tied element uses three `usize`
 values for the group's first position and the start and end of its payload
-in one packed byte arena. The encoder admits the metadata and arena separately
-and bounds each write to its measured range. It sorts each group's ranges by
-their borrowed bytes, then emits those same bytes in the group's original
-positions. Framed `u8` ties keep the same storage and skip the sort because
+in one packed byte arena. The encoder admits the metadata and arena separately.
+It appends each payload under its measured bound and checks the arena's
+actual length against the end of that range before accepting the key. All keys
+must be complete before the sequence count is written. The encoder sorts each
+group's ranges by their borrowed bytes and emits those bytes in the group's
+original positions. Framed `u8` ties keep the same storage and skip the sort because
 their payloads are identical. Singletons need no metadata or arena space.
 
 Every real reference, metadata, key-arena and nested element allocation joins

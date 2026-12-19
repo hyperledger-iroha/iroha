@@ -1471,6 +1471,12 @@ struct AssetBalanceDefinitionRouteTarget {
     /// Home dataspace that confines every balance of the definition, from the shared home owner.
     confined_home: Option<DataSpaceId>,
 }
+impl AssetBalanceDefinitionRouteTarget {
+    fn requires_universal_coordinator(self, explicit: Option<DataSpaceId>) -> bool {
+        self.balance_scope_policy == Some(AssetBalancePolicy::Global)
+            || explicit == Some(DataSpaceId::UNIVERSAL)
+    }
+}
 fn merge_instruction_dataspace_targets<I>(targets: I) -> Option<DataSpaceId>
 where
     I: IntoIterator<Item = Option<DataSpaceId>>,
@@ -1645,9 +1651,7 @@ fn asset_balance_operation_concrete_dataspaces(
             ),
         });
     }
-    if asset_definition_target.balance_scope_policy == Some(AssetBalancePolicy::Global)
-        || explicit_asset_target == Some(DataSpaceId::UNIVERSAL)
-    {
+    if asset_definition_target.requires_universal_coordinator(explicit_asset_target) {
         return Ok(BTreeSet::from([DataSpaceId::UNIVERSAL]));
     }
     let effective_definition_target = if explicit_asset_target.is_some()
@@ -1690,6 +1694,34 @@ fn asset_balance_operation_dataspace_target(
         .into_iter()
         .map(Some),
     ))
+}
+
+/// Resolve one balance transfer's concrete scopes and coordinator from the same reads.
+/// Both account reads precede confinement and global placement. Even a global transfer
+/// must propagate a local refusal while resolving the source or destination.
+fn transfer_targets_with_world<W: WorldReadOnly>(
+    source: &iroha_data_model::asset::AssetId,
+    destination: &AccountId,
+    catalog: Option<&DataSpaceCatalog>,
+    world: &W,
+    ledger_time_ms: Option<u64>,
+) -> Result<(BTreeSet<DataSpaceId>, bool), RoutingResolveError> {
+    let definition = asset_balance_definition_route_target_with_world(
+        &source.definition,
+        catalog,
+        world,
+        ledger_time_ms,
+    )?;
+    let explicit = asset_id_explicit_dataspace_target(source);
+    let targets = asset_balance_operation_concrete_dataspaces(
+        definition,
+        explicit,
+        [
+            account_dataspace_target(Some(world), &source.account, ledger_time_ms)?,
+            account_dataspace_target(Some(world), destination, ledger_time_ms)?,
+        ],
+    )?;
+    Ok((targets, definition.requires_universal_coordinator(explicit)))
 }
 
 fn transfer_batch_targets(
@@ -2780,6 +2812,31 @@ fn merge_top_level_instruction_dataspace_target_with_world<W: WorldReadOnly>(
         instruction,
         top_level_instruction_index,
     )?;
+    // A direct transfer's collapsed target is the fold of its concrete scopes.
+    // The ordered merge uses those scopes whenever nonempty, and an empty fold
+    // is None. Keep the individual reads under caller-owned codec accounting.
+    if same_transaction_approve_target.is_none()
+        && let Some(TransferBox::Asset(transfer)) =
+            instruction.as_any().downcast_ref::<TransferBox>()
+        && !norito::core::decode_limits_active()
+        && !norito::core::encode_work_accounting_active()
+    {
+        let (targets, coordinator) = transfer_targets_with_world(
+            &transfer.source,
+            &transfer.destination,
+            dataspace_catalog,
+            world,
+            ledger_time_ms,
+        )?;
+        merge_transaction_concrete_or_collapsed_dataspaces(
+            target,
+            Some(targets),
+            None,
+            reject_cross_dataspace,
+        )?;
+        target.coordinator_route |= coordinator;
+        return Ok(());
+    }
     let instruction_target = match same_transaction_approve_target {
         Some(proposal) => proposal.dataspace_id,
         None => instruction_transaction_dataspace_target_with_world_and_fx_overlay(
@@ -5601,19 +5658,14 @@ fn deferred_instruction_concrete_dataspace_targets_with_world_and_stack<W: World
         return Ok(Some(dataspaces));
     }
     if let Some(TransferBox::Asset(transfer)) = any.downcast_ref::<TransferBox>() {
-        return Ok(Some(asset_balance_operation_concrete_dataspaces(
-            asset_balance_definition_route_target_with_world(
-                &transfer.source.definition,
-                dataspace_catalog,
-                world,
-                ledger_time_ms,
-            )?,
-            asset_id_explicit_dataspace_target(&transfer.source),
-            [
-                account_dataspace_target(Some(world), &transfer.source.account, ledger_time_ms)?,
-                account_dataspace_target(Some(world), &transfer.destination, ledger_time_ms)?,
-            ],
-        )?));
+        let (targets, _) = transfer_targets_with_world(
+            &transfer.source,
+            &transfer.destination,
+            dataspace_catalog,
+            world,
+            ledger_time_ms,
+        )?;
+        return Ok(Some(targets));
     }
     if let Some(MintBox::Asset(mint)) = any.downcast_ref::<MintBox>() {
         return Ok(Some(asset_balance_operation_concrete_dataspaces(
@@ -6831,9 +6883,8 @@ fn instruction_transaction_target_requires_universal_coordinator_with_world<W: W
             world,
             ledger_time_ms,
         )?;
-        return Ok(asset_id_explicit_dataspace_target(&transfer.source)
-            == Some(DataSpaceId::UNIVERSAL)
-            || definition_target.balance_scope_policy == Some(AssetBalancePolicy::Global));
+        return Ok(definition_target
+            .requires_universal_coordinator(asset_id_explicit_dataspace_target(&transfer.source)));
     }
     if let Some(mint) = any.downcast_ref::<MintBox>()
         && let MintBox::Asset(mint) = mint

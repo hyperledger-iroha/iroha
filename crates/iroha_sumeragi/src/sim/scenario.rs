@@ -121,8 +121,8 @@ pub enum Fault {
     RetireKey(usize, usize),
     /// Drop the last `k` blocks of a replica's block store (Kura tail loss, R5/R6).
     TruncateStore(usize, usize, usize),
-    /// Replace the parent `CommitQC` in a replica's durable record by a forged one, with a
-    /// valid checksum (a consistent but wrong record; R5 must refuse it).
+    /// Simulate a forged parent `CommitQC` with a valid checksum at the proposal
+    /// reservation stage. The durable record must reach R5 and halt there.
     ForgeRecordParent(usize, usize),
     /// Anything else, with full access to the world.
     Custom(Box<dyn Fn(&mut World)>),

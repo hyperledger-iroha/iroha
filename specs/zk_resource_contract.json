@@ -1503,7 +1503,7 @@
         {
           "stage": "proposer",
           "path": "crates/iroha_core/src/sumeragi/payload.rs",
-          "contains": "if selected >= max_transactions {"
+          "contains": "while selected.len() < max_transactions {"
         },
         {
           "stage": "follower",
@@ -17408,6 +17408,16 @@
       },
       {
         "path": "crates/iroha_core/src/queue.rs",
+        "reason": "Local Queue lock handoff and transfer handle lookahead. Skipped entries continue the same bounded FIFO window. The proposer still checks the committed input cap before every selection.",
+        "symbols": [
+          "SELECTION_FENCE_CHUNK"
+        ],
+        "exprs": {
+          "SELECTION_FENCE_CHUNK": "256"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/queue.rs",
         "reason": "Age thresholds of the local queue-pressure heuristic: they change when a node sheds load, never whether a transaction is valid.",
         "symbols": [
           "QUEUE_PRESSURE_MIN_AGE_BUDGET_MS",
@@ -24954,6 +24964,20 @@
         ]
       },
       {
+        "reason": "Minimum size for overlapping two parent projections with the owning decode. Smaller inputs perform the same ordered checks serially. The threshold grants no decode or storage capacity.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/sumeragi_finality/checked_wire/parent.rs",
+            "symbols": [
+              "MIN_OVERLAP_BYTES"
+            ],
+            "exprs": {
+              "MIN_OVERLAP_BYTES": "1024 * 1024"
+            }
+          }
+        ]
+      },
+      {
         "reason": "Fixed local service history for packing optional queue inputs. It stores only counts and durations and cannot affect received block validity.",
         "files": [
           {
@@ -24963,6 +24987,31 @@
             ],
             "exprs": {
               "HISTORY": "8"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Local scheduling for ordered quantity projections and event hashing. A short window, absent scratch or unsupported input still uses ordinary ordered execution. Both event paths compute the same ordered root. Neither threshold limits accepted inputs or events.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/state/fastpq_quantity_capture/ordered.rs",
+            "symbols": [
+              "HISTORY",
+              "WINDOW"
+            ],
+            "exprs": {
+              "HISTORY": "256",
+              "WINDOW": "1_024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/commitment.rs",
+            "symbols": [
+              "PARALLEL_EVENT_COUNT"
+            ],
+            "exprs": {
+              "PARALLEL_EVENT_COUNT": "2048"
             }
           }
         ]
@@ -28917,7 +28966,30 @@
         }
       },
       {
-        "reason": "The native query committee allocation reserves the larger of the 31-member ML-DSA and BLS layouts, including pairing storage for BLS. The BLS key encoding is fixed at 48 bytes. The request pool owns the allocation budget and transport.max_public_key_len covers the largest individual key.",
+        "reason": "The native proof reader prepays the typed schedule graphs retained across decoder stages. Three slots are the committed schedule shape. The per-committee allowance uses the existing validator, key and proof bounds. Live capacities are checked at each stage exit and the original graph pool, outer counters and intrinsic decoders remain in force.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/certified_chain/query_reader.rs",
+            "symbols": [
+              "maximum_committee_bytes"
+            ],
+            "exprs": {
+              "maximum_committee_bytes": "use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1}; let committee = vector_capacity_series(MAX_VALIDATORS)? .checked_mul(std::mem::size_of::<ValidatorCommitteeMemberV1>())?; let member = iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES .checked_add(std::mem::size_of::<u8>())? .checked_add(vector_capacity_series( iroha_crypto::ML_DSA_65_SIGNATURE_BYTES, )?)?; committee.checked_add(MAX_VALIDATORS.checked_mul(member)?)"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/certified_chain/schedule_custody.rs",
+            "symbols": [
+              "PREFIX_SLOTS"
+            ],
+            "exprs": {
+              "PREFIX_SLOTS": "3"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The native query authority bound uses the original committee constructor's BTree, credential Arc, compact and core keys and pairing backing for up to 31 validators. The existing finality request pool prepays two authorities and a separate inventory for the signed-genesis epoch, target and gap outcomes and both three-slot prefix schedules. Actual epoch vector and PoP capacities must fit the authority bound after native validation. The 48-byte constant is the fixed canonical BLS-normal compressed public-key width. maximum_query_committee_layout_matches_original_constructor_and_inherited_refusal compares this derived layout with the genuine original constructor and refuses one byte short in its inherited counter.",
         "files": [
           {
             "path": "crates/iroha_core/src/sumeragi/crypto.rs",
@@ -33085,6 +33157,38 @@
           ]
         },
         {
+          "reason": "These are local lookahead, position table, and worker dispatch thresholds. The position index converts to sorted runs on saturation. The ordered scan and event hashing always have scalar execution paths with the same checked commitments and original admission limits.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/fastpq_quantity_archive.rs",
+              "sites": {
+                "count < 128": 1,
+                "count.min(32_768)": 1,
+                "Err(Some(slot)) if self.len() < slots.capacity() / 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/fastpq_quantity_capture/ordered.rs",
+              "sites": {
+                "rows.as_slice().len() >= 32": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/output_network.rs",
+              "sites": {
+                "order.len() >= 8": 1,
+                "(order.len() / 2).min(128)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/commitment.rs",
+              "sites": {
+                "(events.len() / pool.current_num_threads() / 4).max(512)": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Minimum useful input count for optional account projection. Smaller blocks compute the same immutable values on demand.",
           "files": [
             {
@@ -33107,7 +33211,18 @@
           ]
         },
         {
-          "reason": "The local proposer bounds cold demand, limits service probes and projects slowdowns from comparable timings. The robust fixed-cost fit requires five batches. These decisions only pack optional queue inputs and never affect committed limits or validity.",
+          "reason": "The output tree worker threshold chooses between equivalent leaf traversals after output limits have been validated. No row or memory limit changes.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/block/output_proposal.rs",
+              "sites": {
+                "outputs.len() >= 256": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The local proposer bounds cold demand, limits service probes and projects slowdowns from comparable timings. The robust fixed-cost fit requires five batches. The recent three-batch correction requires close slopes and limits additional backoff on smaller overruns. Startup projection needs enough marginal work and repeated overruns constrain extrapolation. A recent sample that exceeded the hint by over one quarter caps the fit at 125% of the aggregate rate when the fit reaches that sample size. These decisions only pack optional queue inputs and never affect committed limits or validity.",
           "files": [
             {
               "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
@@ -33115,11 +33230,27 @@
                 "(budget_ms / 2).clamp(1, 256)": 1,
                 "n > newer.saturating_add(newer / 4)": 1,
                 "elapsed.abs_diff(budget) > budget / 8": 1,
+                "elapsed > budget.saturating_add(budget / 4)": 1,
                 "(prior - latest).min(latest / 8)": 1,
                 "used < 5": 1,
-                "cold.max(seen.largest.0.saturating_mul(2))": 1,
+                "setup.checked_mul(2)? >= seen.elapsed_ns": 1,
+                "misses >= 2": 1,
+                "slope - low > low / 8": 1,
+                "seen.slowest.1 < budget * 2": 1,
+                "next.min(recent.max(next.div_ceil(2)))": 1,
                 "seen.blocks >= 2": 1,
                 ".max(fitted) .min(largest.saturating_mul(2))": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The SCCP service latency calculation counts the initial draw and redraws. The per-body retry limit plus the initial and confirmation draws gives a second ceiling on the number of generations used to estimate elapsed time.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs",
+              "sites": {
+                ".checked_add(1)? .min(bodies.checked_mul(retries)?.checked_add(2)?)": 1
               }
             }
           ]
@@ -33171,17 +33302,6 @@
               "path": "crates/iroha_data_model/src/parameter/parliament_ballot.rs",
               "sites": {
                 "payload.get().len() > 512": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The SCCP service latency calculation counts the initial and Confirmation draws plus per-body retries, capped by the initial draw plus the committed redraw allowance. The two draws enter the time estimate for one governance attempt (specs/parliament_private_ballot_design.md \u00a711) and impose no proof or transaction byte limit.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs",
-              "sites": {
-                ".checked_add(1)? .min(bodies.checked_mul(retries)?.checked_add(2)?)": 1
               }
             }
           ]
@@ -33352,7 +33472,7 @@
           ]
         },
         {
-          "reason": "Conservative local allocation accounting for native finality root/committee materialization. The minimum nonzero Vec capacity of four is included in checked geometric storage demand before reserve_decode_allocation and in the closed retained-authority layout. It is not a committee-validity minimum or an admission ceiling; a genuine funding refusal stays a typed local execution deferral. All seven metadata lifetimes remain prepaid: five generic result-graph bounds and two closed native authorities. The latter include original maximum31-validator member/PoP capacities, compact keys, core keys, BTree backing, credential Arcs, pairing scratch and authority Arc; actual material capacities are checked only after the original native validation order. maximum_native_authority_fits_typed_retention_and_exact_boundary_refuses and validated_authority_cannot_escape_with_unbudgeted_material_capacity cover the typed extent, while narrowed_retention_preserves_bad_pop_and_oversized_roster_rejections preserves rejection precedence. The actual four-validator native prefix is exercised by finite_finality_interval_under_original_codec_checks_each_real_quorum_once.",
+          "reason": "Native finality includes the minimum nonzero Vec capacity of four in checked geometric storage demand before reserve_decode_allocation and in its retained backing estimates. Funding refusal remains a typed local execution deferral. The schedule inventory covers up to 17 committee vectors, two prefix slot buffers and four canonical election bond magnitudes. Each stage checks retained vector capacities, key backing and PoP capacity before release. Two separately funded authorities include up to 31 members each, compact keys, core keys, BTree backing, credential Arcs, pairing scratch and the authority Arc. Actual material capacities are checked after native validation. maximum_native_authority_fits_typed_retention_and_exact_boundary_refuses and validated_authority_cannot_escape_with_unbudgeted_material_capacity cover the typed extent, while narrowed_retention_preserves_bad_pop_and_oversized_roster_rejections preserves rejection precedence. The actual four-validator native prefix is exercised by finite_finality_interval_under_original_codec_checks_each_real_quorum_once.",
           "files": [
             {
               "path": "crates/iroha_core/src/sumeragi/certified_chain/query_reader.rs",

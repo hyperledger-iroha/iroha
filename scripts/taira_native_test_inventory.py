@@ -223,6 +223,7 @@ NATIVE_CORE_TEST_OWNERS = (
     ('native publication custody', 'sumeragi/executor.rs', 'sumeragi/executor_publication_tests.rs', 'publication_tests', 'sumeragi::executor::publication_tests', (
         'published_state_releases_only_its_certified_fees_before_archive_completion',
         'publication_refuses_durable_substitution_with_identical_header_and_certificate',
+        'kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope',
         'prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append',
         'restaging_cannot_create_or_resurrect_an_append_measurement',
         'published_execution_result_binds_the_original_header_and_body_digest',

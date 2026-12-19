@@ -1751,6 +1751,35 @@ def test_predecoder_must_use_the_same_abi_and_header_as_every_contract(tree: Pat
         assert_single(GUARD.check(tree), path, "IVM program header does not carry")
 
 
+@pytest.mark.parametrize(
+    "offset,value",
+    [
+        (4, 2),   # unsupported major
+        (5, 0),   # retired minor
+        (6, 2),   # reserved mode
+        (6, 1),   # ZK without a trace bound
+        (7, 1),   # ordinary mode with a trace bound
+        (14, 1),  # the high byte is part of the bound too
+        (15, 2),  # unsupported ABI
+    ],
+)
+def test_current_hash_does_not_admit_an_invalid_program_header(
+    tree: Path, offset: int, value: int
+) -> None:
+    program = bytearray(ivm_program(ABI_RAW))
+    program[offset] = value
+    write(tree, ABI_SAMPLE_TO, bytes(program))
+    assert_single(GUARD.check(tree), ABI_SAMPLE_TO, "IVM program header")
+
+
+def test_header_accepts_the_full_unsigned_zk_trace_range() -> None:
+    program = bytearray(ivm_program(ABI_RAW))
+    program[6] = 1
+    for bound in (1, 1 << 63, (1 << 64) - 1):
+        program[7:15] = bound.to_bytes(8, "little")
+        assert GUARD.ivm_program_abi_hash(bytes(program)) == ABI_RAW
+
+
 def test_artifact_map_cannot_exclude_an_owner(tree: Path) -> None:
     edit_inventory(
         tree,

@@ -305,6 +305,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         ),
     ),
     function(
+        "crates/iroha_core/src/runtime/parliament_candidate_activation.rs",
+        "validate_context",
+        1,
+        UseOwner::Other(Use::Record, RECORD_IDENTITY),
+    ),
+    function(
         "crates/iroha_core/src/runtime/retirement.rs",
         "receipt_proof",
         1,
@@ -336,12 +342,6 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/runtime/taira_keyed_state.rs",
-        "validate_context",
-        1,
-        UseOwner::Other(Use::Record, RECORD_IDENTITY),
-    ),
-    function(
-        "crates/iroha_core/src/runtime/parliament_candidate_activation.rs",
         "validate_context",
         1,
         UseOwner::Other(Use::Record, RECORD_IDENTITY),

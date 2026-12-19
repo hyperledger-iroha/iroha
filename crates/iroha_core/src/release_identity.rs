@@ -327,6 +327,23 @@ pub fn genesis_identity(
     Ok((Hash::from(block.hash()), metadata))
 }
 
+/// The integrated first-release wire and ABI fixtures. Updating them does not
+/// qualify deployed decoders or authorize a network activation.
+#[cfg(test)]
+pub(crate) fn assert_compiled_wire_and_abi() {
+    const WIRE: &str = "439e0a6d3fdb4903439046be0c04cc49a20851bfed34ec1e227ba1aa2eb4b975";
+    const ABI: &str = "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5";
+
+    let wire = hex::encode(wire_schema_hash());
+    let abi = hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1));
+    eprintln!("wire_schema_hash={wire} ivm_abi_hash={abi}");
+    assert_eq!(abi, ABI, "ordinary IVM ABI V1 descriptor changed");
+    assert_eq!(
+        wire, WIRE,
+        "compiled wire roots or certified result framing changed"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use iroha_data_model::wire_schema::wire_root_defects;
@@ -559,15 +576,7 @@ mod tests {
             assert!(root.get::<PrivacyRuntimeProtocolLimitsV1>().is_none());
             assert!(root.get::<PrivacyIronwoodPoolBootstrapV1>().is_none());
         }
-        let abi = hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1));
-        assert_eq!(
-            abi,
-            "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5"
-        );
-        println!(
-            "Ironwood wire_schema_hash={} ivm_abi={abi}",
-            hex::encode(wire_schema_hash())
-        );
+        assert_compiled_wire_and_abi();
     }
 
     #[test]

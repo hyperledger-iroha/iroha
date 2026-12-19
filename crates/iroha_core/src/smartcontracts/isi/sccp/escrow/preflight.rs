@@ -200,6 +200,16 @@ mod tests {
     use crate::smartcontracts::isi::sccp::test_support::{authority, funded_xor_state, header};
     use iroha_allocation::AllocationBudget;
 
+    fn multisig_holder() -> AccountId {
+        use crate::smartcontracts::isi::sccp::test_support::authority_key;
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+
+        let members = (1..=3)
+            .map(|seed| MultisigMember::new(authority_key(seed), 1).unwrap())
+            .collect();
+        AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap())
+    }
+
     fn expected_bytes() -> usize {
         [123, 123, u128::MAX - 123, u128::MAX]
             .into_iter()
@@ -271,12 +281,13 @@ mod tests {
     #[test]
     fn physical_quantity_refusals_retire_each_partial_prefix_with_inline_identifiers() {
         let _fixture_retirement_pin = crossbeam_epoch::pin();
-        let holder = authority(1);
+        let holder = multisig_holder();
         let recipient = authority(9);
         let definition = sccp_taira_xor_asset_definition_id();
         assert_eq!(
             crate::test_allocations::allocations_during(|| {
                 std::hint::black_box(AssetId::new(definition.clone(), holder.clone()));
+                std::hint::black_box(AssetId::new(definition.clone(), recipient.clone()));
             }),
             0
         );

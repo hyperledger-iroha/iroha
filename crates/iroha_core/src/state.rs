@@ -1840,11 +1840,14 @@ macro_rules! build_world_transaction_from_fields {
             execution_deferral: std::cell::RefCell::default(),
             uid_binding_execution,
             policy_decode_controls,
-            // A State child uses the current effective catalog, even when its
-            // World parent still holds an earlier projection. Clone only the
-            // chosen catalog and keep the original parent as the apply sink.
-            dataspace_catalog: $effective_catalog.unwrap_or(&fields.dataspace_catalog).clone(),
+            // A State child can see a newer projection than its World parent.
+            // Only a divergent projection needs a private copy on entry.
+            dataspace_catalog: TransactionConfig::with_projection(
+                &mut fields.dataspace_catalog,
+                $effective_catalog,
+            ),
             quantity_mutation_observation: fastpq_quantity_capture::QuantityMutationObservation::default(),
+            payment_keys: None,
             axt_last_authorization_identities: authorization_identities,
             axt_authorization_transitioned: BTreeSet::new(),
             $($prefix: world_field_transaction!(fields.$prefix, $prefix),)*
@@ -1863,7 +1866,6 @@ macro_rules! build_world_transaction_from_fields {
             retail_fee_pending_transcripts: Vec::new(),
             retail_fee_exempt_payments: Vec::new(),
             external_event_sink: &mut fields.external_event_buf,
-            dataspace_catalog_sink: &mut fields.dataspace_catalog,
             external_event_buf: Vec::new(),
             #[cfg(feature = "telemetry")]
             telemetry: $telemetry,
@@ -7252,6 +7254,9 @@ pub struct WorldTransaction<'block, 'world> {
         std::cell::RefCell<crate::execution_attempt::ExecutionAttemptState>,
     /// Rollback-local observation for incomplete typed quantity capture.
     pub(crate) quantity_mutation_observation: fastpq_quantity_capture::QuantityMutationObservation,
+    /// Immutable preimages shared by the original State child. Standalone World
+    /// checkpoints keep the scalar derivation. No cached value comes from World.
+    pub(crate) payment_keys: Option<&'block crate::fastpq::PreparedTransferDigests>,
     /// Consensus block clock for lazy calendar accounting.
     pub(crate) retail_fee_now_ms: u64,
     /// Consensus block height retaining immutable collection receipts.
@@ -7283,10 +7288,8 @@ pub struct WorldTransaction<'block, 'world> {
         u64,
         u64,
     )>,
-    /// Dataspace alias catalog used to qualify domain-backed aliases.
-    pub(crate) dataspace_catalog: iroha_data_model::nexus::DataSpaceCatalog,
-    /// Publish the transaction's derived catalog only when its World changes are applied.
-    dataspace_catalog_sink: &'block mut iroha_data_model::nexus::DataSpaceCatalog,
+    /// Effective data space catalog, published only on World apply.
+    pub(crate) dataspace_catalog: TransactionConfig<'block, DataSpaceCatalog>,
     /// Iroha on-chain parameters.
     pub(crate) parameters: CellTransaction<
         'block,
@@ -7728,7 +7731,7 @@ pub struct WorldTransaction<'block, 'world> {
     /// Latest committed transaction sequence per account.
     pub(crate) tx_sequences: WorldMap<'block, 'world, AccountId, u64>,
     /// Triggers
-    pub(crate) triggers: TriggerSetTransaction<'block>,
+    pub(crate) triggers: TriggerSetTransaction<'block, 'world>,
     /// Runtime IVM executor
     pub(crate) executor: CellTransaction<'block, 'world, Executor>,
     /// Executor-defined data model
@@ -8466,7 +8469,7 @@ pub struct WorldTransaction<'block, 'world> {
     /// Exact data space to lane projection used when deriving AXT policies.
     /// This includes the active-height filter on a State transaction. Event
     /// refreshes reuse these bindings without retaining the entire configuration.
-    pub(crate) axt_lane_map: BTreeMap<DataSpaceId, LaneId>,
+    axt_lane_map: TransactionLaneMap,
     /// Last authorization identity observed inside this transaction.
     axt_last_authorization_identities: BTreeMap<DataSpaceId, AxtAuthorizationId>,
     /// Sticky authorization transitions produced by this transaction.
@@ -13764,8 +13767,11 @@ struct AxtAuthorizationId {
 fn axt_authorization_identities(
     world: &(impl WorldReadOnly + ?Sized),
 ) -> BTreeMap<DataSpaceId, AxtAuthorizationId> {
-    world
-        .axt_policies()
+    let policies = world.axt_policies();
+    if policies.is_empty() {
+        return BTreeMap::new();
+    }
+    policies
         .iter()
         .filter(|(_, policy)| axt_policy_is_active(policy))
         .map(|(dataspace, policy)| {
@@ -15503,13 +15509,13 @@ pub struct StateTransaction<'block, 'state> {
     /// Lane privacy commitment registry snapshot for this transaction.
     pub lane_privacy_registry: LanePrivacyRegistry,
     /// Optional lane compliance engine snapshot for this transaction.
-    pub lane_compliance: Option<Arc<LaneComplianceEngine>>,
+    pub lane_compliance: Option<&'block LaneComplianceEngine>,
     /// Fraud monitoring configuration snapshot for this transaction.
-    pub fraud_monitoring: iroha_config::parameters::actual::FraudMonitoring,
+    pub fraud_monitoring: &'block iroha_config::parameters::actual::FraudMonitoring,
     /// Zero-knowledge configuration published on transaction apply.
     pub zk: TransactionConfig<'block, iroha_config::parameters::actual::Zk>,
     /// Settlement engine snapshot for this transaction.
-    pub settlement_engine: crate::settlement::SettlementEngine,
+    pub settlement_engine: &'block crate::settlement::SettlementEngine,
     /// Display chain identifier snapshot exposed through the display sysvar.
     pub chain_id: iroha_model_base::chain::ChainId,
     /// Exact transaction security domain for this transaction; binds VRF prehashes.
@@ -15946,7 +15952,7 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     /// Access the settlement engine for this transaction scope.
     #[inline]
     pub fn settlement_engine(&self) -> &SettlementEngine {
-        &self.settlement_engine
+        self.settlement_engine
     }
     /// Stage a Nexus fee event so it is recorded only after the transaction commits.
     pub(crate) fn stage_nexus_fee_event(&mut self, event: crate::status::NexusFeeEvent) {
@@ -16615,6 +16621,35 @@ pub(crate) fn nexus_manifest_authority_eligible_lanes_at_height(
         .map(|candidate| candidate.id)
         .collect()
 }
+/// Preserve the exact lane projection at admission, without allocating a tree
+/// for a single lane unless the child actually refreshes directory policies.
+enum TransactionLaneMap {
+    Single(DataSpaceId, LaneId),
+    Tree(BTreeMap<DataSpaceId, LaneId>),
+}
+
+impl TransactionLaneMap {
+    fn active(nexus: &iroha_config::parameters::actual::Nexus, height: u64) -> Self {
+        if let [entry] = nexus.lane_config.entries() {
+            return match nexus_active_lane_dataspace_at_height(entry.lane_id, nexus, height) {
+                Some(id) => Self::Single(id, entry.lane_id),
+                None => Self::Tree(BTreeMap::new()),
+            };
+        }
+        Self::Tree(axt_active_lane_map_at_height(nexus, height))
+    }
+
+    fn materialize(&mut self) -> &mut BTreeMap<DataSpaceId, LaneId> {
+        if let Self::Single(id, lane) = *self {
+            *self = Self::Tree(BTreeMap::from([(id, lane)]));
+        }
+        let Self::Tree(map) = self else {
+            unreachable!("single lane materialized above");
+        };
+        map
+    }
+}
+
 pub(crate) fn axt_active_lane_map_at_height(
     nexus: &iroha_config::parameters::actual::Nexus,
     block_height: u64,
@@ -24484,6 +24519,22 @@ impl<'world> WorldBlock<'world> {
         axt_current_slot: u64,
         axt_lane_map: BTreeMap<DataSpaceId, LaneId>,
     ) -> Result<Box<WorldTransaction<'_, 'world>>, StateStorageAdmissionError> {
+        self.try_transaction_with_lane_projection(
+            #[cfg(feature = "telemetry")]
+            telemetry,
+            effective_catalog,
+            axt_current_slot,
+            TransactionLaneMap::Tree(axt_lane_map),
+        )
+    }
+
+    fn try_transaction_with_lane_projection(
+        &mut self,
+        #[cfg(feature = "telemetry")] telemetry: Option<&'world StateTelemetry>,
+        effective_catalog: Option<&DataSpaceCatalog>,
+        axt_current_slot: u64,
+        axt_lane_map: TransactionLaneMap,
+    ) -> Result<Box<WorldTransaction<'_, 'world>>, StateStorageAdmissionError> {
         Ok(build_world_transaction!(
             self,
             telemetry,
@@ -25177,7 +25228,7 @@ impl WorldTransaction<'_, '_> {
             .map(|(dsid, record)| (*dsid, *record))
             .collect();
         let mut had_active_manifest = false;
-        let lane_for_dataspace = &self.axt_lane_map;
+        let lane_for_dataspace = self.axt_lane_map.materialize();
         let active_lanes: BTreeSet<_> = lane_for_dataspace.values().copied().collect();
         if lane_for_dataspace.is_empty() {
             let stale: Vec<_> = self
@@ -26545,6 +26596,7 @@ impl WorldTransaction<'_, '_> {
             policy_decode_controls: _,
             dataspace_catalog: _,
             quantity_mutation_observation: _,
+            payment_keys: _,
             retail_fee_now_ms: _,
             retail_fee_height: _,
             retail_fee_source_transaction_hash: _,
@@ -26554,7 +26606,6 @@ impl WorldTransaction<'_, '_> {
             retail_fee_pending_credits: _,
             retail_fee_pending_transcripts: _,
             retail_fee_exempt_payments: _,
-            dataspace_catalog_sink: _,
             parameters: _,
             peers: _,
             consensus_schedule: _,
@@ -26918,7 +26969,7 @@ impl WorldTransaction<'_, '_> {
             axt_authorization_transitioned: _,
             current_dataspace_id: _,
         } = self.as_ref();
-        *self.dataspace_catalog_sink = self.dataspace_catalog;
+        self.dataspace_catalog.apply();
         if !self.external_event_buf.is_empty() {
             self.external_event_sink
                 .append(&mut self.external_event_buf);
@@ -31694,7 +31745,7 @@ impl State {
             .iter()
             .any(|(id, _)| wtx.runtime_selection.get().active.binary_search(id).is_ok())
         {
-            let axt_lane_map = core::mem::take(&mut wtx.axt_lane_map);
+            let axt_lane_map = core::mem::take(wtx.axt_lane_map.materialize());
             let mut quantity_candidate =
                 fastpq_quantity_capture::QuantityCandidateArchive::default();
             quantity_candidate.observe(&wtx);
@@ -40785,9 +40836,9 @@ impl<'state> StateBlock<'state> {
                 // Authority loss is a terminal local capture failure. Latch it without
                 // draining a recorder that may now belong to another execution.
                 state.require_original_execution_recorder()?;
-                let mut witness = crate::exec_witness::drain_exec_witness_checked(|transcripts| {
-                    source_inventory.verify_finalized_transcript_map(transcripts)
-                })?;
+                let mut drained =
+                    fastpq_source_inventory::DrainedWitness::drain(&source_inventory)?;
+                let mut witness = drained.ordinary;
                 let receiver_height = state._curr_block.height().get();
                 // Commit the complete protected validation-fee registry selection
                 // at every height. A finality proof for this fixed synthetic write
@@ -40860,6 +40911,7 @@ impl<'state> StateBlock<'state> {
                 witness
                     .writes
                     .sort_by(|left, right| left.key.cmp(&right.key));
+                drained.ordinary = witness;
                 // D7 is one mandatory original source write; retain exact physical
                 // backing before any witness/result owner can outlive this State.
                 // The immutable event buffer is independent of witness retention.
@@ -40872,7 +40924,7 @@ impl<'state> StateBlock<'state> {
                     output_publication::ExternalEventSeal::prepare_during(
                         &state.world.external_event_buf,
                         pool.as_deref(),
-                        || state.retain_quantity_source_witness(witness),
+                        || state.retain_quantity_source_witness(drained),
                     );
                 let witness = witness?;
                 let entry_dsid_bytes: BTreeMap<Hash, [u8; 16]> = state
@@ -41289,6 +41341,18 @@ impl<'state> StateBlock<'state> {
         &mut self,
         ingest_event_telemetry: bool,
     ) -> Result<StateTransaction<'_, 'state>, StateStorageAdmissionError> {
+        self.initialize_transaction(ingest_event_telemetry, std::convert::identity)
+    }
+
+    /// Construct once in the caller's destination. Ordinary callers return the
+    /// child by value and the output producer installs it in its rollback slot.
+    /// Each caller checks the phase before entry. Admission failure never calls
+    /// the continuation, including on the sealed read-only path.
+    fn initialize_transaction<'block, T>(
+        &'block mut self,
+        ingest_event_telemetry: bool,
+        finish: impl FnOnce(StateTransaction<'block, 'state>) -> T,
+    ) -> Result<T, StateStorageAdmissionError> {
         self.require_storage_admission()?;
         #[cfg(not(feature = "telemetry"))]
         let _ = ingest_event_telemetry;
@@ -41302,8 +41366,8 @@ impl<'state> StateBlock<'state> {
             current_axt_slot_from_block(&fields._curr_block, fields.nexus.axt.slot_length_ms);
         let implicit_account_creations_in_block_so_far = fields.implicit_account_creations_in_block;
         let axt_lane_map =
-            axt_active_lane_map_at_height(&fields.nexus, fields._curr_block.height().get());
-        let mut world = match fields.world.try_transaction_with_axt_lane_map(
+            TransactionLaneMap::active(&fields.nexus, fields._curr_block.height().get());
+        let mut world = match fields.world.try_transaction_with_lane_projection(
             #[cfg(feature = "telemetry")]
             ingest_event_telemetry.then_some(fields.telemetry),
             Some(&fields.nexus.dataspace_catalog),
@@ -41318,6 +41382,7 @@ impl<'state> StateBlock<'state> {
                 return Err(error);
             }
         };
+        world.payment_keys = Some(&fields.prepared_transfer_digests);
         world.retail_fee_now_ms =
             u64::try_from(fields._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX);
         world.retail_fee_height = fields._curr_block.height().get();
@@ -41334,7 +41399,7 @@ impl<'state> StateBlock<'state> {
                 .expect("StateBlock constructors must freeze AXT authorization before use"),
         );
         let axt_next_handle_counters_after_block = fields.axt_next_handle_counters.clone();
-        Ok(StateTransaction {
+        Ok(finish(StateTransaction {
             c10_execution: None,
             genesis_crypto_policy: fields.genesis_crypto_policy.as_ref(),
             genesis_staking_policy: fields.genesis_staking_policy.as_ref(),
@@ -41390,10 +41455,10 @@ impl<'state> StateBlock<'state> {
             pending_lane_lifecycle: None,
             lane_manifests,
             lane_privacy_registry,
-            lane_compliance: fields.lane_compliance.clone(),
-            fraud_monitoring: fields.fraud_monitoring.clone(),
+            lane_compliance: fields.lane_compliance.as_deref(),
+            fraud_monitoring: &fields.fraud_monitoring,
             zk: TransactionConfig::new(&mut fields.zk),
-            settlement_engine: fields.settlement_engine.clone(),
+            settlement_engine: &fields.settlement_engine,
             chain_id: fields.chain_id.clone(),
             network_id: fields.network_id,
             pending_nexus_fee_event: None,
@@ -41513,7 +41578,7 @@ impl<'state> StateBlock<'state> {
             accounts_snapshot_cache: OnceCell::new(),
             ivm_elections_cache: &fields.ivm_elections_cache,
             ivm_zk_roots_cache: &fields.ivm_zk_roots_cache,
-        })
+        }))
     }
     #[cfg(any(test, feature = "iroha-core-tests", feature = "bench"))]
     pub(crate) fn stage_canonical_carrier_membership(
@@ -44675,11 +44740,7 @@ impl StateTransaction<'_, '_> {
         )
         .map_err(runtime_catalog_invalid)?;
         let block_height = self.block_height();
-        ensure_lane_lifecycle_compliance_ready(
-            &self.nexus,
-            self.lane_compliance.as_deref(),
-            &payload.plan,
-        )?;
+        ensure_lane_lifecycle_compliance_ready(&self.nexus, self.lane_compliance, &payload.plan)?;
         if let Some(lane) = payload
             .plan
             .retire
@@ -44804,7 +44865,7 @@ impl StateTransaction<'_, '_> {
     #[inline]
     pub fn refresh_axt_policies_from_directory(&mut self) -> Option<AxtPolicySnapshot> {
         let block_height = self.block_height();
-        self.world.axt_lane_map = axt_active_lane_map_at_height(&self.nexus, block_height);
+        self.world.axt_lane_map = TransactionLaneMap::active(&self.nexus, block_height);
         self.world
             .rebuild_axt_policies_from_space_directory(self.axt_current_slot())
     }

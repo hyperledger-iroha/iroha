@@ -72,6 +72,35 @@ pub(crate) fn can_reuse_publication_wire(
         && !norito::core::encode_work_accounting_active()
 }
 
+/// Borrow the prepared tree check through this one store call. Kura cannot
+/// manufacture a preparation or carry it across a reload of the same bytes.
+pub(crate) struct PreparedIndexWitness<'block> {
+    pub(super) block: &'block SharedSignedBlock,
+    pub(super) prepared: &'block PreparedWireIdentity,
+}
+
+impl PreparedIndexWitness<'_> {
+    /// Both links must lead to the original immutable graph. Recheck the
+    /// current codec scope at the index insertion, after durable I/O.
+    pub(crate) fn covers(&self, indexed: &SignedBlock) -> bool {
+        use iroha_data_model::block::execution_output::ExecutionOutputV1;
+
+        std::ptr::eq(self.block.as_ref(), indexed)
+            && self.prepared.for_block(self.block).is_some()
+            && norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+            // Restrict reuse to closed Network results. In particular, no
+            // user-supplied trigger instruction codec is skipped here.
+            && indexed.execution_outputs().iter().all(|output| {
+                matches!(output, ExecutionOutputV1::Network(row)
+                    if matches!(&*row.result, Ok(steps) if steps.is_empty())
+                        && row.result.batch_transfer_outcomes().is_empty()
+                        && row.result.contract_events().is_empty()
+                        && row.completions.is_empty())
+            })
+    }
+}
+
 /// The measured certificate-free identity of this exact, successfully appended graph.
 /// Only a fresh, successful Kura publication may record the measurement.
 pub(crate) struct AppendedWireIdentity<'block> {

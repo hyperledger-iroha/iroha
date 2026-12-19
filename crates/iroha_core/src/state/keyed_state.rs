@@ -307,11 +307,12 @@ impl ExecutionVersion {
     fn transition(
         &self,
         events: &[iroha_data_model::events::EventBox],
+        pool: Option<&rayon::ThreadPool>,
     ) -> Result<crate::sumeragi::commitment::WorldStateTransition, CutError> {
         Ok(crate::sumeragi::commitment::WorldStateTransition {
             parent_world_state_root: self.parent,
             world_state_root: self.tree.root().into(),
-            event_commitment: crate::sumeragi::commitment::event_commitment(events)
+            event_commitment: crate::sumeragi::commitment::event_commitment_on_pool(events, pool)
                 .map_err(|error| CutError::Invalid(error.to_string()))?,
         })
     }
@@ -455,14 +456,15 @@ impl StateBlock<'_> {
     pub(in crate::state) fn project_keyed_state_transition(
         &self,
     ) -> Result<crate::sumeragi::commitment::WorldStateTransition, CutError> {
+        let pool = self.state_ref.pipeline_parallelism().pool();
         if let Some(cut) = &self.keyed_execution {
-            return cut.transition(&self.world.external_event_buf);
+            return cut.transition(&self.world.external_event_buf, pool.as_deref());
         }
         self.fields
             .as_ref()
             .expect("original executing block")
             .keyed_execution()?
-            .transition(&self.world.external_event_buf)
+            .transition(&self.world.external_event_buf, pool.as_deref())
     }
 
     fn check_keyed_execution_policy(&self) -> Result<(), CutError> {
