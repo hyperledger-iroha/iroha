@@ -152,8 +152,7 @@ impl ArenaPoolV1 {
         }
         let mut outstanding = Quantity::zero();
         for (award, claim) in expected.iter().zip(claims) {
-            if claim.slot != award.slot
-                || claim.amount != award.amount
+            if (claim.slot, &claim.amount) != (award.slot, &award.amount)
                 || claim.remaining > award.amount
                 || claim.remaining.scale() > self.scale
             {

@@ -10,7 +10,8 @@
 //! [`TON_MAINNET_VERSIONS`] or [`TON_TESTNET_VERSIONS`], and a release only ever appends a version, never edits one.
 //! Version 1 ([`GENESIS_PROFILE_VERSION`]) is active from genesis. A later version (a
 //! source-chain hard fork or a `supported_until` extension) becomes active only when the
-//! Parliament enacts `ActivateLightClientProfile` with its
+//! root has selected its native verifier through a governed, validator-attested runtime
+//! change set and Parliament enacts `ActivateLightClientProfile` with its
 //! [`profile hash`](EthereumChainProfileV1::profile_hash); world state then records the version,
 //! its hash and the Taira height it is active from.
 //!
@@ -809,6 +810,13 @@ impl SccpLcActiveProfilesV1 {
 /// The running release cannot verify under an active profile version (§4.13.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SccpLcProfileUnavailableV1 {
+    /// The active policy lacks its matching unrestricted runtime verifier.
+    NotSelected {
+        /// Network of the version.
+        network: SccpNetworkV1,
+        /// Active version.
+        version: u32,
+    },
     /// The release does not compile this version.
     NotCompiled {
         /// Network of the version.
@@ -828,6 +836,11 @@ pub enum SccpLcProfileUnavailableV1 {
 impl fmt::Display for SccpLcProfileUnavailableV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotSelected { network, version } => write!(
+                formatter,
+                "the runtime selection lacks the {} verifier for light-client profile version {version}",
+                network.profile_key()
+            ),
             Self::NotCompiled { network, version } => write!(
                 formatter,
                 "this release does not compile {} light-client profile version {version}",

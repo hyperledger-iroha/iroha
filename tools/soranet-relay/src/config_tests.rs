@@ -1131,7 +1131,7 @@ fn constant_rate_capability_rejects_strict_mode_without_silent_downgrade() {
     assert!(
         error
             .to_string()
-            .contains("Quinn 0.11.12 / quinn-proto 0.11.18")
+            .contains("Quinn 0.11.12 / quinn-proto 0.11.19")
             && error
                 .to_string()
                 .contains("end-to-end transport requalification"),

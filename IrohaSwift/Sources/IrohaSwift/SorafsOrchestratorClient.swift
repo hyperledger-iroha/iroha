@@ -13,6 +13,36 @@ public enum SorafsOrchestratorError: Error {
     case reportDecodingFailed(Error)
     /// Typed gateway requests must contain between one and 256 providers.
     case invalidProviderCount
+    /// A direct gateway fetch cannot satisfy a mandatory SoraNet circuit.
+    case establishedRouteRequired
+    /// The request supplied a noncanonical transport policy or write mode.
+    case invalidTransportPolicy
+}
+
+extension SorafsGatewayFetchOptions {
+    /// Validate before requesting a storage ticket manifest or invoking a gateway.
+    func validateDirectGatewayTransport() throws {
+        for policy in [transportPolicy, policyOverride?.transportPolicy].compactMap({ $0 }) {
+            switch policy {
+            case "soranet-first", "direct-only":
+                continue
+            case "soranet-strict":
+                throw SorafsOrchestratorError.establishedRouteRequired
+            default:
+                throw SorafsOrchestratorError.invalidTransportPolicy
+            }
+        }
+        if let writeMode {
+            switch writeMode {
+            case "read-only":
+                break
+            case "upload-pq-only":
+                throw SorafsOrchestratorError.establishedRouteRequired
+            default:
+                throw SorafsOrchestratorError.invalidTransportPolicy
+            }
+        }
+    }
 }
 
 extension SorafsOrchestratorClient: SorafsGatewayFetching {
@@ -22,6 +52,7 @@ extension SorafsOrchestratorClient: SorafsGatewayFetching {
         options: SorafsGatewayFetchOptions?,
         cancellationHandler: (@Sendable () -> Void)?
     ) async throws -> SorafsGatewayFetchResult {
+        try options?.validateDirectGatewayTransport()
         guard !providers.isEmpty, providers.count <= 256 else {
             throw SorafsOrchestratorError.invalidProviderCount
         }

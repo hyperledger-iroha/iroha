@@ -109,7 +109,7 @@ theorem reach_sound {e dflt} {w w' : World State} (h : Reach (Step e dflt) w w')
 isi "iroha.set_parameter" / "Sumeragi" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/sumeragi/schedule.rs::pub fn validate_parameter_change(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs::pub fn clock_parameters(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs::pub(crate) fn checked_clock_parameters(",
     "crates/iroha_data_model/src/parameter/system.rs::pub fn validate_due_work_clock_policy(",
     "crates/iroha_sumeragi/src/pacemaker.rs::pub fn validate_chain(",
     "crates/iroha_core/src/state/parameter_publication.rs::pub(crate) fn install_parameter_change("]
@@ -174,6 +174,7 @@ isi "iroha.set_parameter" / "Custom" where
   characterization := [setCustom_ok]
   effects := [setCustom_within]
   authority := [setCustom_authority]
-  invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once]
+  invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once,
+    setCustom_fees_preserve_identity]
 
 end Iroha.Isi.Runtime.Parameters

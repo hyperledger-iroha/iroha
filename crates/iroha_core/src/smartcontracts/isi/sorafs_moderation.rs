@@ -1471,10 +1471,12 @@ fn unsettled_moderation_bond_liability_with_owner(
     custody_asset: &AssetId,
     owner: Option<&WorldTransaction<'_, '_>>,
 ) -> Result<Quantity, InstructionExecutionError> {
-    let challenge_start = StatePath::from_str(CHALLENGE_STATE_KEY_PREFIX)
-        .expect("static moderation challenge prefix is valid");
+    use std::ops::Bound;
     let mut liability = Quantity::zero();
-    for (key, payload) in world.smart_contract_state().range(challenge_start..) {
+    for (key, payload) in world.smart_contract_state().range::<str>((
+        Bound::Included(CHALLENGE_STATE_KEY_PREFIX),
+        Bound::Unbounded,
+    )) {
         if !key.as_ref().starts_with(CHALLENGE_STATE_KEY_PREFIX) {
             break;
         }

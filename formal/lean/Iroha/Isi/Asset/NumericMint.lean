@@ -103,6 +103,7 @@ isi "iroha.mint" / "Asset" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn assert_numeric_spec_with(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_usage_policy_for_accounts<'a>(",
     "crates/iroha_core/src/state.rs::pub fn numeric_spec_for(",
+    "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
     "crates/iroha_core/src/retail_fee.rs::fn registry(",
     "crates/iroha_core/src/retail_fee.rs::fn project(",
     "crates/iroha_core/src/retail_fee.rs::fn funds_available(",

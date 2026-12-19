@@ -56,7 +56,7 @@ def deactivate (v : Validator) (boundary : Nat) (retain : Bool) : Except Err Val
 
 def begunExit (s : State) (release : Nat) (v : Validator) : Except Err Validator := do
   match v.status with
-    | .pending _ | .active | .slashed _ => pure {v with status := .exiting release}
+    | .pending _ | .active | .awaitingReadiness _ | .slashed _ => pure {v with status := .exiting release}
     | .exiting atMs => do check (s.nowMs >= atMs); pure v
     | .exited => pure v
 

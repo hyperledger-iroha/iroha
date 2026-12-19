@@ -33,7 +33,7 @@ use iroha_data_model::{
         AuctionKind, ControllerType, NameAuctionStateV1, NameControllerV1, NameRecordV1,
         NameSelectorError, NameSelectorV1, NameStatus, NameTombstoneStateV1, PriceTierV1,
         ReservedNameV1, SuffixFeeSplitV1, SuffixId, SuffixPolicyV1, SuffixStatus, TokenValue,
-        fixtures,
+        fixtures, record_storage_lookup,
     },
 };
 use iroha_executor_data_model::permission::account::{
@@ -1172,8 +1172,8 @@ pub fn record_by_selector(
     world: &impl WorldReadOnly,
     selector: &NameSelectorV1,
 ) -> Result<Option<NameRecordV1>, SnsError> {
-    let key = record_storage_key(selector);
-    let Some(bytes) = world.smart_contract_state().get(&key) else {
+    let key = record_storage_lookup(selector);
+    let Some(bytes) = world.smart_contract_state().get(key.as_ref()) else {
         return Ok(None);
     };
     decode_record_for_selector(bytes, selector).map(Some)
@@ -2950,9 +2950,12 @@ fn resolve_active_dataspace_by_id(
     dataspace_id: DataSpaceId,
     now_ms: u64,
 ) -> Result<ActiveDataspaceResolution, SnsError> {
-    let prefix = StatePath::from_str(&format!("sns/records/{DATASPACE_ALIAS_SUFFIX_ID}/"))
-        .expect("static dataspace SNS record prefix is valid");
-    let prefix_literal = prefix.as_ref().to_owned();
+    use std::{fmt::Write as _, ops::Bound};
+    // The suffix is a u16. Borrow this exact decimal prefix for the lower
+    // bound and the stopping condition, including the trailing separator.
+    let mut prefix = arrayvec::ArrayString::<{ "sns/records/65535/".len() }>::new();
+    write!(prefix, "sns/records/{DATASPACE_ALIAS_SUFFIX_ID}/").expect("bounded SNS suffix");
+    let prefix = prefix.as_str();
     let mut resolution = catalog
         .by_id(dataspace_id)
         .map(|entry| {
@@ -2966,8 +2969,11 @@ fn resolve_active_dataspace_by_id(
             })
         })
         .transpose()?;
-    for (storage_key, bytes) in world.smart_contract_state().range(prefix..) {
-        if !storage_key.as_ref().starts_with(&prefix_literal) {
+    for (storage_key, bytes) in world
+        .smart_contract_state()
+        .range::<str>((Bound::Included(prefix), Bound::Unbounded))
+    {
+        if !storage_key.as_ref().starts_with(prefix) {
             break;
         }
         let limits = if crate::smartcontracts::isi::query::singular_query_limits_active() {
@@ -2996,7 +3002,7 @@ fn resolve_active_dataspace_by_id(
             }
             if record.selector.suffix_id != DATASPACE_ALIAS_SUFFIX_ID
                 || record.name_hash != record.selector.name_hash()
-                || record_storage_key(&record.selector).as_ref() != storage_key.as_ref()
+                || record_storage_lookup(&record.selector).as_ref() != storage_key.as_ref()
             {
                 return Err(SnsError::Internal(
                     "dataspace SNS record identity mismatch".to_owned(),

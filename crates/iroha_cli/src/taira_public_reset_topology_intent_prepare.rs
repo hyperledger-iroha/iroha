@@ -61,7 +61,7 @@ pub(in super::super::super::super) struct PrepareTopologyIntent {
     initial_unit: Vec<PathBuf>,
     #[arg(long)]
     edge_config: PathBuf,
-    /// Retained public Darwin artifact copy admitted by the signed transition candidate.
+    /// Retained public Linux artifact copy admitted by the signed transition candidate.
     #[arg(long)]
     native_edge_cli: PathBuf,
     #[arg(long)]
@@ -404,7 +404,7 @@ pub(super) fn source_revision(
     candidate_commit: &str,
     observed: &mut Observed,
 ) -> Result<RevisionV1> {
-    let manifest_pin = observed.pin(source_manifest, None, MAX_PROOF)?;
+    let manifest_pin = observed.pin(source_manifest, None, reset::SOURCE_MANIFEST_MAX_BYTES)?;
     let bytes = admission::read(&manifest_pin)?;
     let source: SourceManifestV1 = json::from_slice(&bytes)?;
     let revision = RevisionV1 {
@@ -732,7 +732,7 @@ impl PrepareTopologyIntent {
                     && native_cli.sha256 == signed_cli.sha256
                     && native_cli.size == signed_cli.size
                     && native_cli.mode == u32::from(signed_cli.mode),
-                "topology Darwin artifact copy differs from the independently signed native candidate",
+                "topology Linux artifact copy differs from the independently signed native candidate",
             )?;
             let edge_release = format!(
                 "{}/.local/share/iroha/taira/edge/releases/{}",
@@ -985,7 +985,7 @@ mod tests {
                 }
                 2 => changed.native_edge.claims.owner_uid += 1,
                 3 => changed.native_edge.claims.owner_gid += 1,
-                _ => changed.hosts.native_edge.endpoint.hostname = "other-mac.example.org".into(),
+                _ => changed.hosts.native_edge.endpoint.hostname = "other-edge.example.org".into(),
             }
             assert!(
                 bind_edge_predecessor(&selected, &changed, true).is_err(),
@@ -1103,7 +1103,7 @@ mod tests {
             "--edge-config",
             "/edge.conf",
             "--native-edge-cli",
-            "/darwin/iroha",
+            "/linux/iroha",
             "--output",
             "/intent.json",
         ];
@@ -1120,9 +1120,9 @@ mod tests {
     }
 
     #[test]
-    fn predecessor_lineage_refuses_a_substituted_native_mac_host() {
+    fn predecessor_lineage_refuses_a_substituted_ovh_edge_host() {
         let (selected, predecessor, mut runtime) = lineage_fixture();
-        runtime.hosts.native_edge.endpoint.hostname = "other-mac.example.org".into();
+        runtime.hosts.native_edge.endpoint.hostname = "other-edge.example.org".into();
         assert!(
             bind_inventory_lineage(
                 &selected,

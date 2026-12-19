@@ -199,6 +199,51 @@ test("abort stops only the native observation call and permits later original re
   assert.equal(operation.workflowId, "a".repeat(64));
 });
 
+test("a cancelled payment cannot start through shadowed signal state", async () => {
+  const f = fixture();
+  const operation = f.session().payment("{}", "{}");
+  for (const reason of [new Error("cancelled before signing"), null]) {
+    const controller = new AbortController();
+    controller.abort(reason);
+    Object.defineProperties(controller.signal, {
+      aborted: { value: false },
+      reason: { value: undefined },
+    });
+    await assert.rejects(operation.submit({ signal: controller.signal }), error => error === reason);
+  }
+  await assert.rejects(operation.submit({ signal: Object.create(AbortSignal.prototype) }), TypeError);
+  assert.equal(f.calls.some(({ action }) => action === "submit"), false);
+});
+
+test("another consumer cannot suppress cancellation of a native observation", async () => {
+  const f = fixture({ pending: true });
+  const operation = f.session().payment("{}", "{}");
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", event => event.stopImmediatePropagation());
+  const cancelled = assert.rejects(operation.resume({ signal: controller.signal }), /native observation cancelled/);
+  controller.abort();
+  assert.equal(f.calls.filter(({ action }) => action === "cancel").length, 1);
+  await cancelled;
+});
+
+test("payment observation ignores signal accessors and detaches after receipt recovery", async () => {
+  const f = fixture();
+  const operation = f.session().payment("{}", "{}");
+  const controller = new AbortController();
+  const accesses = [];
+  for (const key of ["aborted", "reason", "addEventListener", "removeEventListener"]) {
+    Object.defineProperty(controller.signal, key, { get() {
+      accesses.push(key);
+      throw new Error("unexpected signal accessor");
+    } });
+  }
+  const result = await operation.recover({ signal: controller.signal });
+  assert.equal(result.receipt.transactionHash, "original-signed-carrier");
+  controller.abort();
+  assert.deepEqual(accesses, []);
+  assert.equal(f.calls.some(({ action }) => action === "cancel"), false);
+});
+
 test("receiver verification and inbox accept only their native receipt capability", async () => {
   const f = fixture();
   const verifier = NativePaymentReceiptVerifier.open(new Uint8Array([1]), "{}", '{"original":"intent"}', { accountChainDiscriminant: 753, allocationBudgetBytes: 128 * 1024 * 1024, expectedTransactionHash: "selected-original" });

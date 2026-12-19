@@ -953,9 +953,25 @@ pub(super) fn alias_binding_for(
     bound_at: u64,
     expiry_epoch: u64,
 ) -> ManifestAliasBinding {
+    alias_binding_for_root(
+        root_cid_for_manifest(digest),
+        namespace,
+        name,
+        bound_at,
+        expiry_epoch,
+    )
+}
+/// Build a signed alias proof for the exact root in a test fixture.
+pub(crate) fn alias_binding_for_root(
+    root_cid: ManifestRootCid,
+    namespace: &str,
+    name: &str,
+    bound_at: u64,
+    expiry_epoch: u64,
+) -> ManifestAliasBinding {
     let binding_payload = AliasBindingV1 {
         alias: format!("{namespace}/{name}"),
-        manifest_cid: root_cid_for_manifest(digest).as_bytes().to_vec(),
+        manifest_cid: root_cid.as_bytes().to_vec(),
         bound_at,
         expiry_epoch,
     };

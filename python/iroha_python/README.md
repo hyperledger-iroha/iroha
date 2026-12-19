@@ -78,6 +78,19 @@ report includes the fixture/log digests and actual package origins. The runner
 must independently retain source, executable and installed-wheel custody; this
 component check sends no transaction and does not qualify a live execution.
 
+The native `sorafs_gateway_fetch` option `manifest_cid_hex` is exact lowercase hex
+of the 36-byte CIDv1 dag-cbor/BLAKE3-256 root. The separate `manifest_id_hex`
+remains a 32-byte manifest digest. For `manifest_envelope_b64`, use canonical
+standard base64 of the exact council-approval JSON whose digest is retained on
+chain. The encoded header must be nonempty, contain no whitespace and fit in
+64 KiB. Omit the option when you have no approval evidence.
+
+The native gateway uses direct HTTPS. It refuses `transport_policy="soranet-strict"`,
+a `policy_override` dictionary requesting that transport, or
+`write_mode="upload-pq-only"` before provider or proxy setup. A direct
+override cannot relax a strict base policy. Anonymity policy labels express
+provider preferences and cannot establish a private route.
+
 ## Quickstart
 
 Build and install the package from the same Iroha source revision as the node
@@ -1195,8 +1208,10 @@ for completion in client.iter_trigger_completions(filter=F.block_height >= 1_200
 proof_payload = b"...PorProofV1 bytes..."
 verdict_payload = b"...AuditVerdictV1 bytes..."
 
-proof = client.record_sorafs_por_proof(proof=proof_payload)
-verdict = client.record_sorafs_por_verdict(verdict=verdict_payload)
+# Use the exact rows from prepare_scheduled_por_witnesses_v1 in signed sample order.
+# Configure each client's operator_signing_context for its own role.
+proof = provider_client.record_sorafs_por_proof(proof=proof_payload, witnesses=car_witness_rows)
+verdict = auditor_client.record_sorafs_por_verdict(verdict=verdict_payload)
 status_bytes = client.get_sorafs_por_status(manifest_hex="ab" * 32, status="verified")
 weekly_report = client.get_sorafs_por_weekly_report("2026-W05")
 ingestion = client.get_sorafs_por_ingestion_status(manifest_hex="ab" * 32)
@@ -1322,6 +1337,9 @@ client.submit_sorafs_orderbook_cancel(
     b"...versioned SignedTransaction with one CancelSorafsOrderbookOrder ISI...",
     expected_receipt_signer=torii_receipt_public_key,
 )
+# Under the reliability selection the channel buyer verifies the delivered
+# bytes and signs the transaction containing the provider's exact receipt.
+# expected_receipt_signer authenticates Torii's submission response.
 client.submit_sorafs_orderbook_receipt(
     b"...versioned SignedTransaction with one RecordSorafsOrderbookSettlementReceipt ISI...",
     expected_receipt_signer=torii_receipt_public_key,
@@ -1513,24 +1531,92 @@ pair = Ed25519KeyPair.from_private_key(bytes([1] * 32))
 envelope, fee_quote = draft.quote_and_sign(client, pair.private_key)
 receipt = client.submit_transaction_envelope(envelope)
 if isinstance(receipt, dict):
-    print("Submitted tx:", receipt.get("payload", {}).get("tx_hash"))
+    print(receipt["payload"]["entrypoint_hash"])
 ```
 
+The client authenticates the signed transaction bytes and checks any envelope hash
+before sending the POST once. Use a session without response hooks, ambient credentials
+or cookies. The client rechecks those settings after data model validation because a
+response hook or authentication challenge can replay the POST. Submission and status
+reads check the retry policy for the URL including session query parameters. They
+reject redirects and mismatched response URLs before interpreting success or error
+responses.
+
+HTTP `202` must include exactly one
+`x-iroha-entrypoint-hash` and one `x-iroha-signed-transaction-hash` matching the local
+lowercase hash. The client requests an uncompressed response and checks any declared
+length against the bytes received. An empty acknowledgment returns `None`. JSON and Norito receipts
+must carry that same identity in both checksummed `hash:…#…` fields. The client
+checks the receipt structure and transaction identity. To verify a receipt against
+a trusted signer, use `verify_transaction_submission_receipt_v1` with its Norito bytes.
+If the response is lost or invalid, check global status by the local hash before
+submitting again. After a signed dispatch starts, `ToriiClient` attaches
+`signed_transaction_hash_hex` to errors from the dispatch, acknowledgment or
+subsequent wait. This also applies to interrupted submissions.
+`NexusAppClient` retains the local transaction identifier on
+`NexusAppError.signed_transaction_hash_hex` when submission or receipt validation
+fails. This identifies the transaction to reconcile without proving dispatch or
+admission. The facade snapshots the receipt before waiting so a delegated waiter
+cannot change the validated result. A `KeyboardInterrupt` or `asyncio.CancelledError`
+propagates with the same hash and does not trigger another submission.
+
+`NexusAppClient.build_transfer_draft` records the resolved creation time and
+the 100,000 ms default lifetime in `draft.input`. The input keeps independent
+copies of the fee selection and metadata. Rebuild from it on the same client
+to reproduce the signing bytes. The `wait` option takes a boolean and
+nonempty `wait_options` require `wait=True`.
+
+When a draft helper runs with `wait=False`, a lost POST acknowledgment can leave
+the result uncertain. The helper retains the signed envelope and hash with
+`submission.status` set to `submission_timeout_pending_status`. Reconcile that
+hash before retrying. Failures during data model validation, a connection
+timeout before dispatch, and errors reading an HTTP rejection still raise.
+
 Public pipeline status is metadata-only. `get_transaction_status(...)` returns exactly the
-canonical hash, closed status kind, optional committed height, scope, and resolution source;
-retired rejection, diagnostic, trigger, and batch fields are rejected. Raw reads may explicitly
-select `local` or `global`. Every wait, submit-and-wait, and contract-and-wait helper is fixed to
-`global`; only an exact `Applied` status resolved from `state` succeeds. State-resolved `Rejected`
-and `Expired` always fail, while queue/cache and pre-Applied lifecycle observations remain
-progress. Wait APIs expose no scope or configurable success-status override. Signed transaction
-hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iroha `HashOf` marker) and are never
-trimmed, case-folded, prefix-stripped, or loosely rebound from embedded contract response aliases.
-Status reads accept only an exact HTTP `200` envelope or `404` not-found response; `202` and `204`
-are protocol errors. Polling intervals and timeouts must be finite and non-negative, and
-`max_attempts` must be a positive integer; invalid values are rejected rather than coerced.
+canonical hash, closed status kind, optional positive 64-bit unsigned block height, scope,
+and resolution source. It rejects retired rejection, diagnostic, trigger, and batch fields.
+Raw reads may explicitly select `local` or `global`. Every wait, submit-and-wait, and
+contract-and-wait helper is fixed to `global`. Only an exact `Applied` status resolved from
+`state` at a positive block height succeeds. Signed submit-and-wait helpers
+bind their waiter before dispatch and validate its result against the original
+hash, including when the waiter is supplied by the caller. The wait deadline
+also covers validation. A late failure is retained as the timeout's cause.
+With `wait=True`, `NexusAppClient` raises `status_wait_unavailable`
+before submitting if the custom Torii client has no waiter. If the waiter returns an
+invalid response or fails to confirm finality for the submitted hash, the error is
+`status_wait_non_applied`. An exception from the waiter produces `status_wait_failed`.
+Both errors expose the submitted hash as `NexusAppError.signed_transaction_hash_hex`.
+With an explicit timeout, Nexus checks the deadline when the waiter returns or raises
+and after validating its response. Expiry produces `status_wait_failed` with a
+`TimeoutError` cause.
+State-resolved `Rejected` and `Expired` always fail, while queue/cache and pre-Applied lifecycle
+observations remain progress. Wait APIs expose no scope or configurable success-status override.
+Signed transaction hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iroha `HashOf`
+marker) and are never trimmed, case-folded, prefix-stripped, or loosely rebound from
+embedded contract response aliases.
+Status reads require an HTTP `200` JSON envelope of at most 64 KiB
+matching the requested hash and scope. A `200` with an `x-iroha-reject-code`
+header fails before the SDK reads the body or calls the status observer.
+Status reads return `None` only for an HTTP `404`
+`application/json` error of at most 4096 bytes with code
+`pipeline_transaction_status_not_found` and the same hash and
+scope in `details.pipeline_transaction_status_not_found`. Other responses, including
+unrelated `404` errors, `202`, and `204`, raise an error.
+An uncompressed status or absence response must match any declared
+`Content-Length`. The SDK checks the wait deadline between streamed chunks.
+Polling intervals must be finite and non-negative. If provided, `max_attempts` must be
+a positive integer. A standalone wait with `timeout=0` times out without a read.
+Submit-and-wait helpers require any supplied timeout to be finite and positive and
+check polling options before signing or submitting. The polling deadline covers
+status reads, HTTP retry delays and callbacks. The client limits each retry to the
+remaining time. Synchronous readers, callbacks and custom waiters must return
+control before the SDK can report a timeout. At or after the deadline a timeout
+takes precedence over their result or exception, even for `Applied`.
+Each `on_status` callback receives a separate copy of
+the response so its edits cannot affect finality or the result returned to the caller.
 Nexus submission-and-wait bindings accept only the finalizer's exact `signed_transaction` and
-`hash_hex` fields and the canonical receipt fields `payload.entrypoint_hash` and
-`payload.signed_transaction_hash`; camel-case and alternate hash aliases are rejected.
+`hash_hex` fields. Both `payload.entrypoint_hash` and `payload.signed_transaction_hash`
+in a receipt must identify the finalized transaction.
 An involved account or operator can
 request the committed transaction and trigger completions with a canonical signed query:
 
@@ -1652,7 +1738,7 @@ config = TransactionConfig(
     fee_payment=requested_fee_payment,
     ttl_ms=120_000,
 )
-envelope, quote = TransactionDraft(config).register_domain("payments").quote_and_sign(
+envelope, quote = TransactionDraft(config).register_domain("payments.sora").quote_and_sign(
     client,
     pair.private_key,
 )
@@ -1662,7 +1748,9 @@ envelope, quote = TransactionDraft(config).register_domain("payments").quote_and
 single-key `authority_witness` (the fee basis counts the witness bytes the
 signed transaction carries), verifies that the returned intent retained the
 payer, exact program/revision, and gas bound, and replaces only the charge
-maxima. Use
+maxima. It validates against the same native payload JSON used for signing,
+even when a custom quote client edits its copy. The returned quote retains the
+validated intent and evidence independently of that client. Use
 `client.get_fee_sponsor_program(program_id, canonical_auth=auth)` to inspect the
 exact lifecycle record before constructing a sponsored draft. Metadata keys
 named `fee_sponsor`, `gas_asset_id`, or `gas_limit` are retired and rejected;
@@ -2918,6 +3006,19 @@ once with transport retries and redirect following disabled. `profile` is a
 signed query parameter; bearer/API tokens, application-account auth headers,
 the retired `X-Iroha-Iso-Profile` header, and precomputed operator headers are
 rejected before dispatch.
+
+`wait_for_iso_message_status` and both `submit_iso_pacs*_and_wait` methods
+wait for rejection or settlement. Torii reports settlement as `Accepted` with
+`pacs002_code="ACSC"`. Set `resolve_on_accepted=True` to return earlier on
+acceptance. The submit helpers validate the `wait` options before sending a
+payment. Both submission routes preserve the exact XML bytes, including
+whitespace in UTF-8 strings. If Torii reports a `payload_hash` on submission
+or during the attached wait, it must match the SHA-256 digest of those bytes.
+A standalone wait pins the first reported hash. Once reported, that hash must
+remain present and unchanged on every subsequent status record. The transaction
+hash may change. The SDK checks the message ID and rejects duplicate JSON keys
+or contradictory status and pacs.002 codes before calling the poll observer.
+Submission and status responses must use `application/json` and fit within 64 MiB.
 
 ## Configuration & overrides
 

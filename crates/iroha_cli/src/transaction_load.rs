@@ -1243,8 +1243,26 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                 &mut failure,
             )?;
         }
-        while let Some(Some((index, (scope, offset, result)))) = observations.next().now_or_never()
-        {
+        // A due, signed offer with free capacity must not wait behind a batch
+        // of unrelated status responses. If either pool is full, keep draining
+        // ready completions so they can release their slot on this boundary.
+        let scheduled =
+            (next_offer < range.end).then(|| records[next_offer].plan.scheduled_offset_ns);
+        let offer_due =
+            || scheduled.is_some_and(|offset| (offset..deadline).contains(&clock.now()));
+        loop {
+            if failure.is_none()
+                && outstanding.len() < bounds.in_flight
+                && submissions.len() < bounds.submissions
+                && prepared.contains_key(&next_offer)
+                && offer_due()
+            {
+                break;
+            }
+            let Some(Some((index, (scope, offset, result)))) = observations.next().now_or_never()
+            else {
+                break;
+            };
             // Polling a future may dispatch and complete a read in one step.
             drain_observation_starts(records, &mut observation_start_rx)?;
             complete_observation(
@@ -1270,7 +1288,8 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
         let now = clock.now();
         let closing = now >= deadline;
         if failure.is_none() && !closing {
-            while next_prepare < range.end
+            while !(offer_due() && prepared.contains_key(&next_offer))
+                && next_prepare < range.end
                 && preparations.len() < bounds.preparations
                 && next_prepare - next_offer < bounds.lookahead
                 && records[next_prepare]
@@ -1286,7 +1305,9 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
             }
             // A completed signer can become ready on the offer timer itself. Consume
             // ready results before deciding whether this original slot is usable.
-            while let Some(Some((index, result))) = preparations.next().now_or_never() {
+            while !(offer_due() && prepared.contains_key(&next_offer))
+                && let Some(Some((index, result))) = preparations.next().now_or_never()
+            {
                 complete_preparation(
                     index,
                     result,
@@ -1300,6 +1321,7 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                     &mut failure,
                 );
             }
+            let now = clock.now();
             if failure.is_none()
                 && next_offer < range.end
                 && records[next_offer].plan.scheduled_offset_ns <= now
@@ -1361,6 +1383,9 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                     );
                     outstanding.insert(index);
                     next_offer += 1;
+                    // Poll the submission before starting more reads. Its first
+                    // poll still checks the actual clock and journals that time.
+                    continue;
                 }
             }
         }
@@ -1666,9 +1691,9 @@ impl Run for Args {
                     eyre!("capability preflight failed; external error detail is not retained")
                 })?;
             }
-            let baselines = tokio::task::block_in_place(|| {
-                workload::preflight(backend.as_ref(), &records, journal.sender.as_ref())
-            })?;
+            // The blocking SDK rejects even block_in_place on an entered runtime.
+            // Await each original signer's one-shot query before starting the clock.
+            let baselines = workload::preflight(backend.as_ref(), &records, journal.sender.as_ref()).await?;
             let initial_offset = schedule
                 .start(Cohort::Warmup)
                 .checked_sub(bounds.ahead_ns)
@@ -1709,9 +1734,7 @@ impl Run for Args {
             let (transaction_outcome, resource_outcome) = futures::join!(transactions, sampling);
             transaction_outcome?;
             recorder.record(norito::json!({"event": "workload_postconditions_started"}))?;
-            tokio::task::block_in_place(|| {
-                workload::verify(backend.as_ref(), &records, &baselines, recorder.as_ref())
-            })?;
+            workload::verify(backend.as_ref(), &records, &baselines, recorder.as_ref()).await?;
             resource_outcome
         });
         for record in &mut records {

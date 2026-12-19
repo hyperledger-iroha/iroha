@@ -856,12 +856,10 @@ fn priced_identity_vectors() {
         )),
     ));
     let expected: [(&str, &str); 15] = PRICED_IDENTITY_VECTORS;
-    let rendered = actual
-        .iter()
-        .fold(String::new(), |mut rendered, (name, value)| {
-            writeln!(rendered, "    (\"{name}\", \"{value}\"),").expect("write to a String");
-            rendered
-        });
+    let mut rendered = String::new();
+    for (name, value) in &actual {
+        writeln!(rendered, "    (\"{name}\", \"{value}\"),").expect("write vector to string");
+    }
     let matches = actual.len() == expected.len()
         && actual
             .iter()
@@ -1579,6 +1577,12 @@ fn role_mapping_follows_direction_and_ordinals() {
         other_note_pool.material.legs[1].pool_id = PrivacyPoolIdV1::new([0x68; 32]);
         assert_eq!(
             reseal(other_note_pool).validate_against_config(&fixture.config),
+            invalid
+        );
+        let mut other_route = intent.clone();
+        other_route.material.legs[0].route.lane_incarnation = Hash::new([0x69]);
+        assert_eq!(
+            reseal(other_route).validate_against_config(&fixture.config),
             invalid
         );
     }

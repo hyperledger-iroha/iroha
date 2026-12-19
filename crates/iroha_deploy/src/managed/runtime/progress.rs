@@ -26,6 +26,10 @@ pub(super) enum Phase {
     StreamTokenRevision,
     CarrierPeers,
     GatewayValidation,
+    DiscoveryPreparation,
+    ProviderObservation,
+    AggregateObservation,
+    FinalValidation,
 }
 impl Phase {
     fn description(self) -> &'static str {
@@ -52,6 +56,10 @@ impl Phase {
             Self::ProviderAdvertisement => "publishing the original provider advertisement",
             Self::Discovery => "authenticating current native provider and signer discovery",
             Self::GatewayValidation => "checking the owned gateways and their launch configuration",
+            Self::DiscoveryPreparation => "checking the original provider plans and enrollments",
+            Self::ProviderObservation => "checking each provider observation and its signed expiry",
+            Self::AggregateObservation => "checking the combined provider observations",
+            Self::FinalValidation => "revalidating the owned gateways after native discovery",
             Self::CustodyRenewal => "recovering and advancing the exact bounded custody renewal",
         }
     }
@@ -96,6 +104,10 @@ impl Progress {
             16 => Phase::StreamTokenRevision,
             17 => Phase::CarrierPeers,
             18 => Phase::GatewayValidation,
+            19 => Phase::DiscoveryPreparation,
+            20 => Phase::ProviderObservation,
+            21 => Phase::AggregateObservation,
+            22 => Phase::FinalValidation,
             _ => Phase::Selection,
         }
     }

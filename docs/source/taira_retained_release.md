@@ -18,10 +18,12 @@ whose signature and full signer are verified independently and whose commit
 must be an ancestor of the execution controller under the same signer. This
 separates archive provenance from current execution without accepting another
 archive schema or weakening native ownership records. Both SSH routes must pass
-`taira_retry.validate_ssh` and match the
-pinned MacStadium bound-deployment record. Python 3.11 or later and Git/GPG are
-required locally. The guest must be root on AArch64 Linux; the backing observer
-runs on the approved Mac. Apple Python 3.9 supports the backing bootstrap.
+`taira_retry.validate_ovh_routes` and match the pinned OVH deployment record.
+Both [routes](taira_retry.md#ovh-ssh-routes) use the same pinned `ubuntu`
+login on port 2222. The validator worker uses noninteractive sudo to run as
+root on Linux x86_64. The edge role is a separate unprivileged account.
+Python 3.11 or later and Git/GPG are required locally for these historical
+release signatures.
 
 ## Explicit plan
 
@@ -30,10 +32,9 @@ The UTF-8 JSON plan has exactly these fields:
 | Field | Required value |
 | --- | --- |
 | `schema` | `taira.retained-public-release.v1` |
-| `provider` | `macstadium-dublin` |
+| `provider` | `ovh` |
 | `controller` | Full `commit` and uppercase full `signer` fingerprint |
-| `guest_ssh`, `backing_ssh` | Existing strict route objects, including known-host pins |
-| `backing_path` | Exact bound VM backing directory |
+| `guest_ssh`, `edge_ssh` | Existing strict route objects, including known-host pins |
 | `deployment` | Local bound-deployment `{path, sha256}` |
 | `current_inventory` | Guest current `assemblyN/inventory.json` `{path, sha256}` |
 | `units` | Four ordered canonical validator unit `{path, sha256}` references |
@@ -116,15 +117,14 @@ The off-host archive requires all materialized binary bytes, bounded records,
 directory allocation, and a 256 MiB operating reserve. Guest retirement charges
 only its bounded serialized intent, progress receipts, simultaneous publication
 copies, directory allocation, and a separate fixed 32 MiB operating reserve.
-The binary-retirement backing operation charges that entire guest demand plus
-a fixed 32 MiB physical operating reserve. Each reserve exceeds the enforced
-maximum metadata peak: 26,435,428 bytes with 4 KiB allocation units, 48 files
+The OVH host reserve exceeds the enforced maximum metadata peak of
+26,435,428 bytes with 4 KiB allocation units, 48 files
 and an 8 MiB intent. Actual allocation-unit rounding is always included; a
 rounded metadata peak above 32 MiB is refused. The shared archive default and
 source-retirement policies retain their own 256 MiB reserves. There are at
 most 48 files, 8 MiB per record, 4 GiB per binary, and 32 GiB total. Expected
-reclamation is never credited during admission. Deployment's existing 2 GiB
-guest plus 2 GiB backing reserves are unchanged.
+reclamation is never credited during admission. The deployment reserve remains
+2 GiB on the host.
 
 An interrupted archive cannot authorize retirement. Resume preserves its exact
 metadata and original diagnostics, verifies every completed object, and accepts
@@ -154,13 +154,12 @@ file without the owner's durable deletion intent is an error. A completed
 repeat performs no further deletion. Keep the off-host archive: it is the
 restoration source, and restoration is an explicit separately reviewed action.
 
-The result reports guest allocated bytes removed, not physical Mac capacity
-recovered. After publishing the durable retirement receipt, the owner verifies
+The result reports allocated bytes removed and the OVH capacity observation. After publishing the durable retirement receipt, the owner verifies
 the runtime remains on the approved guest root filesystem, runs supported
-`sync -f` and `fstrim`, and records fresh guest and Mac backing observations
-through the pinned routes. A failed trim is recorded as a failure and does not
+`sync -f` and `fstrim`, and records a fresh filesystem observation
+through the validator route. A failed trim is recorded as a failure and does not
 claim physical recovery. Deployment must still pass its own fresh capacity
-gate. This owner does not truncate logs, alter services, or stop the VM.
+gate. This owner does not truncate logs, alter services, or stop the host.
 
 Run the offline custody regression suite with:
 

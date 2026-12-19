@@ -1,23 +1,27 @@
 # Sealed occupied dispatcher transition
 
-The root-only Linux owner advances exactly `/usr/local/libexec/iroha-taira-public-reset-v1`
-and the four existing validator `guard.json` files. The required MacStadium host
-pair separately admits the native Darwin edge dispatcher, its software custody
-key and its prepared guard. Linux capture never observes or executes the Mac edge.
-The guest transition leaves state, current selectors,
-configuration, service definitions, services, trust, lease/progress and journal
-history unchanged. It requires the explicitly stopped four-validator predecessor
-and an absent epoch supervisor. The signed native Mac capture binds the active edge
-and its owned nginx and forwarding journals. Capture does not qualify prior daemon execution
-or reinterpret an installed launcher's program; the current typed runtime input
-must select the independently reviewed actual daemon and unit bindings.
+Taira runs the four validators and nginx on one OVH Linux x86_64 machine.
+Both [SSH routes](../../docs/source/taira_retry.md#ovh-ssh-routes) use the same
+host key and login. Non-interactive sudo selects a distinct effective owner
+for each role. The root dispatcher advances only
+`/usr/local/libexec/iroha-taira-public-reset-v1` and the four validator
+`guard.json` files. The signed host pair separately admits the unprivileged
+edge dispatcher, its capture key and its prepared guard.
+
+Stop all four predecessor validators and confirm the epoch supervisor is absent.
+The transition leaves state, selectors, configuration, services, trust, leases
+and journal history unchanged. The signed edge capture binds the active nginx
+master and its publication journal. Readiness checks the four signed loopback
+Torii origins against the admitted build. The runtime input must select the
+independently reviewed daemon and unit bindings. Capture alone cannot qualify
+prior daemon execution.
 
 For first-time OS-owner bootstrap, follow the
 [fixed-custodian contract](../../docs/source/taira_release.md) using the actual
-same-source Darwin release CLI from the authenticated source corridor:
+same-source Linux release CLI under the edge account.
 
 ```sh
-"$NATIVE_DARWIN_IROHA" taira public-reset initialize-native-edge-custody \
+"$NATIVE_LINUX_IROHA" taira public-reset initialize-native-edge-custody \
   --expected-executable-sha256 "$INDEPENDENT_NATIVE_IROHA_SHA256" \
   --trusted-public-key "$INDEPENDENT_RELEASE_OWNER_PUBLIC_KEY" \
   --expected-trusted-public-key-sha256 "$INDEPENDENT_PUBLIC_KEY_RECORD_SHA256"
@@ -31,11 +35,11 @@ receipt remains `qualified: false`; setup does not qualify a deployment.
 
 The native host-pair input requires an explicit `native_python` capability; the
 validator guest requires `native_python: null`. Capture it from the independently
-selected actual Darwin main executable, rather than a PATH entry, symlink or
-framework launcher:
+selected Linux Python executable. Use the canonical path that the kernel reports
+through `/proc/self/exe`.
 
 ```sh
-"$NATIVE_DARWIN_IROHA" taira public-reset capture-native-python \
+"$NATIVE_LINUX_IROHA" taira public-reset capture-native-python \
   --executable "$PINNED_NATIVE_PYTHON_MAIN_IMAGE" \
   --expected-executable-sha256 "$PINNED_NATIVE_PYTHON_MAIN_IMAGE_SHA256" \
   --output "$FRESH_NATIVE_PYTHON_CAPABILITY_DIRECTORY"
@@ -65,7 +69,7 @@ explicitly unqualified owner record; it does not decode old journals or qualify 
 reset.
 
 ```sh
-"$NATIVE_DARWIN_IROHA" taira public-reset prepare-native-edge-owner \
+"$NATIVE_LINUX_IROHA" taira public-reset prepare-native-edge-owner \
   --host-pair "$ADMITTED_HOST_PAIR" \
   --expected-host-pair-sha256 "$PINNED_HOST_PAIR_RAW_SHA256" \
   --nginx-plan "$PINNED_NATIVE_CAPTURE_PLAN" \
@@ -73,7 +77,7 @@ reset.
   --opaque-journal "$ADMITTED_INCUMBENT_JOURNAL_BASENAME" \
   --output "$FRESH_NATIVE_OWNER_INPUT_DIRECTORY"
 
-"$NATIVE_DARWIN_IROHA" taira public-reset authorize-native-edge-owner \
+"$NATIVE_LINUX_IROHA" taira public-reset authorize-native-edge-owner \
   --request "$PINNED_NATIVE_OWNER_REQUEST" \
   --expected-request-sha256 "$PINNED_NATIVE_OWNER_REQUEST_SHA256" \
   --trusted-public-key "$INDEPENDENT_RELEASE_OWNER_PUBLIC_KEY" \
@@ -97,14 +101,14 @@ without decoding any opaque journal, publishing an include or reloading nginx.
 The fresh destination must not already exist.
 
 Use the fixed dispatcher admitted by the native host pair and the same-source
-Darwin command implementation. The signing descriptor belongs to the selected
+Linux command implementation. The signing descriptor belongs to the selected
 release owner. These source commands require their native validation gate before
 operational use.
 
-Prepare the native predecessor and candidate on the independently admitted Mac
-using its same-source Darwin CLI before guest capture. The closed request selects
+Prepare the native predecessor and candidate under the approved edge account
+using its same-source Linux CLI before validator capture. The closed request selects
 the exact host pair, independently pinned predecessor and source inputs, current
-owned nginx inspection request, proposed replacement plan, forwarding references
+owned nginx inspection request, proposed replacement plan
 and completion provenance. Every referenced public input remains under native
 custody. The producer verifies actual file identities and public digests, invokes
 the maintained nginx owner under its existing lock, and observes only metadata
@@ -112,7 +116,7 @@ for the private nginx main configuration. It neither reloads nginx nor changes a
 validator or ledger.
 
 ```sh
-"$NATIVE_DARWIN_IROHA" taira public-reset prepare-native-edge \
+"$NATIVE_LINUX_IROHA" taira public-reset prepare-native-edge \
   --request "$ADMITTED_NATIVE_PREPARE_REQUEST" \
   --expected-request-sha256 "$ADMITTED_NATIVE_PREPARE_REQUEST_SHA256" \
   --native-signing-key-fd 198 --owner-signing-key-fd 199 \
@@ -132,9 +136,9 @@ values are JSON integers retained as raw bytes, never passed through JavaScript
 numbers. The producer receipt remains explicitly unqualified.
 
 Context assembly and authorization require `--native-edge-capability` alongside
-the four validator units. The edge has two artifacts: its Darwin CLI and public
-nginx include. Guest binaries remain Linux artifacts; their bytes need not equal
-the native Darwin CLI, while both artifacts must bind the same admitted source.
+the four validator units. The edge artifacts are its Linux CLI and the public
+nginx include. Bind both CLIs to the same signed source and authenticate each
+artifact independently.
 
 ```sh
 "$IMPORTED_IROHA" taira public-reset capture-dispatcher-current-runtime \
@@ -153,9 +157,9 @@ the native Darwin CLI, while both artifacts must bind the same admitted source.
   --import-root "$COMPLETED_IMPORT" \
   --expected-result-sha256 "$QUALIFIED_RESULT_SHA256" \
   --source-manifest "$SIGNED_IMPORTED_SOURCE_MANIFEST" \
-  --native-edge-candidate "$SIGNED_DARWIN_CANDIDATE" \
-  --expected-native-edge-candidate-sha256 "$SIGNED_DARWIN_CANDIDATE_SHA256" \
-  --native-edge-cli "$RETAINED_DARWIN_CLI_COPY" \
+  --native-edge-candidate "$SIGNED_LINUX_EDGE_CANDIDATE" \
+  --expected-native-edge-candidate-sha256 "$SIGNED_LINUX_EDGE_CANDIDATE_SHA256" \
+  --native-edge-cli "$RETAINED_LINUX_EDGE_CLI_COPY" \
   --retained-inventory "$RETAINED_INVENTORY" \
   --expected-retained-inventory-sha256 "$RETAINED_INVENTORY_SHA256" \
   --current-runtime "$CURRENT_RUNTIME_INPUT" \
@@ -182,8 +186,8 @@ hashes all installed artifacts, and records exact stopped state identities. It
 refuses changed selectors, units, files, host identity, or unsafe ownership, then
 atomically writes a new mode0600 typed record. Its JSON result prints the digest
 for `--expected-current-runtime-sha256`; the operator never edits runtime JSON.
-It verifies the independently pinned host pair and native Mac capture before
-publication. The capture signature must match that Mac's admitted custody key and
+It verifies the independently pinned host pair and native edge capture before
+publication. The capture signature must match the edge account's custody key and
 the sealed predecessor inventory, authorization, nonce and genesis. It also pins
 the actual installed guest dispatcher and first validator coordinator guard.
 The installed unit source revision is the revision in its exact daemon path, which
@@ -196,7 +200,7 @@ must use the current `release-<commit>-update-<operation>` launcher form.
 five ordered `OccupiedArtifactV1` records and explicit stopped state device/inode).
 The edge is a `SignedNativeEdgeCaptureV1`, containing the native prior release,
 owner, dispatcher and guard, metadata-only nginx/main inputs, exact nginx master,
-owned public publication and forwarding references. Private configuration content
+and the owned public publication. Private configuration content
 is neither exported nor hashed by this capture contract. These are the same prior-release records used
 by current reset input construction. Executable and unit source revisions remain
 independent of the configuration release. Select them from retained admitted update
@@ -205,12 +209,11 @@ selector or substitute inventory artifacts from an earlier deployment. Unknown
 schemas and fields fail. The retained inventory is hash-bound as opaque history;
 it is not decoded through an older schema or re-admitted as a current candidate.
 
-The Darwin candidate is separately signed by the independently trusted reset
-owner. Its commit, tree, Cargo.lock and source closure must match the authenticated
-imported source; its target is exactly `aarch64-apple-darwin`. The retained public
-CLI copy must match its signed path, digest, size and mode. Linux never executes
-that binary. The signed candidate and native custody capture must agree on the
-already prepared Mac dispatcher and guard. Changing a physical SSH route, owner,
+The trusted reset owner signs the edge candidate separately. Its commit, tree,
+Cargo.lock and source closure must match the authenticated imported source.
+Its target is exactly `x86_64-unknown-linux-gnu`. The retained public CLI copy
+must match its signed path, digest, size and mode. The signed candidate and
+native custody capture must agree on the prepared edge dispatcher and guard. Changing a physical SSH route, owner,
 custody root or custody key requires a new independently admitted host selection;
 a candidate artifact digest cannot authorize such a change.
 
@@ -247,8 +250,7 @@ changes. Interrupted rollback resumes with that same action. Completed repeats
 verify custody without republishing. Retained backups and control history are
 never removed by either action. A rolled-back operation cannot be reapplied.
 
-The transaction requires guest space for both dispatcher copies plus the existing
-2GiB deployment reserve. The operator must also pass maintained Mac backing-store
-capacity admission before dispatch; guest free space does not establish APFS
-capacity. The transition is controller preparation, not a release qualification
-or a ledger-reset receipt.
+Include both dispatcher copies and the 2 GiB deployment reserve in the
+[capacity check](../../docs/source/taira_disk_capacity.md). Count each allocation
+once on its actual filesystem. This transition prepares the controller.
+Qualification and ledger reset have separate receipts.

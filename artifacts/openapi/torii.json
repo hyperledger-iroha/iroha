@@ -10537,10 +10537,11 @@
             "$ref": "#/components/schemas/DaIngestReceipt"
           },
           "status": {
-            "description": "pending_pin_authorization requests controller signatures on the returned scope. accepted confirms pin authorization and may precede block inclusion.",
+            "description": "pending_pin_authorization requests controller signatures on the returned scope. accepted confirms pin authorization and may precede block inclusion. published confirms a producer-authorized local Taikai pin, with no claim of independent replication.",
             "enum": [
               "pending_pin_authorization",
-              "accepted"
+              "accepted",
+              "published"
             ],
             "type": "string"
           }
@@ -23806,6 +23807,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "expires_at_ms": {
+            "description": "Exclusive call cutoff in committed ledger milliseconds since Unix epoch. An open call at or beyond this time is expired.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
           "gas_rate_per_minute": {
             "format": "uint64",
             "maximum": 18446744073709551615,
@@ -23875,7 +23883,8 @@
           "status": {
             "enum": [
               "active",
-              "ended"
+              "ended",
+              "expired"
             ],
             "type": "string"
           },
@@ -23907,6 +23916,7 @@
           "commitment_count",
           "created_at_ms",
           "domain",
+          "expires_at_ms",
           "gas_rate_per_minute",
           "metadata",
           "nullifier_count",
@@ -24100,6 +24110,13 @@
             "pattern": "^[0-9a-f]{64}$",
             "type": "string"
           },
+          "lease_expires_at_ms": {
+            "description": "Exclusive operator lease cutoff in committed ledger milliseconds since Unix epoch. Expired registrations remain visible for diagnostics.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 3600000,
+            "type": "integer"
+          },
           "relay_id": {
             "description": "Relay account identifier rendered as canonical I105 literal.",
             "type": "string"
@@ -24122,7 +24139,8 @@
           "relay_id",
           "domain",
           "bandwidth_class",
-          "hpke_fingerprint_hex"
+          "hpke_fingerprint_hex",
+          "lease_expires_at_ms"
         ],
         "type": "object"
       },
@@ -36811,8 +36829,7 @@
             "description": "Exact public AtomicPrivateSettlementV1 manifest."
           },
           "proof": {
-            "$ref": "#/components/schemas/JsonValue",
-            "description": "Native fixed-profile proof bytes."
+            "$ref": "#/components/schemas/PrivateSettlementProofBase64V1"
           },
           "statement": {
             "$ref": "#/components/schemas/JsonValue",
@@ -37536,6 +37553,23 @@
           "plaintext_transaction_contents": "forbidden"
         }
       },
+      "PrivateSettlementProofBase64V1": {
+        "anyOf": [
+          {
+            "maxLength": 11184808
+          },
+          {
+            "pattern": "=$"
+          }
+        ],
+        "contentEncoding": "base64",
+        "description": "Canonical padded standard Base64 of 1 to 8388608 native proof bytes. At the maximum encoded length the last quartet must contain padding.",
+        "maxLength": 11184812,
+        "minLength": 4,
+        "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+        "type": "string",
+        "x-iroha-max-decoded-bytes": 8388608
+      },
       "PrivateSettlementProtocolClosureDrainV1": {
         "additionalProperties": false,
         "description": "Execution-captured original expiry span bound to one exact native protocol-limit closure. The protocol identity, schedule heights and hash of the canonical next-limits frame must match its pending row. Later private-policy changes cannot reinterpret this original horizon.",
@@ -37719,8 +37753,7 @@
             "description": "Exact final public AtomicPrivateSettlementV1 manifest."
           },
           "proof": {
-            "$ref": "#/components/schemas/JsonValue",
-            "description": "Native fixed-profile proof bytes."
+            "$ref": "#/components/schemas/PrivateSettlementProofBase64V1"
           },
           "statement": {
             "$ref": "#/components/schemas/JsonValue",
@@ -37953,7 +37986,7 @@
       },
       "PublicLaneFeeRewardClaimV1": {
         "additionalProperties": false,
-        "description": "Exact consent to one reserved network-XOR fee reward claim. Execution authenticates the lifecycle, current beneficiary revision, global custody assets, complete positive credit and next receipt sequence.",
+        "description": "Exact consent to one reserved network-XOR fee reward claim. Execution authenticates the lifecycle, current beneficiary revision, global custody assets, complete positive credit and next claim sequence for the original beneficiary.",
         "properties": {
           "amount": {
             "$ref": "#/components/schemas/Quantity"
@@ -37971,6 +38004,7 @@
             "type": "string"
           },
           "expected_claim_sequence": {
+            "description": "Number of successful claims by this original beneficiary across owner revisions. Other beneficiaries do not advance it.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -38268,6 +38302,7 @@
             "type": "boolean"
           },
           "expected_claim_sequence": {
+            "description": "Number of successful claims by this original beneficiary across owner revisions. Other beneficiaries do not advance it.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -38722,6 +38757,26 @@
         ],
         "type": "object"
       },
+      "PublicLaneStakeLot": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "description": "Positive principal in exact decimal XOR.",
+            "type": "string"
+          },
+          "liability_start_height": {
+            "description": "Inclusive first root height backed by this principal.",
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "liability_start_height",
+          "amount"
+        ],
+        "type": "object"
+      },
       "PublicLaneStakeShare": {
         "additionalProperties": false,
         "properties": {
@@ -38734,8 +38789,16 @@
             "format": "uint64",
             "type": "integer"
           },
+          "lots": {
+            "description": "Historical principal ordered by increasing liability start height.",
+            "items": {
+              "$ref": "#/components/schemas/PublicLaneStakeLot"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
           "metadata": {
-            "description": "Optional metadata captured alongside the stake share.",
+            "description": "A third-party stake share records the same delegation_limit_xor_minor and operator_commission_bps signed at registration. Self-stake metadata does not change the validator's terms.",
             "type": "object"
           },
           "pending_unbonds": {
@@ -38759,6 +38822,7 @@
           "validator",
           "staker",
           "bonded",
+          "lots",
           "metadata",
           "pending_unbonds"
         ],
@@ -38795,6 +38859,15 @@
             "format": "uint64",
             "type": "integer"
           },
+          "lots": {
+            "description": "Historical principal ordered by increasing liability start height.",
+            "items": {
+              "$ref": "#/components/schemas/PublicLaneStakeLot"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "minItems": 1
+          },
           "release_at_ms": {
             "description": "Release timestamp (ms).",
             "format": "uint64",
@@ -38813,6 +38886,7 @@
         "required": [
           "request_id",
           "amount",
+          "lots",
           "release_at_ms",
           "slashable_through_height",
           "liability_release_height"
@@ -38900,7 +38974,30 @@
             "type": "integer"
           },
           "metadata": {
-            "description": "Descriptive metadata (endpoints, jurisdiction flags, etc.); commission is zero and metadata cannot change rewards.",
+            "dependentRequired": {
+              "delegation_limit_xor_minor": [
+                "operator_commission_bps"
+              ],
+              "operator_commission_bps": [
+                "delegation_limit_xor_minor"
+              ]
+            },
+            "description": "Omitting both delegation terms permits self-stake only. Both terms are fixed for this registration. Each nominator must sign the exact pair as unsigned JSON integers.",
+            "properties": {
+              "delegation_limit_xor_minor": {
+                "description": "Maximum third-party principal including pending withdrawals, in billionths of XOR. Preserve the exact integer when signing.",
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operator_commission_bps": {
+                "description": "Basis points of each historical cohort's gross reward paid to the operator before dividing the remainder by stake.",
+                "maximum": 9999,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
             "type": "object"
           },
           "peer_id": {
@@ -38978,6 +39075,25 @@
             },
             "required": [
               "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "missed_target_epoch": {
+                "description": "Cancelled target epoch whose certified cutoff hash binds a same-peer readiness renewal.",
+                "format": "uint64",
+                "type": "integer"
+              },
+              "type": {
+                "const": "AwaitingReadiness",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "missed_target_epoch"
             ],
             "type": "object"
           },
@@ -39155,17 +39271,46 @@
         "type": "string"
       },
       "RamLfeExecuteRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "encrypted_input": {
-            "description": "Hex-encoded Norito BFV ciphertext envelope. Plaintext RAM-LFE inputs are rejected.",
-            "type": "string"
+        "description": "The active on-chain program selects the request shape. The owner signs the exact POST body.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "HKDF owner request, at most 16384 bytes including JSON framing.",
+            "properties": {
+              "input_nonce": {
+                "description": "Fresh nonzero 32-byte nonce in lowercase hexadecimal.",
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "normalized_input": {
+                "description": "Owner input of 1 to 512 UTF-8 bytes.",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "normalized_input",
+              "input_nonce"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Taira only, for registered BFV affine and programmed evaluations on public test data. The diagnostic profile provides no confidentiality. The complete JSON body is limited to 524288 bytes.",
+            "properties": {
+              "input_ciphertext_hex": {
+                "description": "Uppercase hex of the canonical Norito BfvIdentifierCiphertext frame for the registered public parameters.",
+                "pattern": "^(?:[0-9A-F]{2})+$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "input_ciphertext_hex"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "encrypted_input"
-        ],
-        "type": "object"
+        ]
       },
       "RamLfeExecuteResponse": {
         "additionalProperties": false,
@@ -39193,12 +39338,12 @@
             "type": "string"
           },
           "opaque_output": {
-            "description": "Uppercase hex-encoded opaque encrypted output bytes produced by the RAM-LFE evaluator.",
+            "description": "Uppercase hex of the HKDF opaque result or the Taira BFV output ciphertext frame.",
             "pattern": "^(?:[0-9A-F]{2})*$",
             "type": "string"
           },
           "output_hash": {
-            "description": "Hash of the encrypted output ciphertext bytes.",
+            "description": "RAM-LFE output hash of the decoded opaque_output bytes.",
             "type": "string"
           },
           "program_id": {
@@ -39243,7 +39388,7 @@
         "additionalProperties": false,
         "properties": {
           "attestation": {
-            "$ref": "#/components/schemas/RamLfeReceiptAttestation"
+            "$ref": "#/components/schemas/RamLfeSignedReceiptAttestation"
           },
           "payload": {
             "$ref": "#/components/schemas/RamLfeExecutionReceiptPayload"
@@ -39600,7 +39745,7 @@
         "additionalProperties": false,
         "properties": {
           "output_hex": {
-            "description": "Optional hex-encoded encrypted output ciphertext bytes to compare against `receipt.payload.output_hash`.",
+            "description": "Optional opaque_output from the execution response to compare against receipt.payload.output_hash.",
             "type": "string"
           },
           "receipt": {
@@ -45113,6 +45258,16 @@
           "network": {
             "$ref": "#/components/schemas/SccpExternalNetworkV1"
           },
+          "pending_refunds": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccpU128DecimalV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "quarantine": {
             "oneOf": [
               {
@@ -45138,6 +45293,16 @@
             "maximum": 4294967295,
             "minimum": 1,
             "type": "integer"
+          },
+          "risk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccpRiskV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -45146,7 +45311,9 @@
           "forgery_floor",
           "held",
           "quarantine",
-          "reconciliation"
+          "reconciliation",
+          "pending_refunds",
+          "risk"
         ],
         "type": "object"
       },
@@ -46336,6 +46503,37 @@
           }
         ]
       },
+      "SccpLcPointV1": {
+        "additionalProperties": false,
+        "description": "Authenticated finalized source point. TON uses the masterchain.",
+        "properties": {
+          "block_hash": {
+            "description": "Exactly 32 bytes as hexadecimal; Norito JSON emits uppercase.",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9A-Fa-f]{64}$",
+            "type": "string"
+          },
+          "source_height": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_time_ms": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source_height",
+          "block_hash",
+          "source_time_ms"
+        ],
+        "type": "object"
+      },
       "SccpLcProfileStatusV1": {
         "additionalProperties": false,
         "description": "Active compiled light-client profile and its retained activation metadata.",
@@ -46669,8 +46867,9 @@
             "$ref": "#/components/schemas/SccpPositiveU128DecimalV1"
           },
           "outbound_ttl_ms": {
+            "description": "TTL plus the heartbeat and a one-day margin must fit the committee validity.",
             "format": "uint64",
-            "maximum": 7776000000,
+            "maximum": 2502000000,
             "minimum": 86400000,
             "type": "integer"
           }
@@ -46863,6 +47062,51 @@
         "pattern": "^[1-9][0-9]{0,38}$",
         "type": "string"
       },
+      "SccpProofWindowV1": {
+        "additionalProperties": false,
+        "description": "Immutable source cutoff, effective proof grace and any priority refund haircut.",
+        "properties": {
+          "light_client_revision": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refund_shortfall": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccpReconciliationRatioV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/SccpLcPointV1"
+          },
+          "start_lc": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_ms": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source",
+          "light_client_revision",
+          "start_lc",
+          "window_ms",
+          "refund_shortfall"
+        ],
+        "type": "object"
+      },
       "SccpQuarantineV1": {
         "additionalProperties": false,
         "description": "Permanent Parliament quarantine, retained after reconciliation.",
@@ -46925,7 +47169,7 @@
       },
       "SccpReconciliationRatioV1": {
         "additionalProperties": false,
-        "description": "Immutable rate B / (B + F), with denominator one when both are zero.",
+        "description": "Fixed allocation per unit of eligible face, with denominator one for an empty pool.",
         "properties": {
           "backing": {
             "maximum": 340282366920938463463374607431768211455,
@@ -46946,7 +47190,7 @@
       },
       "SccpReconciliationStateV1": {
         "additionalProperties": false,
-        "description": "Fixed-size reconciliation accounting. Null rho means the proof window is open; a fixed ratio means Reconciled. Proof-id history is omitted.",
+        "description": "Reconciliation accounting. The next source check or proof deadline is closes_at_ms. A fixed rho ends enrollment. Proof-id history is omitted.",
         "properties": {
           "closes_at_ms": {
             "format": "uint64",
@@ -47066,6 +47310,123 @@
           "amount",
           "recipient",
           "memo"
+        ],
+        "type": "object"
+      },
+      "SccpRiskV1": {
+        "additionalProperties": false,
+        "description": "Exact selected accounting record for one deployment revision. Gross release and pending amounts are decimal strings in Taira units.",
+        "properties": {
+          "frozen_void_client_revision": {
+            "description": "Light client governance revision authenticating the frozen void. Zero until proven.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "latest_deadline_ms": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "latest_verified_height": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending_inbound_amount": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "proof_window": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccpProofWindowV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proven_rotation": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "committee_root": {
+                    "description": "Exactly 32 bytes as hexadecimal; Norito JSON emits uppercase.",
+                    "maxLength": 64,
+                    "minLength": 64,
+                    "not": {
+                      "const": "0000000000000000000000000000000000000000000000000000000000000000"
+                    },
+                    "pattern": "^[0-9A-Fa-f]{64}$",
+                    "type": "string"
+                  },
+                  "generation": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "start_height": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "until_ms": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "generation",
+                  "committee_root",
+                  "start_height",
+                  "until_ms"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "release_day": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "released_previous": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "released_today": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "rotation_client_revision": {
+            "description": "Light client governance revision authenticating this installation. Zero when no installation has been proven.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "proven_rotation",
+          "rotation_client_revision",
+          "frozen_void_client_revision",
+          "pending_inbound_amount",
+          "latest_deadline_ms",
+          "latest_verified_height",
+          "proof_window",
+          "release_day",
+          "released_today",
+          "released_previous"
         ],
         "type": "object"
       },
@@ -59862,6 +60223,78 @@
           "signer",
           "halted",
           "footprint"
+        ],
+        "type": "object"
+      },
+      "TairaAffineRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge": {
+            "description": "Public 32-byte test vector in lowercase hexadecimal. The node receives this value in cleartext.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "network_id": {
+            "$ref": "#/components/schemas/NetworkId"
+          }
+        },
+        "required": [
+          "challenge",
+          "network_id"
+        ],
+        "type": "object"
+      },
+      "TairaAffineResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge": {
+            "description": "Public 32-byte test vector in lowercase hexadecimal. The node receives this value in cleartext.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "galois_applications": {
+            "const": 22,
+            "description": "Galois applications in the padded routing schedule.",
+            "type": "integer"
+          },
+          "network_id": {
+            "$ref": "#/components/schemas/NetworkId"
+          },
+          "output": {
+            "description": "Opened residues in emission order. Entry i equals ((i + 1) * challenge_byte[i] + 32 + i) mod 257, starting at i = 0.",
+            "items": {
+              "maximum": 256,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 32,
+            "minItems": 32,
+            "type": "array"
+          },
+          "output_level": {
+            "const": 0,
+            "description": "Ciphertext level at opening.",
+            "type": "integer"
+          },
+          "production_qualified": {
+            "const": false,
+            "description": "This diagnostic never qualifies a profile for production.",
+            "type": "boolean"
+          },
+          "profile_identity": {
+            "const": "7ac15e5ec2f612b7cf5002c27a5c5aa64dc3001ffd9d304ceae02dc309a9022e",
+            "description": "Lowercase hexadecimal identity of the N32768/q6 F257 BGV review profile.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge",
+          "network_id",
+          "profile_identity",
+          "output",
+          "galois_applications",
+          "output_level",
+          "production_qualified"
         ],
         "type": "object"
       },
@@ -77021,6 +77454,17 @@
                       "network_id": {
                         "$ref": "#/components/schemas/NetworkId"
                       },
+                      "stream_transaction": {
+                        "description": "Paid stream opening transaction for every Taikai upload action. Use null for ordinary DA.",
+                        "oneOf": [
+                          {
+                            "$ref": "#/components/schemas/DaIrohaHash"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "wire_bytes": {
                         "maximum": 67108864,
                         "minimum": 1,
@@ -77035,6 +77479,7 @@
                       "network_id",
                       "lane_id",
                       "epoch",
+                      "stream_transaction",
                       "wire_bytes",
                       "wire_hash"
                     ],
@@ -106742,7 +107187,7 @@
     },
     "/v1/ram-lfe/programs/{program_id}/execute": {
       "post": {
-        "description": "Execute a RAM-LFE program from a BFV ciphertext envelope and return the encrypted output ciphertext plus stateless execution receipt.",
+        "description": "Execute an active RAM-LFE program as its authenticated owner and return the output with a signed receipt. BFV execution is restricted to public test data on Taira.",
         "parameters": [
           {
             "description": "RAM-LFE program identifier.",
@@ -106813,7 +107258,7 @@
     },
     "/v1/ram-lfe/receipts/verify": {
       "post": {
-        "description": "Validate a stateless RAM-LFE execution receipt against the published on-chain program policy and optionally compare a caller-supplied output blob to the receipt output hash.",
+        "description": "Submit the signed receipt object from the execution response unchanged. Torii validates it against the active ledger policy, resolver key and expiry. Taira BFV receipts also bind the network and are rejected on other chains.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -106867,6 +107312,157 @@
           "authentication": "canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.ram_lfe_receipts_verify_post"
+        },
+        "x-iroha-tool-effect": "write"
+      }
+    },
+    "/v1/ram-lfe/taira/affine": {
+      "post": {
+        "description": "Submit a public challenge. The node encrypts it with fresh local BGV keys, checks a relinearized square and compares the decrypted affine output with the RAM-LFE reference. The response reveals the challenge and provides no proof, receipt or ledger update. The signed JSON body is limited to 256 bytes.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TairaAffineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TairaAffineResponse"
+                }
+              }
+            },
+            "description": "The opened result matches the public challenge.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid challenge or malformed request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing account authentication.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The network is outside Taira or access was denied.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The signed network identity differs from the serving network.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the size limit.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "An evaluation is already running or a request limit was reached.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node could not complete or verify the evaluation.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Test encrypted RAM-LFE affine evaluation on Taira.",
+        "tags": [
+          "RamLfe"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "application.ram_lfe_taira_affine_post"
         },
         "x-iroha-tool-effect": "write"
       }
@@ -133557,6 +134153,168 @@
           "stableRouteId": "sorafs.publish_source.stage"
         },
         "x-iroha-tool-effect": "write"
+      }
+    },
+    "/v1/sorafs/repair/plan": {
+      "post": {
+        "description": "Prepare an unsigned supplemental replication order for a failed or escalated repair ticket. The issuer needs CanIssueSorafsReplicationOrder on the same certified ledger view. Planning checks a surviving source and an independent spare. It reserves no capacity and signs or submits no transaction. Issuance rechecks the order against current ledger state.",
+        "requestBody": {
+          "content": {
+            "application/x-norito": {
+              "schema": {
+                "format": "binary",
+                "maxLength": 4096,
+                "type": "string",
+                "x-iroha-norito-schema": "sorafs_manifest::repair::RepairTicketId"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "format": "binary",
+                  "maxLength": 65536,
+                  "type": "string",
+                  "x-iroha-norito-schema": "iroha_data_model::isi::sorafs::IssueReplicationOrder"
+                }
+              }
+            },
+            "description": "Unsigned replacement instruction for review.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical bounded Norito request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Fresh exact-network canonical account signature required.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller rejected by account admission.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Current selection, issuer, ticket, surviving copies or spare capacity cannot support this recovery.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request or prepared order exceeds its byte bound.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Query admission limit reached.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Current native finalized authority unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          },
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          }
+        ],
+        "tags": [
+          "SoraFS"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "sorafs.repair.plan"
+        },
+        "x-iroha-tool-effect": "expensive"
       }
     },
     "/v1/sorafs/repair/source": {

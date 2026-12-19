@@ -485,6 +485,10 @@ final class ToriiClientIntegrationTests: XCTestCase {
 
         let prepared = try ToriiDaIngestRequestBuilder(submission: submission).makeRequestBody()
         let authorizationDigest = try XCTUnwrap(Data(hexString: prepared.artifacts.signingDigestHex))
+        var sidecar = submission
+        sidecar.blobClass = .nexusLaneSidecar
+        let sidecarPrepared = try ToriiDaIngestRequestBuilder(submission: sidecar).makeRequestBody()
+        let sidecarDigest = try XCTUnwrap(Data(hexString: sidecarPrepared.artifacts.signingDigestHex))
         let blobDigest = try XCTUnwrap(Data(hexString: prepared.artifacts.payloadHashHex))
         var returnedOwner = owner
         var returnedStatus = "pending_pin_authorization"
@@ -511,6 +515,8 @@ final class ToriiClientIntegrationTests: XCTestCase {
             }
 
             let digestArray = digest.map { NSNumber(value: Int($0)) }
+            let blobClass = body["blob_class"] as? [String: Any]
+            let scopeDigest = blobClass?["class"] as? String == "NexusLaneSidecar" ? sidecarDigest : authorizationDigest
             let responseTicket = (0..<32).map { _ in NSNumber(value: 0x31) }
             let receiptPayload: [String: Any] = [
                 "client_blob_id": [digestArray],
@@ -547,7 +553,7 @@ final class ToriiClientIntegrationTests: XCTestCase {
                 "duplicate": returnedDuplicate,
                 "receipt": receiptPayload,
                 "pin_scope": ["network_id": TestNetworkIds.canonical.literal, "owner": returnedOwner,
-                              "request_authorization_digest": [Array(authorizationDigest)],
+                              "request_authorization_digest": [Array(scopeDigest)],
                               "lane_id": 9, "epoch": 4, "sequence": 2, "alias": NSNull(),
                               "storage_ticket": [responseTicket], "manifest_hash": [digestArray],
                               "commitment_digest": [digestArray]] as [String: Any]
@@ -601,20 +607,52 @@ final class ToriiClientIntegrationTests: XCTestCase {
             XCTAssertTrue(reason.contains("signed request"))
         }
         returnedOwner = owner
-        returnedStatus = "accepted"
+        returnedStatus = "published"
         do {
             _ = try await client.submitDaBlob(submission)
-            XCTFail("accepted a first submission without a scope witness")
+            XCTFail("published Taikai without a scope witness")
         } catch ToriiClientError.invalidPayload(let reason) {
             XCTAssertTrue(reason.contains("acknowledgement status"))
         }
         returnedDuplicate = true
         let replay = try await client.submitDaBlob(submission)
-        XCTAssertEqual(replay.status, "accepted")
+        XCTAssertEqual(replay.status, "published")
         XCTAssertTrue(replay.duplicate)
+        returnedDuplicate = false
         submission.pinScopeSignature = Data(repeating: 0x31, count: 64)
         let completed = try await client.submitDaBlob(submission)
-        XCTAssertEqual(completed.status, "accepted")
+        XCTAssertEqual(completed.status, "published")
+        returnedOwner = try AccountAddress.fromI105(owner).toI105(chainDiscriminant: currentPrefix == 369 ? 753 : 369)
+        do {
+            _ = try await client.submitDaBlob(submission)
+            XCTFail("published a pin with a mismatched owner")
+        } catch ToriiClientError.invalidPayload(let reason) {
+            XCTAssertTrue(reason.contains("signed request"))
+        }
+        returnedOwner = owner
+        var authorizedSidecar = sidecar
+        authorizedSidecar.pinScopeSignature = submission.pinScopeSignature
+        do {
+            _ = try await client.submitDaBlob(authorizedSidecar)
+            XCTFail("reported Taikai publication for a sidecar")
+        } catch ToriiClientError.invalidPayload(let reason) {
+            XCTAssertTrue(reason.contains("acknowledgement status"))
+        }
+        returnedStatus = "accepted"
+        for mismatched in [submission, sidecar] {
+            do {
+                _ = try await client.submitDaBlob(mismatched)
+                XCTFail("accepted a Taikai segment or a first submission without a scope witness")
+            } catch ToriiClientError.invalidPayload(let reason) {
+                XCTAssertTrue(reason.contains("acknowledgement status"))
+            }
+        }
+        let accepted = try await client.submitDaBlob(authorizedSidecar)
+        XCTAssertEqual(accepted.status, "accepted")
+        returnedDuplicate = true
+        let sidecarReplay = try await client.submitDaBlob(sidecar)
+        XCTAssertEqual(sidecarReplay.status, "accepted")
+        XCTAssertTrue(sidecarReplay.duplicate)
         returnedStatus = "pending_pin_authorization"
         do {
             _ = try await client.submitDaBlob(submission)

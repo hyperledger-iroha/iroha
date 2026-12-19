@@ -76,15 +76,27 @@ export function createNoritoStakingCodecs(h) {
     const a = unsigned(left.scope.value, 64, "scope"), b = unsigned(right.scope.value, 64, "scope");
     return a < b ? -1 : a > b ? 1 : 0;
   }
-  function sameAsset(left, right) {
-    return encode("definition", left.definition).equals(encode("definition", right.definition)) && encode("AssetScope", left.scope).equals(encode("AssetScope", right.scope));
+  function sameGlobalAsset(left, right) {
+    return left.scope.kind === "global" && right.scope.kind === "global"
+      && encode("definition", left.definition).equals(encode("definition", right.definition));
   }
-  const positive = (value) => BigInt(h.decodeQuantityValue(h.encodeQuantityValue(value, "quantity"), "quantity").replace(".", "")) > 0n;
+  function positiveXorAmount(value) {
+    const { mantissa, scale } = h.parseNumericLiteral(value, "quantity");
+    return mantissa > 0n && scale <= 9;
+  }
   function validate(name, value) {
     if (name === "PreparationRequest" && BigInt(value.valid_for_blocks) === 0n) throw new TypeError("preparation expiry offset must be positive");
-    if (["PrepareRegistration", "PrepareBond"].includes(name) && !positive(value.amount)) throw new TypeError("preparation amount must be positive");
-    if (name === "MonetaryPlan" && (BigInt(value.valid_until_height) === 0n || !positive(value.amount) || !sameAsset(value.source_asset, value.destination_asset))) throw new TypeError("invalid staking monetary plan");
-    if (name === "FeeRewardClaim" && (!Buffer.from(value.lifecycle_seal).some((byte) => byte !== 0) || !positive(value.amount) || value.source_asset.scope.kind !== "global" || value.destination_asset.scope.kind !== "global" || !sameAsset(value.source_asset, value.destination_asset))) throw new TypeError("invalid fee reward custody or amount");
+    if (["PrepareRegistration", "PrepareBond"].includes(name) && !positiveXorAmount(value.amount)) {
+      throw new TypeError("preparation amount must be positive XOR with at most nine decimal places");
+    }
+    if (name === "MonetaryPlan" && (BigInt(value.valid_until_height) === 0n
+        || !positiveXorAmount(value.amount) || !sameGlobalAsset(value.source_asset, value.destination_asset))) {
+      throw new TypeError("invalid staking monetary plan");
+    }
+    if (name === "FeeRewardClaim" && (!Buffer.from(value.lifecycle_seal).some((byte) => byte !== 0)
+        || !positiveXorAmount(value.amount) || !sameGlobalAsset(value.source_asset, value.destination_asset))) {
+      throw new TypeError("invalid fee reward custody or amount");
+    }
     if (name === "RewardClaimPlan") {
       if (BigInt(value.valid_until_height) === 0n) throw new TypeError("reward expiry must be positive");
     }

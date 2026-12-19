@@ -54,8 +54,10 @@ struct Marks {
 
 // The file owner commits every original record. Observations come only after its CAS succeeds.
 struct ObservedJournal {
+    // Installed only for the two-wallet overlap test, before either SDK runner starts.
+    paired: std::sync::OnceLock<(Instant, mpsc::Sender<HeldPhase>)>,
     files: FileWorkflowStorage,
-    checkpoints: mpsc::Sender<usize>,
+    checkpoints: mpsc::Sender<Checkpoint>,
     marks: Mutex<Marks>,
     certificates: mpsc::Sender<Vec<PrivateSettlementSidecarAvailabilityV1>>,
 }
@@ -107,6 +109,7 @@ impl ObservedJournal {
                 && journal.steps.len() == marks.steps.len(),
             "unexpected benchmark journal plan"
         );
+        let mut hold = None;
         for (index, step) in journal.steps.iter().enumerate() {
             if !step.is_done() || marks.steps[index].is_some() {
                 continue;
@@ -124,15 +127,78 @@ impl ObservedJournal {
                         .map_err(|_| eyre!("benchmark auditors stopped before availability"))?;
                 }
                 1..=3 => {
-                    // The independent observer owns all peer I/O. Its failure is
-                    // reported separately and never stalls the wallet's next step.
-                    let _ = self.checkpoints.send(index);
+                    // Ordinary benchmark observations never stall the next step.
+                    let mut checkpoint = Checkpoint {
+                        index,
+                        paired: None,
+                    };
+                    if let Some((deadline, events)) = self.paired.get() {
+                        ensure!(hold.is_none(), "paired SDK skipped a durable phase");
+                        let registration = if index == 2 {
+                            let attempt = step
+                                .transaction
+                                .as_ref()
+                                .and_then(|tx| tx.attempts.last())
+                                .ok_or_else(|| eyre!("missing original Register attempt"))?;
+                            Some(applied_registration(attempt)?)
+                        } else {
+                            None
+                        };
+                        let (resume, wait) = mpsc::channel();
+                        checkpoint.paired = Some((
+                            events.clone(),
+                            HeldPhase {
+                                registration,
+                                resume,
+                            },
+                        ));
+                        hold = Some((*deadline, wait));
+                    }
+                    let _ = self.checkpoints.send(checkpoint);
                 }
                 _ => {}
             }
         }
+        drop(marks);
+        // Never hold the observation mutex over a network operation or barrier.
+        if let Some((deadline, wait)) = hold {
+            wait.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| eyre!("paired settlement stopped at its durable checkpoint"))?;
+            ensure!(
+                Instant::now() < deadline,
+                "paired settlement deadline expired"
+            );
+        }
         Ok(())
     }
+}
+
+struct Checkpoint {
+    index: usize,
+    paired: Option<(mpsc::Sender<HeldPhase>, HeldPhase)>,
+}
+
+// Dropping either the observer or its one-shot release cancels the wait.
+// The coordinator can delay a real SDK transition but cannot complete one.
+pub(super) struct HeldPhase {
+    pub(super) registration: Option<(u64, Digest32)>,
+    pub(super) resume: mpsc::Sender<()>,
+}
+
+fn applied_registration(
+    attempt: &iroha::workflow::TransactionAttemptV1,
+) -> Result<(u64, Digest32)> {
+    let height = attempt
+        .evidence
+        .as_ref()
+        .filter(|e| e.kind == iroha::workflow::AttemptEvidenceKindV1::Applied)
+        .and_then(|e| e.block_height)
+        .filter(|h| *h > 0)
+        .ok_or_else(|| eyre!("Register needs original Applied height"))?;
+    let signed = attempt
+        .identity
+        .ok_or_else(|| eyre!("Register lacks signed identity"))?;
+    Ok((height, signed.signed_transaction_hash))
 }
 
 pub(super) struct Case {
@@ -140,9 +206,10 @@ pub(super) struct Case {
     runtime: tokio::runtime::Runtime,
     journal: Arc<ObservedJournal>,
     certificates: mpsc::Receiver<Vec<PrivateSettlementSidecarAvailabilityV1>>,
-    checkpoints: mpsc::Receiver<usize>,
+    checkpoints: mpsc::Receiver<Checkpoint>,
     starting_balance: Quantity,
     manifest: AtomicPrivateSettlementV1,
+    same_promotion_height: bool,
     _custody: tempfile::TempDir,
 }
 
@@ -214,10 +281,39 @@ impl Case {
                     data,
                     funding,
                     account_leg,
+                    None,
                 )?,
             )?;
             terms.push(business);
         }
+        Self::from_staged_wallet(
+            network,
+            sponsor,
+            committees,
+            manifest,
+            account_plan,
+            wallet,
+            terms,
+            custody,
+        )
+    }
+
+    // One proof, audit and finality path for the benchmark and the fresh-process wallet.
+    // Neither the controller signing callback nor an input witness crosses this boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_staged_wallet(
+        network: &Network,
+        sponsor: &Client,
+        committees: &[CommitteeEndpoints],
+        manifest: &AtomicPrivateSettlementV1,
+        account_plan: Option<&account_payment::Payment>,
+        wallet: FilePrivateSettlementWallet,
+        terms: Vec<PrivateSettlementBusinessTerms>,
+        custody: tempfile::TempDir,
+    ) -> Result<Self> {
+        let intent = manifest.proof_intent();
+        let path = custody.path();
+        let key = zeroize::Zeroizing::new(rand::random::<[u8; 32]>());
         let genesis = network.genesis().0;
         let wire = genesis.encode_wire()?;
         let mut roster: Vec<_> = network.validators().iter().map(|p| p.id()).collect();
@@ -258,6 +354,7 @@ impl Case {
         let (send, certificates) = mpsc::channel();
         let (step_sender, checkpoints) = mpsc::channel();
         let journal = Arc::new(ObservedJournal {
+            paired: std::sync::OnceLock::new(),
             files: FileWorkflowStorage::open_or_create(path.join("journal"))?,
             marks: Mutex::default(),
             checkpoints: step_sender,
@@ -285,8 +382,34 @@ impl Case {
             checkpoints,
             starting_balance: sponsor_nexus_fee_balance(sponsor)?,
             manifest: manifest.clone(),
+            same_promotion_height: false,
             _custody: custody,
         })
+    }
+
+    // Keep height in the signed material compared for N16. Both wallets
+    // must finish promotion and Prepare before either can register.
+    pub(super) fn require_same_promotion_height(mut self) -> Self {
+        self.same_promotion_height = true;
+        self
+    }
+
+    #[cfg(feature = "atomic-private-settlement-smoke")]
+    pub(super) fn hold_for_pair(
+        &self,
+        deadline: Instant,
+        opening: &Quantity,
+    ) -> Result<mpsc::Receiver<HeldPhase>> {
+        ensure!(
+            self.same_promotion_height && &self.starting_balance == opening,
+            "pair needs exact promotion heights and one opening sponsor balance"
+        );
+        let (send, receive) = mpsc::channel();
+        self.journal
+            .paired
+            .set((deadline, send))
+            .map_err(|_| eyre!("one-call pair already armed"))?;
+        Ok(receive)
     }
 
     pub(super) fn measure(
@@ -365,6 +488,7 @@ impl Case {
                                 &governed[i],
                                 &committees[i],
                                 &certs[i],
+                                self.same_promotion_height,
                                 started + FINALITY_TIMEOUT,
                                 || work.is_finished(),
                             )
@@ -459,15 +583,18 @@ impl Case {
 }
 
 fn wait_for_checkpoint(
-    checkpoints: &mpsc::Receiver<usize>,
+    checkpoints: &mpsc::Receiver<Checkpoint>,
     expected: usize,
     done: &impl Fn() -> bool,
-) -> Result<()> {
+) -> Result<Checkpoint> {
     loop {
         match checkpoints.recv_timeout(Duration::from_millis(20)) {
-            Ok(index) => {
-                ensure!(index == expected, "one-call checkpoint order changed");
-                return Ok(());
+            Ok(checkpoint) => {
+                ensure!(
+                    checkpoint.index == expected,
+                    "one-call checkpoint order changed"
+                );
+                return Ok(checkpoint);
             }
             Err(mpsc::RecvTimeoutError::Timeout) if !done() => {}
             Err(_) => return Err(eyre!("one-call checkpoint {expected} absent")),
@@ -478,14 +605,39 @@ fn wait_for_checkpoint(
 // Each read starts after its actual durable phase, independently of the wallet.
 // Missing a pending or fee observation fails the attempt even if the payment settled.
 fn observe_checkpoints(
-    checkpoints: mpsc::Receiver<usize>,
+    checkpoints: mpsc::Receiver<Checkpoint>,
     network: &Network,
     sponsor: &Client,
     bundle: Hash,
     done: impl Fn() -> bool,
 ) -> Result<Quantity> {
+    let first = wait_for_checkpoint(&checkpoints, 1, &done)?;
+    if let Some((coordinator, prepared)) = first.paired {
+        // For a pair, sample each sponsor debit before another carrier can
+        // be submitted. Preserve the same pending and Commit observations.
+        assert_no_partial_visibility(network, bundle, "prepared")?;
+        coordinator
+            .send(prepared)
+            .map_err(|_| eyre!("pair stopped before Register"))?;
+        let (coordinator, registered) = wait_for_checkpoint(&checkpoints, 2, &done)?
+            .paired
+            .ok_or_else(|| eyre!("missing paired registration"))?;
+        let balance = sponsor_nexus_fee_balance(sponsor)?;
+        coordinator
+            .send(registered)
+            .map_err(|_| eyre!("pair stopped before Commit"))?;
+        let (_, committed) = wait_for_checkpoint(&checkpoints, 3, &done)?
+            .paired
+            .ok_or_else(|| eyre!("missing paired Commit"))?;
+        // Keep Finalize behind the last independent Pending observation.
+        assert_no_partial_visibility(network, bundle, "commit-certified")?;
+        committed
+            .resume
+            .send(())
+            .map_err(|_| eyre!("owner stopped before Finalize"))?;
+        return Ok(balance);
+    }
     thread::scope(|scope| -> Result<_> {
-        wait_for_checkpoint(&checkpoints, 1, &done)?;
         let prepared = scope.spawn(|| assert_no_partial_visibility(network, bundle, "prepared"));
         wait_for_checkpoint(&checkpoints, 2, &done)?;
         let balance = scope.spawn(|| sponsor_nexus_fee_balance(sponsor));
@@ -550,7 +702,9 @@ fn wait_for_auditor_read<T>(
                     | Admission::AccountBusy { retry_after }
                     | Admission::AdmissionPending { retry_after },
                 ) => ("admission refusal", retry_after.unwrap_or_default()),
-                Some(_) => ("admission refusal", Duration::ZERO),
+                Some(Admission::SponsorQuotaExceeded | Admission::UploadNotAdmissible) => {
+                    return Err(error);
+                }
                 None => ("no verified quorum", Duration::ZERO),
             },
         };
@@ -561,6 +715,20 @@ fn wait_for_auditor_read<T>(
         }
         delay = (delay * 2 + offset).min(Duration::from_millis(320));
     }
+}
+
+// Called only after signature verification at each member's own height. A
+// concurrent benchmark permits progress by other carriers during the fan-out.
+// In serial reuse even a unanimous view at a different cut is insufficient.
+fn promotion_height_for_comparison(selected: Option<u64>, quorum: u64, member: u64) -> Result<u64> {
+    if let Some(height) = selected {
+        ensure!(
+            quorum == height && member == height,
+            "committee promotion differs from the selected cut"
+        );
+        return Ok(member);
+    }
+    Ok(quorum)
 }
 
 // The pinned authority already validates roster uniqueness. Check endpoint
@@ -599,6 +767,18 @@ fn one_call_auditor_requires_every_promoted_member_before_approval() {
     assert!(require_promoted_members(&roster, &7, &reordered).is_err());
 }
 
+#[test]
+fn one_call_auditor_checks_quorum_and_member_against_the_selected_cut() {
+    assert_eq!(promotion_height_for_comparison(Some(7), 7, 7).unwrap(), 7);
+    for (quorum, member) in [(7, 8), (8, 7), (6, 6), (8, 8)] {
+        assert!(promotion_height_for_comparison(Some(7), quorum, member).is_err());
+        assert_eq!(
+            promotion_height_for_comparison(None, quorum, member).unwrap(),
+            quorum
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn observe_leg(
     network: &Network,
@@ -608,6 +788,7 @@ fn observe_leg(
     leg: &GovernedLeg,
     committee: &CommitteeEndpoints,
     cert: &PrivateSettlementSidecarAvailabilityV1,
+    same_promotion_height: bool,
     deadline: Instant,
     done: impl Fn() -> bool + Sync,
 ) -> Result<LegAudit> {
@@ -637,7 +818,8 @@ fn observe_leg(
         },
         Instant::now,
         thread::sleep,
-    )?;
+    )
+    .wrap_err_with(|| format!("auditor quorum read failed for leg {index}"))?;
     ensure!(
         fetched.lifecycle == PrivateSettlementLifecycleDtoV1::Collecting
             && fetched.manifest.proof_intent() == original.proof_intent()
@@ -650,8 +832,7 @@ fn observe_leg(
     // subsequent all-member proof check must then reject its Collecting view.
     // Retain the SDK quorum and require each authenticated member to be
     // ready for the single approval. Each slow member polls independently.
-    let mut expected = fetched.view_digest_material();
-    expected.authoritative_height = 0;
+    let expected = fetched.view_digest_material();
     let members = benchmark_fanout(committee.endpoints.len(), |member| {
         let view = wait_for_auditor_read(
             deadline,
@@ -667,11 +848,14 @@ fn observe_leg(
             },
             Instant::now,
             thread::sleep,
-        )?;
+        )
+        .wrap_err_with(|| format!("auditor member read failed for leg {index}, roster {member}"))?;
         let mut observed = view.view_digest_material();
-        // Each signature was checked against that member's own height. All
-        // other fields including lifecycle must match the Collecting quorum.
-        observed.authoritative_height = 0;
+        observed.authoritative_height = promotion_height_for_comparison(
+            same_promotion_height.then_some(original.authority_context_height),
+            expected.authoritative_height,
+            observed.authoritative_height,
+        )?;
         Ok((view.responder_attestation.body.responder, observed))
     })?;
     require_promoted_members(&committee.authority.validators, &expected, &members)?;
@@ -883,6 +1067,34 @@ fn one_call_auditor_does_not_poll_after_the_wallet_stops() {
 }
 
 #[test]
+fn one_call_auditor_never_polls_a_permanent_refusal() {
+    use iroha::client::PrivateSettlementAdmissionError as Admission;
+    for refusal in [
+        Admission::SponsorQuotaExceeded,
+        Admission::UploadNotAdmissible,
+    ] {
+        let mut reads = 0;
+        let start = Instant::now();
+        let result = wait_for_auditor_read::<()>(
+            start + FINALITY_TIMEOUT,
+            0,
+            || false,
+            || {
+                reads += 1;
+                Err(eyre::Report::new(refusal))
+            },
+            || start,
+            |_| panic!("permanent refusal was retried"),
+        );
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<Admission>(),
+            Some(&refusal)
+        );
+        assert_eq!(reads, 1);
+    }
+}
+
+#[test]
 fn one_call_auditor_respects_the_server_wait_without_extending_the_window() {
     let clock = std::cell::Cell::new(Instant::now());
     let deadline = clock.get() + Duration::from_millis(500);
@@ -945,11 +1157,53 @@ fn one_call_measured_options_pace_only_the_audit_wait_at_the_auditor_cadence() {
 #[test]
 fn one_call_checkpoints_require_the_original_order_and_completion() {
     let (send, receive) = mpsc::channel();
-    send.send(1).unwrap();
+    send.send(Checkpoint {
+        index: 1,
+        paired: None,
+    })
+    .unwrap();
     wait_for_checkpoint(&receive, 1, &|| false).unwrap();
-    send.send(3).unwrap();
+    send.send(Checkpoint {
+        index: 3,
+        paired: None,
+    })
+    .unwrap();
     assert!(wait_for_checkpoint(&receive, 2, &|| false).is_err());
     assert!(wait_for_checkpoint(&receive, 2, &|| true).is_err());
     drop(send);
     assert!(wait_for_checkpoint(&receive, 3, &|| false).is_err());
+}
+
+#[test]
+fn one_call_overlap_requires_an_applied_signed_registration() -> Result<()> {
+    use iroha::workflow::{
+        AttemptEvidenceKindV1, AttemptEvidenceV1, TransactionAttemptV1, TransactionIdentityV1,
+    };
+    let mut attempt = TransactionAttemptV1 {
+        ordinal: 1,
+        identity: Some(TransactionIdentityV1 {
+            signed_transaction_hash: [17; 32],
+            entrypoint_hash: [19; 32],
+        }),
+        dispatch_ordinal: 1,
+        possible_admissions: 1,
+        evidence: Some(AttemptEvidenceV1 {
+            kind: AttemptEvidenceKindV1::Applied,
+            block_height: Some(10),
+            detail: String::new(),
+        }),
+    };
+    assert_eq!(applied_registration(&attempt)?, (10, [17; 32]));
+    let evidence = attempt.evidence.as_mut().unwrap();
+    evidence.kind = AttemptEvidenceKindV1::LedgerRejected;
+    assert!(applied_registration(&attempt).is_err());
+    attempt.evidence.as_mut().unwrap().kind = AttemptEvidenceKindV1::Applied;
+    for height in [None, Some(0)] {
+        attempt.evidence.as_mut().unwrap().block_height = height;
+        assert!(applied_registration(&attempt).is_err());
+    }
+    attempt.evidence.as_mut().unwrap().block_height = Some(10);
+    attempt.identity = None;
+    assert!(applied_registration(&attempt).is_err());
+    Ok(())
 }

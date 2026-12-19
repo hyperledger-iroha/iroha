@@ -1066,9 +1066,9 @@ fn committee_ttl_and_amount_rules_hold_at_and_beyond_their_bounds() {
         E::OutboundTtlOutOfRange,
     );
     assert_boundary(
-        "outbound_ttl_ms ceiling",
-        |p| p.outbound_ttl_ms = 90 * DAY_MS,
-        |p| p.outbound_ttl_ms = 90 * DAY_MS + 1,
+        "outbound_ttl_ms ceiling at the default validity and heartbeat",
+        |p| p.outbound_ttl_ms = 12 * DAY_MS,
+        |p| p.outbound_ttl_ms = 12 * DAY_MS + 1,
         E::OutboundTtlOutOfRange,
     );
     assert_boundary(
@@ -1239,15 +1239,16 @@ fn joint_committee_validity_rule_holds_at_and_beyond_its_bound() {
         },
         E::CommitteeValidityTooShort,
     );
-    // The smallest admissible configuration: 1 h heartbeat, 5 min endorse window, 10 min renew
-    // lead and a 20 min hold.
-    let smallest = 20 * MINUTE_MS + 2 * HOUR_MS + DAY_MS;
+    // At the 1 h heartbeat and minimum hold the one-day TTL plus the pin margin
+    // determines the smallest validity.
+    let smallest = 2 * DAY_MS + HOUR_MS;
     let small = |validity: u64| {
         move |p: &mut SccpParametersV1| {
             p.committee_heartbeat_ms = HOUR_MS;
             p.fast_pause_endorse_window_ms = 5 * MINUTE_MS;
             p.fast_pause_renew_lead_ms = 10 * MINUTE_MS;
             p.fast_pause_hold_ms = 20 * MINUTE_MS;
+            p.outbound_ttl_ms = DAY_MS;
             p.committee_validity_ms = validity;
         }
     };
@@ -1255,7 +1256,7 @@ fn joint_committee_validity_rule_holds_at_and_beyond_its_bound() {
         "validity floor at the smallest heartbeat and hold",
         small(smallest),
         small(smallest - 1),
-        E::CommitteeValidityTooShort,
+        E::OutboundTtlOutOfRange,
     );
     // The largest heartbeat under the 30 d ceiling at the default hold.
     let largest_heartbeat = (30 * DAY_MS - 10 * DAY_MS - DAY_MS) / 2;

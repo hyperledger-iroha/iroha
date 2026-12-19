@@ -2776,6 +2776,13 @@ fn only_network_xor_quantities_are_paid() {
             assert!(table[0].payable().is_none(), "{text}");
         }
     }
+    // An invalid amount is reviewed before an unknown remark version.
+    let mut unknown = burn(HASH_HEX, after(1), 9, literal);
+    unknown.amount = "0.0000000001".parse().expect("a decimal");
+    assert!(matches!(
+        burn_resolution(&unknown, 1, CHECKPOINT, &rekey),
+        Err(TableReview::AmountNotXorQuantity(10))
+    ));
     // A negative amount is no burn of SORA 2's history.
     let mut negative = burn(HASH_HEX, after(1), 1, literal);
     negative.amount = Numeric::from(-5_i64);

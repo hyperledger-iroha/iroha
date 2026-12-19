@@ -469,3 +469,143 @@ fn sidecar_store_opens_above_reduced_bounds_serves_custody_and_admits_nothing_ne
         "nothing new is admitted until the store is back within its bounds"
     );
 }
+
+/// All policy slots must approve, including distinct multisig identities
+/// with large member keys and individual ML-DSA-87 approval signatures.
+fn maximum_roster_fixture(member_count: u8) -> SidecarFixtureV1 {
+    use iroha_data_model::{
+        account::{MultisigMember, MultisigPolicy},
+        nexus::{PRIVATE_SETTLEMENT_MAX_AUDITORS_V1, PrivateSettlementCapsulePaddingV1},
+    };
+    let keys: Vec<_> = (1..=member_count)
+        .map(|i| KeyPair::from_seed(vec![i; 32], Algorithm::MlDsa87))
+        .collect();
+    let auditors = (1..PRIVATE_SETTLEMENT_MAX_AUDITORS_V1)
+        .map(|i| {
+            let index = u8::try_from(i).unwrap();
+            let members = keys
+                .iter()
+                .map(|key| MultisigMember::new(key.public_key().clone(), u16::from(index)).unwrap())
+                .collect();
+            let policy = MultisigPolicy::new(1, members).unwrap();
+            let mut rng = iroha_crypto::rng_from_seed_slice(&[0x95, index]);
+            ApsAuditorCredentialV1 {
+                auditor: AccountId::new_multisig(policy),
+                signing: KeyPair::from_seed(vec![0x80 + index; 32], Algorithm::MlDsa87),
+                hybrid: HybridKeyPair::generate(&mut rng).unwrap(),
+            }
+        })
+        .collect();
+    restricted_fixture_from(aps_sidecar_material_fixture_with_auditors_v1(
+        0,
+        ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+        PrivateSettlementCapsulePaddingV1::KiB16,
+        auditors,
+    ))
+}
+
+#[test]
+fn oversized_approval_roster_is_refused_before_reservation_or_publication() {
+    use PrivateSettlementSidecarStoreErrorV1::CapacityExceeded;
+    let fixture = maximum_roster_fixture(16);
+    let material = provisional_material_fixture(&fixture);
+    // Each approval carries a fixed-width account commitment. Even a full
+    // roster of large multisig identities fits, but the store must reserve
+    // the entire growth allowance before promising custody.
+    let reserve = PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1;
+    assert!(lifecycle_growth_bound_v1(&material).unwrap() <= reserve);
+    let short = PrivateSettlementSidecarStoreConfigV1::new(
+        1,
+        provisional_record_len(&material, 11) + reserve - 1,
+    )
+    .unwrap();
+
+    // Exercise the independent growth check before upload verification.
+    // Eight copies exceed the reserve in ML-DSA-87 signatures alone.
+    let mut oversized = material.clone();
+    for _ in 0..3 {
+        oversized.audit_policy.body.auditors.extend_from_within(..);
+    }
+    assert!(oversized.audit_policy.validate().is_err());
+    assert!(
+        provisional_record_len(&oversized, 11)
+            <= PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
+    );
+    assert!(lifecycle_growth_bound_v1(&oversized).unwrap() > reserve);
+    let temp = tempfile::tempdir().unwrap();
+    for (name, material, config) in [
+        ("short", material, short),
+        ("oversized", oversized, Default::default()),
+    ] {
+        let store =
+            PrivateSettlementFileSidecarStoreV1::open(temp.path().join(name), config).unwrap();
+        let (result, events) = fault_tests::cut(1, || {
+            store.store_provisional_unverified_for_tests(material, 11)
+        });
+        assert_eq!(result, Err(CapacityExceeded), "{name}");
+        assert!(events.is_empty());
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.next_pending_ticket, 0);
+        assert!(state.pending.is_empty() && state.provisional_index.is_empty());
+        assert_eq!(state.accounting, SidecarAccountingV1::default());
+        assert!(!state.poisoned);
+    }
+}
+
+#[test]
+fn maximum_auditor_count_and_phase_certificates_fit_the_admitted_growth() {
+    let fixture = maximum_roster_fixture(2);
+    let material = provisional_material_fixture(&fixture);
+    let initial = provisional_record_len(&material, 11);
+    let growth = lifecycle_growth_bound_v1(&material).unwrap();
+    assert!(growth <= PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("journal");
+    let total = initial + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1;
+    let config = PrivateSettlementSidecarStoreConfigV1::new(1, total).unwrap();
+    let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).unwrap();
+    let digest = fixture.sidecar.payload_digest();
+    store
+        .store_provisional_unverified_for_tests(material, 11)
+        .unwrap();
+    store.promote(fixture.sidecar.clone()).unwrap();
+    let first = audit_approval(&store, &fixture, digest, 12);
+    let mut approvals = vec![first.clone()];
+    for credential in &fixture.additional_auditors {
+        let mut body = first.body.clone();
+        body.auditor_id = credential.auditor.clone();
+        approvals.push(
+            PrivateSettlementAuditApprovalV1::sign(body, credential.signing.private_key()).unwrap(),
+        );
+    }
+    approvals.sort_by(|left, right| left.body.auditor_id.cmp(&right.body.auditor_id));
+    store.record_audited(digest, approvals.clone(), 12).unwrap();
+    let availability = store.durable_availability_evidence(digest).unwrap();
+    let verified = validated_private_settlement_leg_for_sidecar_test_v1(
+        &fixture.sidecar.manifest,
+        &fixture.sidecar.payload,
+        &approvals,
+        availability.evidence_digest(),
+        12,
+    );
+    store.stage_verified(digest, verified, 12).unwrap();
+    let receipt = global_receipt_fixture(&fixture);
+    let leg = &receipt.legs[0];
+    store
+        .record_prepare_certificate(digest, leg.prepare.clone(), 13)
+        .unwrap();
+    store
+        .record_commit_certificate(
+            digest,
+            leg.commit.clone(),
+            leg.commit.body.prepared_bundle_digest,
+            14,
+        )
+        .unwrap();
+    drop(store);
+    let reopened = PrivateSettlementFileSidecarStoreV1::open(&root, config).unwrap();
+    let used = reopened.state.lock().unwrap().canonical_bytes;
+    assert!(used > initial);
+    assert!(used <= initial + growth);
+    assert!(used <= total);
+}

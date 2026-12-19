@@ -389,6 +389,11 @@ pub enum EthereumEventV1 {
         /// Log index within the receipt.
         log_index: u32,
     },
+    /// An SCCP deployment rotation with its immediately preceding checkpoint.
+    Rotation {
+        /// Index of the rotation log within the receipt.
+        log_index: u32,
+    },
     /// A run of void logs within the receipt.
     Void {
         /// First log index within the receipt.
@@ -405,6 +410,9 @@ impl EthereumEventV1 {
         match self {
             Self::TransferToTaira { log_index } => {
                 EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index })
+            }
+            Self::Rotation { log_index } => {
+                EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index })
             }
             Self::Void {
                 first_log_index,
@@ -1153,6 +1161,10 @@ mod tests {
 
     #[test]
     fn events_map_to_verifier_selectors() {
+        assert_eq!(
+            EthereumEventV1::Rotation { log_index: 5 }.selector(),
+            EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index: 5 })
+        );
         assert_eq!(
             EthereumEventV1::TransferToTaira { log_index: 3 }.selector(),
             EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index: 3 })

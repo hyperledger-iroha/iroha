@@ -734,7 +734,8 @@ class Destination:
                 "SccpLatched", reason=reason, generation=x.generation, height=x.height, a="0x" + a.hex(), b="0x" + b.hex()
             )
             raise _Stop("latch")
-        changed = self._record_checkpoint(x, cid)
+        recorded = self._record_checkpoint(x, cid)
+        changed = recorded
         if x.height > st.high:
             st.high = x.height
             changed = True
@@ -749,6 +750,10 @@ class Destination:
             st.start = x.height + 1
             st.high = x.height
             st.until_ms = rotation_until_ms(x.timestamp_ms, x.validity_ms, now_ms)
+            # Inline use can cache the same X without installing it. The rotation
+            # transaction still identifies the handoff even on the cached path.
+            if not recorded:
+                self._emit("SccpCheckpointed", height=x.height, header="0x" + cid.hex())
             self._emit(
                 "SccpCommitteeRotated",
                 generation=st.generation,

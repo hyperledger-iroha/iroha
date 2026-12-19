@@ -315,7 +315,8 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
     aps_sidecar_material_fixture_for_payment_v1(min_approvals, ordinal, accounts, padding, 0)
 }
 
-/// Build a second fixture payment on the same route, pool, policy and anchor.
+/// Build a payment on the same fixture route, pool and anchor. Each call generates
+/// auditor encryption keys, so callers cannot assume matching policy digests.
 /// A different payment seed selects fresh input notes, nullifiers, view keys and bundle terms.
 #[doc(hidden)]
 pub fn aps_sidecar_material_fixture_for_payment_v1(
@@ -325,15 +326,7 @@ pub fn aps_sidecar_material_fixture_for_payment_v1(
     padding: PrivateSettlementCapsulePaddingV1,
     payment_seed: u8,
 ) -> ApsSidecarMaterialFixtureV1 {
-    assert!(ordinal < 2);
-    let local = usize::from(ordinal);
-    let other = usize::from(ordinal == 0);
     assert!((1..=2).contains(&min_approvals));
-    let route = route(7 + u64::from(ordinal));
-    let signing = KeyPair::from_seed(vec![0x21; 32], Algorithm::Ed25519);
-    let auditor = AccountId::new(signing.public_key().clone());
-    let mut hybrid_rng = iroha_crypto::rng_from_seed_slice(b"sidecar auditor encryption key");
-    let hybrid = HybridKeyPair::generate(&mut hybrid_rng).expect("hybrid key");
     let mut additional_auditors = Vec::new();
     if min_approvals == 2 {
         let additional_signing = KeyPair::from_seed(vec![0x31; 32], Algorithm::Ed25519);
@@ -348,6 +341,43 @@ pub fn aps_sidecar_material_fixture_for_payment_v1(
             hybrid: additional_hybrid,
         });
     }
+    sidecar_material(
+        ordinal,
+        accounts,
+        padding,
+        additional_auditors,
+        payment_seed,
+    )
+}
+
+/// Seal a fixture for a unanimous policy containing the primary auditor and
+/// each supplied credential. The capsule and all dependent bindings are rebuilt.
+#[doc(hidden)]
+pub fn aps_sidecar_material_fixture_with_auditors_v1(
+    ordinal: u8,
+    accounts: ApsSettlementAccountsV1,
+    padding: PrivateSettlementCapsulePaddingV1,
+    additional_auditors: Vec<ApsAuditorCredentialV1>,
+) -> ApsSidecarMaterialFixtureV1 {
+    sidecar_material(ordinal, accounts, padding, additional_auditors, 0)
+}
+
+fn sidecar_material(
+    ordinal: u8,
+    accounts: ApsSettlementAccountsV1,
+    padding: PrivateSettlementCapsulePaddingV1,
+    additional_auditors: Vec<ApsAuditorCredentialV1>,
+    payment_seed: u8,
+) -> ApsSidecarMaterialFixtureV1 {
+    let min_approvals = u8::try_from(additional_auditors.len() + 1).expect("fixture auditor count");
+    assert!(ordinal < 2);
+    let local = usize::from(ordinal);
+    let other = usize::from(ordinal == 0);
+    let route = route(7 + u64::from(ordinal));
+    let signing = KeyPair::from_seed(vec![0x21; 32], Algorithm::Ed25519);
+    let auditor = AccountId::new(signing.public_key().clone());
+    let mut hybrid_rng = iroha_crypto::rng_from_seed_slice(b"sidecar auditor encryption key");
+    let hybrid = HybridKeyPair::generate(&mut hybrid_rng).expect("hybrid key");
     let mut governed_auditors = vec![PrivateSettlementAuditorV1 {
         auditor_id: auditor.clone(),
         signing_key: signing.public_key().clone(),

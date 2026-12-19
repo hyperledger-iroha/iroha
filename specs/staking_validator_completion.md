@@ -13,6 +13,16 @@ candidate; all outstanding gates must run against this source.
 The selected design replaces retired layouts and paths; backward-compatible
 decoders, aliases, shims and parallel implementations are prohibited.
 
+The staking candidate changes the pinned stake-share and validator-status
+layouts, historical reward cohorts and claim accounting. A running root needs
+a governed successor and an authenticated cutover. Reconstruct deposit heights,
+pending liability, historical commission, reserved months and beneficiary
+counters from authenticated history, including compacted claims. Existing
+delegations require recorded consent or settlement before the switch. Aggregate
+balances alone cannot establish those facts. If the history is unavailable,
+settle the affected obligations before switching. Verify current and predecessor
+restoration and escrow conservation before adoption.
+
 | Milestone | Completion gate | Current state |
 | --- | --- | --- |
 | Custody and lifecycle | All focused staking, reserve, snapshot and restoration controls pass | Focused Core staking custody, rollback, reward, penalty and lane-evidence controls pass on current source; the shared beacon custody API and typed restoration errors still await their own runtime checks, followed by unchanged-candidate network qualification |
@@ -184,12 +194,14 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   validation. The integrated pristine boundary producer freezes the exact E+2
   target for a complete E+1 preparation interval; its BLS-authenticated control and
   network gates remain open. Requested election exit and actual end of service are distinct fields;
-  retention extends pending-unbond slashing and release heights.
+  retention extends operator liability. Nominations leaving the pool keep the
+  duties frozen at scheduling. Historical lots exclude later deposits from an
+  earlier loss. Losses beyond operator principal are proportional at XOR precision.
 - CLI candidate registration, signed rebinding, bond/delegation, scheduled and
   finalized unbond and authenticated reward claiming. Runtime peer signing inputs
   use the existing owner-private file loader and remain outside the repository.
 - Automatic funded validator/nominator rewards use authenticated service and
-  historical eligible exposure, with zero commission. Chronological exposure
+  historical eligible exposure with the signed operator commission. Chronological exposure
   pages are bounded to 128 KiB, 256 recipients, 1,024 cohorts and
   4,096 stake entries. Each earning month admits at most 4,096 distinct validator
   beneficiary roots. Capture creates at most one new page per serviced validator
@@ -260,15 +272,31 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   funding or active allocation, bounded round-robin maintenance retires the month
   summary and heads. It examines at most 64 candidates per block even while an
   allocation advances, so an older delayed conversion does not pin unrelated
-  completed months. A native monetary checkpoint compacts original funded allocations,
-  entitlement and claim receipts into exact lifetime totals and outstanding
-  original-beneficiary balances; the active allocation and uncompacted block
-  remain hot. Retirement journals require the original authenticated evidence
-  before removing any receipt. Superseded beneficiary revisions enter the recovery
-  block's retirement journal; compaction verifies the original predecessor and
-  successor evidence before retiring them alongside that block's claims. The
-  current owner and aliases needed by delayed exposure remain live, while original
-  native archives retain the audit trail. These bounds limit resident bodies and work per block;
+  completed months. Restore requires an unfinished allocation's original
+  service summary and every validator head, even after the wallet frontier
+  seals the month. The cursor must agree with the credited service interval.
+  Page zero starts at service offset zero. Predecessor indices, offsets and
+  recording heights strictly decrease toward that first page.
+  A native monetary checkpoint compacts funded allocations, entitlements and
+  claims into exact lifetime totals and outstanding original-beneficiary
+  balances. The last compacted allocation remains live only while referenced
+  by the active cursor or a still-uncompacted entitlement. This covers restart
+  immediately after the last page removes the cursor. The next compaction
+  retires that page's receipt and the completed allocation together.
+  On restore, the checkpoint must precede the restored block and all pending
+  retirement entries must belong to that block. The same checks apply separately
+  to the undo state. Every retained exposure head and beneficiary authorization
+  must already exist at its own cut, including owners who have never claimed.
+  Retirement requires the original authenticated evidence.
+  Superseded beneficiary revisions enter the recovery block's retirement journal.
+  A claim may precede recovery in that block. Later claims must use the new
+  owner. Compaction verifies the original predecessor and successor evidence
+  before retiring them alongside that block's claims. The current owner and
+  every alias needed by delayed exposure remain live.
+  Restore checks the original alias, one additional alias per recovery
+  revision and the predecessor links of retained revisions, including for
+  beneficiaries with zero outstanding credit. Original native archives retain
+  the audit trail. These bounds limit resident bodies and work per block;
   cold chain custody and outstanding month or beneficiary roots have no fixed
   lifetime disk cap. Entitlements never expire.
   Exact source-asset reserves
@@ -285,7 +313,44 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   entitlements. Changing fee policy cannot change an existing entitlement's source.
 - Beacon startup authenticates the exact installed session and checks the local
   provider's non-signing capability for its actual seat. A present provider
-  handle alone does not establish usable custody.
+  handle alone does not establish usable custody. Before requesting a target
+  share, readiness checks the signed DKG attempt and nonzero generation against
+  the frozen seat context. Restore rejects service attributed to a pending or
+  cancelled attempt, including a record with an invented retirement height.
+- The selection digest streams the bare V1 preparation into its original hash
+  domain. Proposal clones share the original penalty array, evidence frames,
+  nested charges and funded controls until the last owner drops. Validation
+  checks the decoded evidence owner on lend and return. Canonical pair comparison
+  charges both exact Norito frames to the active pool during observation,
+  admission, prepared block decoding and restoration. Pending root and lane
+  observations retain the final canonical wire in its original pool. Root
+  verification reserves the exact demotion interval before history I/O and
+  moves the original header owners without copying their nested fields. Pair
+  ordering borrows the signed artifacts, including boxed fields, in either
+  order. Lane restoration reads the same retained bytes it later authenticates.
+  Snapshot restore rejects native proof arrays above the wire cap before
+  allocating the frame. Slash planning and application charge the exact
+  live share array to the execution pool, skipping rows already exhausted by
+  an earlier ordered penalty. The planner sums bonded and pending principal
+  separately in bounded arithmetic at the original liability height. The
+  debit retains the exact charge for the combined exposure through movement
+  binding. The evidence table funds current and undo nodes
+  from the original execution pool. Its values share the immutable proof and
+  copy only lifecycle fields. Refusal while pruning, admitting a report or
+  marking it applied survives child rollback. Snapshot recovery streams both
+  ordered maps, including absent preimages, before publishing either one.
+  Recovery rejects a native terminal record still present after the first
+  mandatory prune. The prune plan reserves backing only for keys due on
+  that cut. An evidence-free successor can release obsolete lane reads
+  after publication without waiting for the cache or cancelling a current read.
+  Penalty and proposal capture first reclaim obsolete reads so that their
+  own allocations can make progress when the preparation pool is full.
+  Staking and asset storage, semantic proof decoding,
+  nested history, share contents and remaining slash arithmetic still need
+  original-pool coverage.
+- Authority fee admission and debit apply the same reserve floor to each exact
+  asset and scope. Bonded and pending stake, unpaid rewards and retained fee
+  proceeds cannot supply available capacity for Nexus fees or pipeline gas.
 - The disposable scenarios in
   `integration_tests/tests/sumeragi_npos_committee_transition.rs` define pools of
   five, eight and eleven candidates, missing incumbent keys, missing target
@@ -296,7 +361,48 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   fraction. In the complete rotation a departing seven-seat voter schedules its
   full bond for release and its operator then double-signs (below); the
   remainder is withdrawn after replacement and retained liability expiry, with
-  separately settled native fees. The connected Parliament
+  separately settled native fees. The same owner separately nominates one XOR
+  to a returning validator under matching signed capacity and commission terms.
+  The nomination must survive the owner's own slash and restart intact. An
+  expired plan must fail before the fresh plan pays the same retained request.
+  A newly signed replay of the consumed nomination cannot pay it again. The
+  final post-restart history must contain exactly one offence and one penalty.
+  Before pruning, the restarted ingress must return the identical applied
+  record to its own operator. After withdrawal, all eight processes must report
+  the same slash sink, escrow, reserves and supply at the certified restart tip
+  before any further transaction. Each later liability-period boundary must
+  also have a paid first successor in the final authenticated prefix.
+  Each finalized monetary interval checks the signed fee limit, actual burn,
+  balances, reserves and supply.
+  The history reader joins each disposition to its preceding selection. It checks
+  the ordered target and beacon on activation and unchanged authority on
+  cancellation. Across peers the certified result ID and block hash must agree.
+  The selecting certificate must match the reporting peer's verified history
+  byte for byte, since exact quorums can have different signers. The first
+  paid successor remains a separate check. The SCCP key-change case checks
+  the same selection attachment and verifies actual XOR receipts at both
+  the preparation and activation successors. SCCP and AMX check the activated
+  roster and beacon against the frozen target and actual DKG transcript.
+  SCCP checks both generation records against the certified handoff, each
+  ordered seat's staking registration and the liability clock replayed from
+  genesis. AMX binds the pending dispatch to both ledger identity hashes
+  and checks the route's signed fee asset and maximum before funding.
+  A missing dispatch may become ready. An invalid journal ends the read.
+  AMX checks the ordered handoffs on both banks and the rejected replay
+  through final proof verification within the original deadlines. Final
+  idle observations include all eight Global processes and both banks.
+  AMX debit-approval and fee-audit reads present the relay's and auditor's
+  respective signing keys alongside the canonical account signatures. The
+  listener credential remains separate. Authentication failures are terminal.
+  After restart and readiness renewal, the selecting and latest attachments
+  must match the reporting peer's certified history at both observed heights.
+  Committee, stake, reward and witness observations must finish within their
+  original deadlines, including the final poll returning a typed refusal.
+  Waiting for the withdrawal time uses one deadline across ledger reads and
+  the paid work needed to advance ledger time. Following
+  retention and restart the missing operator renews readiness against the exact
+  certified cancellation hash. Replay must fail without altering either draw.
+  The connected Parliament
   helper requests and consumes a genuine sortition pulse during E+1 while current
   and pending credentials coexist; it separately verifies the fresh epoch-boundary
   scheduling pulse and rejects early activation. These scenarios require compilation
@@ -400,7 +506,7 @@ node's own certificates (certificates are per node, `specs/sumeragi.md` §12.7):
 | Prepared beacon transition | The signed encrypted all-edge DKG model and reducer bind the frozen exact roster and fail closed before finalization if an edge or acceptance is absent. The deterministic Core fixture still constructs secrets centrally; daemon per-seat custody, authenticated exchange, genesis orchestration, current/pending session restart and atomic activation need qualification. Parliament creates no pulse demand: its sortition waits governance-locally for the consensus-native epoch-end pulse ([ballot design](parliament_private_ballot_design.md) section 9). Do not bypass finalized pulse or certificate checks. | Beacon, Parliament, Sumeragi and daemon |
 | Staking under the enacted validation-fee policy | `RetailMonthlyAllowance` is the canonical policy: calendar maintenance, included retail payments and overage, with an institutional per-payment fee and separate immutable reward custody. Native assessment checks qualifying payments of the enacted fee asset. TODO: complete and qualify staking integration, distinct fee-asset accounting, bounded claims, multisig/proved overlays and signed payer bounds through original execution. Staking principal cannot satisfy a fee obligation. | Core/native execution and fees |
 | Production liveness | Complete the original Validate-to-Apply owner, admitted resources, durable publication and autonomous lane runner together. TODO: qualify silent authors, saturation, final-transaction progress and retirement/restart cuts, with named deterministic regressions and mutation controls. | Core/Sumeragi, Queue, Kura and formal owners |
-| Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake cohorts, with zero commission. TODO: qualify monthly funding, multiple nominator claims and restart together on an authentically aged real network; the reward gate below rules out a fresh disposable network. | Core finalized service, fee conversion and staking custody |
+| Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake and commission cohorts. TODO: qualify monthly funding, multiple nominator claims and restart together on an authentically aged real network; the reward gate below rules out a fresh disposable network. | Core finalized service, fee conversion and staking custody |
 | Network qualification | Admission, prepared 4→7→4 rotation, Parliament sortition consuming the boundary pulse after rotation, all-seat restart, replay rejection, the real-peer double-sign slash and withdrawal of the slashed remainder, with no claimable reward, pass on one frozen working-tree candidate, together with the missing-target-signer, withheld-incumbent and five- and eleven-candidate retention scenarios. TODO: all of them on the committed release candidate, the maintained fault/DA/formal gates and complete workspace checks. Funded rewards are the separate aged-network gate. | Integration, release and subsystem owners |
 
 The current fee owners are `iroha_data_model::validation_fee`,
@@ -453,18 +559,32 @@ accrual, claims, replay and recovery are covered by the deterministic Core
 suites (`validation_fee/runtime_rewards_tests.rs`,
 `runtime_reward_history_tests.rs`, `runtime_reward_crash_tests.rs`,
 `validation_fee_rewards/automatic_tests.rs`, `signed_claim_tests.rs`,
-`exposure_lifecycle_tests.rs`), which seed the registry and a historical clock
-and are component evidence only. TODO: qualify a positive funded conversion and
+`exposure_lifecycle_tests.rs`). The production pool fixture also exercises two
+validators and two nominators through certified recovery and signed claims.
+The component fixture signs genesis registration with eligible self-bonds and
+uses two owner-signed nominations. It checks the original lots, stake escrow
+and issued XOR and SBD against all holdings through conversion, claims and
+crash recovery. The registry and earning-month inputs are component fixtures.
+TODO: qualify a positive funded conversion and
 signed validator and nominator claims on an authentically aged network; this is
 the one staking gate a disposable run cannot close.
 
 The canonical reward plan requires one positive `fee_claim` with exact lifecycle,
-beneficiary revision, global XOR source and destination, amount and next claim
-sequence. Network scope and expiry are authenticated. Absent or null claims and
-stale signed state reject before payment. One bounded claim consumes only its
-funded entitlement; additive custody preserves all remaining fee and stake
-obligations. Current execution, restoration, client and fixture qualification
-must establish this behavior together.
+beneficiary identity and revision, global XOR source and destination, amount
+and the original beneficiary's next claim sequence. Network scope and expiry
+are authenticated. Absent or null claims and stale signed state reject before
+payment. Global receipt order is assigned at execution. Restore reconciles
+each beneficiary's sequence against compacted and outstanding receipts.
+One bounded claim consumes only its funded entitlement. Additive custody
+preserves all remaining fee and stake obligations.
+
+After parent service capture, each block can remove one elapsed month without
+service from the head of the conversion queue. Its SBD and later credits remain
+reserved under the same Honiara month. Restore requires canonical month starts,
+disjoint pending and unserved rows, no service in unserved months and exact
+agreement of their combined SBD total with `pending_sbd_total`. Current
+execution, restoration, client and fixture qualification must establish this
+behavior together.
 
 The beacon producer also retains an explicit allocation TODO: its lower
 transcript/reducer must use original-pool admission for nested allocations before
@@ -501,6 +621,19 @@ candidates uniformly using network, selection epoch, target epoch, authenticated
 seed and canonical peer identity, then freezes the largest allowed exact `3f+1`
 committee. Stake gates eligibility and does not multiply votes. Target BLS
 credentials and beacon shares are prepared during E+1.
+
+If credentials were available, a target missing its proof at certified cancellation
+must renew with the same peer and the certified cutoff hash. If no credentials
+were produced, skip nonincumbent targets for one draw without attributing blame.
+Current voting authority and every required readiness proof remain unchanged.
+
+Fresh global registrations require the greater of the registration and self-bond
+floors. Review a proposed floor against independently estimated operator control
+with `python3 scripts/validator_staking_concentration.py --committee-size 4 --eligible-identities 8 --operator-identities 2 --registration-floor 1 --self-bond-floor 1.000000001`.
+In this example two identities cost at least 2.000000002 XOR in fresh principal
+and exceed one seat with probability 3/14 on one uniform draw. The pool includes
+those two identities after eligibility and deferral. Peer keys alone cannot
+establish independence. This calculation does not change governed network policy.
 
 The unimplemented concentration, seat-band and entity-correlation settings have
 been removed from canonical parameters, profiles and genesis templates. Their

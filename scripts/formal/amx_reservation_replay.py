@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay native AMX inventory admission and ordered reservation preflight against Lean."""
+"""Replay native AMX admission, reservation preflight and unsigned Prepare deferral against Lean."""
 from pathlib import Path
 import re
 import subprocess
@@ -34,10 +34,14 @@ type Result<T> = std::result::Result<T,CustodyError>;
 enum CustodyError { Capacity }
 mod relay {
 use super::{Digest32,Hash,Result,CustodyError};
+type TransactionIdentityV1 = u64;
+#[allow(dead_code)]
+""" + declaration("pub(super) enum Progress {") + r"""
 #[derive(Clone,Debug,PartialEq,Eq)]
 """ + declaration("pub(super) enum PendingKind {") + "\n#[derive(Clone,Debug,PartialEq,Eq)]\n"
             + declaration("pub(super) struct PendingKey {") + "\nimpl PendingKey {\n"
-            + declaration("fn handoff_group(") + "}\n#[derive(Default)]\n" + declaration("struct Inventory {")
+            + declaration("fn handoff_group(") + "\n" + declaration("pub(super) fn can_defer_unsigned_prepare(")
+            + "}\n#[derive(Default)]\n" + declaration("struct Inventory {")
             + "\nimpl Inventory {\n" + declaration("fn admit(&mut self, key:") + r"""
 }
 fn key(i: usize) -> PendingKey {
@@ -70,8 +74,25 @@ pub(super) fn replay(input: &str) -> String {
     for id in inv {
         if inventory.admit(&key(*id), cap).is_err() {return "snapshot".into()}
     }
-    let refused = if mode == 0 {inventory.admit(&raw[0],cap).is_err()}
-        else {Visitor {maximum_pending:cap}.refused(&mut inventory,&raw)};
+    let refused = match mode {
+        0 => inventory.admit(&raw[0],cap).is_err(),
+        1 => Visitor {maximum_pending:cap}.refused(&mut inventory,&raw),
+        2 => {
+            let observed = match w[4+count] {
+                0 => Progress::Reserved,
+                1 => Progress::SignedCarrier { identity: 1 },
+                2 => Progress::Carrier { identity: 1, target_height: 3 },
+                3 => Progress::Handoff { inspected_height: 2, captured_tip: 3 },
+                4 => Progress::LiveApproval,
+                _ => panic!("invalid progress"),
+            };
+            if raw[0].can_defer_unsigned_prepare(&observed) {
+                inventory.pending.retain(|k| k != &raw[0]);
+            }
+            inventory.admit(&raw[2], cap).is_err()
+        }
+        _ => panic!("invalid replay mode"),
+    };
     if refused {return "capacity".into()}
     let mut words = vec!["accepted".to_owned(),inventory.pending.len().to_string()];
     words.extend((0..19).filter(|&i| inventory.pending.contains(&key(i))).map(|i| i.to_string()));
@@ -96,6 +117,16 @@ def cases():
                 yield (0, cap, len(snapshot), *snapshot, i)
             for request in raw:
                 yield (1, cap, len(snapshot), *snapshot, *request)
+    # Matched pre-sign refusal under the original lease. Check both the next
+    # admission and all surviving keys, including partial and complete handoffs.
+    for cap in (1, 2):
+        for snapshot in [(0,), (0, 3, 4), (1, 3), (0, 1, 3, 4)]:
+            if sum(key < 3 for key in snapshot) > cap:
+                continue
+            for target in snapshot:
+                for progress in range(5):
+                    for candidate in range(3):
+                        yield (2, cap, len(snapshot), *snapshot, target, progress, candidate)
 
 
 def compare(expected, actual, inputs):
@@ -136,12 +167,14 @@ def main():
             "effect match": (replace_once(original, "first == second && ", ""), ()),
             "member order": (replace_once(original, "(&carrier.kind, &handoff.kind)",
                                           "(&handoff.kind, &carrier.kind)"), ()),
+            "defer handoff": (replace_once(original, "matches!(self.kind, PendingKind::Carrier) && ", ""), ()),
+            "defer signed": (replace_once(original, " && matches!(progress, Progress::Reserved)", ""), ()),
         }
         for name, (text, flags) in controls.items():
             actual = execute(text, (*flags, "-A", "unused_variables"))
             if len(actual) != len(lean) or actual == lean:
                 raise ValueError(f"invalid or undetected AMX admission control: {name}")
-    print(f"Rust and Lean agree on {len(corpus)} AMX inventory and batch cases; "
+    print(f"Rust and Lean agree on {len(corpus)} AMX inventory, batch and deferral cases; "
           f"all {len(controls)} admission mutations were detected.")
 
 

@@ -15,6 +15,13 @@ manifest step backed by `signing_provider=authenticated_external_signer`, a
 governed Ed25519 public key and a pinned native verifier. Promotion additionally
 requires the signer's authorized purpose and completed-operation evidence.
 
+Set `RETENTION_EPOCH` to the reviewed positive retention deadline in Unix seconds.
+Reuse that exact value when reproducing an artifact. Native registration requires
+it to be later than the finalized submission time plus 24 hours; allow additional
+time for submission and finality.
+
+CI supplies `RETENTION_EPOCH` as a reviewed job variable.
+
 ## GitHub Actions
 
 ```yaml
@@ -31,42 +38,51 @@ jobs:
       contents: read
     env:
       RUSTFLAGS: "-C target-cpu=native"
+      RETENTION_EPOCH: ${{ vars.SORAFS_RETENTION_EPOCH }}
     steps:
       - uses: actions/checkout@<reviewed-full-sha>
       - uses: actions-rs/toolchain@<reviewed-full-sha>
         with:
           profile: minimal
-          toolchain: stable
+          toolchain: 1.99.1
       - name: Build CLI
-        run: cargo install --path crates/sorafs_orchestrator --bin sorafs_cli --debug
+        run: cargo install --locked --path crates/sorafs_orchestrator --bin sorafs_cli --debug
       - name: Pack payload and manifest
         run: |
+          mkdir -p artifacts
           sorafs_cli car pack \
             --input=fixtures/site.tar.gz \
             --car-out=artifacts/site.car \
             --plan-out=artifacts/site.plan.json \
             --summary-out=artifacts/site.car.json
           sorafs_cli manifest build \
+            --pin-retention-epoch="${RETENTION_EPOCH:?set the reviewed Unix-seconds deadline}" \
             --summary=artifacts/site.car.json \
             --manifest-out=artifacts/site.manifest.to
       - name: Submit manifest
         env:
-          TORII_URL: https://gateway.example/v2
+          TORII_URL: https://gateway.example
           IROHA_NETWORK_ID: ${{ vars.IROHA_NETWORK_ID }}
+          IROHA_AUTHORITY: ${{ vars.IROHA_AUTHORITY }}
           IROHA_PRIVATE_KEY: ${{ secrets.IROHA_PRIVATE_KEY }}
         run: |
+          umask 077
+          IROHA_PRIVATE_KEY_FILE=$(mktemp)
+          trap 'rm -f "$IROHA_PRIVATE_KEY_FILE"' EXIT
+          printf '%s' "$IROHA_PRIVATE_KEY" > "$IROHA_PRIVATE_KEY_FILE"
+          unset IROHA_PRIVATE_KEY
           sorafs_cli manifest submit \
             --manifest=artifacts/site.manifest.to \
             --chunk-plan=artifacts/site.plan.json \
             --torii-url="$TORII_URL" \
             --network-id="$IROHA_NETWORK_ID" \
-            --authority=<i105-account-id> \
-            --private-key="$IROHA_PRIVATE_KEY" \
+            --authority="$IROHA_AUTHORITY" \
+            --private-key-file="$IROHA_PRIVATE_KEY_FILE" \
             --summary-out=artifacts/site.submit.json
       - name: Stream PoR proofs
         env:
           GATEWAY_URL: https://gateway.example/v1/sorafs/proof/stream
-          STREAM_TOKEN: ${{ secrets.SORAFS_STREAM_TOKEN }}
+          SORAFS_PROOF_BEARER_TOKEN: ${{ secrets.SORAFS_PROOF_BEARER_TOKEN }}
           PROVIDER_ID_HEX: ${{ vars.SORAFS_PROVIDER_ID_HEX }}
         run: |
           sorafs_cli proof stream \
@@ -74,7 +90,7 @@ jobs:
             --gateway-url="$GATEWAY_URL" \
             --provider-id-hex="$PROVIDER_ID_HEX" \
             --samples=64 \
-            --stream-token="$STREAM_TOKEN" \
+            --bearer-token-env=SORAFS_PROOF_BEARER_TOKEN \
             --summary-out=artifacts/site.proof_stream.json
       - uses: actions/upload-artifact@<reviewed-full-sha>
         with:
@@ -90,6 +106,9 @@ Key points:
 
 ## GitLab CI
 
+Configure `IROHA_PRIVATE_KEY_FILE` as a protected file variable. Supply the
+publishing account in `IROHA_AUTHORITY` and the network identity in `IROHA_NETWORK_ID`.
+
 ```yaml
 stages:
   - build
@@ -100,11 +119,12 @@ variables:
 
 sorafs:build:
   stage: build
-  image: rust:1.81
+  image: rust:1.99.1
   script:
-    - cargo install --path crates/sorafs_orchestrator --bin sorafs_cli --debug
+    - cargo install --locked --path crates/sorafs_orchestrator --bin sorafs_cli --debug
+    - mkdir -p artifacts
     - sorafs_cli car pack --input=fixtures/site.tar.gz --car-out=artifacts/site.car --plan-out=artifacts/site.plan.json --summary-out=artifacts/site.car.json
-    - sorafs_cli manifest build --summary=artifacts/site.car.json --manifest-out=artifacts/site.manifest.to
+    - sorafs_cli manifest build --pin-retention-epoch="${RETENTION_EPOCH:?set the reviewed Unix-seconds deadline}" --summary=artifacts/site.car.json --manifest-out=artifacts/site.manifest.to
   artifacts:
     paths:
       - artifacts/
@@ -112,9 +132,10 @@ sorafs:build:
 sorafs:publish:
   stage: publish
   needs: ["sorafs:build"]
-  image: rust:1.81
+  image: rust:1.99.1
   script:
-    - sorafs_cli manifest submit --manifest=artifacts/site.manifest.to --chunk-plan=artifacts/site.plan.json --torii-url="$TORII_URL" --network-id="$IROHA_NETWORK_ID" --authority=<i105-account-id> --private-key="$IROHA_PRIVATE_KEY" --summary-out=artifacts/site.submit.json
+    - cargo install --locked --path crates/sorafs_orchestrator --bin sorafs_cli --debug
+    - sorafs_cli manifest submit --manifest=artifacts/site.manifest.to --chunk-plan=artifacts/site.plan.json --torii-url="$TORII_URL" --network-id="$IROHA_NETWORK_ID" --authority="$IROHA_AUTHORITY" --private-key-file="$IROHA_PRIVATE_KEY_FILE" --summary-out=artifacts/site.submit.json
     - sorafs_cli proof verify --manifest=artifacts/site.manifest.to --car=artifacts/site.car --chunk-plan=artifacts/site.plan.json --summary-out=artifacts/site.verify.json
   artifacts:
     paths:

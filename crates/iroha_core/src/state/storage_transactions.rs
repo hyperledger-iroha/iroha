@@ -10,15 +10,15 @@ use norito::json::JsonDeserialize as JsonDeserializeTrait;
 use norito::json::JsonKeyCodec;
 use norito::json::{self, FastJsonWrite, JsonSerialize as JsonSerializeTrait};
 use parking_lot::{Mutex, RawMutex, RwLock, lock_api::MutexGuard};
-#[cfg(test)]
-use std::sync::Arc;
 use std::{
     alloc::Layout,
     borrow::Borrow,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     num::NonZeroUsize,
     sync::atomic::{AtomicU64, Ordering},
 };
+#[cfg(test)]
+use std::{collections::BTreeMap, sync::Arc};
 type Key = HashOf<TransactionEntrypoint>;
 type Value = NonZeroUsize;
 #[path = "storage_transactions/history.rs"]
@@ -46,7 +46,7 @@ pub enum MembershipRestoreError {
 /// their exact historical generation and tip.
 ///
 /// TODO: prepay the upstream ordinary carrier Vec and merge-carrier `BTreeSet`
-/// before their construction, and admit snapshot decoding/comparison scratch
+/// before their construction, and admit snapshot decoding scratch
 /// through its original snapshot owner before claiming complete admission.
 pub struct TransactionsStorage {
     /// Latest block. Stored separately because of reverts.
@@ -1983,23 +1983,7 @@ pub(in crate::state) mod authority;
 mod serialization {
     use super::*;
     fn write_transactions_view_json(view: &TransactionsView<'_>, out: &mut String) {
-        out.push('{');
-        json::write_json_string("latest_block", out);
-        out.push(':');
-        match view.latest_block.as_ref() {
-            Some(block) => JsonSerializeTrait::json_serialize(&**block, out),
-            None => out.push_str("null"),
-        }
-        out.push(',');
-        json::write_json_string("blocks", out);
-        out.push(':');
-        let mut map = BTreeMap::new();
-        #[allow(clippy::explicit_iter_loop)]
-        for (key, value) in view.blocks.iter() {
-            map.insert(*key, *value);
-        }
-        JsonSerializeTrait::json_serialize(&map, out);
-        out.push('}');
+        write_transactions_cut_json(view.latest_block.as_ref(), None, &view.blocks, false, out);
     }
     fn write_transactions_block_json(block: &TransactionsBlock<'_>, out: &mut String) {
         let predecessor = block.latest_block_ref.load();
@@ -2018,37 +2002,38 @@ mod serialization {
         revert: bool,
         out: &mut String,
     ) {
-        out.push('{');
-        json::write_json_string("latest_block", out);
-        out.push(':');
-        match current {
-            Some(current) => JsonSerializeTrait::json_serialize(&**current, out),
-            None => out.push_str("null"),
+        // Keep the same sorted stream for the ordinary and measured snapshot writers.
+        // Serializing the live reader must not materialize a second history map.
+        struct Cut<'a, 'reader> {
+            current: Option<&'a Tip>,
+            predecessor: Option<&'a BlockInfo>,
+            baseline: &'a HistoryReader<'reader>,
+            revert: bool,
         }
-        out.push(',');
-        json::write_json_string("blocks", out);
-        out.push(':');
-        let mut map = BTreeMap::new();
-        #[allow(clippy::explicit_iter_loop)]
-        for (key, value) in baseline.iter() {
-            map.insert(*key, *value);
-        }
-        if revert {
-            if let Some(current) = current {
-                map.retain(|_, height| *height < current.height);
+        impl FastJsonWrite for Cut<'_, '_> {
+            fn write_json(&self, out: &mut String) {
+                json::write_json_unbounded(self, out);
             }
-        } else if let Some(previous) = predecessor {
-            let repeated = current.is_some_and(|current| {
-                current.height == previous.height && current.transactions == previous.transactions
-            });
-            if !repeated {
-                for transaction in &previous.transactions {
-                    map.insert(*transaction, previous.height);
-                }
+            fn write_json_to(
+                &self,
+                out: &mut dyn json::JsonWriteSink,
+            ) -> Result<(), json::BoundedJsonError> {
+                write_transactions_cut_json_to(
+                    self.current,
+                    self.predecessor,
+                    self.baseline,
+                    self.revert,
+                    out,
+                )
             }
         }
-        JsonSerializeTrait::json_serialize(&map, out);
-        out.push('}');
+        Cut {
+            current,
+            predecessor,
+            baseline,
+            revert,
+        }
+        .write_json(out);
     }
     /// Stream the sorted union of the original history and promoted predecessor tip.
     /// No temporary history map is allocated while a checkpoint is being prepared.
@@ -2115,6 +2100,22 @@ mod serialization {
         out.push_str("}}")
     }
     impl JsonSerializeTrait for TransactionsStorage {
+        fn json_serialize_to(
+            &self,
+            out: &mut dyn json::JsonWriteSink,
+        ) -> Result<(), json::BoundedJsonError> {
+            // The committed history already contains every promoted predecessor.
+            // Pin its reader together with its exact hot tip for the whole comparison.
+            let view = self.view();
+            write_transactions_cut_json_to(
+                view.latest_block.as_ref(),
+                None,
+                &view.blocks,
+                false,
+                out,
+            )
+        }
+
         fn json_serialize(&self, out: &mut String) {
             write_transactions_view_json(&self.view(), out)
         }
@@ -2602,8 +2603,32 @@ mod tests {
         }
         fn check_view(view1: &TransactionsView, keys: &[Key]) {
             let json = norito::json::to_json(&view1).unwrap();
+            let latest_block = view1.latest_block.as_ref().map(|tip| BlockInfoInput {
+                transactions: tip.transactions.iter().copied().collect(),
+                height: tip.height,
+            });
+            let ordered: BTreeMap<_, _> = view1
+                .blocks
+                .iter()
+                .map(|(key, height)| (*key, *height))
+                .collect();
+            let reference = format!(
+                r#"{{"latest_block":{},"blocks":{}}}"#,
+                norito::json::to_json(&latest_block).unwrap(),
+                norito::json::to_json(&ordered).unwrap()
+            );
+            assert_eq!(json, reference);
             let storage2: TransactionsStorage = norito::json::from_str(&json).unwrap();
+            assert_eq!(
+                norito::json::to_json_bounded(&storage2, json.len()).unwrap(),
+                reference
+            );
+            assert!(norito::json::to_json_bounded(&storage2, json.len() - 1).is_err());
             let view2 = storage2.view();
+            assert_eq!(
+                view2.latest_block.as_ref().map(|tip| tip.height),
+                view1.latest_block.as_ref().map(|tip| tip.height)
+            );
             assert_views_equal(view1, &view2, keys);
         }
         fn check_views(views: &[TransactionsView], keys: &[Key]) {

@@ -313,6 +313,8 @@ def test_queue_signed_proposal_gas_admission_prefix_preserves_literal_spaces() -
 
 
 @pytest.mark.parametrize("original,replacement,message", (
+    ("Self::refused(Error::ProvedExecutionUnavailable, checked)", "Self::refused(Error::Full, checked)",
+     "signed proposal gas admission prefix changed"),
     ("Self::refused(Error::RuntimeRejected(rejection), checked)", "Self::refused(Error::Full, checked)",
      "signed proposal gas admission prefix changed"),
     ("Err(original) => return Err(Self::refused(original, checked)),", "Err(_original) => {},",
@@ -2038,7 +2040,8 @@ CONSTRUCTION_POLICY_PATH = "crates/iroha_core/src/state/canonical_runtime/static
      "            foreign_state,\n            &acquired.world,\n        ));"),
     (CONSTRUCTION_PATH, "            self,\n            &acquired.world,\n        ));",
      "            self,\n            &foreign.world,\n        ));"),
-    (CONSTRUCTION_PATH, "network_signatures_prechecked: false,", "network_signatures_prechecked: true,"),
+    (CONSTRUCTION_PATH, "network_signatures: Vec::new(),", "network_signatures: foreign_signatures,"),
+    (CONSTRUCTION_PATH, "genesis_runtime_foundation: None,", "genesis_runtime_foundation: Some(foreign_foundation),"),
     (CONSTRUCTION_PATH, "ivm_elections_cache: ivm_elections::SnapshotCache::new(),",
      "ivm_elections_cache: foreign_cache,"),
     (CONSTRUCTION_PATH, "ivm_zk_roots_cache: ivm_zk_roots::SnapshotCache::new(),",
@@ -2186,10 +2189,11 @@ def test_construction_guard_requires_each_exact_paired_cfg(
      'get_or_insert_with(|| da_hydration::DaRewindReleases::new(foreign))'),
     (CONSTRUCTION_HYDRATION_PATH, '.try_read()\n            .is_some_and(|ready|',
      '.read()\n            .is_some_and(|ready|'),
-    (CONSTRUCTION_HYDRATION_PATH, 'if block.header().da_commitments_hash()',
+    (CONSTRUCTION_HYDRATION_PATH, 'authenticate_native_da_body(block.as_ref(), height_u64, *expected_hash)?;', ''),
+    (CONSTRUCTION_HYDRATION_PATH, 'if header.da_commitments_hash()',
      'if foreign.header().da_commitments_hash()'),
-    (CONSTRUCTION_HYDRATION_PATH, '|| block.header().da_pin_intents_hash()',
-     '&& block.header().da_pin_intents_hash()'),
+    (CONSTRUCTION_HYDRATION_PATH, '|| header.da_pin_intents_hash()',
+     '&& header.da_pin_intents_hash()'),
     (CONSTRUCTION_HYDRATION_PATH, 'bundle.intents().to_vec()',
      'bundle.intents().iter().rev().cloned().collect()'),
     (CONSTRUCTION_HYDRATION_PATH, 'matches!(ready.as_ref(), Some(Ok(())))',
@@ -2201,6 +2205,10 @@ def test_construction_guard_requires_each_exact_paired_cfg(
     (CONSTRUCTION_PATH, '        let mut finish = Some(finish);', '        return finish(foreign_block);\n        let mut finish = Some(finish);'),
     (CONSTRUCTION_PATH, 'finish_state_block_construction(|| {', 'finish_state_block_construction(|| { drop(original.take());'),
     (CONSTRUCTION_PATH, '.expect("original State finish continuation")', '.expect("original  State finish continuation")'),
+    (CONSTRUCTION_PATH, 'prepared_transfer_digests: Default::default(),',
+     'prepared_transfer_digests: foreign_digests,'),
+    (STATE_PATH, 'prepared_transfer_digests: crate::fastpq::PreparedTransferDigests,',
+     "prepared_transfer_digests: &'state crate::fastpq::PreparedTransferDigests,"),
     (STATE_PATH, '            fields.block_hashes.release_writers();', '            drop(fields.block_hashes);'),
 ))
 def test_construction_guard_refuses_custody_substitution_or_early_release(
@@ -2971,8 +2979,10 @@ def test_state_binds_its_retained_publication_module(original: str, replacement:
      "let _ = reply.send(self.replay(&block, &qc));",
      "let _ = reply.send(self.commit(&block, &qc));"),
     ("crates/iroha_core/src/sumeragi/executor.rs",
-     "pending.matches(block, qc) && pending.telemetry_origin == origin",
-     "pending.matches(block, qc)"),
+     "&& pending.telemetry_origin == origin", ""),
+    ("crates/iroha_core/src/sumeragi/executor.rs",
+     "return if pending.matches(self.live.as_ref(), block, qc)",
+     "return if pending.matches(None, block, qc)"),
     ("crates/iroha_core/src/sumeragi/executor.rs",
      "|original| original != origin", "|original| false"),
     ("crates/iroha_core/src/sumeragi/executor.rs",
@@ -3111,6 +3121,7 @@ def test_replay_dispatch_preserves_typed_admission_and_channel_refusal(
      "boundary.persist(&foreign.kura).map_err(|error| {"),
     ("tip.height() == block_height && tip.iroha_hash() == block_header_hash",
      "tip.height() == block_height"),
+    ("if published_tip.is_some() {", "if native_execution_tip.get().is_some() {"),
     ("if published_tip.is_some() {", "if true {"),
     ("learned_history_boundary(&*world, now_ms)",
      "crate::runtime::checkpoint::history_boundary(&*world, now_ms)"),
@@ -5567,6 +5578,8 @@ def test_retired_parliament_release_exposure_refuses_resurrection(
     ("crates/iroha_torii/src/gov.rs", "    let transition_kind = body.transition.kind();",
      "    release_share_inline(); let transition_kind = body.transition.kind();"),
     (DAEMON_PATH, ".with_vpn_relay_trust(vpn_relay_trust);", ".with_renamed_release_provider(provider).with_vpn_relay_trust(vpn_relay_trust);"),
+    (DAEMON_PATH, "None => runtime_deps.with_ml_dsa_consensus(),",
+     "None => runtime_deps.with_renamed_release_provider(provider).with_ml_dsa_consensus(),"),
 ))
 def test_retired_release_cannot_hide_in_current_registered_owners(
     path: str, original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,
@@ -6085,9 +6098,12 @@ N14_NON_WORLD = "            if !*non_world_frozen {"
 N14_ACCUMULATOR = "            if !crate::runtime::keyed_state::selected(world.runtime_selection.get()) {"
 N14_RESUME_FN = "pub(crate) fn resume_barrier("
 N14_CENSUS_FN = "pub(super) fn barrier_census("
-N14_TABLE_BARRIER_FN = (
-    "    fn barrier(&self, world: &mut WorldBlock<'_>, cursor: &[u8]) -> MigrationBoundaryResult<()> {"
-)
+N14_TABLE_BARRIER_FN = guard.N14_TABLE_BARRIER_FN
+N14_CALLBACK = """migration.code.barrier(
+                world,
+                held.cursor(entry),
+                matches!(entry.status, MigrationStatusV1::Complete(_)),
+            )"""
 N14_WORLD_TRANSITIONS = "    fn apply_block_start_world_transitions<E: std::fmt::Debug>("
 N14_WORLD_CALL = "        Self::apply_block_start_world_transitions(&mut sb, now_h, current_slot)?;\n"
 N14_CLEANUP_REFUSAL = "a suspended original must recover every partial reacquisition before its notices"
@@ -6304,9 +6320,12 @@ N14_ENGINE_MUTATIONS = (
     pytest.param(N14_MIGRATION_PATH, N14_RESUME_FN,
                  "scratch::barrier_census(world, progress.completed_through)?",
                  "scratch::barrier_census(world, None)?", N14_PROGRESS_REFUSAL, id="census_restarts"),
-    pytest.param(N14_MIGRATION_PATH, N14_RESUME_FN, "migration.code.barrier(world, held.cursor(entry))?;",
-                 "let _ = migration.code.barrier(world, held.cursor(entry));",
+    pytest.param(N14_MIGRATION_PATH, N14_RESUME_FN, N14_CALLBACK + "?;",
+                 "let _ = " + N14_CALLBACK + ";",
                  N14_PROGRESS_REFUSAL, id="callback_refusal_swallowed"),
+    pytest.param(N14_MIGRATION_PATH, N14_RESUME_FN,
+                 "matches!(entry.status, MigrationStatusV1::Complete(_))", "false",
+                 N14_PROGRESS_REFUSAL, id="completed_copy_treated_as_partial"),
     pytest.param(N14_MIGRATION_PATH, None, "    completed_through: Option<DefinitionId>,\n}",
                  "    pub(crate) completed_through: Option<DefinitionId>,\n}",
                  N14_PROGRESS_REFUSAL, id="progress_supplied_by_caller"),
@@ -6319,6 +6338,12 @@ N14_ENGINE_MUTATIONS = (
                  N14_CHILD_REFUSAL, id="successful_mirror_discarded"),
     pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN, "                    storage: &mut child,\n",
                  "                    storage: successor,\n", N14_CHILD_REFUSAL, id="mirror_outside_child"),
+    pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN, "source.touched_entries().len()", "source.len()",
+                 N14_CHILD_REFUSAL, id="mirror_exceeds_journal_budget"),
+    pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN, "remaining != 0 || ", "",
+                 N14_CHILD_REFUSAL, id="mirror_skips_touched_rows"),
+    pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN, " || child.len() != source.len()", "",
+                 N14_CHILD_REFUSAL, id="mirror_ignores_successor_length"),
     pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN,
                  "mv::storage::AdmittedStorageError::Planning(original)",
                  "mv::storage::AdmittedStorageError::Allocation(original.into())",

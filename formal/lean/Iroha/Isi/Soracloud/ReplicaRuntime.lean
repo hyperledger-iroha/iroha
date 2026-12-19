@@ -168,7 +168,9 @@ isi "soracloud::SetSoracloudInrouReplicaRuntimeState" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn resolve_active_inrou_replica_assignment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn write_soracloud_inrou_replica_runtime_state(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn resolve_inrou_assignments_with_reservations(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_placement_record(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_placement_record_at(",
     "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_replica_assignment_has_active_capability(",
     "crates/iroha_core/src/soracloud_runtime.rs::fn active_inrou_reservation_usage_by_validator("]
   model := SetRuntime.exec

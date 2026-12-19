@@ -228,6 +228,8 @@ impl VerifiedPaymentReceipt {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::install_payment_output_for_testing;
 
 #[cfg(test)]
 /// Genuine QC-verified fixture for tests of consumers of the opaque receipt.

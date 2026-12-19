@@ -2,7 +2,7 @@ use Event::{CleanStaging, CreateChild, OpenLock, OpenRoot, Publish, Remove, Sync
 use PrivateSettlementSidecarLifecycleV1 as Phase;
 use PrivateSettlementSidecarStoreErrorV1 as Error;
 use SidecarInventorySlotV1::{Creating, Held, Vacant};
-use fault_tests::{Event, cut};
+use fault_tests::{Event, cut, cut_flush};
 
 /// Each run gets a fresh namespace. A prefix of length n cuts before call n+1.
 /// The last iteration admits all calls and reopens the acknowledged result.
@@ -346,6 +346,53 @@ fn interrupted_promotion_recovery_survives_a_second_cut_at_every_io() {
                     (stopped_before >= 5).then_some(Phase::Collecting)
                 );
             },
+        );
+    }
+}
+
+#[test]
+fn a_failed_final_flush_stops_the_store_until_it_is_reopened() {
+    let fixture = sidecar_fixture();
+    let digest = fixture.sidecar.payload_digest();
+    let expiry = fixture.sidecar.manifest.expiry_height + 1;
+    let tmp = tempfile::tempdir().unwrap();
+    for terminal in [false, true] {
+        let root = tmp.path().join(format!("terminal-{terminal}"));
+        let store = open_inventory_test_store(&root);
+        let run = |store: &PrivateSettlementFileSidecarStoreV1| {
+            if terminal {
+                store
+                    .reconcile_terminal_state(digest, None, None, expiry)
+                    .map(|_| ())
+            } else {
+                store.store(fixture.sidecar.clone()).map(|_| ())
+            }
+        };
+        if terminal {
+            stage_fixture(&store, &fixture, digest);
+        }
+        assert_eq!(
+            cut_flush(1, || run(&store)),
+            (Err(Error::Backend), 1),
+            "terminal {terminal}"
+        );
+        assert!(store.state.lock().unwrap().poisoned);
+        assert_eq!(run(&store), Err(Error::Backend));
+        drop(store);
+
+        let reopened = open_inventory_test_store(&root);
+        assert!(!reopened.state.lock().unwrap().poisoned);
+        assert_eq!(
+            reopened.read_record_v1(digest).unwrap().lifecycle,
+            if terminal {
+                Phase::Expired
+            } else {
+                Phase::Collecting
+            }
+        );
+        assert_eq!(
+            slot_zero(&reopened),
+            if terminal { Vacant } else { Held(digest) }
         );
     }
 }

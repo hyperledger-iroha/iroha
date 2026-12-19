@@ -767,6 +767,103 @@ fn configuration_json_reports_selected_http_transport_policy() {
     }
 }
 #[test]
+fn incentives_signing_requires_real_client_configuration() {
+    let mut status = vec![
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "service",
+        "submission-status",
+        "--state",
+        "ledger.json",
+    ];
+    assert!(
+        Args::try_parse_from(&status)
+            .unwrap()
+            .command
+            .allows_fallback_config()
+    );
+    status.push("--submit-transfer");
+    assert!(Args::try_parse_from(status).is_err());
+    let digest = "11".repeat(32);
+    let proposal = Args::try_parse_from([
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "budget-digest",
+        "--config",
+        "candidate.json",
+    ])
+    .unwrap();
+    assert!(proposal.command.allows_fallback_config());
+    let finalize = Args::try_parse_from([
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "finalize",
+        "--approved-budget",
+        digest.as_str(),
+        "--config",
+        "rewards.json",
+        "--evidence",
+        "evidence.json",
+        "--out-dir",
+        "epochs",
+    ])
+    .unwrap();
+    assert!(!finalize.command.allows_fallback_config());
+    let mut command = vec![
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "service",
+        "record",
+        "--approved-budget",
+        digest.as_str(),
+        "--state",
+        "ledger.json",
+        "--metrics",
+        "report.to",
+        "--bond",
+        "bond.to",
+        "--beneficiary",
+        "relay",
+        "--instruction",
+        "reward.to",
+    ];
+    let mut missing_pin = command.clone();
+    missing_pin.drain(6..8);
+    assert!(Args::try_parse_from(missing_pin).is_err());
+    assert!(
+        Args::try_parse_from(&command)
+            .unwrap()
+            .command
+            .allows_fallback_config()
+    );
+    command.push("--submit-transfer");
+    assert!(Args::try_parse_from(&command).is_err());
+    command.extend([
+        "--trusted-checkpoint",
+        "current.nrt",
+        "--checkpoint-blake3",
+        digest.as_str(),
+        "--world-snapshot",
+        "world.nrt",
+        "--finality-peer",
+        "validator=https://validator.example/",
+    ]);
+    assert!(
+        !Args::try_parse_from(command)
+            .unwrap()
+            .command
+            .allows_fallback_config()
+    );
+}
+#[test]
 fn fallback_config_is_limited_to_local_commands() {
     let args = Args::try_parse_from([
         "iroha",
@@ -861,7 +958,19 @@ fn fallback_config_is_limited_to_local_commands() {
     ])
     .expect("parse offline taikai watcher");
     assert!(args.command.allows_fallback_config());
-    // DA publication must name the trusted Torii receipt key.
+    let args = Args::try_parse_from([
+        "iroha",
+        "app",
+        "taikai",
+        "open-stream",
+        "--event-id",
+        "demo-event",
+        "--stream-id",
+        "stream-1",
+    ])
+    .expect("parse paid stream opening");
+    assert!(!args.command.allows_fallback_config());
+    // DA publication must name the opening transaction and trusted Torii receipt key.
     let operator_public_key = KeyPair::random().public_key().to_string();
     let args = Args::try_parse_from([
         "iroha",
@@ -878,6 +987,8 @@ fn fallback_config_is_limited_to_local_commands() {
         "--rendition-id",
         "1080p-main",
         "--publish-da",
+        "--stream-transaction-hash",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "--operator-public-key",
         operator_public_key.as_str(),
     ])

@@ -94,10 +94,10 @@ function runOptions(input, action) {
   if (action === "recover" && source.retransmitIdenticalBytes === true) {
     throw new TypeError("read-only recovery cannot authorize retransmission");
   }
-  const signal = source.signal;
-  if (signal !== undefined && !(signal instanceof AbortSignal)) {
-    throw new TypeError("signal must be an AbortSignal");
-  }
+  // A private follower checks the signal's native state before dispatch. It
+  // also receives cancellation if a sibling listener stops event propagation,
+  // and caller-owned listener methods cannot interfere with receipt cleanup.
+  const signal = source.signal === undefined ? undefined : AbortSignal.any([source.signal]);
   return {
     signal,
     native: {

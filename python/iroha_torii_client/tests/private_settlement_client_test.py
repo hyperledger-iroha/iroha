@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from pathlib import Path
@@ -327,18 +328,7 @@ def test_committee_proof_accepts_the_authoritative_dto_without_a_height() -> Non
     network_id = fixture["responses"]["auditor_capsule"]["responder_attestation"][
         "body"
     ]["network_id"]
-    committee_proof = {
-        "manifest": {},
-        "audit_policy": {},
-        "committee_authority": {},
-        "statement": {},
-        "proof": "AQ==",
-        "delta": {},
-        "audit_approvals": [],
-        "audit_capsule_digest": fixture["identifiers"]["payload_json"],
-        "availability": {},
-        "lifecycle": {"status": "collecting", "value": None},
-    }
+    committee_proof = fixture["responses"]["committee_proof"]
 
     verifier = _AcceptingNativeVerifier()
     received = _restricted_client(
@@ -366,7 +356,7 @@ def test_committee_proof_accepts_the_authoritative_dto_without_a_height() -> Non
         )
 
 
-@pytest.mark.parametrize("capsule", [False, True], ids=["committee-proof", "auditor-capsule"])
+@pytest.mark.parametrize("capsule", [False, True], ids=["retained-proof", "retained-capsule"])
 def test_retained_reads_sign_the_exact_request_and_verify_before_return(capsule: bool) -> None:
     vectors = _fixture()["retained_vectors"]
     identifier = AtomicPrivateSettlementIdentifierV1(vectors["payload_hex"])
@@ -420,31 +410,80 @@ def test_retained_reads_sign_the_exact_request_and_verify_before_return(capsule:
     assert len(session.calls) == 1
 
 
-def test_retained_proof_bytes_have_a_separate_bounded_allowance() -> None:
+@pytest.mark.parametrize("retained", [False, True], ids=["committee-proof", "retained-proof"])
+@pytest.mark.parametrize(
+    "fields_or_size, valid",
+    [
+        pytest.param({"proof": "AQ=="}, True, id="one-byte"),
+        pytest.param({"proof": "+///"}, True, id="standard-alphabet"),
+        pytest.param(8 * 1024 * 1024, True, id="full-size"),
+        # Both sizes occupy the same number of Base64 characters.
+        pytest.param(8 * 1024 * 1024 + 1, False, id="one-byte-over"),
+        pytest.param({}, False, id="missing-field"),
+        pytest.param({"proof_b64": "AQ=="}, False, id="field-alias"),
+        pytest.param({"proof": "AQ==", "proof_b64": "AQ=="}, False, id="extra-field"),
+        pytest.param({"proof": [1]}, False, id="numeric-array"),
+        pytest.param({"proof": [-1, 256, True, [], {}]}, False, id="malformed-array"),
+        pytest.param({"proof": {}}, False, id="object"),
+        pytest.param({"proof": None}, False, id="null"),
+        pytest.param({"proof": ""}, False, id="empty"),
+        pytest.param({"proof": "AQ"}, False, id="missing-padding"),
+        pytest.param({"proof": "AQ==="}, False, id="excess-padding"),
+        pytest.param({"proof": "AQ==AAAA"}, False, id="interior-padding"),
+        pytest.param({"proof": "AR=="}, False, id="nonzero-four-pad-bits"),
+        pytest.param({"proof": "AQJ="}, False, id="nonzero-two-pad-bits"),
+        pytest.param({"proof": "-___AAAA"}, False, id="url-alphabet"),
+        pytest.param({"proof": "AAAA\nAAA"}, False, id="whitespace"),
+        pytest.param({"proof": "AAé="}, False, id="non-ascii"),
+        pytest.param({"proof": "LEAK_CANARY!"}, False, id="invalid-symbol"),
+    ],
+)
+def test_restricted_proof_requires_bounded_canonical_base64(
+    retained: bool, fields_or_size: dict[str, Any] | int, valid: bool,
+) -> None:
     fixture = _fixture()
-    identifier = fixture["identifiers"]["payload_hex"]
-    network = fixture["responses"]["auditor_capsule"]["responder_attestation"]["body"]["network_id"]
-    role = _role_context(network)
-    request = AtomicPrivateSettlementPreparedRequestV1.from_native_prepared_json(
-        AtomicPrivateSettlementOperationV1.RETAINED_PROOF, b'{"availability":{},"manifest":{}}'
-    )
-    view = {
-        key: value for key, value in fixture["responses"]["committee_proof"].items()
-        if key not in ("audit_approvals", "lifecycle")
-    }
-    view["authoritative_height"] = 105
-    view["proof"] = [0] * 1_000_001
+    vectors = fixture["retained_vectors"]
+    view = vectors["proof_response"] if retained else fixture["responses"]["committee_proof"]
+    if isinstance(fields_or_size, int):
+        # Three-digit byte values exercise the former worst case for JSON size.
+        view["proof"] = base64.b64encode(b"\xff" * fields_or_size).decode("ascii")
+    else:
+        del view["proof"]
+        view.update(fields_or_size)
     response = _ExactResponse(view)
-    received = _restricted_client(response).private_settlement_retained_proof_v1(
-        identifier, request, validator_signing_context=role,
-    )
-    assert received.bytes() == response.content
-    for bad_byte in (-1, 256, True, [], {}):
-        view["proof"] = [bad_byte]
-        with pytest.raises(AtomicPrivateSettlementToriiErrorV1, match="response is invalid"):
-            _restricted_client(_ExactResponse(view)).private_settlement_retained_proof_v1(
-                identifier, request, validator_signing_context=role,
-            )
+    assert len(response.content) <= 32 * 1024 * 1024
+    verifier = _AcceptingNativeVerifier()
+    client = _restricted_client(response, verifier=verifier)
+    args: tuple[Any, ...]
+    if retained:
+        network = AtomicPrivateSettlementIdentifierV1(vectors["network_hex"])
+        role = _role_context(network.json_literal)
+        request = AtomicPrivateSettlementPreparedRequestV1.from_native_prepared_json(
+            AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+            json.dumps(vectors["proof_request"]).encode("utf-8"),
+        )
+        read = client.private_settlement_retained_proof_v1
+        args = (vectors["payload_hex"], request)
+    else:
+        role = _role_context(
+            fixture["responses"]["auditor_capsule"]["responder_attestation"]["body"]["network_id"]
+        )
+        read = client.private_settlement_committee_proof_v1
+        args = (fixture["identifiers"]["payload_hex"],)
+    if valid:
+        received = read(*args, validator_signing_context=role)
+        assert received.bytes() == response.content
+        assert len(verifier.committee_calls) == 1
+        assert verifier.committee_calls[0][0] == response.content
+    else:
+        with pytest.raises(
+            AtomicPrivateSettlementToriiErrorV1, match="response is invalid"
+        ) as caught:
+            read(*args, validator_signing_context=role)
+        assert verifier.committee_calls == []
+        assert "LEAK_CANARY" not in str(caught.value)
+        assert caught.value.__context__ is None
+    assert response.was_closed
 
 
 def test_auditor_capsule_requires_exact_nonzero_authoritative_height() -> None:

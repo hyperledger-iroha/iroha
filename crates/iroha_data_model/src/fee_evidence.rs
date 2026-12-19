@@ -1608,6 +1608,7 @@ mod tests {
                 validator: account(1),
                 page_index: 0,
                 exposure: vec![crate::validation_fee_rewards::ValidationFeeRewardExposure {
+                    commission_bps: 0,
                     service_blocks: 1,
                     stakes: BTreeMap::from([(
                         account(1),

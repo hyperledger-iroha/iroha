@@ -2,12 +2,13 @@ import { Buffer } from "buffer";
 
 import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
 import { parseCanonicalRequestPublicKeyHeaderValue } from "./canonicalPublicKeyHeader.js";
+import { canonicalBase64DecodedLength } from "./proofAttachment.js";
 import {
   createNativeRuntime,
   resolveNativeRuntimeBinding,
 } from "./nativeRuntime.js";
 import {
-  parseStrictIntegerJsonWithOpaqueBytes,
+  parseStrictIntegerJsonWithBoundedString,
   parseStrictLosslessIntegerJson,
 } from "./strictLosslessJson.js";
 
@@ -17,7 +18,8 @@ const RESPONSE_PUBLIC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024;
 const RESPONSE_RESTRICTED_MAX_BYTES = 32 * 1024 * 1024;
 const REQUEST_RETAINED_MAX_BYTES = 12 * 1024 * 1024;
 // PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1 in the data model.
-const RETAINED_PROOF_MAX_BYTES = 8 * 1024 * 1024;
+const PROOF_MAX_BYTES = 8 * 1024 * 1024;
+const PROOF_MAX_BASE64_LENGTH = 4 * Math.ceil(PROOF_MAX_BYTES / 3);
 const U64_MAX = 0xffffffffffffffffn;
 // Purpose domain that begins every approval signing preimage. A native module
 // built before approvals carried it verified a bare body hash and lacks the
@@ -144,18 +146,23 @@ function sourceBytes(value, context, maximumBytes) {
   throw new TypeError(`${context} must be UTF-8 text or bytes`);
 }
 
-function strictObject(bytes, context, retainedProof = false) {
+function strictObject(bytes, context, proofResponse = false) {
   let text;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch (error) {
     throw new TypeError(`${context} must be exact UTF-8`, { cause: error });
   }
-  const value = retainedProof
-    ? parseStrictIntegerJsonWithOpaqueBytes(text, context, "proof", RETAINED_PROOF_MAX_BYTES)
+  const value = proofResponse
+    ? parseStrictIntegerJsonWithBoundedString(text, context, "proof", PROOF_MAX_BASE64_LENGTH)
     : parseStrictLosslessIntegerJson(text, context);
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError(`${context} must be one strict JSON object`);
+  }
+  // The largest proof and one byte over it share a base64 length. Check
+  // padding and decoded length without allocating a second proof buffer.
+  if (proofResponse && canonicalBase64DecodedLength(value.proof, "settlement proof") > PROOF_MAX_BYTES) {
+    throw new RangeError("settlement proof exceeds its byte limit");
   }
   return value;
 }
@@ -914,7 +921,8 @@ async function boundedResponseBytes(response, maximumBytes) {
       if (value.byteLength > maximumBytes - total) {
         throw new RangeError("settlement response exceeds its byte bound");
       }
-      chunks.push(value);
+      // The transport may reuse this byte buffer on the next read.
+      chunks.push(new Uint8Array(value));
       total += value.byteLength;
     }
   } catch (error) {
@@ -1126,7 +1134,9 @@ export class AtomicPrivateSettlementToriiClientV1 {
     try {
       const responseBytes = await boundedResponseBytes(response, maximumBytes);
       const parsedBody = strictObject(
-        responseBytes, "atomic private settlement response", route.endsWith("/retained-proof"),
+        responseBytes,
+        "atomic private settlement response",
+        route.endsWith("/retained-proof") || route.endsWith("/committee-proof"),
       );
       exactFields(parsedBody, responseFields(route), "atomic private settlement response");
       if (route.endsWith("/bundles")) validateBundleAdmission(parsedBody);

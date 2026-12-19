@@ -136,14 +136,13 @@ pub fn advance(block: &mut StateBlock<'_>, input: &LaneStepInput) -> Result<(), 
         .map_err(LaneStepError::from)?;
     apply_merges(&mut state, input, height)?;
     record_sample(&mut state, policy.as_ref(), input, height, time_ms, budget)?;
-    super::custody::prepare_retirement(&mut state, &block.world, height)
-        .map_err(LaneStepError::from)?;
-    retire(&mut state, height, || {
+    super::custody::retire(&mut state, &block.world, height, || {
         crate::private_settlement::protocol::private_settlement_registered_incarnations_v1(
             &*block.world.private_settlement_staged_locks,
             &*block.world.private_settlement_lock_counts,
         )
-    });
+    })
+    .map_err(LaneStepError::from)?;
     let pool = |incarnation: &[u8; 32], size: u32| {
         elastic_committee(&block.world, height, incarnation, size)
     };
@@ -253,31 +252,6 @@ fn record_sample(
         })?;
     state.samples = samples;
     Ok(())
-}
-
-/// Remove lanes whose retirement height is reached (§6.3), except an incarnation in `held`:
-/// one a registered private-settlement bundle references, which Finalize continues on that
-/// exact incarnation until the bundle's expiry releases it (`specs/private_settlement.md`).
-/// `held` is read only when some lane is due.
-fn retire(
-    state: &mut SumeragiLaneState,
-    height: u64,
-    held: impl FnOnce() -> std::collections::BTreeSet<iroha_crypto::Hash>,
-) {
-    let due = |record: &SumeragiLaneRecord| {
-        record
-            .retirement_height()
-            .is_some_and(|retirement| retirement <= height)
-    };
-    if !state.lanes.iter().any(due) {
-        return;
-    }
-    let held = held();
-    state.lanes.retain(|record| {
-        !due(record)
-            || iroha_crypto::Hash::from_marked_bytes(record.incarnation)
-                .is_some_and(|incarnation| held.contains(&incarnation))
-    });
 }
 
 /// Close lanes the policy no longer lists or that stalled, create missing fixed lanes, and
@@ -638,7 +612,9 @@ mod tests {
         SumeragiFixedLane, SumeragiLaneAutoscale, SumeragiLaneMerge,
     };
 
+    use super::super::custody::retire;
     use super::*;
+    use crate::state::World;
 
     fn network() -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([5; 32])))
@@ -704,6 +680,8 @@ mod tests {
 
     #[test]
     fn exhausted_custody_defers_creation_without_blocking_closure() {
+        let world = World::default();
+        let world = world.block();
         let mut state = SumeragiLaneState::default();
         let policy = policy();
         reconcile(
@@ -734,7 +712,7 @@ mod tests {
         assert_eq!(state.last_transition, 0);
         reconcile(&mut state, None, &network(), 21, (0, u64::MAX), pool);
         assert_eq!(state.lanes[0].closing, Some(22));
-        retire(&mut state, 27, std::collections::BTreeSet::new);
+        retire(&mut state, &world, 27, std::collections::BTreeSet::new).unwrap();
         assert!(state.lanes.is_empty());
     }
 
@@ -813,6 +791,8 @@ mod tests {
 
     #[test]
     fn genesis_policy_creates_fixed_lanes_with_distinct_incarnations() {
+        let world = World::default();
+        let world = world.block();
         let mut state = SumeragiLaneState::default();
         let policy = policy();
         reconcile(
@@ -843,9 +823,10 @@ mod tests {
             pool,
         );
         assert_eq!(state.lane(LaneId::new(2)).unwrap().closing, Some(6));
-        retire(&mut state, 10, || {
+        retire(&mut state, &world, 10, || {
             unreachable!("no lane is due before c + A + 1")
-        });
+        })
+        .unwrap();
         assert!(
             state.lane(LaneId::new(2)).is_some(),
             "retires at c + A + 1 = 11"
@@ -855,7 +836,7 @@ mod tests {
         let held = std::collections::BTreeSet::from([
             Hash::from_marked_bytes(first).expect("marked incarnation")
         ]);
-        retire(&mut state, 11, || held.clone());
+        retire(&mut state, &world, 11, || held.clone()).unwrap();
         assert_eq!(state.lane(LaneId::new(2)).unwrap().incarnation, first);
         reconcile(
             &mut state,
@@ -866,7 +847,7 @@ mod tests {
             pool,
         );
         assert_eq!(state.lane(LaneId::new(2)).unwrap().incarnation, first);
-        retire(&mut state, 11, std::collections::BTreeSet::new);
+        retire(&mut state, &world, 11, std::collections::BTreeSet::new).unwrap();
         assert!(state.lane(LaneId::new(2)).is_none());
         reconcile(
             &mut state,

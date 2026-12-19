@@ -48,11 +48,25 @@ def loop (e : Env P) (c : Limits) (n r : Nat) (msg : Option Nat) : List Nat → 
 
 /-- `apply_frozen_void`: the destination froze, so the live revision only drains from now on. -/
 def freeze (n r : Nat) (s : State P) : State P :=
-  setRev s n r fun x => { x with
+  let current := ((s.client n).progressRevision s.height).getD 0
+  let t := { s with frozenAt := put s.frozenAt (n, r) (max (s.frozenAt (n, r)) current) }
+  setRev t n r fun x => { x with
     destinationFrozen := true, activation := if x.activation.live then .inboundOnly else x.activation }
 
 def freezes (s : State P) (n r : Nat) : Bool :=
+  decide (s.frozenAt (n, r) < ((s.client n).progressRevision s.height).getD 0) ||
   (rev s n r).any fun x => !(x.destinationFrozen && !x.activation.live)
+
+/-- The transaction can still drain a frozen route when the next verifier is
+pending. Only the authenticated revision can raise its evidence marker. -/
+theorem freeze_stamp (s : State P) (n r : Nat) :
+    (freeze n r s).frozenAt (n, r) =
+    max (s.frozenAt (n, r)) (((s.client n).progressRevision s.height).getD 0) := by
+  have unchanged (t : State P) (f : Rev → Rev) :
+      (setRev t n r f).frozenAt = t.frozenAt := by
+    unfold setRev; split; · rfl
+    · split <;> rfl
+  simp only [freeze, unchanged, put_same]
 
 /-- A void event of this deployment over an admitted range (`check_void_range`). -/
 def eventOk (c : Limits) (n deployment : Nat) : Option Event → Bool
@@ -64,6 +78,7 @@ def checks (c : Limits) (n r proof : Nat) (w : World (State P)) : List (Bool × 
   let s := w.fam
   let x := rev s n r
   [(s.params.isSome, .notFound), (x.any (fun x => x.activation != .staged), .policy),
+   (admitsProof s n r proof, .policy),
    (eventOk c n ((x.map Rev.deployment).getD 0) (s.event n proof), .verification)]
 
 def body (e : Env P) (c : Limits) (n r proof : Nat) : Prog (State P) Unit := do
@@ -142,6 +157,32 @@ theorem loop_within (e : Env P) (c : Limits) (n r : Nat) (msg : Option Nat) (ks 
     intro b
     unfold loop
     effects [ih, checkAll_within, refund_within e]
+
+/-- Refunds within the range cannot substitute a different light client, block
+height or deployment observation before the final freeze. -/
+def progress (n r : Nat) (s : State P) := (s.client n, s.height, s.frozenAt (n, r))
+
+theorem voided_progress {e : Env P} {c n r msg ks b w w' x} (h : Voided e c n r msg ks b w w' x) :
+    progress n r w'.fam = progress n r w.fam := by
+  have debit_same (s : State P) (a b q : Nat) : progress n r (debit s a b q) = progress n r s := by
+    unfold debit setRev; split; · rfl
+    · split <;> rfl
+  have strand_same (s : State P) (a q : Nat) : progress n r (strand s a q) = progress n r s := by
+    unfold strand; split <;> rfl
+  have refund_same (s : State P) (i : Nat) (o : OutRec) (d : RDecision) :
+      progress n r (refundAfter i o d s) = progress n r s := by
+    cases d with
+    | refuse | hold => rfl
+    | release _ _ q => exact debit_same s o.network o.revision q
+    | strand q =>
+      exact (debit_same (strand s o.network q) o.network o.revision q).trans (strand_same s o.network q)
+  induction h with
+  | done => rfl
+  | unknown _ _ ih => exact ih
+  | skip _ _ _ _ ih => exact ih
+  | void _ _ _ _ _ hr _ ih =>
+    obtain ⟨_, _, _, ⟨_, _, _, rfl⟩, _⟩ := hr
+    exact ih.trans (refund_same ..)
 
 /-- A loop only moves records forward and never touches inbound messages. -/
 theorem voided_forward {e : Env P} {c n r msg ks b w w' x} (h : Voided e c n r msg ks b w w' x) :

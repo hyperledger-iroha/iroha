@@ -30,7 +30,11 @@ PROTECTED_FUNCTION_SHA256 = {
     "load_soracloud_fhe_inputs_rejects_bounded_noise_public_key_digest_mismatch":
         "615cfb578dc85bd898bf65ca907b89c36423a776977f6a22caae4a20da3eb4ed",
     "model_weight_lifecycle_updates_authoritative_registry_state":
-        "3ba1b0fbba0b10fbff02539efe0085e4fa0d35257f27a2d451909421bb5d13d4",
+        "bdce7c14a09aaf3c7b839cacde35d5669bd58652b60865ff77a3e478bb6ebe90",
+    "model_weight_consumption_restores_across_service_upgrade":
+        "fc7e4e12d3d1488e364a10561268d1206dacda0e83cc451b51c3c94e3cb0d2df",
+    "check_model_weight_lifecycle":
+        "4852823ee3f0fac1f261d321fcfbc78df89961ec6ebab2da9ae7632ec3b03fa9",
     "mutate_soracloud_state_rejects_registered_bounded_noise_binding_only_fhe_input_admission_proof":
         "6a5853affd7bc8dbd2dfdc76bd01c987cbe1ca116c73fa3d81a81a30bf58221a",
     "mutate_soracloud_state_rejects_registered_binding_only_fhe_input_admission_proof":
@@ -68,7 +72,8 @@ PROTECTED_FUNCTION_SHA256 = {
 }
 
 PROTECTED_INITIAL_FUNCTION_SHA256 = {
-    'state_with_initial_soracloud_permission': '6c71b4c5a5eb806d5c554217df414098f0713b47c890a8231faf283cdcead5d7',
+    'state_with_initial_soracloud_permission': '4ce9cea702dfd756f45e8cc9e5478d6695d98fb2bc6cda9ff598c04edfae908f',
+    'state_with_initial_soracloud_permission_on_chain': 'e018bd1ee4ed54929802ff0eeeef2a3551949a8dd6b111323e453c2400563b65',
     'initial_soracloud_header': '16fe1749ae84ccd93c527fcf764e560a6a4c2ba70470a70d232456a16d8c6852',
     'initial_soracloud_fixture_owns_original_genesis_and_preserves_exact_permission': '2456a57011b8eee5797894a87666f52c50ceaccf524ec270d24fb3a6d110d534',
 }
@@ -81,7 +86,7 @@ FIXTURE_CORRIDORS = (
 EXPECTED_TEST_INVENTORY = (
     (('#[test]',), 'soracloud_provenance_signature_admission_rejects_malformed_ed25519_signature_r'),
     (('#[test]',), 'soracloud_provenance_signature_admission_rejects_malformed_mldsa_signature_lengths'),
-    (('#[test]',), 'checked_keypair_helper_preserves_default_algorithm'),
+    (('#[test]',), 'checked_keypair_helper_uses_an_admitted_algorithm'),
     (('#[test]',), 'checked_keypair_helper_is_deterministic_per_call_site'),
     (('#[test]',), 'soracloud_provenance_rejects_multisig_authority_without_panicking'),
     (('#[test]',), 'initial_soracloud_fixture_owns_original_genesis_and_preserves_exact_permission'),
@@ -254,6 +259,7 @@ EXPECTED_TEST_INVENTORY = (
     (('#[test]',), 'divide_quantity_by_member_count_rejects_zero_members'),
     (('#[test]',), 'next_soracloud_audit_sequence_includes_hf_shared_lease_events'),
     (('#[test]',), 'inrou_host_advertise_rejects_zero_fields_before_signature_verification'),
+    (('#[test]',), 'inrou_heartbeat_skips_placement_only_across_continuous_eligibility'),
     (('#[test]',), 'inrou_host_advertise_records_exact_active_peer_binding'),
     (('#[test]',), 'inrou_host_advertise_requires_exact_active_peer_binding'),
     (('#[test]',), 'inrou_host_advertise_accepts_the_independent_peer_in_the_active_record'),
@@ -274,6 +280,8 @@ EXPECTED_TEST_INVENTORY = (
     (('#[test]',), 'set_inrou_replica_runtime_state_rejects_missing_placement'),
     (('#[test]',), 'clear_inrou_replica_runtime_state_removes_exact_stale_state_without_placement'),
     (('#[test]',), 'set_inrou_replica_runtime_state_records_matching_placement'),
+    (('#[test]',), 'terminal_usage_retires_health_before_the_same_host_renews_its_advert'),
+    (('#[test]',), 'terminal_usage_preserves_successor_health_at_the_same_slot'),
     (('#[test]',), 'set_inrou_replica_runtime_state_rejects_zero_version_and_timestamp'),
     (('#[test]',), 'set_inrou_replica_runtime_state_rejects_unadmitted_bundle_hash_atomically'),
     (('#[test]',), 'set_inrou_replica_runtime_state_rejects_non_assigned_validator'),
@@ -299,8 +307,12 @@ EXPECTED_TEST_INVENTORY = (
     (('#[test]',), 'service_lease_usage_is_reporter_scoped_exact_and_replay_safe'),
     (('#[test]',), 'deploy_soracloud_service_accepts_required_inline_materials'),
     (('#[test]',), 'service_material_generation_exhaustion_fails_closed'),
+    (('#[test]',), 'new_process_generation_drops_health_but_keeps_same_revision_placement'),
+    (('#[test]',), 'service_upgrade_restores_admission_time_app_pin_and_invalidates_health'),
     (('#[test]',), 'upgrade_soracloud_service_starts_canary_rollout'),
     (('#[test]',), 'upgrade_inrou_service_rejects_partial_canary_before_revision_admission'),
+    (('#[test]',), 'inrou_revision_reporter_capacity_handles_partial_rollbacks_and_epoch_exhaustion'),
+    (('#[test]',), 'atomic_inrou_upgrade_refuses_insufficient_capacity_before_admission'),
     (('#[test]',), 'atomic_inrou_upgrade_preserves_the_exact_same_lease_placement'),
     (('#[test]',), 'advance_rollout_rejects_inrou_even_if_active_rollout_state_is_present'),
     (('#[test]',), 'build_rollout_state_rejects_out_of_range_canary_percent'),
@@ -340,6 +352,7 @@ EXPECTED_TEST_INVENTORY = (
     (('#[test]',), 'retry_soracloud_training_job_records_retry_pending_state'),
     (('#[test]',), 'register_soracloud_model_artifact_records_authoritative_state'),
     (('#[test]',), 'model_weight_lifecycle_updates_authoritative_registry_state'),
+    (('#[test]',), 'model_weight_consumption_restores_across_service_upgrade'),
     (('#[test]',), 'rollback_soracloud_model_weight_updates_authoritative_registry_state'),
     (('#[test]',), 'soracloud_uploaded_model_register_uses_approved_sorafs_pin_without_storing_chunks'),
     (('#[test]',), 'soracloud_uploaded_model_register_rejects_missing_pending_or_retired_sorafs_pin'),
@@ -361,6 +374,7 @@ EXPECTED_TEST_INVENTORY = (
     (('#[test]',), 'soracloud_uploaded_model_finalize_rejects_malformed_identifiers'),
     (('#[test]',), 'soracloud_uploaded_model_finalize_rejects_duplicate_release_across_model_names'),
     (('#[test]',), 'soracloud_uploaded_model_finalize_rejects_pin_metadata_changed_after_register'),
+    (('#[test]',), 'single_signatory_key_reads_the_record_and_refuses_a_missing_one'),
 )
 
 REQUIRED_HELPER_TOKENS = (
@@ -653,8 +667,11 @@ class SoracloudFheJobFixtureSourceTest(unittest.TestCase):
         source = SOURCE.read_text()
         initial_fixture = INITIAL_FIXTURE_SOURCE.read_text()
         for name, old, new, occurrences in (
-            ("state_with_initial_soracloud_permission", "let state = prepared.state;", "let state = Arc::clone(&prepared.state);", 1),
-            ("state_with_initial_soracloud_permission", "startup::apply_genesis(", "startup::discard_genesis(", 1),
+            ("state_with_initial_soracloud_permission", "state_with_initial_soracloud_permission_on_chain(", "state_with_soracloud_permission_on_chain(", 1),
+            ("state_with_initial_soracloud_permission", "00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000001", 1),
+            ("state_with_initial_soracloud_permission_on_chain", "config.chain_id = chain_id;", "// chain binding removed", 1),
+            ("state_with_initial_soracloud_permission_on_chain", "let state = prepared.state;", "let state = Arc::clone(&prepared.state);", 1),
+            ("state_with_initial_soracloud_permission_on_chain", "startup::apply_genesis(", "startup::discard_genesis(", 1),
             ("initial_soracloud_header", "state.view().latest_block_hash()", "None", 1),
             ("initial_soracloud_fixture_owns_original_genesis_and_preserves_exact_permission", "require_soracloud_permission(&ALICE_ID, &transaction)?;", "// permission assertion removed", 2),
         ):

@@ -36,7 +36,7 @@ struct SccpGovernanceProposalValidator {
         "committee_heartbeat_ms": 3_600_000...safeMaximum,
         "forgery_evidence_grace_ms": 86_400_000...2_592_000_000,
         "destination_progress_cap_ms": 0...2_592_000_000,
-        "outbound_ttl_ms": 86_400_000...7_776_000_000,
+        "outbound_ttl_ms": 86_400_000...2_502_000_000,
         "max_exempt_transactions_per_block": 8...1024,
         "fast_pause_panel_seats": 5...9,
         "fast_pause_panel_term_ms": 3_600_000...safeMaximum,
@@ -274,7 +274,8 @@ struct SccpGovernanceProposalValidator {
         // Each operand is at most 2^53 - 1. UInt64 keeps the joint bounds exact
         // (including products above the safe Double range) without overflowing.
         let floor = values["fast_pause_hold_ms"]! + 2 * values["committee_heartbeat_ms"]! + 86_400_000
-        guard values["committee_validity_ms"]! >= floor,
+        let sendHorizon = values["outbound_ttl_ms"]! + values["committee_heartbeat_ms"]! + 86_400_000
+        guard values["committee_validity_ms"]! >= max(floor, sendHorizon),
             2 * values["fast_pause_seat_accept_window_ms"]! <= values["fast_pause_panel_term_ms"]!
         else {
             throw invalid("\(label) violates the committee validity or panel acceptance window bound")

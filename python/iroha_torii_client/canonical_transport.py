@@ -313,7 +313,7 @@ def send_request(
             "cert": session.cert,
             "proxies": dict(session.proxies),
         }
-        return session.send(
+        response = session.send(
             prepared,
             allow_redirects=False,
             timeout=timeout,
@@ -323,3 +323,12 @@ def send_request(
         raise ValueError(
             "canonical requests require a verifiable prepared-request transport"
         ) from exc
+    # An injected Session can follow a redirect despite allow_redirects=False.
+    # Compare against the exact prepared URL, including any Session parameters.
+    reported_url = getattr(response, "url", None)
+    if getattr(response, "history", None) or (
+        reported_url is not None and reported_url != prepared_url
+    ):
+        response.close()
+        raise RuntimeError("canonical request received a redirect or mismatched response URL")
+    return response

@@ -71,9 +71,10 @@ at the recorded `immutable_references`; the suites check this byte for byte.
 
 The contract is created only through `SCCP_EVM_DEPLOYER` (the keyless
 deterministic-deployment proxy, §5.2.1) with salt `0^32` and init code
-`SCCP_EVM_CREATION_CODE ‖ abi.encode(arguments)`, so its address is a function
-of the arguments. The creation code is `creation_bytecode_hex` of the artifact
-lock: 18,271 bytes; the runtime is 17,059 bytes.
+`SCCP_EVM_CREATION_CODE ‖ abi.encode(arguments)`. The address depends on both
+the creation code and the constructor arguments. The artifact lock pins
+18,354 bytes of creation code. The nine constructor words bring the init code
+to 18,642 bytes. The deployed runtime is 17,142 bytes.
 
 ## Entry points
 
@@ -115,6 +116,12 @@ first failing step is the call's error:
 
 - A certificate whose finality header `X` is already stored takes the cheap
   path: no precompile call and no `SccpCertificate` event.
+- An inline mint, control or void can store a rotation header before the
+  committee changes. When `submitCheckpoints` installs the successor, it
+  always emits `SccpCheckpointed(height, keccak256(X))` immediately before
+  `SccpCommitteeRotated`. This pair lets a single receipt prove the handoff.
+  Confirming a cached checkpoint leaves its storage unchanged. Replaying an
+  ordinary checkpoint or latching a conflict emits no confirmation.
 - Before any precompile runs, the contract checks every encoding (§5.2.4 "fail
   fast"): the signature is not `0^192`, every coordinate and limb is below `p`,
   every signer key's sign flag matches its `y`, and no signer has the
@@ -190,12 +197,31 @@ bash scripts/sccp_evm_contract_smoke.sh                  # all of the above, fai
 After the real `sccp_lanes` integration test exports
 `target/sccp-continuation/live-fourpeer-sccp.json`, run
 `node contracts/evm/sccp/test/sccp_live_fourpeer.js target/sccp-continuation/live-fourpeer-sccp.json`.
-The replay checks the original generation and exact native quorum on Ethereum chain 1
-under Prague and Osaka, then submits the genuine checkpoint to the locked CREATE2
-deployment. It rejects signature and network substitutions, duplicate progress and an
+Both the EVM and Acton replays derive the Global consensus instance from
+the chain and network IDs before verifying the certificate. They check
+the open pin's start, cause, validity and deadline. A standalone checkpoint export
+carrying handoff history is rejected. The EVM replay checks the exact native
+quorum on Ethereum chain 1 under Prague and Osaka and compares the complete
+certificate and checkpoint log sequence at the locked CREATE2 address.
+It rejects signature and network substitutions, duplicate progress and an
 expired generation. It keeps supply and operation count at zero: route activation and
 a genuine monetary corridor still require the Parliament launch gate. Monetary component
 qualification remains in the separate fixture and behaviour suites.
+
+For the heartbeat and four-to-seven key change exports, run
+`node contracts/evm/sccp/test/sccp_live_heartbeat.js <export>` and
+`python3 scripts/sccp_ton_live_replay.py <export> --output target/<new-directory>` for the equivalent Acton
+replay. Both consumers require the original open pin and check its creation
+time, validity, cause and deadline against the ended generation. The successor's
+cause must match the heartbeat or key change in the signed handoff. They verify the
+handoff and successor against three consecutive certified headers with
+increasing timestamps. The adapters require the corresponding block bytes
+and reject mixed heartbeat and key-change records. The native producer
+authenticates the original signed blocks. The destination
+replays check the full event sequence, including the installing checkpoint
+immediately before rotation. Cached handoffs repeat that checkpoint without
+republishing a certificate, as checked separately by the contract suites.
+Installation alone leaves the review of prior effects and pending mints open.
 
 The toolchain policy (native arm64/x86-64 compiler, no Rosetta or Docker,
 cancun legacy pipeline without metadata hash or CBOR) is described in
@@ -229,8 +255,10 @@ execution evidence for the contract, not a measurement of a BSC node.
   event topics of the Rust `evm_calldata_v1.json`, executes its 13 golden
   calls and 15 views, compares its four logs and recorded view returns,
   and deploys its P4 sample at the CREATE2 address derived from the locked
-  creation code and all nine constructor words. Its last test of each hardfork fails when a
-  row did not run or a pinned row count changed.
+  creation code and all nine constructor words. The P4 sender and return
+  recipient use the 50-byte Ed25519 commitments in the BSC and TON mainnet
+  inbound rows of `payload_v1.json`. Its last test of each hardfork fails
+  when a row did not run or a pinned row count changed.
   It also imports `payload_v1.json`, `commitment_tree_v1.json`, `history_v1.json`
   and `native_transfer_event_v1.json`: applicable payloads and exact refusals,
   every tree and history path, leaf-kind confusion negatives, and Ethereum/BSC
@@ -263,41 +291,43 @@ for work on an unlocked source) and `SCCP_CORRIDOR_PYTHON_BIN`.
 
 ## Measured gas (§5.4)
 
-Gas used by the whole transaction on the locked EDR `0.12.1` runtime, Ethereum
-profile: the values of the committed baseline `test/gas_baseline_v1.json`,
-which the gas suite holds every row of the locked build to within 0.9..1.1 ×.
-The BSC profile differs by at most 70 gas. A full-path certificate costs
-exactly 1,200 gas more under Osaka (the EIP-7883 `MODEXP` repricing of the
-four field reductions of hash-to-G2); nothing else differs between the two
+The table gives whole-transaction gas for the Ethereum profile on the locked
+EDR `0.25.0` runtime. The gas suite checks each row against
+`test/gas_baseline_v1.json` with a tolerance of 0.9..1.1 ×.
+The BSC profile differs by at most 67 gas. A full-path certificate costs
+exactly 1,200 gas more under Osaka because EIP-7883 reprices the four
+`MODEXP` field reductions of hash-to-G2. All other costs agree across
 hardforks. `n` is the committee size and `X` the finality header.
 
 | Operation | Prague | Osaka |
 |---|---|---|
 | `submitCheckpoints`, 1 certificate, n = 4 / 7 / 31 | 253,265 / 260,396 / 316,706 | 254,465 / 261,596 / 317,906 |
-| … with rotation, heartbeat (slot B), n = 4 / 7 / 31 | 256,908 / 264,027 / 320,337 | 258,108 / 265,227 / 321,537 |
-| … with rotation, key change (root and slot B), n = 4 / 7 / 31 | 259,660 / 266,839 / 323,149 | 260,860 / 268,039 / 324,349 |
+| … with rotation, heartbeat (slot B), n = 4 / 7 / 31 | 256,928 / 264,047 / 320,357 | 258,128 / 265,247 / 321,557 |
+| … with rotation, cached heartbeat (slot B), n = 4 / 7 / 31 | 65,756 / 71,281 / 145,800 | 65,756 / 71,281 / 145,800 |
+| … with rotation, key change (root and slot B), n = 4 / 7 / 31 | 259,680 / 266,859 / 323,169 | 260,880 / 268,059 / 324,369 |
 | … each extra certificate, n = 4 / 7 / 31 | 221,999 / 229,169 / 285,735 | 223,199 / 230,369 / 286,935 |
 | `submitCheckpoints`, 16 certificates, n = 4 / 7 / 31 | 3,583,256 / 3,697,934 / 4,602,731 | 3,602,456 / 3,717,134 / 4,621,931 |
-| `submitCheckpoints`, 16 rotations (key changes), n = 4 / 7 / 31 | 3,641,232 / 3,755,910 / 4,660,695 | 3,660,432 / 3,775,110 / 4,679,895 |
-| `finalizeFromCheckpoint`, 1-leaf block, existing balance, used bitmap word | 71,400 | 71,400 |
-| `finalizeFromCheckpoint`, 1-leaf block, first operation | 139,788 | 139,788 |
-| `finalizeFromCheckpoint`, 512-leaf block, 32-sibling history path | 148,843 | 148,843 |
-| `voidExpiredFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 58,374 / 118,642 | 58,374 / 118,642 |
-| `applyControlFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 51,196 / 94,377 | 51,196 / 94,377 |
-| `finalizeFromTaira` inline, new `X`, existing balance, n = 4 / 7 / 31 | 288,866 / 295,984 / 352,284 | 290,066 / 297,184 / 353,484 |
-| `finalizeFromTaira` inline, new `X`, first operation, n = 4 / 7 / 31 | 356,192 / 363,310 / 419,646 | 357,392 / 364,510 / 420,846 |
-| `finalizeFromTaira` inline, stored `X` (cheap path), n = 4 / 7 / 31 | 92,578 / 98,080 / 155,110 | 92,578 / 98,080 / 155,110 |
-| `applyControl` inline, n = 4 / 7 / 31 | 267,508 / 274,662 / 330,986 | 268,708 / 275,862 / 332,186 |
-| `voidExpired` inline, n = 4 / 7 / 31 | 274,694 / 281,872 / 338,172 | 275,894 / 283,072 / 339,372 |
-| `voidFrozen`, 1 nonce | 54,458 | 54,458 |
-| `voidFrozen`, 256 nonces in one / two bitmap words | 450,206 / 472,836 | 450,206 / 472,836 |
-| `transferToTaira`, 34-byte recipient, first / later burn of the sender | 68,646 / 51,558 | 68,646 / 51,558 |
-| `transferToTaira`, 1024-byte recipient, later burn | 75,829 | 75,829 |
-| deployment through `SCCP_EVM_DEPLOYER` | 3,811,293 | 3,811,293 |
+| `submitCheckpoints`, 16 rotations (key changes), n = 4 / 7 / 31 | 3,641,552 / 3,756,230 / 4,661,015 | 3,660,752 / 3,775,430 / 4,680,215 |
+| `finalizeFromCheckpoint`, 1-leaf block, existing balance, used bitmap word | 71,421 | 71,421 |
+| `finalizeFromCheckpoint`, 1-leaf block, first operation | 139,773 | 139,773 |
+| `finalizeFromCheckpoint`, 512-leaf block, 32-sibling history path | 148,888 | 148,888 |
+| `voidExpiredFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 58,395 / 118,687 | 58,395 / 118,687 |
+| `applyControlFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 51,217 / 94,410 | 51,217 / 94,410 |
+| `finalizeFromTaira` inline, new `X`, existing balance, n = 4 / 7 / 31 | 288,863 / 296,005 / 352,317 | 290,063 / 297,205 / 353,517 |
+| `finalizeFromTaira` inline, new `X`, first operation, n = 4 / 7 / 31 | 356,153 / 363,355 / 419,679 | 357,353 / 364,555 / 420,879 |
+| `finalizeFromTaira` inline, stored `X` (cheap path), n = 4 / 7 / 31 | 92,587 / 98,101 / 155,110 | 92,587 / 98,101 / 155,110 |
+| `applyControl` inline, n = 4 / 7 / 31 | 267,553 / 274,671 / 330,995 | 268,753 / 275,871 / 332,195 |
+| `voidExpired` inline, n = 4 / 7 / 31 | 274,739 / 281,881 / 338,205 | 275,939 / 283,081 / 339,405 |
+| `voidFrozen`, 1 nonce | 54,479 | 54,479 |
+| `voidFrozen`, 256 nonces in one / two bitmap words | 450,227 / 472,857 | 450,227 / 472,857 |
+| `transferToTaira`, 34-byte recipient, first / later burn of the sender | 68,608 / 51,520 | 68,608 / 51,520 |
+| `transferToTaira`, 1024-byte recipient, later burn | 75,791 | 75,791 |
+| deployment through `SCCP_EVM_DEPLOYER` | 3,826,018 | 3,826,018 |
 
 "First operation" also initializes the recipient's balance, the bitmap word
-and slot C. The cheap path at n = 31 is bound by the EIP-7623 calldata floor
-(4,036 bytes of calldata). `SccpCertificate` costs 7,388 gas on every
+and slot C. At n = 31, the EIP-7623 calldata floor sets the gas cost of both
+the cached heartbeat (3,492 bytes) and the inline mint using a stored header
+(4,036 bytes). `SccpCertificate` costs 7,388 gas on every
 full-path verification. `voidFrozen` costs about 1,550 gas per further nonce,
 because every nonce emits its own `SccpVoided(0, nonce)`. Sixteen certificates
 at n = 31 stay below the EIP-7825 transaction gas cap of 2^24 that Osaka

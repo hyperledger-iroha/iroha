@@ -3252,7 +3252,7 @@ const stakingCodecsV1 = /* @__PURE__ */ createNoritoStakingCodecs({
   encodeFixedBytesValue, decodeFixedBytesValue, encodeEscrowIdValue, decodeEscrowIdValue,
   encodeAccountIdValue, decodeAccountIdValue, encodeAssetDefinitionIdValue, decodeAssetDefinitionIdValue,
   encodePublicKeyValue, decodePublicKeyValue, parsePublicKeyLiteral, publicKeyLiteralFromParts, curveIdFromAlgorithm,
-  decodeConstVecU8Value, encodeQuantityValue, decodeQuantityValue,
+  decodeConstVecU8Value, encodeQuantityValue, decodeQuantityValue, parseNumericLiteral,
 });
 const STAKING_VALUE_NAMES = new Set(["MonetaryPlan", "RewardClaimPlan", "ValidatorGeneration", "EpochAuthorization", "PreparationRequest", "Preparation"]);
 /** Encode a canonical staking plan, validator generation or epoch authorization. This does not authenticate state. */

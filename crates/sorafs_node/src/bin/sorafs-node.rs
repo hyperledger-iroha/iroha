@@ -7,34 +7,37 @@ use iroha_data_model::account::{AccountId, address::AccountAddress};
 use iroha_model_base::peer::PeerId;
 use norito::json::{self, Map, Value};
 use sorafs_car::{
-    CAR_PLAN_MAX_CHUNKS, CarBuildPlan, CarChunk, CarStreamingWriter, ChunkStore, DirectoryPayload,
-    FilePayload, FilePlan, PayloadSource, chunker_registry, compute_chunk_plan_digest_sha3,
-    fetch_plan::try_chunk_fetch_plan_to_json,
+    CAR_PLAN_MAX_CHUNKS, CarBuildPlan, CarChunk, DirectoryPayload, FilePayload, FilePlan,
+    PayloadSource, fetch_plan::try_chunk_fetch_plan_to_json,
 };
 use sorafs_chunker::ChunkProfile;
 use sorafs_manifest::{
-    BLAKE3_256_MULTIHASH_CODE, MAX_MANIFEST_ENCODED_BYTES, ManifestV1, PinPolicyConstraints,
-    decode_manifest_v1_canonical,
+    MAX_MANIFEST_ENCODED_BYTES, ManifestV1,
     operator_preseed::{
         OPERATOR_PRESEED_SESSION_MAX_ARTIFACTS_V1, OPERATOR_PRESEED_SESSION_MAX_STORES_V1,
         OPERATOR_PRESEED_SESSION_RECEIPT_VERSION_V1, OPERATOR_PRESEED_SESSION_RELEASE_ACK_V1,
-        OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1, OperatorPreseedArtifactReceiptV1,
-        OperatorPreseedSessionReceiptV1, OperatorPreseedTargetReceiptV1,
+        OperatorPreseedArtifactReceiptV1, OperatorPreseedSessionReceiptV1,
+        OperatorPreseedTargetReceiptV1,
     },
     por::{
         AUDIT_VERDICT_MAX_CANONICAL_BYTES_V1, AuditOutcomeV1, AuditVerdictV1,
         POR_CHALLENGE_MAX_CANONICAL_BYTES_V1, POR_PROOF_MAX_CANONICAL_BYTES_V1, PorChallengeV1,
         PorProofV1, decode_audit_verdict_v1, decode_por_challenge_v1, decode_por_proof_v1,
     },
-    validate_manifest,
 };
 use sorafs_node::{
-    NodeHandle, PorVerdictOutcome,
+    PorVerdictStats,
     config::StorageConfig,
     operator_preseed::{
+        ingest::{
+            PreseedContent, chunk_profile_from_manifest, decode_preseed_manifest,
+            ensure_streaming_manifest_alignment, ingest_preseed_payload,
+            persist_operator_preseed_store_receipt,
+        },
         operator_preseed_store_receipt_path, preflight_operator_preseed_store_receipt,
         read_operator_preseed_store_receipt, recover_operator_preseed_store_receipt_staging,
     },
+    por::witness::inspect_por_metadata_v1,
     store::StorageBackend,
 };
 use std::{
@@ -85,7 +88,7 @@ fn print_usage() {
 fn print_por_usage() {
     eprintln!(
         "Usage: sorafs-node ingest por --data-dir=<dir> --challenge=<path> --proof=<path> [--verdict=<path>] [--manifest-id=<hex>] [--json-out=<path>]\n\n\
-         Offline replay helper: verifies embedded signatures and lifecycle binding, but does not establish provider admission, trusted-auditor membership, or beacon/VRF provenance. Failed verdicts remain in the node's durable repair outbox; production mutation and repair reconciliation must use Torii's authenticated lifecycle."
+         Offline metadata check only. Checks embedded signatures and lifecycle binding in isolation. The authenticated Torii route checks provider admission, trusted auditors and byte-bearing evidence before writing live state."
     );
 }
 #[derive(Default)]
@@ -168,14 +171,6 @@ fn offline_ingest_storage_config(data_dir: PathBuf, max_capacity_bytes: u64) -> 
         .max_capacity_bytes(Bytes(max_capacity_bytes))
         .build()
 }
-fn enforce_ingest_capacity(content_length: u64, max_capacity_bytes: u64) -> Result<(), String> {
-    if content_length > max_capacity_bytes {
-        return Err(format!(
-            "manifest payload length {content_length} exceeds --max-capacity-bytes={max_capacity_bytes}"
-        ));
-    }
-    Ok(())
-}
 fn open_exact_file_payload(path: &Path, expected_length: u64) -> Result<FilePayload, String> {
     let mut source = FilePayload::open(path).map_err(|error| {
         format!(
@@ -234,9 +229,7 @@ struct PreseedArtifactOptions {
 }
 
 struct PreparedPreseedArtifact {
-    manifest: ManifestV1,
-    manifest_bytes: Vec<u8>,
-    plan: CarBuildPlan,
+    content: PreseedContent,
     payload_source: IngestPayloadSource,
 }
 
@@ -483,17 +476,7 @@ fn prepare_preseed_artifact(
     let manifest_path = canonical_preseed_path(&options.manifest_path, "--manifest", false)?;
     let manifest_bytes =
         read_bounded_por_file(&manifest_path, "manifest", MAX_MANIFEST_ENCODED_BYTES)?;
-    let manifest = decode_manifest_v1_canonical(&manifest_bytes)
-        .map_err(|error| format!("failed to parse manifest: {error}"))?;
-    validate_manifest(
-        &manifest,
-        &PinPolicyConstraints {
-            require_council_signatures: true,
-            ..PinPolicyConstraints::default()
-        },
-    )
-    .map_err(|error| format!("failed to validate manifest: {error}"))?;
-    enforce_ingest_capacity(manifest.content_length, max_capacity_bytes)?;
+    let manifest = decode_preseed_manifest(&manifest_bytes, max_capacity_bytes)?;
     let chunk_profile = chunk_profile_from_manifest(&manifest)?;
     let (payload_source, plan) = match options.payload_source {
         IngestPayloadSource::File(path) => {
@@ -523,119 +506,13 @@ fn prepare_preseed_artifact(
         }
     };
     Ok(PreparedPreseedArtifact {
-        manifest,
-        manifest_bytes,
-        plan,
+        content: PreseedContent {
+            manifest,
+            manifest_bytes,
+            plan,
+        },
         payload_source,
     })
-}
-
-fn ingest_or_verify_preseed_artifact<P: PayloadSource>(
-    backend: &StorageBackend,
-    artifact: &PreparedPreseedArtifact,
-    source: &mut P,
-    allow_ingest: bool,
-) -> Result<(), String> {
-    let manifest_digest = artifact
-        .manifest
-        .digest()
-        .map_err(|error| format!("failed to digest preseed manifest: {error}"))?;
-    if backend
-        .manifest_by_digest(manifest_digest.as_bytes())
-        .is_none()
-    {
-        if !allow_ingest {
-            return Err(format!(
-                "verify-only preseed store {} is missing the expected manifest",
-                backend.root_dir().display()
-            ));
-        }
-        let mut reader = OfflineSequentialPayloadReader::new(source, artifact.plan.content_length);
-        backend
-            .ingest_manifest(&artifact.manifest, &artifact.plan, &mut reader)
-            .map_err(|error| format!("failed to ingest exact preseed artifact: {error}"))?;
-        reader.finish()?;
-    }
-    verify_exact_preseed_artifact(backend, artifact, source)
-}
-
-fn verify_exact_preseed_artifact<P: PayloadSource>(
-    backend: &StorageBackend,
-    artifact: &PreparedPreseedArtifact,
-    source: &mut P,
-) -> Result<(), String> {
-    let manifest_digest = artifact
-        .manifest
-        .digest()
-        .map_err(|error| format!("failed to digest preseed manifest: {error}"))?;
-    if manifest_digest.as_bytes() != blake3::hash(&artifact.manifest_bytes).as_bytes() {
-        return Err("preseed manifest bytes and canonical digest disagree".to_owned());
-    }
-    let stored = backend
-        .manifest_by_digest(manifest_digest.as_bytes())
-        .ok_or_else(|| {
-            format!(
-                "preseed store {} is missing the expected manifest after ingest",
-                backend.root_dir().display()
-            )
-        })?;
-    if stored
-        .load_manifest_bytes()
-        .map_err(|error| format!("failed to re-read stored preseed manifest: {error}"))?
-        != artifact.manifest_bytes
-        || stored.manifest_cid() != artifact.manifest.root_cid.as_slice()
-        || stored.payload_digest() != artifact.plan.payload_digest.as_bytes()
-        || stored.content_length() != artifact.plan.content_length
-        || stored.chunk_count() != artifact.plan.chunks.len()
-        || stored.files().len() != artifact.plan.files.len()
-    {
-        return Err(format!(
-            "preseed store {} retained different manifest, CID, payload, chunk, or file geometry",
-            backend.root_dir().display()
-        ));
-    }
-    let mut file_offset = 0_u64;
-    for (stored_file, planned_file) in stored.files().iter().zip(&artifact.plan.files) {
-        if stored_file.path != planned_file.path
-            || stored_file.offset != file_offset
-            || stored_file.size != planned_file.size
-            || stored_file.first_chunk != planned_file.first_chunk
-            || stored_file.chunk_count != planned_file.chunk_count
-        {
-            return Err(format!(
-                "preseed store {} retained different logical-file geometry",
-                backend.root_dir().display()
-            ));
-        }
-        file_offset = file_offset
-            .checked_add(planned_file.size)
-            .ok_or_else(|| "preseed logical-file offset overflow".to_owned())?;
-    }
-    if file_offset != artifact.plan.content_length {
-        return Err("preseed logical files do not cover the exact payload".to_owned());
-    }
-    for (index, planned_chunk) in artifact.plan.chunks.iter().enumerate() {
-        let stored_chunk = stored.chunk(index).ok_or_else(|| {
-            format!(
-                "preseed store {} omitted chunk {index}",
-                backend.root_dir().display()
-            )
-        })?;
-        if stored_chunk.offset != planned_chunk.offset
-            || stored_chunk.length != planned_chunk.length
-            || stored_chunk.digest != planned_chunk.digest
-        {
-            return Err(format!(
-                "preseed store {} retained different chunk {index} metadata",
-                backend.root_dir().display()
-            ));
-        }
-    }
-    let mut expected = OfflineSequentialPayloadReader::new(source, artifact.plan.content_length);
-    backend
-        .verify_offline_payload(stored.manifest_id(), &mut expected)
-        .map_err(|error| format!("failed to verify exact preseed payload: {error}"))?;
-    expected.finish()
 }
 
 fn ingest_preseed_artifact_into_store(
@@ -645,13 +522,17 @@ fn ingest_preseed_artifact_into_store(
 ) -> Result<(), String> {
     match &artifact.payload_source {
         IngestPayloadSource::File(path) => {
-            let mut source = open_exact_file_payload(path, artifact.plan.content_length)?;
-            ingest_or_verify_preseed_artifact(backend, artifact, &mut source, allow_ingest)
+            let mut source = open_exact_file_payload(path, artifact.content.plan.content_length)?;
+            artifact
+                .content
+                .ingest_or_verify(backend, &mut source, allow_ingest)
         }
         IngestPayloadSource::Directory(path) => {
-            let mut source = DirectoryPayload::new(path, &artifact.plan.files)
+            let mut source = DirectoryPayload::new(path, &artifact.content.plan.files)
                 .map_err(|error| format!("failed to open exact preseed directory: {error}"))?;
-            ingest_or_verify_preseed_artifact(backend, artifact, &mut source, allow_ingest)
+            artifact
+                .content
+                .ingest_or_verify(backend, &mut source, allow_ingest)
         }
     }
 }
@@ -662,6 +543,7 @@ fn validate_distinct_preseed_artifacts(
     let mut manifest_digests = BTreeSet::new();
     for artifact in artifacts {
         let digest = artifact
+            .content
             .manifest
             .digest()
             .map_err(|error| format!("failed to digest preseed manifest: {error}"))?;
@@ -735,13 +617,14 @@ fn run_preseed_session(
         .iter()
         .map(|artifact| {
             let manifest_digest = artifact
+                .content
                 .manifest
                 .digest()
                 .map_err(|error| format!("failed to digest preseed receipt: {error}"))?;
             Ok(OperatorPreseedArtifactReceiptV1 {
                 manifest_digest_blake3: hex::encode(manifest_digest.as_bytes()),
-                payload_digest_blake3: hex::encode(artifact.plan.payload_digest.as_bytes()),
-                content_length: artifact.plan.content_length,
+                payload_digest_blake3: hex::encode(artifact.content.plan.payload_digest.as_bytes()),
+                content_length: artifact.content.plan.content_length,
                 store_count,
             })
         })
@@ -831,82 +714,6 @@ fn acknowledge_preseed_session_release(
             "failed while waiting for preseed-session EOF: {error}"
         )),
     }
-}
-
-fn persist_operator_preseed_store_receipt(
-    store_root: &Path,
-    receipt_bytes: &[u8],
-    store_index: usize,
-) -> Result<(), String> {
-    // The store is already locked. Only its fixed private child may be created.
-    let root = iroha_fs::OwnerDirectory::open(store_root)
-        .map_err(|error| format!("failed to retain operator-preseed store root: {error}"))?;
-    let directory = root
-        .open_private_child_optional(OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1)
-        .and_then(|existing| match existing {
-            Some(directory) => Ok(directory),
-            None => {
-                let directory = root.create_private_child(OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1)?;
-                root.sync()?;
-                Ok(directory)
-            }
-        })
-        .map_err(|error| format!("failed to retain private qualification directory: {error}"))?;
-    let result = (|| {
-        let destination = operator_preseed_store_receipt_path(store_root, receipt_bytes);
-        if !preflight_operator_preseed_store_receipt(store_root, receipt_bytes)? {
-            // Recovery recognizes only this staging spelling. Rename the same
-            // exclusive writer without reopening or replacing either name.
-            let stage = format!(".qualification.{}.{store_index}.tmp", process::id());
-            let mut writer = directory.create_custody_writer(&stage).map_err(|error| {
-                format!("failed to create staged operator-preseed receipt {stage}: {error}")
-            })?;
-            if let Err(error) = writer
-                .file_mut()
-                .write_all(receipt_bytes)
-                .and_then(|()| writer.file().sync_all())
-            {
-                let cleanup = writer
-                    .remove_custody_file(&stage)
-                    .and_then(|()| directory.sync());
-                let message =
-                    format!("failed to persist staged operator-preseed receipt {stage}: {error}");
-                return Err(match cleanup {
-                    Ok(()) => message,
-                    Err(cleanup) => format!("{message}, cleanup failed: {cleanup}"),
-                });
-            }
-            let name = destination
-                .file_name()
-                .ok_or("operator-preseed receipt is missing its final name")?;
-            writer
-                .rename_custody_file(&stage, name, iroha_fs::PublishMode::CreateNew)
-                .and_then(|()| directory.sync())
-                .and_then(|()| writer.revalidate())
-                .map_err(|error| {
-                    format!(
-                        "failed to install operator-preseed receipt {} without replacement: {error}",
-                        destination.display()
-                    )
-                })?;
-            // The Windows reader excludes writable handles, including this one.
-            drop(writer);
-        }
-        let (installed, installed_bytes) = read_operator_preseed_store_receipt(&destination)?;
-        let expected: OperatorPreseedSessionReceiptV1 = json::from_slice(receipt_bytes)
-            .map_err(|error| format!("failed to decode expected preseed receipt: {error}"))?;
-        if installed != expected || installed_bytes != receipt_bytes {
-            return Err(format!(
-                "installed operator-preseed receipt {} differs from its exact staged bytes",
-                destination.display()
-            ));
-        }
-        Ok(())
-    })();
-    let custody = directory
-        .revalidate()
-        .map_err(|error| format!("operator-preseed qualification directory changed: {error}"));
-    result.and(custody)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1040,51 +847,6 @@ fn offline_directory_inventory(root: &Path) -> Result<Vec<OfflineDirectoryFile>,
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
-}
-struct OfflineSequentialPayloadReader<'a, P> {
-    source: &'a mut P,
-    offset: u64,
-    length: u64,
-}
-impl<'a, P> OfflineSequentialPayloadReader<'a, P> {
-    const fn new(source: &'a mut P, length: u64) -> Self {
-        Self {
-            source,
-            offset: 0,
-            length,
-        }
-    }
-}
-impl<P: PayloadSource> Read for OfflineSequentialPayloadReader<'_, P> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.offset == self.length || buffer.is_empty() {
-            return Ok(0);
-        }
-        let buffer_len = u64::try_from(buffer.len())
-            .map_err(|_| io::Error::other("payload read buffer exceeds u64"))?;
-        let count = usize::try_from((self.length - self.offset).min(buffer_len))
-            .map_err(|_| io::Error::other("payload length exceeds host width"))?;
-        PayloadSource::read_exact(self.source, self.offset, &mut buffer[..count])
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        self.offset = self
-            .offset
-            .checked_add(count as u64)
-            .ok_or_else(|| io::Error::other("payload reader offset overflow"))?;
-        Ok(count)
-    }
-}
-impl<P: PayloadSource> OfflineSequentialPayloadReader<'_, P> {
-    fn finish(self) -> Result<(), String> {
-        if self.offset != self.length {
-            return Err(format!(
-                "payload reader consumed {} of {} bytes",
-                self.offset, self.length
-            ));
-        }
-        self.source
-            .ensure_exhausted(self.length)
-            .map_err(|error| format!("failed to validate exact payload source: {error}"))
-    }
 }
 fn build_streaming_file_plan<P: PayloadSource>(
     source: &mut P,
@@ -1342,48 +1104,6 @@ fn build_streaming_directory_plan(
         .map_err(|error| format!("invalid streaming directory plan: {error}"))?;
     Ok(plan)
 }
-fn ensure_streaming_manifest_alignment<P: PayloadSource>(
-    manifest: &ManifestV1,
-    plan: &CarBuildPlan,
-    source: &mut P,
-    source_label: &str,
-) -> Result<(), String> {
-    if manifest.content_length != plan.content_length
-        || manifest.chunk_digest_sha3_256 != compute_chunk_plan_digest_sha3(&plan.chunks)
-    {
-        return Err(format!(
-            "manifest geometry differs from the exact {source_label} plan"
-        ));
-    }
-    let mut car_reader = OfflineSequentialPayloadReader::new(&mut *source, plan.content_length);
-    let stats = CarStreamingWriter::new(plan)
-        .write_from_reader(&mut car_reader, io::sink())
-        .map_err(|error| format!("failed to rebuild canonical {source_label} CAR: {error}"))?;
-    car_reader.finish()?;
-    if stats.root_cids != vec![manifest.root_cid.clone()]
-        || stats.dag_codec != manifest.dag_codec.0
-        || stats.payload_bytes != plan.content_length
-        || stats.chunk_count != plan.chunks.len()
-        || stats.car_size != manifest.car_size
-        || stats.car_archive_digest.as_bytes() != &manifest.car_digest
-    {
-        return Err(format!(
-            "manifest CAR commitments differ from the exact {source_label} payload"
-        ));
-    }
-    let mut store = ChunkStore::with_profile(plan.chunk_profile);
-    store
-        .ingest_plan_source(plan, source)
-        .map_err(|error| format!("failed to rebuild {source_label} PoR tree: {error}"))?;
-    PayloadSource::ensure_exhausted(source, plan.content_length)
-        .map_err(|error| format!("failed to validate {source_label} PoR source: {error}"))?;
-    if store.por_tree().root() != &manifest.por_root {
-        return Err(format!(
-            "manifest PoR root differs from the exact {source_label} payload"
-        ));
-    }
-    Ok(())
-}
 fn ensure_streaming_directory_manifest_alignment(
     manifest: &ManifestV1,
     plan: &CarBuildPlan,
@@ -1402,15 +1122,7 @@ fn ingest(
 ) -> Result<(), String> {
     let manifest_bytes =
         read_bounded_por_file(&manifest_path, "manifest", MAX_MANIFEST_ENCODED_BYTES)?;
-    let manifest: ManifestV1 = decode_manifest_v1_canonical(&manifest_bytes)
-        .map_err(|err| format!("failed to parse manifest: {err}"))?;
-    let policy = PinPolicyConstraints {
-        require_council_signatures: true,
-        ..PinPolicyConstraints::default()
-    };
-    validate_manifest(&manifest, &policy)
-        .map_err(|error| format!("failed to validate manifest: {error}"))?;
-    enforce_ingest_capacity(manifest.content_length, max_capacity_bytes)?;
+    let manifest = decode_preseed_manifest(&manifest_bytes, max_capacity_bytes)?;
     let chunk_profile = chunk_profile_from_manifest(&manifest)?;
     let mut stable_file_source = match &payload_source {
         IngestPayloadSource::File(payload_path) => Some(open_exact_file_payload(
@@ -1436,12 +1148,7 @@ fn ingest(
                         )
                     })?;
             ensure_streaming_manifest_alignment(&manifest, &plan, &mut source, "file")?;
-            let mut reader =
-                OfflineSequentialPayloadReader::new(&mut source, manifest.content_length);
-            let manifest_id = backend
-                .ingest_manifest(&manifest, &plan, &mut reader)
-                .map_err(|err| format!("failed to ingest manifest: {err}"))?;
-            reader.finish()?;
+            let manifest_id = ingest_preseed_payload(&backend, &manifest, &plan, &mut source)?;
             (plan, manifest_id)
         }
         IngestPayloadSource::Directory(payload_dir) => {
@@ -1455,11 +1162,7 @@ fn ingest(
             ensure_streaming_directory_manifest_alignment(&manifest, &plan, &payload_dir)?;
             let mut source = DirectoryPayload::new(&payload_dir, &plan.files)
                 .map_err(|error| format!("failed to open directory ingest source: {error}"))?;
-            let mut reader = OfflineSequentialPayloadReader::new(&mut source, plan.content_length);
-            let manifest_id = backend
-                .ingest_manifest(&manifest, &plan, &mut reader)
-                .map_err(|err| format!("failed to ingest manifest: {err}"))?;
-            reader.finish()?;
+            let manifest_id = ingest_preseed_payload(&backend, &manifest, &plan, &mut source)?;
             (plan, manifest_id)
         }
     };
@@ -1581,19 +1284,7 @@ fn ingest_por_command(args: Vec<String>) -> Result<(), String> {
             ));
         }
     }
-    let handle = NodeHandle::try_new(storage_config).map_err(|err| {
-        format!(
-            "failed to initialise SoraFS runtime from {}: {err}",
-            data_dir.display()
-        )
-    })?;
-    handle
-        .record_por_challenge_with_authority_update(&challenge)
-        .map_err(|err| format!("failed to record challenge: {err}"))?;
-    handle
-        .record_por_proof_with_authority_update(&proof, &proof.signature.public_key)
-        .map_err(|err| format!("failed to record proof: {err}"))?;
-    let verdict_snapshot = if let Some(verdict_path) = opts.verdict_path {
+    let verdict = if let Some(verdict_path) = opts.verdict_path {
         let verdict_bytes = read_bounded_por_file(
             &verdict_path,
             "verdict",
@@ -1613,19 +1304,13 @@ fn ingest_por_command(args: Vec<String>) -> Result<(), String> {
         if verdict.manifest_digest != proof.manifest_digest {
             return Err("verdict manifest digest mismatches proof".to_string());
         }
-        let embedded_auditor_keys = verdict
-            .auditor_signatures
-            .iter()
-            .map(|signature| signature.public_key.clone())
-            .collect::<Vec<_>>();
-        let outcome = handle
-            .record_por_verdict_with_authority_update(&verdict, &embedded_auditor_keys, 1)
-            .map(|(outcome, _update)| outcome)
-            .map_err(|err| format!("failed to record verdict: {err}"))?;
-        Some((verdict, outcome))
+        Some(verdict)
     } else {
         None
     };
+    let stats = inspect_por_metadata_v1(&challenge, &proof, verdict.as_ref())
+        .map_err(|err| format!("invalid PoR metadata: {err}"))?;
+    let verdict_snapshot = verdict.zip(stats);
     let summary = build_por_summary(
         &opts.manifest_id,
         &challenge,
@@ -1655,11 +1340,11 @@ fn build_por_summary(
     manifest_id: &Option<String>,
     challenge: &PorChallengeV1,
     proof: &PorProofV1,
-    verdict: Option<&(AuditVerdictV1, PorVerdictOutcome)>,
+    verdict: Option<&(AuditVerdictV1, PorVerdictStats)>,
 ) -> norito::json::Map {
     use norito::json::{Map, Value};
     let mut map = Map::new();
-    map.insert("status".to_owned(), Value::from("accepted"));
+    map.insert("status".to_owned(), Value::from("metadata_valid"));
     if let Some(id) = manifest_id {
         map.insert("manifest_id_hex".to_owned(), Value::from(id.clone()));
     }
@@ -1687,13 +1372,13 @@ fn build_por_summary(
     );
     if let Some((verdict, outcome)) = verdict {
         map.insert(
-            "verdict".to_owned(),
+            "claimed_verdict".to_owned(),
             Value::Object(render_verdict_summary(verdict, outcome)),
         );
     }
     map
 }
-fn render_verdict_summary(verdict: &AuditVerdictV1, outcome: &PorVerdictOutcome) -> Map {
+fn render_verdict_summary(verdict: &AuditVerdictV1, outcome: &PorVerdictStats) -> Map {
     let mut map = Map::new();
     let outcome_literal = match verdict.outcome {
         AuditOutcomeV1::Success => "success",
@@ -1703,25 +1388,15 @@ fn render_verdict_summary(verdict: &AuditVerdictV1, outcome: &PorVerdictOutcome)
     map.insert("outcome".to_owned(), Value::from(outcome_literal));
     map.insert(
         "success_samples".to_owned(),
-        Value::from(outcome.stats.success_samples),
+        Value::from(outcome.success_samples),
     );
     map.insert(
         "failed_samples".to_owned(),
-        Value::from(outcome.stats.failed_samples),
+        Value::from(outcome.failed_samples),
     );
     if let Some(reason) = verdict.failure_reason.clone() {
         map.insert("failure_reason".to_owned(), Value::from(reason));
     }
-    if let Some(task_id) = outcome.repair_task_id {
-        map.insert(
-            "repair_task_id_hex".to_owned(),
-            Value::from(hex::encode(task_id)),
-        );
-    }
-    map.insert(
-        "consecutive_failures".to_owned(),
-        Value::from(outcome.consecutive_failures),
-    );
     map.insert(
         "decided_at_unix".to_owned(),
         Value::from(verdict.decided_at),
@@ -1828,39 +1503,6 @@ fn export(
     );
     print_json(root)?;
     Ok(())
-}
-fn chunk_profile_from_manifest(manifest: &ManifestV1) -> Result<ChunkProfile, String> {
-    if let Some(descriptor) =
-        chunker_registry::lookup(sorafs_car::ProfileId(manifest.chunking.profile_id.0))
-    {
-        if descriptor.multihash_code != manifest.chunking.multihash_code {
-            return Err(format!(
-                "manifest multihash code {} does not match registered profile {}",
-                manifest.chunking.multihash_code, descriptor.multihash_code
-            ));
-        }
-        Ok(descriptor.profile)
-    } else {
-        if manifest.chunking.multihash_code != BLAKE3_256_MULTIHASH_CODE {
-            return Err(format!(
-                "unknown chunker profile id {} with unsupported multihash code {}",
-                manifest.chunking.profile_id.0, manifest.chunking.multihash_code
-            ));
-        }
-        if manifest.chunking.min_size == 0
-            || manifest.chunking.target_size == 0
-            || manifest.chunking.max_size == 0
-            || manifest.chunking.break_mask == 0
-        {
-            return Err("manifest chunking profile fields must be non-zero".to_string());
-        }
-        Ok(ChunkProfile {
-            min_size: manifest.chunking.min_size as usize,
-            target_size: manifest.chunking.target_size as usize,
-            max_size: manifest.chunking.max_size as usize,
-            break_mask: manifest.chunking.break_mask as u64,
-        })
-    }
 }
 fn write_json_file(path: &Path, value: Value) -> Result<(), String> {
     let text = json::to_string_pretty(&value).map_err(|err| err.to_string())?;
@@ -1983,6 +1625,11 @@ fn print_json(map: Map) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sorafs_car::{ChunkStore, compute_chunk_plan_digest_sha3};
+    use sorafs_manifest::{
+        BLAKE3_256_MULTIHASH_CODE, operator_preseed::OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1,
+    };
+    use sorafs_node::operator_preseed::ingest::enforce_ingest_capacity;
     use std::fs::File;
     use tempfile::TempDir;
 
@@ -2184,13 +1831,13 @@ mod tests {
         let index = backend.root_dir().join("index.norito");
         let before_metadata = fs::read(&metadata).expect("metadata before");
         let before_index = fs::read(&index).expect("index before");
-        let artifact = PreparedPreseedArtifact {
+        let artifact = PreseedContent {
             manifest_bytes: manifest.encode().expect("manifest bytes"),
             manifest,
             plan,
-            payload_source: IngestPayloadSource::File(root.join("unused-payload")),
         };
-        verify_exact_preseed_artifact(&backend, &artifact, &mut InMemoryPayload::new(&payload))
+        artifact
+            .ingest_or_verify(&backend, &mut InMemoryPayload::new(&payload), false)
             .expect("exact multichunk verification");
         assert_eq!(
             fs::read(&metadata).expect("metadata after"),
@@ -2207,18 +1854,16 @@ mod tests {
         let mut wrong = payload.clone();
         *wrong.last_mut().expect("last byte") ^= 1;
         assert!(
-            verify_exact_preseed_artifact(&backend, &artifact, &mut InMemoryPayload::new(&wrong))
+            artifact
+                .ingest_or_verify(&backend, &mut InMemoryPayload::new(&wrong), false)
                 .is_err()
         );
         let mut wrong_geometry = artifact;
         wrong_geometry.plan.chunks[1].offset += 1;
         assert!(
-            verify_exact_preseed_artifact(
-                &backend,
-                &wrong_geometry,
-                &mut InMemoryPayload::new(&payload)
-            )
-            .is_err()
+            wrong_geometry
+                .ingest_or_verify(&backend, &mut InMemoryPayload::new(&payload), false)
+                .is_err()
         );
     }
     #[test]

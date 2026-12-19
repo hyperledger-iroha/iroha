@@ -1,8 +1,14 @@
 //! Resumable transport for the signed DA ingest request.
 
+use iroha_crypto::HashOf;
 use iroha_data_model::{
     NetworkId,
-    da::{ingest::DaIngestRequest, types::BlobDigest},
+    da::{
+        ingest::DaIngestRequest,
+        types::{BlobClass, BlobDigest, MetadataEncryption, MetadataVisibility},
+    },
+    taikai::TaikaiStreamBindingV1,
+    transaction::SignedTransaction,
 };
 use iroha_model_base::topology::LaneId;
 use norito::derive::{JsonDeserialize, JsonSerialize};
@@ -20,14 +26,54 @@ pub const DA_UPLOAD_REQUEST_MAX_BYTES: usize = 4 * DA_UPLOAD_PART_BYTES;
 pub struct DaUploadDescriptor {
     /// Genesis-derived network identity.
     pub network_id: NetworkId,
-    /// Lane whose committed admission policy applies.
+    /// Lane named by the opening transaction or ordinary DA admission policy.
     pub lane_id: LaneId,
-    /// Admitted epoch on that lane.
+    /// Replay epoch on that lane.
     pub epoch: u64,
+    /// Paid opening transaction for a Taikai upload. Ordinary DA uses the lane's policy.
+    #[norito(required)]
+    pub stream_transaction: Option<HashOf<SignedTransaction>>,
     /// Total transmitted length in bytes.
     pub wire_bytes: u64,
     /// BLAKE3 digest of the exact transmitted bytes.
     pub wire_hash: BlobDigest,
+}
+
+impl DaUploadDescriptor {
+    /// Read the immutable stream identifier carried by the signed ingest request.
+    /// Torii authenticates the transaction against the committed execution result.
+    ///
+    /// # Errors
+    /// Rejects missing, repeated, noncanonical or private Taikai references and an
+    /// epoch inconsistent with the transaction.
+    pub fn stream_for_request(
+        request: &DaIngestRequest,
+    ) -> Result<Option<HashOf<SignedTransaction>>, &'static str> {
+        if request.blob_class != BlobClass::TaikaiSegment {
+            return Ok(None);
+        }
+        let mut matches = request
+            .metadata
+            .items
+            .iter()
+            .filter(|item| item.key == "taikai.stream_transaction");
+        let entry = matches.next().ok_or("missing Taikai stream transaction")?;
+        if matches.next().is_some()
+            || entry.visibility != MetadataVisibility::Public
+            || entry.encryption != MetadataEncryption::None
+        {
+            return Err("expected one public Taikai stream transaction");
+        }
+        let text =
+            std::str::from_utf8(&entry.value).map_err(|_| "invalid Taikai transaction encoding")?;
+        let hash: HashOf<SignedTransaction> = text
+            .parse()
+            .map_err(|_| "invalid Taikai transaction hash")?;
+        if hash.to_string() != text || TaikaiStreamBindingV1::new(hash).epoch() != request.epoch {
+            return Err("Taikai transaction differs from the upload epoch or canonical hash");
+        }
+        Ok(Some(hash))
+    }
 }
 
 /// An authenticated part-transfer request.
@@ -86,6 +132,42 @@ pub struct DaUploadProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_descriptor_requires_an_explicit_stream_hash_or_null() {
+        use iroha_crypto::Hash;
+        let hash = HashOf::from_untyped_unchecked(Hash::new(b"paid stream"));
+        for stream_transaction in [None, Some(hash)] {
+            let upload = DaUploadDescriptor {
+                network_id: NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+                    Hash::new(b"genesis"),
+                )),
+                lane_id: LaneId::SINGLE,
+                epoch: stream_transaction.map_or(1, |tx| TaikaiStreamBindingV1::new(tx).epoch()),
+                stream_transaction,
+                wire_bytes: 1,
+                wire_hash: BlobDigest::new([0x55; 32]),
+            };
+            let encoded = norito::json::to_vec(&upload).unwrap();
+            assert_eq!(
+                norito::json::from_slice::<DaUploadDescriptor>(&encoded).unwrap(),
+                upload
+            );
+            let mut fields = norito::json::to_value(&upload).unwrap();
+            let value = fields
+                .as_object_mut()
+                .unwrap()
+                .remove("stream_transaction")
+                .unwrap();
+            if stream_transaction.is_some() {
+                assert!(value.as_str().unwrap().starts_with("hash:"));
+            } else {
+                assert!(value.is_null());
+            }
+            let missing = norito::json::to_vec(&fields).unwrap();
+            assert!(norito::json::from_slice::<DaUploadDescriptor>(&missing).is_err());
+        }
+    }
 
     #[test]
     fn wire_digest_has_one_fixed_length_byte_array() {

@@ -368,17 +368,20 @@ def test_relation_values_are_the_recorded_arithmetic() -> None:
         )
         == 10_485_760
     )
-    assert values["transport.frame_overhead_bytes"] == 264_224
-    assert values["transport.chain_frame_limit_bytes"] == 17_305_664
-    # A 16 MiB payload needs 17,305,664 bytes of frame for a sync response.
+    assert values["transport.ml_dsa_signature_len"] == 3_309
+    assert values["transport.max_signature_bundle_bytes"] == 31 * 3_309
+    assert values["rs16.max_availability_frame_bytes"] == 3_424_497
+    assert values["transport.frame_overhead_bytes"] == 5_970_122
+    assert values["transport.chain_frame_limit_bytes"] == 28_717_460
+    # A 16 MiB payload needs 28,717,460 bytes of frame for a sync response.
     target = {**values, "block.max_block_bytes": 16 * MIB}
     assert (
         evaluate(
             "block.max_block_bytes + 2 * transport.frame_overhead_bytes", target, "test"
         )
-        == 17_305_664
+        == 28_717_460
     )
-    assert values["transport.max_plaintext_frame_bytes"] == 17_825_792
+    assert values["transport.max_plaintext_frame_bytes"] == 32 * MIB
     # The largest payload for which a feasible sync setting exists today.
     assert (
         evaluate(
@@ -389,6 +392,27 @@ def test_relation_values_are_the_recorded_arithmetic() -> None:
         == 16_777_216
     )
     assert evaluate("ceil_div(7, 2) == 4 and max(1, 2) == 2", values, "test") is True
+
+
+def test_privacy_action_context_reserves_the_complete_signed_x509_frame() -> None:
+    """Exercise the recorded inequality at the same boundaries as the chain policy."""
+    values = {item["id"]: item["value"] for item in CONTRACT["bounds"]}
+    rule = relation(CONTRACT, "privacy_action_context_fits_transaction")
+    assert rule["expect"] == {"today": "holds", "x2_target": "holds"}
+    # The four-validator test fixes this minimum independently of the contract.
+    minimum = 9_900_189
+    assert values["transaction.max_signatures"] == 16
+    assert values["transaction.max_signer_bytes"] == 11_884
+    assert values["transaction.maximal_action_framing_bytes"] == 9_888 + 317
+    for cap, signers, fits in (
+        (minimum - 317, 16, False),  # Omitting the signed attachment.
+        (minimum - 1, 16, False),
+        (minimum, 16, True),
+        (values["transaction.max_tx_bytes"], 65, True),
+        (values["transaction.max_tx_bytes"], 66, False),
+    ):
+        probe = {**values, "transaction.max_tx_bytes": cap, "transaction.max_signatures": signers}
+        assert CHECKER["evaluate_relation"](rule["expr"], probe, rule["id"]) is fits, (cap, signers)
 
 
 def test_node_local_validity_bounds_are_defects_owned_by_a_task() -> None:
@@ -1394,6 +1418,40 @@ def test_a_value_bound_into_state_but_compared_nowhere_is_recorded_unenforced() 
     assert_fails(edited(observation_gone), "private_settlement.rs no longer contains")
 
 
+def test_stock_replay_and_settlement_share_the_game_product_limits() -> None:
+    """The checkpoint and worst-case traversal belong to the same game profile."""
+    groups = CONTRACT["completeness"]["excluded"]
+    game, = (
+        group for group in groups
+        if any("RACE_MAX_TICKS_V1" in file["symbols"] for file in group.get("files", []))
+    )
+    limits = {file["path"]: file["exprs"] for file in game["files"]}
+    assert limits["crates/iroha_data_model/src/game.rs"]["GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1"] == (
+        "512 * 1024"
+    )
+    assert limits["crates/iroha_core/src/gas.rs"]["STOCK_MAX_SLOT_TICKS"] == (
+        "iroha_data_model::execution_proofs::RACE_MAX_TICKS_V1 as u64 * 8"
+    )
+
+
+def test_pq_archive_quorum_tracks_the_same_fault_bound_as_the_committee() -> None:
+    """The archive derives its maximum quorum from the same f as the validator set."""
+    topology = "crates/iroha_model_base/src/topology.rs"
+    archive = "crates/iroha_core/src/sumeragi/finality/pq/archive.rs"
+    entries = {
+        (file["path"], symbol): file
+        for group in CONTRACT["completeness"]["excluded"]
+        for file in group.get("files", [group])
+        for symbol in file["symbols"]
+    }
+    faults = entries[topology, "MAX_FAULTS_PER_HEIGHT"]
+    assert set(faults["term_of"]["MAX_FAULTS_PER_HEIGHT"]) == {
+        f"{topology}: MAX_VALIDATORS_PER_HEIGHT",
+        f"{archive}: MAX_QUORUM",
+    }
+    assert entries[archive, "MAX_QUORUM"]["exprs"]["MAX_QUORUM"] == "2 * MAX_FAULTS_PER_HEIGHT + 1"
+
+
 def test_every_limit_in_an_owner_file_is_listed_or_excluded() -> None:
     """The inventory cannot silently omit a limit an owner file or directory defines."""
     section = CONTRACT["completeness"]
@@ -2108,7 +2166,7 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
         assert item["source"] == "committed" and "defect" not in item
     carrier = bound(CONTRACT, "transaction.private_settlement_max_carrier_bytes")
     assert carrier["value"] == 4 * MIB
-    assert {site["stage"] for site in carrier["enforcement"]} >= {"follower"}
+    assert {site["stage"] for site in carrier["enforcement"]} >= {"follower", "torii"}
     includable = relation(CONTRACT, "private_settlement_carrier_within_includable_transaction")
     assert includable["expect"] == {"today": "holds", "x2_target": "holds"}
     assert "open" not in includable and includable["enforcement"]
@@ -3217,8 +3275,25 @@ def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> Non
         for site in proposer["enforcement"]
         if site["path"] == "crates/iroha_core/src/sumeragi/payload.rs"
     )
-    # Fourteen committed-policy sites and one global-packing site are mutated below.
-    assert len(cases) == 15
+    # Fifteen committed-policy sites (including both callers of the shared policy
+    # check) and one global-packing site are mutated below.
+    assert len(cases) == 16
+    # Both admission paths must reserve the continuation before accepting a
+    # Register. The signed frame alone can fit when the continuation cannot.
+    carrier = bound(CONTRACT, "transaction.private_settlement_max_carrier_bytes")
+    assert {
+        site["stage"] for site in carrier["enforcement"]
+        if "private_settlement_required_continuation_bytes_v1(" in site["contains"]
+    } == {"follower", "torii"}
+    for record in (
+        carrier,
+        bound(CONTRACT, "transaction.private_settlement_cleanup_frame_bytes"),
+        bound(CONTRACT, "transaction.private_settlement_max_carrier_signers"),
+        bound(CONTRACT, "transaction.max_signer_bytes"),
+        bound(CONTRACT, "transaction.maximal_action_framing_bytes"),
+        relation(CONTRACT, "privacy_action_context_fits_transaction"),
+    ):
+        cases.extend((record["id"], site) for site in record["enforcement"])
     assert len(
         {(owner, site["path"], CHECKER["normalize"](site["contains"])) for owner, site in cases}
     ) == len(cases)
@@ -3581,6 +3656,19 @@ def test_mutation_sweep_changes_every_limit_of_a_scope_and_reports_survivors() -
     # The current commitment owner holds one named limit; the blinded check must
     # expose that exact surviving mutation. The retired attestation owner is gone.
     assert changed == 1 and survivors == ["crates/iroha_data_model/src/sccp/commitment.rs: SCCP_HISTORY_MAX_SIZE_V1"]
+
+
+def test_signature_limit_ignores_const_generic_parameters() -> None:
+    source = (
+        "impl SharedDomain for Domain { const MAX: usize = MAX_SIGNATURE_BUNDLE_BYTES; }\n"
+        "struct SignatureBytes<const MAX: usize>(Storage);\n"
+        "impl<\n    const MAX: usize,\n    const LIMIT: usize,\n> SignatureBytes<MAX> {}\n"
+    )
+    scope = {"path": "signatures.rs", "kind": "const"}
+    assert CHECKER["scope_symbols"](source, scope, "x") == ["MAX"]
+    assert CHECKER["scope_expression"](source, scope, "MAX", "x") == "MAX_SIGNATURE_BUNDLE_BYTES"
+    changed = CHECKER["mutate_limit"](source, scope, "MAX", "x")
+    assert changed == source.replace("MAX_SIGNATURE_BUNDLE_BYTES", "1")
 
 
 def test_definition_reader_and_limit_mutation(tmp_path: Path) -> None:
@@ -5036,7 +5124,7 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         "crates/iroha_data_model/src/nexus/runtime_catalog.rs: MAX_NEXUS_RUNTIME_CATALOG_BYTES",
     ]
     # This imported term has a dedicated fixed-geometry classification. Pin its
-    # exact owner, expressions, consumer and reason instead of relabelling it.
+    # exact owner, expressions, consumers and reason instead of relabelling it.
     geometry_term = ("crates/iroha_model_base/src/topology.rs", "MAX_FAULTS_PER_HEIGHT")
     geometry_holder, geometry_reason = holders[geometry_term]
     assert geometry_holder["symbols"] == ["MAX_FAULTS_PER_HEIGHT", "MAX_VALIDATORS_PER_HEIGHT"]
@@ -5046,30 +5134,50 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     }
     assert geometry_holder["term_of"] == {
         "MAX_FAULTS_PER_HEIGHT": [
-            "crates/iroha_model_base/src/topology.rs: MAX_VALIDATORS_PER_HEIGHT"
+            "crates/iroha_core/src/sumeragi/finality/pq/archive.rs: MAX_QUORUM",
+            "crates/iroha_model_base/src/topology.rs: MAX_VALIDATORS_PER_HEIGHT",
         ]
     }
     assert excluded_terms[geometry_term] == geometry_holder["term_of"]["MAX_FAULTS_PER_HEIGHT"]
     assert geometry_reason == (
-        "Committee geometry is a fixed protocol admission structure: exactly 3f + 1 "
-        "validators for 1 <= f <= 10. These unchanged constants moved to the "
-        "model-base topology owner. The exact geometry is distinct from the larger "
-        "generic frame-sizing ceiling transport.max_committee_size; neither is a "
-        "local tuning knob."
+        "Committee geometry fixes 3f + 1 validators for 1 <= f <= 10. The PQ archive "
+        "derives a ceiling of 2f + 1 votes at the largest committee size. Verification "
+        "still requires exactly the actual committee's quorum. The separate "
+        "transport.max_committee_size sizes generic frames."
     )
-    # The fixed BLS key width in the query committee's allocation geometry is pinned the same way.
-    bls_term = ("crates/iroha_crypto/src/signature/bls/consensus.rs", "PUBLIC_KEY_LEN")
-    bls_holder, bls_reason = holders[bls_term]
-    assert bls_holder["symbols"] == ["PUBLIC_KEY_LEN"]
-    assert bls_holder["exprs"] == {"PUBLIC_KEY_LEN": "48"}
-    assert bls_holder["term_of"] == {
-        "PUBLIC_KEY_LEN": ["crates/iroha_core/src/sumeragi/crypto.rs: maximum_query_committee_allocation_bytes"]
-    }
-    assert excluded_terms[bls_term] == bls_holder["term_of"]["PUBLIC_KEY_LEN"]
-    assert bls_reason.startswith(
-        "Closed native BLS authority allocation geometry, not a new request or protocol ceiling."
-    )
-    assert "The 48-byte constant is the fixed canonical BLS-normal compressed public-key width" in bls_reason
+    # The allocation now compares both layouts directly. Only BLS needs pairing storage.
+    committee = "crates/iroha_core/src/sumeragi/crypto.rs"
+    allocation = "maximum_query_committee_allocation_bytes"
+    owner, allocation_reason = holders[committee, allocation]
+    expression = owner["exprs"][allocation]
+    assert "demand(iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES, false)?" in expression
+    assert ".max(demand(consensus::PUBLIC_KEY_LEN, true)?)" in expression
+    assert CHECKER["comparison_scan"](expression)["plain"] == {"ML_DSA_65_PUBLIC_KEY_BYTES", "PUBLIC_KEY_LEN"}
+    assert bound(CONTRACT, "transport.ml_dsa_65_public_key_bytes")["value"] == 1952
+    # Conservative import resolution includes both public definitions of PUBLIC_KEY_LEN.
+    bls = "crates/iroha_crypto/src/signature/bls/consensus.rs"
+    mldsa = "crates/iroha_crypto/src/signature/mldsa_consensus.rs"
+    for path, width in ((bls, "48"), (mldsa, "ML_DSA_65_PUBLIC_KEY_BYTES")):
+        key = (path, "PUBLIC_KEY_LEN")
+        holder, _ = holders[key]
+        assert holder["symbols"] == ["PUBLIC_KEY_LEN"]
+        assert holder["exprs"] == {"PUBLIC_KEY_LEN": width}
+        assert "PUBLIC_KEY_LEN" in imported[path]
+        assert "term_of" not in holder and key not in excluded_terms
+        source = CHECKER["_read"](ROOT, path, "test")
+        old = f"PUBLIC_KEY_LEN: usize = {width};"
+        assert source.count(old) == 1
+        found = _with_override(path, source.replace(old, "PUBLIC_KEY_LEN: usize = 1;"))
+        assert any(f"{path}: the excluded limit `PUBLIC_KEY_LEN` is now `1`" in item for item in found), found
+    assert holders[bls, "PUBLIC_KEY_LEN"][1] == allocation_reason
+    assert "larger of the 31-member ML-DSA and BLS layouts, including pairing storage for BLS" in allocation_reason
+    assert "The BLS key encoding is fixed at 48 bytes." in allocation_reason
+    assert "transport.ml_dsa_65_public_key_bytes" in holders[mldsa, "PUBLIC_KEY_LEN"][1]
+    source = CHECKER["_read"](ROOT, committee, "test")
+    paired = "demand(consensus::PUBLIC_KEY_LEN, true)"
+    assert source.count(paired) == 1
+    found = _with_override(committee, source.replace(paired, "demand(consensus::PUBLIC_KEY_LEN, false)"))
+    assert any(f"{committee}: the excluded limit `{allocation}`" in item for item in found), found
     swap_path = "crates/iroha_data_model/src/nexus/private_swap.rs"
     swap_depth = (swap_path, "PRIVATE_SWAP_DEPTH_V1")
     assert excluded_terms[swap_depth] == [f"{swap_path}: PRIVATE_SWAP_BIN_COUNT_V1"]
@@ -5093,19 +5201,41 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     )
     assert bound_reason == reason
     assert reason.startswith("Settlement pool capacity and anchor freshness")
+    # SCCP subtracts the committee pin margin from the maximum outbound lifetime.
+    params = "crates/iroha_data_model/src/sccp/params.rs"
+    pin_margin = (params, "SCCP_PIN_MARGIN_MS_V1")
+    assert excluded_terms[pin_margin] == [f"{params}: SCCP_MAX_OUTBOUND_TTL_MS_V1"]
+    assert holders[pin_margin][0]["exprs"][pin_margin[1]] == "86_400_000"
+    assert holders[pin_margin][1].startswith("SCCP protocol time windows and the fixed exempt-quota value")
+    # The sample count and row size bound the witness bundle, which in turn bounds Torii ingress.
+    witness = "crates/sorafs_node/src/por/witness.rs"
+    bundle = f"{witness}: POR_WITNESSES_MAX_BYTES_V1"
+    por_terms = {
+        ("crates/sorafs_manifest/src/por.rs", "POR_PROOF_MAX_SAMPLES_V1"): ("500", bundle),
+        (witness, "POR_WITNESS_ROW_MAX_BYTES_V1"): ("18 * 1024", bundle),
+        (witness, "POR_WITNESSES_MAX_BYTES_V1"): (
+            "(POR_WITNESS_ROW_MAX_BYTES_V1 + 1) * POR_PROOF_MAX_SAMPLES_V1 - 1",
+            "crates/iroha_torii/src/routing.rs: POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1",
+        ),
+    }
+    for key, (expression, consumer) in por_terms.items():
+        holder, reason = holders[key]
+        assert excluded_terms[key] == [consumer]
+        assert holder["exprs"][key[1]] == expression
+        assert reason.startswith("The SoraFS services of Torii")
+    keys = "crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs"
+    key_width, key_reason = holders[keys, "WIDTH"]
+    assert "fixed 42-column order and 37-column bit traces" in key_reason
+    assert terms[keys] == key_width["term_of"]
     # Every other term retains the general term classification.
     for key in excluded_terms:
-        if key not in (geometry_term, bls_term, swap_depth, slots):
+        if key[0] == keys:
+            assert holders[key] == (key_width, key_reason)
+        elif key not in (geometry_term, swap_depth, slots, pin_margin) and key not in por_terms:
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.
     for path, old, new, symbol in (
-        (
-            "crates/iroha_crypto/src/signature/bls/consensus.rs",
-            "PUBLIC_KEY_LEN: usize = 48;",
-            "PUBLIC_KEY_LEN: usize = 1;",
-            "PUBLIC_KEY_LEN",
-        ),
         (
             "crates/iroha_data_model/src/soranet/vpn.rs",
             "const VPN_HEADER_LEN: usize = 42;",
@@ -6795,9 +6925,48 @@ def test_every_constant_the_path_crates_import_is_classified() -> None:
     assert ("crates/sorafs_manifest/src/token.rs", "STREAM_TOKEN_MAX_STREAMS_V1") in excluded
 
 
+def test_imported_circuit_widths_pin_both_key_gadgets_and_their_terms() -> None:
+    """Keep every circuit dimension found by the conservative WIDTH import scan."""
+    prototype = "crates/fastpq_prover/src/state_commitment_prototypes/"
+    keys = prototype + "key_gadgets.rs"
+    widths = {
+        keys: "ORDER_RIGHT_LIMB + 2 | BIT_VALUE + ENCODED_BITS_PER_BYTE",
+        prototype + "poseidon2.rs": "12",
+        prototype + "rescue.rs": "12",
+        "crates/iroha_pasta/src/poseidon/mod.rs": "3",
+        "crates/iroha_plonk_gadgets/src/range/algebraic15.rs": "9",
+    }
+    holders = {
+        holder["path"]: holder
+        for group in CONTRACT["completeness"]["excluded"]
+        for holder in group.get("files", [group])
+        if holder.get("path") in widths and "WIDTH" in holder["symbols"]
+    }
+    assert {path: row["exprs"]["WIDTH"] for path, row in holders.items()} == widths
+    terms = holders[keys]["term_of"]
+    assert set(terms) == set(holders[keys]["symbols"]) - {"WIDTH"}
+    assert len(terms) == 11
+    assert terms["LANE_WIDTH"] == [f"{keys}: BIT_LIMB", f"{keys}: ORDER_PREFIX"]
+    assert terms["ORDER_RIGHT_LIMB"] == terms["BIT_VALUE"] == [f"{keys}: WIDTH"]
+    assert terms["ENCODED_BITS_PER_BYTE"] == [f"{keys}: BIT_VALUE", f"{keys}: WIDTH"]
+    # Dropping a term changes both the width and the list of columns that use it.
+    source = CHECKER["_read"](ROOT, keys, "test")
+    found = _with_override(keys, source.replace(
+        "WIDTH: usize = BIT_VALUE + ENCODED_BITS_PER_BYTE;", "WIDTH: usize = BIT_VALUE + 1;"
+    ))
+    assert len(found) == 2, found
+    assert any("the excluded limit `WIDTH`" in problem for problem in found), found
+    assert any("the term `ENCODED_BITS_PER_BYTE`" in problem for problem in found), found
+
+
 def test_changing_an_imported_constant_in_memory_fails_the_checker() -> None:
     """A constant another crate defines is pinned: its change is reported by name."""
     cases = (
+        # Change the second WIDTH without changing its terms, then a term shared by both AIRs.
+        ("crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs",
+         "WIDTH: usize = BIT_VALUE + ENCODED_BITS_PER_BYTE;", "WIDTH: usize = BIT_VALUE + ENCODED_BITS_PER_BYTE + 1;", "`WIDTH`"),
+        ("crates/fastpq_prover/src/state_commitment_prototypes/key_gadgets.rs",
+         "LANE_WIDTH: usize = 11;", "LANE_WIDTH: usize = 10;", "`LANE_WIDTH`"),
         ("crates/iroha_model_base/src/name.rs", "MAX_NAME_BYTES: usize = 255;", "MAX_NAME_BYTES: usize = 256;", "transaction.name_max_bytes"),
         ("crates/sorafs_manifest/src/token.rs", "STREAM_TOKEN_MAX_STREAMS_V1: u16 = 1_024;", "STREAM_TOKEN_MAX_STREAMS_V1: u16 = 1_025;", "`STREAM_TOKEN_MAX_STREAMS_V1`"),
         ("crates/iroha_crypto/src/merkle_map/ordered_range.rs", "MAX_NORITO_TREE_ENTRIES: usize = 65_536;", "MAX_NORITO_TREE_ENTRIES: usize = 1;", "`MAX_NORITO_TREE_ENTRIES`"),

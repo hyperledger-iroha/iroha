@@ -71,7 +71,7 @@ const DIRTY = [[1, `0x${"ff".repeat(32)}`], ...FULL_FILLS];
 const PANIC_ASSERT = ethers.concat([ethers.id("Panic(uint256)").slice(0, 10), ethers.toBeHex(1, 32)]);
 
 // Gas of the library call alone on clean memory (`gasleft()` around it in the
-// harness), measured on EDR 0.12.1 with the locked build. A run above 1.1 × a
+// harness), measured on EDR 0.25.0 with the locked build. A run above 1.1 × a
 // recorded value fails, the rule of §5.4. Osaka prices each of the four MODEXP
 // field reductions of hash-to-G2 at 500 gas instead of 200 (EIP-7883).
 const RECORDED_GAS = Object.freeze({

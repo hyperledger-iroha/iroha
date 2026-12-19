@@ -5,7 +5,12 @@
 //! and snapshot restoration require qualification against the current layout;
 //! no retired-layout decoder is provided. Policy and membership are owner-written;
 //! generic contract state access cannot write these roots.
+use super::asset_context_keys::{uid_policy_text, uid_usage_text};
 use super::*;
+use iroha_allocation::{ChargedBuffer, ChargedBufferError};
+use iroha_data_model::asset::uid::{
+    AllocatedAssetUidPolicyV1, AllocatedAssetUidUsageV1, AssetUidDailyWindowV1,
+};
 use iroha_data_model::{
     asset::{
         AssetBalanceScope,
@@ -13,7 +18,7 @@ use iroha_data_model::{
     },
     isi::error::{AssetTransferAdmissionError, InstructionExecutionError, MathError},
 };
-use iroha_primitives::numeric::Quantity;
+use iroha_primitives::numeric::{Quantity, QuantityAccumulator};
 
 #[path = "asset_uid/wallet_holdings.rs"]
 pub mod wallet_holdings;
@@ -135,9 +140,12 @@ mod sccp_decode_tests {
 
         // Header rejection has precedence over control admission, even with no pool capacity.
         assert!(decode_with_owner::<AssetUidPolicyV1>(Some(&tx.world), &bytes[..4]).is_err());
+        assert!(
+            decode_admitted(tx.world(), &bytes[..4], AllocatedAssetUidPolicyV1::decode).is_err()
+        );
         assert!(!tx.is_execution_deferred());
         assert!(
-            decode_with_owner::<AssetUidPolicyV1>(Some(&tx.world), &bytes).is_err(),
+            decode_admitted(tx.world(), &bytes, AllocatedAssetUidPolicyV1::decode).is_err(),
             "HC974 policy decoder controls must refuse on the original exhausted pool"
         );
         let reason = tx.borrow_execution_deferral().unwrap();
@@ -169,12 +177,136 @@ mod sccp_decode_tests {
         drop(tx);
         let tx = block.transaction();
         let retry_baseline = budget.reserved_bytes();
+        let policy =
+            decode_admitted(tx.world(), &bytes, AllocatedAssetUidPolicyV1::decode).unwrap();
+        assert!(policy.contains(&authority(1)));
+        assert!(budget.reserved_bytes() > retry_baseline);
+        drop(policy);
         assert_eq!(
             decode_with_owner::<AssetUidPolicyV1>(Some(&tx.world), &bytes).unwrap(),
             policy_control_fixture()
         );
         assert_eq!(budget.reserved_bytes(), retry_baseline);
         assert!(!tx.is_execution_deferred());
+    }
+
+    #[test]
+    fn sccp_uid_shared_workspace_charges_the_roster_and_rejects_foreign_controls() {
+        let _pin = crossbeam_epoch::pin();
+        let policy = policy_control_fixture();
+        let bytes = encode(&policy).unwrap();
+        for foreign in [false, true] {
+            let state = blank_state();
+            let mut block = state.block(header(2));
+            let pool = block
+                .world
+                .sccp_committee_generations
+                .allocation_budget()
+                .clone();
+            let other = iroha_allocation::AllocationBudget::new(pool.limit_bytes());
+            block.world.policy_decode_controls = Some(
+                crate::execution_attempt::PolicyDecodeControls::try_new(if foreign {
+                    &other
+                } else {
+                    &pool
+                })
+                .unwrap(),
+            );
+            let tx = block.transaction();
+            let baseline = pool.reserved_bytes();
+            if !foreign {
+                let row =
+                    decode_admitted(tx.world(), &bytes, AllocatedAssetUidPolicyV1::decode).unwrap();
+                assert!(pool.reserved_bytes() > baseline);
+                assert!(row.contains(&authority(1)));
+                drop(row);
+                assert_eq!(pool.reserved_bytes(), baseline);
+            }
+            let held = pool
+                .try_reserve_bytes(pool.limit_bytes() - baseline)
+                .unwrap();
+            assert!(
+                decode_admitted(tx.world(), &bytes, AllocatedAssetUidPolicyV1::decode).is_err()
+            );
+            let reason = tx
+                .borrow_execution_deferral()
+                .expect("a local graph refusal defers the transaction");
+            assert_eq!(reason.allocation_refusal().is_none(), foreign);
+            assert!(reason.allocator_refusal().is_none());
+            assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn sccp_uid_custody_lookup_is_inline_and_scratch_refuses_before_writes() {
+        let _pin = crossbeam_epoch::pin();
+        let definition = policy_control_fixture().asset_definition_id;
+        let source = AssetId::new(definition.clone(), authority(1));
+        let destination = AssetId::new(definition.clone(), authority(2));
+        let amount = Quantity::from(1_u32);
+        let movements = [Movement {
+            source: &source,
+            destination: &destination,
+            amount: &amount,
+            activity: MovementActivity::Payment,
+        }];
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let tx = block.transaction();
+        let world = tx.world();
+        let pool = world.sccp_committee_generations.allocation_budget();
+        let empty = Balances::new(0, pool).unwrap();
+        let held = pool
+            .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
+            .unwrap();
+        assert_eq!(
+            custody_balance(world, &empty, &definition, source.account()),
+            QuantityAccumulator::zero()
+        );
+        assert!(!tx.is_execution_deferred());
+        assert!(precheck_movements(&tx, &movements, 1000).is_err());
+        let expected = std::alloc::Layout::array::<(&AssetId, QuantityAccumulator)>(2)
+            .unwrap()
+            .size();
+        let reason = tx
+            .borrow_execution_deferral()
+            .expect("a local scratch refusal defers the transaction");
+        assert!(
+            matches!(reason.allocation_refusal(), Some(iroha_allocation::AllocationRefusal::Capacity {
+                requested_bytes, ..
+            }) if *requested_bytes == expected)
+        );
+        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+        drop(held);
+    }
+
+    #[test]
+    fn sccp_uid_calendar_scratch_physical_refusal_retires_balance_owners() {
+        let _pin = crossbeam_epoch::pin();
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let tx = block.transaction();
+        let id = AssetId::new(policy_control_fixture().asset_definition_id, authority(1));
+        let amount = Quantity::from(1_u32);
+        let movements = [Movement {
+            source: &id,
+            destination: &id,
+            amount: &amount,
+            activity: MovementActivity::Payment,
+        }];
+        let pool = tx.world().sccp_committee_generations.allocation_budget();
+        let baseline = pool.reserved_bytes();
+        let (result, refused) = crate::test_allocations::refuse_layout_occurrence_during(
+            std::alloc::Layout::new::<activity::Activity>(),
+            0,
+            || precheck_movements(&tx, &movements, 0),
+        );
+        assert!(refused && result.is_err());
+        let reason = tx.borrow_execution_deferral().unwrap();
+        assert!(reason.allocator_refusal().is_some());
+        assert!(reason.allocation_refusal().is_none());
+        assert_eq!(pool.reserved_bytes(), baseline);
     }
 
     #[test]
@@ -195,7 +327,7 @@ mod sccp_decode_tests {
             let (result, refused) = crate::test_allocations::refuse_layout_occurrence_during(
                 layout,
                 occurrence,
-                || decode_with_owner::<AssetUidPolicyV1>(Some(&tx.world), &bytes),
+                || decode_admitted(tx.world(), &bytes, AllocatedAssetUidPolicyV1::decode),
             );
             assert!(
                 refused,
@@ -261,13 +393,7 @@ fn uid_keys_keep_the_original_identifier_text_digest_spelling() {
 }
 
 pub fn usage_key(definition: &AssetDefinitionId, uid: &[u8; 32], day: u64) -> StatePath {
-    path(
-        &(format!(
-            "{USAGE_ROOT}{}/{}/{day}",
-            digest(definition),
-            hex::encode(uid)
-        )),
-    )
+    path(uid_usage_text(definition, uid, day).as_ref())
 }
 
 fn decode<T>(bytes: &[u8]) -> Result<T, Error>
@@ -311,22 +437,13 @@ pub fn policy(
     definition: &AssetDefinitionId,
     uid: &[u8; 32],
 ) -> Result<Option<AssetUidPolicyV1>, Error> {
-    policy_with_owner(world, definition, uid, None)
-}
-
-fn policy_with_owner(
-    world: &impl WorldReadOnly,
-    definition: &AssetDefinitionId,
-    uid: &[u8; 32],
-    owner: Option<&WorldTransaction<'_, '_>>,
-) -> Result<Option<AssetUidPolicyV1>, Error> {
     let Some(bytes) = world
         .smart_contract_state()
         .get(&policy_key(definition, uid))
     else {
         return Ok(None);
     };
-    let value: AssetUidPolicyV1 = decode_with_owner(owner, bytes)?;
+    let value: AssetUidPolicyV1 = decode(bytes)?;
     value.validate_shape().map_err(reject)?;
     if &value.asset_definition_id != definition || &value.uid != uid {
         return Err(reject("asset UID policy differs from its canonical key"));
@@ -371,43 +488,77 @@ pub fn member_policy(
     definition: &AssetDefinitionId,
     account: &AccountId,
 ) -> Result<Option<AssetUidPolicyV1>, Error> {
-    member_policy_with_owner(world, definition, account, None)
+    let Some(binding) = binding(world, definition, account)? else {
+        return Ok(None);
+    };
+    let policy = policy(world, definition, &binding.uid)?
+        .ok_or_else(|| reject("asset UID membership has no policy"))?;
+    if !policy.accounts.contains(account) {
+        return Err(reject("asset UID membership is absent from policy roster"));
+    }
+    Ok(Some(policy))
 }
 
-/// Retain the transaction's decode owner across both membership and policy reads.
+pub(super) fn decode_admitted<T>(
+    owner: &WorldTransaction<'_, '_>,
+    bytes: &[u8],
+    decode: impl FnOnce(
+        &[u8],
+        &iroha_allocation::AllocationBudget,
+        Option<&mut norito::core::PreparedDecodeWorkspace>,
+    ) -> Result<
+        T,
+        norito::core::OwnedPreparedDecodeError<
+            iroha_data_model::asset::uid::AssetUidBindingDecodeError,
+        >,
+    >,
+) -> Result<T, Error> {
+    let pool = &crate::execution_attempt::policy_decode_pool(owner);
+    let result = if let Some(controls) = owner.policy_decode_controls.as_ref() {
+        controls.with_workspace(|workspace| decode(bytes, pool, Some(workspace)), pool)
+    } else {
+        decode(bytes, pool, None)
+    };
+    result.map_err(|error| {
+        owner.attempt_error_to_instruction_error(binding_custody::decode_attempt(error))
+    })
+}
+
+/// Transaction reads keep roster storage and quantity digits with the original pool.
 pub(super) fn member_policy_with_owner(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
     account: &AccountId,
-    owner: Option<&WorldTransaction<'_, '_>>,
-) -> Result<Option<AssetUidPolicyV1>, Error> {
-    let Some(uid) = binding_custody::binding_uid_with_owner(world, definition, account, owner)?
+    owner: &WorldTransaction<'_, '_>,
+) -> Result<Option<AllocatedAssetUidPolicyV1>, Error> {
+    let Some(uid) =
+        binding_custody::binding_uid_with_owner(world, definition, account, Some(owner))?
     else {
         return Ok(None);
     };
-    let value = policy_with_owner(world, definition, &uid, owner)?
+    let key = uid_policy_text(definition, &uid);
+    let bytes = world
+        .smart_contract_state()
+        .get(key.as_ref())
         .ok_or_else(|| reject("asset UID membership has no policy"))?;
-    if !value.accounts.contains(account) {
+    let policy = decode_admitted(owner, bytes, AllocatedAssetUidPolicyV1::decode)?;
+    policy.validate_shape().map_err(reject)?;
+    if &policy.asset_definition_id != definition || policy.uid != uid {
+        return Err(reject("asset UID policy differs from its canonical key"));
+    }
+    if !policy.contains(account) {
         return Err(reject("asset UID membership is absent from policy roster"));
     }
-    Ok(Some(value))
+    Ok(Some(policy))
 }
 
 /// Resolve beneficial ownership of retained native custody to its payer.
-/// Native escrow admission separately seals who may debit that custody.
-fn beneficial_policy(
+fn beneficial_policy<T>(
     world: &impl WorldReadOnly,
     id: &AssetId,
-) -> Result<Option<AssetUidPolicyV1>, Error> {
-    beneficial_policy_with_owner(world, id, None)
-}
-
-fn beneficial_policy_with_owner(
-    world: &impl WorldReadOnly,
-    id: &AssetId,
-    owner: Option<&WorldTransaction<'_, '_>>,
-) -> Result<Option<AssetUidPolicyV1>, Error> {
-    if let Some(value) = member_policy_with_owner(world, id.definition(), id.account(), owner)? {
+    read: impl Fn(&AccountId) -> Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
+    if let Some(value) = read(id.account())? {
         return Ok(Some(value));
     }
     let escrows = world.asset_escrows();
@@ -419,7 +570,7 @@ fn beneficial_policy_with_owner(
             && escrow.custody == *id.account()
             && !escrow.remaining_amount.is_zero()
         {
-            return member_policy_with_owner(world, id.definition(), &escrow.seller, owner);
+            return read(&escrow.seller);
         }
     }
     Ok(None)
@@ -500,7 +651,9 @@ pub fn check_credit(
     candidate: &Quantity,
 ) -> Result<(), Error> {
     super::asset_uid_enrollment::require_active_beneficial(world, id)?;
-    if let Some(policy) = beneficial_policy(world, id)? {
+    if let Some(policy) = beneficial_policy(world, id, |account| {
+        member_policy(world, id.definition(), account)
+    })? {
         if id.scope() != &AssetBalanceScope::Global {
             return Err(reject("asset UID policy requires exact Global balances"));
         }
@@ -518,15 +671,6 @@ fn usage(
     policy: &AssetUidPolicyV1,
     day: u64,
 ) -> Result<AssetUidUsageV1, Error> {
-    usage_with_owner(world, policy, day, None)
-}
-
-fn usage_with_owner(
-    world: &impl WorldReadOnly,
-    policy: &AssetUidPolicyV1,
-    day: u64,
-    owner: Option<&WorldTransaction<'_, '_>>,
-) -> Result<AssetUidUsageV1, Error> {
     let Some(bytes) =
         world
             .smart_contract_state()
@@ -541,7 +685,7 @@ fn usage_with_owner(
             outgoing_amount: Quantity::zero(),
         });
     };
-    let value: AssetUidUsageV1 = decode_with_owner(owner, bytes)?;
+    let value: AssetUidUsageV1 = decode(bytes)?;
     if value.spend_amount > value.outgoing_amount
         || value.asset_definition_id != policy.asset_definition_id
         || value.uid != policy.uid
@@ -576,45 +720,147 @@ pub fn prepare_movements(
     movements: &[Movement<'_>],
     now_ms: u64,
 ) -> Result<Vec<(StatePath, Vec<u8>)>, Error> {
-    check_movements(world, movements, now_ms, Some(world))?
-        .into_iter()
-        .map(|(key, value)| encode(&value).map(|bytes| (key, bytes)))
+    check_movements(world, movements, now_ms)?
+        .as_slice()
+        .iter()
+        .map(|row| row.encode(world))
         .collect()
 }
 
-/// Check an ordered occurrence without encoding usage writes that the caller discards.
-///
-/// Settlement performs this check before its actual native movements. It must retain
-/// the cumulative balance and calendar checks of `prepare_movements`, but it neither
-/// publishes the temporary usage rows nor needs an encoded copy of each row.
-/// The original transaction retains local binding, policy and usage decode refusals.
-/// TODO: admit the shared policy decoding and map scratch to the original execution
-/// pool; removing unused encoded output alone does not close that resource boundary.
+/// Run the same ordered checks without allocating encoded writes or publication keys.
 pub fn precheck_movements(
     transaction: &StateTransaction<'_, '_>,
     movements: &[Movement<'_>],
     now_ms: u64,
 ) -> Result<(), Error> {
-    check_movements(
-        transaction.world(),
-        movements,
-        now_ms,
-        Some(&transaction.world),
+    check_movements(transaction.world(), movements, now_ms).map(drop)
+}
+
+fn allocation_error(world: &WorldTransaction<'_, '_>, error: ChargedBufferError) -> Error {
+    let refusal = match error {
+        ChargedBufferError::Admission(original) => original.into(),
+        physical @ ChargedBufferError::Allocator { .. } => {
+            iroha_allocation::AllocatorRefusal::try_from(physical)
+                .expect("matched physical UID scratch refusal")
+                .into()
+        }
+    };
+    world.attempt_error_to_instruction_error(
+        crate::execution_attempt::ExecutionAttemptError::Deferred(refusal),
     )
-    .map(drop)
+}
+
+type Balances<'a> = ChargedBuffer<(&'a AssetId, QuantityAccumulator)>;
+
+fn current_balance(
+    world: &WorldTransaction<'_, '_>,
+    balances: &Balances<'_>,
+    id: &AssetId,
+) -> QuantityAccumulator {
+    let entries = balances.as_slice();
+    match entries.binary_search_by(|(candidate, _)| (*candidate).cmp(id)) {
+        Ok(index) => entries[index].1,
+        Err(_) => world
+            .assets()
+            .get(id)
+            .map_or_else(QuantityAccumulator::zero, |value| {
+                QuantityAccumulator::from_quantity(value.as_ref())
+            }),
+    }
+}
+
+/// The fixed-width account commitment and definition fit inline in the lookup key.
+fn custody_balance(
+    world: &WorldTransaction<'_, '_>,
+    balances: &Balances<'_>,
+    definition: &AssetDefinitionId,
+    account: &AccountId,
+) -> QuantityAccumulator {
+    current_balance(
+        world,
+        balances,
+        &AssetId::new(definition.clone(), account.clone()),
+    )
+}
+
+fn movement_holdings(
+    world: &WorldTransaction<'_, '_>,
+    policy: &AllocatedAssetUidPolicyV1,
+    balances: &Balances<'_>,
+) -> Result<QuantityAccumulator, Error> {
+    let mut sum = QuantityAccumulator::zero();
+    for id in policy.members() {
+        sum.try_add_accumulator(&current_balance(world, balances, id))
+            .map_err(|_| MathError::Overflow)?;
+        for escrow_id in
+            super::range_bounds::index_members(world.asset_escrows_by_seller(), id.account())
+        {
+            let escrow = world
+                .asset_escrows()
+                .get(escrow_id)
+                .ok_or_else(|| reject("asset UID escrow index is inconsistent"))?;
+            if escrow.asset_definition == policy.asset_definition_id
+                && !escrow.remaining_amount.is_zero()
+            {
+                let value = custody_balance(
+                    world,
+                    balances,
+                    &policy.asset_definition_id,
+                    &escrow.custody,
+                );
+                sum.try_add_accumulator(&value)
+                    .map_err(|_| MathError::Overflow)?;
+            }
+        }
+    }
+    Ok(sum)
 }
 
 fn check_movements(
-    world: &impl WorldReadOnly,
+    world: &WorldTransaction<'_, '_>,
     movements: &[Movement<'_>],
     now_ms: u64,
-    owner: Option<&WorldTransaction<'_, '_>>,
-) -> Result<BTreeMap<StatePath, AssetUidUsageV1>, Error> {
-    let mut balances = BTreeMap::new();
-    let mut activities = BTreeMap::<StatePath, AssetUidUsageV1>::new();
-    for (index, movement) in movements.iter().enumerate() {
-        let source_policy = beneficial_policy_with_owner(world, movement.source, owner)?;
-        let destination_policy = beneficial_policy_with_owner(world, movement.destination, owner)?;
+) -> Result<ChargedBuffer<activity::Activity>, Error> {
+    let pool = world.sccp_committee_generations.allocation_budget();
+    // At most two touched balances and one calendar row per leg. Keep original
+    // identifiers borrowed, and all changes in inline canonical arithmetic.
+    let mut balances = Balances::new(movements.len().saturating_mul(2), pool)
+        .map_err(|error| allocation_error(world, error))?;
+    let mut activities = ChargedBuffer::new(movements.len(), pool)
+        .map_err(|error| allocation_error(world, error))?;
+    for movement in movements {
+        for id in [movement.source, movement.destination] {
+            balances.push_reserved((
+                id,
+                world
+                    .assets()
+                    .get(id)
+                    .map_or_else(QuantityAccumulator::zero, |value| {
+                        QuantityAccumulator::from_quantity(value.as_ref())
+                    }),
+            ));
+        }
+    }
+    balances
+        .as_mut_slice()
+        .sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut distinct = 0;
+    for i in 0..balances.as_slice().len() {
+        let entry = balances.as_slice()[i];
+        if distinct == 0 || balances.as_slice()[distinct - 1].0 != entry.0 {
+            balances.as_mut_slice()[distinct] = entry;
+            distinct += 1;
+        }
+    }
+    balances.truncate(distinct);
+    for movement in movements {
+        let resolve = |id: &AssetId| {
+            beneficial_policy(world, id, |account| {
+                member_policy_with_owner(world, id.definition(), account, world)
+            })
+        };
+        let source_policy = resolve(movement.source)?;
+        let destination_policy = resolve(movement.destination)?;
         if (source_policy.is_some() || destination_policy.is_some())
             && (movement.source.definition() != movement.destination.definition()
                 || movement.source.scope() != &AssetBalanceScope::Global
@@ -624,40 +870,39 @@ fn check_movements(
                 "asset UID movement requires one exact Global definition",
             ));
         }
-        let destination_ceiling = destination_policy
-            .as_ref()
-            .map(|policy| {
-                policy
-                    .holding_limit
-                    .as_ref()
-                    .map(|limit| {
-                        holdings(world, policy, &balances).map(|before| before.max(limit.clone()))
-                    })
-                    .transpose()
+        let ceiling = if let Some(policy) = &destination_policy
+            && let Some(limit) = &policy.holding_limit
+        {
+            let before = movement_holdings(world, policy, &balances)?;
+            Some(if before.cmp_quantity(limit.get()).is_gt() {
+                before
+            } else {
+                QuantityAccumulator::from_quantity(limit.get())
             })
-            .transpose()?
-            .flatten();
-        let source_after = balance(world, &balances, movement.source)
-            .checked_sub(movement.amount)
-            .map_err(|_| MathError::NotEnoughQuantity)?;
-        // A credit to the same bucket sees the intermediate debit, even on
-        // the final leg. Only a later leg or the post-credit holdings check
-        // can observe the resulting balance map. Calendar accounting reads
-        // membership and usage independently and still runs on every leg.
-        let destination_before = if movement.source == movement.destination {
-            source_after.clone()
         } else {
-            balance(world, &balances, movement.destination)
+            None
         };
-        let destination_after = destination_before
-            .checked_add(movement.amount)
-            .map_err(|_| MathError::Overflow)?;
-        if index + 1 < movements.len() || destination_ceiling.is_some() {
-            balances.insert(movement.source.clone(), source_after);
-            balances.insert(movement.destination.clone(), destination_after);
+        // Debit first so a self-transfer credits the same updated balance.
+        for (id, debit) in [(movement.source, true), (movement.destination, false)] {
+            let index = balances
+                .as_slice()
+                .binary_search_by(|(candidate, _)| (*candidate).cmp(id))
+                .expect("both movement keys were collected");
+            let value = &mut balances.as_mut_slice()[index].1;
+            if debit {
+                value
+                    .try_sub(movement.amount)
+                    .map_err(|_| MathError::NotEnoughQuantity)?;
+            } else {
+                value
+                    .try_add(movement.amount)
+                    .map_err(|_| MathError::Overflow)?;
+            }
         }
-        if let (Some(value), Some(ceiling)) = (&destination_policy, destination_ceiling)
-            && holdings(world, value, &balances)? > ceiling
+        if let (Some(policy), Some(ceiling)) = (&destination_policy, ceiling)
+            && movement_holdings(world, policy, &balances)?
+                .cmp_value(&ceiling)
+                .is_gt()
         {
             return Err(Error::AssetTransferAdmission(
                 AssetTransferAdmissionError::HoldingLimitExceeded(
@@ -665,7 +910,7 @@ fn check_movements(
                 ),
             ));
         }
-        activity::charge_activity(world, movement, now_ms, &mut activities, owner)?;
+        activity::charge_activity(world, movement, now_ms, &mut activities)?;
     }
     Ok(activities)
 }
@@ -698,7 +943,7 @@ fn last_uid_leg_still_checks_ordered_debits_aliases_and_credit_overflow() {
         amount: &one,
         activity: MovementActivity::Payment,
     };
-    let check = |rows: &[Movement<'_>]| prepare_movements(&tx.world, rows, 1);
+    let check = |rows: &[Movement<'_>]| prepare_movements(tx.world(), rows, 1);
     assert!(check(&[leg(&a, &b), leg(&b, &a)]).unwrap().is_empty());
     assert_eq!(
         check(&[leg(&a, &b), leg(&a, &b)]).unwrap_err(),

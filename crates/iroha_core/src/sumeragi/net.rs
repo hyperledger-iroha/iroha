@@ -23,12 +23,13 @@
 //! - **Ingress.** The frames arrive on the driver's own P2P FIFOs — one per class on
 //!   `SubscriberRoute::Sumeragi` ([`P2pNet::subscribe`]) — and [`SumeragiIngress`] hands each to the
 //!   driver of its instance (the driver's ingress is bounded per peer and class, O6), dropping
-//!   the P2P retention at once so credits never stall.
+//!   the P2P retention at once so credits never stall. Only an unrouted control frame can
+//!   reach the read-only service for retained lane history.
 
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -672,12 +673,19 @@ impl FrameSink for DriverHandle {
     }
 }
 
+/// Read-only catch-up for a peer that missed a lane's entire active interval.
+pub(in crate::sumeragi) trait LaneHistorySink: Send + Sync {
+    /// Check the canonical request against the envelope and admit it without blocking.
+    /// Transport authentication alone grants no access to an instance's history.
+    fn request(&self, from: &PublicKey, instance: Hash32, bytes: &[u8]) -> Routed;
+}
+
 /// What the ingress did with one inbound message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Routed {
-    /// Queued by the instance's driver.
+    /// Queued by the instance's driver or the history service.
     Delivered,
-    /// The driver refused it (undecodable, another instance inside, the node's own, ...).
+    /// The receiver refused it (undecodable, another instance inside, the node's own, ...).
     Refused,
     /// Not a Sumeragi frame.
     NotSumeragi,
@@ -686,7 +694,7 @@ pub enum Routed {
     Relayed,
     /// The sender's key is not a BLS-normal consensus key.
     BadSender,
-    /// No driver runs the frame's instance.
+    /// No driver or history service handles this frame.
     UnknownInstance,
     /// Unclassifiable, or above its class cap.
     Oversize,
@@ -704,6 +712,7 @@ pub struct IngressStats {
 /// Routes inbound Sumeragi frames to the driver of their instance (O9).
 pub struct SumeragiIngress {
     routes: RwLock<BTreeMap<Hash32, Arc<dyn FrameSink>>>,
+    lane_history: RwLock<Option<Weak<dyn LaneHistorySink>>>,
     caps: FrameCaps,
     delivered: AtomicU64,
     dropped: AtomicU64,
@@ -723,10 +732,17 @@ impl SumeragiIngress {
     pub fn new(caps: FrameCaps) -> Self {
         Self {
             routes: RwLock::new(BTreeMap::new()),
+            lane_history: RwLock::new(None),
             caps,
             delivered: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         }
+    }
+
+    /// The registration borrows the receiver's lifetime from the runner.
+    pub(in crate::sumeragi) fn set_lane_history(&self, sink: Weak<dyn LaneHistorySink>) {
+        let replaced = self.lane_history.write().replace(sink);
+        drop(replaced);
     }
 
     /// Route the frames of `instance` to `sink` (its driver).
@@ -794,17 +810,7 @@ impl SumeragiIngress {
     /// Route a frame an in-process transport carries from the authenticated consensus key
     /// `from` (the same instance routing and class caps as [`Self::route`]).
     pub fn deliver(&self, from: &PublicKey, frame: &super::driver::traits::Frame) -> Routed {
-        let routed = if frame.bytes.len() > self.caps.of(frame.class) {
-            Routed::Oversize
-        } else {
-            // A sink may unregister itself or release original pool custody.
-            let sink = { self.routes.read().get(&frame.instance).cloned() };
-            match sink {
-                None => Routed::UnknownInstance,
-                Some(sink) if sink.deliver(from, &frame.bytes) => Routed::Delivered,
-                Some(_) => Routed::Refused,
-            }
-        };
+        let routed = self.route_frame(from, frame.instance, frame.class, &frame.bytes);
         let counter = if routed == Routed::Delivered {
             &self.delivered
         } else {
@@ -826,18 +832,39 @@ impl SumeragiIngress {
         let Ok(from) = core_key(&via.public_key) else {
             return Routed::BadSender;
         };
-        match frame.class() {
-            Some(class) if frame.bytes().len() <= self.caps.of(class) => {}
-            _ => return Routed::Oversize,
-        }
-        let Some(sink) = self.routes.read().get(&frame.instance()).cloned() else {
-            return Routed::UnknownInstance;
+        let Some(class) = frame.class() else {
+            return Routed::Oversize;
         };
-        if sink.deliver(&from, frame.bytes()) {
-            Routed::Delivered
-        } else {
-            Routed::Refused
+        self.route_frame(&from, frame.instance(), class, frame.bytes())
+    }
+
+    fn route_frame(
+        &self,
+        from: &PublicKey,
+        instance: Hash32,
+        class: TrafficClass,
+        bytes: &[u8],
+    ) -> Routed {
+        if bytes.len() > self.caps.of(class) {
+            return Routed::Oversize;
         }
+        // Callbacks and final owner refunds can both reenter routing. Release the
+        // guards before either, and keep a live driver's refusal authoritative.
+        let sink = self.routes.read().get(&instance).cloned();
+        if let Some(sink) = sink {
+            return if sink.deliver(from, bytes) {
+                Routed::Delivered
+            } else {
+                Routed::Refused
+            };
+        }
+        if class != TrafficClass::Control {
+            return Routed::UnknownInstance;
+        }
+        let history = self.lane_history.read().as_ref().and_then(Weak::upgrade);
+        history.map_or(Routed::UnknownInstance, |sink| {
+            sink.request(from, instance, bytes)
+        })
     }
 }
 
@@ -905,7 +932,8 @@ impl P2pNet<IrohaNetwork> {
 }
 
 /// Drain `subscription` into `ingress` on a dedicated thread (decoding stays off the async
-/// runtime), control first, then proposal, then bulk. The thread ends when every FIFO closes.
+/// runtime). Prefer control, then proposal, then bulk, with bounded service for waiting
+/// proposals and rows across instances. The thread ends when every FIFO closes.
 ///
 /// # Errors
 /// The thread could not be spawned.
@@ -923,12 +951,31 @@ pub fn spawn_ingress(
                 mut bulk,
             } = subscription;
             runtime.block_on(async move {
+                // The FIFOs are shared *before* per-instance scheduling. A control
+                // backlog (even for a refusing instance) must not starve another
+                // instance's manifest or rows. Stagger the two service turns so
+                // control retains first choice on the intervening receives.
+                let period = super::driver::ingress::IngressLimits::default()
+                    .bulk_every
+                    .max(3);
+                let mut turn = 0;
                 loop {
+                    turn = (turn + 1) % period;
+                    if cfg!(all(test, sumeragi_core_mutation = "HC890")) {
+                        turn = 1;
+                    }
+                    let [first, second, third] = if turn == 0 {
+                        [&mut bulk, &mut control, &mut proposal]
+                    } else if turn == period / 2 {
+                        [&mut proposal, &mut control, &mut bulk]
+                    } else {
+                        [&mut control, &mut proposal, &mut bulk]
+                    };
                     let message = tokio::select! {
                         biased;
-                        Some(message) = control.recv() => message,
-                        Some(message) = proposal.recv() => message,
-                        Some(message) = bulk.recv() => message,
+                        Some(message) = first.recv() => message,
+                        Some(message) = second.recv() => message,
+                        Some(message) = third.recv() => message,
                         else => break,
                     };
                     ingress.route(message);
@@ -1979,6 +2026,142 @@ mod tests {
         PeerMessage::new(peer, payload, 0)
     }
 
+    struct HistoryProbe {
+        ingress: Weak<SumeragiIngress>,
+        frames: Mutex<Vec<(PublicKey, Hash32, Vec<u8>)>>,
+        outcome: Routed,
+    }
+
+    impl HistoryProbe {
+        fn install(ingress: &Arc<SumeragiIngress>, outcome: Routed) -> Arc<Self> {
+            let sink = Arc::new(Self {
+                ingress: Arc::downgrade(ingress),
+                frames: Mutex::new(Vec::new()),
+                outcome,
+            });
+            let receiver = Arc::downgrade(&sink);
+            ingress.set_lane_history(receiver);
+            sink
+        }
+    }
+
+    impl LaneHistorySink for HistoryProbe {
+        fn request(&self, from: &PublicKey, instance: Hash32, bytes: &[u8]) -> Routed {
+            let ingress = self.ingress.upgrade().unwrap();
+            assert!(ingress.routes.try_write().is_some());
+            assert!(ingress.lane_history.try_write().is_some());
+            self.frames
+                .lock()
+                .push((from.clone(), instance, bytes.to_vec()));
+            self.outcome
+        }
+    }
+
+    #[test]
+    fn lane_history_requires_direct_authenticated_control_within_the_class_cap() {
+        let instance = Hash32([47; 32]);
+        let request = frame_of(&WireMessage::SyncRequest(SyncRequest {
+            instance,
+            from_height: 1,
+            max_count: 1,
+            max_bytes: 4096,
+        }));
+        let ingress = Arc::new(SumeragiIngress::new(FrameCaps {
+            control: request.bytes.len(),
+            ..FrameCaps::TRANSPORT
+        }));
+        let history = HistoryProbe::install(&ingress, Routed::Delivered);
+        let sender = bls(48);
+        let from = core_key(sender.public_key()).unwrap();
+        let envelope = |frame| NetworkMessage::Sumeragi(Arc::new(SumeragiFrame::from_frame(frame)));
+        let via = PeerId::new(sender.public_key().clone());
+        let other = PeerId::new(bls(49).public_key().clone());
+        assert_eq!(
+            ingress.route_parts(&other, &via, &envelope(&request)),
+            Routed::Relayed
+        );
+        let ed = KeyPair::from_seed(vec![50; 32], Algorithm::Ed25519);
+        assert_eq!(
+            ingress.route(peer_message(&ed, envelope(&request))),
+            Routed::BadSender
+        );
+        let oversize = frame_of(&WireMessage::PayloadRequest(PayloadRequest {
+            instance,
+            height: 1,
+            block_hash: Hash32::ZERO,
+        }));
+        assert_eq!(ingress.deliver(&from, &oversize), Routed::Oversize);
+        assert_eq!(
+            ingress.route(peer_message(&sender, envelope(&oversize))),
+            Routed::Oversize
+        );
+        assert_eq!(
+            ingress.deliver(&from, &row_frame(0)),
+            Routed::UnknownInstance
+        );
+        assert!(history.frames.lock().is_empty());
+        assert_eq!(ingress.deliver(&from, &request), Routed::Delivered);
+        assert_eq!(
+            ingress.route(peer_message(&sender, envelope(&request))),
+            Routed::Delivered
+        );
+        assert_eq!(
+            *history.frames.lock(),
+            vec![(from, instance, request.bytes.to_vec()); 2]
+        );
+        assert_eq!(
+            ingress.stats(),
+            IngressStats {
+                delivered: 2,
+                dropped: 4
+            }
+        );
+    }
+
+    #[test]
+    fn lane_history_respects_live_refusals_replacement_and_shutdown() {
+        let ingress = Arc::new(SumeragiIngress::new(FrameCaps::TRANSPORT));
+        let history = HistoryProbe::install(&ingress, Routed::Delivered);
+        let instance = Hash32([51; 32]);
+        let sender = bls(52);
+        let from = core_key(sender.public_key()).unwrap();
+        let request = frame_of(&WireMessage::PayloadRequest(PayloadRequest {
+            instance,
+            height: 1,
+            block_hash: Hash32::ZERO,
+        }));
+        let envelope = || NetworkMessage::Sumeragi(Arc::new(SumeragiFrame::from_frame(&request)));
+        let live = Arc::new(Sink {
+            refuse: true,
+            ..Sink::default()
+        });
+        ingress.register(instance, live.clone());
+        assert_eq!(ingress.deliver(&from, &request), Routed::Refused);
+        assert_eq!(
+            ingress.route(peer_message(&sender, envelope())),
+            Routed::Refused
+        );
+        assert_eq!(live.frames.lock().len(), 2);
+        assert!(history.frames.lock().is_empty());
+        assert!(ingress.unregister(&instance));
+        assert_eq!(ingress.deliver(&from, &request), Routed::Delivered);
+        let replacement = HistoryProbe::install(&ingress, Routed::Refused);
+        assert_eq!(
+            ingress.route(peer_message(&sender, envelope())),
+            Routed::Refused
+        );
+        assert_eq!(history.frames.lock().len(), 1);
+        assert_eq!(replacement.frames.lock().len(), 1);
+        drop(replacement);
+        assert_eq!(ingress.deliver(&from, &request), Routed::UnknownInstance);
+        assert_eq!(
+            ingress.route(peer_message(&sender, envelope())),
+            Routed::UnknownInstance
+        );
+        assert_eq!(history.frames.lock().len(), 1);
+        assert!(ingress.routes.read().is_empty());
+    }
+
     /// Ingress routing: frames go to their instance's driver as `(from, exact bytes)`; other
     /// instances, other messages, non-BLS senders, relayed and oversize frames are dropped.
     #[test]
@@ -2103,6 +2286,92 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(sink.frames.lock().len(), 3);
         assert_eq!(ingress.stats().delivered, 3);
+    }
+
+    /// Pre-fill the real FIFOs before starting the worker so no timer or thread race
+    /// decides whether a refused control flood can starve a disjoint lane.
+    #[test]
+    fn saturated_instance_cannot_starve_disjoint_manifests_and_rows() {
+        struct ObservedRoute {
+            instance: Hash32,
+            accept: bool,
+            deliveries: Arc<Mutex<Vec<(Hash32, Vec<u8>)>>>,
+        }
+        impl FrameSink for ObservedRoute {
+            fn deliver(&self, _: &PublicKey, bytes: &[u8]) -> bool {
+                self.deliveries.lock().push((self.instance, bytes.to_vec()));
+                self.accept
+            }
+        }
+
+        let ingress = Arc::new(SumeragiIngress::new(FrameCaps::TRANSPORT));
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let busy = Hash32([1; 32]);
+        let other = Hash32([9; 32]);
+        for instance in [busy, other] {
+            ingress.register(
+                instance,
+                Arc::new(ObservedRoute {
+                    instance,
+                    accept: instance == other,
+                    deliveries: Arc::clone(&deliveries),
+                }),
+            );
+        }
+        let (ctx, control) = mpsc::channel(30);
+        let (ptx, proposal) = mpsc::channel(3);
+        let (btx, bulk) = mpsc::channel(3);
+        let sender = bls(5);
+        let enqueue = |tx: &mpsc::Sender<_>, frame: Frame| {
+            let data = NetworkMessage::Sumeragi(Arc::new(SumeragiFrame::from_frame(&frame)));
+            tx.try_send(peer_message(&sender, data)).unwrap();
+            (frame.instance, frame.bytes.to_vec())
+        };
+        let mut expected = (1..=30)
+            .map(|height| {
+                enqueue(
+                    &ctx,
+                    frame_of(&WireMessage::PayloadRequest(PayloadRequest {
+                        instance: busy,
+                        height,
+                        block_hash: Hash32::ZERO,
+                    })),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut rng = StdRng::seed_from_u64(840);
+        for round in 0..3 {
+            let metadata = WireMessage::PayloadManifest(manifest(&mut rng, other));
+            expected.insert(10 * round + 4, enqueue(&ptx, frame_of(&metadata)));
+            expected.insert(
+                10 * round + 9,
+                enqueue(&btx, row_frame(u32::try_from(round).unwrap())),
+            );
+        }
+        drop((ctx, ptx, btx));
+        spawn_ingress(
+            SumeragiSubscription {
+                control,
+                proposal,
+                bulk,
+            },
+            Arc::clone(&ingress),
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(
+            ingress.stats(),
+            IngressStats {
+                delivered: 6,
+                dropped: 30
+            }
+        );
+        let actual = deliveries.lock();
+        assert!(
+            *actual == expected,
+            "a refused control backlog must preserve disjoint FIFO service and exact routing"
+        );
     }
 }
 

@@ -7,7 +7,7 @@ bytes/inodes, including temporary copies and explicit headroom. No credentials,
 SSH, log/config contents, cleanup, reservations, or environment overrides are used.
 Repeated paths on one filesystem add together. Existing artifacts still occupy
 space and must never be deducted unless their removal has already been verified.
-For sparse guest disks, run another plan on the physical backing host as well.
+The OVH host owns both the validator and edge filesystems.
 A successful observation is not a reservation; recheck immediately before apply.
 """
 
@@ -297,7 +297,7 @@ def derive_capacity(
     store_paths,
     runtime_paths,
     guest_headroom_path,
-    backing_path,
+    edge_service_path,
 ):
     """Pure scope-specific allocation calculation from native public metadata.
 
@@ -315,7 +315,7 @@ def derive_capacity(
         and "exit_code" not in build
         and build.get("source_unchanged") is True
         and build.get("toolchain_unchanged") is True
-        and build.get("target") == "aarch64-unknown-linux-gnu"
+        and build.get("target") == "x86_64-unknown-linux-gnu"
         and build.get("profile") == "release"
         and build.get("jobs") == 6
         and build.get("deployed") is False
@@ -388,6 +388,22 @@ def derive_capacity(
     artifact_logical = sum(row["bytes"] for row in role_sizes)
     a = allocation_bound(artifact_logical, len(role_sizes), 64, fragment)
 
+    # Upload and installation happen under the respective service accounts.
+    # Keep the same 64-directory budget per copy (8 edge, 56 validator),
+    # so the sum remains 3A even if /home and /srv share a filesystem.
+    edge_sizes = [row["bytes"] for row in role_sizes if row["slug"] == "taira-edge"]
+    edge = allocation_bound(sum(edge_sizes), len(edge_sizes), 8, fragment)
+
+    def charge_edge(plan):
+        rows = plan["allocations"]
+        for row in rows.copy():
+            if row["label"] in ("per-role artifact uploads", "per-role installed artifacts"):
+                for key in ("bytes", "inodes"):
+                    row[key] -= edge[key]
+                rows.append({"path": edge_service_path,
+                             "label": row["label"].replace("per-role", "edge"), **edge})
+        validate_plan(plan)
+
     scope = inputs["qualification_scope"]
     if scope == "core_testnet":
         _require_derivation(
@@ -406,21 +422,16 @@ def derive_capacity(
             )
         ] + [{"path": guest_headroom_path, "label": "guest filesystem headroom", "bytes": 2 * GIB, "inodes": 16384}]
         guest_plan = {"schema": PLAN_SCHEMA, "allocations": allocations}
-        validate_plan(guest_plan)
+        charge_edge(guest_plan)
         required_bytes = sum(row["bytes"] for row in allocations)
         required_inodes = sum(row["inodes"] for row in allocations)
-        backing_plan = {"schema": PLAN_SCHEMA, "allocations": [
-            {"path": backing_path, "label": "full additional guest allocation including guest reserve", "bytes": required_bytes, "inodes": 1},
-            {"path": backing_path, "label": "Mac physical backing headroom", "bytes": 2 * GIB, "inodes": 1024},
-        ]}
-        validate_plan(backing_plan)
-        return {"guest_plan": guest_plan, "backing_plan": backing_plan, "derivation": {
+        return {"guest_plan": guest_plan, "derivation": {
             "schema": "taira.disk-derivation.v1", "qualification_scope": scope, "commit": expected_commit,
             "formula": "3A + 2 GiB guest headroom", "artifacts": a,
             "stage": None, "per_store": None, "per_replica_runtime": None,
             "artifact_role_sizes": role_sizes, "artifact_logical_bytes": artifact_logical,
             "config_per_role_bytes_bound": MIB, "required_bytes": required_bytes,
-            "required_inodes": required_inodes, "backing_required_bytes": required_bytes + 2 * GIB,
+            "required_inodes": required_inodes,
             "requires_completed_transfer_before_admission": True, "existing_inputs_credited": False,
             "secret_contents_read": False, "free_space_observed": False, "reservation_created": False,
         }}
@@ -452,18 +463,18 @@ def derive_capacity(
         "receipt.json",
         "container.json",
         "service.json",
-        "manifests/aarch64.to",
+        "manifests/x86_64.to",
         "manifests/discovery.to",
         "manifests/bundle.to",
         "payloads/bundle.bin",
-        "payloads/guest/aarch64/initrd.img",
-        "payloads/guest/aarch64/vmlinux",
-        "payloads/guest/aarch64/rootfs.ext4",
+        "payloads/guest/x86_64/initrd.img",
+        "payloads/guest/x86_64/vmlinux",
+        "payloads/guest/x86_64/rootfs.ext4",
         "payloads/discovery/index.json",
     }
     _require_derivation(
         len(stage_rows) == 11 and set(stage_files) == expected_stage,
-        "retained aarch64 SF1 stage must have exactly the known eleven files",
+        "retained x86_64 SF1 stage must have exactly the known eleven files",
     )
     stage_logical = sum(stage_files.values())
     _require_derivation(
@@ -523,7 +534,7 @@ def derive_capacity(
     root_lease = next(row for row in leases if row["volume_name"] == "root_disk")
     _require_derivation(
         root_lease["max_total_bytes"]
-        >= stage_files["payloads/guest/aarch64/rootfs.ext4"],
+        >= stage_files["payloads/guest/x86_64/rootfs.ext4"],
         "root lease must cover hydrated rootfs",
     )
     ephemeral = count(
@@ -568,26 +579,9 @@ def derive_capacity(
             }
         ],
     )
+    charge_edge(guest_plan)
     required_bytes = sum(row["bytes"] for row in guest_plan["allocations"])
     required_inodes = sum(row["inodes"] for row in guest_plan["allocations"])
-    backing_plan = {
-        "schema": PLAN_SCHEMA,
-        "allocations": [
-            {
-                "path": backing_path,
-                "label": "full additional guest allocation including guest reserve",
-                "bytes": required_bytes,
-                "inodes": 1,
-            },
-            {
-                "path": backing_path,
-                "label": "Mac physical backing headroom",
-                "bytes": 2 * GIB,
-                "inodes": 1024,
-            },
-        ],
-    }
-    validate_plan(backing_plan)
     derivation = {
         "schema": "taira.disk-derivation.v1",
         "qualification_scope": scope,
@@ -611,7 +605,6 @@ def derive_capacity(
         "config_per_role_bytes_bound": MIB,
         "required_bytes": required_bytes,
         "required_inodes": required_inodes,
-        "backing_required_bytes": required_bytes + 2 * GIB,
         "requires_completed_transfer_before_admission": True,
         "existing_inputs_credited": False,
         "secret_contents_read": False,
@@ -620,7 +613,6 @@ def derive_capacity(
     }
     return {
         "guest_plan": guest_plan,
-        "backing_plan": backing_plan,
         "derivation": derivation,
     }
 

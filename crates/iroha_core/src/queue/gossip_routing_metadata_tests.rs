@@ -155,6 +155,49 @@ fn temporarily_unroutable_ordinary_input_does_not_fault_the_queue() {
 }
 
 #[test]
+fn retired_gossip_positions_never_crowd_out_an_independent_input() {
+    let state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (_clock, time_source) = TimeSource::new_mock(Duration::default());
+    let mut config = config_factory();
+    config.capacity = NonZeroUsize::MIN;
+    config.capacity_per_user = NonZeroUsize::MIN;
+    config.anonymous_ballots.pending_limit = NonZeroUsize::MIN;
+    let queue = Queue::test(config, &time_source);
+    // Retire both admissions before the first gossip turn. A detached hash
+    // backlog would now be full despite both resident budgets being free.
+    for _ in 0..2 {
+        let tx = accepted_tx_by_someone(&time_source);
+        let hash = tx.hash_as_entrypoint();
+        queue.push(tx, state.view()).expect("admit retired input");
+        assert_eq!(queue.remove_committed_hashes([hash], None), 1);
+    }
+    let tx = accepted_tx_by_someone(&time_source);
+    let hash = tx.hash_as_entrypoint();
+    let payload = tx.entrypoint_bytes();
+    queue
+        .push(tx, state.view())
+        .expect("admit independent input");
+    let batch = queue.gossip_batch(1, &state.view());
+    assert_eq!(
+        batch.len(),
+        1,
+        "retired positions cannot suppress live gossip"
+    );
+    assert_eq!(batch[0].hash, hash);
+    assert!(Arc::ptr_eq(&batch[0].payload, &payload));
+    assert!(!queue.has_gossip_candidates());
+    queue.requeue_gossip_hashes([hash; 4]);
+    assert_eq!(queue.gossip_batch(4, &state.view()).len(), 1);
+    queue.requeue_gossip_hashes([hash]);
+    queue.clear_all();
+    assert!(!queue.has_gossip_candidates());
+}
+
+#[test]
 fn gossip_skips_an_unavailable_ordinary_route_without_blocking_later_input() {
     let state = State::new(
         world_with_test_domains(),
@@ -210,4 +253,26 @@ fn gossip_skips_an_unavailable_ordinary_route_without_blocking_later_input() {
     );
     assert_eq!(retried.len(), 1);
     assert_eq!(retried[0].hash, first_hash);
+
+    // Interleave a resend of the first entry and retirement of the next
+    // one while resolving its route. The retry belongs to a later poll.
+    queue.requeue_gossip_hashes([first_hash, second_hash]);
+    assert!(queue.gossip_batch(0, &state.view()).is_empty());
+    let batch = queue.gossip_batch_inner(
+        2,
+        |_, _| GossipEntryState::Pending,
+        |hash, _| {
+            assert_eq!(hash, first_hash);
+            queue.requeue_gossip_hashes([first_hash]);
+            assert_eq!(queue.remove_committed_hashes([second_hash], None), 1);
+            Ok(Some(RoutingPlan::single(RoutingDecision::default())))
+        },
+        None,
+    );
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].hash, first_hash);
+    let retry = queue.gossip_batch(2, &state.view());
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].hash, first_hash);
+    assert!(!queue.has_gossip_candidates());
 }

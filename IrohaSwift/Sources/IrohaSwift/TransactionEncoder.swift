@@ -853,7 +853,7 @@ enum SingleInstructionSwiftNoritoEncoder {
     // The entrypoint hash is defined for the compact layout only.
     // TODO(dense-activation): the dense `TransactionEntrypoint` hash follows the
     // kernel definition that selects the dense layout (`norito.md`).
-    private static func encodeTransactionEntrypoint(_ transactionPayload: Data) -> Data {
+    static func encodeTransactionEntrypoint(_ transactionPayload: Data) -> Data {
         var entrypoint = CompactNoritoWriter()
         entrypoint.writeUInt32LE(0)
         entrypoint.writeField(transactionPayload)

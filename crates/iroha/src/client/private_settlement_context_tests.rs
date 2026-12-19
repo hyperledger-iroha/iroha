@@ -48,12 +48,16 @@ async fn account_context_transport_binds_exact_selector_and_enforces_codec_statu
     for (status, media, trailing, success) in [
         (200, "application/x-norito", false, true),
         (202, "application/x-norito", false, false),
+        (503, "text/plain", false, false),
         (200, "application/json", false, false),
         (200, "application/x-norito", true, false),
     ] {
         let mut body = norito::encode_canonical(&proof).unwrap();
         if trailing {
             body.push(0);
+        }
+        if status == 503 {
+            body = b"private response canary".to_vec();
         }
         let transport = Arc::new(Transport {
             responses: Mutex::new(VecDeque::from([http::Response::builder()
@@ -79,6 +83,18 @@ async fn account_context_transport_binds_exact_selector_and_enforces_codec_statu
                 proof,
                 "transport must not silently replace selected originals"
             );
+        } else if status != 200 {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<NativeReadHttpError>()
+                    .unwrap()
+                    .status(),
+                status
+            );
+            assert!(!format!("{error:?}").contains("private response canary"));
+        } else {
+            assert!(!result.unwrap_err().is::<NativeReadHttpError>());
         }
         let requests = transport.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -434,7 +450,14 @@ async fn account_context_gateway_refusal_retries_only_the_exact_cut_within_its_d
         if attempts == 2 {
             assert_eq!(result.unwrap(), expected);
         } else {
-            assert!(result.is_err());
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<NativeReadHttpError>()
+                    .unwrap()
+                    .status(),
+                429
+            );
         }
         let requests = transport.requests.lock().unwrap();
         assert_eq!(requests.len(), attempts);

@@ -77,7 +77,8 @@ The public record deliberately reveals:
   ciphertext slots;
 - availability, statement, proof, capsule, policy, authority, and QC digests;
 - each pool's governed audit-policy revisions, current and superseded:
-  governed audit-policy digest, key epoch and activation and retirement heights;
+  governed audit-policy digest, key epoch and activation and retirement heights,
+  plus the class on roots selecting the public padding addition;
 - committee authorities and exact 3-of-4 QCs through a deduplicated catalog;
 - sponsor, public fee intent, reimbursement commitment, and terminal status.
 
@@ -91,8 +92,9 @@ classes. The wallet zero-pads the capsule frame to that class, and openers
 reject nonzero padding. The public governance record names the policy digest. A
 participant that sees the capsule also sees its padding class. For admitted
 legs under a fixed revision, private inputs do not change that class. Inputs too
-large for it can still cause an observable refusal. The class is not published
-on chain separately from the policy digest. Which policy a route uses, a
+large for it can still cause an observable refusal. A root selecting
+`iroha.private_settlement.padding.v1` also publishes the class on chain
+for every revision. Which policy a route uses, a
 rotation, the auditor roster size, traffic and timing can still convey
 information, and whole messages are not promised to be of equal size.
 
@@ -296,13 +298,48 @@ hash/path topology and nonzero secret material. The AIR multiplies each of the i
 by each computed-to-public root-byte difference and requires every product
 to be zero. A virtual dummy cannot
 contribute value, and its memo binds the current bundle, leg, slot, and private
-dummy domain. The relation permits a prior positive output to be spent with a
-fresh virtual dummy when the caller supplies the note opening, spending
-credential and membership path to a retained anchor inside the admission window. The shipped file
-wallet accepts staged witnesses. It does not discover received notes, maintain
-their paths as the pool advances, or retain a spendable change opening after
-reconciliation. Output roles remain recipient, optional payer change,
-and sponsor reimbursement; inactive output slots carry zero value.
+dummy domain. A subsequent payment can spend one positive output with a
+fresh virtual dummy. The file wallet derives both inputs from encrypted local
+custody and the new intent. The application supplies new controller signatures
+and output authorizations. Output roles remain recipient, optional payer change
+and sponsor reimbursement. Inactive output slots carry zero value.
+
+The wallet tracks each network, route and pool separately. Starting with the
+strictly sorted activation commitments at epoch 1, it authenticates each
+complete receipt against the selected certified Global World's
+`world.private_settlement_receipts` table and checks its historical governance
+revision. It replays finalized legs in append order. A proof can spend against
+an earlier retained anchor, so the wallet appends outputs to the reconstructed
+head and increments its epoch once per leg.
+Each of the three appended commitments updates the paths of earlier live
+notes. The reconstructed epoch, root, tree size, last leaf and ordered ommers
+must all equal the certified pool row. The wallet checks remaining nullifiers
+for absence at that cut. Missing transitions, including other pool writers
+without a supported receipt, leave the prior checkpoint intact.
+
+One-time viewing and spending credentials identify and authenticate local
+outputs. A decrypted zero cover advances the tree without contributing a
+spendable opening. The wallet encrypts positive openings, credentials and
+paths under the same bounded atomic publication as the cursor. Independently
+verified Finalize execution consumes the original inputs and binds the
+encrypted change keys to the exact receipt. A scan cannot skip this cleanup.
+The next scan authenticates that receipt, places its outputs at the actual
+append positions and atomically replaces the watched keys with any positive
+notes. Neither a scan nor elapsed height releases any reservation.
+
+A restored wallet needs a current certified tip selected independently of
+the backup. The cut must match its network, height and decision. The wallet
+must catch up before staging a received output. Software storage alone cannot
+detect simultaneous rollback of the wallet and its external finality source
+or reconstruct a local reservation never backed up or observed on chain.
+
+The [N=3 disjoint recovery test](../integration_tests/README.md) exercises two
+wallets whose original proofs name the same three pool anchors. The spending
+wallet that registers first finalizes second. Its receipt therefore appends
+after the other wallet's change payment, even though both proofs name the
+earlier frontier. Each wallet replays receipts in finalization order. The
+test requires the first registration to survive the intervening append
+unchanged and checks the same sequence after restoring an older wallet.
 
 `prepare_atomic_private_settlement_funding_note_v1` derives a positive funding
 commitment before a bundle exists. The release harness funds each pool with
@@ -621,7 +658,12 @@ policy names one, there is no default, and the policy digest covers it, so one
 authenticated policy revision fixes one class. Different policies, and so
 different legs of one bundle, can have different classes. The sealer takes the
 class from its supplied policy; no caller argument, request field, node
-setting or default selects it. Shared capsule validation,
+setting or default selects it. The single-key fixtures encode seven fixed-width
+account commitments and four signature entries. With one Ed25519 auditor the
+canonical capsules for `KiB16`, `KiB64` and `KiB256` occupy 18,004, 67,156
+and 263,764 bytes respectively. The ML-DSA-65 fixture fits `KiB64` and still
+seals to `KiB256` when its policy requires that class. Preflight sizes each
+actual authorized plaintext. Shared capsule validation,
 `PrivateSettlementAuditCapsuleV1::validate_against(policy)`, checks in this
 order: the policy itself (its recomputed body digest), the version, the AAD
 binding (`AuditCapsuleBindingMismatch`), the class, which must equal
@@ -916,29 +958,86 @@ rejected if a receipt touching the same exact route/pool is finalized at that
 activation height; policy activation and pool finalization cannot share that
 height.
 
-Each governance revision commits the audit-policy digest together with the key
-epoch and lifecycle. The capsule padding class is fixed inside the restricted
-policy body that this digest authenticates. It is not separately published on
-chain: activation, rotation, the restricted governance record and the public
-projection carry no class field, and consensus never receives the restricted
-policy body. Every site that authenticates a policy body against the governance
-revision recomputes the body's digest and compares it with the committed one,
-so the class it reads is the one that governance committed through the digest.
-A rotation may keep the class or change it; a changed class changes the policy
-body and therefore its digest.
+Each revision commits the audit-policy digest, key epoch and lifecycle.
+The digest covers the class in the restricted body. The installed baseline
+publishes only this digest for the policy and applies the mask at fresh
+admission and pre-write recheck. Its instructions and storage stay frozen.
 
-In this release activation and rotation do not check a class against the mask
-of permitted classes (`capsule_padding_classes`, see committed validity policy),
-and they keep their existing guards, planner refusals, exact-retry outcomes and
-lineage. Governance may therefore install a revision whose class the mask in
-force excludes. Fresh material in that class is refused by admission and by the
-pre-write recheck (see the share route and committed validity policy) until the
-mask permits the class or governance rotates the pool to a revision whose class
-it permits. When a successor mask takes effect at its height `E`, a revision
-whose class it excludes stays recorded and active, admits no fresh material at
-a check whose last committed view is at or after `E`, and can be rotated out
-under the ordinary rotation guards.
-Original-policy recovery, historical access and close-out are unchanged.
+### Public capsule padding class
+
+The independent release addition `iroha.private_settlement.padding.v1` introduces
+`ActivatePaddedPrivateSettlementPoolV1`
+(`iroha.private_settlement.activate_padded_pool.v1`) and
+`RotatePaddedPrivateSettlementPoolPolicyV1`
+(`iroha.private_settlement.rotate_padded_pool_policy.v1`). Each signed request
+contains the original public fields and an explicit `capsule_padding`.
+The new restricted record `PrivateSettlementPaddedPoolGovernanceV1` authenticates
+the mapping and checks that class against the original policy before projection.
+Consensus receives no policy body. A false declaration cannot authorize material
+under a different class, but can make a pool unusable until a valid rotation.
+
+A [governed change set](runtime_upgrades.md#release-additions) installs
+`world.private_settlement_padding`, selects both new handlers and rebinds both
+predecessor writers to refusal together. The activation guard requires empty
+pool governance, padding and staged-lock tables, including at block start.
+No historical class is inferred. A network with existing pools needs a separately
+reviewed continuity transition before adoption. Operators also have to inventory
+retained material, outstanding work, recovery keys and wallet obligations away
+from consensus before requesting activation.
+
+Both operations run the original authorization, routing, lock and planner
+checks. An unchanged plan requires the exact stored class and returns without
+applying today's mask. A write plan checks that every predecessor has its
+original revision row and the incoming key is unused. Before the first insert,
+it checks the incoming class against the committed mask at the executing
+height. A change due at `E` therefore applies to writes in `E`. A prohibited
+current class can rotate out. A rotation retry must name the immediate
+predecessor of the stored revision and meet the original inclusion-height
+condition. An activation has no predecessor and cannot replay as a rotation.
+
+The table key is the route-scoped pool and governance revision.
+`PrivateSettlementPaddingRevisionV1` contains the exact public revision
+(governance digest, policy digest, epoch and lifecycle) and class. Rotation
+appends a row in the same transaction as the frontier and governance writes,
+leaving the superseded row intact. Snapshot restore checks both current and
+undo cuts for complete lineage with no extra rows. The route and pool ID
+must match their storage key at both cuts. Every row present in
+the undo cut must survive unchanged, including its class, and a rotation
+must preserve the pool's asset-binding commitment. The certified complete
+World proof already commits the table key and value hashes. Both the pool
+and multi-pool context publishers check the current and archived rows against
+the certified cut before exposing any borrowed proof.
+`VerifiedPrivateSettlementPoolCutV1::verify_padding_revision` checks an exact
+typed preimage at the original height. An earlier digest-only cut cannot
+supply this proof. The selected wallet checks the class from the opened policy,
+and admission, Prepare and auditor access check the corresponding rows.
+For priced swaps, each committee checks its local capsule against the
+current row at availability admission, immediately before persistence and
+at Prepare. A missing row or a mismatched class refuses the request even
+when the network mask allows the class in the policy.
+Historical reads use the original class for each revision, independently of
+the current admission mask. Ordinary and retained auditor reads both require
+the stored policy's row at the manifest's authority height and the access
+policy's row at the committed read height. Either missing or mismatched row
+makes the capsule unavailable. When spending a received note, the wallet
+checks the opened class at the selected tip before invoking the controller
+or reserving the input.
+
+The selected schema must be pinned independently. The addition does not expand
+the default set of qualified SDK schemas. The registered leakage comparison
+still requires its eight baseline settlement tables. It rejects a snapshot
+containing `private_settlement_padding` even if both captures agree. Qualifying
+the addition needs a predeclared comparison for the extra table, including
+its current and undo rows, before running that campaign.
+The standalone mixed-class and rotation cases in
+`integration_tests/tests/nexus/atomic_private_settlement_padding_class_cases.rs`
+exercise the digest-bound baseline instructions. They cannot qualify the
+successor's public rows or its activation guard.
+
+The frozen rotated-pool fixture predates the [account commitment
+cutover](account_id_commitment.md#92-owner-decision-and-taira). Its test
+checks the stored governance bytes, lineage and World root independently
+of runtime support. Startup must refuse the retired native definition.
 
 No pool activation or rotation can run in the genesis block: block `h` resolves
 the route at anchor `h - 1`, and anchor zero authorizes no route.
@@ -978,23 +1077,38 @@ source contracts require native platform testing and crash-durability evidence;
 cross-compilation does not establish runtime qualification.
 
 Before admitting either signer, startup validates the canonical records against
-an independent inventory of certified nonterminal payload digests. The
+an independent inventory of certified nonterminal payload digests and
+[priced leg custody](private_swap.md). The
 owner-private `.inventory-size` frame fixes the number of numbered slots in
 `.inventory`. A new store publishes size zero before creating that directory.
 At peak occupancy there are at most 4,096 slots. Freed slots are reused.
 
-To grow the inventory, the writer publishes one vacant slot and then its new
-size. To create a certified record it publishes the slot's creation intent,
-the record, and finally the held digest, in that order. Each publication uses
-the same fsynced staging and rename as the record. Nonterminal phase changes
-replace only the record. A terminal transition persists its evidence in the
-record, then vacates the slot before releasing in-memory reservations. Retention
-pruning can subsequently unlink that terminal record.
+To grow the inventory, the writer publishes one vacant slot and then the new
+inventory size. To create a certified record, it publishes the slot's creation
+intent, the record and finally the held digest. Each publication uses the same
+staging, sync and rename sequence.
+
+The writer signs or acknowledges a transition only after
+`iroha_fs::durable_commit` makes the whole transition durable. On Apple
+platforms, write barriers order the publications and one full drive flush
+completes the transition. A power failure can leave a prefix of the transition,
+just as a crash between syncs can on other platforms. A failed final flush
+poisons the store until restart.
+
+Ordinary nonterminal phase changes replace only the record. A terminal
+transition writes its evidence to the record, then vacates the slot before
+releasing in-memory reservations. Retention pruning can subsequently unlink
+that terminal record.
+
+Each priced leg uses the same allocator for its payment and a separate slot
+for its staged result, including the registration marker. Each intent pins the
+leg, the record kind and both permitted states of that record.
 
 On restart the store checks every allocated slot, including vacant slots.
 It can discard one excess vacant slot from interrupted growth, resolve a
 creation intent from the absence or presence of its validated initial record,
-or vacate a held slot whose exact record is durably terminal. A missing held
+vacate a held slot whose exact record is durably terminal, or resolve a priced
+record change from its validated old or new state. A missing held
 record, an unaccounted nonterminal record, or a missing or malformed inventory
 in a populated store returns `Corrupt`. A successful scan reconstructs
 nullifier and output reservations from the verified `Prepared` and
@@ -1004,7 +1118,7 @@ The inventory and records share the Kura store root. Wiping that root for a
 resync erases both. A fresh root opens empty, and replaying the public chain
 cannot reconstruct private pre-registration obligations. Rolling back the
 entire store to an older internally consistent copy can also pass the scan.
-Restoring just one leg's earlier valid phase can pass because the slot binds
+Restoring one ordinary leg's earlier valid phase can pass because the slot binds
 its payload digest, which stays the same across phases.
 
 After `Corrupt` or a known custody erasure or rollback, preserve the evidence
@@ -1113,7 +1227,10 @@ The share route runs these steps in order:
    that holds no reservation, because its material was durable at the
    precheck, is refused with 503 `private_settlement_admission_pending` if
    the record has since been removed and another request now holds the
-   digest or bundle leg.
+   digest or bundle leg. If pruning removed the record and no replacement
+   is pending, publication returns 404 `private_settlement_unavailable`.
+   The retry cannot recreate the record or obtain a share. A new write
+   requires a fresh admission and its own reservation.
 
    A block that commits after that fresh view and before the signature is
    not seen: Torii reads committed state without ordering against block
@@ -1305,7 +1422,7 @@ checks run in this order:
 
 | Order | Bound | Refusal |
 |---|---|---|
-| 1 | The new record is at most 11 MiB (`PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1`), 1 MiB below the 12 MiB readable record bound | `CapacityExceeded` |
+| 1 | The new record is at most 11 MiB (`PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1`) and its projected growth fits the 1 MiB reserve | `CapacityExceeded` |
 | 2 | The sponsor's unbound and reserved records + 1 ≤ `sidecar_max_unbound_records_per_sponsor`, and their bytes + the new record ≤ `sidecar_max_unbound_bytes_per_sponsor` | `SponsorQuotaExceeded` |
 | 3 | All records + reserved records + 1 ≤ `sidecar_max_records` | `CapacityExceeded` |
 | 4 | Stored bytes + reserved bytes + the new record + 1 MiB × (live records + reserved records + 1) ≤ `sidecar_max_total_bytes` | `CapacityExceeded` |
@@ -1329,16 +1446,21 @@ transition of an otherwise valid record is refused only if the record would
 pass the 12 MiB readable bound, or, for promotion, by the inventory-slot
 check above.
 
-The reserve size comes from inspecting those additions for small approval
-sets, not from a bound or a measurement. Approvals repeat the auditor's
-`AccountId`, whose controller is variable-width and can be multisig, and the
-protocol bounds the number of auditors, not their encoded bytes. A record
-that grows by more than 1 MiB is still accepted up to the readable bound, and
-the byte total can then exceed `sidecar_max_total_bytes` by the excess. The
-total also counts a grown live record's bytes and its full reserve, so a
-mixed store refuses new records sooner than the all-new arithmetic suggests.
-It counts canonical record bytes only: file replacement, staging and the
-inventory need additional disk space.
+Before proof verification or a quota reservation, admission measures the
+extra copy of the delta in the verified leg. It also measures each governed
+auditor's fixed-width account commitment and a signature of the exact width for
+that auditor's signing algorithm. These measurements use standalone canonical
+Norito frames, which include their own headers. Each identity can appear in
+the ordered approvals at most once. The bound covers the full roster even
+when fewer approvals suffice.
+
+The bound adds 2 KiB per approval for the fixed fields and framing, and 64 KiB
+per leg for the remaining lifecycle fields, including the three aggregate
+signatures and the successor frontier. The frontier has at most one sibling
+per bit of its 64-bit tree size. A projection above 1 MiB returns
+`CapacityExceeded` before the store promises custody. The total counts each
+grown live record and its full reserve when admitting another upload. File
+replacement, staging and the inventory need additional disk space.
 
 Of the capacity limits, open refuses only a store above the hard maximum of
 4,096 records. Open also refuses an invalid record format, a store another
@@ -1416,6 +1538,18 @@ validator's signature, so the route answers nothing a certificate holder could
 not already verify, and both responses authenticate themselves against the
 request (`validate_private_settlement_retained_proof_response_v1`,
 `validate_private_settlement_retained_capsule_response_v1`).
+
+The `committee-proof` and `retained-proof` responses encode `proof` as one
+standard padded Base64 JSON string, the same representation used for upload.
+The decoder rejects byte arrays, URL-safe substitutions, missing or excess
+padding, nonzero pad bits and decoded lengths outside 1 through 8,388,608
+bytes. It bounds both the encoded string and the decoded destination before
+allocation. A maximum-length proof and one extra byte both occupy 11,184,812
+Base64 characters, so the encoded length alone cannot enforce the raw limit.
+Both buffers count against the caller's cumulative Norito allocation budget.
+The complete SDK response still has a 32 MiB limit. Binary Norito fields,
+proof verification and digest inputs use the original bytes. A successful
+response binding check alone does not verify the STARK.
 
 Reconciliation moves an unresolved `Collecting`, `Audited`, `Prepared` or
 `CommitCertified` record to `Expired` once the height passes its expiry. The
@@ -1697,9 +1831,10 @@ Before reserving any leg, fresh preparation sizes each leg lacking a durable
 prepared artifact and validates any retained artifact against its original cut. On
 the original round lease it verifies each leg's selected context. It reopens a
 durable prepared leg against its original verified selected cut, never a successor:
-the leg's capsule class must equal the class of its original policy, whose digest
-that cut commits, and that cut's mask must permit it, before any proof is reused or
-verified. It validates the leg and charges it once, as it is retained, against
+the leg's capsule class must match its original policy, the public revision
+when selected, and the mask at that cut. The driver checks all three before
+using a cached verification or verifying the proof. It validates the leg and
+charges it once, as it is retained, against
 the per-artifact and cumulative byte budgets. For every other leg it opens the
 governed policy and checks the openings against the selected cut; after every leg
 has passed, it asks the wallet, in leg order, for `preflight_authorized`: the
@@ -2341,7 +2476,8 @@ the current limits at their committed view, where a committed policy parameter
 that does not decode admits nothing, and wallet preparation compares it with the
 mask of the original selected cut. Class membership uses the currently effective
 mask. Pending effective heights still bound admission.
-Pool activation and rotation do not consult the mask in this release. The selected-context
+The public padding addition also enforces this mask on activation and rotation
+writes as described above. The selected-context
 proof authenticates the complete Parameters cell before extracting the extension,
 and the native protocol's exact optional policy row or its absence in the same
 World cut. Neither node configuration nor a caller-supplied policy grants native
@@ -2374,7 +2510,7 @@ replay, terminal and
 expired cleanup, and retained access continue under their existing rules, and
 retained capsules keep their original class: no mask or class is applied
 retroactively to bytes sealed earlier. Committee Prepare checks the capsule's
-class against the leg's authenticated policy only, never against the mask.
+class against the leg's authenticated policy and any selected public revision.
 
 The original general privacy-policy layouts remain unchanged, and moving the
 protocol-policy key into Model preserves its sole nominal wire identity,
@@ -2405,8 +2541,8 @@ recovery, and rotate the affected policies under governance before fresh use.
 The same inventory, retention and recovery checks apply to material produced
 under an earlier APZ1 proof-profile digest. A historical class is never
 inferred and no obligation is discarded. If continuity
-cannot be established, the rollout is withheld; a governed successor that commits
-the class on chain is open roadmap work.
+cannot be established, the rollout is withheld. The public padding addition
+does not migrate populated pools or rewrite retained material.
 
 Policy validation checks every permitted capsule padding class against a
 conservative complete-capsule envelope for `min_auditor_approvals` auditors.
@@ -2422,8 +2558,12 @@ preparation and Torii also enforce actual proof/capsule size and signed retentio
 including original sponsor identity and roster, metadata, fee intent, instruction
 framing and signatures. Register reserves the larger of its own frame and the
 conservative complete Finalize/Abort envelope derived from its original manifest,
-account and fee context. The sole canonical writer supplies size counting; the
-V1 wire-to-frame conversion is applied once. The SDK Register, Finalize and
+account and fee context. Each projection already includes the authority, witness
+and primary signature. It reserves another 16 × 11,884 bytes for future signers
+using the same ML-DSA-87 allowance as the committed privacy-action check. The
+privacy submission's fixed framing applies only to that submission. The sole
+canonical writer counts the frame with one V1 wire-to-frame conversion.
+The SDK Register, Finalize and
 Abort builders and the durable workflow signer apply the same frame rule, with
 Register's reservation, to the actual signed bytes, after the signer returns them
 and before they return or journal a signed carrier; a refusal there leaves no
@@ -2444,8 +2584,11 @@ actual signers, while retaining the complete original nonsigning account roster.
 Current signature authentication and revocation still apply. While the same
 authenticated World cut contains staged private-settlement locks, generic
 resource updates must preserve the fixed 4 MiB complete continuation frame,
-sixteen signer slots and the existing block reserve. Final-candidate validation
-sees newly registered locks before publication; snapshot checks use the matching
+sixteen signer slots and the existing block reserve. Before queuing a Register,
+Torii checks the generic transaction and signature limits on the same committed
+view as the carrier reservation. Even a single-key Register creates a lock
+that requires the full cleanup allowance. Final-candidate validation sees
+newly registered locks before publication. Snapshot checks use the matching
 current or predecessor cut. With no such obligations and no explicit extension,
 the immutable baseline does not impose new generic transaction/signature floors
 on an existing history. An explicit extension separately requires its current
@@ -2508,6 +2651,10 @@ keeps admission nonblocking. A read with an inherited reservation keeps
 the existing memory charge and limits.
 
 The account-signed private context POST reads exactly one current cut.
+If capture encounters a busy State reader or World writer, Torii releases
+its worker permits and reports query capacity pressure. It never replays
+the signed request. A changed cut, poisoned storage, or invalid snapshot
+does not qualify as contention.
 Only a typed admission refusal or a matching `query_capacity_exceeded`
 HTTP 429 can trigger a repeat. Both share the two-repeat signed-request
 budget. A capacity refusal needs the same single header and envelope
@@ -3012,9 +3159,10 @@ instead of comparing equal.
    nonce, attachments and multisignatures) must carry a valid tag and, when
    present, exactly one body, and a field that does not decode fails. Fields
    the layout leaves opaque at that level (the signature bytes, domain,
-   authority, instructions, fee payment, metadata, attachments and
-   multisignatures) are checked only for their framing and compared by length;
-   no nested semantic type, signer identity or signature is validated. The
+   authority, instructions, fee payment, metadata, attachments,
+   multisignatures and the mandatory fourth field `authority_witness`)
+   are checked only for their framing and compared by length. This structural
+   check does not authenticate the controller, signer or signature. The
    block signature count, the transaction count and every transaction's field
    and nested field lengths must be equal on both sides. On each side the
    record's transaction count must equal the wire's, its ordinal must name a
@@ -3039,6 +3187,11 @@ instead of comparing equal.
    validator and height, the `private_settlement_pools`,
    `private_settlement_outputs`, `private_settlement_staged_locks` and
    `private_settlement_receipts` subtrees are decoded with an explicit schema.
+   The registered single-key sponsor requires an explicit null
+   `sponsor_policy` in each receipt and staged manifest. Omission and
+   substitution fail even if both sides agree. Each delta carries an explicit
+   `account_batch_digest` (null or a hash). Registered bundles carry the ordered
+   `pinned_locks` hash list. Both are empty or null for note-only payments.
    Fixed-width fields must hold their canonical absolute width and form:
    32-byte digests with their one-element wrapper, 96-byte BLS aggregates,
    64-digit tree hexes, and hash-literal and BLS-key syntax (no hash checksum
@@ -3065,7 +3218,13 @@ separately.
 The N=3 smoke and cold one-call tests stop and restart every validator, one at a
 time, after finality; the cold one-call test runs each SDK continuation in a
 fresh child process that exits normally at a journal boundary, which is not a
-process crash. The happy-day test injects no fault.
+process crash. In the [cold fixture](../integration_tests/tests/nexus/atomic_private_settlement_onecall/wallet.rs),
+policy reads leave custody unchanged. After all classes pass, sizing first
+checks the encrypted wallet for an existing authorization. Only an absent
+authorization permits the explicit input supplier to reconstruct the funded
+note. The fresh authorization stays in memory until reservation checks its
+round and bundle and stages it through the file wallet. Recovery cannot call
+the supplier. The happy-day test injects no fault.
 
 Crash, abort and expiry behaviour is otherwise tested only below the real
 network:
@@ -3085,7 +3244,12 @@ network:
   SDK abort receipts over synthetic outcomes
   (`operation/tests/abort_receipt.rs`), and wallet abort cleanup over a
   synthetic execution result
-  (`crates/iroha_private_settlement/src/wallet_store/tests/abort.rs`);
+  (`crates/iroha_private_settlement/src/wallet_store/tests/abort.rs`). The
+  [native wallet regression](../crates/iroha_private_settlement/src/wallet_store/tests/one_call_abort.rs)
+  reopens after a lost Register response. It presents a locator pointing
+  at Register, withholds the external Abort proof, then restores the proof
+  and checks replay with a zero proof-read budget. It uses a file wallet,
+  native preparation and synthetic committee and execution responses.
 - the TLA+ models in `formal/private_settlement/`, whose crashes, sponsor abort
   and expiry are abstract transitions.
 
@@ -3665,12 +3829,15 @@ and report errors in leg order. Approval remains a prerequisite for Prepare.
 
 The ignored `atomic_private_settlement_n3_benchmark_cadence` test runs the
 same three-leg happy-day workflow with the protocol-default one-second
-cadence signed in genesis and in each participant policy. The original
-correctness and restart tests retain four seconds. Both paths require all
-sixteen validator observations, original carrier verification and replay
-checks. The harness reads each peer's prefix in intervals of at most sixteen
-heights under the same response byte limit. The target proof remains an
-independent request. Record the cadence and exact entrypoint with every observation.
+cadence signed in genesis and in each participant policy. The correctness
+and restart tests retain four seconds. Both happy-day runs verify the
+original carrier, collect all sixteen validator observations and check
+idempotent replay without restarting validators. The `read_only_restart`
+test checks the original receipt, fee, finality and ledger across sixteen
+serial restarts without resubmitting the payment, even if a read fails.
+The harness reads each peer's prefix in intervals of at most sixteen heights
+under the same response byte limit and requests the target proof separately.
+Record the cadence and exact entrypoint with every observation.
 
 Separate ignored tests in `atomic_private_settlement_latency.rs` compare
 matched transparent and private transfers, vary the number of data spaces
@@ -3716,6 +3883,22 @@ Each distinct target still requires its own native finality response,
 original quorum and signed transport observations. The private wallet return times use
 the same origin. These exploratory observations are excluded from registered
 latency percentiles, throughput and release qualification.
+
+Both registered profiles register the source and recipient accounts in genesis.
+Before timing, the sponsor transfers one signed fee maximum in XOR to each
+source for its consent, then registers the asset and mints the scoped balance.
+Each step is a separate paid transaction. The reimbursement uses the first
+source's original consent. This keeps per-attempt fee mints out of genesis.
+With three participants, five generated network inputs, three universal
+entries and three domain batches fit the eleven-input bootstrap limit.
+This only addresses the input count. The mixed topology still requires
+restricted-home registration on a global root, which the
+[root scope rules](sumeragi.md) currently refuse. An all-public run cannot
+establish the registered result.
+Four and eight participants still require too many separate routes. At sixteen
+participants even the universal validator funding and stake entries exceed
+the remaining bootstrap capacity. These profiles need a bounded setup that
+preserves routing, funding, visibility and validator independence.
 
 Each registered private attempt runs the public wallet operation once for all matched
 legs, including the three legs in the primary profile. It stages the funded wallet authorizations before the ready boundary.
@@ -3811,24 +3994,26 @@ export attempt identifiers, diagnostic text, canaries or retained request data.
 The diagnostic `account-scope` command alone does not qualify measurements or a
 release. Synthetic accounting tests are not empirical benchmark evidence.
 
-The current per-job adapter still starts a fresh network for every benchmark
-invocation. It does not implement persistent warmed sessions. The pure
-`build_benchmark_session_plan` helper assigns contiguous warmup/measurement
-attempts to each profile/N/seed, with adjacent counterbalanced profile pairs and
-a common economic-workload commitment. The grouped and paired bootstrap helpers
-in the reporter resample complete session groups, preserve empty groups and
-undefined replicates, and condition quantiles on successful measured attempts.
-The release runner calls the session planner, and the retained-scope publication
-tool uses the grouped and paired statistics helpers.
+The per-job adapter refuses benchmark requests. The release runner uses
+`build_benchmark_session_plan` to assign contiguous warmup and measurement
+attempts to each profile, N and seed. Adjacent counterbalanced profile pairs
+share an economic workload commitment. The [native session owner](../integration_tests/tests/nexus/atomic_private_settlement_session.rs)
+starts one network and coordinator for the session. Each successful attempt
+must receive durable acceptance of its exact records before the next dispatch.
+Failure stops the session. Process shutdown and exit evidence belong to the
+session closure. The reporter resamples complete session groups, preserves
+empty groups and undefined replicates, and conditions quantiles on successful
+measured attempts.
 
-TODO: replace benchmark process ownership coherently with separate durable
-session-process and per-attempt evidence. A live warmed network cannot be called
-quiescent after each attempt. Qualify exact consented N-leg transparent economic
-flows, common initialization/finality/convergence windows, proof-worker resources,
-complete sampling and workload-attributed network bytes before accepting real
-measurements. The current N-1 bilateral transparent star transfers and private N
-independent legs are not an equivalent payment graph; a single-bundle latency
-reciprocal is not sustained throughput.
+The [matched workload](../integration_tests/tests/nexus/atomic_private_settlement_matched_workload.rs)
+specifies N primary payments and one sponsor reimbursement. The transparent
+control requires payer consent to the complete `SettleAtomic` intent. Both
+profiles still require restricted-home registration on the global root,
+the control requires multi-route admission, and larger topologies exceed
+the signed bootstrap budget. Qualification requires actual matched executions
+with common initialization, finality and convergence windows, proof-worker
+resource records, complete sampling and workload-attributed network bytes.
+Measure sustained throughput separately from single-bundle latency.
 
 ### Release artifact
 

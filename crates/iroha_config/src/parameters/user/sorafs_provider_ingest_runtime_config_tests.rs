@@ -120,8 +120,8 @@ fn enabled_policy_parses_without_credentials() {
         64 * 1024 * 1024 * 1024
     );
     assert_eq!(parsed.finalized_archive.max_providers_per_anchor, 1_024);
-    assert_eq!(parsed.finalized_archive.max_orders_per_provider, 256);
-    assert_eq!(parsed.finalized_archive.max_total_orders_per_anchor, 256);
+    assert_eq!(parsed.finalized_archive.max_orders_per_provider, 4_096);
+    assert_eq!(parsed.finalized_archive.max_total_orders_per_anchor, 4_096);
     assert_eq!(parsed.finalized_archive.max_page_rows, 64);
     assert_eq!(parsed.finalized_archive.max_kura_tip_lag_blocks, 2);
     assert_eq!(parsed.completion_signer_adapter_revision, 3);

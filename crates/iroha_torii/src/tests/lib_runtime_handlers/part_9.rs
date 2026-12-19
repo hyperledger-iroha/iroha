@@ -722,7 +722,7 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
     let mut service_lease = hosted_http_service_lease_state(
         iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
         "50".parse().expect("runtime balance"),
-        u64::MAX,
+        1 + bundle.service.economics.lease_duration_blocks.get(),
     );
     service_lease.replica_count = bundle.service.replicas;
     let mut deployment = world
@@ -779,6 +779,7 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
                     lane_id: iroha_model_base::topology::LaneId::SINGLE,
                     validator: validator_account_id.clone(),
                     staker: validator_account_id.clone(),
+                    lots: [(1, Quantity::from(1_u64))].into(),
                     bonded: Quantity::from(1_u64),
                     pending_unbonds: BTreeMap::new(),
                     metadata: iroha_model_base::metadata::Metadata::default(),

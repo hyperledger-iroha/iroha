@@ -116,17 +116,16 @@ cargo run -p sorafs_car --bin sorafs_manifest_builder \
 - `--manifest-out=path` to persist the Norito payload; omit to only print the report.
   Only the canonical first-release Norito layout is accepted; there is no legacy
   encoding mode.
-- `--manifest-signatures-out=path` writes a `manifest_signatures.json` envelope
-  that records the manifest BLAKE3 digest, the aggregated chunk plan digest
-  (offsets, lengths, chunk BLAKE3 digests), and the supplied council signatures
-  (Ed25519). The envelope emits the chunker handle in canonical
-  `namespace.name@semver` form and includes the `namespace-name`
-  alias under `profile_aliases`. Requires `--manifest-out` and
-  at least one `--council-signature*` flag.
-- `--manifest-signatures-in=path` verifies an existing signatures envelope against
-  the freshly computed manifest digest and chunk plan digest, checking Ed25519 signatures
-  when the signer key is valid. Combine with `--manifest-out` so the CLI can confirm
-  the manifest filename advertised in the envelope.
+- `--manifest-signatures-out=path` requires `--manifest-out` and
+  `--council-signing-key-file`. The builder signs the final manifest digest
+  after embedding the signature over the unsigned manifest. The submission
+  includes the canonical profile, filename, manifest BLAKE3 digest, chunk-plan
+  SHA3-256 digest and the fresh Ed25519 signature. Preserve the exact JSON
+  bytes for approval and gateway use.
+- `--manifest-signatures-in=path` verifies the signatures and checks the
+  supplied profile and commitments against the freshly built manifest. When
+  both filenames are available they must agree. The submission limit is
+  1 MiB. A gateway header carries at most 48 KiB of decoded JSON.
 - `--car-out=path` writes the CARv2 archive using `CarWriter`. The CLI always
   computes and prints the complete archive size and BLAKE3-256 digest; pass
   `--car-digest`/`--car-size` only if you need the tool to enforce those

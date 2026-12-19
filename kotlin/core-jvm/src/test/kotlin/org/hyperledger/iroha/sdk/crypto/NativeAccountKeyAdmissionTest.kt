@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressErrorCode
 import org.hyperledger.iroha.sdk.address.AccountAddressException
 import org.hyperledger.iroha.sdk.address.PublicKeyPayload
@@ -42,6 +43,17 @@ class NativeAccountKeyAdmissionTest {
         }
         val unknown = assertFailsWith<AccountAddressException> { PublicKeyPayload(0x7F, key) }
         assertEquals(AccountAddressErrorCode.UNKNOWN_CURVE, unknown.code)
+    }
+
+    @Test
+    fun theBridgeForwardsOpaquePolicyBytesForNativeValidation() {
+        val source = AccountAddress.fromAccount(TestEd25519Keys.publicKey(0x41), "ed25519").toI105Default()
+        val error = assertFailsWith<IllegalArgumentException> {
+            NativeSignerBridge.accountReadPermissionMultisigPayloadHash(
+                network, source, byteArrayOf(0xff.toByte()), reporter, 1, 1L, fee,
+            )
+        }
+        assertEquals("native account permission prehash rejected input (-4)", error.message)
     }
 
     @Test

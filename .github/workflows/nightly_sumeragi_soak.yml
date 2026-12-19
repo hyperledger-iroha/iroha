@@ -159,6 +159,11 @@ jobs:
         run: |
           bash ci/sumeragi_last_row.sh run
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Check cold voters and selective signed-row recovery across all committees
+        if: ${{ !cancelled() && steps.rs16_last_row.outcome == 'success' }}
+        env:
+          IROHA_TEST_SKIP_BUILD: "1"
+        run: bash ci/sumeragi_last_row.sh committees
       - name: Upload the last-row daemon receipt
         if: ${{ always() && steps.rs16_last_row.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

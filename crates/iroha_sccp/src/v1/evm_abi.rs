@@ -1109,6 +1109,45 @@ impl TransferToTairaLogV1 {
     }
 }
 
+/// Decode the checkpoint immediately preceding a rotation and its installed committee.
+/// The receipt verifier enforces adjacency and a common deployment address.
+///
+/// # Errors
+/// Rejects non-canonical topics, widths, lengths or mismatched handoff height.
+pub fn decode_rotation_logs(
+    checkpoint_topics: &[[u8; 32]],
+    checkpoint_data: &[u8],
+    rotation_topics: &[[u8; 32]],
+    rotation_data: &[u8],
+) -> Result<(SccpCommitteePinV1, [u8; 32]), AbiError> {
+    if checkpoint_topics.len() != 2 || rotation_topics.len() != 2 {
+        return Err(AbiError::WrongTopicCount);
+    }
+    if checkpoint_topics[0] != TOPIC_CHECKPOINTED || rotation_topics[0] != TOPIC_COMMITTEE_ROTATED {
+        return Err(AbiError::WrongTopic);
+    }
+    if checkpoint_data.len() != WORD || rotation_data.len() != 3 * WORD {
+        return Err(AbiError::BadLength);
+    }
+    let height = read_u64(&checkpoint_topics[1], 0)?;
+    let checkpoint_id = read_word(checkpoint_data, 0);
+    let installed = SccpCommitteePinV1 {
+        generation: read_u64(&rotation_topics[1], 0)?,
+        committee_root: read_word(rotation_data, 0),
+        until_ms: read_u64(rotation_data, WORD)?,
+        start_height: read_u64(rotation_data, 2 * WORD)?,
+    };
+    if !installed.is_well_formed()
+        || installed.generation == 1
+        || checkpoint_id == [0; 32]
+        || height == 0
+        || height.checked_add(1) != Some(installed.start_height)
+    {
+        return Err(AbiError::PayloadMismatch);
+    }
+    Ok((installed, checkpoint_id))
+}
+
 /// Strict `SccpFinalized` event, with three indexed fields and one amount word.
 /// Every destination uses nine decimals, so `token_amount` is already in Taira units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

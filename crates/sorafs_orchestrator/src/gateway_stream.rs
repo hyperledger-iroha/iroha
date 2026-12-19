@@ -13,6 +13,9 @@ fn spool_error(error: impl std::fmt::Display) -> GatewayOrchestratorError {
 /// requests. The scheduler consumes chunks in order and bounds the sum of reserved requests and
 /// completed responses. Final native verification makes bounded passes over the spool, without a
 /// complete payload or CAR copy. The writer is returned at offset zero only after verification.
+/// A strict SoraNet request is rejected before any gateway lookup, including the manifest.
+/// [`crate::soranet::DirectoryChain::fetch_private`] provides a separate, bounded read path
+/// for pinned public content over admitted streams.
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_via_gateway_to_writer<W: Read + Write + Seek + Send + 'static>(
     config: OrchestratorConfig,
@@ -23,6 +26,7 @@ pub async fn fetch_via_gateway_to_writer<W: Read + Write + Seek + Send + 'static
     max_peers: Option<usize>,
     mut writer: W,
 ) -> Result<(StreamFetchSession, W), GatewayOrchestratorError> {
+    config.admit_fetch_transport(plan)?;
     bounded_fetch_options(&config.fetch)?;
     let started = tokio::time::Instant::now();
     let timeout = config.fetch.session_timeout;
@@ -100,6 +104,44 @@ mod tests {
             blinded_cid_b64: None,
             salt_epoch: None,
             expected_cache_version: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_streaming_and_eager_fetch_reject_before_provider_lookup() {
+        let plan = CarBuildPlan::single_file(b"strict").unwrap();
+        let config = OrchestratorConfig::default().with_write_mode(WriteModeHint::UploadPqOnly);
+        let providers = || {
+            std::iter::from_fn(|| -> Option<GatewayProviderInput> {
+                panic!("provider lookup must follow strict admission")
+            })
+        };
+        let eager = fetch_via_gateway(
+            config.clone(),
+            &plan,
+            gateway_config(),
+            providers(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let streamed = fetch_via_gateway_to_writer(
+            config,
+            &plan,
+            gateway_config(),
+            providers(),
+            None,
+            None,
+            std::io::Cursor::new(vec![1_u8]),
+        )
+        .await
+        .unwrap_err();
+        for error in [eager, streamed] {
+            assert!(matches!(
+                error,
+                GatewayOrchestratorError::Orchestrator(OrchestratorError::EstablishedRouteRequired)
+            ));
         }
     }
 

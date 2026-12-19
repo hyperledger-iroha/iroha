@@ -1377,6 +1377,15 @@ def judge(run_dir: Path) -> int:
     load_path = run_dir / "load.json"
     load = logs.LoadRecord.from_json(json.loads(load_path.read_text())) if load_path.exists() else None
     thresholds = logs.Thresholds(**run["thresholds"])
+    metadata = {
+        key: run[key] for key in ("seed", "validators", "faults", "net_mode", "platform", "duration_s", "load_tps")
+        if key in run
+    }
+    if run.get("source") == logs.LANE_SOAK_SOURCE:
+        metadata["source"] = logs.LANE_SOAK_SOURCE
+        lifecycle = run_dir / "lifecycle.json"
+        if lifecycle.exists():
+            metadata["lane_lifecycle"] = json.loads(lifecycle.read_text())
     # Streamed through the incremental oracles: a long diagnostic's logs never sit in memory whole.
     analysis = logs.analyze_logs(run_dir / "logs")
     verdict = logs.build_verdict(
@@ -1384,7 +1393,7 @@ def judge(run_dir: Path) -> int:
         timeline,
         thresholds,
         load,
-        {key: run[key] for key in ("seed", "validators", "faults", "net_mode", "platform", "duration_s", "load_tps") if key in run},
+        metadata,
     )
     if "proxy" in run:
         verdict["proxy"] = run["proxy"]

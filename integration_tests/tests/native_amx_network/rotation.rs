@@ -11,7 +11,6 @@ use iroha_data_model::{
     asset::AssetBalanceScope,
     parameter::{CustomParameter, system::ConsensusMode},
     sumeragi_amx::AmxOutcomeV1,
-    sumeragi_finality::VerifiedSumeragiBlock,
 };
 use iroha_model_base::domain::DomainId;
 
@@ -218,6 +217,7 @@ fn install_genesis_custody(
     }))
 }
 
+#[cfg(unix)]
 fn deliver_boundary(
     exchange: &amx::Exchange,
     height: u64,
@@ -225,12 +225,28 @@ fn deliver_boundary(
     current: usize,
     next: usize,
     generation: u64,
-) -> Result<VerifiedSumeragiBlock> {
+    activation: Option<(&ValidatorCommitteePreparationV1, &PreparedRotation)>,
+) -> Result<evidence::BoundaryId> {
     let global = &exchange.roots[0];
     let original = exchange
         .runtime
         .block_on(evidence::global_at(global, height))?;
     evidence::assert_boundary(&original, epoch, current, next, generation)?;
+    let decided = &original
+        .commitment()
+        .schedule
+        .boundary
+        .as_ref()
+        .ok_or_else(|| eyre!("missing certified AMX handoff"))?
+        .next;
+    if let Some((frozen, prepared)) = activation {
+        verify_activation(decided, frozen, prepared)?;
+    } else {
+        ensure!(
+            height == SELECTION
+                && decided.authorization.decision == ValidatorEpochDecisionV1::Retain
+        );
+    }
     let budget = iroha_allocation::AllocationBudget::new(32 * 1024 * 1024);
     let action = boundary::boundary_delivery(
         &original,
@@ -245,7 +261,14 @@ fn deliver_boundary(
         vec![action],
         &exchange.runtime,
     )?;
-    Ok(original)
+    let certificate = original
+        .block()
+        .commit_certificate()
+        .ok_or_else(|| eyre!("missing original Global boundary certificate"))?;
+    Ok(evidence::BoundaryId::new(
+        certificate.consensus_header(),
+        certificate.result_preimage(),
+    ))
 }
 
 // Release the historical finality verifier and result before nested child pre-execution.
@@ -352,6 +375,7 @@ fn prepare_rotation_exchange() -> Result<Box<RotationSetup>> {
             amx::BankFeeProfile::UnfundedRelay,
         ],
         43_200_000,
+        amx::InitialRelays::All,
     )?;
     Ok(Box::new(RotationSetup {
         exchange,
@@ -376,6 +400,7 @@ struct FrozenRotationPayment {
 
 #[cfg(unix)]
 struct FirstRotationHandoff {
+    boundaries: [evidence::BoundaryId; 2],
     first: PreparedRotation,
     survivors: BTreeSet<PeerId>,
 }
@@ -384,6 +409,7 @@ struct FirstRotationHandoff {
 // ceremony owners alive through bank restart, fee audit and the final idle check.
 #[cfg(unix)]
 struct RetainedRotationCustody {
+    boundaries: [evidence::BoundaryId; 3],
     _second: PreparedRotation,
     _first: PreparedRotation,
 }
@@ -395,9 +421,10 @@ struct RetainedRotationCustody {
 fn recover_original_decision_after_rotation(setup: &mut RotationSetup) -> Result<()> {
     let pending = freeze_original_rotation_payment(&mut setup.exchange)?;
     let first = perform_first_rotation_handoff(setup, &pending)?;
-    let _custody = perform_second_rotation_handoff(setup, &pending, first)?;
-    let final_heights = release_original_rotation_payment(&mut setup.exchange, &pending)?;
-    verify_final_rotation_effects(&setup.exchange, &setup.workload, final_heights)
+    let custody = perform_second_rotation_handoff(setup, &pending, first)?;
+    let receipts = release_original_rotation_payment(&mut setup.exchange, &pending)?;
+    let handoffs = evidence::wait_bank_handoffs(&setup.exchange, &custody.boundaries)?;
+    verify_final_rotation_effects(&setup.exchange, &setup.workload, &receipts, &handoffs)
 }
 
 #[inline(never)]
@@ -526,7 +553,7 @@ fn perform_first_rotation_handoff(
         SELECTION + 1,
         Some(workload),
     ))?;
-    deliver_boundary(exchange, SELECTION, 0, 4, 4, 0)?;
+    let retained = deliver_boundary(exchange, SELECTION, 0, 4, 4, 0, None)?;
     let preparation = exchange
         .runtime
         .block_on(read_validator_committee(admin, 2))?
@@ -591,14 +618,18 @@ fn perform_first_rotation_handoff(
         CUTOFF,
         Some(workload),
     ))?;
-    deliver_boundary(exchange, CUTOFF, 1, 4, 7, 1)?;
+    let expanded = deliver_boundary(exchange, CUTOFF, 1, 4, 7, 1, Some((&preparation, &first)))?;
     exchange.runtime.block_on(advance_to_height_with_workload(
         &exchange.roots[0].network,
         &first.target,
         TARGET_FIRST,
         Some(workload),
     ))?;
-    Ok(FirstRotationHandoff { first, survivors })
+    Ok(FirstRotationHandoff {
+        first,
+        survivors,
+        boundaries: [retained, expanded],
+    })
 }
 
 #[inline(never)]
@@ -620,7 +651,11 @@ fn perform_second_rotation_handoff(
         original_pending,
         ..
     } = pending;
-    let FirstRotationHandoff { first, survivors } = handoff;
+    let FirstRotationHandoff {
+        first,
+        survivors,
+        boundaries: [retained, expanded],
+    } = handoff;
     let return_preparation = exchange
         .runtime
         .block_on(read_validator_committee(admin, 3))?
@@ -666,7 +701,15 @@ fn perform_second_rotation_handoff(
         TARGET_LAST,
         Some(workload),
     ))?;
-    deliver_boundary(exchange, TARGET_LAST, 2, 7, 4, 2)?;
+    let restored = deliver_boundary(
+        exchange,
+        TARGET_LAST,
+        2,
+        7,
+        4,
+        2,
+        Some((&return_preparation, &second)),
+    )?;
     exchange.runtime.block_on(advance_to_height_with_workload(
         &exchange.roots[0].network,
         &second.target,
@@ -674,6 +717,7 @@ fn perform_second_rotation_handoff(
         Some(workload),
     ))?;
     Ok(Box::new(RetainedRotationCustody {
+        boundaries: [retained, expanded, restored],
         _second: second,
         _first: first,
     }))
@@ -683,7 +727,7 @@ fn perform_second_rotation_handoff(
 fn release_original_rotation_payment(
     exchange: &mut amx::Exchange,
     pending: &FrozenRotationPayment,
-) -> Result<[u64; 3]> {
+) -> Result<Box<amx::ExchangeReceipt>> {
     let FrozenRotationPayment {
         transaction,
         approvals,
@@ -737,8 +781,12 @@ fn release_original_rotation_payment(
         .block_on(exchange.roots[0].restart_service())?;
     let recovered = exchange.observe(transaction, approvals, AmxOutcomeV1::Commit, [true; 2])?;
     ensure!(
-        recovered.deliveries[1].is_some_and(|(_, hash)| hash == original_pending.hash()),
-        "funding must recover the exact original signed Settle rather than manufacture a new carrier"
+        recovered.preparations[1].is_some_and(|receipt| receipt.hash == original_prepare.hash()
+            && receipt.wire == iroha_crypto::Hash::new(&original_prepare.bytes))
+            && recovered.deliveries[1]
+                .is_some_and(|receipt| receipt.hash == original_pending.hash()
+                    && receipt.wire == iroha_crypto::Hash::new(&original_pending.bytes)),
+        "funding must recover the exact signed Prepare and Settle, including their authorization proofs"
     );
     ensure!(
         recovered.decisions[1].as_ref() == Some(old_decision),
@@ -750,24 +798,23 @@ fn release_original_rotation_payment(
     exchange.runtime.block_on(exchange.roots[2].restart_all())?;
     let restarted = exchange.observe(transaction, approvals, AmxOutcomeV1::Commit, [true; 2])?;
     assert_same_original_receipts(&recovered, &restarted)?;
-    // Every bank must hold every Global epoch handoff before heights can be final.
-    evidence::wait_bank_handoffs(exchange)?;
-    let final_heights = exchange.quiescent_heights()?;
-    ensure!(
-        final_heights[0] == ROTATION_HISTORY_BOUND,
-        "the three-handoff workload must end at its exact first successor, without later Global traffic"
-    );
-    Ok(final_heights)
+    Ok(Box::new(recovered))
 }
 
 #[inline(never)]
 fn verify_final_rotation_effects(
     exchange: &amx::Exchange,
     workload: &rotation_payments::CustomerWorkload,
-    final_heights: [u64; 3],
+    receipts: &amx::ExchangeReceipt,
+    handoffs: &evidence::BankHandoffs,
 ) -> Result<()> {
+    let final_heights = exchange.quiescent_heights()?;
+    ensure!(
+        final_heights[0] == ROTATION_HISTORY_BOUND,
+        "the three-handoff workload must end at its exact first successor, without later Global traffic"
+    );
     for (root, height) in exchange.roots.iter().zip(final_heights) {
-        fee_audit::audit(root, height, &exchange.runtime)?;
+        fee_audit::audit(root, height, &exchange.runtime, receipts, handoffs)?;
     }
     assert_final_customer_effects(exchange, workload)?;
     exchange.assert_no_background_blocks(final_heights)
@@ -783,7 +830,7 @@ fn assert_final_customer_effects(
     // Authenticate aggregate customer effects against the final complete World;
     // a query response or height locator alone cannot establish monetary credit.
     exchange.runtime.block_on(async {
-        let cut = amx::fees::world_cut(&exchange.roots[0]).await?;
+        let cut = amx::fees::world_cut(&exchange.roots[0], ROTATION_HISTORY_BOUND).await?;
         let height = cut
             .attestation
             .body
@@ -791,6 +838,10 @@ fn assert_final_customer_effects(
             .block_header
             .height()
             .get();
+        ensure!(
+            height == ROTATION_HISTORY_BOUND,
+            "customer proof left the audited Global tip"
+        );
         let final_block = Box::pin(evidence::global_at(&exchange.roots[0], height)).await?;
         let world = cut.world_snapshot.authenticate(&final_block)?;
         ensure!(
@@ -812,10 +863,7 @@ fn assert_same_original_receipts(
     actual: &amx::ExchangeReceipt,
 ) -> Result<()> {
     ensure!(
-        actual.deliveries == expected.deliveries
-            && actual.decisions == expected.decisions
-            && actual.results == expected.results
-            && actual.fees == expected.fees,
+        actual == expected,
         "replay and cold bank restart must retain the exact original successful carrier, execution output, fee receipt and certified Decision"
     );
     Ok(())

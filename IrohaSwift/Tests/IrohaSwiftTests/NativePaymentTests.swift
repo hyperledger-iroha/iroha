@@ -86,6 +86,37 @@ final class NativePaymentTests: XCTestCase {
         XCTAssertEqual(driver.actions.count, 3)
     }
 
+    func testCancellationWhileOperationIsBusyDoesNotStartAnotherCall() async throws {
+        let driver = PaymentTestDriver()
+        let operation = try operation(driver)
+        let reading = expectation(description: "operation ID holds the operation lock")
+        let finished = expectation(description: "operation ID read completed")
+        let started = expectation(description: "second caller is submitting")
+        let release = DispatchSemaphore(value: 0)
+        driver.readingId = {
+            reading.fulfill()
+            return release.wait(timeout: .now() + 5) == .success
+        }
+        DispatchQueue.global().async {
+            defer { finished.fulfill() }
+            do { _ = try operation.id() } catch { XCTFail("operation ID read failed: \(error)") }
+        }
+        await fulfillment(of: [reading], timeout: 5)
+        let options = try NativePaymentRunOptions()
+        let submission = Task.detached {
+            started.fulfill()
+            return try await operation.submit(options: options)
+        }
+        await fulfillment(of: [started], timeout: 5)
+        submission.cancel()
+        release.signal()
+        await fulfillment(of: [finished], timeout: 5)
+        do { _ = try await submission.value; XCTFail("cancelled caller received an outcome") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertTrue(driver.actions.isEmpty, "cancellation while waiting must not reserve a native call")
+        XCTAssertEqual(driver.closed(.call), 0)
+    }
+
     func testCancellationAndParentCloseRetainAcceptedWaitThenDisposeUnclaimedOutcome() async throws {
         let driver = PaymentTestDriver(); let session = try session(driver)
         let operation = try session.payment(intent: json(), fees: json())
@@ -244,6 +275,7 @@ private final class PaymentTestDriver: NativePaymentDriver, @unchecked Sendable 
     private var mapping: [String] = []
     private var main = false
     var entered: (() -> Void)?
+    var readingId: (() -> Bool)?
     var cancelled: (() -> Void)?
     var gate: DispatchSemaphore?
     var waitFailure = false
@@ -286,7 +318,10 @@ private final class PaymentTestDriver: NativePaymentDriver, @unchecked Sendable 
         if returnFailure { throw NativePaymentBridgeError.native(code: -1) }
         return new()
     }
-    func operationId(_ operation: UInt64) throws -> Data { Data(String(repeating: "a", count: 64).utf8) }
+    func operationId(_ operation: UInt64) throws -> Data {
+        if readingId?() == false { throw NativePaymentBridgeError.native(code: -100) }
+        return Data(String(repeating: "a", count: 64).utf8)
+    }
     func start(_ operation: UInt64, action: NativePaymentAction, options: Data) throws -> UInt64 {
         lock.lock(); originalActions.append(action); lock.unlock(); put("options", options); return new()
     }

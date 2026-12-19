@@ -21,12 +21,12 @@ pub(in super::super::super) struct PrepareDispatcherTransition {
     import_root: PathBuf,
     #[arg(long)]
     expected_result_sha256: String,
-    /// Owner-signed Darwin artifact and prepared native Mac guard authorization.
+    /// Owner-signed Linux artifact and prepared native Linux guard authorization.
     #[arg(long)]
     native_edge_candidate: PathBuf,
     #[arg(long)]
     expected_native_edge_candidate_sha256: String,
-    /// Retained public copy of the Darwin CLI; this command never executes it.
+    /// Retained public copy of the Linux CLI; this command never executes it.
     #[arg(long)]
     native_edge_cli: PathBuf,
     #[arg(long)]
@@ -128,7 +128,7 @@ fn candidate(
     let native_pin = observed.pin(&command.native_edge_candidate, None, 16 * 1024)?;
     need(
         native_pin.sha256 == command.expected_native_edge_candidate_sha256,
-        "native Darwin candidate envelope public pin differs",
+        "native Linux candidate envelope public pin differs",
     )?;
     let native_edge_candidate: super::super::super::host_pair::SignedNativeEdgeCandidateV1 =
         json::from_slice(&admission::read(&native_pin)?)?;
@@ -158,7 +158,7 @@ fn candidate(
             && native_cli.sha256 == signed_cli.sha256
             && native_cli.size == signed_cli.size
             && native_cli.mode == u32::from(signed_cli.mode),
-        "retained Darwin artifact copy differs from its independently signed native candidate",
+        "retained Linux artifact copy differs from its independently signed native candidate",
     )?;
     let candidate = PreparedCandidate {
         commit: text(&value, "commit")?.into(),
@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_requires_four_stopped_guest_roles_and_a_signed_native_mac_capture() {
+    fn runtime_requires_four_stopped_guest_roles_and_a_signed_linux_edge_capture() {
         let runtime = runtime_fixture();
         validate_runtime(&runtime).unwrap();
         let bytes = json::to_vec(&runtime).unwrap();
@@ -608,19 +608,9 @@ mod tests {
             let mut changed = runtime.clone();
             match mutation {
                 0 => changed.validators.push(changed.validators[0].clone()),
-                1 => {
-                    changed.host_identity_sha256 = changed
-                        .hosts
-                        .native_edge
-                        .endpoint
-                        .host_identity_sha256
-                        .clone()
-                }
+                1 => changed.host_identity_sha256 = "5".repeat(64),
                 2 => changed.native_edge.claims.release.config_sha256 = "e".repeat(64),
-                3 => {
-                    changed.native_edge.claims.host_identity_sha256 =
-                        changed.host_identity_sha256.clone()
-                }
+                3 => changed.native_edge.claims.host_identity_sha256 = "6".repeat(64),
                 _ => changed.native_edge.signature_hex = "0".repeat(128),
             }
             assert!(validate_runtime(&changed).is_err(), "mutation {mutation}");
@@ -641,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn transition_producer_requires_owner_signed_darwin_candidate_and_explicit_copy() {
+    fn transition_producer_requires_owner_signed_linux_candidate_and_explicit_copy() {
         use clap::Parser as _;
         let arguments = vec![
             "iroha",
@@ -669,7 +659,7 @@ mod tests {
             "--expected-native-edge-candidate-sha256",
             "native",
             "--native-edge-cli",
-            "/darwin/iroha",
+            "/linux/iroha",
             "--source-manifest",
             "/source-manifest",
             "--output",

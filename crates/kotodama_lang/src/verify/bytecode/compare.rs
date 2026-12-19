@@ -97,14 +97,14 @@ impl Aspect {
         &mut self,
         machine: &mut Machine<'_>,
         path: &[FormulaId],
-        indexed: Option<&clauses::Failures<'_>>,
-        i: usize,
+        // The failure index and the position of this check in it.
+        indexed: Option<(&clauses::Failures<'_>, usize)>,
         check: &Check,
         goal: FormulaId,
         note: String,
     ) {
         let failed = machine.arena.not(check.condition);
-        if let Some(index) = indexed {
+        if let Some((index, i)) = indexed {
             if goal == machine.arena.truth() {
                 self.push(Vec::new(), goal, note);
                 return;
@@ -615,8 +615,7 @@ fn conditional_fault(
             aspects.rejections.failure(
                 machine,
                 &faulted,
-                index.as_ref(),
-                i,
+                index.as_ref().map(|index| (index, i)),
                 expected,
                 goal,
                 format!("{}, source: {}", describe(check), describe(expected)),
@@ -674,8 +673,7 @@ fn faults_are_faults(
             aspects.rejections.failure(
                 machine,
                 path,
-                indexed.as_ref(),
-                i,
+                indexed.as_ref().map(|index| (index, i)),
                 check,
                 falsity,
                 format!("{note}, source: {}", describe(check)),
@@ -715,8 +713,7 @@ fn rejected(
         aspects.rejections.failure(
             machine,
             path,
-            indexed.as_ref(),
-            i,
+            indexed.as_ref().map(|index| (index, i)),
             check,
             goal,
             format!("instruction {at}, source: {}", describe(check)),
@@ -1238,12 +1235,12 @@ mod tests {
     use super::*;
     use crate::{
         compiler::CompilerOptions,
+        semantic::TypedProgram,
         session::{CompileRequest, CompilerSession},
     };
     use kotodama_verify::rational::Rational;
 
-    #[test]
-    fn a_difference_that_rests_on_an_unknown_function_is_not_confirmed() {
+    fn empty_program() -> TypedProgram {
         let session = CompilerSession::new(CompilerOptions::default());
         let request = CompileRequest {
             source: "seiyaku Empty { view fn one() authorize(anyone) -> int { 1 } }",
@@ -1251,9 +1248,52 @@ mod tests {
         };
         let parsed = session.parse_compilation_unit(request).expect("parses");
         let resolved = session.resolve_compilation_unit(parsed).expect("resolves");
-        let program = session
+        session
             .type_effect_compilation_unit(resolved)
-            .expect("checks");
+            .expect("checks")
+    }
+
+    #[test]
+    fn indexed_failure_replays_the_selected_source_prefix() {
+        let program = empty_program();
+        let mut machine = Machine::new(&program, BTreeSet::new());
+        let guard = machine.arena.bool_var("guard");
+        let condition = machine.arena.bool_var("condition");
+        let failed = machine.arena.not(condition);
+        let check = Check {
+            prefix: vec![guard],
+            condition,
+            failure: Failure::Fault("fault".into()),
+            site: None,
+        };
+        let index = clauses::Index::from_paths(&machine.arena, vec![&[], &check.prefix]);
+        let mut postings = clauses::Postings::default();
+        let path = [condition];
+        let indexed = index.against(&machine.arena, &path, &mut postings);
+        let mut aspect = Aspect::default();
+        let goal = machine.arena.falsity();
+        aspect.failure(
+            &mut machine,
+            &path,
+            Some((&indexed, 1)),
+            &check,
+            goal,
+            describe(&check),
+        );
+        let query = aspect.goals.pop().expect("failure obligation");
+        assert_eq!(query.assumptions, vec![condition, failed]);
+        let full = query.full.expect("fallback").expand();
+        assert_eq!(full, vec![condition, guard, failed]);
+
+        aspect.failure(&mut machine, &path, None, &check, goal, describe(&check));
+        let direct = aspect.goals.pop().expect("unindexed failure obligation");
+        assert!(direct.full.is_none());
+        assert_eq!(direct.assumptions, full);
+    }
+
+    #[test]
+    fn a_difference_that_rests_on_an_unknown_function_is_not_confirmed() {
+        let program = empty_program();
         let mut machine = Machine::new(&program, BTreeSet::new());
         let x = Poly::term(machine.arena.var("x", SCALAR_SORT));
         let mut model = |name: &str, predicate: bool| {

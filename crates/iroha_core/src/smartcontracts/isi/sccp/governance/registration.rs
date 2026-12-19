@@ -12,7 +12,6 @@ use crate::{
     state::{StateReadOnly, StateTransaction, WorldReadOnly},
     sumeragi::crypto::BlsCrypto,
 };
-use iroha_data_model::sccp::generation::SccpGenerationCauseV1;
 use iroha_data_model::{
     NetworkId,
     block::consensus::SumeragiRootScope,
@@ -167,10 +166,11 @@ fn retained_pin<'a>(
                 || end.end_timestamp_ms != record.start_timestamp_ms
                 || end.next_committee_root != record.committee_root
                 || end.successor_validity_ms != record.validity_ms
-                || !matches!(
-                    record.cause,
-                    SccpGenerationCauseV1::KeyChange | SccpGenerationCauseV1::Heartbeat
-                )
+                || record.cause
+                    != iroha_sccp::v1::finality::rotation_cause(
+                        old.committee_root,
+                        record.committee_root,
+                    )
             {
                 return Err(refuse(
                     "the pin has no continuous genuine handoff path to current",

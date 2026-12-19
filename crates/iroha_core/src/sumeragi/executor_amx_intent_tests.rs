@@ -232,10 +232,16 @@ fn original_paid_intent_capacity_refusal_retains_completed_context_and_same_pool
         assert_eq!(budget.limit_bytes(), limit);
         assert!(budget.same_pool(&worker.state.ivm_execution_budget()));
         drop(blocker.take());
-        worker
-            .finish_execution_with_encoder(false, encode_result_preimage)
-            .unwrap();
+        // The blocker's refund belongs to this job. Re-enter its credit scope
+        // through the Worker so the completed overlay can spend it on retry.
+        let credits = original.signature_decode.rollback_credits.as_ref().unwrap();
+        assert!(credits.belongs_to(&budget) && credits.retained_bytes() > 0);
+        let Ok(Some(ExecOutcome::Valid { result, .. })) = worker.execute(&block, hash, false)
+        else {
+            panic!("the original paid execution must finish with its retained credits");
+        };
         let live = worker.live.as_ref().unwrap();
+        assert_eq!(live.result, result);
         let context = live.native_contexts.as_ref().unwrap();
         assert_eq!(Some(context.canonical_bytes().as_ptr()), pointer);
         assert_eq!(context.canonical_bytes(), bytes.as_ref().unwrap());

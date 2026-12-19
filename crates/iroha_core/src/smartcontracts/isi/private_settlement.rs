@@ -11,8 +11,9 @@ use crate::private_settlement::{
     global_state::PrivateSettlementGlobalStateOutcomeV1,
 };
 use iroha_data_model::isi::private_settlement::{
-    AbortAtomicPrivateSettlementV1, ActivatePrivateSettlementPoolV1,
-    FinalizeAtomicPrivateSettlementV1, RegisterAtomicPrivateSettlementPrepareV1,
+    AbortAtomicPrivateSettlementV1, ActivatePaddedPrivateSettlementPoolV1,
+    ActivatePrivateSettlementPoolV1, FinalizeAtomicPrivateSettlementV1,
+    RegisterAtomicPrivateSettlementPrepareV1, RotatePaddedPrivateSettlementPoolPolicyV1,
     RotatePrivateSettlementPoolPolicyV1,
 };
 use iroha_data_model::nexus::PrivateSettlementPoolGovernanceProjectionV1;
@@ -68,6 +69,80 @@ impl Execute for RotatePrivateSettlementPoolPolicyV1 {
         };
         state_transaction
             .rotate_private_settlement_pool_policy_v1(self.expected_governance_digest, replacement)
+            .map_err(|_| invalid_pool_activation())?;
+        Ok(())
+    }
+}
+
+// The successor rebinds both earlier interfaces to refusal. An old envelope
+// cannot install an unclassified revision after the new table is selected.
+pub(super) fn refuse_unclassified_pool(
+    _: &InstructionBox,
+    _: &AccountId,
+    _: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    Some(Err(invalid_pool_activation()))
+}
+
+impl Execute for ActivatePaddedPrivateSettlementPoolV1 {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        super::privacy::ensure_privacy_governance(authority, state_transaction)?;
+        let activation = self.activation;
+        activation
+            .validate()
+            .map_err(|_| invalid_pool_activation())?;
+        let projection = PrivateSettlementPoolGovernanceProjectionV1 {
+            version: activation.version,
+            route: activation.route,
+            pool_id: activation.pool_id,
+            asset_binding_commitment: activation.asset_binding_commitment,
+            audit_policy_digest: activation.audit_policy_digest,
+            audit_key_epoch: activation.audit_key_epoch,
+            lifecycle: activation.lifecycle,
+            governance_digest: activation.governance_digest,
+            prior_revisions: Vec::new(),
+        };
+        state_transaction
+            .bootstrap_padded_private_settlement_pool_v1(
+                projection,
+                &activation.initial_commitments,
+                Some(self.capsule_padding),
+            )
+            .map_err(|_| invalid_pool_activation())?;
+        Ok(())
+    }
+}
+
+impl Execute for RotatePaddedPrivateSettlementPoolPolicyV1 {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        super::privacy::ensure_privacy_governance(authority, state_transaction)?;
+        let rotation = self.rotation;
+        rotation.validate().map_err(|_| invalid_pool_activation())?;
+        let replacement = PrivateSettlementPoolGovernanceProjectionV1 {
+            version: rotation.version,
+            route: rotation.route,
+            pool_id: rotation.pool_id,
+            asset_binding_commitment: rotation.asset_binding_commitment,
+            audit_policy_digest: rotation.audit_policy_digest,
+            audit_key_epoch: rotation.audit_key_epoch,
+            lifecycle: rotation.lifecycle,
+            governance_digest: rotation.governance_digest,
+            prior_revisions: Vec::new(),
+        };
+        state_transaction
+            .rotate_padded_private_settlement_pool_policy_v1(
+                rotation.expected_governance_digest,
+                replacement,
+                Some(self.capsule_padding),
+            )
             .map_err(|_| invalid_pool_activation())?;
         Ok(())
     }

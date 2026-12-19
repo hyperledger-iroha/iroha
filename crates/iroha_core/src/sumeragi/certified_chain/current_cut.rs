@@ -168,11 +168,10 @@ pub fn read_current_certified_cut(
         bytes_left = next_bytes;
         Ok(())
     };
-    // Retained uncharged metadata is at most two checked result schedules and
-    // the reverse walk's inline validation cache. The workspace prepays both
-    // typed schedules and each projection checks its retained backing before
-    // the next stage decodes. Header, certificate, payload and verifier authority
-    // custody is separate in `frames`; no complete transaction graph escapes.
+    // The reverse walk caches two validated epochs inline. The workspace
+    // prepays both result schedules and each projection checks its backing
+    // before the next stage decodes. The frame pool owns the header,
+    // certificate, payload and verifier authority separately.
     let owner = NativeFinalityProofBudget::new(
         frames.clone(),
         graphs.clone(),

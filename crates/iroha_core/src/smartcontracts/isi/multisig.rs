@@ -739,6 +739,7 @@ fn rekey_account_id(
     // record would strand member actions or release the retained bond under the replacement
     // identity. Reject before any rekey write.
     parliament_rekey::ensure_account_rekey_preserves_bindings(state_transaction, old_account)?;
+    super::staking::ensure_rekey_preserves_liability(state_transaction, old_account)?;
     // Rewriting historical participants would invalidate the complete intent hash.
     // Pin every receipt variant before any account, permission or index mutation.
     ensure_settlement_receipts_allow_rekey(state_transaction, old_account)?;
@@ -5818,6 +5819,7 @@ mod tests {
                 lane_id: valid_lane,
                 validator: old_account.clone(),
                 staker: old_account.clone(),
+                lots: [(1, Quantity::one()), (2, Quantity::from(2_u32))].into(),
                 bonded: iroha_primitives::numeric::Quantity::from(3_u32),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),
@@ -5829,6 +5831,7 @@ mod tests {
                 lane_id: malformed_lane,
                 validator: new_account.clone(),
                 staker: old_account.clone(),
+                lots: [(1, iroha_primitives::numeric::Quantity::from(4_u32))].into(),
                 bonded: iroha_primitives::numeric::Quantity::from(4_u32),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),
@@ -5904,6 +5907,11 @@ mod tests {
             .expect("matching stake-share row should move to the new key");
         assert_eq!(moved_share.validator, new_account);
         assert_eq!(moved_share.staker, new_account);
+        moved_share.validate_lots().unwrap();
+        assert_eq!(
+            moved_share.lots,
+            BTreeMap::from([(1, Quantity::one()), (2, Quantity::from(2_u32))])
+        );
         let malformed_share = tx
             .world
             .public_lane_stake_shares

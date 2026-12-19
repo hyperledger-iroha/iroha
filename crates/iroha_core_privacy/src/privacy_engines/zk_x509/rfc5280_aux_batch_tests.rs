@@ -110,13 +110,23 @@ fn scalar_reference_v1(
             };
             if gate == F::ONE {
                 let child_count = if table { row[BASE_D] } else { row[BASE_G] };
-                product = product.mul(grammar_ordinal_factor_v1(
-                    row[BASE_DOCUMENT],
-                    row[BASE_PARENT],
-                    row[BASE_CHILD],
-                    child_count,
-                    lane,
-                    challenges,
+                // Independent scalar layout of the domain-95 child and TLV span.
+                product = product.mul(compress_tuple_v1(
+                    [
+                        F(95),
+                        row[BASE_DOCUMENT],
+                        row[BASE_PARENT],
+                        row[BASE_CHILD],
+                        child_count,
+                        row[BASE_START],
+                        row[BASE_CONTENT_END],
+                        F::ZERO,
+                        F::ZERO,
+                        F::ZERO,
+                        F::ZERO,
+                        F::ZERO,
+                    ],
+                    challenges.tuple[lane],
                 ));
             }
             values.push(if after_column { product } else { before });

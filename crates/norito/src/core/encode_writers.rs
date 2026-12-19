@@ -1,4 +1,5 @@
 //! Allocation-free writers used by count-first Norito encoding.
+use super::Error;
 use std::{
     cell::Cell,
     io::{self, Write},
@@ -205,6 +206,19 @@ impl<'a> ExactSliceWriter<'a> {
         !self.mismatched && self.offset == self.expected.len()
     }
 
+    /// A byte mismatch wins over a later serializer failure. A short
+    /// encoding is a mismatch only if the serializer finished successfully.
+    pub(crate) fn finish_exact(self, encoded: Result<(), Error>) -> Result<(), Error> {
+        if self.mismatched() {
+            return Err(Error::NonCanonicalEncoding);
+        }
+        encoded?;
+        if !self.is_complete() {
+            return Err(Error::NonCanonicalEncoding);
+        }
+        Ok(())
+    }
+
     /// The expected bytes not yet compared.
     pub(super) fn remaining(&self) -> &'a [u8] {
         self.expected.get(self.offset..).unwrap_or_default()
@@ -260,6 +274,30 @@ impl Write for ExactSliceWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_comparison_preserves_error_priority() {
+        let compare = |actual: &[u8], result| {
+            let mut exact = ExactSliceWriter::new(b"ab");
+            exact.compare(actual);
+            exact.finish_exact(result)
+        };
+        assert!(compare(b"ab", Ok(())).is_ok());
+        assert!(matches!(
+            compare(b"a", Ok(())),
+            Err(Error::NonCanonicalEncoding)
+        ));
+        assert!(matches!(
+            compare(b"a", Err(Error::LengthMismatch)),
+            Err(Error::LengthMismatch)
+        ));
+        for mismatched in [b"x".as_slice(), b"abc"] {
+            assert!(matches!(
+                compare(mismatched, Err(Error::LengthMismatch)),
+                Err(Error::NonCanonicalEncoding)
+            ));
+        }
+    }
 
     fn assert_inline_overflow(error: io::Error) {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);

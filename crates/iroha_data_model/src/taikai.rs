@@ -10,9 +10,10 @@ use crate::{
     account::AccountId,
     da::types::{BlobDigest, ExtraMetadata, StorageTicketId},
     sorafs::pin_registry::{ManifestAliasBinding, StorageClass},
+    transaction::SignedTransaction,
 };
 use core::{fmt, str::FromStr};
-use iroha_crypto::{Algorithm, KeyPair, PublicKey, SignatureOf};
+use iroha_crypto::{Algorithm, HashOf, KeyPair, PublicKey, SignatureOf};
 use iroha_model_base::name::Name;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
@@ -257,6 +258,57 @@ impl TaikaiRenditionId {
 impl fmt::Display for TaikaiRenditionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+/// Paid stream identity. The signed transaction is authenticated against committed
+/// execution outputs by the host, never by treating the hash as proof of payment.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::taikai::TaikaiStreamBindingV1")]
+pub struct TaikaiStreamBindingV1 {
+    /// Hash of the successful fee-bearing transaction that opened this stream.
+    pub transaction_hash: HashOf<SignedTransaction>,
+}
+impl TaikaiStreamBindingV1 {
+    /// Bind one publisher to its signed stream-opening transaction.
+    #[must_use]
+    pub const fn new(transaction_hash: HashOf<SignedTransaction>) -> Self {
+        Self { transaction_hash }
+    }
+    /// Replay partition for live media. The full transaction hash is checked
+    /// independently, including on retries. This is never an authorization.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&self.transaction_hash.as_ref()[..8]);
+        (u64::from_le_bytes(bytes) & 0x00ff_ffff_ffff_ffff) | (0xfa << 56)
+    }
+    /// The 0xfa prefix separates media cursors from generic DA producer epochs.
+    /// It only selects a replay namespace and is never evidence of payment.
+    #[must_use]
+    pub const fn is_stream_epoch(epoch: u64) -> bool {
+        epoch >> 56 == 0xfa
+    }
+    /// The paid transaction itself names the stream for routing and lineage.
+    /// This name does not grant rights over any SoraNS alias.
+    #[must_use]
+    pub fn alias_binding(&self) -> TaikaiAliasBinding {
+        TaikaiAliasBinding {
+            namespace: "taikai".into(),
+            name: hex::encode(self.transaction_hash.as_ref()),
+            proof: self.transaction_hash.as_ref().to_vec(),
+        }
     }
 }
 /// Alias binding wrapper reused by Taikai manifests.
@@ -1493,8 +1545,8 @@ pub struct TaikaiSegmentSigningBodyV1 {
     pub publisher_key: PublicKey,
     /// Millisecond timestamp when the signature was produced.
     pub signed_unix_ms: u64,
-    /// Alias binding proof stapled alongside the manifest.
-    pub alias_binding: TaikaiAliasBinding,
+    /// Paid stream authorizing this publisher and its media.
+    pub stream: TaikaiStreamBindingV1,
 }
 impl TaikaiSegmentSigningBodyV1 {
     /// Current Taikai Segment Signing Manifest body version.
@@ -1511,7 +1563,7 @@ impl TaikaiSegmentSigningBodyV1 {
         publisher_account: AccountId,
         publisher_key: PublicKey,
         signed_unix_ms: u64,
-        alias_binding: TaikaiAliasBinding,
+        stream: TaikaiStreamBindingV1,
     ) -> Self {
         Self {
             version: Self::VERSION,
@@ -1522,7 +1574,7 @@ impl TaikaiSegmentSigningBodyV1 {
             publisher_account,
             publisher_key,
             signed_unix_ms,
-            alias_binding,
+            stream,
         }
     }
 }
@@ -1567,7 +1619,7 @@ mod tests {
     use crate::da::types::{
         BlobDigest, ExtraMetadata, MetadataEntry, MetadataVisibility, StorageTicketId,
     };
-    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_model_base::domain::DomainId;
     use std::str::FromStr;
     fn digest_from(value: u8) -> BlobDigest {
@@ -1870,7 +1922,15 @@ mod tests {
             .expect("derive checked Taikai signing fixture keypair");
         let _domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let publisher_account = AccountId::new(kp.public_key().clone());
-        let alias_binding = sample_alias_binding();
+        let stream = TaikaiStreamBindingV1::new(HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"stream"),
+        ));
+        assert!(TaikaiStreamBindingV1::is_stream_epoch(stream.epoch()));
+        assert!(!TaikaiStreamBindingV1::is_stream_epoch(5));
+        assert_eq!(
+            stream.alias_binding().name,
+            hex::encode(stream.transaction_hash.as_ref())
+        );
         let body = TaikaiSegmentSigningBodyV1::new(
             digest_from(0x10),
             digest_from(0x11),
@@ -1879,7 +1939,7 @@ mod tests {
             publisher_account.clone(),
             kp.public_key().clone(),
             1_702_560_123_000,
-            alias_binding.clone(),
+            stream,
         );
         assert_eq!(body.version, TaikaiSegmentSigningBodyV1::VERSION);
         let signature = SignatureOf::try_new(kp.private_key(), &body)

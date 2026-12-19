@@ -1,17 +1,14 @@
-//! AoS (ad‑hoc) helpers for adaptive columnar paths
+//! Array-of-Structs (AoS) bodies for Norito's adaptive row encoding.
 //!
-//! This module centralizes the small, headerless Array‑of‑Structs encoders and
-//! decoders used by the adaptive helpers in `columnar.rs` when they choose the
-//! AoS representation for small inputs. Keeping these routines in one place
-//! reduces duplication and ensures consistent error reporting and length/format
-//! handling.
+//! Owned decoders and borrowed views share the same bounds-checked cursor.
+//! An owned decoder consumes an exact body. A view reads the declared rows
+//! from a prefix and validates each string when accessed.
 //!
 //! Format
-//! - Bodies start with `[len][ver]` where `len` is encoded using Norito's
-//!   active length encoding rules (`COMPACT_LEN` varints when enabled, fixed
-//!   u64 otherwise) and `ver` is a single byte where the low nibble carries the
-//!   version number (currently `0x1`) and the high nibble is reserved and must
-//!   be zero.
+//! - Standard bodies start with `[len][ver]`. Enum bodies omit the version byte.
+//!   Both layouts use the active length encoding for `len` (`COMPACT_LEN`
+//!   varints when enabled, fixed u64 otherwise). The low nibble of `ver`
+//!   carries the version number (currently `0x1`) and the high nibble must be zero.
 //! - After the header, rows are laid out sequentially without padding.
 //! - Length prefixes for AoS bodies honor the active decode/layout flags so
 //!   embedded AoS payloads stay consistent with their parent Norito header.
@@ -19,104 +16,310 @@
 //! Notes
 //! - These helpers are intentionally `pub` so tests and other crates can use
 //!   them for building/inspecting AoS bodies in isolation when needed.
-use crate::core::{self, Error};
-#[inline]
-fn take_bytes<'a>(body: &'a [u8], off: &mut usize, len: usize) -> Result<&'a [u8], Error> {
-    let end = (*off).checked_add(len).ok_or_else(|| {
-        Error::length_mismatch_detail(
-            "advancing AoS cursor",
-            *off,
-            len,
-            body.len().saturating_sub(*off),
-        )
-    })?;
-    let slice = body.get(*off..end).ok_or_else(|| {
-        Error::length_mismatch_detail(
-            "reading AoS slice",
-            *off,
-            len,
-            body.len().saturating_sub(*off),
-        )
-    })?;
-    *off = end;
-    Ok(slice)
+use crate::{
+    columnar::{ColumnRow, EnumBorrow, RowEnumOwned, TAG_CODE, TAG_NAME},
+    core::{self, Error},
+};
+
+/// Owned decoders require an exact body and report truncation offsets.
+/// Views consume a prefix and report plain length errors for short rows.
+enum ReadMode {
+    Owned,
+    View,
 }
-#[inline]
-fn take_byte(body: &[u8], off: &mut usize) -> Result<u8, Error> {
-    let b = *body.get(*off).ok_or_else(|| {
-        Error::length_mismatch_detail("reading AoS byte", *off, 1, body.len().saturating_sub(*off))
-    })?;
-    *off = (*off).checked_add(1).ok_or_else(|| {
-        Error::length_mismatch_detail(
-            "incrementing AoS cursor",
-            *off,
-            1,
-            body.len().saturating_sub(*off),
-        )
-    })?;
-    Ok(b)
+
+/// A row cursor over the original body, including its header in error offsets.
+pub(crate) struct Cursor<'a> {
+    body: &'a [u8],
+    offset: usize,
+    flags: u8,
+    mode: ReadMode,
 }
-#[inline]
-fn read_len_prefix(body: &[u8], off: &mut usize, flags: u8) -> Result<usize, Error> {
-    let tail = body.get(*off..).ok_or_else(|| {
-        Error::length_mismatch_detail(
-            "taking AoS length prefix tail",
-            *off,
-            body.len().saturating_sub(*off),
-            body.len().saturating_sub(*off),
-        )
-    })?;
-    let (len, used) = core::read_len_from_slice_with_flags(tail, flags)?;
-    *off = (*off).checked_add(used).ok_or_else(|| {
-        Error::length_mismatch_detail(
-            "advancing AoS length prefix cursor",
-            *off,
-            used,
-            body.len().saturating_sub(*off),
-        )
-    })?;
-    Ok(len)
-}
-#[inline]
-fn read_sequence_len_prefix(body: &[u8], off: &mut usize) -> Result<usize, Error> {
-    let tail = body.get(*off..).ok_or_else(|| {
-        Error::length_mismatch_detail(
-            "taking AoS sequence length prefix tail",
-            *off,
-            body.len().saturating_sub(*off),
-            body.len().saturating_sub(*off),
-        )
-    })?;
-    let (len, used) = core::read_sequence_len_from_slice(tail)?;
-    *off = (*off).checked_add(used).ok_or_else(|| {
-        Error::length_mismatch_detail(
-            "advancing AoS sequence length prefix cursor",
-            *off,
-            used,
-            body.len().saturating_sub(*off),
-        )
-    })?;
-    Ok(len)
-}
-#[inline]
-fn ensure_no_trailing(body: &[u8], off: usize) -> Result<(), Error> {
-    if off == body.len() {
+
+impl<'a> Cursor<'a> {
+    fn new(body: &'a [u8], offset: usize, mode: ReadMode) -> Self {
+        Self {
+            body,
+            offset,
+            flags: core::effective_layout_flags(),
+            mode,
+        }
+    }
+
+    fn mismatch(&self, context: &'static str, required: usize) -> Error {
+        match self.mode {
+            ReadMode::Owned => Error::length_mismatch_detail(
+                context,
+                self.offset,
+                required,
+                self.body.len().saturating_sub(self.offset),
+            ),
+            ReadMode::View => Error::LengthMismatch,
+        }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| self.mismatch("advancing AoS cursor", len))?;
+        let bytes = self
+            .body
+            .get(self.offset..end)
+            .ok_or_else(|| self.mismatch("reading AoS slice", len))?;
+        self.offset = end;
+        Ok(bytes)
+    }
+
+    /// Consume one tag or flag.
+    pub(crate) fn read_byte(&mut self) -> Result<u8, Error> {
+        let byte = *self
+            .body
+            .get(self.offset)
+            .ok_or_else(|| self.mismatch("reading AoS byte", 1))?;
+        self.offset += 1;
+        Ok(byte)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.take(N)?);
+        Ok(bytes)
+    }
+
+    /// Consume a little-endian value.
+    pub(crate) fn read_u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.read_array()?))
+    }
+
+    /// Borrow a complete length-prefixed field after charging its declared length.
+    pub(crate) fn read_bytes(&mut self) -> Result<&'a [u8], Error> {
+        let (len, used) =
+            core::read_len_from_slice_with_flags(&self.body[self.offset..], self.flags)?;
+        self.offset += used;
+        self.take(len)
+    }
+
+    fn read_string(&mut self) -> Result<String, Error> {
+        let text = std::str::from_utf8(self.read_bytes()?).map_err(|_| Error::InvalidUtf8)?;
+        Ok(text.to_owned())
+    }
+
+    /// Views interpret any nonzero presence byte as set. Owned decoding
+    /// requires a canonical discriminant.
+    pub(crate) fn read_option<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        match self.read_byte()? {
+            0 => Ok(None),
+            tag if tag == 1 || matches!(self.mode, ReadMode::View) => read(self).map(Some),
+            tag => Err(Error::invalid_tag("decoding AoS option discriminant", tag)),
+        }
+    }
+
+    fn finish(self) -> Result<(), Error> {
+        if matches!(self.mode, ReadMode::Owned) && self.offset != self.body.len() {
+            return Err(self.mismatch("unexpected trailing AoS bytes", 0));
+        }
         Ok(())
-    } else {
-        Err(Error::length_mismatch_detail(
-            "unexpected trailing AoS bytes",
-            off,
-            0,
-            body.len().saturating_sub(off),
-        ))
     }
 }
+
+fn read_rows<'a, T, Row>(
+    body: &'a [u8],
+    (count, offset): (usize, usize),
+    mode: ReadMode,
+    mut read_value: impl FnMut(&mut Cursor<'a>) -> Result<T, Error>,
+    mut assemble: impl FnMut(u64, T, bool) -> Row,
+) -> Result<Vec<Row>, Error> {
+    let mut cursor = Cursor::new(body, offset, mode);
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = u64::from_le_bytes(cursor.read_array()?);
+        let value = read_value(&mut cursor)?;
+        let flag = cursor.read_byte()? != 0;
+        rows.push(assemble(id, value, flag));
+    }
+    cursor.finish()?;
+    Ok(rows)
+}
+
+/// Read rows after a header validated by `read_len_and_ver` or `read_enum_len`.
+pub(crate) fn view_rows<'a, T, Row>(
+    body: &'a [u8],
+    header: (usize, usize),
+    read_value: impl FnMut(&mut Cursor<'a>) -> Result<T, Error>,
+    assemble: impl FnMut(u64, T, bool) -> Row,
+) -> Result<Vec<Row>, Error> {
+    read_rows(body, header, ReadMode::View, read_value, assemble)
+}
+
+fn decode_rows<'a, T>(
+    body: &'a [u8],
+    header: (usize, usize),
+    read_value: impl FnMut(&mut Cursor<'a>) -> Result<T, Error>,
+) -> Result<Vec<(u64, T, bool)>, Error> {
+    read_rows(
+        body,
+        header,
+        ReadMode::Owned,
+        read_value,
+        |id, value, flag| (id, value, flag),
+    )
+}
+
+// Between the ID and the flag a row can carry a discriminant, a prefixed
+// byte field, and a little-endian integer, always in that order.
+#[derive(Default)]
+pub(super) struct Fields<'a> {
+    tag: Option<u8>,
+    bytes: Option<&'a [u8]>,
+    number: Option<u32>,
+}
+
+pub(super) trait Row: ColumnRow {
+    const VERSION: Option<u8> = Some(AOS_FORMAT_VERSION);
+    fn fields(&self) -> Fields<'_>;
+}
+
+impl Row for (u64, u32, bool) {
+    fn fields(&self) -> Fields<'_> {
+        Fields {
+            number: Some(self.1),
+            ..Fields::default()
+        }
+    }
+}
+
+impl<T: AsRef<[u8]> + ?Sized> Row for (u64, &T, bool) {
+    fn fields(&self) -> Fields<'_> {
+        Fields {
+            bytes: Some(self.1.as_ref()),
+            ..Fields::default()
+        }
+    }
+}
+
+impl<T: AsRef<[u8]> + ?Sized> Row for (u64, &T, u32, bool) {
+    fn fields(&self) -> Fields<'_> {
+        Fields {
+            bytes: Some(self.1.as_ref()),
+            number: Some(self.2),
+            tag: None,
+        }
+    }
+}
+
+impl Row for (u64, Option<u32>, bool) {
+    fn fields(&self) -> Fields<'_> {
+        Fields {
+            tag: Some(u8::from(self.1.is_some())),
+            number: self.1,
+            bytes: None,
+        }
+    }
+}
+
+impl Row for (u64, Option<&str>, bool) {
+    fn fields(&self) -> Fields<'_> {
+        Fields {
+            tag: Some(u8::from(self.1.is_some())),
+            bytes: self.1.map(str::as_bytes),
+            number: None,
+        }
+    }
+}
+
+impl Row for (u64, EnumBorrow<'_>, bool) {
+    const VERSION: Option<u8> = None;
+
+    fn fields(&self) -> Fields<'_> {
+        match self.1 {
+            EnumBorrow::Name(name) => Fields {
+                tag: Some(TAG_NAME),
+                bytes: Some(name.as_bytes()),
+                number: None,
+            },
+            EnumBorrow::Code(code) => Fields {
+                tag: Some(TAG_CODE),
+                number: Some(code),
+                bytes: None,
+            },
+        }
+    }
+}
+
+pub(super) fn body_len<R: Row>(rows: &[R], flags: u8) -> usize {
+    let header =
+        core::len_prefix_len_with_flags(rows.len(), flags) + usize::from(R::VERSION.is_some());
+    rows.iter()
+        .try_fold(header, |total, row| {
+            let Fields { tag, bytes, number } = row.fields();
+            let fixed = 8 + usize::from(tag.is_some()) + 4 * usize::from(number.is_some()) + 1;
+            let total = total.checked_add(fixed)?;
+            match bytes {
+                Some(data) => total
+                    .checked_add(core::len_prefix_len_with_flags(data.len(), flags))?
+                    .checked_add(data.len()),
+                None => Some(total),
+            }
+        })
+        .expect("AoS row body exceeds addressable length")
+}
+
+pub(super) fn encode_rows(rows: &[impl Row], tag: Option<u8>) -> Vec<u8> {
+    let flags = core::effective_layout_flags();
+    write_rows(rows, flags, body_len(rows, flags), tag)
+}
+
+pub(super) fn write_rows<R: Row>(
+    rows: &[R],
+    flags: u8,
+    capacity: usize,
+    tag: Option<u8>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(capacity + usize::from(tag.is_some()));
+    if let Some(tag) = tag {
+        out.push(tag);
+    }
+    let compact = core::compact_len_enabled_for_flags(flags);
+    core::write_len_to_vec_with_flags(&mut out, rows.len() as u64, flags);
+    if let Some(version) = R::VERSION {
+        out.push(version);
+    }
+    for row in rows {
+        out.extend_from_slice(&row.id().to_le_bytes());
+        let fields = row.fields();
+        if let Some(tag) = fields.tag {
+            out.push(tag);
+        }
+        if let Some(bytes) = fields.bytes {
+            // The count prefix already recorded compact-length use for this body.
+            if compact {
+                core::write_varint_len_to_vec(&mut out, bytes.len() as u64);
+            } else {
+                out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            }
+            out.extend_from_slice(bytes);
+        }
+        if let Some(value) = fields.number {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.push(u8::from(row.flag()));
+    }
+    debug_assert!(out.len() <= capacity + usize::from(tag.is_some()));
+    out
+}
+
 /// Version byte for ad‑hoc AoS bodies emitted by adaptive helpers.
 ///
 /// The low nibble encodes the version of the AoS body layout, starting at 0x1.
 /// High nibble is reserved (must be 0 for now).
 pub const AOS_FORMAT_VERSION: u8 = 0x1;
 const MIN_AOS_ROW_BYTES: usize = 10;
+
+/// Write the count and version of a standard AoS body.
 #[inline]
 pub fn write_len_and_ver(buf: &mut Vec<u8>, n: usize) {
     // Length prefix honoring active layout flags, followed by a single
@@ -124,127 +327,48 @@ pub fn write_len_and_ver(buf: &mut Vec<u8>, n: usize) {
     core::write_len_to_vec(buf, n as u64);
     buf.push(AOS_FORMAT_VERSION);
 }
+/// Read a standard AoS header, returning the count and the first row offset.
 #[inline]
 pub fn read_len_and_ver(body: &[u8]) -> Result<(usize, usize), Error> {
-    let mut off = 0usize;
-    let n = read_sequence_len_prefix(body, &mut off)?;
-    let ver = take_byte(body, &mut off)?;
-    // Require low nibble to match; high nibble must be zero for now.
-    let low = ver & 0x0F;
-    let high = ver & 0xF0;
-    if low != AOS_FORMAT_VERSION || high != 0 {
-        // Report the encountered version byte for diagnostics.
+    let (count, offset) = core::read_sequence_len_from_slice(body)?;
+    let mut cursor = Cursor::new(body, offset, ReadMode::Owned);
+    let ver = cursor.read_byte()?;
+    // Exact equality also rejects any reserved high bits.
+    if ver != AOS_FORMAT_VERSION {
         return Err(Error::UnsupportedVersion {
             found: ver,
             expected: AOS_FORMAT_VERSION,
         });
     }
-    let remaining = body.len().saturating_sub(off);
-    let max_rows = remaining / MIN_AOS_ROW_BYTES;
-    if n > max_rows {
+    if count > (body.len() - cursor.offset) / MIN_AOS_ROW_BYTES {
         return Err(Error::LengthMismatch);
     }
-    Ok((n, off))
+    Ok((count, cursor.offset))
 }
+
 // === (u64, u32, bool) ===
 /// Encode AoS rows shaped as `(u64, u32, bool)` into an ad-hoc body.
 pub fn encode_rows_u64_u32_bool(rows: &[(u64, u32, bool)]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    write_len_and_ver(&mut buf, rows.len());
-    for &(id, val, flag) in rows {
-        buf.extend_from_slice(&id.to_le_bytes());
-        buf.extend_from_slice(&val.to_le_bytes());
-        buf.push(if flag { 1 } else { 0 });
-    }
-    buf
+    encode_rows(rows, None)
 }
 /// Decode AoS rows `(u64, u32, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_u32_bool(body: &[u8]) -> Result<Vec<(u64, u32, bool)>, Error> {
-    let (n, mut off) = read_len_and_ver(body)?;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut idb = [0u8; 8];
-        idb.copy_from_slice(take_bytes(body, &mut off, 8)?);
-        let id = u64::from_le_bytes(idb);
-        let mut vb = [0u8; 4];
-        vb.copy_from_slice(take_bytes(body, &mut off, 4)?);
-        let flag = take_byte(body, &mut off)? != 0;
-        out.push((id, u32::from_le_bytes(vb), flag));
-    }
-    ensure_no_trailing(body, off)?;
-    Ok(out)
+    decode_rows(body, read_len_and_ver(body)?, Cursor::read_u32)
 }
 // === (u64, bytes/str, bool) ===
-// The three-column layouts have an empty suffix. The four-column layouts
-// append a little-endian u32 between the byte field and the flag.
-fn encode_byte_rows<'a, const SUFFIX_BYTES: usize>(
-    rows: impl ExactSizeIterator<Item = (u64, &'a [u8], [u8; SUFFIX_BYTES], bool)> + Clone,
-) -> Vec<u8> {
-    let flags = core::effective_layout_flags();
-    let count = rows.len();
-    let header_bytes = core::len_prefix_len_with_flags(count, flags) + 1;
-    let capacity = rows
-        .clone()
-        .try_fold(header_bytes, |total, (_, bytes, _, _)| {
-            let fixed = 8 + SUFFIX_BYTES + 1 + core::len_prefix_len_with_flags(bytes.len(), flags);
-            total.checked_add(fixed)?.checked_add(bytes.len())
-        })
-        .expect("AoS row body exceeds addressable length");
-    let mut out = Vec::with_capacity(capacity);
-    write_byte_rows(&mut out, rows, flags);
-    debug_assert_eq!(out.len(), capacity);
-    out
-}
-
-fn write_byte_rows<'a, const SUFFIX_BYTES: usize>(
-    out: &mut Vec<u8>,
-    rows: impl ExactSizeIterator<Item = (u64, &'a [u8], [u8; SUFFIX_BYTES], bool)>,
-    flags: u8,
-) {
-    let compact = core::compact_len_enabled_for_flags(flags);
-    core::write_len_to_vec_with_flags(out, rows.len() as u64, flags);
-    out.push(AOS_FORMAT_VERSION);
-    for (id, bytes, suffix, flag) in rows {
-        out.extend_from_slice(&id.to_le_bytes());
-        // The count prefix already recorded compact-length use for this body.
-        if compact {
-            core::write_varint_len_to_vec(out, bytes.len() as u64);
-        } else {
-            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        }
-        out.extend_from_slice(bytes);
-        out.extend_from_slice(&suffix);
-        out.push(u8::from(flag));
-    }
-}
-
 /// Encode AoS rows shaped as `(u64, &[u8], bool)` into an ad-hoc body.
 pub fn encode_rows_u64_bytes_bool(rows: &[(u64, &[u8], bool)]) -> Vec<u8> {
-    encode_byte_rows(rows.iter().map(|&(id, bytes, flag)| (id, bytes, [], flag)))
+    encode_rows(rows, None)
 }
 /// Decode AoS rows `(u64, Vec<u8>, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_bytes_bool(body: &[u8]) -> Result<Vec<(u64, Vec<u8>, bool)>, Error> {
-    let (n, mut off) = read_len_and_ver(body)?;
-    let flags = core::effective_layout_flags();
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut idb = [0u8; 8];
-        idb.copy_from_slice(take_bytes(body, &mut off, 8)?);
-        let id = u64::from_le_bytes(idb);
-        let blen = read_len_prefix(body, &mut off, flags)?;
-        let bytes = take_bytes(body, &mut off, blen)?.to_vec();
-        let flag = take_byte(body, &mut off)? != 0;
-        out.push((id, bytes, flag));
-    }
-    ensure_no_trailing(body, off)?;
-    Ok(out)
+    decode_rows(body, read_len_and_ver(body)?, |cursor| {
+        Ok(cursor.read_bytes()?.to_vec())
+    })
 }
 /// Encode AoS rows shaped as `(u64, &str, bool)` into an ad-hoc body.
 pub fn encode_rows_u64_str_bool(rows: &[(u64, &str, bool)]) -> Vec<u8> {
-    encode_byte_rows(
-        rows.iter()
-            .map(|&(id, name, flag)| (id, name.as_bytes(), [], flag)),
-    )
+    encode_rows(rows, None)
 }
 /// Decode AoS rows `(u64, String, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_str_bool(body: &[u8]) -> Result<Vec<(u64, String, bool)>, Error> {
@@ -259,30 +383,9 @@ pub fn decode_rows_u64_str_bool(body: &[u8]) -> Result<Vec<(u64, String, bool)>,
 // === (u64, bytes/str, u32, bool) ===
 /// Encode AoS rows shaped as `(u64, &[u8], u32, bool)` into an ad-hoc body.
 pub fn encode_rows_u64_bytes_u32_bool(rows: &[(u64, &[u8], u32, bool)]) -> Vec<u8> {
-    encode_byte_rows(
-        rows.iter()
-            .map(|&(id, bytes, value, flag)| (id, bytes, value.to_le_bytes(), flag)),
-    )
+    encode_rows(rows, None)
 }
 
-/// Write the selected AoS body after its adaptive tag into the planned allocation.
-pub(crate) fn encode_tagged_rows_u64_bytes_u32_bool(
-    rows: &[(u64, &[u8], u32, bool)],
-    flags: u8,
-    tag: u8,
-    body_capacity: usize,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + body_capacity);
-    out.push(tag);
-    write_byte_rows(
-        &mut out,
-        rows.iter()
-            .map(|&(id, bytes, value, flag)| (id, bytes, value.to_le_bytes(), flag)),
-        flags,
-    );
-    debug_assert!(out.len() - 1 <= body_capacity);
-    out
-}
 // Read a leading run of equal, one-byte compact lengths with a fixed row stride.
 // Each complete row still admits its own declared length through the ordinary
 // prefix reader. A different prefix or incomplete row stays with the cursor.
@@ -325,32 +428,25 @@ fn decode_equal_short_fields(
 pub fn decode_rows_u64_bytes_u32_bool(
     body: &[u8],
 ) -> Result<Vec<(u64, Vec<u8>, u32, bool)>, Error> {
-    let (n, mut off) = read_len_and_ver(body)?;
-    let flags = core::effective_layout_flags();
-    let mut out = Vec::with_capacity(n);
-    if n >= 2 && core::compact_len_enabled_for_flags(flags) {
-        off += decode_equal_short_fields(&body[off..], n, flags, &mut out)?;
+    let (count, offset) = read_len_and_ver(body)?;
+    let mut cursor = Cursor::new(body, offset, ReadMode::Owned);
+    let mut out = Vec::with_capacity(count);
+    if count >= 2 && core::compact_len_enabled_for_flags(cursor.flags) {
+        cursor.offset += decode_equal_short_fields(&body[offset..], count, cursor.flags, &mut out)?;
     }
-    for _ in out.len()..n {
-        let mut idb = [0u8; 8];
-        idb.copy_from_slice(take_bytes(body, &mut off, 8)?);
-        let id = u64::from_le_bytes(idb);
-        let blen = read_len_prefix(body, &mut off, flags)?;
-        let bytes = take_bytes(body, &mut off, blen)?.to_vec();
-        let mut vb = [0u8; 4];
-        vb.copy_from_slice(take_bytes(body, &mut off, 4)?);
-        let flag = take_byte(body, &mut off)? != 0;
-        out.push((id, bytes, u32::from_le_bytes(vb), flag));
+    for _ in out.len()..count {
+        let id = u64::from_le_bytes(cursor.read_array()?);
+        let bytes = cursor.read_bytes()?.to_vec();
+        let value = cursor.read_u32()?;
+        let flag = cursor.read_byte()? != 0;
+        out.push((id, bytes, value, flag));
     }
-    ensure_no_trailing(body, off)?;
+    cursor.finish()?;
     Ok(out)
 }
 /// Encode AoS rows shaped as `(u64, &str, u32, bool)` into an ad-hoc body.
 pub fn encode_rows_u64_str_u32_bool(rows: &[(u64, &str, u32, bool)]) -> Vec<u8> {
-    encode_byte_rows(
-        rows.iter()
-            .map(|&(id, name, value, flag)| (id, name.as_bytes(), value.to_le_bytes(), flag)),
-    )
+    encode_rows(rows, None)
 }
 /// Decode AoS rows `(u64, String, u32, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_str_u32_bool(body: &[u8]) -> Result<Vec<(u64, String, u32, bool)>, Error> {
@@ -365,162 +461,120 @@ pub fn decode_rows_u64_str_u32_bool(body: &[u8]) -> Result<Vec<(u64, String, u32
 // === (u64, Option<&str>, bool) and (u64, Option<u32>, bool) ===
 /// Encode AoS rows `(u64, Option<&str>, bool)` using the standard ad‑hoc body.
 pub fn encode_rows_u64_optstr_bool(rows: &[(u64, Option<&str>, bool)]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    write_len_and_ver(&mut buf, rows.len());
-    for &(id, opt, flag) in rows {
-        buf.extend_from_slice(&id.to_le_bytes());
-        match opt {
-            None => buf.push(0u8),
-            Some(s) => {
-                buf.push(1u8);
-                core::write_len_to_vec(&mut buf, s.len() as u64);
-                buf.extend_from_slice(s.as_bytes());
-            }
-        }
-        buf.push(if flag { 1 } else { 0 });
-    }
-    buf
+    encode_rows(rows, None)
 }
 /// Decode AoS rows `(u64, Option<String>, bool)` from the ad‑hoc body.
 pub fn decode_rows_u64_optstr_bool(body: &[u8]) -> Result<Vec<(u64, Option<String>, bool)>, Error> {
-    let (n, mut off) = read_len_and_ver(body)?;
-    let flags = core::effective_layout_flags();
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut idb = [0u8; 8];
-        idb.copy_from_slice(take_bytes(body, &mut off, 8)?);
-        let id = u64::from_le_bytes(idb);
-        let tag = take_byte(body, &mut off)?;
-        let opt = match tag {
-            0 => None,
-            1 => {
-                let slen = read_len_prefix(body, &mut off, flags)?;
-                let bytes = take_bytes(body, &mut off, slen)?;
-                let s = std::str::from_utf8(bytes)
-                    .map_err(|_| Error::InvalidUtf8)?
-                    .to_string();
-                Some(s)
-            }
-            _ => return Err(Error::invalid_tag("decoding AoS option discriminant", tag)),
-        };
-        let flag = take_byte(body, &mut off)? != 0;
-        out.push((id, opt, flag));
-    }
-    ensure_no_trailing(body, off)?;
-    Ok(out)
+    decode_rows(body, read_len_and_ver(body)?, |cursor| {
+        cursor.read_option(Cursor::read_string)
+    })
 }
 /// Encode AoS rows `(u64, Option<u32>, bool)` using the standard ad‑hoc body.
 pub fn encode_rows_u64_optu32_bool(rows: &[(u64, Option<u32>, bool)]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    write_len_and_ver(&mut buf, rows.len());
-    for &(id, opt, flag) in rows {
-        buf.extend_from_slice(&id.to_le_bytes());
-        match opt {
-            None => buf.push(0u8),
-            Some(v) => {
-                buf.push(1u8);
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        buf.push(if flag { 1 } else { 0 });
-    }
-    buf
+    encode_rows(rows, None)
 }
 /// Decode AoS rows `(u64, Option<u32>, bool)` from the ad‑hoc body.
 pub fn decode_rows_u64_optu32_bool(body: &[u8]) -> Result<Vec<(u64, Option<u32>, bool)>, Error> {
-    let (n, mut off) = read_len_and_ver(body)?;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut idb = [0u8; 8];
-        idb.copy_from_slice(take_bytes(body, &mut off, 8)?);
-        let id = u64::from_le_bytes(idb);
-        let tag = take_byte(body, &mut off)?;
-        let opt = match tag {
-            0 => None,
-            1 => {
-                let mut vb = [0u8; 4];
-                vb.copy_from_slice(take_bytes(body, &mut off, 4)?);
-                Some(u32::from_le_bytes(vb))
-            }
-            _ => return Err(Error::invalid_tag("decoding AoS option discriminant", tag)),
-        };
-        let flag = take_byte(body, &mut off)? != 0;
-        out.push((id, opt, flag));
-    }
-    ensure_no_trailing(body, off)?;
-    Ok(out)
+    decode_rows(body, read_len_and_ver(body)?, |cursor| {
+        cursor.read_option(Cursor::read_u32)
+    })
 }
+
 // === (u64, enum(Name(String)|Code(u32)), bool) ===
-use crate::columnar::{EnumBorrow, RowEnumOwned};
-/// Encode AoS rows `(u64, enum{Name|Code}, bool)` using the historical ad-hoc body.
-///
-/// Note: enum AoS keeps a minimal header without the version byte to match
-/// golden vectors and existing tests.
-pub fn encode_rows_u64_enum_bool(rows: &[(u64, EnumBorrow<'_>, bool)]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    // Length prefix only (no version byte) for enum AoS
-    core::write_len_to_vec(&mut buf, rows.len() as u64);
-    for (id, en, flag) in rows.iter() {
-        buf.extend_from_slice(&id.to_le_bytes());
-        match en {
-            EnumBorrow::Name(s) => {
-                buf.push(0u8);
-                core::write_len_to_vec(&mut buf, s.len() as u64);
-                buf.extend_from_slice(s.as_bytes());
-            }
-            EnumBorrow::Code(v) => {
-                buf.push(1u8);
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        buf.push(if *flag { 1 } else { 0 });
+/// Read the count-only enum header and bound rows by the smaller variant.
+pub(crate) fn read_enum_len(body: &[u8]) -> Result<(usize, usize), Error> {
+    let (count, offset) = core::read_sequence_len_from_slice(body)?;
+    // Even an empty name needs a length prefix. A code always needs four bytes.
+    let min_row = 8 + 1 + core::len_prefix_len(0).min(4) + 1;
+    if count > (body.len() - offset) / min_row {
+        return Err(Error::LengthMismatch);
     }
-    buf
+    Ok((count, offset))
+}
+
+/// Encode AoS rows `(u64, enum{Name|Code}, bool)` with a count-only header.
+pub fn encode_rows_u64_enum_bool(rows: &[(u64, EnumBorrow<'_>, bool)]) -> Vec<u8> {
+    encode_rows(rows, None)
 }
 /// Decode AoS rows `(u64, RowEnumOwned, bool)` from the ad-hoc body.
 pub fn decode_rows_u64_enum_bool(body: &[u8]) -> Result<Vec<(u64, RowEnumOwned, bool)>, Error> {
-    let flags = core::effective_layout_flags();
-    // Read length without version byte for enum AoS
-    let mut off = 0usize;
-    let n = read_sequence_len_prefix(body, &mut off)?;
-    let prefix_len = core::len_prefix_len(0);
-    let name_min = 8usize + 1 + prefix_len + 1;
-    let code_min = 8usize + 1 + 4 + 1;
-    let min_row = name_min.min(code_min);
-    let remaining = body.len().saturating_sub(off);
-    let max_rows = remaining / min_row;
-    if n > max_rows {
-        return Err(Error::LengthMismatch);
-    }
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut idb = [0u8; 8];
-        idb.copy_from_slice(take_bytes(body, &mut off, 8)?);
-        let id = u64::from_le_bytes(idb);
-        let tag = take_byte(body, &mut off)?;
-        let en = if tag == 0 {
-            let slen = read_len_prefix(body, &mut off, flags)?;
-            let bytes = take_bytes(body, &mut off, slen)?;
-            let name = std::str::from_utf8(bytes)
-                .map_err(|_| Error::InvalidUtf8)?
-                .to_string();
-            RowEnumOwned::Name(name)
-        } else if tag == 1 {
-            let mut vb = [0u8; 4];
-            vb.copy_from_slice(take_bytes(body, &mut off, 4)?);
-            RowEnumOwned::Code(u32::from_le_bytes(vb))
-        } else {
-            return Err(Error::invalid_tag("decoding AoS enum discriminant", tag));
-        };
-        let flag = take_byte(body, &mut off)? != 0;
-        out.push((id, en, flag));
-    }
-    ensure_no_trailing(body, off)?;
-    Ok(out)
+    decode_rows(body, read_enum_len(body)?, |cursor| {
+        match cursor.read_byte()? {
+            TAG_NAME => cursor.read_string().map(RowEnumOwned::Name),
+            TAG_CODE => cursor.read_u32().map(RowEnumOwned::Code),
+            tag => Err(Error::invalid_tag("decoding AoS enum discriminant", tag)),
+        }
+    })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{WireLayout, WireLayoutGuard};
+
+    #[test]
+    fn owned_rows_require_an_exact_body_while_views_read_a_prefix() {
+        use crate::columnar::view_aos_u64_bytes_bool;
+
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let mut body = encode_rows_u64_bytes_bool(&[(7, b"abc", false)]);
+            let last = body.len() - 1;
+            body[last] = 2;
+            body.push(9);
+            let view = view_aos_u64_bytes_bool(&body).unwrap();
+            assert_eq!(view.len(), 1);
+            assert_eq!(
+                (view.id(0), view.data(0), view.flag(0)),
+                (7, b"abc".as_slice(), true)
+            );
+            let trailing = decode_rows_u64_bytes_bool(&body).unwrap_err();
+            let expected =
+                Error::length_mismatch_detail("unexpected trailing AoS bytes", last + 1, 0, 1);
+            assert_eq!(trailing.to_string(), expected.to_string());
+
+            for (end, context, start, need, left) in [
+                (last, "reading AoS byte", last, 1, 0),
+                (last - 1, "reading AoS slice", last - 3, 3, 2),
+            ] {
+                assert!(matches!(
+                    view_aos_u64_bytes_bool(&body[..end]),
+                    Err(Error::LengthMismatch)
+                ));
+                let short = decode_rows_u64_bytes_bool(&body[..end]).unwrap_err();
+                let expected = Error::length_mismatch_detail(context, start, need, left);
+                assert_eq!(short.to_string(), expected.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn enum_count_only_header_and_tag_validation_follow_the_active_layout() {
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let mut body = encode_rows_u64_enum_bool(&[
+                (8, EnumBorrow::Name("雪"), true),
+                (9, EnumBorrow::Code(u32::MAX), false),
+            ]);
+            let offset = core::len_prefix_len(2);
+            assert_eq!(read_enum_len(&body).unwrap(), (2, offset));
+            assert_eq!(
+                decode_rows_u64_enum_bool(&body).unwrap(),
+                [
+                    (8, RowEnumOwned::Name("雪".into()), true),
+                    (9, RowEnumOwned::Code(u32::MAX), false),
+                ]
+            );
+            body[offset + 8] = 2;
+            assert!(matches!(
+                decode_rows_u64_enum_bool(&body),
+                Err(Error::InvalidTag {
+                    context: "decoding AoS enum discriminant",
+                    tag: 2
+                })
+            ));
+        }
+    }
+
     #[test]
     fn aos_bytes_bool_roundtrip() {
         let rows: Vec<(u64, Vec<u8>, bool)> = vec![
@@ -572,10 +626,10 @@ mod tests {
     }
     #[test]
     fn equal_short_fields_preserve_decode_charges_and_prefix_access() {
-        use crate::core::{DecodeLimits, WireLayout};
+        use crate::core::DecodeLimits;
 
         for layout in [WireLayout::Compact, WireLayout::Dense] {
-            let _layout = core::WireLayoutGuard::enter(layout);
+            let _layout = WireLayoutGuard::enter(layout);
             let rows: &[(u64, &[u8], u32, bool)] = &[
                 (u64::MAX, &[0xff, 0, 3, 4], u32::MAX, true),
                 (0, &[4, 3, 0, 0xff], 17, false),

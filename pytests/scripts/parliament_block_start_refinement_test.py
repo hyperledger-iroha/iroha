@@ -43,6 +43,8 @@ def test_timestamp_width_changes_the_lean_program(gate, items):
      "if false { Self::apply_block_start_world_transitions(&mut sb, now_h, current_slot)?; }"),
     ("start", "governance_start::run(&mut sb,", "different_governance::run(&mut sb,"),
     ("tx_height", "self._curr_block.height().get()", "self._curr_block.height().get() - 1"),
+    ("phase", "Some(sb.telemetry),\n            None,\n            current_slot,",
+     "Some(sb.telemetry),\n            Some(&other_catalog),\n            current_slot,"),
     ("phase", "activation_committee(&wtx, now_h)", "activation_committee(&wtx, now_h - 1)"),
     ("phase", "StateBlockStartError::ExecutionDeferred(original)\n",
      "StateBlockStartError::Policy(original.to_string())\n"),

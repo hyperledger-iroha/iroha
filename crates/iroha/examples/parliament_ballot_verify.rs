@@ -17,19 +17,15 @@ use iroha::{
         block::{consensus::SumeragiRootScope, decode_framed_signed_block},
         governance::{
             GovernanceAnchorV1,
-            anonymous_ballot::{
-                BALLOT_BOARD_RECORD_MAX_BYTES_V1, ParliamentBallotBoardRecordV1,
-                SealedCredentialListBytesV1, SealedCredentialListPublishedV1,
-            },
+            anonymous_ballot::{BALLOT_BOARD_RECORD_MAX_BYTES_V1, ParliamentBallotBoardRecordV1},
         },
         sumeragi_finality::{SumeragiFinalityProof, SumeragiFinalityVerifier},
     },
 };
 use iroha_parliament_ballot::{
     board::BallotBoardV1,
-    corpus::ClosureAnchorsV1,
     finalized_interval::verify_finalized_ballot_interval_v1,
-    replay::{FullVerificationRequestV1, FullVerificationV1, ReplaySourceErrorV1},
+    replay::{FullVerificationV1, ReplaySourceErrorV1},
 };
 
 fn read_board(path: &Path) -> Result<ParliamentBallotBoardRecordV1> {
@@ -44,33 +40,10 @@ fn read_board(path: &Path) -> Result<ParliamentBallotBoardRecordV1> {
     Ok(norito::decode_canonical(&bytes)?)
 }
 
-fn request(record: ParliamentBallotBoardRecordV1) -> Result<FullVerificationRequestV1> {
-    let board = BallotBoardV1::restore(record.clone())?;
-    let closure = record
-        .closure
-        .ok_or_else(|| eyre!("board has no closure record"))?;
-    let seal = SealedCredentialListPublishedV1 {
-        body_context: *board.context().body_context(),
-        body_instance_id: record.body_instance_id,
-        roster_root: record.roster_root,
-        list_digest: *board.context().list_digest(),
-        registration_mapping_digest: record.registration_mapping_digest,
-        sealed_list_bytes: SealedCredentialListBytesV1::from_list(&record.context.sealed_list()?)?,
-    };
-    Ok(FullVerificationRequestV1 {
-        context: board.context().clone(),
-        seal,
-        other_scopes: Vec::new(),
-        proposal_content_id: record.proposal_content_id,
-        anchors: ClosureAnchorsV1 {
-            opening: closure.opening_anchor,
-            casting_clock_height: closure.casting_clock_height,
-            casting_clock_timestamp_ms: closure.casting_clock_timestamp_ms,
-            closure: closure.closure_anchor,
-        },
-        closure_record: closure,
-        certified_result_root: None,
-    })
+fn closed_board(record: ParliamentBallotBoardRecordV1) -> Result<BallotBoardV1> {
+    let board = BallotBoardV1::restore(record)?;
+    ensure!(board.closure().is_some(), "board has no closure record");
+    Ok(board)
 }
 
 fn pinned_genesis(
@@ -112,29 +85,43 @@ fn main() -> Result<()> {
             .parse()?,
         timestamp_ms: record.sealed_timestamp_ms,
     };
-    let mut request = request(record)?;
+    let board = closed_board(record)?;
+    let mut other_scopes = Vec::new();
     for path in other_boards {
         let other = BallotBoardV1::restore(read_board(Path::new(path))?)?;
-        request.other_scopes.push(other.context().clone());
+        other_scopes.push(other.context().clone());
     }
     let proof = client.get_sumeragi_finality_proof(NonZeroU64::MIN, SumeragiRootScope::Global)?;
     let verifier = pinned_genesis(client.network_id(), &chain_label, &proof)?;
-    let result = verify_finalized_ballot_interval_v1(verifier, &request, seal, |height| {
-        let height = NonZeroU64::new(height).ok_or(ReplaySourceErrorV1::Missing { height })?;
-        client
-            .get_sumeragi_finality_proof(height, SumeragiRootScope::Global)
-            .wrap_err_with(|| format!("retrieving certified height {height}"))
-            .map_err(|e| ReplaySourceErrorV1::Unavailable {
-                reason: format!("{e:#}"),
-            })
-    })?;
+    let result = verify_finalized_ballot_interval_v1(
+        verifier,
+        &board,
+        seal,
+        other_scopes,
+        None,
+        |height| {
+            let height = NonZeroU64::new(height).ok_or(ReplaySourceErrorV1::Missing { height })?;
+            client
+                .get_sumeragi_finality_proof(height, SumeragiRootScope::Global)
+                .wrap_err_with(|| format!("retrieving certified height {height}"))
+                .map_err(|e| ReplaySourceErrorV1::Unavailable {
+                    reason: format!("{e:#}"),
+                })
+        },
+    )?;
     match result {
         FullVerificationV1::IndependentFullVerification(report) => {
             println!(
-                "Verified {} interval blocks and {} ballots. Accepted {}. Outcome {:?}. Result root {}.",
+                "Independent full verification covered {} blocks and {} ballots. Accepted {} of {} seats (Aye {}, Nay {}, Abstain {}). Rejected {} duplicates and {} outside the window. Outcome {:?}. Result root {}.",
                 report.blocks,
                 report.ballots_verified,
                 report.accepted,
+                report.closure_record.seats,
+                report.closure_record.aye,
+                report.closure_record.nay,
+                report.closure_record.abstain,
+                report.rejected_duplicate,
+                report.rejected_outside_window,
                 report.closure_record.outcome,
                 hex::encode(report.result_root.as_bytes())
             );
@@ -157,7 +144,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            request(board)
+            closed_board(board)
                 .unwrap_err()
                 .to_string()
                 .contains("no closure record")

@@ -56,9 +56,7 @@ fn emit(
             true,
         )? {
             Next::Checkpoint { from, target } => {
-                let rotations = client
-                    .sccp()
-                    .rotations(from, iroha_sccp::v1::destination::MAX_CERTIFICATES_PER_CALL)?;
+                let rotations = reconcile::rotation_page(client, original, from, target)?;
                 (
                     "checkpoint",
                     destination.rotation_messages(
@@ -142,9 +140,7 @@ fn emit(
             true,
         )? {
             Next::Checkpoint { from, target } => {
-                let rotations = client
-                    .sccp()
-                    .rotations(from, iroha_sccp::v1::destination::MAX_CERTIFICATES_PER_CALL)?;
+                let rotations = reconcile::rotation_page(client, original, from, target)?;
                 let mut calls = destination.rotation_calls(
                     &rotations,
                     target,
@@ -463,9 +459,7 @@ pub(super) fn evm_ready(
         )? {
             Next::Finalize => return Ok(true),
             Next::Checkpoint { from, target } => {
-                let rotations = client
-                    .sccp()
-                    .rotations(from, iroha_sccp::v1::destination::MAX_CERTIFICATES_PER_CALL)?;
+                let rotations = reconcile::rotation_page(client, original, from, target)?;
                 for call in destination.rotation_calls(
                     &rotations,
                     target,
@@ -576,9 +570,7 @@ pub(super) fn ton_ready(
         )? {
             Next::Finalize => return Ok(true),
             Next::Checkpoint { from, target } => {
-                let rotations = client
-                    .sccp()
-                    .rotations(from, iroha_sccp::v1::destination::MAX_CERTIFICATES_PER_CALL)?;
+                let rotations = reconcile::rotation_page(client, original, from, target)?;
                 flows::ton(
                     context,
                     flows::FlowStep {

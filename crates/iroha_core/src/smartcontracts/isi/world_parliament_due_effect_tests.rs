@@ -254,21 +254,29 @@ fn parliament_musubi_action_authorization_enacts_at_the_exact_due_height() {
     assert_exact_due_parliament_effect_enacted(&execution, &fixture);
 }
 
-#[test]
-fn parliament_validation_fee_policy_enacts_at_the_exact_due_height() {
+const FEE_NOTICE_PUBLISHED_MS: u64 = 1_790_859_600_000;
+
+fn with_due_validation_fee_policy(
+    enactment_ms: u64,
+    verify: impl FnOnce(
+        &mut StateTransaction<'_, '_>,
+        DueParliamentCertificateFixture,
+        iroha_data_model::validation_fee::ValidationFeePolicyV1,
+        iroha_data_model::validation_fee::ValidationFeeTreasuryPayoutBindingV1,
+    ),
+) {
     use iroha_data_model::validation_fee::{
         VALIDATION_FEE_DS_SCALE, VALIDATION_FEE_POLICY_SCHEMA_VERSION,
         VALIDATION_FEE_TREASURY_PAYOUT_EXEMPTION_CLASS, ValidationFeeChargingMode,
         ValidationFeePolicyV1,
     };
-    assert_live_pricing_capacity_waits_for_certified_settlement();
     let ds_asset_id = AssetDefinitionId::derive_from_components(
         DomainId::try_new("fees", "paynet").unwrap(),
         "fee_token".parse().unwrap(),
     );
     crate::validation_fee::tests::with_validation_fee_payout_state_at_time(
         PARLIAMENT_DUE_CERTIFICATE_HEIGHT,
-        1_790_859_600_000,
+        enactment_ms,
         |execution, deployer, code, code_hash| {
             let mut wrapper = crate::validation_fee::tests::activate_bound_payout_runtime(
                 execution,
@@ -314,7 +322,7 @@ fn parliament_validation_fee_policy_enacts_at_the_exact_due_height() {
             let policy = ValidationFeePolicyV1 {
                 retail_schedule: iroha_data_model::validation_fee::RetailFeeScheduleV1::default(),
                 effective_from_ms: 1_793_451_600_000,
-                notice_published_at_ms: 1_790_859_600_000,
+                notice_published_at_ms: FEE_NOTICE_PUBLISHED_MS,
                 schema_version: VALIDATION_FEE_POLICY_SCHEMA_VERSION,
                 network_id: execution.network_id,
                 policy_version: 1,
@@ -337,6 +345,17 @@ fn parliament_validation_fee_policy_enacts_at_the_exact_due_height() {
                 }),
             );
             execution.world.internal_event_buf.clear();
+            verify(execution, fixture, policy, binding);
+        },
+    );
+}
+
+#[test]
+fn parliament_validation_fee_policy_enacts_at_the_exact_due_height() {
+    assert_live_pricing_capacity_waits_for_certified_settlement();
+    with_due_validation_fee_policy(
+        FEE_NOTICE_PUBLISHED_MS,
+        |execution, fixture, policy, binding| {
             assert_eq!(
                 execute_due_parliament_certificate_v1(fixture.governance_attempt_id, execution,)
                     .unwrap(),
@@ -375,6 +394,66 @@ fn parliament_validation_fee_policy_enacts_at_the_exact_due_height() {
             );
             assert_eq!(authorization.invariant_error(), None);
             assert_exact_due_parliament_effect_enacted(execution, &fixture);
+        },
+    );
+}
+
+#[test]
+fn parliament_validation_fee_policy_rejects_notice_shortened_by_late_enactment() {
+    use iroha_data_model::{
+        governance::types::parliament_execution_failure_root_v1,
+        validation_fee::RETAIL_FEE_NOTICE_MS,
+    };
+
+    // The same certified terms meet the notice period on paper. Finalized
+    // enactment one millisecond later leaves too little time before activation.
+    with_due_validation_fee_policy(
+        FEE_NOTICE_PUBLISHED_MS + 1,
+        |execution, fixture, policy, _| {
+            assert_eq!(
+                policy.notice_published_at_ms + RETAIL_FEE_NOTICE_MS,
+                policy.effective_from_ms
+            );
+            assert_eq!(
+                execution.block_unix_timestamp_ms() + RETAIL_FEE_NOTICE_MS,
+                policy.effective_from_ms + 1
+            );
+            let before = validation_fee_policy_registry(execution).unwrap().unwrap();
+            assert!(before.registered_policies.is_empty());
+            let proposal = execution
+                .world
+                .governance_proposals
+                .get(&fixture.proposal_id)
+                .unwrap()
+                .clone();
+            let error = apply_parliament_proposal_effect_v1(
+                fixture.proposal_id,
+                &proposal,
+                &fixture.certificate,
+                execution,
+            )
+            .expect_err("the finalized enactment must allow the full notice period");
+            assert!(
+                error
+                    .to_string()
+                    .contains("at least 30 calendar days notice"),
+                "{error}"
+            );
+            assert_eq!(
+                execute_due_parliament_certificate_v1(fixture.governance_attempt_id, execution)
+                    .unwrap(),
+                DueParliamentCertificateExecutionV1::EffectFailed {
+                    failure_root: parliament_execution_failure_root_v1(
+                        &fixture.certificate,
+                        PARLIAMENT_DUE_CERTIFICATE_HEIGHT,
+                    ),
+                }
+            );
+            assert_eq!(
+                validation_fee_policy_registry(execution).unwrap(),
+                Some(before)
+            );
+            assert!(execution.world.internal_event_buf.is_empty());
         },
     );
 }

@@ -99,8 +99,8 @@ pub(super) struct IncomingLaneReads {
 /// One original charged payload and selected-input table; shared lends reuse their same backing.
 pub(super) struct CompletedPayload {
     pub(super) scope: OriginalPayloadScope,
-    pending_inputs: crate::queue::PendingPayloadLease,
-    payload: PayloadBytes,
+    pub(super) pending_inputs: ProposalInputs,
+    pub(super) payload: PayloadBytes,
     /// The original source's canonical time, used only for local publication pacing.
     pub(super) creation_time: Duration,
     /// Same charged publication owner is lent on every original-output retry.
@@ -204,7 +204,7 @@ impl Worker<'_> {
             self.cancel_proposal_reads();
         }
         self.proposal_reads
-            .get_or_insert_with(|| (request, lanes::ProposalReadScope::new()));
+            .get_or_insert_with(|| (request, lanes::ProposalReadScope::for_build(request.view)));
     }
 
     /// Resume a partial or completed job only under its fresh physical parent, exact current lane
@@ -401,7 +401,7 @@ impl Worker<'_> {
     pub(super) fn retain_completed_payload(
         &mut self,
         scope: OriginalPayloadScope,
-        pending_inputs: Option<crate::queue::PendingPayloadLease>,
+        pending_inputs: Option<ProposalInputs>,
         payload: &PayloadBytes,
         creation_time: Duration,
     ) {
@@ -581,6 +581,45 @@ mod tests {
                 assert_eq!(worker.state.view().height(), 1);
             },
         );
+    }
+
+    #[test]
+    fn cached_proposal_admission_rechecks_original_queue_input_before_publication() {
+        super::super::publication_tests::with_worker(|chain, worker, _blocks, _events| {
+            let (queue, _clock, time) = attach_queue(chain, worker);
+            let original = worker.build(2, 0, 1 << 20, 100).unwrap().unwrap();
+            let hash = payload::decode(original.payload.as_slice())
+                .unwrap()
+                .network_entrypoints()
+                .next()
+                .unwrap()
+                .hash();
+            // Removal and readmission occur after the builder lends its output
+            // but before the Worker hands the receipt to Core.
+            assert_eq!(queue.remove_committed_hashes([hash], None), 1);
+            assert_eq!(queue_work(chain, 2_000, &queue, &time), hash);
+            assert!(
+                matches!(
+                    worker.admit_built_payload(original.payload.clone(), 2, 0),
+                    Err(PublicationError::Retryable(_))
+                ),
+                "cached publication must recheck the original Queue admission"
+            );
+            assert!(worker.completed_payload.is_none());
+            assert_eq!(queue.queued_len(), 1);
+            let fresh = worker.build(2, 0, 1 << 20, 100).unwrap().unwrap();
+            assert_eq!(fresh.payload.as_slice(), original.payload.as_slice());
+            assert!(!std::ptr::eq(
+                fresh.payload.as_slice(),
+                original.payload.as_slice()
+            ));
+            assert!(matches!(
+                worker.admit_built_payload(original.payload, 2, 0),
+                Err(PublicationError::Retryable(_))
+            ));
+            let repeated = worker.build(2, 0, 1 << 20, 100).unwrap().unwrap();
+            assert_eq!(repeated.admission, fresh.admission);
+        });
     }
 
     #[test]
@@ -821,14 +860,16 @@ mod tests {
         let selection = queue
             .begin_pending_payload_selection(state, generation)
             .unwrap();
-        let selected = payload::select(
+        let selected = payload::select_with_input_limit(
             &current_view,
             queue,
             (1 << 20) - PAYLOAD_OVERHEAD,
+            usize::MAX,
             &merges,
             worker.context.time_source.now(),
         )
-        .unwrap();
+        .unwrap()
+        .transactions;
         assert_eq!(selected.len(), 1);
         let hash = selected[0].hash_as_entrypoint();
         let lease = queue
@@ -836,7 +877,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let scheduled = worker.scheduled(height).unwrap();
-        let block = payload::assemble_with_merges(
+        let block = payload::assemble_with_parent_service(
             state,
             Assembly {
                 parent: &parent,
@@ -846,6 +887,8 @@ mod tests {
             },
             &selected,
             &merges,
+            None,
+            true,
         )
         .unwrap();
 
@@ -856,7 +899,7 @@ mod tests {
                 GlobalPayloadSource {
                     block,
 
-                    pending_inputs: Some(lease),
+                    pending_inputs: Some(ProposalInputs::retain(queue, lease, &budget).unwrap()),
                 },
                 budget.clone(),
                 1 << 20,
@@ -1733,9 +1776,12 @@ mod tests {
                 other_budget.payload.as_slice().as_ptr(),
                 other_limit.payload.as_slice().as_ptr()
             );
-            worker.serve(Request::AttachQueue(Arc::clone(
-                worker.queue.as_ref().unwrap(),
-            )));
+            let (reply, result) = std::sync::mpsc::sync_channel(1);
+            worker.serve(Request::AttachQueue(
+                Arc::clone(worker.queue.as_ref().unwrap()),
+                reply,
+            ));
+            assert_eq!(result.recv().unwrap(), Ok(()));
             assert!(
                 worker.completed_payload.is_none(),
                 "even same-object explicit queue attachment retires original custody"
@@ -1769,16 +1815,18 @@ mod tests {
             let selection = queue
                 .begin_pending_payload_selection(worker.state, generation)
                 .unwrap();
-            let selected = payload::select(
+            let selected = payload::select_with_input_limit(
                 &worker.state.view(),
                 &queue,
                 (1 << 20) - PAYLOAD_OVERHEAD,
+                usize::MAX,
                 &payload::MergeProposal::default(),
                 worker.context.time_source.now(),
             )
-            .unwrap();
+            .unwrap()
+            .transactions;
             assert_eq!(selected.len(), 1);
-            let original = selected[0].clone();
+            let original = selected[0].as_accepted().clone();
             let hash = original.hash_as_entrypoint();
             let lease = queue
                 .capture_pending_payload_lease(
@@ -1791,7 +1839,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let scheduled = worker.scheduled(2).unwrap();
-            let block = payload::assemble(
+            let block = payload::assemble_with_parent_service(
                 worker.state,
                 Assembly {
                     parent: &parent,
@@ -1800,6 +1848,9 @@ mod tests {
                     proposed_time: worker.context.time_source.now(),
                 },
                 &selected,
+                &payload::MergeProposal::default(),
+                None,
+                true,
             )
             .unwrap();
 
@@ -1809,7 +1860,14 @@ mod tests {
                     GlobalPayloadSource {
                         block,
 
-                        pending_inputs: Some(lease),
+                        pending_inputs: Some(
+                            ProposalInputs::retain(
+                                &queue,
+                                lease,
+                                &worker.state.ivm_execution_budget(),
+                            )
+                            .unwrap(),
+                        ),
                     },
                     worker.state.ivm_execution_budget(),
                     1 << 20,
@@ -1938,14 +1996,16 @@ mod tests {
                 let selection = queue
                     .begin_pending_payload_selection(state, generation)
                     .unwrap();
-                let selected = payload::select(
+                let selected = payload::select_with_input_limit(
                     &state.view(),
                     &queue,
                     (1 << 20) - PAYLOAD_OVERHEAD,
+                    usize::MAX,
                     &payload::MergeProposal::default(),
                     worker.context.time_source.now(),
                 )
-                .unwrap();
+                .unwrap()
+                .transactions;
                 assert_eq!(selected.len(), 1);
                 let hash = selected[0].hash_as_entrypoint();
                 let lease = queue
@@ -1959,7 +2019,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 let scheduled = worker.scheduled(2).unwrap();
-                let block = payload::assemble(
+                let block = payload::assemble_with_parent_service(
                     state,
                     Assembly {
                         parent: &parent,
@@ -1968,6 +2028,9 @@ mod tests {
                         proposed_time: worker.context.time_source.now(),
                     },
                     &selected,
+                    &payload::MergeProposal::default(),
+                    None,
+                    true,
                 )
                 .unwrap();
 
@@ -1977,7 +2040,9 @@ mod tests {
                         GlobalPayloadSource {
                             block,
 
-                            pending_inputs: Some(lease),
+                            pending_inputs: Some(
+                                ProposalInputs::retain(&queue, lease, &budget).unwrap(),
+                            ),
                         },
                         budget.clone(),
                         1 << 20,
@@ -2371,6 +2436,61 @@ mod tests {
     }
 
     #[test]
+    fn fresh_replacement_bounds_certified_backlog_and_reuses_its_original_prefix() {
+        lanes::merge::with_original_lane_merge_fixture(
+            |chain, lane_blocks, certify, [first, second]| {
+                super::super::publication_tests::with_worker_chain(
+                    chain,
+                    ConsensusMode::Permissioned,
+                    lane_blocks,
+                    |chain, worker, _blocks, _events| {
+                        let parent = chain.height();
+                        let height = parent + 1;
+                        let (_, time) = iroha_primitives::time::TimeSource::new_mock(
+                            Duration::from_millis(2_001),
+                        );
+                        worker.queue = Some(Arc::new(Queue::test(
+                            iroha_config::parameters::actual::Queue::default(),
+                            &time,
+                        )));
+                        let head = certify(1, parent, vec![first]);
+                        let tip = certify(2, parent, vec![second]);
+                        advance_custody_fixture_clock(chain, worker, time.now());
+                        let original = worker.build(height, 0, 1 << 20, 100).unwrap().unwrap();
+                        let decoded = payload::decode(original.payload.as_slice()).unwrap();
+                        let full = &decoded.lane_merge().unwrap().merges[0];
+                        assert_eq!((full.from, full.to, full.tip_hash), (1, 2, tip.0));
+
+                        // The signed per-lane limit is eight. After three view changes,
+                        // authenticate only the rotating head on a fresh build. A locked
+                        // proposal keeps the complete section it already certified.
+                        let replacement = worker.build(height, 3, 1 << 20, 100).unwrap().unwrap();
+                        let block = payload::decode(replacement.payload.as_slice()).unwrap();
+                        let prefix = &block.lane_merge().unwrap().merges[0];
+                        assert_eq!(
+                            (prefix.from, prefix.to, prefix.tip_hash),
+                            (1, 1, head.0),
+                            "a fresh replacement must bound the certified backlog"
+                        );
+                        assert_eq!(prefix.incarnation, full.incarnation);
+                        let retry = worker.build(height, 3, 1 << 20, 100).unwrap().unwrap();
+                        assert!(std::ptr::eq(
+                            replacement.payload.as_slice().as_ptr(),
+                            retry.payload.as_slice().as_ptr()
+                        ));
+                        assert!(
+                            retry
+                                .payload
+                                .admitted_to(&worker.state.ivm_execution_budget())
+                        );
+                        assert_eq!(chain.height(), parent);
+                    },
+                );
+            },
+        );
+    }
+
+    #[test]
     fn completed_certified_lane_payload_keeps_original_output_across_same_scope_build_retry() {
         lanes::merge::with_original_lane_merge_fixture(
             |chain, lane_blocks, certify, [first, _second]| {
@@ -2428,6 +2548,57 @@ mod tests {
                         worker.retire_completed_payload(height);
                         assert!(worker.payload_build.is_none());
                         drop((retry, original));
+                    },
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn mixed_proposal_admission_rechecks_original_queue_input_after_encoding() {
+        lanes::merge::with_original_lane_merge_fixture(
+            |chain, lane_blocks, certify, [first, _]| {
+                super::super::publication_tests::with_worker_chain(
+                    chain,
+                    ConsensusMode::Permissioned,
+                    lane_blocks,
+                    |chain, worker, _blocks, _events| {
+                        let height = chain.height() + 1;
+                        let (queue, _clock, time) = attach_queue(chain, worker);
+                        let lane_hash = certify(1, chain.height(), vec![first]);
+                        advance_custody_fixture_clock(chain, worker, time.now());
+                        let budget = worker.state.ivm_execution_budget();
+                        budget.with_deferred_refund_notifications(|_| {
+                            let encoded = worker
+                                .build_with_original_refund_scope(height, 0, 1 << 20, 100)
+                                .unwrap()
+                                .unwrap();
+                            let source = worker.payload_build.as_ref().unwrap();
+                            assert!(source.proposal_admission.is_none());
+                            let hash = source
+                                .job
+                                .source()
+                                .block
+                                .network_entrypoints()
+                                .next()
+                                .unwrap()
+                                .hash();
+                            assert_eq!(queue.remove_committed_hashes([hash], None), 1);
+                            assert_eq!(queue_work(chain, 2_000, &queue, &time), hash);
+                            assert!(
+                                matches!(
+                                    worker.admit_built_payload(encoded, height, 0),
+                                    Err(PublicationError::Retryable(_))
+                                ),
+                                "mixed publication must recheck the original Queue admission"
+                            );
+                        });
+                        assert!(worker.payload_build.is_none());
+                        assert_eq!(queue.queued_len(), 1);
+                        let fresh = worker.build(height, 0, 1 << 20, 100).unwrap().unwrap();
+                        let block = payload::decode(fresh.payload.as_slice()).unwrap();
+                        assert_eq!(block.network_entrypoint_count(), 1);
+                        assert_eq!(block.lane_merge().unwrap().merges[0].tip_hash, lane_hash.0);
                     },
                 );
             },

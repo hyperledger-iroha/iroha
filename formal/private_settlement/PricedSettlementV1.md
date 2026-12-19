@@ -1,21 +1,16 @@
 # PricedSettlementV1 model
 
-TLC 2.19 checked the model on 9 and 12 December 2026 with TLA+ tools
-1.7.4 (SHA-256 `936a2620...050e88`), OpenJDK 21, module SHA-256
-`26c4a2d2...0900ab6` and the runner's options (`-workers 1 -fp 0 -seed
-20260829`). SANY accepted the module. Both runs reproduced all eleven
-expected outcomes and the four complete graph sizes. The table records
-the first run. TLC detected the two liveness violations after exploring
-3,778 and 4,604 distinct states on the second run. Counts at early
-termination can vary.
+SANY accepted the anchored-spend model on 15 December 2026. TLC 2.19
+completed all four positive configurations and detected all seven expected
+violations. The run used TLA+ tools 1.7.4 (SHA-256 `936a2620...050e88`),
+OpenJDK 21, module SHA-256
+`a2fc9d7c99b7e979686404acf6e1c9d42625571027cd4553cac20b7b0a64d21e`
+and `-workers 1 -fp 0 -seed 20260829`. State counts at early termination
+can vary.
 
 The priced model runs separately from the release matrix in
 `scripts/formal/run_atomic_private_settlement_tlc.sh`. Its results fall
 outside the scope of `MODEL_CHECK_EVIDENCE.md`.
-
-Both runs checked the earlier module with note-pool locks. The table
-below records those results. The current module uses anchored spends.
-TODO: rerun all eleven TLC configurations and replace the status.
 
 ## What is modelled
 
@@ -92,7 +87,7 @@ without any height step.
 ## Configurations and expected results
 
 All configurations use `InitialHeight = 0`, `ExpiryHeight = 2`,
-`MaxLpUpdates = 1`. Outcomes and state counts are TLC's (2026-12-09).
+`MaxLpUpdates = 1`. Outcomes and state counts are TLC's (2026-12-15).
 
 | Config | Spec | Variation | TLC outcome | Exit | Distinct states |
 | --- | --- | --- | --- | ---: | ---: |
@@ -101,9 +96,9 @@ All configurations use `InitialHeight = 0`, `ExpiryHeight = 2`,
 | `PricedSettlementV1_no_relayer.cfg` | `FairSpec` | `RelayerPresent = FALSE` | no error (safety and action properties only) | 0 | 4,608 |
 | `PricedSettlementV1_expiry.cfg` | `FairSpec` | `MaxCommitteeOutages = 1` | no error | 0 | 13,824 |
 | `PricedSettlementV1_sponsor_only_completion_bug.cfg` | `Spec` | (a) `SponsorOnlyCompletion` | `Invariant NoSponsorVetoState is violated`, 5 steps | 12 | stopped at 828 |
-| `PricedSettlementV1_sponsor_only_completion_liveness_bug.cfg` | `FairSpec` | (a) `SponsorOnlyCompletion` | `Temporal properties were violated`, ends stuttering while registered | 13 | 4,608 |
+| `PricedSettlementV1_sponsor_only_completion_liveness_bug.cfg` | `FairSpec` | (a) `SponsorOnlyCompletion` | `Temporal properties were violated`, ends stuttering while registered | 13 | stopped at 1,662 |
 | `PricedSettlementV1_pre_expiry_abort_bug.cfg` | `Spec` | (b) `AllowPreExpiryAbort` | `Action property NoPreExpiryAbort is violated`, 4 steps | 13 | stopped at 379 |
-| `PricedSettlementV1_pre_expiry_abort_liveness_bug.cfg` | `FairSpec` | (b) `AllowPreExpiryAbort` | `Temporal properties were violated`, ends stuttering after `SponsorAbort` | 13 | stopped at 4,595 |
+| `PricedSettlementV1_pre_expiry_abort_liveness_bug.cfg` | `FairSpec` | (b) `AllowPreExpiryAbort` | `Temporal properties were violated`, ends stuttering after `SponsorAbort` | 13 | stopped at 1,267 |
 | `PricedSettlementV1_skip_pool_lock_bug.cfg` | `Spec` | (c) `SkipPoolLock` | `Invariant SingleSuccessor is violated`, 8 steps | 12 | stopped at 3,144 |
 | `PricedSettlementV1_partial_apply_bug.cfg` | `Spec` | (d) `PartialApply` | `Invariant AtomicApplication is violated`, 7 steps | 12 | stopped at 2,162 |
 | `PricedSettlementV1_mismatched_swap_statement_bug.cfg` | `Spec` | (e) `AllowMismatchedSwapStatement` | `Invariant SameSwapStatement is violated`, 3 steps | 12 | stopped at 145 |

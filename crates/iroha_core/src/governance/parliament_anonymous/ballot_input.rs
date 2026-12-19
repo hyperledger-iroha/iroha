@@ -47,8 +47,8 @@
 //!
 //! TODO(design §3.6 "Capacity rule", `iroha_data_model::parameter::parliament_ballot`): the
 //! reserved ballot slots and wire bytes are not yet subtracted from the block's ordinary
-//! input-count and wire limits, and an update of `gov.parliament_ballot` is not validated
-//! against outstanding capacity commitments. Both belong to inclusion qualification.
+//! input-count and wire limits. Publication and restore check outstanding capacity
+//! commitments in [`super::ballot_capacity`].
 
 use std::cell::OnceCell;
 

@@ -410,15 +410,16 @@ pub(super) fn refresh(
         .map(|provider| provider.selection.terminal);
     let (currents, observed_at, observed_utc) =
         observe_native_set(prepared, &live, floors, budget)?;
-    budget.progress.enter(Phase::GatewayValidation);
+    budget.progress.enter(Phase::FinalValidation);
     validate_gateways(prepared, &mut live, budget)?;
     let read_plans = OwnedGateway::release_for_plan_read(live);
-    budget.progress.enter(Phase::Selection);
+    budget.progress.enter(Phase::AggregateObservation);
     // The old aggregate remains current without interruption even after all fresh rows return.
     if !original.current().unwrap_or(false) {
         return Err(Failure::ObservationExpired);
     }
     budget.call(|_| {
+        budget.progress.enter(Phase::ProviderObservation);
         let replace = |index: usize| {
             let old = &original.providers[index].selection;
             let mut next = ProviderObservation::new(
@@ -445,6 +446,7 @@ pub(super) fn refresh(
             Ok::<_, crate::managed::Error>(next)
         };
         let providers = [replace(0)?, replace(1)?, replace(2)?];
+        budget.progress.enter(Phase::AggregateObservation);
         let plans =
             read_plans(prepared)?.ok_or_else(|| invalid("original provider plans absent"))?;
         Observation::new(&plans, providers)

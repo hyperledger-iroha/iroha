@@ -8,6 +8,7 @@ import java.util.concurrent.CompletionException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.address.AccountAddress
@@ -25,6 +26,109 @@ import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
 
 /** Focused transaction-submission wire and capability-probe contract tests. */
 class HttpClientTransportSubmissionContractTest {
+    @Test
+    fun externalTransactionAcknowledgementRequiresTwoExactSingletonIdentities() {
+        val hash = "ab".repeat(32)
+        val uri = URI.create("https://torii.example/v1/pipeline/transactions")
+        val entrypoint = "X-Iroha-Entrypoint-Hash"
+        val signed = "X-Iroha-Signed-Transaction-Hash"
+        val exact = mapOf(entrypoint to listOf(hash), signed to listOf(hash))
+        fun matches(headers: Map<String, List<String>>) =
+            TransportResponse.builder().setStatusCode(202).setHeaders(headers).build()
+                .externalTransactionFailure(hash, uri) == null
+
+        assertTrue(matches(exact))
+        assertFalse(matches(emptyMap()))
+        assertFalse(matches(exact + ("x-iroha-reject-code" to listOf("queue_full"))))
+        for (name in exact.keys) {
+            assertFalse(matches(exact - name))
+            assertFalse(matches(exact + (name.lowercase() to listOf(hash))))
+            for (value in listOf("cd".repeat(32), hash.uppercase(), " $hash", "$hash, $hash")) {
+                assertFalse(matches(exact + (name to listOf(value))))
+            }
+        }
+    }
+
+    @Test
+    fun externalTransactionAcknowledgementRejectsRedirectsAndConflictingDestinations() {
+        val hash = "ab".repeat(32)
+        val uri = URI.create("https://torii.example:443/api/v1/pipeline/transactions")
+        fun matches(finalUri: URI, redirected: Boolean = false) =
+            TransportResponse.builder()
+                .setStatusCode(202)
+                .setHeaders(
+                    mapOf(
+                        "x-iroha-entrypoint-hash" to listOf(hash),
+                        "x-iroha-signed-transaction-hash" to listOf(hash),
+                    ),
+                )
+                .setNetworkProvenance(finalUri, redirected)
+                .build()
+                .externalTransactionFailure(hash, uri) == null
+
+        assertTrue(matches(uri))
+        assertTrue(matches(URI.create("https://torii.example${uri.path}")))
+        assertFalse(matches(uri, redirected = true))
+        assertFalse(matches(URI.create("https://other.example${uri.path}")))
+        assertFalse(matches(URI.create("https://torii.example:8443${uri.path}")))
+        assertFalse(matches(URI.create("http://torii.example${uri.path}")))
+        assertFalse(matches(uri.resolve("/v1/pipeline/transactions")))
+        assertFalse(matches(URI.create("$uri?other=1")))
+    }
+
+    @Test
+    fun externalTransactionRejectionRequiresTheOriginalSubmissionUri() {
+        val hash = "ab".repeat(32)
+        val uri = URI.create("https://torii.example/v1/pipeline/transactions")
+        fun failure(finalUri: URI, redirected: Boolean = false) = TransportResponse.builder()
+            .setStatusCode(400)
+            .addHeader("x-iroha-reject-code", "invalid_request")
+            .setBody("bad request".toByteArray())
+            .setNetworkProvenance(finalUri, redirected)
+            .build()
+            .externalTransactionFailure(hash, uri)
+
+        assertIs<TransactionSubmissionHttpException>(failure(uri))
+        for (error in listOf(failure(uri, redirected = true), failure(uri.resolve("/other")))) {
+            val ambiguous = assertIs<AmbiguousTransactionSubmissionException>(error)
+            assertEquals(hash, ambiguous.hashHex)
+            assertEquals(400, ambiguous.statusCode)
+            assertEquals("invalid_request", ambiguous.rejectCode)
+            assertEquals("bad request", ambiguous.responseBody)
+        }
+    }
+
+    @Test
+    fun externalTransactionFailureRetainsAmbiguousRepliesAndContradictoryAcceptances() {
+        val hash = "ab".repeat(32)
+        val uri = URI.create("https://torii.example/v1/pipeline/transactions")
+        val missing = TransportResponse.builder().build()
+        val unknown = assertIs<AmbiguousTransactionSubmissionException>(missing.externalTransactionFailure(hash, uri))
+        assertEquals(hash, unknown.hashHex)
+        assertEquals(0, unknown.statusCode)
+        for (status in listOf(-1, 100, 199, 202, 307, 408, 409, 425, 429, 503, 600)) {
+            val response = TransportResponse.builder()
+                .setStatusCode(status)
+                .addHeader("x-iroha-entrypoint-hash", hash)
+                .addHeader("x-iroha-signed-transaction-hash", hash)
+                .setBody("""{"message":"queued","details":{"reject_code":"queue_full"}}""".toByteArray())
+                .build()
+            val error = assertIs<AmbiguousTransactionSubmissionException>(
+                response.externalTransactionFailure(hash, uri),
+            )
+            assertEquals(hash, error.hashHex)
+            assertEquals(status, error.statusCode)
+            assertEquals("queue_full", error.rejectCode)
+            assertEquals("queued", error.responseBody)
+        }
+        for (status in listOf(200, 201, 204, 400, 404, 422, 499)) {
+            val response = TransportResponse.builder().setStatusCode(status).build()
+            val error = assertIs<TransactionSubmissionHttpException>(response.externalTransactionFailure(hash, uri))
+            assertEquals(hash, error.hashHex)
+            assertEquals(status, error.status)
+        }
+    }
+
     @Test
     fun submitTransactionJsonUsesJsonIngressWithConfiguredAccept() {
         val executor = CapturingExecutor()

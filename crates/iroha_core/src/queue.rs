@@ -53,7 +53,6 @@ use crate::{
     },
 };
 use core::time::Duration;
-use crossbeam_queue::ArrayQueue;
 use dashmap::{DashMap, mapref::entry::Entry};
 use eyre::Result;
 #[cfg(test)]
@@ -423,6 +422,14 @@ static GOV_APPROVERS_METADATA_KEY: LazyLock<Name> = LazyLock::new(|| {
 static CONTRACT_ADDRESS_METADATA_KEY: LazyLock<Name> =
     LazyLock::new(|| Name::from_str("contract_address").expect("static contract metadata key"));
 
+/// Position within a lane builder's finite pass over the admission FIFO.
+/// The first window freezes its upper bound so new arrivals cannot extend this pass.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingLaneCursor {
+    from: u64,
+    through: Option<u64>,
+}
+
 /// Queue for admitted transactions.
 ///
 /// Producers publish under one mutation lock. Native lane and global payload builders sample
@@ -520,8 +527,6 @@ pub struct Queue {
     expired_cull_batch: NonZeroUsize,
     /// Last time (unix ms) we swept expired transactions.
     last_expired_cull_ms: AtomicU64,
-    /// Queue to gossip transactions
-    tx_gossip: ArrayQueue<EntrypointHash>,
     /// Broadcast queue load so producers can observe backpressure.
     backpressure_tx: watch::Sender<BackpressureState>,
     /// Age budget in milliseconds used to mark queue pressure as latency-saturated.
@@ -1149,7 +1154,7 @@ impl FeeAdmissionReservationStore {
 
 struct QueueAdmissionNotification {
     hash: EntrypointHash,
-    _entrypoint_hash: HashOf<TransactionEntrypoint>,
+    incarnation: u64,
     lane_id: LaneId,
     dataspace_id: DataSpaceId,
     _enqueue_timestamp_ms: u64,
@@ -1869,6 +1874,14 @@ impl Queue {
         }
         removed
     }
+    /// Run a certified fixture's real admission and expiry checks against its original clock.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    pub(crate) fn for_certified_fixture(time_source: TimeSource) -> Self {
+        let mut queue = Self::from_config(Config::default(), tokio::sync::broadcast::channel(1).0);
+        queue.time_source = time_source;
+        queue
+    }
+
     /// Inspect the bounded native pending-input window in component integration tests.
     ///
     /// This samples exactly as the production builders do, then copies the sampled inputs so
@@ -1950,7 +1963,6 @@ impl Queue {
                 for hash in hashes {
                     self.remove_pending_hash_locked(hash, None);
                 }
-                while self.tx_gossip.pop().is_some() {}
             },
             |()| self.publish_backpressure_state(None),
         )
@@ -3293,13 +3305,6 @@ impl Queue {
                 expired_cull_interval,
                 expired_cull_batch,
                 last_expired_cull_ms: AtomicU64::new(0),
-                // One gossip slot per possible resident: the ordinary capacity and the
-                // ballot partition's own limit, so neither partition takes the other's.
-                tx_gossip: ArrayQueue::new(
-                    capacity
-                        .get()
-                        .saturating_add(anonymous_ballots.pending_limit.get()),
-                ),
                 backpressure_tx,
                 pressure_age_budget_ms: AtomicU64::new(Self::default_pressure_age_budget_ms()),
                 sumeragi_wake: parking_lot::Mutex::new(None),
@@ -3811,17 +3816,51 @@ impl Queue {
     /// The handles are the queue's own accepted shells: builders copy only the inputs they
     /// actually include. Successive calls advance an advisory, node-local cursor through the
     /// admission FIFO; any removal restarts it at the front. It is never proposal validity.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn bounded_pending_inputs(
         self: &Arc<Self>,
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
     ) -> Option<Vec<QueuedTransaction>> {
-        // Lane and snapshot consumers always request the complete eligible window.
         self.pending_input_window(state_view, max_scan, 0)
             .map(|window| window.ready.into())
     }
 
-    /// Capture the complete bounded FIFO window and advance its retry cursor once.
+    /// A continuation may outlive the build request that observed a new admission.
+    /// Recheck its frozen bound only after completing the pass. A removal can also
+    /// advance this counter and conservatively request one more pass.
+    pub(crate) fn lane_scan_changed(&self, cursor: PendingLaneCursor) -> bool {
+        cursor.through.is_some_and(|through| {
+            through != self.pending_ownership_generation.load(Ordering::Acquire)
+        })
+    }
+
+    /// A lane exhausts its own bounded page, without advancing the global cursor
+    /// or waking unrelated lanes to service its continuation.
+    pub(crate) fn bounded_lane_inputs(
+        &self,
+        state_view: &StateView<'_>,
+        max_scan: NonZeroUsize,
+        cursor: PendingLaneCursor,
+    ) -> Option<(Vec<QueuedTransaction>, Option<PendingLaneCursor>)> {
+        let queue_guard = self.begin_selection()?;
+        let through = cursor
+            .through
+            .unwrap_or_else(|| self.pending_ownership_generation.load(Ordering::Acquire));
+        let (window, next, _) = self
+            .pending_order
+            .lock()
+            .window_from(cursor.from..=through, max_scan.get());
+        let continuation = next.map(|from| PendingLaneCursor {
+            from,
+            through: Some(through),
+        });
+        let count = window.len();
+        let pending = self.prepare_pending_inputs(queue_guard, state_view, window, count)?;
+        Some((pending.ready.into(), continuation))
+    }
+
+    /// Capture the complete bounded global FIFO window and advance its retry cursor once.
     /// A short suffix still wraps in admission order. When a transfer-only window
     /// has unused lookahead, share only enough whole chunks to fill the slots for
     /// now. Skipped inputs can require all of the original remaining candidates.
@@ -3831,14 +3870,7 @@ impl Queue {
         max_scan: NonZeroUsize,
         fill_slots: usize,
     ) -> Option<PendingInputWindow<'q, 'state>> {
-        let _ = self.cull_expired_entries_if_due();
-        if self.admission_faulted() {
-            return None;
-        }
-        let queue_guard = self.push_remove_lock.lock();
-        if self.admission_faulted() {
-            return None;
-        }
+        let queue_guard = self.begin_selection()?;
         let (window, more, transfers_only) = self
             .pending_order
             .lock()
@@ -3856,6 +3888,29 @@ impl Queue {
         } else {
             window.len()
         };
+        let pending = self.prepare_pending_inputs(queue_guard, state_view, window, initial)?;
+        if more {
+            self.wake_sumeragi();
+        }
+        Some(pending)
+    }
+
+    fn begin_selection(&self) -> Option<crate::publication_lock::PublicationGuard<'_>> {
+        let _ = self.cull_expired_entries_if_due();
+        if self.admission_faulted() {
+            return None;
+        }
+        let guard = self.push_remove_lock.lock();
+        (!self.admission_faulted()).then_some(guard)
+    }
+
+    fn prepare_pending_inputs<'q, 'state>(
+        &'q self,
+        queue_guard: crate::publication_lock::PublicationGuard<'q>,
+        state_view: &'q StateView<'state>,
+        window: Vec<(u64, EntrypointHash)>,
+        initial: usize,
+    ) -> Option<PendingInputWindow<'q, 'state>> {
         let mut pending = PendingInputWindow {
             queue: self,
             view: state_view,
@@ -3868,9 +3923,6 @@ impl Queue {
             candidates: 0,
         };
         self.collect_pending_inputs(queue_guard, &mut pending, initial)?;
-        if more {
-            self.wake_sumeragi();
-        }
         Some(pending)
     }
 
@@ -3976,10 +4028,10 @@ impl Queue {
     }
     /// Whether this poll has candidates to inspect, including deferred resends already released.
     pub(crate) fn has_gossip_candidates(&self) -> bool {
-        !self.tx_gossip.is_empty()
+        self.pending_order.lock().gossip_len() != 0
     }
 
-    /// Returns `n` transactions in a batch for gossiping
+    /// Sample up to `n` transactions from one message-sized window of scheduled admissions.
     pub fn gossip_batch(&self, n: u32, state_view: &StateView) -> Vec<GossipBatchEntry> {
         if self.admission_faulted() {
             return Vec::new();
@@ -4029,41 +4081,42 @@ impl Queue {
             &QueuedTransaction,
         ) -> Result<Option<RoutingPlan>, RoutingResolveError>,
     {
-        let mut batch = Vec::with_capacity(n as usize);
+        // The caller holds a lifecycle view. A saturated, temporarily unroutable
+        // prefix must yield that view after at most one message of routing work.
+        // Freeze identities, since a concurrent resend can outlive a later position.
+        const WINDOW: usize =
+            iroha_config::parameters::defaults::network::TRANSACTION_GOSSIP_MAX_SIZE.get() as usize;
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut slots = [0; WINDOW];
+        let window = self.pending_order.lock().gossip_window(&mut slots);
+        let mut batch = Vec::with_capacity(window.len().min(n as usize));
         let mut committed = Vec::new();
-        let mut remaining_scan = self.tx_gossip.len();
-        while remaining_scan > 0 && batch.len() < n as usize {
-            remaining_scan -= 1;
-            let Some(hash) = self.tx_gossip.pop() else {
-                break;
+        for &incarnation in window {
+            let Some(hash) = self.pending_order.lock().pop_gossip(incarnation) else {
+                continue;
             };
-            let Some(tracked) = self.txs.get(&hash).map(|entry| entry.value().clone()) else {
-                // NOTE: Transaction already in the blockchain
+            // Release the index before entering the transaction map or resolving a route.
+            let Some(tracked) = self
+                .txs
+                .get(&hash)
+                .filter(|entry| entry.incarnation() == incarnation)
+                .map(|entry| entry.value().clone())
+            else {
+                // Removed or re-admitted after the pop. Its successor owns a separate position.
                 continue;
             };
             match entry_state(hash, &tracked) {
                 GossipEntryState::Pending => {
                     let routing_plan = match resolve_immutable_routing(hash, &tracked) {
                         Ok(Some(routing_plan)) => routing_plan,
-                        Ok(None) => {
-                            if let Err(requeue_hash) = self.tx_gossip.push(hash) {
-                                warn!(
-                                    tx = %requeue_hash,
-                                    "failed to restore transitioning queued transaction to gossip backlog"
-                                );
-                            }
-                            continue;
-                        }
-                        Err(
+                        Ok(None)
+                        | Err(
                             RoutingResolveError::OrdinaryRouteUnavailable { .. }
                             | RoutingResolveError::Deferred(_),
                         ) => {
-                            if let Err(requeue_hash) = self.tx_gossip.push(hash) {
-                                warn!(
-                                    tx = %requeue_hash,
-                                    "failed to restore temporarily unroutable Ordinary input to gossip backlog"
-                                );
-                            }
+                            self.pending_order.lock().schedule_gossip(incarnation);
                             continue;
                         }
                         Err(err) => {
@@ -4073,12 +4126,7 @@ impl Queue {
                                 reason_label = err.as_label(),
                                 "queued transaction failed immutable routing validation before gossip"
                             );
-                            if let Err(requeue_hash) = self.tx_gossip.push(hash) {
-                                warn!(
-                                    tx = %requeue_hash,
-                                    "failed to restore immutable queued transaction to gossip backlog"
-                                );
-                            }
+                            self.pending_order.lock().schedule_gossip(incarnation);
                             self.mark_accepted_work_validation_fault(
                                 hash,
                                 "gossip_routing",
@@ -4505,16 +4553,10 @@ impl Queue {
     /// Return transactions back to the gossip backlog by their hashes.
     pub fn requeue_gossip_hashes(&self, hashes: impl IntoIterator<Item = EntrypointHash>) {
         for hash in hashes {
-            if !self.txs.contains_key(&hash) {
+            let Some(incarnation) = self.txs.get(&hash).map(|entry| entry.incarnation()) else {
                 continue;
-            }
-            if let Err(err_hash) = self.tx_gossip.push(hash) {
-                warn!(
-                    tx = %err_hash,
-                    "Gossiper is lagging behind, not able to requeue tx for gossiping"
-                );
-                break;
-            }
+            };
+            self.pending_order.lock().schedule_gossip(incarnation);
         }
     }
     fn check_startup_admission(&self) -> Result<(), Error> {
@@ -5337,6 +5379,7 @@ impl Queue {
                         frame: frame_digest,
                         partition,
                         plain_transfer,
+                        gossip: Default::default(),
                     },
                 ) {
                     self.fee_admission_reservations.lock().release(&hash);
@@ -5382,7 +5425,7 @@ impl Queue {
                 );
                 notifications.push(QueueAdmissionNotification {
                     hash,
-                    _entrypoint_hash: hash,
+                    incarnation,
                     lane_id: routing_decision.lane_id,
                     dataspace_id: routing_decision.dataspace_id,
                     _enqueue_timestamp_ms: enqueued_at_ms,
@@ -5401,14 +5444,9 @@ impl Queue {
             return;
         }
         for notification in notifications {
-            if let Err(err_hash) = self.tx_gossip.push(notification.hash) {
-                warn!(
-                    lane_id = %notification.lane_id,
-                    dataspace_id = %notification.dataspace_id,
-                    tx = %err_hash,
-                    "Gossiper is lagging behind, not able to queue tx for gossiping"
-                );
-            }
+            self.pending_order
+                .lock()
+                .schedule_gossip(notification.incarnation);
             if let Some(hash) = notification.signed_transaction_hash {
                 let _ = self.events_sender.send(
                     TransactionEvent {
@@ -11242,7 +11280,7 @@ pub mod tests {
             })
             .collect::<BTreeMap<_, _>>();
         let expiry_before = queue.pending_order.lock().entries();
-        let gossip_len_before = queue.tx_gossip.len();
+        let gossip_len_before = queue.pending_order.lock().gossip_len();
         #[cfg(feature = "telemetry")]
         let teu_before = queue
             .tx_teu
@@ -11316,7 +11354,7 @@ pub mod tests {
             enqueue_times_before
         );
         assert_eq!(queue.pending_order.lock().entries(), expiry_before);
-        assert_eq!(queue.tx_gossip.len(), gossip_len_before);
+        assert_eq!(queue.pending_order.lock().gossip_len(), gossip_len_before);
         assert!(
             matches!(
                 event_receiver.try_recv(),

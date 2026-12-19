@@ -50,7 +50,10 @@ fn push_with_lane_with_state_and_routing_plan_validates_precomputed_plan() {
     assert_eq!(routing.lane_id, LaneId::SINGLE);
     assert_eq!(routing.dataspace_id, DataSpaceId::UNIVERSAL);
     assert_eq!(
-        queue.tx_gossip.pop(),
+        queue
+            .gossip_batch(1, &state.view())
+            .first()
+            .map(|entry| entry.hash),
         Some(hash),
         "successful gossip admission should still enqueue the gossip side channel"
     );

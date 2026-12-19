@@ -394,6 +394,13 @@ fn original_paid_amx_worker_retry_reauthenticates_changed_native_parent() {
                     let parent = worker.applied;
                     let height = worker.state.view().height();
                     let original = worker.state.view().world().sumeragi_amx_participant().clone();
+                    // Fund the competing signed proposal before the original attempt
+                    // reserves the pool. Only that attempt can spend its refunds.
+                    let mut header = block.header().clone();
+                    header.parent_result = Hash32([201; 32]);
+                    let changed = chain.author_payload_under_test_context(
+                        header, block.payload().as_slice().to_vec(), block.source().config(),
+                    ).unwrap_or_else(|(_, error)| panic!("genuinely signed changed native parent result: {error:?}"));
                     let observer = crate::sumeragi::amx::NativeLegRetryObservation::occupy_after_first_completion();
                     assert!(worker.parent_applied(&block));
                     let Err(PublicationError::Deferred(refusal)) = worker.run_execution(&block, hash, false) else {
@@ -403,14 +410,10 @@ fn original_paid_amx_worker_retry_reauthenticates_changed_native_parent() {
                     assert_eq!(observer.snapshot().1, 1);
                     assert_eq!(refusal.allocation_refusal(), observer.original_candidate_refusal().as_ref());
                     observer.release_original_blocker();
-                    let mut header = block.header().clone();
-                    header.parent_result = Hash32([201; 32]);
-                    let changed = chain.author_payload_under_test_context(
-                        header, block.payload().as_slice().to_vec(), block.source().config(),
-                    ).unwrap_or_else(|(_, error)| panic!("genuinely signed changed native parent result: {error:?}"));
                     assert!(worker.parent_applied(&changed), "the height/hash gate alone cannot authorize a changed parent result");
                     assert_ne!(changed.header().parent_result, block.header().parent_result);
                     let changed_hash = changed.hash(&**worker.context.crypto.as_ref().unwrap());
+                    assert_ne!(changed_hash, hash);
                     assert!(matches!(worker.execute(&changed, changed_hash, false), Ok(Some(ExecOutcome::Invalid))),
                         "fresh native successor authentication must reject a changed committed parent result");
                     assert_eq!(observer.snapshot().0, 1, "changed parent never reuses or decodes a monetary leg");

@@ -204,12 +204,15 @@ def test_kaigi_call_shape_refuses_nulls_retired_fields_and_number_coercion(docum
         "gas_rate_per_minute": 0, "metadata": {}, "privacy_mode": "transparent", "room_policy": "public",
         "roster_root_hex": "ab" * 32, "commitment_count": 0, "nullifier_count": 0,
         "usage_commitment_count": 0, "status": "active", "created_at_ms": 2**64 - 1,
+        "expires_at_ms": 2**64 - 1,  # The native lifetime addition saturates.
         "total_duration_ms": 0, "total_billed_gas": 0, "segments_recorded": 0,
     }
     check = validator(document, "KaigiCallView")
     check.validate(call)
+    assert not check.is_valid({key: value for key, value in call.items() if key != "expires_at_ms"})
     for key, value in (("title", None), ("participant_count", None), ("max_participants", 0),
                        ("max_participants", 4097), ("created_at_ms", "42"), ("created_at_ms", True),
+                       ("expires_at_ms", None), ("expires_at_ms", -1), ("expires_at_ms", 2**64),
                        ("created_at_ms", 2**64), ("roster_root_hex", "AB" * 32), ("gas_asset_id", "xor")):
         candidate = copy.deepcopy(call)
         candidate[key] = value

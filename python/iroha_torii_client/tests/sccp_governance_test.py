@@ -518,7 +518,8 @@ def test_duplicate_destination_word_is_rejected_across_networks(second_network):
         ("destination_progress_cap_ms", -1),
         ("destination_progress_cap_ms", 2_592_000_001),
         ("outbound_ttl_ms", 86_399_999),
-        ("outbound_ttl_ms", 7_776_000_001),
+        ("outbound_ttl_ms", 2_502_000_001),
+        ("outbound_ttl_ms", 7_776_000_000),
         ("min_outbound_amount", "0"),
         ("min_outbound_amount", "1000000000000001"),
         ("inbound_self_claim_fee", "10000000001"),
@@ -541,6 +542,16 @@ def test_parameter_own_and_joint_bounds(field, invalid):
     read(value)
     value["payload"]["proposal"]["actions"][0]["payload"]["next"][field] = invalid
     with pytest.raises(TypeError):
+        read(value)
+
+
+def test_outbound_ttl_needs_a_heartbeat_and_the_pin_margin():
+    value = fixture("set_parameters")
+    params = value["payload"]["proposal"]["actions"][0]["payload"]["next"]
+    params["outbound_ttl_ms"] = 12 * 86_400_000
+    read(value)
+    params["outbound_ttl_ms"] += 1
+    with pytest.raises(TypeError, match="outbound_ttl_ms"):
         read(value)
 
 

@@ -12,7 +12,7 @@ use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 use mv::storage::StorageReadOnly as _;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path};
 
-fn store_config(path: &Path) -> config::Kura {
+pub(super) fn store_config(path: &Path) -> config::Kura {
     use iroha_config::{
         kura::{FsyncMode, InitMode},
         parameters::defaults,
@@ -373,6 +373,17 @@ fn replay_preserves_original_target_and_expired_deadline() {
         );
         assert_eq!(chain.commit_at(1_200, vec![transaction]), [true]);
         let newer = native(&chain, 3);
+        assert!(
+            replay.extend_provider_archive(&newer).is_err(),
+            "FASTPQ targets stay immutable"
+        );
+        let mut catch_up = seed.begin_provider_archive(&target, deadline).unwrap();
+        assert!(catch_up.extend_provider_archive(&target).is_err());
+        catch_up.extend_provider_archive(&newer).unwrap();
+        assert!(catch_up.extend_provider_archive(&target).is_err());
+        assert!(catch_up.advance(&newer, deadline, 1).unwrap().is_none());
+        assert_eq!(catch_up.provider_archive_view().height(), 2);
+        drop(catch_up);
         assert!(matches!(
             replay.advance(&newer, deadline, 64),
             Err(IsolatedReplayError::Identity(_))

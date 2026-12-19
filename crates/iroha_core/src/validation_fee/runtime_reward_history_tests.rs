@@ -128,6 +128,18 @@ fn certified_recovery_compacts_superseded_owners_preserves_delayed_claims_and_re
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
+    // Recovery and the final entitlement share a block. Funding is compacted,
+    // but the still-hot entitlement requires its allocation until the next one.
+    let allocation_key = validation_fee_reward_state_key(&fixture.binding, "Allocation/0").unwrap();
+    let allocation = {
+        let view = fixture.chain.state().view();
+        crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).unwrap();
+        view.world
+            .smart_contract_state
+            .get(&allocation_key)
+            .unwrap()
+            .clone()
+    };
     fixture.chain.commit_at(CONVERSION_TIME + 2_002, Vec::new());
     assert_eq!(
         retained_revisions(&fixture)
@@ -233,4 +245,37 @@ fn certified_recovery_compacts_superseded_owners_preserves_delayed_claims_and_re
         .is_none()
     );
     crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).unwrap();
+    drop(view);
+
+    // Only revision 3 remains hot. Neither of the two intermediate aliases
+    // may disappear, even when this beneficiary has no outstanding balance.
+    let header = BlockHeader::new(
+        std::num::NonZeroU64::new(fixture.chain.height() + 1).unwrap(),
+        fixture.chain.state().view().latest_block_hash(),
+        None,
+        CONVERSION_TIME + 5_002,
+        0,
+    );
+    let mut block = fixture.chain.state().block(header);
+    let mut stx = block.transaction();
+    // Once the entitlement is archived, reinstating the same bytes is invalid.
+    assert!(
+        stx.world
+            .smart_contract_state
+            .get(&allocation_key)
+            .is_none()
+    );
+    stx.world
+        .smart_contract_state
+        .insert(allocation_key.clone(), allocation);
+    assert!(crate::state::validate_public_lane_stake_reserves_for_restore(&stx.world).is_err());
+    stx.world.smart_contract_state.remove(allocation_key);
+    crate::state::validate_public_lane_stake_reserves_for_restore(&stx.world).unwrap();
+    for seed in [70, 71] {
+        let key = validation_fee_beneficiary_alias_key(&fixture.binding, &account(seed)).unwrap();
+        let original = stx.world.smart_contract_state.remove(key.clone()).unwrap();
+        assert!(crate::state::validate_public_lane_stake_reserves_for_restore(&stx.world).is_err());
+        stx.world.smart_contract_state.insert(key, original);
+        crate::state::validate_public_lane_stake_reserves_for_restore(&stx.world).unwrap();
+    }
 }

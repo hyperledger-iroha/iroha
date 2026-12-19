@@ -895,6 +895,10 @@ pub async fn handle_gov_parliament_attempt_plan(
 pub const MAX_ANONYMOUS_BALLOT_BOARD_READ_BYTES_V1: usize = 1024 * 1024;
 /// Largest anonymous-attempt projection: every election, assignment and body of the attempt.
 pub const MAX_ANONYMOUS_PARLIAMENT_ATTEMPT_READ_BYTES_V1: usize = 16 * 1024 * 1024;
+// The reviewed serving bound must cover every frame the anonymous reducer admits.
+const _: () = assert!(
+    MAX_ANONYMOUS_PARLIAMENT_ATTEMPT_READ_BYTES_V1 == MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_V1
+);
 
 /// GET `/v1/gov/anonymous-ballots/boards/{scope}` — the public board of one ballot scope.
 ///
@@ -969,6 +973,8 @@ pub fn handle_gov_anonymous_parliament_attempt_read(
             code: "anonymous_parliament_attempt_not_found",
             message: "no anonymous Parliament attempt has this identifier".to_owned(),
         })?;
+    // Count and emit under the same canonical layout the reducer reserves at admission.
+    let _canonical = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
     norito::core::to_bytes_bounded(attempt, MAX_ANONYMOUS_PARLIAMENT_ATTEMPT_READ_BYTES_V1).map_err(
         |_| {
             crate::Error::Query(iroha_data_model::ValidationFail::InternalError(

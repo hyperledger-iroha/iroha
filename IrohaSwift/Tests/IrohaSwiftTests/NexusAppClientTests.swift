@@ -67,6 +67,239 @@ final class NexusAppClientTests: XCTestCase {
         XCTAssertEqual(payloadReader.remaining(), 0)
     }
 
+    func testInvalidPollOptionsFailBeforeSigningOrSubmitting() async throws {
+        let connect = FakeConnect()
+        let torii = FakeToriiSubmitter()
+        let client = makePollingClient(connect: connect, torii: torii)
+        let session = try await client.startConnect()
+        let draft = try client.buildTransferDraft(input: sampleInput())
+        let signature = NexusWalletSignature(
+            signature: try Self.signingKey.signature(for: IrohaHash.hash(draft.signable.payloadBytes)),
+            algorithm: "ed25519"
+        )
+        for poll in [
+            PipelineStatusPollOptions(pollInterval: -.infinity),
+            PipelineStatusPollOptions(timeout: .nan),
+            PipelineStatusPollOptions(maxAttempts: 0),
+        ] {
+            let options = NexusFinalizeOptions(pipelineStatusPollOptions: poll)
+            let walletError = await expectNexusErrorAsync {
+                _ = try await client.transferWithWallet(session: session, input: draft.input, options: options)
+            }
+            XCTAssertEqual(walletError.code, "status_wait_failed")
+            XCTAssertEqual(walletError.submissionState, .notSubmitted)
+            XCTAssertNil(connect.lastSignable)
+            XCTAssertNil(torii.submittedHash)
+            let submitError = await expectNexusErrorAsync {
+                _ = try await client.finalizeAndSubmit(signable: draft.signable, signature: signature, options: options)
+            }
+            XCTAssertEqual(submitError.code, "status_wait_failed")
+            XCTAssertEqual(submitError.submissionState, .notSubmitted)
+            XCTAssertNil(torii.submittedHash)
+        }
+    }
+
+    private func makePollingClient(connect: FakeConnect = FakeConnect(),
+                                   torii: FakeToriiSubmitter = FakeToriiSubmitter()) -> NexusAppClient {
+        NexusAppClient(
+            config: NexusAppConfig(networkId: TestNetworkIds.canonical,
+                                   accountChainDiscriminant: Self.accountChainDiscriminant,
+                                   authority: Self.accountID,
+                                   signingPublicKey: Self.publicKey),
+            connectTransport: connect,
+            toriiSubmitter: torii
+        )
+    }
+
+    func testZeroTimeoutAndUnusedPollingOptionsRemainValid() async throws {
+        let client = makePollingClient()
+        let session = try await client.startConnect()
+        let waited = try await client.transferWithWallet(
+            session: session, input: sampleInput(),
+            options: NexusFinalizeOptions(pipelineStatusPollOptions: .init(pollInterval: 0, timeout: 0, maxAttempts: 1))
+        )
+        XCTAssertEqual(waited.finalStatus, "Applied")
+        let submitted = try await client.transferWithWallet(
+            session: session, input: sampleInput(),
+            options: NexusFinalizeOptions(waitForFinalStatus: false, pipelineStatusPollOptions: .init(maxAttempts: 0))
+        )
+        XCTAssertNil(submitted.finalStatus)
+    }
+
+    func testLateAppliedFromDelegatedWaiterFails() async throws {
+        let torii = FakeToriiSubmitter()
+        torii.beforeReturningStatus = { try? await Task.sleep(nanoseconds: 15_000_000) }
+        let client = makePollingClient(torii: torii)
+        let session = try await client.startConnect()
+        let error = await expectNexusErrorAsync {
+            _ = try await client.transferWithWallet(
+                session: session, input: sampleInput(),
+                options: NexusFinalizeOptions(pipelineStatusPollOptions: .init(timeout: 0.001))
+            )
+        }
+        XCTAssertNotNil(torii.submittedHash)
+        XCTAssertEqual(error.code, "status_wait_failed")
+        XCTAssertEqual(error.submissionState, .submitted(transactionHashHex: try XCTUnwrap(torii.submittedHash)))
+    }
+
+    func testDeadlineAndCancellationReleaseCallerBeforeStalledWaiterReturns() async throws {
+        for cancel in [false, true] {
+            let started = expectation(description: "Status wait started")
+            let finished = expectation(description: "Transfer returned to caller")
+            let stopped = expectation(description: "Status waiter stopped")
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            let torii = FakeToriiSubmitter()
+            torii.beforeReturningStatus = {
+                started.fulfill()
+                // Simulate a transport which ignores cancellation until a late read completes.
+                await Task {
+                    var iterator = gate.makeAsyncIterator()
+                    _ = await iterator.next()
+                }.value
+                XCTAssertTrue(Task.isCancelled)
+                stopped.fulfill()
+            }
+            let client = makePollingClient(torii: torii)
+            let session = try await client.startConnect()
+            let input = sampleInput()
+            let transfer = Task {
+                defer { finished.fulfill() }
+                return try await client.transferWithWallet(
+                    session: session, input: input,
+                    options: NexusFinalizeOptions(pipelineStatusPollOptions: .init(timeout: cancel ? 30 : 0.1))
+                )
+            }
+            await fulfillment(of: [started], timeout: 2)
+            if cancel { transfer.cancel() }
+            await fulfillment(of: [finished], timeout: 2)
+            release.finish()
+            await fulfillment(of: [stopped], timeout: 2)
+            let error = await expectNexusErrorAsync { _ = try await transfer.value }
+            XCTAssertEqual(torii.submitCount, 1)
+            XCTAssertEqual(torii.waitCount, 1)
+            XCTAssertEqual(error.code, cancel ? "status_wait_aborted" : "status_wait_failed")
+            XCTAssertEqual(error.submissionState, .submitted(transactionHashHex: try XCTUnwrap(torii.submittedHash)))
+        }
+    }
+
+    func testCancelledDelegatedWaiterCannotReturnApplied() async throws {
+        let torii = FakeToriiSubmitter()
+        torii.beforeReturningStatus = { withUnsafeCurrentTask { $0?.cancel() } }
+        let client = makePollingClient(torii: torii)
+        let session = try await client.startConnect()
+        let input = sampleInput()
+        let transfer = Task {
+            try await client.transferWithWallet(
+                session: session, input: input,
+                options: NexusFinalizeOptions(pipelineStatusPollOptions: .init(timeout: 0))
+            )
+        }
+        do {
+            _ = try await transfer.value
+            XCTFail("A cancelled wait must not publish a receipt")
+        } catch let error as NexusAppError {
+            XCTAssertEqual(error.code, "status_wait_aborted")
+            XCTAssertEqual(error.submissionState, .submitted(transactionHashHex: try XCTUnwrap(torii.submittedHash)))
+        }
+        XCTAssertNotNil(torii.submittedHash)
+    }
+
+    func testCancellationReachesQueuedSubmitterBeforeCancelReturns() async throws {
+        let queued = expectation(description: "Waiting to start the POST")
+        let stopped = expectation(description: "Cancelled before POST")
+        let cancellation = DispatchSemaphore(value: 0)
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let torii = FakeToriiSubmitter()
+        torii.beforeDispatch = {
+            await withTaskCancellationHandler {
+                queued.fulfill()
+                await Task {
+                    var iterator = gate.makeAsyncIterator()
+                    _ = await iterator.next()
+                }.value
+            } onCancel: {
+                cancellation.signal()
+            }
+            defer { stopped.fulfill() }
+            try Task.checkCancellation()
+            XCTFail("A cancelled worker must not start the POST")
+        }
+        let client = makePollingClient(torii: torii)
+        let session = try await client.startConnect()
+        let input = sampleInput()
+        let transfer = Task {
+            try await client.transferWithWallet(session: session, input: input)
+        }
+        await fulfillment(of: [queued], timeout: 2)
+        transfer.cancel()
+        XCTAssertEqual(cancellation.wait(timeout: .now()), .success)
+        release.finish()
+        await fulfillment(of: [stopped], timeout: 2)
+        let error = await expectNexusErrorAsync { _ = try await transfer.value }
+        XCTAssertEqual(error.code, "submit_failed")
+        XCTAssertNil(torii.submittedHash)
+        XCTAssertEqual(torii.waitCount, 0)
+    }
+
+    func testCancellationBeforeAcknowledgementRetainsHashWithoutWaitingForSubmitter() async throws {
+        for wait in [true, false] {
+            let started = expectation(description: "Signed transaction dispatched")
+            let returned = expectation(description: "Cancelled caller released")
+            let stopped = expectation(description: "Late submitter finished")
+            let (gate, release) = AsyncStream<Void>.makeStream()
+            let torii = FakeToriiSubmitter()
+            torii.minimalAcknowledgement = !wait
+            torii.beforeAcknowledgement = {
+                started.fulfill()
+                // The transport continues the POST despite cancellation.
+                await Task {
+                    var iterator = gate.makeAsyncIterator()
+                    _ = await iterator.next()
+                }.value
+                XCTAssertTrue(Task.isCancelled)
+                stopped.fulfill()
+            }
+            let client = makePollingClient(torii: torii)
+            let session = try await client.startConnect()
+            let input = sampleInput()
+            let transfer = Task {
+                defer { returned.fulfill() }
+                return try await client.transferWithWallet(
+                    session: session, input: input,
+                    options: NexusFinalizeOptions(waitForFinalStatus: wait)
+                )
+            }
+            await fulfillment(of: [started], timeout: 2)
+            transfer.cancel()
+            await fulfillment(of: [returned], timeout: 2)
+            release.finish()
+            await fulfillment(of: [stopped], timeout: 2)
+            let error = await expectNexusErrorAsync { _ = try await transfer.value }
+            XCTAssertEqual(error.code, "submit_failed")
+            XCTAssertEqual(error.submissionState, .unknown(transactionHashHex: try XCTUnwrap(torii.submittedHash)))
+            XCTAssertEqual(torii.submitCount, 1)
+            XCTAssertEqual(torii.waitCount, 0)
+        }
+    }
+
+    func testPrecancelledTransferSkipsSigningAndSubmission() async throws {
+        let connect = FakeConnect()
+        let torii = FakeToriiSubmitter()
+        let client = makePollingClient(connect: connect, torii: torii)
+        let session = try await client.startConnect()
+        let input = sampleInput()
+        let transfer = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await client.transferWithWallet(session: session, input: input)
+        }
+        do {
+            _ = try await transfer.value
+            XCTFail("A cancelled transfer must not request a signature or submit")
+        } catch is CancellationError {}
+        XCTAssertNil(connect.lastSignable)
+        XCTAssertNil(torii.submittedHash)
+    }
+
     func testBuildTransferDraftFailsClosedWithoutSigningPublicKey() throws {
         let client = NexusAppClient(
             config: NexusAppConfig(networkId: TestNetworkIds.canonical,
@@ -94,8 +327,69 @@ final class NexusAppClientTests: XCTestCase {
 
         let draft = try client.buildTransferDraft(input: fixture.input)
 
+        XCTAssertEqual(draft.input.creationTimeMs, fixture.input.creationTimeMs)
         XCTAssertEqual(draft.signable.payloadHashHex, fixture.payloadHashHex)
         XCTAssertEqual(draft.signable.payloadBytes, fixture.payloadBytes)
+    }
+
+    func testNexusTransferResolvesCreationTimeOnceForDraftAndPayload() throws {
+        let client = NexusAppClient(
+            config: NexusAppConfig(networkId: TestNetworkIds.canonical,
+                                   accountChainDiscriminant: Self.accountChainDiscriminant,
+                                   authority: Self.accountID, signingPublicKey: Self.publicKey)
+        )
+        let sample = sampleInput()
+        let draft = try client.buildTransferDraft(input: NexusTransferInput(
+            sourceAssetID: sample.sourceAssetID,
+            quantity: sample.quantity,
+            destinationAccountID: sample.destinationAccountID,
+            feePayment: sample.feePayment
+        ))
+        let creationTimeMs = try XCTUnwrap(draft.input.creationTimeMs)
+        XCTAssertGreaterThan(creationTimeMs, 0)
+        var reader = CanonicalNoritoReader(data: draft.signable.payloadBytes)
+        _ = try reader.readCompactField() // network
+        _ = try reader.readCompactField() // authority
+        XCTAssertEqual(try reader.readCompactField(), CompactNorito.encodeUInt64(creationTimeMs))
+
+        let rebuilt = try client.buildTransferDraft(input: draft.input)
+        XCTAssertEqual(rebuilt.input.creationTimeMs, creationTimeMs)
+        XCTAssertEqual(rebuilt.signable.payloadBytes, draft.signable.payloadBytes)
+        XCTAssertEqual(rebuilt.signable.payloadHashHex, draft.signable.payloadHashHex)
+    }
+
+    func testNexusTransferDefaultsLifetimeAndRejectsZeroLifetimeOrNonce() throws {
+        let config = NexusAppConfig(networkId: TestNetworkIds.canonical,
+                                    accountChainDiscriminant: Self.accountChainDiscriminant,
+                                    authority: Self.accountID, signingPublicKey: Self.publicKey)
+        let client = NexusAppClient(config: config)
+        let codec = SwiftNexusTransactionCodec()
+        let sample = sampleInput()
+        func input(ttlMs: UInt64? = nil, nonce: UInt32? = nil) -> NexusTransferInput {
+            NexusTransferInput(sourceAssetID: sample.sourceAssetID,
+                               quantity: sample.quantity,
+                               destinationAccountID: sample.destinationAccountID,
+                               feePayment: sample.feePayment,
+                               creationTimeMs: sample.creationTimeMs,
+                               ttlMs: ttlMs, nonce: nonce)
+        }
+        func encode(_ value: NexusTransferInput) throws -> Data {
+            try codec.buildTransferPayload(input: value, config: config, authority: Self.accountID)
+        }
+        let draft = try client.buildTransferDraft(input: input())
+        XCTAssertEqual(draft.input.ttlMs, 100_000)
+        XCTAssertEqual(draft.signable.payloadBytes, try encode(input(ttlMs: 100_000)))
+        XCTAssertEqual(draft.signable.payloadBytes, try encode(input()))
+        var reader = CanonicalNoritoReader(data: draft.signable.payloadBytes)
+        for _ in 0..<4 { _ = try reader.readCompactField() }
+        XCTAssertEqual(try reader.readCompactField(),
+                       try CompactNorito.encodeOption(UInt64(100_000), encode: CompactNorito.encodeUInt64))
+        XCTAssertEqual(try reader.readCompactField(), Data([0]))
+        XCTAssertNotEqual(try encode(input(ttlMs: 1)), draft.signable.payloadBytes)
+        for invalid in [input(ttlMs: 0), input(nonce: 0)] {
+            XCTAssertThrowsError(try client.buildTransferDraft(input: invalid))
+            XCTAssertThrowsError(try encode(invalid))
+        }
     }
 
     func testNexusFacadeRejectsWrongChainTransferAndApprovalAccounts() async throws {
@@ -660,6 +954,64 @@ final class NexusAppClientTests: XCTestCase {
         XCTAssertEqual(error.code, "invalid_signature")
     }
 
+    func testOrdinarySubmissionRequiresBothReceiptHashesEvenWithoutPolling() async throws {
+        for wait in [true, false] {
+            for signedHash in [nil, String(repeating: "f", count: 64)] {
+                let torii = FakeToriiSubmitter()
+                torii.receiptSignedHash = { _ in signedHash }
+                let client = makePollingClient(torii: torii)
+                let session = try await client.startConnect()
+                let error = await expectNexusErrorAsync {
+                    _ = try await client.transferWithWallet(
+                        session: session, input: self.sampleInput(),
+                        options: NexusFinalizeOptions(waitForFinalStatus: wait)
+                    )
+                }
+                XCTAssertEqual(error.code, "transaction_hash_mismatch")
+                XCTAssertEqual(error.submissionState, .unknown(transactionHashHex: try XCTUnwrap(torii.submittedHash)))
+                XCTAssertEqual(torii.submitCount, 1)
+                XCTAssertEqual(torii.waitCount, 0)
+            }
+        }
+    }
+
+    func testSubmissionAndWaitFailuresKeepTheLocalHashWithoutReplay() async throws {
+        let cases: [(FakeToriiSubmitter, String, Bool)] = [
+            (FakeToriiSubmitter(submitError: FakeToriiError.down), "submit_failed", false),
+            (FakeToriiSubmitter(submitError: CancellationError()), "submit_failed", false),
+            (FakeToriiSubmitter(responseHash: String(repeating: "f", count: 64)), "transaction_hash_mismatch", false),
+            (FakeToriiSubmitter(statusError: FakeToriiError.timeout), "status_wait_failed", true),
+            (FakeToriiSubmitter(statusError: CancellationError()), "status_wait_aborted", true),
+            (FakeToriiSubmitter(status: "Committed"), "status_wait_non_applied", true),
+        ]
+        for (torii, code, acknowledged) in cases {
+            let client = makePollingClient(torii: torii)
+            let session = try await client.startConnect()
+            let error = await expectNexusErrorAsync {
+                _ = try await client.transferWithWallet(session: session, input: self.sampleInput())
+            }
+            let hash = try XCTUnwrap(torii.submittedHash)
+            XCTAssertEqual(error.code, code)
+            XCTAssertEqual(torii.submitCount, 1)
+            XCTAssertEqual(torii.waitCount, acknowledged ? 1 : 0)
+            XCTAssertEqual(error.submissionState, acknowledged ? .submitted(transactionHashHex: hash)
+                                                               : .unknown(transactionHashHex: hash))
+        }
+    }
+
+    func testSuccessfulMinimalAcknowledgementStillPollsTheLocalHash() async throws {
+        let torii = FakeToriiSubmitter()
+        torii.minimalAcknowledgement = true
+        let client = makePollingClient(torii: torii)
+        let session = try await client.startConnect()
+        let receipt = try await client.transferWithWallet(session: session, input: sampleInput())
+        XCTAssertNil(receipt.submission)
+        XCTAssertEqual(receipt.transactionHashHex, torii.submittedHash)
+        XCTAssertEqual(receipt.finalStatus, "Applied")
+        XCTAssertEqual(torii.submitCount, 1)
+        XCTAssertEqual(torii.waitCount, 1)
+    }
+
     func testFinalizeAndSubmitRejectsHashMismatchAndMapsSubmitStatusFailures() async throws {
         let draftClient = NexusAppClient(
             config: NexusAppConfig(networkId: TestNetworkIds.canonical,
@@ -1078,8 +1430,16 @@ final class NexusAppClientTests: XCTestCase {
         case timeout
     }
 
-    private final class FakeToriiSubmitter: NexusToriiSubmitting {
+    // Tests configure each fake before transfer and read its counters after the wait has started.
+    private final class FakeToriiSubmitter: NexusToriiSubmitting, @unchecked Sendable {
         private(set) var submittedHash: String?
+        private(set) var submitCount = 0
+        private(set) var waitCount = 0
+        var receiptSignedHash: (String) -> String? = { $0 }
+        var minimalAcknowledgement = false
+        var beforeDispatch: (() async throws -> Void)?
+        var beforeAcknowledgement: (() async -> Void)?
+        var beforeReturningStatus: (() async -> Void)?
         private let responseHash: String?
         private let submitError: Error?
         private let statusError: Error?
@@ -1096,16 +1456,21 @@ final class NexusAppClientTests: XCTestCase {
         }
 
         func submitNexusTransaction(_ envelope: SignedTransactionEnvelope) async throws -> ToriiSubmitTransactionResponse? {
+            try await beforeDispatch?()
+            submitCount += 1
+            submittedHash = envelope.hashHex
+            await beforeAcknowledgement?()
             if let submitError {
                 throw submitError
             }
-            submittedHash = envelope.hashHex
+            if minimalAcknowledgement { return nil }
             return ToriiSubmitTransactionResponse(
                 payload: ToriiSubmitTransactionResponse.Payload(
                     entrypointHash: responseHash ?? envelope.hashHex,
                     submittedAtMs: 1_700_000_000_500,
                     submittedAtHeight: 7,
-                    signer: NexusAppClientTests.accountID
+                    signer: NexusAppClientTests.accountID,
+                    signedTransactionHash: receiptSignedHash(envelope.hashHex)
                 ),
                 signature: "receipt-signature"
             )
@@ -1113,10 +1478,12 @@ final class NexusAppClientTests: XCTestCase {
 
         func waitForNexusTransactionStatus(hashHex: String,
                                            options: PipelineStatusPollOptions) async throws -> String {
+            waitCount += 1
             if let statusError {
                 throw statusError
             }
             XCTAssertEqual(hashHex, submittedHash)
+            await beforeReturningStatus?()
             return status
         }
     }

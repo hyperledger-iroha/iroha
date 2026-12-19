@@ -110,6 +110,40 @@
         "discriminant": 7,
         "tag": "MinInitialAmountUnsatisfied",
         "type": "AccountAdmissionMinInitialAmountUnsatisfied"
+      },
+      {
+        "discriminant": 8,
+        "tag": "MultisigRegistrationRequired"
+      },
+      {
+        "discriminant": 9,
+        "tag": "AccountControllerConflict"
+      },
+      {
+        "discriminant": 10,
+        "tag": "AccountControllerMismatch"
+      },
+      {
+        "discriminant": 11,
+        "tag": "AccountControllerRequired"
+      },
+      {
+        "discriminant": 12,
+        "tag": "InvalidAccountController",
+        "type": "String"
+      },
+      {
+        "discriminant": 13,
+        "tag": "ProtocolAccountRegistration"
+      },
+      {
+        "discriminant": 14,
+        "tag": "ProtocolAccountNotCreated"
+      },
+      {
+        "discriminant": 15,
+        "tag": "UnassignedCurve",
+        "type": "u8"
       }
     ]
   },
@@ -263,10 +297,6 @@
         "type": "AccountId"
       },
       {
-        "name": "previous_controller",
-        "type": "AccountController"
-      },
-      {
         "name": "new_controller",
         "type": "AccountController"
       }
@@ -415,12 +445,7 @@
     }
   },
   "AccountId": {
-    "Struct": [
-      {
-        "name": "controller",
-        "type": "AccountController"
-      }
-    ]
+    "Vec": "u8"
   },
   "AccountPermissionChanged": {
     "Struct": [
@@ -11128,6 +11153,14 @@
       }
     ]
   },
+  "FindAccountController": {
+    "Struct": [
+      {
+        "name": "id",
+        "type": "AccountId"
+      }
+    ]
+  },
   "FindAccountRecoveryPolicyByAlias": {
     "Struct": [
       {
@@ -11652,6 +11685,11 @@
         "discriminant": 60,
         "tag": "Bond",
         "type": "AssetDefinitionId"
+      },
+      {
+        "discriminant": 61,
+        "tag": "AccountController",
+        "type": "AccountId"
       }
     ]
   },
@@ -17673,12 +17711,8 @@
   "MultisigSpec": {
     "Struct": [
       {
-        "name": "signatories",
-        "type": "SortedMap<AccountId, u8>"
-      },
-      {
-        "name": "quorum",
-        "type": "NonZero<u16>"
+        "name": "policy",
+        "type": "MultisigPolicy"
       },
       {
         "name": "transaction_ttl_ms",
@@ -22975,6 +23009,46 @@
       {
         "discriminant": 9,
         "tag": "ConfirmationJury"
+      }
+    ]
+  },
+  "ParliamentCandidateActivationCertificateV1": {
+    "Struct": [
+      {
+        "name": "plan",
+        "type": "ParliamentCandidateActivationPlanV1"
+      },
+      {
+        "name": "signatures",
+        "type": "Array<Signature, 4>"
+      }
+    ]
+  },
+  "ParliamentCandidateActivationPlanV1": {
+    "Struct": [
+      {
+        "name": "chain_id",
+        "type": "ChainId"
+      },
+      {
+        "name": "network_id",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "change_set",
+        "type": "ChangeSetV1"
+      },
+      {
+        "name": "notice",
+        "type": "RuntimeNoticeV1"
+      },
+      {
+        "name": "committee",
+        "type": "Array<PublicKey, 4>"
+      },
+      {
+        "name": "expires_at_unix_ms",
+        "type": "u64"
       }
     ]
   },
@@ -31455,6 +31529,14 @@
       }
     ]
   },
+  "ScheduleParliamentCandidateActivationV1": {
+    "Struct": [
+      {
+        "name": "certificate",
+        "type": "ParliamentCandidateActivationCertificateV1"
+      }
+    ]
+  },
   "ScheduleTairaKeyedStateV1": {
     "Struct": [
       {
@@ -32025,6 +32107,10 @@
       {
         "name": "payload",
         "type": "QueryRequestWithAuthority"
+      },
+      {
+        "name": "authority_key",
+        "type": "AuthorityWitness"
       }
     ]
   },
@@ -32037,6 +32123,10 @@
       {
         "name": "payload",
         "type": "SealedTransactionCommitmentPayload"
+      },
+      {
+        "name": "authority_key",
+        "type": "AuthorityWitness"
       }
     ]
   },
@@ -32748,6 +32838,11 @@
         "discriminant": 102,
         "tag": "FindBondById",
         "type": "FindBondById"
+      },
+      {
+        "discriminant": 103,
+        "tag": "FindAccountController",
+        "type": "FindAccountController"
       }
     ]
   },
@@ -33252,6 +33347,11 @@
         "discriminant": 99,
         "tag": "BondRecord",
         "type": "BondRecord"
+      },
+      {
+        "discriminant": 100,
+        "tag": "AccountController",
+        "type": "AccountController"
       }
     ]
   },
@@ -34572,12 +34672,6 @@
     "Map": {
       "key": "AccountId",
       "value": "AccountController"
-    }
-  },
-  "SortedMap<AccountId, u8>": {
-    "Map": {
-      "key": "AccountId",
-      "value": "u8"
     }
   },
   "SortedMap<Hash, Vec<TransferTranscript>>": {

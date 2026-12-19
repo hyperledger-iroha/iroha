@@ -1176,6 +1176,52 @@ const NATIVE_BUILDER_FIELDS = {
   instructedAgent: { bic: "COBADEFF" },
 };
 
+for (const [builder, definition] of [
+  [buildPacs008Message, "pacs.008.001.08"],
+  [buildPacs009Message, "pacs.009.001.08"],
+]) {
+  test(`${builder.name} identifies participants separately from transaction agents`, () => {
+    for (const [overrides, from, to, businessId] of [
+      [{}, "DEUTDEFF", "COBADEFF", "native-controls"],
+      [{
+        fromBic: "bofaus3n",
+        toBic: "MARKDEFF",
+        businessMessageId: "router&1",
+        businessService: "swift.cbprplus.02",
+      }, "BOFAUS3N", "MARKDEFF", "router&amp;1"],
+    ]) {
+      const xml = builder({ ...NATIVE_BUILDER_FIELDS, ...overrides });
+      const [header, document] = xml.split("</AppHdr>");
+      assert.match(header, /^<DataPDU>\s*<AppHdr xmlns="urn:iso:std:iso:20022:tech:xsd:head\.001\.001\.01">/u);
+      assert.ok(header.includes(`<Fr><FIId><FinInstnId><BICFI>${from}</BICFI></FinInstnId></FIId></Fr>`));
+      assert.ok(header.includes(`<To><FIId><FinInstnId><BICFI>${to}</BICFI></FinInstnId></FIId></To>`));
+      assert.ok(header.includes(`<BizMsgIdr>${businessId}</BizMsgIdr>`));
+      assert.ok(header.includes(`<MsgDefIdr>${definition}</MsgDefIdr>`));
+      assert.equal(header.match(/<BizSvc>(.*?)<\/BizSvc>/u)?.[1], overrides.businessService);
+      assert.ok(header.includes("<CreDt>2026-02-01T00:00:00.000Z</CreDt>"));
+      assert.doesNotMatch(document, /<BizMsgIdr>|<MsgDefIdr>|<AppHdr/u);
+      assert.ok(document.includes("<MsgId>native-controls</MsgId>"));
+      assert.ok(document.includes("<InstgAgt><FinInstnId><BICFI>DEUTDEFF</BICFI>"));
+      assert.ok(document.includes("<InstdAgt><FinInstnId><BICFI>COBADEFF</BICFI>"));
+      assert.match(document, /<\/Document>\s*<\/DataPDU>$/u);
+    }
+    for (const path of ["fromBic", "toBic", "businessMessageId", "businessService"]) {
+      assert.throws(() => builder({ ...NATIVE_BUILDER_FIELDS, [path]: " " }), { path });
+    }
+  });
+
+  test(`${builder.name} avoids excess padding on the generic rail without rounding`, () => {
+    for (const currency of ["IQD", "JOD", "LYD", "OMR", "TND", "UYW"]) {
+      for (const [value, expected] of [
+        [1, "1.00"], ["1.500", "1.50"], ["1.234", currency === "UYW" ? "1.2340" : "1.234"],
+      ]) {
+        const xml = builder({ ...NATIVE_BUILDER_FIELDS, amount: { currency, value } });
+        assert.ok(xml.includes(`<IntrBkSttlmAmt Ccy="${currency}">${expected}</IntrBkSttlmAmt>`));
+      }
+    }
+  });
+}
+
 for (const builder of [buildPacs008Message, buildPacs009Message]) {
   test(`${builder.name} rejects missing or malformed native intent before address admission`, () => {
     for (const uetr of [undefined, null, "", "random-gateway-id", " " + ISO_PAYMENT_INTENT.uetr, "0".repeat(37)]) {

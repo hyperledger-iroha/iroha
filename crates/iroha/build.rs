@@ -8,10 +8,10 @@ use std::{env, fs, path::Path};
 
 const CFG: &str = "sumeragi_sdk_mutation";
 const ENV: &str = "SUMERAGI_SDK_MUTATION";
-const IDS: &[&str] = &["SDK1"];
+const IDS: &[&str] = &["SDK1", "SDK2"];
 
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(sumeragi_sdk_mutation, values(\"SDK1\"))");
+    println!("cargo:rustc-check-cfg=cfg(sumeragi_sdk_mutation, values(\"SDK1\", \"SDK2\"))");
     println!("cargo:rerun-if-env-changed={ENV}");
     println!("cargo:rerun-if-changed=build.rs");
     let rustflags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();

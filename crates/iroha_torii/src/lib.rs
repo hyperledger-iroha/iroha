@@ -62,6 +62,8 @@ pub mod query_load_profiles;
 #[cfg(test)]
 mod query_memory_reclamation_tests;
 #[cfg(feature = "app_api")]
+mod ram_lfe_taira;
+#[cfg(feature = "app_api")]
 mod reserve_account_proof;
 #[cfg(feature = "app_api")]
 mod reserve_policy_proof;
@@ -245,7 +247,7 @@ use iroha_core::{
     queue::{self, Queue, RoutingDecision, RoutingPlan},
     soracloud_runtime::{
         SharedSoracloudRuntime, SoracloudLocalReadRequest, SoracloudRuntimeExecutionError,
-        SoracloudRuntimeExecutionErrorKind, authoritative_soracloud_sequence,
+        SoracloudRuntimeExecutionErrorKind,
     },
     state::{
         BlockProofError, BlockProofLimits, BlockProofResource, State as CoreState, StateReadOnly,
@@ -2636,6 +2638,8 @@ struct AppState {
     tx_history_access_policy: Arc<TxHistoryAccessPolicy>,
     telemetry: routing::MaybeTelemetry,
     soracloud_public_inflight: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "app_api")]
+    inrou_routes: iroha_core::soracloud_runtime::InrouRoutingCache,
     #[cfg(feature = "app_api")]
     sns_name_cache: Arc<sns::SnsNameRecordCache>,
     ivm_tooling_inflight: Arc<tokio::sync::Semaphore>,
@@ -10849,11 +10853,12 @@ async fn authenticate_identifier_owner_request(
     method: &axum::http::Method,
     uri: &axum::http::Uri,
     body: &[u8],
+    max_body_bytes: usize,
 ) -> Result<AccountId, Error> {
     if method != axum::http::Method::POST
         || uri.query().is_some()
         || body.is_empty()
-        || body.len() > 16_384
+        || body.len() > max_body_bytes
     {
         return Err(identifier_conversion_error(
             "owner PRF requires a bounded exact POST body without a query",
@@ -10994,64 +10999,13 @@ fn ram_lfe_proof_verifier_metadata_dto(
     })
 }
 #[cfg(feature = "app_api")]
-fn ram_lfe_execution_receipt_payload_dto(
-    payload: &iroha_data_model::ram_lfe::RamLfeExecutionReceiptPayload,
-) -> routing::RamLfeExecutionReceiptPayloadDto {
-    routing::RamLfeExecutionReceiptPayloadDto {
-        program_id: payload.program_id.to_string(),
-        program_digest: payload.program_digest.to_string(),
-        backend: payload.backend.as_str().to_owned(),
-        verification_mode: ram_lfe_verification_mode_label(payload.verification_mode).to_owned(),
-        input_ciphertext_hash: payload.input_ciphertext_hash.to_string(),
-        output_ciphertext_hash: payload.output_ciphertext_hash.to_string(),
-        parameter_digest: payload.parameter_digest.to_string(),
-        evaluation_key_digest: payload.evaluation_key_digest.to_string(),
-        output_hash: payload.output_hash.to_string(),
-        associated_data_hash: payload.associated_data_hash.to_string(),
-        executed_at_ms: payload.executed_at_ms,
-        expires_at_ms: payload.expires_at_ms,
-    }
-}
-#[cfg(feature = "app_api")]
-fn ram_lfe_receipt_attestation_dto(
-    attestation: &iroha_data_model::ram_lfe::RamLfeReceiptAttestation,
-) -> routing::RamLfeReceiptAttestationDto {
-    match attestation {
-        iroha_data_model::ram_lfe::RamLfeReceiptAttestation::Signed(signature) => {
-            routing::RamLfeReceiptAttestationDto {
-                kind: "signed".to_owned(),
-                signature: Some(hex::encode_upper(signature.payload())),
-                proof_backend: None,
-                proof_b64: None,
-            }
-        }
-        iroha_data_model::ram_lfe::RamLfeReceiptAttestation::Proof(proof) => {
-            routing::RamLfeReceiptAttestationDto {
-                kind: "proof".to_owned(),
-                signature: None,
-                proof_backend: Some(proof.backend.clone()),
-                proof_b64: Some(BASE64_STANDARD.encode(&proof.bytes)),
-            }
-        }
-    }
-}
-#[cfg(feature = "app_api")]
-fn ram_lfe_execution_receipt_dto(
-    receipt: &iroha_data_model::ram_lfe::RamLfeExecutionReceipt,
-) -> routing::RamLfeExecutionReceiptDto {
-    routing::RamLfeExecutionReceiptDto {
-        payload: ram_lfe_execution_receipt_payload_dto(&receipt.payload),
-        attestation: ram_lfe_receipt_attestation_dto(&receipt.attestation),
-    }
-}
-#[cfg(feature = "app_api")]
 fn identifier_resolution_receipt_payload_dto(
     payload: &iroha_data_model::identifier::IdentifierResolutionReceiptPayload,
 ) -> routing::IdentifierResolutionReceiptPayloadDto {
     routing::IdentifierResolutionReceiptPayloadDto {
         network_id: hex::encode(payload.network_id.as_bytes()),
         policy_id: payload.policy_id.to_string(),
-        execution: ram_lfe_execution_receipt_payload_dto(&payload.execution),
+        execution: (&payload.execution).into(),
         opening: routing::IdentifierOutputOpeningDto {
             payload: routing::IdentifierOutputOpeningPayloadDto {
                 program_id: payload.opening.payload.program_id.to_string(),
@@ -11120,7 +11074,12 @@ fn identifier_policy_summary_dto(
         policy_id: policy.id.to_string(),
         program_id: policy.program_id.to_string(),
         owner: policy.owner.to_string(),
-        active: policy.active,
+        // The client receives a single active flag for both policies. A deactivated
+        // program must immediately cease authorizing new resolver attestations.
+        active: program_policy.is_some_and(|program| {
+            identifier_resolution::require_supported_program_policy(program).is_ok()
+                && identifier_resolution::identifier_attestor(policy, program).is_ok()
+        }),
         normalization: identifier_normalization_label(policy.normalization).to_owned(),
         resolver_public_key: program_policy
             .map(|policy| policy.resolver_public_key.to_string())
@@ -11158,23 +11117,14 @@ fn identifier_policy_summary_dto(
 fn ram_lfe_execute_response(
     receipt: &iroha_data_model::ram_lfe::RamLfeExecutionReceipt,
     draft: &identifier_resolution::RamLfeExecutionDraft,
-) -> routing::RamLfeExecuteResponseDto {
-    routing::RamLfeExecuteResponseDto {
-        program_id: receipt.payload.program_id.to_string(),
-        program_id_canonical: hex::encode_upper(identifier_resolution::program_id_bytes(
-            &receipt.payload.program_id,
-        )),
-        opaque_hash: draft.opaque_hash.to_string(),
-        receipt_hash: draft.receipt_hash.to_string(),
-        opaque_output: hex::encode_upper(&draft.output),
-        output_hash: draft.output_hash.to_string(),
-        associated_data_hash: draft.associated_data_hash.to_string(),
-        executed_at_ms: draft.executed_at_ms,
-        expires_at_ms: draft.expires_at_ms,
-        backend: draft.backend.as_str().to_owned(),
-        verification_mode: ram_lfe_verification_mode_label(draft.verification_mode).to_owned(),
-        receipt: ram_lfe_execution_receipt_dto(receipt),
-    }
+) -> Result<routing::RamLfeExecuteResponseDto, Error> {
+    routing::RamLfeExecuteResponseDto::from_execution(
+        receipt,
+        &draft.output,
+        draft.opaque_hash,
+        draft.receipt_hash,
+    )
+    .map_err(|error| identifier_internal_error(error.to_string()))
 }
 #[cfg(feature = "app_api")]
 fn ram_lfe_receipt_verify_response(
@@ -11200,7 +11150,7 @@ fn identifier_receipt_response(
 ) -> routing::IdentifierResolveResponseDto {
     routing::IdentifierResolveResponseDto {
         payload: identifier_resolution_receipt_payload_dto(&receipt.payload),
-        attestation: ram_lfe_receipt_attestation_dto(&receipt.attestation),
+        attestation: (&receipt.attestation).into(),
         phone_retail_canonicality: receipt.phone_retail_canonicality.clone(),
     }
 }
@@ -14493,55 +14443,6 @@ fn soracloud_local_read_request_commitment(request: &SoracloudLocalReadRequest) 
         ))
         .expect("Soracloud local read request commitment encoding should be infallible"),
     )
-}
-#[cfg(feature = "app_api")]
-fn soracloud_public_ordered_mailbox_request_commitment(
-    (observed_height, observed_block_hash): (u64, Option<Hash>),
-    route_match: &soracloud::OrderedMailboxRouteMatch,
-    request_method: &str,
-    request_path: &str,
-    request_query: Option<&str>,
-    request_headers: &BTreeMap<String, String>,
-    request_body: &[u8],
-) -> Hash {
-    Hash::new(
-        norito::to_bytes(&(
-            observed_height,
-            observed_block_hash,
-            route_match.service_name.as_str(),
-            route_match.service_version.as_str(),
-            route_match.handler_name.as_str(),
-            route_match.handler_class,
-            request_method,
-            request_path,
-            route_match.handler_path.as_str(),
-            request_query,
-            request_headers.clone(),
-            request_body.to_vec(),
-        ))
-        .expect("Soracloud ordered mailbox request commitment encoding should be infallible"),
-    )
-}
-#[cfg(feature = "app_api")]
-fn authoritative_pending_public_mailbox_messages(
-    world: &impl WorldReadOnly,
-    service_name: &Name,
-) -> u32 {
-    let consumed: BTreeSet<Hash> = world
-        .soracloud_runtime_receipts()
-        .iter()
-        .filter_map(|(_receipt_id, receipt)| receipt.mailbox_message_id)
-        .collect();
-    u32::try_from(
-        world
-            .soracloud_mailbox_messages()
-            .iter()
-            .filter(|(message_id, message)| {
-                !consumed.contains(message_id) && message.to_service == *service_name
-            })
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
 }
 #[cfg(feature = "app_api")]
 const SORACLOUD_LOCAL_READ_BLOCKING_MAX_IN_FLIGHT_V1: usize = 8;
@@ -22491,49 +22392,34 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
                         &hosted_request.service_version,
                         hosted_request.replica_slot,
                     ) {
-                        Ok(target) => {
-                            let route_match = soracloud::HostedHttpRouteMatch {
-                                service_name: hosted_request.service_name,
-                                service_version: hosted_request.service_version,
-                                request_path: hosted_request.request_path,
-                            };
-                            match target.local_listen_base_url.as_deref() {
-                                Some(listen_base_url) => {
-                                    match proxy_soracloud_public_hosted_http_locally(
-                                        &method,
-                                        &uri,
-                                        &torii_proxy_headers_to_header_map(&hosted_request.headers),
-                                        Bytes::from(hosted_request.body),
-                                        &route_match,
-                                        listen_base_url,
-                                    )
-                                    .await
-                                    {
-                                        Ok(mut response) => {
-                                            if let Err(error) =
-                                                overwrite_soracloud_served_revision_headers(
-                                                    &mut response,
-                                                    &target,
-                                                )
-                                            {
-                                                soracloud_local_read_error_response(error)
-                                            } else {
-                                                response
-                                            }
-                                        }
-                                        Err(error) => soracloud_local_read_error_response(error),
+                        Ok(mut target) => {
+                            if let Err(error) = require_hosted_http_proxy_commitment(
+                                &hosted_request.headers,
+                                &target,
+                            ) {
+                                return soracloud_local_read_error_response(error);
+                            }
+                            target.route_match.request_path = hosted_request.request_path;
+                            match proxy_soracloud_public_hosted_http_locally(
+                                app,
+                                &method,
+                                &uri,
+                                &torii_proxy_headers_to_header_map(&hosted_request.headers),
+                                Bytes::from(hosted_request.body),
+                                &target,
+                            )
+                            .await
+                            {
+                                Ok(mut response) => {
+                                    if let Err(error) = overwrite_soracloud_served_revision_headers(
+                                        &mut response,
+                                        &target,
+                                    ) {
+                                        return soracloud_local_read_error_response(error);
                                     }
+                                    response
                                 }
-                                None => torii_proxy_error_response(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    "route_unavailable",
-                                    format!(
-                                        "hosted Soracloud service `{}` revision `{}` replica {} has no active local loopback listener",
-                                        route_match.service_name,
-                                        route_match.service_version,
-                                        target.replica_slot
-                                    ),
-                                ),
+                                Err(error) => soracloud_local_read_error_response(error),
                             }
                         }
                         Err(error) => soracloud_local_read_error_response(error),
@@ -22872,41 +22758,6 @@ fn soracloud_local_read_response(
         })
 }
 #[cfg(feature = "app_api")]
-fn soracloud_ordered_mailbox_response(
-    response: iroha_core::soracloud_runtime::SoracloudOrderedMailboxExecutionResult,
-) -> Response {
-    let mut builder = Response::builder().status(StatusCode::OK);
-    if let Some(content_type) = response.content_type.as_deref() {
-        builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
-    }
-    builder = builder
-        .header(axum::http::header::CACHE_CONTROL, "no-store")
-        .header("x-iroha-soracloud-certified-by", "none")
-        .header(
-            "x-iroha-soracloud-result-commitment",
-            response.runtime_receipt.result_commitment.to_string(),
-        )
-        .header(
-            "x-iroha-soracloud-receipt-id",
-            response.runtime_receipt.receipt_id.to_string(),
-        );
-    if let Ok(receipt_json) = norito::json::to_json(&response.runtime_receipt) {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(receipt_json);
-        builder = builder.header("x-iroha-soracloud-receipt", encoded);
-    }
-    builder
-        .body(Body::from(response.response_bytes))
-        .unwrap_or_else(|error| {
-            iroha_logger::error!(?error, "failed to build Soracloud ordered-mailbox response");
-            Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from(
-                    "failed to build Soracloud ordered-mailbox response",
-                ))
-                .expect("static response build succeeds")
-        })
-}
-#[cfg(feature = "app_api")]
 fn soracloud_local_read_error_response(
     error: iroha_core::soracloud_runtime::SoracloudRuntimeExecutionError,
 ) -> Response {
@@ -22947,7 +22798,8 @@ fn hosted_http_request_hash(
     method: &axum::http::Method,
     uri: &axum::http::Uri,
 ) -> [u8; 32] {
-    let payload = norito::to_bytes(&(
+    // A nested decoder's layout must never change which disk receives a write.
+    let payload = norito::encode_canonical(&(
         scope,
         service_name,
         service_version,
@@ -22991,28 +22843,37 @@ fn hosted_http_runtime_state_matches_placement(
         && runtime_state.materialized_bundle_hash == *admitted_bundle_hash
 }
 #[cfg(feature = "app_api")]
-fn select_authoritative_hosted_http_replica(
+fn healthy_authoritative_hosted_http_replicas(
     state_view: &iroha_core::state::StateView<'_>,
     (service_name, service_version): (&str, &str),
     admitted_bundle_hash: &iroha_crypto::Hash,
     placements: &[iroha_data_model::soracloud::SoraInrouReplicaPlacementV1],
-    remote_ip: Option<IpAddr>,
-    method: &axum::http::Method,
-    uri: &axum::http::Uri,
-) -> Option<(
+) -> Vec<(
     iroha_data_model::soracloud::SoraInrouReplicaPlacementV1,
     iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1,
 )> {
     let world = state_view.world();
     let current_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
-    let service_name_id = Name::from_str(service_name).ok()?;
-    let lease_started_height = world
-        .soracloud_service_deployments()
-        .get(&service_name_id)
-        .and_then(|deployment| deployment.service_lease.as_ref())?
-        .lease_started_height;
+    let Some(deployment) = service_name
+        .parse::<Name>()
+        .ok()
+        .and_then(|name| world.soracloud_service_deployments().get(&name))
+    else {
+        return Vec::new();
+    };
+    let (Some(lease), Ok(storage)) = (
+        deployment.service_lease.as_ref(),
+        deployment.accounted_storage_bytes(),
+    ) else {
+        return Vec::new();
+    };
+    let Some(observation_window) =
+        iroha_core::soracloud_runtime::inrou_process_observation_window(state_view, deployment)
+    else {
+        return Vec::new();
+    };
 
-    let healthy_replicas = placements
+    placements
         .iter()
         .filter_map(|placement| {
             let runtime_state = world.soracloud_inrou_replica_runtime().get(&(
@@ -23021,7 +22882,13 @@ fn select_authoritative_hosted_http_replica(
                 placement.replica_slot.to_string(),
             ))?;
             (placement.host_availability.is_available()
-                && placement.lease_started_height == lease_started_height
+                && placement.lease_started_height == lease.lease_started_height
+                && observation_window.contains(&runtime_state.updated_at_ms)
+                && iroha_core::soracloud_runtime::inrou_runtime_has_open_checkpoint(
+                    lease,
+                    runtime_state,
+                )
+                && lease.egress_window_for_slot(placement.replica_slot, storage, 1) == Ok(1)
                 && hosted_http_placement_has_active_peer_binding(
                     state_view,
                     placement,
@@ -23038,24 +22905,66 @@ fn select_authoritative_hosted_http_replica(
                     == iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy)
                 .then(|| (placement.clone(), runtime_state.clone()))
         })
-        .collect::<Vec<_>>();
-    if healthy_replicas.is_empty() {
-        return None;
-    }
-    if healthy_replicas.len() == 1 {
-        return healthy_replicas.into_iter().next();
-    }
-    let digest = hosted_http_request_hash(
-        "soracloud:hosted-http-replica:v1",
-        service_name,
-        Some(service_version),
-        remote_ip,
-        method,
-        uri,
-    );
-    let index = usize::from(u16::from_le_bytes([digest[0], digest[1]])) % healthy_replicas.len();
-    healthy_replicas.into_iter().nth(index)
+        .collect()
 }
+#[cfg(feature = "app_api")]
+fn hosted_http_can_change_replica(method: &axum::http::Method, body: &[u8]) -> bool {
+    body.is_empty() && matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+}
+
+// A peer must check this reserved field before dispatch. Public ingress and the final tenant
+// boundary both strip x-iroha-* headers. There is no uncommitted proxy request form.
+#[cfg(feature = "app_api")]
+const HOSTED_HTTP_TARGET_HEADER: &str = "x-iroha-inrou-target-v1";
+
+#[cfg(feature = "app_api")]
+fn hosted_http_target_commitment(
+    placement: &iroha_data_model::soracloud::SoraInrouReplicaPlacementV1,
+    runtime: &iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1,
+    process_generation: u64,
+) -> Result<String, SoracloudRuntimeExecutionError> {
+    // Exclude observations and accounting counters which move while this exact worker serves.
+    // The full placement includes slot, validator, peer, ISA, incarnation and lease start.
+    let bytes = norito::encode_canonical(&(
+        "iroha.soracloud.inrou.target.v1",
+        runtime.service_name.clone(),
+        runtime.service_version.clone(),
+        process_generation,
+        runtime.materialized_bundle_hash,
+        placement.clone(),
+        runtime.reporting_epoch,
+    ))
+    .map_err(|error| {
+        SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Internal,
+            format!("cannot commit the hosted Soracloud target: {error}"),
+        )
+    })?;
+    Ok(hex::encode(blake3_hash(&bytes).as_bytes()))
+}
+
+#[cfg(all(feature = "app_api", feature = "connect"))]
+fn require_hosted_http_proxy_commitment(
+    headers: &[iroha_core::torii_proxy::ToriiProxyHeaderV1],
+    target: &ResolvedHostedHttpTarget,
+) -> Result<(), SoracloudRuntimeExecutionError> {
+    // Count raw entries before HeaderMap conversion, which can omit malformed values.
+    let mut fields = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(HOSTED_HTTP_TARGET_HEADER));
+    if fields.next().is_none_or(|field| {
+        field.name != HOSTED_HTTP_TARGET_HEADER
+            || field.value.as_slice() != target.commitment.as_bytes()
+    }) || fields.next().is_some()
+    {
+        return Err(SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Unavailable,
+            "hosted Soracloud proxy requires exactly one current target commitment",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "app_api")]
 fn authoritative_hosted_http_revision(
     world: &impl WorldReadOnly,
@@ -23133,12 +23042,12 @@ fn authoritative_hosted_http_revision(
 #[cfg(feature = "app_api")]
 #[derive(Clone, Debug)]
 struct ResolvedHostedHttpTarget {
+    commitment: String,
     route_match: soracloud::HostedHttpRouteMatch,
     replica_slot: u16,
     assigned_peer_id: PeerId,
     local_listen_base_url: Option<String>,
     materialized_bundle_hash: String,
-    process_generation: u64,
 }
 #[cfg(feature = "app_api")]
 #[derive(Clone, Debug)]
@@ -23242,6 +23151,7 @@ fn resolve_local_hosted_http_replica_runtime(
                 .iter()
                 .find(|replica| {
                     replica.replica_slot == placement.replica_slot
+                        && replica.lease_started_height == placement.lease_started_height
                         && replica.host_availability.is_available()
                         && replica.placement_incarnation
                             == placement.placement_incarnation.to_string()
@@ -23270,6 +23180,7 @@ fn resolve_hosted_http_runtime_target(
     remote_ip: Option<IpAddr>,
     method: &axum::http::Method,
     uri: &axum::http::Uri,
+    body: &[u8],
 ) -> Result<ResolvedHostedHttpTarget, SoracloudRuntimeExecutionError> {
     let service_name = route_match.service_name.clone();
     let now_ms = current_public_ingress_ledger_time_ms(app);
@@ -23278,10 +23189,19 @@ fn resolve_hosted_http_runtime_target(
     let current_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
     let (service_version, process_generation) =
         authoritative_hosted_http_revision(world, current_height, &service_name)?;
-    let admitted_bundle_hash = world
+    // The path was stripped using a particular public route. Never reinterpret it using
+    // a different deployment if an upgrade committed between route and target lookup.
+    if route_match.service_version != service_version
+        || route_match.process_generation != process_generation
+    {
+        return Err(SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Unavailable,
+            "hosted Soracloud public route changed before target selection",
+        ));
+    }
+    let bundle = world
         .soracloud_service_revisions()
         .get(&(service_name.clone(), service_version.clone()))
-        .map(|bundle| bundle.container.bundle_hash)
         .ok_or_else(|| {
             SoracloudRuntimeExecutionError::new(
                 SoracloudRuntimeExecutionErrorKind::Internal,
@@ -23290,17 +23210,16 @@ fn resolve_hosted_http_runtime_target(
                 ),
             )
         })?;
-    let placements = iroha_core::soracloud_runtime::resolve_active_inrou_replica_assignments(
-        world,
-        &service_name,
-        &service_version,
-        now_ms,
-        current_height,
-        |lane_id| state_view.is_lane_active_for_authority(lane_id),
-    )
-    .map_err(|message| {
-        SoracloudRuntimeExecutionError::new(SoracloudRuntimeExecutionErrorKind::Internal, message)
-    })?;
+    let admitted_bundle_hash = bundle.container.bundle_hash;
+    let placements = app
+        .inrou_routes
+        .resolve(&state_view, &service_name, &service_version, now_ms)
+        .map_err(|message| {
+            SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Internal,
+                message,
+            )
+        })?;
     let no_healthy_replica = || {
         SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Unavailable,
@@ -23309,70 +23228,94 @@ fn resolve_hosted_http_runtime_target(
             ),
         )
     };
-    let (placement, runtime_state) = select_authoritative_hosted_http_replica(
+    let mut healthy = healthy_authoritative_hosted_http_replicas(
         &state_view,
         (&service_name, &service_version),
         &admitted_bundle_hash,
         &placements,
+    );
+    let digest = hosted_http_request_hash(
+        "soracloud:hosted-http-replica:v1",
+        &service_name,
+        Some(&service_version),
         remote_ip,
         method,
         uri,
-    )
-    .ok_or_else(no_healthy_replica)?;
-    let placement_is_local = app
-        .local_peer_id
-        .as_ref()
-        .is_some_and(|local_peer_id| local_peer_id.to_string() == placement.peer_id);
-    let local_runtime = placement_is_local
-        .then(|| {
-            resolve_local_hosted_http_replica_runtime(
+    );
+    // Hash over the admitted slot universe. Removing an unhealthy replica from a
+    // shorter list must not reassign a write or body-bearing read to another disk.
+    let replicas = bundle.service.replicas.get();
+    let slot = u16::from_le_bytes([digest[0], digest[1]]) % replicas + 1;
+    let may_change_replica = hosted_http_can_change_replica(method, body);
+    drop(state_view);
+    if may_change_replica {
+        // Prefer an online peer to a known disconnected one. A local snapshot
+        // still has to prove the exact generation and listener below.
+        app.online_peers.with_snapshot(|online| {
+            healthy.sort_by_cached_key(|(placement, _)| {
+                let connected = placement.peer_id.parse::<PeerId>().is_ok_and(|peer| {
+                    app.local_peer_id.as_ref() == Some(&peer)
+                        || online.iter().any(|connected| connected.id() == &peer)
+                });
+                (
+                    !connected,
+                    placement.replica_slot < slot,
+                    placement.replica_slot,
+                )
+            });
+        });
+    } else {
+        healthy.retain(|(placement, _)| placement.replica_slot == slot);
+    }
+    let mut local_error = None;
+    for (placement, runtime) in healthy {
+        let assigned_peer_id = placement.peer_id.parse::<PeerId>().map_err(|error| {
+            SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Internal,
+                format!("invalid authoritative hosted Soracloud peer: {error}"),
+            )
+        })?;
+        let local_listen_base_url = if app.local_peer_id.as_ref() == Some(&assigned_peer_id) {
+            match resolve_local_hosted_http_replica_runtime(
                 app,
                 &service_name,
                 &service_version,
                 &placement,
             )
-        })
-        .transpose()?
-        .flatten();
-    if placement_is_local && local_runtime.is_none() {
-        return Err(no_healthy_replica());
+            .and_then(|runtime| {
+                let runtime = runtime
+                    .filter(|runtime| !runtime.listen_base_url.is_empty())
+                    .ok_or_else(no_healthy_replica)?;
+                ensure_matching_hosted_http_materialized_bundle_hash(
+                    &service_name,
+                    &service_version,
+                    placement.replica_slot,
+                    &admitted_bundle_hash.to_string(),
+                    &runtime.materialized_bundle_hash,
+                    process_generation,
+                    runtime.process_generation,
+                )?;
+                Ok(runtime.listen_base_url)
+            }) {
+                Ok(url) => Some(url),
+                Err(error) => {
+                    local_error = Some(error);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        return Ok(ResolvedHostedHttpTarget {
+            commitment: hosted_http_target_commitment(&placement, &runtime, process_generation)?,
+            route_match: route_match.clone(),
+            replica_slot: placement.replica_slot,
+            assigned_peer_id,
+            local_listen_base_url,
+            materialized_bundle_hash: admitted_bundle_hash.to_string(),
+        });
     }
-    debug_assert_eq!(runtime_state.materialized_bundle_hash, admitted_bundle_hash);
-    let materialized_bundle_hash = admitted_bundle_hash.to_string();
-    if let Some(local_runtime) = local_runtime.as_ref() {
-        ensure_matching_hosted_http_materialized_bundle_hash(
-            &service_name,
-            &service_version,
-            placement.replica_slot,
-            &materialized_bundle_hash,
-            &local_runtime.materialized_bundle_hash,
-            process_generation,
-            local_runtime.process_generation,
-        )?;
-    }
-    let assigned_peer_id = placement.peer_id.parse::<PeerId>().map_err(|error| {
-        SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            format!(
-                "authoritative hosted Soracloud peer id `{}` for service `{}` revision `{}` replica {} is invalid: {error}",
-                placement.peer_id, service_name, service_version, placement.replica_slot
-            ),
-        )
-    })?;
-    drop(state_view);
-
-    Ok(ResolvedHostedHttpTarget {
-        route_match: soracloud::HostedHttpRouteMatch {
-            service_name,
-            service_version,
-            request_path: route_match.request_path.clone(),
-        },
-        replica_slot: placement.replica_slot,
-        assigned_peer_id,
-        local_listen_base_url: local_runtime.map(|runtime| runtime.listen_base_url),
-        materialized_bundle_hash,
-        process_generation,
-    })
+    Err(local_error.unwrap_or_else(no_healthy_replica))
 }
 #[cfg(feature = "app_api")]
 fn resolve_exact_hosted_http_runtime_target(
@@ -23387,6 +23330,22 @@ fn resolve_exact_hosted_http_runtime_target(
             "local peer identity is unavailable for hosted Soracloud proxy execution",
         )
     })?;
+    resolve_hosted_http_target_at_peer(
+        app,
+        service_name,
+        service_version,
+        replica_slot,
+        local_peer_id,
+    )
+}
+#[cfg(feature = "app_api")]
+fn resolve_hosted_http_target_at_peer(
+    app: &SharedAppState,
+    service_name: &str,
+    service_version: &str,
+    replica_slot: u16,
+    assigned_peer_id: PeerId,
+) -> Result<ResolvedHostedHttpTarget, SoracloudRuntimeExecutionError> {
     let now_ms = current_public_ingress_ledger_time_ms(app);
     let state_view = app.state.view();
     let world = state_view.world();
@@ -23413,18 +23372,17 @@ fn resolve_exact_hosted_http_runtime_target(
                 ),
             )
         })?;
-    let Some(placement) = iroha_core::soracloud_runtime::resolve_active_inrou_replica_assignment(
-        world,
-        service_name,
-        service_version,
-        replica_slot,
-        now_ms,
-        current_height,
-        |lane_id| state_view.is_lane_active_for_authority(lane_id),
-    )
-    .map_err(|message| {
-        SoracloudRuntimeExecutionError::new(SoracloudRuntimeExecutionErrorKind::Internal, message)
-    })?
+    let Some(placement) = app
+        .inrou_routes
+        .resolve(&state_view, service_name, service_version, now_ms)
+        .map_err(|message| {
+            SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Internal,
+                message,
+            )
+        })?
+        .into_iter()
+        .find(|placement| placement.replica_slot == replica_slot)
     else {
         return Err(SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Unavailable,
@@ -23441,116 +23399,102 @@ fn resolve_exact_hosted_http_runtime_target(
             ),
         ));
     }
-    let placement_is_current_lease = Name::from_str(service_name)
-        .ok()
-        .and_then(|service_name| {
-            world
-                .soracloud_service_deployments()
-                .get(&service_name)
-                .and_then(|deployment| deployment.service_lease.as_ref())
-                .map(|lease| lease.lease_started_height == placement.lease_started_height)
-        })
-        .unwrap_or(false);
-    if !placement_is_current_lease
-        || !hosted_http_placement_has_active_peer_binding(&state_view, &placement, current_height)
-    {
-        return Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            format!(
-                "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` lacks a current lease and active exact validator-peer binding"
-            ),
-        ));
-    }
-    if placement.peer_id != local_peer_id.to_string() {
+    if placement.peer_id != assigned_peer_id.to_string() {
         return Err(SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Unavailable,
             format!(
                 "hosted Soracloud replica {} for service `{service_name}` revision `{service_version}` is assigned to peer `{}`, not `{}`",
-                replica_slot, placement.peer_id, local_peer_id
+                replica_slot, placement.peer_id, assigned_peer_id
             ),
         ));
     }
-    let authoritative_runtime_state = world
-        .soracloud_inrou_replica_runtime()
-        .get(&(
-            service_name.to_owned(),
-            service_version.to_owned(),
-            replica_slot.to_string(),
-        ))
-        .filter(|runtime_state| {
-            hosted_http_runtime_state_matches_placement(
-                runtime_state,
-                service_name,
-                service_version,
-                &placement,
-                &admitted_bundle_hash,
-            )
-        })
-        .filter(|runtime_state| {
-            runtime_state.health_status
-
-                == iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy
-        })
-        .ok_or_else(|| {
-            SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                format!(
-                    "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has no matching healthy authoritative runtime state"
-                ),
-            )
-        })?;
-    debug_assert_eq!(
-        authoritative_runtime_state.materialized_bundle_hash,
-        admitted_bundle_hash
-    );
-    let materialized_bundle_hash = admitted_bundle_hash.to_string();
-    drop(state_view);
-    let local_runtime = resolve_local_hosted_http_replica_runtime(
-        app,
-        service_name,
-        service_version,
-        &placement,
-    )?
-    .ok_or_else(|| {
-        SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            format!(
-                "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has no matching healthy local runtime"
-            ),
-        )
-    })?;
-    ensure_matching_hosted_http_materialized_bundle_hash(
-        service_name,
-        service_version,
-        replica_slot,
-        &materialized_bundle_hash,
-        &local_runtime.materialized_bundle_hash,
-        process_generation,
-        local_runtime.process_generation,
-    )?;
-    let listen_base_url = local_runtime.listen_base_url;
-    if listen_base_url.is_empty() {
+    let Some((_, runtime)) = healthy_authoritative_hosted_http_replicas(
+        &state_view,
+        (service_name, service_version),
+        &admitted_bundle_hash,
+        std::slice::from_ref(&placement),
+    )
+    .pop() else {
         return Err(SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Unavailable,
             format!(
-                "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has an empty local listener"
+                "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has no matching healthy authoritative runtime state"
             ),
         ));
-    }
+    };
+    let materialized_bundle_hash = admitted_bundle_hash.to_string();
+    drop(state_view);
+    let local_listen_base_url = if app.local_peer_id.as_ref() == Some(&assigned_peer_id) {
+        let local_runtime =
+            resolve_local_hosted_http_replica_runtime(app, service_name, service_version, &placement)?
+                .ok_or_else(|| {
+                    SoracloudRuntimeExecutionError::new(
+                        SoracloudRuntimeExecutionErrorKind::Unavailable,
+                        format!(
+                            "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has no matching healthy local runtime"
+                        ),
+                    )
+                })?;
+        ensure_matching_hosted_http_materialized_bundle_hash(
+            service_name,
+            service_version,
+            replica_slot,
+            &materialized_bundle_hash,
+            &local_runtime.materialized_bundle_hash,
+            process_generation,
+            local_runtime.process_generation,
+        )?;
+        let listen_base_url = local_runtime.listen_base_url;
+        if listen_base_url.is_empty() {
+            return Err(SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Unavailable,
+                format!(
+                    "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has an empty local listener"
+                ),
+            ));
+        }
 
+        Some(listen_base_url)
+    } else {
+        None
+    };
     Ok(ResolvedHostedHttpTarget {
+        commitment: hosted_http_target_commitment(&placement, &runtime, process_generation)?,
         route_match: soracloud::HostedHttpRouteMatch {
             service_name: service_name.to_owned(),
             service_version: service_version.to_owned(),
+            process_generation,
             request_path: String::new(),
         },
         replica_slot,
-        assigned_peer_id: local_peer_id,
-        local_listen_base_url: Some(listen_base_url),
+        assigned_peer_id,
+        local_listen_base_url,
         materialized_bundle_hash,
-        process_generation,
     })
 }
+#[cfg(feature = "app_api")]
+fn revalidate_hosted_http_target(
+    app: &SharedAppState,
+    target: &ResolvedHostedHttpTarget,
+) -> Result<(), SoracloudRuntimeExecutionError> {
+    let current = resolve_hosted_http_target_at_peer(
+        app,
+        &target.route_match.service_name,
+        &target.route_match.service_version,
+        target.replica_slot,
+        target.assigned_peer_id.clone(),
+    )?;
+    if current.commitment != target.commitment
+        || current.local_listen_base_url != target.local_listen_base_url
+    {
+        return Err(SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Unavailable,
+            "hosted Soracloud target changed while the request was in flight",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "app_api")]
 fn overwrite_soracloud_served_revision_headers(
     response: &mut Response,
@@ -23570,11 +23514,17 @@ fn overwrite_soracloud_served_revision_headers(
         .map_err(|error| invalid_value("service version", error))?;
     let replica_slot = HeaderValue::from_str(&target.replica_slot.to_string())
         .map_err(|error| invalid_value("replica slot", error))?;
-    let process_generation = HeaderValue::from_str(&target.process_generation.to_string())
-        .map_err(|error| invalid_value("process generation", error))?;
+    let process_generation =
+        HeaderValue::from_str(&target.route_match.process_generation.to_string())
+            .map_err(|error| invalid_value("process generation", error))?;
     let materialized_bundle_hash = HeaderValue::from_str(&target.materialized_bundle_hash)
         .map_err(|error| invalid_value("materialized bundle hash", error))?;
     let headers = response.headers_mut();
+    headers.insert(
+        HOSTED_HTTP_TARGET_HEADER,
+        HeaderValue::from_str(&target.commitment)
+            .map_err(|error| invalid_value("target", error))?,
+    );
     headers.insert(SORACLOUD_SERVED_SERVICE_NAME_HEADER, service_name);
     headers.insert(SORACLOUD_SERVED_SERVICE_VERSION_HEADER, service_version);
     headers.insert(SORACLOUD_SERVED_REPLICA_SLOT_HEADER, replica_slot);
@@ -23619,8 +23569,9 @@ fn validate_soracloud_served_revision_headers(
     target: &ResolvedHostedHttpTarget,
 ) -> Result<(), SoracloudRuntimeExecutionError> {
     let expected_replica_slot = target.replica_slot.to_string();
-    let expected_process_generation = target.process_generation.to_string();
+    let expected_process_generation = target.route_match.process_generation.to_string();
     for (name, expected) in [
+        (HOSTED_HTTP_TARGET_HEADER, target.commitment.as_str()),
         (
             SORACLOUD_SERVED_SERVICE_NAME_HEADER,
             target.route_match.service_name.as_str(),
@@ -23670,14 +23621,21 @@ where
 }
 #[cfg(feature = "app_api")]
 async fn proxy_soracloud_public_hosted_http_locally(
+    app: &SharedAppState,
     method: &axum::http::Method,
     uri: &axum::http::Uri,
     headers: &HeaderMap,
     body: Bytes,
-    route_match: &soracloud::HostedHttpRouteMatch,
-    listen_base_url: &str,
+    target: &ResolvedHostedHttpTarget,
 ) -> Result<Response, SoracloudRuntimeExecutionError> {
     use http_body_util::BodyExt as _;
+    let route_match = &target.route_match;
+    let listen_base_url = target.local_listen_base_url.as_deref().ok_or_else(|| {
+        SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Unavailable,
+            "hosted Soracloud target has no local listener",
+        )
+    })?;
     struct AbortConnectionOnDrop(tokio::task::JoinHandle<std::thread::Result<()>>);
     impl Drop for AbortConnectionOnDrop {
         fn drop(&mut self) {
@@ -23746,7 +23704,9 @@ async fn proxy_soracloud_public_hosted_http_locally(
                 ),
             )
         })?;
-    let connection_task = spawn_soracloud_hosted_connection_driver(connection);
+    // Cancellation or a changed target must also close a connection awaiting response headers.
+    let connection_guard =
+        AbortConnectionOnDrop(spawn_soracloud_hosted_connection_driver(connection));
     let mut path_and_query = upstream_url.path().to_owned();
     if path_and_query.is_empty() {
         path_and_query.push('/');
@@ -23783,6 +23743,9 @@ async fn proxy_soracloud_public_hosted_http_locally(
                 format!("failed to build hosted HTTP proxy request: {error}"),
             )
         })?;
+    // No state lock spans I/O. Check again after the asynchronous connection setup
+    // and just before handing any application bytes to the connection.
+    revalidate_hosted_http_target(app, target)?;
     let upstream_response = sender
         .send_request(upstream_request)
         .await
@@ -23795,6 +23758,7 @@ async fn proxy_soracloud_public_hosted_http_locally(
                 ),
             )
         })?;
+    revalidate_hosted_http_target(app, target)?;
     let status = upstream_response.status();
     let response_headers = upstream_response.headers().clone();
     let response_body = Body::from_stream(http_body_util::BodyDataStream::new(
@@ -23816,7 +23780,6 @@ async fn proxy_soracloud_public_hosted_http_locally(
 
     let (parts, body) = response.into_parts();
 
-    let connection_guard = AbortConnectionOnDrop(connection_task);
     let guarded_body = body.map_frame(move |frame| {
         let _connection_guard = &connection_guard;
         frame
@@ -23824,7 +23787,29 @@ async fn proxy_soracloud_public_hosted_http_locally(
     Ok(Response::from_parts(parts, Body::new(guarded_body)))
 }
 #[cfg(all(feature = "app_api", feature = "connect"))]
-async fn execute_hosted_http_proxy_request_with_fallback(
+fn hosted_http_peer_deadline(snapshot: &ToriiProxyHttpResponseV1) -> bool {
+    // The peer's execution timer may expire after dispatch. A committed tenant
+    // response can use the same status and reject code and must pass through.
+    if snapshot.status_code != StatusCode::REQUEST_TIMEOUT.as_u16()
+        || snapshot
+            .headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case(HOSTED_HTTP_TARGET_HEADER))
+    {
+        return false;
+    }
+    let mut codes = snapshot
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("x-iroha-reject-code"));
+    codes
+        .next()
+        .is_some_and(|header| header.value.as_slice() == b"proxy_deadline_exceeded")
+        && codes.next().is_none()
+}
+
+#[cfg(all(feature = "app_api", feature = "connect"))]
+async fn execute_hosted_http_proxy_request(
     app: &SharedAppState,
     target: &ResolvedHostedHttpTarget,
     method: &axum::http::Method,
@@ -23833,10 +23818,11 @@ async fn execute_hosted_http_proxy_request_with_fallback(
     body: Bytes,
     remote_ip: Option<IpAddr>,
 ) -> Result<Option<Response>, Response> {
-    let forwarded_headers = match soracloud_public_runtime_headers_to_torii_proxy_headers(headers) {
-        Ok(headers) => headers,
-        Err(error) => return Err(soracloud_local_read_error_response(error)),
-    };
+    let mut forwarded_headers =
+        match soracloud_public_runtime_headers_to_torii_proxy_headers(headers) {
+            Ok(headers) => headers,
+            Err(error) => return Err(soracloud_local_read_error_response(error)),
+        };
     let Some(local_peer_id) = app.local_peer_id.as_ref() else {
         return Ok(None);
     };
@@ -23847,6 +23833,10 @@ async fn execute_hosted_http_proxy_request_with_fallback(
         Ok(reservation) => reservation,
         Err(response) => return Err(response),
     };
+    forwarded_headers.push(iroha_core::torii_proxy::ToriiProxyHeaderV1 {
+        name: HOSTED_HTTP_TARGET_HEADER.to_owned(),
+        value: target.commitment.as_bytes().to_vec(),
+    });
     let request_kind = ToriiProxyRequestKindV1::HostedHttp(ToriiHostedHttpProxyRequestV1 {
         service_name: target.route_match.service_name.clone(),
         service_version: target.route_match.service_version.clone(),
@@ -23877,7 +23867,7 @@ async fn execute_hosted_http_proxy_request_with_fallback(
         loop_prevention_drops = candidates.loop_prevention_drops,
         "Soracloud hosted-HTTP proxy prepared peer candidates"
     );
-    if candidates.peers.is_empty() {
+    let [peer_id] = candidates.peers.as_slice() else {
         return Err(torii_proxy_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "route_unavailable",
@@ -23888,7 +23878,7 @@ async fn execute_hosted_http_proxy_request_with_fallback(
                 target.replica_slot
             ),
         ));
-    }
+    };
     let request_id = request.request_id;
     let request = match SharedToriiProxyAttemptRequest::new(
         request,
@@ -23904,66 +23894,61 @@ async fn execute_hosted_http_proxy_request_with_fallback(
             ));
         }
     };
-    let mut last_retryable: Option<Response> = None;
-    for peer_id in candidates.peers {
-        let outcome =
-            execute_torii_proxy_request_via_peer(app, peer_id.clone(), request.clone().into_arc())
-                .await;
-        match outcome {
-            Ok(snapshot) => {
-                let status =
-                    StatusCode::from_u16(snapshot.status_code).unwrap_or(StatusCode::BAD_GATEWAY);
-                let snapshot = if should_retry_torii_proxy_status(status) {
-                    bound_retained_retryable_torii_proxy_snapshot(snapshot)
-                } else {
-                    snapshot
-                };
-                let response = torii_proxy_snapshot_to_response(snapshot);
-                if should_retry_torii_proxy_status(status) {
-                    last_retryable = Some(response);
-                    continue;
-                }
-                mark_torii_proxy_request_completed(app, request_id).await;
-                return Ok(Some(hold_torii_proxy_memory_in_response_body(
-                    response,
-                    proxy_memory,
-                )));
-            }
-            Err(error) => {
-                iroha_logger::warn!(
-                    peer_id = %peer_id,
-                    service_name = %target.route_match.service_name,
-                    service_version = %target.route_match.service_version,
-                    replica_slot = target.replica_slot,
-                    %error,
-                    "Soracloud hosted-HTTP proxy attempt failed"
-                );
-            }
+    // One exact assignment has one peer. A timeout after admission is ambiguous.
+    // Never replay it or reinterpret a tenant's 502/503/504 as a routing directive.
+    revalidate_hosted_http_target(app, target).map_err(soracloud_local_read_error_response)?;
+    let outcome =
+        execute_torii_proxy_request_via_peer(app, peer_id.clone(), request.into_arc()).await;
+    mark_torii_proxy_request_completed(app, request_id).await;
+    let outcome = outcome.and_then(|snapshot| {
+        if hosted_http_peer_deadline(&snapshot) {
+            Err(ToriiProxyAttemptError::after_dispatch(
+                "hosting peer exhausted its execution deadline",
+            ))
+        } else {
+            Ok(snapshot)
+        }
+    });
+    match outcome {
+        Ok(snapshot) => {
+            require_hosted_http_proxy_commitment(&snapshot.headers, target)
+                .map_err(soracloud_local_read_error_response)?;
+            Ok(Some(hold_torii_proxy_memory_in_response_body(
+                torii_proxy_snapshot_to_response(snapshot),
+                proxy_memory,
+            )))
+        }
+        Err(error) => {
+            iroha_logger::warn!(
+                peer_id = %peer_id,
+                service_name = %target.route_match.service_name,
+                service_version = %target.route_match.service_version,
+                replica_slot = target.replica_slot,
+                %error,
+                "Soracloud hosted-HTTP proxy attempt failed"
+            );
+            let response = if error.may_have_reached_authority() {
+                torii_proxy_error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "hosted_http_outcome_unknown",
+                    "The hosting peer may have executed the request. No retry was attempted.",
+                )
+            } else {
+                torii_proxy_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "route_unavailable",
+                    "The assigned hosting peer could not accept the request.",
+                )
+            };
+            Err(hold_torii_proxy_memory_in_response_body(
+                response,
+                proxy_memory,
+            ))
         }
     }
-    mark_torii_proxy_request_completed(app, request_id).await;
-    let Some(response) = last_retryable else {
-        return Err(hold_torii_proxy_memory_in_response_body(
-            torii_proxy_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                format!(
-                    "the authoritative hosting peer did not respond for hosted Soracloud service `{}` revision `{}` replica {}",
-                    target.route_match.service_name,
-                    target.route_match.service_version,
-                    target.replica_slot
-                ),
-            ),
-            proxy_memory,
-        ));
-    };
-    Ok(Some(hold_torii_proxy_memory_in_response_body(
-        response,
-        proxy_memory,
-    )))
 }
 #[cfg(all(feature = "app_api", not(feature = "connect")))]
-async fn execute_hosted_http_proxy_request_with_fallback(
+async fn execute_hosted_http_proxy_request(
     _app: &SharedAppState,
     _target: &ResolvedHostedHttpTarget,
     _method: &axum::http::Method,
@@ -23984,19 +23969,20 @@ async fn proxy_soracloud_public_hosted_http(
     route_match: soracloud::HostedHttpRouteMatch,
     remote_ip: Option<IpAddr>,
 ) -> Response {
-    let target =
-        match resolve_hosted_http_runtime_target(&app, &route_match, remote_ip, &method, &uri) {
-            Ok(target) => target,
-            Err(error) => return soracloud_local_read_error_response(error),
-        };
-    if let Some(listen_base_url) = target.local_listen_base_url.as_deref() {
+    let target = match resolve_hosted_http_runtime_target(
+        &app,
+        &route_match,
+        remote_ip,
+        &method,
+        &uri,
+        &body,
+    ) {
+        Ok(target) => target,
+        Err(error) => return soracloud_local_read_error_response(error),
+    };
+    if target.local_listen_base_url.is_some() {
         return match proxy_soracloud_public_hosted_http_locally(
-            &method,
-            &uri,
-            &headers,
-            body,
-            &target.route_match,
-            listen_base_url,
+            &app, &method, &uri, &headers, body, &target,
         )
         .await
         {
@@ -24006,6 +23992,7 @@ async fn proxy_soracloud_public_hosted_http(
                 {
                     soracloud_local_read_error_response(error)
                 } else {
+                    response.headers_mut().remove(HOSTED_HTTP_TARGET_HEADER);
                     response
                 }
             }
@@ -24025,17 +24012,16 @@ async fn proxy_soracloud_public_hosted_http(
             ),
         ));
     }
-    match execute_hosted_http_proxy_request_with_fallback(
-        &app, &target, &method, &uri, &headers, body, remote_ip,
-    )
-    .await
+    match execute_hosted_http_proxy_request(&app, &target, &method, &uri, &headers, body, remote_ip)
+        .await
     {
         Ok(Some(mut response)) => {
             if let Err(error) = validate_soracloud_served_revision_headers(&response, &target)
-                .and_then(|()| overwrite_soracloud_served_revision_headers(&mut response, &target))
+                .and_then(|()| revalidate_hosted_http_target(&app, &target))
             {
                 soracloud_local_read_error_response(error)
             } else {
+                response.headers_mut().remove(HOSTED_HTTP_TARGET_HEADER);
                 response
             }
         }
@@ -24237,100 +24223,14 @@ async fn execute_soracloud_public_runtime_request(
             return hold_soracloud_public_permit_in_response_body(response, public_runtime_permit);
         }
         soracloud::PublicRouteMatch::LocalRead(route_match) => route_match,
-        soracloud::PublicRouteMatch::OrderedMailbox(route_match) => {
-            let (
-                observed_height,
-                observed_block_hash,
-                observed_sequence,
-                runtime_state,
-                authoritative_pending,
-            ) = {
-                let state_view = app.state.view();
-                let pending = authoritative_pending_public_mailbox_messages(
-                    state_view.world(),
-                    &route_match.bundle.service.service_name,
-                );
-                (
-                    u64::try_from(state_view.height()).unwrap_or(u64::MAX),
-                    state_view.latest_block_hash().map(Hash::from),
-                    authoritative_soracloud_sequence(state_view.world()),
-                    state_view
-                        .world()
-                        .soracloud_service_runtime()
-                        .get(&route_match.bundle.service.service_name)
-                        .cloned(),
-                    pending.saturating_add(1),
-                )
-            };
-            let request_headers = canonicalize_soracloud_local_read_headers(&headers);
-            let request_body = body.to_vec();
-            let request_commitment = soracloud_public_ordered_mailbox_request_commitment(
-                (observed_height, observed_block_hash),
-                &route_match,
-                method.as_str(),
-                uri.path(),
-                uri.query(),
-                &request_headers,
-                &request_body,
+        soracloud::PublicRouteMatch::OrderedMailbox(_) => {
+            // Preserve the route reservation even when a less specific HTTP route exists.
+            // TODO: submit a ledger transaction once Core can verify its effect certificate.
+            return torii_proxy_error_response(
+                StatusCode::NOT_IMPLEMENTED,
+                "ordered_mailbox_disabled",
+                "Ordered service updates cannot be committed. No message was enqueued.",
             );
-            let message_id = Hash::new(
-                norito::to_bytes(&(
-                    "soracloud:public-mailbox:v1",
-                    route_match.service_name.as_str(),
-                    route_match.service_version.as_str(),
-                    route_match.handler_name.as_str(),
-                    request_commitment,
-                ))
-                .expect("public mailbox message id encoding should be infallible"),
-            );
-            let enqueue_height = observed_height.max(1);
-            let retention_blocks = route_match
-                .handler
-                .mailbox
-                .as_ref()
-                .map_or(1, |mailbox| u64::from(mailbox.retention_blocks.get()));
-            let request = iroha_core::soracloud_runtime::SoracloudOrderedMailboxExecutionRequest {
-                observed_height,
-                observed_block_hash,
-                observed_sequence,
-                deployment: route_match.deployment.clone(),
-                bundle: route_match.bundle.clone(),
-                handler: Some(route_match.handler.clone()),
-                mailbox_message: iroha_data_model::soracloud::SoraServiceMailboxMessageV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_MAILBOX_MESSAGE_VERSION_V1,
-                    message_id,
-                    from_service: route_match.bundle.service.service_name.clone(),
-                    from_service_version: route_match.service_version.clone(),
-                    from_handler: route_match.handler.handler_name.clone(),
-                    to_service: route_match.bundle.service.service_name.clone(),
-                    to_service_version: route_match.service_version.clone(),
-                    to_handler: route_match.handler.handler_name.clone(),
-                    payload_bytes: request_body,
-                    payload_commitment: request_commitment,
-                    delivery_delay_blocks: 0,
-                    enqueue_sequence: observed_sequence,
-                    enqueue_height,
-                    available_after_height: enqueue_height,
-                    expires_at_height: enqueue_height.saturating_add(retention_blocks),
-                },
-                runtime_state,
-                authoritative_pending_mailbox_messages: authoritative_pending,
-            };
-            let execution = app
-                .soracloud_runtime
-                .as_ref()
-                .ok_or_else(|| {
-                    SoracloudRuntimeExecutionError::new(
-                        SoracloudRuntimeExecutionErrorKind::Unavailable,
-                        "Soracloud runtime is unavailable on this ingress node",
-                    )
-                })
-                .and_then(|runtime| runtime.execute_ordered_mailbox(request));
-            return match execution {
-                Ok(response) => soracloud_ordered_mailbox_response(response),
-                Err(error) => soracloud_local_read_error_response(error),
-            };
         }
     };
     let (observed_height, observed_block_hash) = {
@@ -27789,15 +27689,45 @@ async fn handler_post_sorafs_capacity_por_proof(
             iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
         )));
     }
+    use iroha_core::smartcontracts::ValidSingularQuery as _;
+    use iroha_data_model::{
+        query::sorafs::prelude::FindSorafsPinManifest,
+        sorafs::pin_registry::{ManifestDigest, PinStatus},
+    };
+    let received_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| crate::routing::conversion_error("invalid PoR receipt clock".to_owned()))?
+        .as_secs();
     let NoritoJson(dto) = request;
     let proof = crate::routing::decode_por_proof_payload(&dto.proof_b64)?;
     let admitted_provider_key = admitted_por_provider_key(&app, &proof.provider_id).await?;
+    let pin = FindSorafsPinManifest::new(ManifestDigest::new(proof.manifest_digest), None)
+        .execute(&app.state.query_view())
+        .map_err(|err| Error::Query(iroha_data_model::ValidationFail::QueryFailed(err)))?
+        .manifest;
+    if !matches!(pin.status, PinStatus::Approved(_)) {
+        return Err(Error::AppForbidden {
+            code: "sorafs_por_pin_not_approved",
+            message: "scheduled PoR requires an approved finalized pin".to_owned(),
+        });
+    }
+    let evidence = sorafs_node::por::witness::ScheduledPorEvidenceV1 {
+        manifest_digest: *pin.digest.as_bytes(),
+        por_root: pin.por_root,
+        content_length: pin.content_length,
+        received_at,
+        witnesses: crate::routing::decode_bounded_por_base64(
+            &dto.witnesses_b64,
+            "witnesses",
+            sorafs_node::por::witness::POR_WITNESSES_MAX_BYTES_V1,
+        )?,
+    };
     match crate::routing::handle_post_sorafs_record_por_proof(
         app.telemetry.clone(),
         app.sorafs_node.clone(),
         app.sorafs_limits.clone(),
         app.por_coordinator.clone(),
-        proof,
+        (proof, evidence),
         authenticated_signer,
         admitted_provider_key,
     )
@@ -34298,11 +34228,15 @@ async fn handler_ram_lfe_execute(
         "v1/ram-lfe/programs/{program_id}/execute",
     )
     .await?;
-    let caller =
-        authenticate_identifier_owner_request(&app, &headers, &method, &uri, body.as_ref()).await?;
-    let request: routing::RamLfeExecuteRequestDto = norito::json::from_slice(body.as_ref())
-        .map_err(|error| identifier_conversion_error(error.to_string()))?;
-
+    let caller = authenticate_identifier_owner_request(
+        &app,
+        &headers,
+        &method,
+        &uri,
+        body.as_ref(),
+        ram_lfe_execution_body_limit(&app),
+    )
+    .await?;
     let program_id = iroha_data_model::ram_lfe::RamLfeProgramId::from_str(
         program_id_literal.trim(),
     )
@@ -34311,29 +34245,65 @@ async fn handler_ram_lfe_execute(
             iroha_data_model::query::error::QueryExecutionFail::Conversion(err.to_string()),
         ))
     })?;
-    let world = app.state.world_view();
-    let Some(program_policy) = world.ram_lfe_program_policies().get(&program_id).cloned() else {
+    let Some(program_policy) = app
+        .state
+        .world_view()
+        .ram_lfe_program_policies()
+        .get(&program_id)
+        .cloned()
+    else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     if !program_policy.active {
         return Ok(StatusCode::CONFLICT.into_response());
     }
     require_identifier_program_owner(&caller, &program_policy)?;
-    identifier_resolution::require_supported_program_policy(&program_policy)
-        .map_err(|value| identifier_execution_error(&value))?;
+    // Only the ledger policy and the node's chain select the wire format.
+    let taira_bfv = iroha_data_model::is_taira_testnet(app.state.chain_id_ref())
+        && matches!(
+            program_policy.backend,
+            iroha_crypto::RamLfeBackend::BfvAffineV1 | iroha_crypto::RamLfeBackend::BfvProgrammedV1
+        );
+    if !taira_bfv {
+        identifier_resolution::require_supported_program_policy(&program_policy)
+            .map_err(|value| identifier_execution_error(&value))?;
+        if body.len() > OWNER_EXECUTE_MAX_BODY_BYTES {
+            return Ok(canonical_account_body_limit_response());
+        }
+    }
     let Some(resolver) = app.identifier_resolver.as_ref() else {
         return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
     };
-    let draft = derive_ram_lfe_request_draft(
-        resolver,
-        &program_policy,
-        &request,
-        app.state.network_id_ref(),
-    )?;
-    let receipt = resolver
-        .issue_execution_receipt(&program_policy, &draft)
-        .map_err(|value| identifier_execution_error(&value))?;
-    let response = ram_lfe_execute_response(&receipt, &draft);
+    let (draft, receipt) = if taira_bfv {
+        let evaluated =
+            identifier_resolution::taira_bfv::execute(&app, resolver, &program_policy, body)
+                .await?;
+        // The owner or policy may have changed while evaluation was queued.
+        if app
+            .state
+            .world_view()
+            .ram_lfe_program_policies()
+            .get(&program_id)
+            != Some(&program_policy)
+        {
+            return Ok(StatusCode::CONFLICT.into_response());
+        }
+        evaluated
+    } else {
+        let request: routing::RamLfeExecuteRequestDto = norito::json::from_slice(body.as_ref())
+            .map_err(|error| identifier_conversion_error(error.to_string()))?;
+        let draft = derive_ram_lfe_request_draft(
+            resolver,
+            &program_policy,
+            &request,
+            app.state.network_id_ref(),
+        )?;
+        let receipt = resolver
+            .issue_execution_receipt(&program_policy, &draft)
+            .map_err(|value| identifier_execution_error(&value))?;
+        (draft, receipt)
+    };
+    let response = ram_lfe_execute_response(&receipt, &draft)?;
     let response = json_ok(&response)?;
     identifier_resolution::owner_prf::validate_owner_prf_lease(
         draft.executed_at_ms,
@@ -34357,14 +34327,15 @@ async fn handler_ram_lfe_receipt_verify(
         "v1/ram-lfe/receipts/verify",
     )
     .await?;
+    let receipt = request.receipt;
     let output_hash_matches = match request.output_hex.as_deref() {
         Some(output_hex) => match parse_hex_bytes(output_hex, "output_hex") {
-            Ok(output) => Some(
-                iroha_crypto::ram_lfe_output_hash(&output) == request.receipt.payload.output_hash,
-            ),
+            Ok(output) => {
+                Some(iroha_crypto::ram_lfe_output_hash(&output) == receipt.payload.output_hash)
+            }
             Err(err) => {
                 return json_ok(&ram_lfe_receipt_verify_response(
-                    &request.receipt,
+                    &receipt,
                     None,
                     Some(err.to_string()),
                 ));
@@ -34372,33 +34343,34 @@ async fn handler_ram_lfe_receipt_verify(
         },
         None => None,
     };
-    let world = app.state.world_view();
-    let Some(program_policy) = world
+    let Some(program_policy) = app
+        .state
+        .world_view()
         .ram_lfe_program_policies()
-        .get(&request.receipt.payload.program_id)
+        .get(&receipt.payload.program_id)
         .cloned()
     else {
         return json_ok(&ram_lfe_receipt_verify_response(
-            &request.receipt,
+            &receipt,
             output_hash_matches,
             Some(format!(
                 "RAM-LFE program policy {} is not registered",
-                request.receipt.payload.program_id
+                receipt.payload.program_id
             )),
         ));
     };
-    if let Err(error) = identifier_resolution::require_supported_program_policy(&program_policy)
-        .and_then(|()| {
-            request
-                .receipt
-                .payload
-                .backend
-                .require_production_support()
-                .map_err(Into::into)
-        })
+    if !iroha_data_model::is_taira_testnet(app.state.chain_id_ref())
+        && let Err(error) = identifier_resolution::require_supported_program_policy(&program_policy)
+            .and_then(|()| {
+                receipt
+                    .payload
+                    .backend
+                    .require_production_support()
+                    .map_err(Into::into)
+            })
     {
         return json_ok(&ram_lfe_receipt_verify_response(
-            &request.receipt,
+            &receipt,
             output_hash_matches,
             Some(error.to_string()),
         ));
@@ -34412,10 +34384,12 @@ async fn handler_ram_lfe_receipt_verify(
         .try_into()
         .unwrap_or(u64::MAX);
     let validation = iroha_core::smartcontracts::isi::ram_lfe::validate_execution_receipt_at(
-        &request.receipt,
+        &receipt,
         &program_policy,
         now_ms,
         iroha_core::zk_guardrails::guardrails_from_config(&app.state.zk_snapshot()),
+        app.state.chain_id_ref(),
+        app.state.network_id_ref(),
     )
     .err();
     let validation = match (validation, output_hash_matches) {
@@ -34425,7 +34399,7 @@ async fn handler_ram_lfe_receipt_verify(
         (result, _) => result,
     };
     json_ok(&ram_lfe_receipt_verify_response(
-        &request.receipt,
+        &receipt,
         output_hash_matches,
         validation,
     ))
@@ -34462,8 +34436,15 @@ async fn handler_identifier_resolve(
     body: axum::body::Bytes,
 ) -> Result<AxResponse, Error> {
     check_access(&app, &headers, Some(remote.ip()), "v1/identifiers/resolve").await?;
-    let caller =
-        authenticate_identifier_owner_request(&app, &headers, &method, &uri, body.as_ref()).await?;
+    let caller = authenticate_identifier_owner_request(
+        &app,
+        &headers,
+        &method,
+        &uri,
+        body.as_ref(),
+        IDENTIFIER_OWNER_MAX_BODY_BYTES,
+    )
+    .await?;
     let request: routing::IdentifierResolveRequestDto = norito::json::from_slice(body.as_ref())
         .map_err(|error| identifier_conversion_error(error.to_string()))?;
 
@@ -34556,8 +34537,15 @@ async fn handler_identifier_claim_receipt(
         "v1/accounts/{account_id}/identifiers/claim-receipt",
     )
     .await?;
-    let caller =
-        authenticate_identifier_owner_request(&app, &headers, &method, &uri, body.as_ref()).await?;
+    let caller = authenticate_identifier_owner_request(
+        &app,
+        &headers,
+        &method,
+        &uri,
+        body.as_ref(),
+        IDENTIFIER_OWNER_MAX_BODY_BYTES,
+    )
+    .await?;
     let request: routing::IdentifierResolveRequestDto = norito::json::from_slice(body.as_ref())
         .map_err(|error| identifier_conversion_error(error.to_string()))?;
 
@@ -34612,16 +34600,17 @@ async fn handler_identifier_claim_receipt(
                 "prepare cannot contain an opening or phone attestation",
             ));
         }
+        identifier_resolution::require_supported_program_policy(&program_policy)
+            .map_err(|value| identifier_execution_error(&value))?;
+        let attestor = identifier_resolution::identifier_attestor(&policy, &program_policy)
+            .map_err(|error| identifier_conversion_error(error.to_string()))?;
         let normalized = zeroize::Zeroizing::new(
             policy
                 .normalization
                 .normalize(&request.normalized_input)
                 .map_err(|error| identifier_conversion_error(error.to_string()))?,
         );
-        if policy.program_id != program_policy.program_id
-            || policy.owner != program_policy.owner
-            || normalized.as_str() != request.normalized_input.as_str()
-        {
+        if normalized.as_str() != request.normalized_input.as_str() {
             return Err(identifier_conversion_error(
                 "prepare input must match the exact native policy normalization",
             ));
@@ -34638,35 +34627,7 @@ async fn handler_identifier_claim_receipt(
         let output_opening = resolver
             .owner_prf_opening(&program_policy, &execution)
             .map_err(|value| identifier_execution_error(&value))?;
-        let phone_like = policy.id.kind.as_ref() == "phone"
-            || policy.normalization
-                == iroha_data_model::identifier::IdentifierNormalization::PhoneE164
-            || policy.program_id.to_string() == "phone_retail";
-        let phone_retail_canonicality_payload = if phone_like {
-            if !policy.id.is_phone_retail()
-                || policy.normalization
-                    != iroha_data_model::identifier::IdentifierNormalization::PhoneE164
-                || policy.program_id.to_string() != "phone_retail"
-            {
-                return Err(identifier_conversion_error(
-                    "prepare requires the exact phone#retail contract",
-                ));
-            }
-            let key = policy
-                .phone_retail_attestor_public_key
-                .as_ref()
-                .ok_or_else(|| {
-                    identifier_conversion_error(
-                        "phone#retail requires an independently pinned attestor key",
-                    )
-                })?;
-            if key == &program_policy.resolver_public_key
-                || key == &program_policy.output_opening_public_key
-            {
-                return Err(identifier_conversion_error(
-                    "phone attestor must be independent of native resolver and opener",
-                ));
-            }
+        let phone_retail_canonicality_payload = if attestor.is_some() {
             Some(
                 iroha_data_model::identifier::PhoneRetailCanonicalityPayloadV1 {
                     network_id,
@@ -40004,6 +39965,7 @@ impl Torii {
             PIN_REGISTRY => limited_public_get(sorafs::api::handle_get_sorafs_pin_registry, sorafs_body_limit);
             PIN_MANIFEST => limited_public_get(sorafs::api::handle_get_sorafs_pin_manifest, sorafs_body_limit);
             PIN_REGISTER => limited_canonical_signed_post(handler_post_sorafs_register_manifest, sorafs_body_limit);
+            REPAIR_PLAN => limited_canonical_account_post(sorafs::repair_plan::plan_recovery, sorafs_operator_state, 4096, 4096);
             REPAIR_SOURCE => limited_canonical_account_post(sorafs::repair_source::read_chunk, sorafs_operator_state, iroha_data_model::sorafs::repair_source::REPAIR_SOURCE_REQUEST_MAX_BYTES_V1, iroha_data_model::sorafs::repair_source::REPAIR_SOURCE_REQUEST_MAX_BYTES_V1);
             PROVIDER_SOURCE => limited_canonical_account_post(sorafs::provider_source::read_source, sorafs_operator_state, 4096, 4096);
             PROVIDER_ATTESTATION => limited_canonical_account_post(sorafs::provider_attestation::read_attestation, sorafs_operator_state, 4096, 4096);
@@ -41747,15 +41709,22 @@ ingress,
                                 &(format!("program at index {index}: {error}")),
                             )
                         })?;
-                    service.register_program_runtime(
-                        program_cfg.program_id.clone(),
-                        program_cfg.secret.clone(),
-                        program_cfg.hidden_program.clone(),
-                        signer,
-                        program_cfg
-                            .receipt_ttl
-                            .and_then(|ttl| u64::try_from(ttl.as_millis()).ok()),
-                    );
+                    service
+                        .register_program_runtime(
+                            program_cfg.program_id.clone(),
+                            program_cfg.secret.clone(),
+                            program_cfg.hidden_program.clone(),
+                            signer,
+                            program_cfg
+                                .receipt_ttl
+                                .and_then(|ttl| u64::try_from(ttl.as_millis()).ok()),
+                        )
+                        .map_err(|error| {
+                            ToriiBuildError::invalid_configuration(
+                                "ram_lfe.programs[].signer_private_key",
+                                &(format!("program at index {index}: {error}")),
+                            )
+                        })?;
                 }
                 Ok(Some(service))
             })
@@ -42942,6 +42911,8 @@ ingress,
             tx_history_access_policy: self.tx_history_access_policy.clone(),
             telemetry: self.telemetry.clone(),
             soracloud_public_inflight,
+            #[cfg(feature = "app_api")]
+            inrou_routes: Default::default(),
             #[cfg(feature = "app_api")]
             sns_name_cache: Arc::new(sns::SnsNameRecordCache::new()),
             ivm_tooling_inflight,

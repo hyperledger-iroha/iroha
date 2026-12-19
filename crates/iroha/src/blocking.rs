@@ -1161,6 +1161,33 @@ mod tests {
     }
 
     #[test]
+    fn nexus_app_direct_submitter_checks_wait_before_torii_dispatch() {
+        use crate::nexus_app::{NexusFinalizeOptions, NexusToriiSubmitter};
+
+        let (client, sends, _) = accepting_client();
+        let account = client.account_client();
+        let transaction = account
+            .prepare_transaction(crate::client::AccountTransactionDraft::new(
+                Vec::<iroha_data_model::isi::InstructionBox>::new(),
+                FeePaymentIntent::authority(Vec::new(), None),
+                Metadata::default(),
+            ))
+            .and_then(|payload| account.sign_transaction(payload))
+            .expect("build transaction");
+        let options = NexusFinalizeOptions {
+            wait: Some(TransactionWaitOptions {
+                poll_interval: std::time::Duration::ZERO,
+                ..TransactionWaitOptions::default()
+            }),
+        };
+        let error = client
+            .submit_and_wait(&transaction, options)
+            .expect_err("invalid wait");
+        assert_eq!(error.code(), "status_wait_failed");
+        assert_eq!(sends.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn submit_transaction_and_wait_returns_the_exact_applied_hash() {
         let (client, async_sends, _) = accepting_client();
         let transaction = {

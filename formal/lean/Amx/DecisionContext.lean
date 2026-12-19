@@ -17,6 +17,7 @@ pruning pass after each observed height. -/
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn observe(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_block_with_contexts(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_record_with_contexts(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_handoff(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn apply_handoff_retaining_evicted(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for RelayGlobalAmxHandoffV1
 -- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(
@@ -267,15 +268,14 @@ inductive History (p : Participant) : Participant → Prop
   | advanced {q} : History p q → (n : Epoch) → n.number = q.tracker.current.number + 1 →
       (h : Nat) → History p (advancedParticipant q n h)
 
-/-- The data-model handoff first verifies using live authority only. On a stale
-proof it keeps the tracker and can repeat the previous height observation. On a
-current proof it consumes the authenticated successor through the boundary gate. -/
+/-- The data-model handoff first verifies using live authority only. A replay of
+the installed boundary observes the previous epoch's final height again. A
+current proof consumes the authenticated successor through the boundary gate. -/
 def participantHandoff (c : Crypto) (p : Participant) (b : Block) : Option Participant := do
   guard (p.tracker.verify c [] b)
   if b.epoch ≠ p.tracker.current.number then
-    return match p.tracker.previous with
-      | none => p
-      | some previous => p.observe previous.last
+    guard (p.tracker.replaysBoundary c b)
+    return p.observe b.height
   let successor ← p.tracker.next c b
   return movedParticipant p successor
 
@@ -290,13 +290,12 @@ theorem participant_handoff_in_history {c : Crypto} {p q : Participant} {b : Blo
     contradiction
   | true =>
     by_cases stale : b.epoch ≠ p.tracker.current.number
-    · cases old : p.tracker.previous with
-      | none =>
-        simp [participantHandoff,verified,guard,stale,old] at ok
-        subst q
-        exact .start
-      | some prior =>
-        simp [participantHandoff,verified,guard,stale,old] at ok
+    · cases replay : p.tracker.replaysBoundary c b with
+      | false =>
+        simp [participantHandoff,verified,guard,stale,replay] at ok
+        contradiction
+      | true =>
+        simp [participantHandoff,verified,guard,stale,replay] at ok
         subst q
         exact .observed .start _
     · cases next : p.tracker.next c b with

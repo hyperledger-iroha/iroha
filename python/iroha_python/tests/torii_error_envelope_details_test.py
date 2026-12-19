@@ -34,7 +34,7 @@ from iroha_torii_client.errors import (
     ToriiUnavailableError,
 )
 
-from .helpers import RecordingSession
+from .helpers import RecordingSession, signed_transaction_fixture
 
 NORITO = "application/x-norito"
 JSON_TYPE = "application/json; charset=utf-8"
@@ -354,7 +354,7 @@ def test_transaction_submission_exposes_queue_rejection_and_retry_details(name, 
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
     client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
     with pytest.raises(ToriiError) as raised:
-        client.submit_transaction(b"\x01signed-transaction")
+        client.submit_transaction(signed_transaction_fixture()[0])
     error = raised.value
     assert type(error) is _SUBMISSION_ERRORS[entry["status"]]
     assert (error.status, error.code, error.message) == (entry["status"], entry["code"], entry["message"])
@@ -372,7 +372,7 @@ def test_transaction_submission_keeps_an_observation_envelope_opaque():
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
     client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
     with pytest.raises(ToriiNotFoundError) as raised:
-        client.submit_transaction(b"\x01signed-transaction")
+        client.submit_transaction(signed_transaction_fixture()[0])
     assert (raised.value.code, raised.value.details) == (None, {})
 
 

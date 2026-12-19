@@ -340,17 +340,14 @@ impl PricedSettlementIntentV1 {
         if self.swap.pool_id != config.pool_id || self.swap.config_digest != config.digest() {
             return Err(invalid);
         }
-        #[expect(
-            clippy::suspicious_operation_groupings,
-            reason = "each leg field is compared with the binding field it must equal; \
-                      the binding names the leg's note pool `note_pool_id`"
-        )]
         let side_matches = |leg: Option<&PrivateSettlementBundleLegMaterialV1>,
                             binding: &super::SwapAssetBindingV1| {
             leg.is_some_and(|leg| {
-                leg.route == binding.route
-                    && leg.pool_id == binding.note_pool_id
-                    && leg.asset_binding_commitment == binding.asset_binding_commitment
+                super::SwapAssetBindingV1 {
+                    route: leg.route,
+                    note_pool_id: leg.pool_id,
+                    asset_binding_commitment: leg.asset_binding_commitment,
+                } == *binding
             })
         };
         if !side_matches(self.paying_leg(), config.input_binding(self.swap.direction))

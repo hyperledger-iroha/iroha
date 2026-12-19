@@ -20,7 +20,14 @@ This crate hosts cross-component tests for Iroha.
   behavior are covered by the deterministic simulator
   (`cargo test -p iroha_sumeragi --features sim`, `specs/sumeragi.md` §13).
 - Target a harness directly with `cargo test -p integration_tests --test <harness>`.
-- Native SCCP genesis and finality: `cargo test -p integration_tests --test sccp_lanes -- --nocapture` requires four production validator processes, genuine NPoS registrations before SCCP initialization, an ordinary committed transaction and the same certified SCCP result on every peer, each authenticated against signed genesis with an exact quorum. It also rejects a privileged SCCP proposal while the qualified Parliament ballot is unavailable. No `parliament-test-signers` feature is used; this smoke test does not qualify an external value corridor. After success it exports only public signed genesis, the initial generation and an original live certificate to `target/sccp-continuation/live-fourpeer-sccp.json` for independent destination checkpoint replay.
+- Run `cargo test -p integration_tests --test consensus_and_da taikai_da:: -- --test-threads=1`
+  with `IROHA_TEST_REQUIRE_NETWORK=1` and `TEST_NETWORK_BIN_IROHAD` pointing
+  to the matching daemon. The [Taikai fixtures](../specs/taikai_ingest_plan.md)
+  cover paid openings, restart, spool expiry and parity repair from the
+  second operator's local store after the first peer stops. The
+  [opt-in FFmpeg test](../specs/taikai_ingest_plan.md#decode-a-mirrored-stream-after-losing-the-first-operator)
+  runs two CLI watchers and decodes both renditions from the surviving shards.
+- Native SCCP genesis and finality: `cargo test -p integration_tests --test sccp_lanes -- --nocapture` requires four production validator processes, genuine NPoS registrations before SCCP initialization, an ordinary committed transaction and the same certified SCCP result on every peer, each authenticated against signed genesis with an exact quorum. It also rejects a privileged SCCP proposal while the qualified Parliament ballot is unavailable. No `parliament-test-signers` feature is used; this smoke test does not qualify an external value corridor. After success it exports only public signed genesis, the initial generation and an original live certificate to `target/sccp-continuation/live-fourpeer-sccp.json` for independent destination checkpoint replay. For concurrent runs set `IROHA_TEST_SCCP_EVIDENCE_DIR` to a fresh private directory per invocation. The checkpoint, heartbeat progress, rotation and forgery exports use the same directory.
 - Native payment receipt and customer credit: `cargo test -p integration_tests --test core_api native_payment_receipt:: -- --nocapture` joins actual Core execution and nonzero fees to independently genesis-pinned SDK verification and the durable bank inbox/outbox. It covers distinct carriers for one payer-owned intent, insufficient funds, rejection of the duplicate as a successful receipt, recovery after certified replay, and credit recovery at the final block without successor traffic. A separately finalized full return uses one receiver-owned identity across gateways and restart, charges once, and preserves the original successful receipt. Its four fixture validators certify execution in process; it does not qualify a deployed four-peer network.
 - Real native payment recovery: `cargo test -p integration_tests --test core_api native_payment_network:: -- --nocapture` requires four live validator processes, a funded payer and a nonzero fee. It restarts all validators and the payment/inbox owners, reauthenticates the final payment from independent genesis pins, retries from a second gateway journal and checks one monetary effect and one customer credit without producing a successor block. A skipped network startup fails this acceptance scenario.
 - The explicit KAGEMUSHA network setup exporter is
@@ -163,32 +170,63 @@ last administrative role is irreversible through ordinary genesis-only issuance.
 Run this ignored case with the same three-root permit settings below, replacing
 the test filter. It requires the current full-World disclosure containment gate.
 
-Build the same-source daemon first. Run with an isolated permit directory and
-three available network slots; the tests fail immediately when the permit
-prerequisite is absent. They never change process-global environment settings or
-skip failed startup:
+Build the ordinary validator and the disposable crash probe from the same
+source. Run with three network slots and an isolated permit directory. The
+Unix crash cases require the probe. Failed startup fails the test.
 
 ```sh
-scripts/cargo_fast.sh --stable-local-metadata --incremental -- build -p irohad --bin iroha3d
-amx_run=$(mktemp -d)
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- build --locked -p irohad --bin iroha3d
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+  build --locked -p irohad --bin iroha_test_amx_crash --features test-network-disposable-broker
+umask 077
+amx_run=$(mktemp -d "$HOME/.amx.XXXXXXXX")
 mkdir "$amx_run/permits" "$amx_run/networks"
 env -u IROHA_TEST_SERIALIZE_NETWORKS \
   IROHA_TEST_NETWORK_PARALLELISM=3 \
   IROHA_TEST_NETWORK_PERMIT_DIR="$amx_run/permits" \
-  TEST_NETWORK_TMP_DIR="$amx_run/networks" IROHA_TEST_NETWORK_KEEP_DIRS=1 \
+  TEST_NETWORK_TMP_DIR="$amx_run/networks" \
   TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" \
+  TEST_NETWORK_BIN_IROHAD_AMX_CRASH="$PWD/target/debug/iroha_test_amx_crash" \
   IROHA_TEST_SKIP_BUILD=1 IROHA_TEST_REQUIRE_NETWORK=1 \
   scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
-  test -p integration_tests --test core_api native_amx_network:: \
+  test --locked -p integration_tests --test core_api native_amx_network:: \
   -- --ignored --test-threads=1 --nocapture
 ```
 
-The isolated network directory preserves peer logs and prevents this run's
-temporary-directory pruning from touching another test's files.
+Each `native_amx_network::crashes::` case commits Begin before the first Global
+relay launch. Only the bank relays run during setup. One disposable Global
+validator then exits at the selected publication of Bank A's Prepare.
+The harness requires exit 71, an owner-only workflow ID
+receipt and the expected on-disk journal state. It resumes with the ordinary
+validator, checks the original identity and any retained signed wire against
+the certified Prepare, and reconciles the three roots' fees and balances.
+Each of the ten cuts uses new roots and ends without successor traffic.
+After a peer restart the diagnostic status GET may lose a pooled connection.
+The fixture allows one fresh GET within the same observation deadline. A second
+transport failure reports both error categories and stops the read. Only a
+successful response schedules proof reads. Neither a status height nor a
+transport failure establishes delivery or authorizes a transaction retry.
 
 The healthy case restarts all twelve validators and the relay journals at the
 final quiescent tips, rechecks the exact settlement carriers and requires no
-successor blocks. The silent-bank case stops all four bank B validators after
+successor blocks. The final polling round starts after the entire quiet interval
+so each validator is checked again. Misaligned heights reset the interval.
+Every validator reopens its own signed genesis under the
+original expected hash. Service restart requires current-run HTTP readiness
+and applied State on all four validators within the same 120-second deadline.
+Observers compare the complete signed wire digest as well as
+the transaction identifier and reject a second successful Prepare or Settle.
+The fee audit authenticates principal supply and checks the full inventory of
+asset keys for residual escrow or an unexpected holder.
+
+The refusal case gives bank B an approved debit larger than its balance. It
+interrupts the resulting signed No while only two Global voters are available.
+Bank A replaces its grant with changed terms after Yes. Its escrow survives
+the lost quorum, the local permission change and a restart with delivery of
+the certified Abort withheld. The test compares the recovered No to its
+original journal bytes, then checks the bank refund, fees and final tips.
+
+The silent-bank case stops all four bank B validators after
 owner consent while leaving its delivery route configured. It verifies bank A's Yes on Global before
 expiry, restarts the Global service before the signed time boundary, and requires
 the original Abort to come from its actual paid Expire carrier below the height
@@ -210,6 +248,11 @@ the original successful carrier, execution-output hash, fee receipt and Decision
 This P0 isolation deliberately pauses the Global relay and is separate from the
 autonomous healthy/idle-finality cases above.
 
+Each bank must accept the authenticated Global header and result for each of
+the three boundaries in order. The final fee audit checks the same signed
+handoff carriers exactly once, including their heights and wire digests.
+A repeated earlier boundary cannot substitute for its successor.
+
 The rotation audit authenticates every H2-through-tip input and execution output
 under finite bounds (193 Global blocks; at most ten per bank). It derives initial fee
 supply from original signed-genesis mints, verifies complete `world.assets` key
@@ -220,6 +263,11 @@ Bank fee accounts are reconstructed
 from exact genesis funding, successful transfers and carrier fees. Global staking
 custody remains under the existing native committee monetary owner; this audit
 does not duplicate its executor. Ordinary query errors never establish absence.
+Use a short absolute path under a trusted home directory for the Unix broker.
+Every ancestor must be owned by the current user or root and must exclude
+group and other writes. A private child of a shared temporary directory still
+fails this check. The full socket path must fit the platform limit.
+
 The rotation case uses the same isolated three-root permit settings, replacing
 `--test core_api native_amx_network::` above with
 `--test sumeragi_npos_committee_transition amx_rotation::original_epoch_zero_commit_releases_paid_escrow_after_real_four_seven_four_rotation_and_restart`.
@@ -324,6 +372,74 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   privacy proof, retaining every native proof and committee check. The ordinary
   `atomic-private-settlement-release` feature supports the explicit CPU fault,
   leakage and benchmark workloads without compiling the smoke entrypoint.
+- For wallet pool reuse, build `iroha3d` from this checkout with
+  `--release --features test-network-private-settlement-route-control`.
+  Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to its absolute path,
+  `IROHA_TEST_REQUIRE_NETWORK=1`, `IROHA_TEST_SKIP_BUILD=1` and `RAYON_NUM_THREADS=8`.
+  Run `cargo test --locked --release -p integration_tests --test nexus_and_streaming --features atomic-private-settlement-smoke nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_wallet_pool_reuse -- --ignored --exact --nocapture --test-threads=1`.
+  On Unix this starts 16 validators and 16 separate wallet processes for five
+  settlements on the same three pools. Each payment has a fresh post-Finalize
+  scan to verify the append order and full frontier before change can be reused.
+  Wallet steps and payment preparation retain the 300 s finality timeout and
+  remaining case budget. Every finality GET, including a permitted retry after
+  a typed capacity refusal, counts against the same 64 reads for that scan.
+  Before the first wallet starts, all 16 validators must agree on the funded
+  state at the exact activation height. Each wallet step requires the latest
+  completed cut. The wallet still verifies finality and the private context
+  independently. Before approving each leg the auditor waits for all four committee members
+  to present the same signed view at the payment's `authority_context_height`,
+  then checks each member's audited proof. Even unanimous agreement at a
+  different height fails. This observation uses the original payment deadline.
+  Eleven `APS_N16_V1` records report reopened wallet positions.
+  Five `APS_N16_FINALIZED_V1` records report verified proofs and exactly-once
+  effects. Require the test to pass after the final recipient scans the history.
+  For repeated runs, set `IROHA_TEST_NETWORK_START_ATTEMPTS=1` and run the exact
+  test once per empty private temporary directory with the same two binaries.
+  Count every attempt, including startup failures. Record only public counters
+  and closed failure categories. A failed wallet child can report its phase
+  and category in `APS_N16_FAILURE_V1`. Keep its private streams out of reports.
+  A context read can report `http_429`, `http_503` or `http_other` after
+  admission handling. These statuses cannot establish a cause or authorize a retry.
+  For a failed availability quorum, record the verified share count and the
+  SDK's per-roster transport categories. Distinguish that failure from an
+  auditor waiting for the quorum view or for a particular member's view.
+  A transport error cannot establish whether a signed upload took effect.
+- For concurrent wallet recovery use the same daemon, network settings and
+  one-attempt rule. Run `cargo test --locked --release -p integration_tests --test nexus_and_streaming --features atomic-private-settlement-smoke nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_disjoint_wallet_recovery -- --ignored --exact --nocapture --test-threads=1`.
+  Two wallet operations prove disjoint spends at the same cut on all three
+  pools. The journal observer holds each operation after durable Prepare and
+  Register. The received-note spend registers first. The change spend finalizes
+  first. All 16 validators must report both registrations together, then the
+  exact surviving registration, then empty locks. Each Commit must still be
+  pending on every validator before submission of its Finalize. Both original
+  signed Finalize carriers are retransmitted after the pair settles.
+  The first pair uses a reopened recipient. A separate change payment advances
+  all pools after backup and before restore. The second pair uses the restored
+  recipient after catch-up. Require 18 separate wallet children, 12
+  `APS_N16_V1` positions, two `APS_N16_OVERLAP_V1` and two
+  `APS_N16_SURVIVOR_V1` observations, six `APS_N16_FINALIZED_V1` records and
+  a successful terminal result after the destination scans all six receipts.
+  Each pair shares the existing payment deadline. This exercise uses separate
+  registration blocks.
+- For same-block registration use the ordinary `iroha3d` built from the same
+  source. Set `TEST_NETWORK_BIN_IROHAD` to its absolute path,
+  `IROHA_TEST_REQUIRE_NETWORK=1`, `IROHA_TEST_SKIP_BUILD=1` and
+  `IROHA_TEST_NETWORK_START_ATTEMPTS=1`. Run
+  `cargo test --locked --release -p integration_tests --test nexus_and_streaming --features atomic-private-settlement-smoke nexus::atomic_private_settlement_localnet::atomic_private_settlement_padding_class_cases::pool_head::disjoint_spends_share_one_registration_block -- --ignored --exact --nocapture --test-threads=1`.
+  Four Global validators and two four-voter committees run in 12 processes.
+  All five bundles use the same two pools at epoch 1. Each voter must serve
+  the original audited proof for its leg. Send the same signed batch once
+  to each Global validator and require four full ordered acknowledgements.
+  Require four distinct successful registration carriers in one certified
+  block and four later finalizations using the original proofs. At each of
+  the five heights, every process must return both complete frontiers under
+  the same certified World root. Check
+  the ordered receipt prefix, exact spent and output keys, and unchanged
+  surviving locks as their count falls from 68 to 51, 34, 17 and zero.
+  The fifth bundle shares one positive input. Require zero verified Prepare
+  votes and four explicit refusals while the input is locked and again after
+  it is spent. The committee redacts its reason. The test independently checks
+  `ReplayConflict` against the certified winner's spent keys.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon
@@ -613,8 +729,16 @@ at `k − 1`, every other stripe at `k`, and the same acquisition pending throug
 duplicate deliveries. The source releases only the first parity coordinate of that
 stripe, so the observer must reconstruct the missing systematic row. Recovery must produce signed body custody,
 application of the original certified result, and the target account in local
-State. Production workload and committee-size qualification are tracked in
-`specs/sumeragi_goals.md`.
+State. For each larger size, select
+`rs16_last_row::production_committee_recovers_on_the_last_required_signed_row`
+with the same committee variable and ignored-test flags as voter loss. Allow
+one extra daemon for the observer. The nightly `ci/sumeragi_last_row.sh committees`
+step checks all sizes with the executables pinned by the four-validator run.
+Each case verifies the actual signing committee and counts every clean process
+exit, including the observer restart or all returning voters. The `prove` phase
+verifies the retained matrix hashes and checks all ten observer admission
+histories against the Lean readiness rule. Each daemon test runs with a single
+startup attempt so that a replacement network cannot hide an earlier failure.
 
 The separately selected macOS
 `rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits` measures
@@ -674,6 +798,9 @@ cargo nextest run --locked -p integration_tests --test sumeragi --run-ignored on
 IROHA_RS16_QUALIFICATION_COMMITTEE=7 cargo nextest run --locked -p integration_tests \
   --test sumeragi --run-ignored only --no-tests=fail --test-threads=1 \
   -E 'test(/^rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality$/)'
+IROHA_RS16_QUALIFICATION_COMMITTEE=7 cargo nextest run --locked -p integration_tests \
+  --test sumeragi --run-ignored only --no-tests=fail --test-threads=1 --success-output immediate \
+  -E 'test(/^rs16_last_row::production_committee_recovers_on_the_last_required_signed_row$/)'
 ```
 
 Repeat the last command independently for each larger committee.
@@ -952,11 +1079,10 @@ settings fail immediately rather than hanging on the second root. The separate
 four-validator fixture needs one permit and logs the SHA-256 of its exact compiled
 and deployed artifact for comparison with the component benchmark.
 
-The test is ignored until both roots can activate game partitions through governance.
-The draft route refuses `iroha.game_partition.v1` on its own; the only draftable route,
-`iroha.runtime.native_game_capture.v1`, refuses the unreserved export and import this
-scenario and the daemon's delivery worker use, and Parliament cannot yet enact any runtime
-change set (next section).
+The independent-root test stays ignored until both roots can activate game partitions
+through governance and the scenario and daemon delivery worker use certified reservations.
+The draft route refuses `iroha.game_partition.v1` on its own. The draftable
+`iroha.runtime.native_game_capture.v1` rejects the unreserved export and import used here.
 
 ### Governed runtime activation
 
@@ -972,13 +1098,19 @@ signed carriers reach the effective height, where every peer must report the act
 successor selection and a release that executes it. There is no configuration toggle, no
 injected certificate or record, and no fixture activation.
 
-On this release the path stops at Parliament approval: a runtime-upgrade attempt ends in the
-Policy Jury's hidden ballot, the baseline's is the retired timed-OVN ballot, and the anonymous
-ballot family is itself an inactive addition that enacts nothing
-(`ParliamentApprovalUnavailable`). `governed_activation_reaches_parliament_and_schedules_nothing_without_it`
-runs every earlier step on four `NPoS` validators and checks that no node attests and no
-selection moves past the effective height;
-`four_validators_activate_the_anonymous_ballot_family_through_parliament` is the complete
-path and stays ignored until Parliament can enact the change set. Run the first with
-`cargo test -p integration_tests --test core_api governed_activation:: -- --nocapture --test-threads=1`
-against a same-source `iroha3d`.
+This fixture stops at Parliament approval (`ParliamentApprovalUnavailable`). The baseline
+requires the Policy Jury's retired timed-OVN ballot and has no authority to bootstrap the
+anonymous family. Its draft includes the G3 result service and all five World tables.
+The four-validator control checks the draft and verifies that no node attests or changes
+selection without approval. The positive baseline activation test stays ignored. Run the
+control against a same-source `iroha3d` with
+`IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api governed_activation::governed_activation_reaches_parliament_and_schedules_nothing_without_it -- --exact`.
+
+The [deployment-specific bootstrap](../specs/runtime/taira_parliament_bootstrap_v1.md)
+binds a proposer and enables runtime proposals only after activation. The Core
+`universal_g3_` tests use a local bootstrap certificate and compact ballot records for
+three separate additions (multisig registration, C10 and runtime lifecycle). Each test
+restores the same enacted G3 schedule twice to check lapse with three statements and
+activation with all four. Run `cargo test --locked -p iroha_core --lib universal_g3_`
+for World snapshot and block-start coverage. Real-peer enactment and ballot qualification
+remain separate.

@@ -34,9 +34,9 @@ use iroha_data_model::{
     NetworkId,
     governance::{
         anonymous_ballot::{
-            AnonymousBallotCodecErrorV1, AnonymousBallotRejectionV1, BallotClosureErrorV1,
-            BallotClosureRecordV1, BallotContextErrorV1, BallotScopeV1, Digest512, NullifierV1,
-            SealedCredentialListPublishedV1,
+            AnonymousBallotCodecErrorV1, AnonymousBallotCorpusEntryV1, AnonymousBallotRejectionV1,
+            BallotClosureErrorV1, BallotClosureRecordV1, BallotContextErrorV1, BallotScopeV1,
+            Digest512, NullifierV1, SealedCredentialListPublishedV1,
         },
         types::ProposalContentId,
     },
@@ -216,6 +216,14 @@ pub enum InvalidEvidenceV1 {
         /// The recorded result.
         recorded: RecordedBallotResultV1,
     },
+    /// An accepted ballot is absent from the claimed board or has different public fields.
+    #[error("claimed board disagrees with the accepted input {input_index} at height {height}")]
+    BoardEntry {
+        /// Height of the original ballot.
+        height: u64,
+        /// Physical input index of the original ballot.
+        input_index: u32,
+    },
     /// An accepted ballot could not be appended to the rebuilt corpus.
     #[error("the rebuilt corpus refuses input {input_index} of block {height}: {error}")]
     Corpus {
@@ -284,7 +292,7 @@ pub enum ResourceUnavailableV1 {
     /// retains the original refusal without concluding that the list is invalid.
     #[error("the seal's list cannot be decoded locally: {0}")]
     SealedList(norito::core::DecodeLocalRefusal),
-    /// The empty corpus could not be computed.
+    /// A corpus or closure digest could not be computed.
     #[error(transparent)]
     Corpus(CorpusErrorV1),
 }
@@ -518,6 +526,7 @@ fn replay_block(
     block: &ReplayBlockV1,
     corpus: &mut CorpusAccumulatorV1,
     tally: &mut Tally,
+    entries: Option<&[AnonymousBallotCorpusEntryV1]>,
 ) -> Verdict<()> {
     let target = *request.context.scope();
     let Some(height) = NonZeroU64::new(block.height) else {
@@ -593,11 +602,28 @@ fn replay_block(
         }
         match decision {
             BlockBallotDecisionV1::Accepted(entry) => {
-                if let Err(error) = corpus.append(&entry) {
-                    return invalid(InvalidEvidenceV1::Corpus {
+                let index = match corpus.append(&entry) {
+                    Ok(index) => index,
+                    Err(error) if error.is_local() => {
+                        return Err(FullVerificationV1::ResourceUnavailable(
+                            ResourceUnavailableV1::Corpus(error),
+                        ));
+                    }
+                    Err(error) => {
+                        return invalid(InvalidEvidenceV1::Corpus {
+                            height: block.height,
+                            input_index,
+                            error,
+                        });
+                    }
+                };
+                if let Some(entries) = entries
+                    && usize::try_from(index).ok().and_then(|i| entries.get(i))
+                        != Some(entry.as_ref())
+                {
+                    return invalid(InvalidEvidenceV1::BoardEntry {
                         height: block.height,
                         input_index,
-                        error,
                     });
                 }
             }
@@ -648,7 +674,11 @@ fn check_rebuilt_record(
 }
 
 /// The verification itself, with early exits.
-fn run<I>(request: &FullVerificationRequestV1, blocks: I) -> Verdict<FullVerificationReportV1>
+fn run<I>(
+    request: &FullVerificationRequestV1,
+    blocks: I,
+    entries: Option<&[AnonymousBallotCorpusEntryV1]>,
+) -> Verdict<FullVerificationReportV1>
 where
     I: IntoIterator<Item = Result<ReplayBlockV1, ReplaySourceErrorV1>>,
 {
@@ -690,7 +720,15 @@ where
             });
         };
         check_block_position(&anchors, expected, previous_time, &block)?;
-        replay_block(request, &contexts, &window, &block, &mut corpus, &mut tally)?;
+        replay_block(
+            request,
+            &contexts,
+            &window,
+            &block,
+            &mut corpus,
+            &mut tally,
+            entries,
+        )?;
         tally.blocks += 1;
         previous_time = Some(block.timestamp_ms);
         next = block
@@ -710,6 +748,11 @@ where
     )
     .or_else(|error| invalid(InvalidEvidenceV1::Closure(error)))?;
     check_rebuilt_record(&request.closure_record, &rebuilt)?;
+    if let Some(entries) = entries
+        && usize::try_from(corpus.accepted()) != Ok(entries.len())
+    {
+        return invalid(InvalidEvidenceV1::ClosureRecordField { field: "entries" });
+    }
     let result_root = rebuilt.result_root().map_err(|error| {
         FullVerificationV1::ResourceUnavailable(ResourceUnavailableV1::Corpus(
             CorpusErrorV1::Codec(error),
@@ -742,7 +785,19 @@ pub fn verify_full_v1<I>(request: &FullVerificationRequestV1, blocks: I) -> Full
 where
     I: IntoIterator<Item = Result<ReplayBlockV1, ReplaySourceErrorV1>>,
 {
-    match run(request, blocks) {
+    verify_board_interval(request, blocks, None)
+}
+
+/// The finalized reader additionally checks every compact entry of the supplied board.
+pub(crate) fn verify_board_interval<I>(
+    request: &FullVerificationRequestV1,
+    blocks: I,
+    entries: Option<&[AnonymousBallotCorpusEntryV1]>,
+) -> FullVerificationV1
+where
+    I: IntoIterator<Item = Result<ReplayBlockV1, ReplaySourceErrorV1>>,
+{
+    match run(request, blocks, entries) {
         Ok(report) => FullVerificationV1::IndependentFullVerification(Box::new(report)),
         Err(verdict) => verdict,
     }
@@ -987,6 +1042,39 @@ mod tests {
         assert_eq!(report.rejected_duplicate, 2);
         assert_eq!(record.outcome, BallotOutcomeV1::Approved);
         assert_eq!((record.aye, record.nay, record.abstain), (2, 1, 0));
+    }
+
+    #[test]
+    fn a_claimed_board_matches_every_accepted_entry_in_physical_order() {
+        let request = request();
+        let mut entries = vec![
+            entry(AYE_0, 100, 0),
+            entry(NAY_1, 101, 0),
+            entry(AYE_2, 102, 1),
+        ];
+        let verify = |claimed: &[AnonymousBallotCorpusEntryV1]| {
+            verify_board_interval(&request, blocks().into_iter().map(Ok), Some(claimed))
+        };
+        assert!(matches!(
+            verify(&entries),
+            FullVerificationV1::IndependentFullVerification(_)
+        ));
+        entries[1].input_index = 1;
+        assert_eq!(
+            verify(&entries),
+            FullVerificationV1::InvalidEvidence(InvalidEvidenceV1::BoardEntry {
+                height: 101,
+                input_index: 0,
+            })
+        );
+        entries[1].input_index = 0;
+        entries.push(entry(ABSTAIN_3, 103, 0));
+        assert_eq!(
+            verify(&entries),
+            FullVerificationV1::InvalidEvidence(InvalidEvidenceV1::ClosureRecordField {
+                field: "entries"
+            })
+        );
     }
 
     #[test]

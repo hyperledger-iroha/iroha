@@ -77,6 +77,8 @@ structure Pin where
 /-- Everything a handler reads that no soracloud instruction writes. -/
 structure Env where
   height : Nat
+  /-- The governed service permission is selected and unrestricted on this root. -/
+  servicePermissionActive : Bool
   /-- `block_unix_timestamp_ms`. -/
   rawMs : Nat
   /-- `current_tx_hash`. -/

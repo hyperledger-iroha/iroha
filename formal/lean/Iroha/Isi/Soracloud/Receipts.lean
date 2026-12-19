@@ -196,7 +196,8 @@ isi "soracloud::SetSoracloudRuntimeState" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudRuntimeState {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_runtime_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_service_runtime_authority(",
-    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments("]
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn resolve_inrou_assignments_with_reservations("]
   model := SetRuntime.exec
   characterization := [SetRuntime.ok]
   effects := [SetRuntime.within]

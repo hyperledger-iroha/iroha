@@ -33,6 +33,7 @@ pub use iroha_crypto::bls::consensus::DST_SIG;
 use iroha_crypto::bls::consensus::{
     ConsensusAggregateScratch, ConsensusDigest, key_validate, verify_fast_aggregate_committed,
 };
+use iroha_data_model::sccp::{deployment::SccpCommitteePinV1, generation::SccpGenerationCauseV1};
 pub use iroha_data_model::sumeragi_finality::{
     RESULT_TAG,
     certified_result::{
@@ -374,6 +375,36 @@ pub fn checkpoint_id(header: &[u8; X_LEN]) -> [u8; 32] {
     keccak256(&[header])
 }
 
+/// Expected G2 cause of a genuine rotation between the two signed committee roots.
+/// The caller first establishes that a handoff exists. A G7 resync has no rotation.
+#[must_use]
+pub fn rotation_cause(current: [u8; 32], next: [u8; 32]) -> SccpGenerationCauseV1 {
+    if current == next {
+        SccpGenerationCauseV1::Heartbeat
+    } else {
+        SccpGenerationCauseV1::KeyChange
+    }
+}
+
+/// Check §4.10 progress for an authenticated handoff. The outgoing committee
+/// must reach the previous pin under this verifier. The reviewed floor applies
+/// to the installed successor, including reproof after a verifier change.
+#[must_use]
+pub fn rotation_advances(
+    header: &SccpFinalityHeaderV1,
+    previous: &SccpCommitteePinV1,
+    reviewed_floor: u64,
+) -> bool {
+    header.is_active()
+        && header.is_rotation()
+        && header.generation() >= previous.generation
+        && header.height() >= previous.start_height
+        && header
+            .generation()
+            .checked_add(1)
+            .is_some_and(|installed| installed >= reviewed_floor)
+}
+
 /// What a verified certificate establishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedCertificateV1 {
@@ -701,6 +732,21 @@ mod tests {
         *,
     };
 
+    #[test]
+    fn genuine_rotation_cause_depends_on_both_signed_roots() {
+        let current = [3; 32];
+        assert_eq!(
+            rotation_cause(current, current),
+            SccpGenerationCauseV1::Heartbeat
+        );
+        let mut changed = current;
+        changed[31] ^= 1;
+        assert_eq!(
+            rotation_cause(current, changed),
+            SccpGenerationCauseV1::KeyChange
+        );
+    }
+
     /// Block time of the §11.2 worked examples.
     const T0: u64 = 1_790_000_000_000;
     const INSTANCE: [u8; 32] = [0x77; 32];
@@ -745,6 +791,30 @@ mod tests {
 
     fn header_of(fields: &SccpFinalityHeaderFieldsV1) -> SccpFinalityHeaderV1 {
         SccpFinalityHeaderV1::from_fields(fields).unwrap()
+    }
+
+    #[test]
+    fn reviewed_floor_binds_the_installed_generation_without_allowing_replay() {
+        let header = header_of(&heartbeat_example());
+        let mut previous = SccpCommitteePinV1 {
+            generation: header.generation(),
+            start_height: header.height(),
+            committee_root: header.committee_root(),
+            until_ms: T0 + 1,
+        };
+        let installed = header.generation() + 1;
+        assert!(rotation_advances(&header, &previous, installed));
+        assert!(!rotation_advances(&header, &previous, installed + 1));
+        previous.start_height += 1;
+        assert!(!rotation_advances(&header, &previous, installed));
+        previous.start_height = 1;
+        assert!(!rotation_advances(
+            &header_of(&non_rotation_example()),
+            &previous,
+            1
+        ));
+        previous.generation = installed;
+        assert!(!rotation_advances(&header, &previous, installed));
     }
 
     /// `QC_FIXED` of §11.2: epoch 2, context `0x88^32`, view 1, `bh = 0x99^32`,

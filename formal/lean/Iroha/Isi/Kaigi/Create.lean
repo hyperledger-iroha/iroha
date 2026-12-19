@@ -15,16 +15,18 @@ def allowed (f : State) (l : Ledger) (d : Nat) (relay : AccountId) : Bool :=
     ((f.lineage.component relay).find? xs.contains).any fun m => shares f.lineage l m relay == some true
 
 /-- One hop resolves to a live, allowed, registered descriptor with exactly this key. -/
-def hopOk (ctx : Ctx) (f : State) (l : Ledger) (h : Hop) : Bool :=
+def hopOk (ctx : Ctx) (f : State) (l : Ledger) (expiry : Nat) (h : Hop) : Bool :=
   (relayDomain f l h.relay).any fun d => allowed f l d h.relay &&
-    (f.relays d h.relay).any fun r => ctx.pure_.keyOk r.key && r.bandwidth != 0 && r.key == h.key
+    (f.registry.find? fun x => x.1 == h.relay).map (·.2) == some d &&
+    (f.relays d h.relay).any fun r => ctx.pure_.keyOk r.key && r.bandwidth != 0 && r.key == h.key &&
+      decide (relayLeaseMs ≤ r.leaseExpiry ∧ expiry ≤ r.leaseExpiry ∧ r.leaseExpiry ≤ ctx.now + relayLeaseMs)
 
 /-- `ensure_manifest_relays_registered`. -/
 def manifestLive (ctx : Ctx) (f : State) (l : Ledger) (m : Manifest) : Bool :=
   decide (ctx.now < m.expiry) && f.lineage.graphOk (m.hops.map (·.relay)) &&
   m.hops.all (fun h => ((active f.lineage l h.relay).bind id).isSome) &&
   decide (m.hops.map fun h => (active f.lineage l h.relay).bind id).Nodup &&
-  m.hops.all (hopOk ctx f l)
+  m.hops.all (hopOk ctx f l m.expiry)
 
 /-! ## Create -/
 
@@ -36,6 +38,8 @@ structure CreateArgs where
   isPrivate : Bool
   manifest : Option Manifest
   rest : Nat
+  authenticated : Bool
+  rate : Nat
   artifacts : Artifacts
   deriving DecidableEq
 
@@ -64,6 +68,10 @@ def createdRecord (ctx : Ctx) (a : CreateArgs) : Record where
   participants := []
   noted := []
   rest := a.rest
+  authenticated := a.authenticated
+  admission := []
+  hostOtherEntries := 0
+  rate := a.rate
 
 def createGuards (ctx : Ctx) (w : World State) (who : AccountId) (a : CreateArgs) : Guards :=
   [ (a.limit.all (fun n => n != 0 && decide (n ≤ maxParticipants)), .malformed),
@@ -135,7 +143,15 @@ isi "iroha.instruction.v1::kaigi::CreateKaigi" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl ExecuteKaigiAuthorized for CreateKaigi",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_record_with_previous_dependencies",
-    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_kaigi_record_v1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub fn validate_kaigi_record_v1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::const PREFIX",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) const BAN_JSON_BYTES",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) fn validate",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::const ACTION_RESERVATION_BYTES",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::fn required_bytes",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::fn eviction_growth",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::pub(super) fn enforce",
+    "crates/iroha_data_model/src/kaigi.rs::pub fn expires_at_ms",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_authorization"]
   model := create
   characterization := [create_ok]

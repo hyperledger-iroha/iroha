@@ -145,7 +145,7 @@ impl ApprovalFailure {
 struct ApprovalSource {
     proofs: BTreeMap<u64, SumeragiFinalityProof>,
     proof: AmxDebitApprovalProofV1,
-    available: Arc<AtomicBool>,
+    available: AtomicBool,
     reported_height: AtomicU64,
     approval_heights: Mutex<Vec<u64>>,
     failure: Mutex<ApprovalFailure>,
@@ -190,7 +190,9 @@ struct Custody {
     signed: SignedTransaction,
     signs: AtomicUsize,
     sends: AtomicUsize,
-    available: Arc<AtomicBool>,
+    source: Arc<ApprovalSource>,
+    revoke_during_preflight: AtomicBool,
+    refuse_preflight: AtomicBool,
 }
 impl Custody {
     fn identity(&self) -> TransactionIdentityV1 {
@@ -218,7 +220,7 @@ impl WorkflowAccount for Custody {
             );
             self.signs.fetch_add(1, Ordering::Relaxed);
             // A revoke/cut change between signing and dispatch must be observed by the second gate.
-            self.available.store(false, Ordering::Relaxed);
+            self.source.available.store(false, Ordering::Relaxed);
             Ok(SignedStepTransaction {
                 signed_transaction: self.signed.encode_wire_v1().unwrap(),
                 identity: self.identity(),
@@ -236,6 +238,25 @@ impl WorkflowAccount for Custody {
     }
 }
 impl WorkflowLedger for Custody {
+    fn prepare_dispatch<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        identity: &'a TransactionIdentityV1,
+    ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
+        Box::pin(async move {
+            if self.refuse_preflight.load(Ordering::Relaxed) {
+                return Err(StepFailure::new(
+                    WorkflowErrorCode::UnsupportedOperation,
+                    "destination declined the transport preflight",
+                ));
+            }
+            if self.revoke_during_preflight.load(Ordering::Relaxed) {
+                self.source.reported_height.store(3, Ordering::Relaxed);
+            }
+            Ok(self.dispatch(bytes, identity))
+        })
+    }
+
     fn dispatch<'a>(
         &'a self,
         bytes: &'a [u8],
@@ -275,9 +296,9 @@ type ApprovalFixture = (
     Arc<ApprovalSource>,
 );
 fn fixture() -> ApprovalFixture {
-    fixture_to_height(3)
+    fixture_to_height(3, 16)
 }
-fn fixture_to_height(terminal_height: u64) -> ApprovalFixture {
+fn fixture_to_height(terminal_height: u64, capacity: usize) -> ApprovalFixture {
     let parent = NativeFinalityFixture::new().network_id();
     let ds = DataSpaceId::new(7);
     let mut native = NativeFinalityFixture::start_with_scope(
@@ -397,26 +418,27 @@ fn fixture_to_height(terminal_height: u64) -> ApprovalFixture {
             native.certify_with_world_root(block, Hash::new(b"later revoked permission cut"));
         proofs.insert(height, proof);
     }
-    let available = Arc::new(AtomicBool::new(false));
+    let source = Arc::new(ApprovalSource {
+        proofs,
+        proof,
+        available: AtomicBool::new(false),
+        reported_height: AtomicU64::new(2),
+        approval_heights: Mutex::new(vec![]),
+        failure: Mutex::new(ApprovalFailure::Capacity),
+    });
     let custody = Arc::new(Custody {
         signed,
         signs: AtomicUsize::new(0),
         sends: AtomicUsize::new(0),
-        available: available.clone(),
-    });
-    let source = Arc::new(ApprovalSource {
-        proofs,
-        proof,
-        available,
-        reported_height: AtomicU64::new(2),
-        approval_heights: Mutex::new(vec![]),
-        failure: Mutex::new(ApprovalFailure::Capacity),
+        source: source.clone(),
+        revoke_during_preflight: AtomicBool::new(false),
+        refuse_preflight: AtomicBool::new(false),
     });
     let ledger = Arc::new(
         RelayLedger {
             source: source.clone(),
             dispatch: custody.clone(),
-            custody: PendingCustody::for_test(&verifier, relay.clone()),
+            custody: PendingCustody::for_test_with_capacity(&verifier, relay.clone(), capacity),
             original: verifier.into_genesis_verifier(),
             network: native.network_id(),
             authority: relay,
@@ -466,7 +488,8 @@ impl WorkflowClock for Clock {
 }
 #[tokio::test]
 async fn unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_identity() {
-    let (ledger, custody, approval, _) = fixture();
+    let (ledger, custody, approval, _) = fixture_to_height(3, 1);
+    let prepare = ledger.carrier_key().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let storage =
         Arc::new(FileWorkflowStorage::open_or_create(directory.path().join("approval")).unwrap());
@@ -484,8 +507,8 @@ async fn unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_i
             kind: WorkflowKindV1::AmxRelay,
             instance: "original-approval-request".into(),
             driver: super::super::driver_identity(),
-            request_context_digest: [7; 32],
-            steps: vec![StepDescriptorV1::transaction("relay", [7; 32])],
+            request_context_digest: prepare.source_plan,
+            steps: vec![StepDescriptorV1::transaction("relay", prepare.source_plan)],
         })
         .unwrap();
     let driver = Driver(norito::encode_canonical(custody.signed.payload()).unwrap());
@@ -505,17 +528,71 @@ async fn unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_i
         "an authenticated Begin must not sign without a separately authenticated owner grant"
     );
     assert_eq!(custody.sends.load(Ordering::Relaxed), 0);
-    let digest = ledger.instruction.lock().unwrap().unwrap();
+    let journal = handle.journal_snapshot().unwrap().unwrap();
+    let unsigned = journal.steps[0].transaction.as_ref().unwrap();
+    assert_eq!(
+        unsigned.state,
+        iroha::workflow::TransactionStateV1::ReadyToSign
+    );
+    assert_eq!(unsigned.unsigned_payload.as_ref(), Some(&driver.0));
+    assert!(unsigned.current_identity().is_none());
+
+    // Reopen the native inventory before offering an earlier transfer's
+    // Settle. This checks admission only and fabricates no payment outcome.
+    ledger.test_lease.lock().unwrap().take();
+    let cold = ledger.custody.reopen_for_test();
+    let floor = cold.load(&Slot::LiveApproval).unwrap().unwrap().digest;
+    let settle = Hash::new(b"earlier certified decision");
+    let competing = PendingKey {
+        source_plan: *settle.as_ref(),
+        instruction: settle,
+        kind: PendingKind::Carrier,
+    };
+    let lease = cold
+        .acquire_observation(competing.source_plan, settle, None)
+        .unwrap();
+    cold.reserve_group(std::slice::from_ref(&competing))
+        .expect("an unsigned Prepare must not monopolize the only settlement slot");
+    assert!(cold.reserve_group(std::slice::from_ref(&prepare)).is_err());
+    assert_eq!(handle.journal_snapshot().unwrap().unwrap(), journal);
+    let saved = cold
+        .load(&Slot::Pending(competing.clone()))
+        .unwrap()
+        .unwrap();
+    cold.retire_after_durable_route_result(&competing, &saved.digest)
+        .unwrap();
+    drop(lease);
+
+    let digest = prepare.instruction;
     ledger
         .begin_test_observation(digest, Some(approval.clone()))
         .unwrap();
-    custody.available.store(true, Ordering::Relaxed);
+    assert_eq!(
+        ledger
+            .custody
+            .load(&Slot::LiveApproval)
+            .unwrap()
+            .unwrap()
+            .digest,
+        floor
+    );
+    custody.source.available.store(true, Ordering::Relaxed);
     assert!(handle.run(&driver, &options).await.is_err());
     assert_eq!(custody.signs.load(Ordering::Relaxed), 1);
     assert_eq!(
         custody.sends.load(Ordering::Relaxed),
         0,
         "a signed resumed payload must recheck debit consent before transport"
+    );
+    assert!(ledger.begin_test_observation(settle, None).is_err());
+    let signed = handle.journal_snapshot().unwrap().unwrap();
+    assert_eq!(
+        signed.steps[0]
+            .transaction
+            .as_ref()
+            .unwrap()
+            .current_identity(),
+        Some(custody.identity())
     );
     ledger
         .begin_test_observation(digest, Some(approval.clone()))
@@ -527,7 +604,7 @@ async fn unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_i
         "revocation cannot manufacture a replacement identity"
     );
     assert_eq!(custody.sends.load(Ordering::Relaxed), 0);
-    custody.available.store(true, Ordering::Relaxed);
+    custody.source.available.store(true, Ordering::Relaxed);
     ledger
         .begin_test_observation(digest, Some(approval))
         .unwrap();
@@ -538,6 +615,64 @@ async fn unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_i
         1,
         "reauthenticated consent resumes the exact already signed carrier"
     );
+}
+
+#[tokio::test]
+async fn refused_transport_preflight_cannot_manufacture_an_ambiguous_send() {
+    let (ledger, custody, _, source) = fixture();
+    let bytes = custody.signed.encode_wire_v1().unwrap();
+    let identity = custody.identity();
+    source.available.store(true, Ordering::Relaxed);
+    custody.refuse_preflight.store(true, Ordering::Relaxed);
+    let result = ledger.prepare_dispatch(&bytes, &identity).await;
+    assert!(
+        matches!(
+            result,
+            Err(StepFailure {
+                code: WorkflowErrorCode::UnsupportedOperation,
+                ..
+            })
+        ),
+        "a transport preflight refusal must return no dispatch future"
+    );
+    assert!(source.approval_heights.lock().unwrap().is_empty());
+    assert_eq!(custody.sends.load(Ordering::Relaxed), 0);
+
+    custody.refuse_preflight.store(false, Ordering::Relaxed);
+    let request = ledger.prepare_dispatch(&bytes, &identity).await.unwrap();
+    assert_eq!(*source.approval_heights.lock().unwrap(), [2]);
+    assert_eq!(custody.sends.load(Ordering::Relaxed), 0);
+    assert!(matches!(request.await, DispatchOutcome::Ambiguous { .. }));
+    assert_eq!(custody.sends.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn prepare_rechecks_the_certified_grant_after_transport_preflight() {
+    let (ledger, custody, _, source) = fixture();
+    source.available.store(true, Ordering::Relaxed);
+    ledger
+        .authorize_debit(custody.signed.payload())
+        .await
+        .unwrap();
+    // The SDK probe completes after the bank has revoked at H3. The H2
+    // permission proof is genuine but cannot release this signed request.
+    custody
+        .revoke_during_preflight
+        .store(true, Ordering::Relaxed);
+    let bytes = custody.signed.encode_wire_v1().unwrap();
+    let outcome = ledger.dispatch(&bytes, &custody.identity()).await;
+    assert!(
+        matches!(
+            outcome,
+            DispatchOutcome::NotAdmitted {
+                code: WorkflowErrorCode::ProofInvalid,
+                ..
+            }
+        ),
+        "a revoke during preflight must withhold the signed Prepare"
+    );
+    assert_eq!(*source.approval_heights.lock().unwrap(), [2, 3]);
+    assert_eq!(custody.sends.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -570,7 +705,7 @@ async fn approval_status_cannot_roll_back_an_authenticated_revoke_cut() {
 
 #[tokio::test]
 async fn approval_h70_floor_survives_cold_old_h2_carrier_replay() {
-    let (mut ledger, custody, approval, source) = fixture_to_height(70);
+    let (mut ledger, custody, approval, source) = fixture_to_height(70, 16);
     source.available.store(true, Ordering::Relaxed);
     ledger
         .authorize_debit(custody.signed.payload())
@@ -602,6 +737,16 @@ async fn approval_h70_floor_survives_cold_old_h2_carrier_replay() {
     ledger
         .begin_test_observation(digest, Some(approval))
         .unwrap();
+    assert!(matches!(
+        ledger
+            .select_carrier_identity(&custody.identity())
+            .await
+            .unwrap(),
+        CarrierSelection::Pending {
+            inspected: 0,
+            target: 0
+        }
+    ));
     let old = ledger.carrier_block(&custody.identity(), 2).await.unwrap();
     assert!(ledger.carrier_evidence(&old, &custody.identity()).is_err());
     ledger = restart_ledger(&ledger, &trust);
@@ -776,13 +921,29 @@ async fn approval_gate_failures_preserve_exact_reservations_across_file_restart(
 
 #[tokio::test]
 async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
+    check_last_dispatch(ApprovalFailure::GenesisEncoding).await;
+}
+
+#[tokio::test]
+async fn revoked_or_changed_grant_keeps_the_final_unsent_dispatch_across_restart() {
+    for cause in [
+        ApprovalFailure::Permission,
+        ApprovalFailure::CutChanged,
+        ApprovalFailure::Proof,
+        ApprovalFailure::ResponseBinding,
+    ] {
+        check_last_dispatch(cause).await;
+    }
+}
+
+async fn check_last_dispatch(cause: ApprovalFailure) {
     use iroha::workflow::{
         TransactionStateV1, WorkflowJournalV1, WorkflowStorage,
         contract::MAX_DISPATCHES_PER_IDENTITY_V1,
     };
     let (original, custody, _, source) = fixture();
     let trust = original.original.clone();
-    *source.failure.lock().unwrap() = ApprovalFailure::GenesisEncoding;
+    *source.failure.lock().unwrap() = cause;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("last-dispatch");
     let plan = WorkflowPlanV1 {
@@ -824,7 +985,7 @@ async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
         assert_eq!(
             failure.code,
             if turn == 0 {
-                WorkflowErrorCode::LocalResourceUnavailable
+                cause.code()
             } else {
                 WorkflowErrorCode::SubmissionOutcomeUnknown
             },
@@ -846,6 +1007,10 @@ async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
         );
         if turn == bound {
             assert!(
+                failure.detail.contains(&format!("{:?}", cause.code())),
+                "{failure:?}"
+            );
+            assert!(
                 failure
                     .detail
                     .contains("retransmission was not sent because a local preflight"),
@@ -855,15 +1020,14 @@ async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
             assert_eq!(
                 Some(operation),
                 previous.as_ref(),
-                "a local refusal changed the seventh uncertain dispatch"
+                "preflight changed the seventh uncertain dispatch"
             );
         }
-        let expected = if turn < bound {
-            turn
-        } else if turn == bound {
+        // The local refusal defers the last dispatch by one turn.
+        let expected = if turn == bound {
             bound - 1
         } else {
-            bound
+            turn.min(bound)
         };
         assert_eq!(operation.attempts[0].dispatch_ordinal, expected);
         assert_eq!(operation.attempts[0].possible_admissions, expected);

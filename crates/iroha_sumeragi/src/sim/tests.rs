@@ -232,6 +232,67 @@ macro_rules! scenario_test {
 }
 
 scenario_test!(f01_crashed_leaders, "F1", scenarios::f01);
+
+#[test]
+fn f01_crash_rotation_includes_large_committee_and_demoted_slot() {
+    let rotation: Vec<_> = (0..8).map(scenarios::f01).collect();
+    for n in [4, 5, 7, 22] {
+        assert!(
+            rotation.iter().any(|sc| sc.n == n && sc.byz.is_empty()),
+            "F1 omitted the n={n} permanent crash scenario"
+        );
+    }
+    assert!(rotation.iter().any(|sc| sc.n == 7 && !sc.byz.is_empty()));
+}
+
+#[test]
+fn f01_demoted_successor_withholds_its_own_votes() {
+    use super::{scenario::Fault, world::preview};
+
+    // ML18 combines one permanent crash and one Byzantine neighbor, within f = 2.
+    for (seed, withholding) in [
+        (3, None),
+        (11, Some(Strategy::WithholdVotes)),
+        (27, Some(Strategy::WithholdCommits)),
+    ] {
+        let sc = scenarios::f01(seed);
+        assert_eq!(sc.n, 7);
+        let [(0, Fault::Crash(crashed))] = sc.script.as_slice() else {
+            panic!("F1 seed {seed} must crash exactly one member at startup");
+        };
+        let (topology, machines) = preview(&sc, 1);
+        let order: Vec<_> = topology
+            .permutation()
+            .iter()
+            .map(|&id| machines[usize::try_from(id).unwrap()])
+            .collect();
+        let slot = order.iter().position(|id| id == crashed).unwrap();
+        let successor = order[(slot + 1) % sc.n];
+        let mut strategies = vec![Strategy::SilentLeader];
+        strategies.extend(withholding);
+        assert_eq!(sc.byz, [(successor, strategies)], "F1 + F6 seed {seed}");
+        run(sc).unwrap_or_else(|report| panic!("F1 seed {seed}: {report}"));
+    }
+}
+
+#[test]
+fn f01_seed7_finishes_eight_post_crash_heights_within_original_deadline() {
+    let mut world = World::new(scenarios::f01(7));
+    let minimum = world.duration;
+    world.run_until(minimum);
+    assert!(world.failure.is_none());
+    let (base, expect) = world.progress_obligation(1).expect("surviving replica");
+    assert_eq!(expect, 8);
+    assert_eq!(world.committed(1) - base, 7);
+    let deadline = world.oracle.reps[1].deadline;
+    assert!(deadline > minimum);
+    world.run().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(world.duration, minimum);
+    assert!(world.now > minimum);
+    assert!(world.committed(1) >= base + expect);
+    assert!(world.oracle.reps[1].last_commit <= deadline);
+}
+
 scenario_test!(f02_silent_proxy_tail, "F2", scenarios::f02);
 scenario_test!(f03_withholding_proxy_tail, "F3", scenarios::f03);
 scenario_test!(f04_silent_or_slow_set_a, "F4", scenarios::f04);
@@ -268,6 +329,29 @@ fn f04_progress_keeps_eight_heights_for_slow_rotations() {
 
 scenario_test!(f05_equivocating_leader, "F5", scenarios::f05);
 scenario_test!(f06_vote_withholders, "F6", scenarios::f06);
+
+#[test]
+fn f06_large_committee_exercises_one_and_all_faulty_withholders() {
+    for (start, strategy) in [
+        (0, Strategy::WithholdVotes),
+        (8, Strategy::WithholdCommits),
+        (16, Strategy::WithholdVotes),
+    ] {
+        let mut counts = Vec::new();
+        for seed in start..start + 8 {
+            let sc = scenarios::f06(seed);
+            assert!(!sc.byz.is_empty());
+            for (_, strategies) in &sc.byz {
+                assert_eq!(strategies.as_slice(), &[strategy], "F6 seed {seed}");
+            }
+            if sc.n == 22 {
+                counts.push(sc.byz.len());
+            }
+        }
+        assert_eq!(counts, [1, 7]);
+    }
+}
+
 scenario_test!(f07_adversarial_tc_composition, "F7", scenarios::f07);
 scenario_test!(f08_split_brain, "F8", scenarios::f08);
 scenario_test!(f09_loss_dup_reorder, "F9", scenarios::f09);
@@ -390,9 +474,102 @@ fn f22_idle_chain() {
     sweep("F22", scenarios::f22, assert_idle_chain);
 }
 scenario_test!(f23_non_3f1_committees, "F23", scenarios::f23);
+
+#[test]
+fn f24_two_deleted_records_reanchor_with_only_five_responders() {
+    use super::scenario::Fault;
+
+    // MS31c/d: neither restarting key can answer the other's probe. The
+    // remaining five keys are exactly the quorum, even across a delay spike.
+    let scenario = scenarios::f24(1);
+    assert_eq!(scenario.n, 7);
+    let deletions: Vec<_> = scenario
+        .script
+        .iter()
+        .filter_map(|(at, fault)| match fault {
+            Fault::DeleteRecord(id, 0) => Some((*at, *id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletions.len(), 2);
+    assert_eq!(deletions[0].0, deletions[1].0);
+    assert_ne!(deletions[0].1, deletions[1].1);
+    for (deleted, id) in deletions {
+        let restart = scenario
+            .script
+            .iter()
+            .find_map(|(at, fault)| matches!(fault, Fault::Restart(m) if *m == id).then_some(*at))
+            .unwrap();
+        assert!(deleted < restart);
+        assert!(
+            scenario.net.spikes.iter().any(|spike| {
+                spike.from < deleted && restart < spike.until && spike.factor == 10
+            })
+        );
+    }
+    let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+    assert_eq!(world.stats.crashes, 2);
+    for replica in world.honest() {
+        let core = world.replicas[replica].host.core().unwrap();
+        assert!(core.status().halted.is_none() && !core.abstaining());
+    }
+}
+
+// Progress alone cannot distinguish a legitimately recovered signer from one
+// that wrote a fresh initial record after its installation log rolled back.
+fn assert_f24_restored_keys(world: &World) {
+    use super::records::LogEntry;
+
+    for (id, machine) in world.machines.iter().enumerate() {
+        let Some(snapshot) = &machine.snapshot else {
+            continue;
+        };
+        if machine.crashes == 0 {
+            continue;
+        }
+        assert!(machine.up && !machine.keys.is_empty());
+        let restored = machine
+            .keystore
+            .log
+            .strip_prefix(snapshot.log.as_slice())
+            .expect("F24 must retain the exact backed-up installation prefix");
+        for key in &machine.keys {
+            assert!(snapshot.generated(key));
+            let imported = restored.iter()
+                .take_while(|entry| matches!(entry, LogEntry::Key { .. }))
+                .any(|entry| matches!(entry, LogEntry::Key { key: installed, generated: false, .. } if installed == key));
+            assert!(
+                imported && !machine.keystore.generated(key),
+                "seed {}: machine {id} must mark every restored key imported before starting an instance",
+                world.seed
+            );
+        }
+    }
+}
+
+#[test]
+fn f24_restored_keys_lose_local_provenance_before_instance_installation() {
+    use super::scenario::Fault;
+
+    // The default debug sweep can end before the first key-store rollback.
+    for (seed, empty_store) in [(5, false), (13, true)] {
+        let scenario = scenarios::f24(seed);
+        assert!(scenario.keystore_snapshot);
+        assert!(scenario.script.iter().any(|(_, fault)| match fault {
+            Fault::DeleteRecord(_, 1) => !empty_store,
+            Fault::ReplaceRecordStore(_) => empty_store,
+            _ => false,
+        }));
+        let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+        assert_eq!(world.machines.iter().filter(|m| m.crashes > 0).count(), 1);
+        assert_f24_restored_keys(&world);
+    }
+}
+
 #[test]
 fn f24_record_corruption_and_loss() {
     sweep("F24", scenarios::f24, |world| {
+        assert_f24_restored_keys(world);
         // An image rollback (SR46) leaves the victim among the faults: if it halts, it halts
         // because its record does not cover a verified own signature.
         for r in 0..world.replicas.len() {
@@ -1110,5 +1287,26 @@ fn o_cert_requires_exactly_q_signers() {
 /// Exact-quorum admission rejects genuine signer supersets without stalling honest progress.
 #[test]
 fn exact_quorum_under_genuine_superset_attack() {
-    sweep("exact-quorum", scenarios::exact_quorum_adversary, |_| {});
+    use crate::crypto::Crypto as _;
+
+    sweep("exact-quorum", scenarios::exact_quorum_adversary, |world| {
+        let qc = world.adv.over_received.as_ref().unwrap_or_else(|| {
+            panic!(
+                "F37 seed {} delivered no genuine signer superset",
+                world.seed
+            )
+        });
+        let instance = &world.instances[0];
+        let committee = instance.committee(qc.height);
+        let keys = committee.keys_of(&qc.signers).unwrap();
+        assert_eq!(keys.len(), committee.q() + 1);
+        assert_eq!(qc.instance, instance.id);
+        assert_eq!(qc.epoch, instance.epoch(qc.height).id);
+        let committed = &world.oracle.refs[0][&qc.height];
+        assert_eq!((qc.block_hash, qc.result), (committed.bh, committed.result));
+        let message = qc.preimage();
+        assert!(world.hasher.verify_aggregate(&keys, &message, &qc.agg_sig));
+        let log = world.log.lock().expect("signing log");
+        assert!(keys.iter().all(|k| log.was_signed(k, &message)));
+    });
 }

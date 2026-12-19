@@ -2,6 +2,8 @@ import Foundation
 
 /// Typed consumer views of the first-release validator and staking Norito records.
 public enum ValidatorStakingNoritoV1 {
+    private static let xorScale: UInt32 = 9
+
     /// Immutable ordered BLS validator generation, independent of scheduling epochs.
     public struct ValidatorGeneration: Sendable {
         private let record: Record
@@ -314,7 +316,7 @@ public enum ValidatorStakingNoritoV1 {
             guard (xorAssetDefinitionID[6] & 0xf0) == 0x40,
                   (xorAssetDefinitionID[8] & 0xc0) == 0x80,
                   xorAssetDefinitionID != syntheticXor,
-                  assetScale == 9, !minSelfBond.mantissaLittleEndian.isEmpty,
+                  assetScale == ValidatorStakingNoritoV1.xorScale, !minSelfBond.mantissaLittleEndian.isEmpty,
                   !minNominationBond.mantissaLittleEndian.isEmpty,
                   minSelfBond.scale <= assetScale, minNominationBond.scale <= assetScale,
                   maxValidators >= 4, maxValidators <= 31, (maxValidators - 1) % 3 == 0,
@@ -675,7 +677,7 @@ public enum ValidatorStakingNoritoV1 {
         }
     }
 
-    /// Exact signed source, destination, amount and custody-state plan.
+    /// Exact signed global XOR transfer with at most nine decimal places and its custody precondition.
     public struct MonetaryPlan: Sendable {
         private let record: Record
         public let networkScope: NetworkId?
@@ -707,8 +709,8 @@ public enum ValidatorStakingNoritoV1 {
             precondition = try MonetaryPrecondition(noritoPayload: record.field(5))
             guard validUntilHeight > 0,
                   sourceAsset.definition == destinationAsset.definition,
-                  sourceAsset.scopeDataspace == destinationAsset.scopeDataspace,
-                  !amount.mantissaLittleEndian.isEmpty else {
+                  sourceAsset.scopeDataspace == nil, destinationAsset.scopeDataspace == nil,
+                  !amount.mantissaLittleEndian.isEmpty, amount.scale <= ValidatorStakingNoritoV1.xorScale else {
                 throw CanonicalNoritoDecodingError.invalidField("invalid staking monetary plan")
             }
         }
@@ -716,7 +718,7 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
-    /// Independently accrued fee reward payment, bound to its custody and receipt sequence.
+    /// Fee reward payment bound to its custody and the original beneficiary’s claim sequence.
     /// Authenticated beneficiary ownership and the signing recipient are verified by native execution.
     public struct FeeRewardClaim: Sendable {
         private let record: Record
@@ -740,7 +742,7 @@ public enum ValidatorStakingNoritoV1 {
             expectedClaimSequence = try record.u64(6)
             guard lifecycleSeal.contains(where: { $0 != 0 }),
                   !beneficiaryID.isEmpty,
-                  !amount.mantissaLittleEndian.isEmpty,
+                  !amount.mantissaLittleEndian.isEmpty, amount.scale <= ValidatorStakingNoritoV1.xorScale,
                   sourceAsset.scopeDataspace == nil, destinationAsset.scopeDataspace == nil,
                   sourceAsset.definition == destinationAsset.definition else {
                 throw CanonicalNoritoDecodingError.invalidField("invalid fee reward claim custody or amount")

@@ -10,7 +10,7 @@ the four-lane median at least 9/10 of the one-lane median and its pooled p95 com
 most 5/4 of it, with complete resource maxima through drain. Lanes are those of
 ``specs/sumeragi_lanes.md``: the ``one_lane`` run is a chain with lane 0 only; the
 ``four_lane`` run sets a governed ``sumeragi_lane_policy`` with fixed lanes 1, 2 and 3 (every
-validator in each pinned committee, dataspace 0) and routes load account ``i`` to lane
+validator in each pinned committee, data space 0) and routes load account ``i`` to lane
 ``i mod 4``, so each lane carries a quarter of the same workload.
 
 The ceiling of a run is ``input_slots * 1000 / block_cadence_ms`` transactions per second:
@@ -29,7 +29,11 @@ the load with ``iroha tx load``: an open-loop schedule at a fixed offered rate
 (warmup, drain, measurement, drain), every request StateApplied globally and on a local
 observer, with fixed-cadence resource captures of every validator (RSS, queue, Kura inventory,
 ``/status`` and ``/metrics`` bodies) by ``scripts/nexus/resource_probe_worker.py`` under the
-ten-run evidence ledger of ``scripts/nexus/resource_evidence_budget.py``.
+ten-run evidence ledger of ``scripts/nexus/resource_evidence_budget.py``. The two networks of
+each pair share fresh fixture identities independent of the recorded workload seed. The gate
+keeps generated signing material, configs and raw daemon logs in a private temporary directory
+outside the report. With ``--keep-state``, only the validators' state directories are moved to a
+separate private directory whose path is recorded in ``run.json``.
 
 Measurements (all exact rationals):
 
@@ -87,9 +91,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -110,6 +113,7 @@ RUN_SCHEMA = "iroha.sumeragi.scaling.run.v1"
 VERDICT_SCHEMA = "iroha.sumeragi.scaling.verdict.v1"
 # Written by `iroha tx load` (crates/iroha_cli/src/transaction_load.rs).
 TRACE_SCHEMA = "iroha.sumeragi.scaling.trace.v1"
+JOURNAL_SCHEMA = "iroha.sumeragi.scaling.collector_journal.v1"
 LOAD_RECEIPT_OPERATION = "transaction_load"
 # Resource probe protocol (scripts/nexus/resource_probe_worker.py).
 PROBE_CONFIG_SCHEMA = "iroha.sumeragi.resource_probe.config.v1"
@@ -471,11 +475,7 @@ def measure_trace(
     pair_index: int,
     variant: str,
     seed: str,
-    measurement_ns: int,
-    rate: Fraction,
-    warmup_start_ns: int,
-    expected_warmup: int,
-    expected_measurement: int,
+    schedule: Options,
 ) -> RunMeasurement:
     """Measure one run: committed-in-window throughput and offer-to-Applied latency.
 
@@ -490,6 +490,11 @@ def measure_trace(
     rows = trace.get("transactions")
     if not isinstance(rows, list):
         raise TraceError("trace has no transaction list")
+    rate, measurement_ns, drain_ns = schedule.rate_for(variant), schedule.measurement_ns, schedule.drain_ns
+    warmup_start = -schedule.warmup_ns - drain_ns
+    max_lag = ns_of_seconds(schedule.max_submission_lag_ms, "--max-submission-lag-ms", 1_000_000)
+    expected_warmup = cohort_count(schedule.warmup_ns, rate)
+    expected_measurement = cohort_count(measurement_ns, rate)
     expected = [("warmup", index) for index in range(1, expected_warmup + 1)]
     expected += [("measurement", index) for index in range(1, expected_measurement + 1)]
     if len(rows) != len(expected):
@@ -501,33 +506,40 @@ def measure_trace(
     for row, (cohort, sequence) in zip(rows, expected, strict=True):
         if not isinstance(row, Mapping) or (row.get("cohort"), row.get("sequence")) != (cohort, sequence):
             raise TraceError(f"trace row out of schedule order at {cohort} {sequence}")
+        logical_id = hashlib.sha256(f"{seed}:{cohort}:{sequence}".encode()).hexdigest()
+        if row.get("logical_id") != logical_id:
+            raise TraceError("trace changes the scheduled logical transaction")
         transaction_hash = row.get("hash")
-        if not isinstance(transaction_hash, str) or transaction_hash in hashes:
+        if not isinstance(transaction_hash, str) or not transaction_hash or transaction_hash in hashes:
             raise TraceError("trace repeats or omits a transaction hash")
         hashes.add(transaction_hash)
         offer = _int(row.get("offer_offset_ns"), "offer_offset_ns", -(1 << 62))
         scheduled = _int(row.get("scheduled_offset_ns"), "scheduled_offset_ns", -(1 << 62))
         # Match Schedule::plan in iroha_cli/src/transaction_load.rs. Round each absolute
         # offset down, since repeated addition of a rounded period would drift.
-        start = warmup_start_ns if cohort == "warmup" else 0
         offset = (sequence - 1) * NS * rate.denominator // rate.numerator
-        if scheduled != start + offset:
+        if scheduled != offset + (warmup_start if cohort == "warmup" else 0):
             raise TraceError(f"scheduled offset differs from the plan at {cohort} {sequence}")
+        if not 0 <= offer - scheduled <= max_lag or row.get("submission_lag_ns") != offer - scheduled:
+            raise TraceError("trace exceeds or misstates its submission lag")
         acknowledgment = row.get("acknowledgment")
         applied = row.get("applied")
         if not isinstance(acknowledgment, Mapping) or not isinstance(applied, Mapping):
             raise TraceError("trace row has no acknowledgment or applied observation")
         if (applied.get("status"), applied.get("scope"), applied.get("resolved_from")) != ("Applied", "global", "state"):
             raise TraceError("trace row is not a global state-resolved Applied observation")
-        if acknowledgment.get("status") != "Accepted" or applied.get("hash") != transaction_hash:
+        if (acknowledgment.get("status") != "Accepted" or acknowledgment.get("hash") != transaction_hash
+                or acknowledgment.get("rejection") is not None or applied.get("hash") != transaction_hash):
             raise TraceError("trace row does not bind its accepted transaction")
         applied_ns = _int(applied.get("offset_ns"), "applied offset", -(1 << 62))
         height = _int(applied.get("block_height"), "block_height", 1)
-        if offer < scheduled or applied_ns <= offer:
-            raise TraceError("trace row applies before its offer or offers before its schedule")
+        ack_ns = _int(acknowledgment.get("offset_ns"), "acknowledgment offset", -(1 << 62))
+        if ack_ns < offer or applied_ns <= offer:
+            raise TraceError("trace row acknowledges or applies before its offer")
+        last = -1 if cohort == "warmup" else measurement_ns + drain_ns
+        if max(applied_ns, ack_ns) > last:
+            raise TraceError("trace row completed after its drain deadline")
         if cohort == "measurement":
-            if applied_ns > measurement_ns + (1 << 62):
-                raise TraceError("applied offset out of range")
             latencies.append(applied_ns - offer)
             heights.append(height)
             if applied_ns < measurement_ns:
@@ -560,6 +572,156 @@ def capture_manifests(capture_dir: Path) -> list[dict[str, Any]]:
     return manifests
 
 
+def _capture_identities(peers: list[Any], executable_sha256: str) -> tuple[dict[str, Any], ...]:
+    """Recover the four kernel lifetimes bracketed by the probe in peer order."""
+    bounds = {
+        "pid": (2, 2**31), "uid": (0, 2**32), "start_seconds": (1, 2**64),
+        "start_microseconds": (0, 1_000_000), "start_abstime": (1, 2**64),
+    }
+    identities = []
+    for index, peer in enumerate(peers):
+        if not isinstance(peer, dict) or peer.get("peer_id") != f"peer{index}":
+            raise TraceError("resource capture changed validator order")
+        for key in ("process_before", "process_after"):
+            sample = peer.get(key)
+            identity = sample.get("identity") if isinstance(sample, dict) else None
+            if (not isinstance(identity, dict) or set(identity) != bounds.keys() | {"image_uuid", "executable_sha256"}
+                    or any(type(identity[k]) is not int or not low <= identity[k] < high
+                           for k, (low, high) in bounds.items())
+                    or not isinstance(identity["image_uuid"], str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", identity["image_uuid"]) or identity["image_uuid"] == "0" * 32
+                    or identity["executable_sha256"] != executable_sha256):
+                raise TraceError(f"invalid validator lifetime or executable for peer{index}")
+        if peer["process_before"]["identity"] != peer["process_after"]["identity"]:
+            raise TraceError(f"validator changed during capture for peer{index}")
+        identities.append(peer["process_before"]["identity"])
+    if len({identity["pid"] for identity in identities}) != VALIDATORS:
+        raise TraceError("resource capture requires four distinct validator processes")
+    return tuple(identities)
+
+
+def _resource_end(request: Mapping[str, Any], response: Mapping[str, Any], sampling: Mapping[str, int],
+                  previous_end: int) -> int:
+    """Replay the Rust collector's monotonic brackets, including its strict endpoint deadline."""
+    start = _int(request.get("start_offset_ns"), "resource request start", previous_end)
+    if _int(response.get("start_offset_ns"), "resource observation start") != start:
+        raise TraceError("resource observation changed its request start")
+    end = _int(response.get("end_offset_ns"), "resource end", start)
+    origin = start
+    if request["kind"] == "sample":
+        scheduled = (request["sequence"] - 1) * sampling["interval_ns"]
+        if (any(_int(row.get("scheduled_offset_ns"), "resource schedule") != scheduled for row in (request, response))
+                or not scheduled <= start <= scheduled + sampling["max_start_lag_ns"]):
+            raise TraceError("resource sample missed its fixed schedule")
+        if scheduled == sampling["final_offset_ns"]:
+            origin = scheduled  # Start lag cannot extend the endpoint at measurement + drain.
+    if end >= origin + sampling["response_deadline_ns"]:
+        raise TraceError("resource response exceeded collector clock deadline")
+    return end
+
+
+def verified_captures(
+    directory: Path, options: Options, pair: int, variant: str, seed: str, executable_sha256: str
+) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
+    """Follow the receipted journal to the workload authorities and every captured body."""
+    captures = directory / "captures"
+
+    def verified_file(reference: Any, name: str, limit: int) -> bytes:
+        path = captures / name
+        if (not isinstance(reference, dict) or reference.get("name") != name
+                or not 0 < path.stat().st_size <= limit):
+            raise TraceError(f"invalid capture reference for {name}")
+        data = path.read_bytes()
+        if (reference.get("bytes") != len(data) or reference.get("sha256") != hashlib.sha256(data).hexdigest()):
+            raise TraceError(f"capture {name} differs from its journal evidence")
+        return data
+
+    if not isinstance(executable_sha256, str) or not _HEX64_RE.fullmatch(executable_sha256):
+        raise TraceError("plan has no pinned validator executable digest")
+    geometry = options.geometry
+    sampling = {
+        "interval_ns": geometry.interval_ns, "response_deadline_ns": options.resource_timeout_ms * 1_000_000,
+        "max_start_lag_ns": options.resource_max_start_lag_ms * 1_000_000, "first_offset_ns": 0,
+        "final_offset_ns": geometry.final_offset_ns, "sample_count": geometry.sample_count,
+    }
+    pending = None
+    previous_end = 0
+    original = None
+    manifests = []
+    finished = False
+    with (directory / "journal.jsonl").open("rb") as journal:
+        plan = json.loads(journal.readline())
+        expected = {
+            "event": "plan", "schema": JOURNAL_SCHEMA, "pair_index": pair, "variant": variant,
+            "seed": seed, "workload": "self_owned_account_metadata_insert_v1",
+            "warmup_ns": options.warmup_ns, "measurement_ns": options.measurement_ns, "drain_ns": options.drain_ns,
+            "scheduled_requests": sum(
+                cohort_count(ns, options.rate_for(variant)) for ns in (options.warmup_ns, options.measurement_ns)
+            ),
+        }
+        if (not isinstance(plan, dict) or plan.get("local_applied_required") is not True
+                or any(plan.get(key) != value for key, value in expected.items())):
+            raise TraceError("collector plan differs from the matched workload")
+        accounts = plan.get("accounts")
+        if (not isinstance(accounts, list) or len(accounts) != options.accounts
+                or any(not isinstance(row, dict) or not isinstance(row.get("authority"), str)
+                       or not row["authority"] for row in accounts)):
+            raise TraceError("collector account pool is incomplete")
+        authorities = tuple(row["authority"] for row in accounts)
+        if len(set(authorities)) != len(authorities):
+            raise TraceError("collector repeats a signing authority")
+        last = None
+        for line in journal:
+            last = json.loads(line)
+            event = last.get("event") if isinstance(last, dict) else None
+            if not isinstance(event, str) or not event.startswith("resource_"):
+                continue
+            sequence = len(manifests)
+            closing = sequence == geometry.captures_per_run
+            if finished or _int(last.get("sequence"), "resource sequence") != sequence:
+                raise TraceError("resource collection out of sequence")
+            if event == "resource_request":
+                if not sequence or pending is not None or last.get("kind") != ("finish" if closing else "sample"):
+                    raise TraceError("unexpected resource request")
+                pending = last
+                continue
+            if not sequence or closing:
+                if last.get("sampling") != sampling or any(type(v) is not int for v in last["sampling"].values()):
+                    raise TraceError("resource sampling parameters differ from plan")
+            if sequence:
+                if pending is None or event != ("resource_collection_finished" if closing else "resource_observation"):
+                    raise TraceError("resource response missing its request")
+                previous_end = _resource_end(pending, last, sampling, previous_end)
+                pending = None
+                if closing:
+                    finished = True
+                    continue
+            if (not sequence and event != "resource_preflight") or last.get("outcome") != "complete":
+                raise TraceError("incomplete or out-of-order resource observation")
+            kind = "sample" if sequence else "preflight"
+            prefix = f"{kind}-{sequence:010}"
+            manifest = json.loads(verified_file(last.get("manifest"), f"{prefix}.json", budget.CAPTURE_MANIFEST_BYTES))
+            if (not isinstance(manifest, dict) or manifest.get("kind") != kind
+                    or _int(manifest.get("sequence"), "manifest sequence") != sequence
+                    or not isinstance(manifest.get("peers"), list) or len(manifest["peers"]) != VALIDATORS):
+                raise TraceError("resource manifest differs from its scheduled capture")
+            identities = _capture_identities(manifest["peers"], executable_sha256)
+            if original is None:
+                original = identities
+            elif identities != original:
+                raise TraceError("resource sample changed a preflight validator lifetime")
+            for index, peer in enumerate(manifest["peers"]):
+                for role, cap in (("status", options.status_body_bytes), ("metrics", options.metrics_body_bytes)):
+                    if not isinstance(peer.get(role), dict):
+                        raise TraceError(f"missing {role} capture for peer{index}")
+                    verified_file(peer[role].get("body"), f"{prefix}-peer-{index:04}-{role}.body", cap)
+            manifests.append(manifest)
+        if (not finished or not isinstance(last, dict) or last.get("event") != "collection_finished"
+                or last.get("passed") is not True):
+            raise TraceError("collector did not finish through drain")
+    return authorities, manifests
+
+
 def resource_maxima(manifests: Sequence[Mapping[str, Any]], expected_samples: int) -> dict[str, Any]:
     """Resource maxima of a run through drain, and whether the capture series is complete.
 
@@ -571,7 +733,8 @@ def resource_maxima(manifests: Sequence[Mapping[str, Any]], expected_samples: in
     preflight = [value for value in manifests if value.get("kind") == "preflight"]
     sequences = [value.get("sequence") for value in samples]
     complete = (
-        len(preflight) == 1
+        len(preflight) == 1 and preflight[0].get("sequence") == 0
+        and len(manifests) == expected_samples + 1
         and sequences == list(range(1, expected_samples + 1))
         and all(value.get("schema") == CAPTURE_SCHEMA and value.get("available") is True for value in manifests)
     )
@@ -585,7 +748,10 @@ def resource_maxima(manifests: Sequence[Mapping[str, Any]], expected_samples: in
     }
 
     def raise_to(key: str, value: Any) -> None:
-        if type(value) is int and (maxima[key] is None or value > maxima[key]):
+        nonlocal complete
+        if type(value) is not int or value < 0:
+            complete = False
+        elif maxima[key] is None or value > maxima[key]:
             maxima[key] = value
 
     for value in manifests:
@@ -597,7 +763,10 @@ def resource_maxima(manifests: Sequence[Mapping[str, Any]], expected_samples: in
         inventory = aggregates.get("inventory") or {}
         raise_to("kura_storage_bytes_sum", inventory.get("storage_bytes"))
         raise_to("kura_represented_entries_sum", inventory.get("represented_entries"))
-        for peer in value.get("peers") or []:
+        peers = value.get("peers") or []
+        if [peer.get("peer_id") for peer in peers] != [f"peer{index}" for index in range(VALIDATORS)]:
+            complete = False
+        for peer in peers:
             for sample in ("process_before", "process_after"):
                 raise_to("rss_bytes_peer", (peer.get(sample) or {}).get("rss_bytes"))
     return {"complete": complete, "captures": len(manifests), "expected_samples": expected_samples, "maxima": maxima}
@@ -731,18 +900,27 @@ def lanes_used(
     applied while the load ran. A one-lane run has no lane records.
     """
     problems = []
-    frontier_before, frontier_after = lane_frontiers(before), lane_frontiers(after)
     expected = [str(lane) for lane in range(1, LANES[variant])]
-    if sorted(frontier_after) != sorted(expected):
-        problems.append(f"lane records {sorted(frontier_after)} differ from the expected {expected}")
+    if not all(lane_instances_running(snapshot, LANES[variant]) for snapshot in (before, after)):
+        return False, [f"lane records differ from the expected {expected} on four validators or an instance halted"]
+    # A minimum over the cluster can advance while a faster peer is stalled.
+    # Compare each original peer's own incarnation and frontier, independently.
+    for peer, statuses in before.items():
+        starts = {str(status["record"]["lane"]): status for status in statuses}
+        for status in after[peer]:
+            lane = str(status["record"]["lane"])
+            original = starts[lane]
+            start = (original["record"].get("merged") or {}).get("height")
+            end = (status["record"].get("merged") or {}).get("height")
+            instance = original["instance"].get("instance")
+            if (instance != status["instance"].get("instance")
+                    or original["instance"]["signer"] != status["instance"]["signer"]
+                    or original["record"]["committee"] != status["record"]["committee"]
+                    or original["record"]["incarnation"] != status["record"]["incarnation"]):
+                problems.append(f"lane {lane} changed instance on {peer}")
+            if not (type(start) is int and type(end) is int and end > start >= 0):
+                problems.append(f"lane {lane} merged no new block on {peer} ({start} -> {end})")
     for lane in expected:
-        start = (frontier_before.get(lane) or {}).get("merged_height")
-        end = (frontier_after.get(lane) or {}).get("merged_height")
-        if not (type(start) is int and type(end) is int and end > start):
-            problems.append(f"lane {lane} merged no new block on every validator ({start} -> {end})")
-        halted = (frontier_after.get(lane) or {}).get("halted") or []
-        if halted:
-            problems.append(f"lane {lane} instance missing or halted on {halted}")
         if applied_blocks.get(lane, 0) <= 0:
             problems.append(f"no validator logged an applied block of lane {lane}")
     return not problems, problems
@@ -945,9 +1123,14 @@ def lane_policy(
     """
     if lanes < 2 or len(account_ids) % lanes:
         raise ValueError("a lane policy needs at least two lanes and whole account rounds")
-    if not members:
-        raise ValueError("a fixed lane needs a committee")
-    committee = [{"peer": member["peer"], "pop": member["pop"]} for member in members]
+    if len(members) != VALIDATORS or len({member["peer"] for member in members}) != VALIDATORS:
+        raise ValueError("a fixed lane needs all four distinct validators")
+    # Author canonical PeerId order before signing. Every member is BLS-normal,
+    # so its canonical multihash has the same prefix and fixed-width hex payload.
+    committee = sorted(
+        ({"peer": member["peer"], "pop": member["pop"]} for member in members),
+        key=lambda member: member["peer"],
+    )
     return {
         "da_layout": dict(da_layout),
         "anchor_freshness": LANE_ANCHOR_FRESHNESS,
@@ -1059,10 +1242,9 @@ class GateNetwork(soak.Localnet):
             timeout=timeout,
         )
         if result.returncode != 0:
-            raise GateError(
-                f"iroha {' '.join(arguments[:4])} failed ({result.returncode}): "
-                + (result.stdout + result.stderr).strip()[-800:]
-            )
+            # Config parsing errors can echo signing inputs. Only report the operation
+            # and exit status from helper processes to the persistent evidence.
+            raise GateError(f"iroha {arguments[0]} failed ({result.returncode})")
         return result.stdout
 
     def funder_config(self) -> Path:
@@ -1116,7 +1298,7 @@ class GateNetwork(soak.Localnet):
         ]
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
         if result.returncode != 0:
-            raise GateError(f"kagami client-configs failed: {(result.stdout + result.stderr).strip()[-600:]}")
+            raise GateError(f"kagami client-configs failed ({result.returncode})")
         accounts = []
         for index, name in enumerate(names):
             path = clients / f"{name}.toml"
@@ -1171,14 +1353,31 @@ class GateNetwork(soak.Localnet):
     def validator_members(self) -> list[dict[str, str]]:
         """Every validator's BLS-normal consensus key and base64 proof of possession."""
         genesis = json.loads((self.net_dir / "genesis.json").read_text())
-        topology = genesis.get("topology") or []
+        transactions = genesis.get("transactions") if isinstance(genesis, dict) else None
+        if not isinstance(transactions, list):
+            raise GateError("genesis has no transaction list")
+        # RawGenesisTransaction carries topology on each transaction. Keep every
+        # proof with its original peer through the policy's canonical sort.
         members = []
-        for entry in topology:
-            peer = entry.get("peer") if isinstance(entry, dict) else None
-            pop_hex = entry.get("pop_hex") if isinstance(entry, dict) else None
-            if not peer or not pop_hex:
-                raise GateError("genesis topology entry without a peer key and proof of possession")
-            members.append({"peer": peer, "pop": base64.b64encode(bytes.fromhex(pop_hex.removeprefix("0x"))).decode()})
+        seen = set()
+        for transaction in transactions:
+            topology = transaction.get("topology", []) if isinstance(transaction, dict) else None
+            if not isinstance(topology, list):
+                raise GateError("invalid genesis transaction topology")
+            for entry in topology:
+                peer = entry.get("peer") if isinstance(entry, dict) else None
+                proof = entry.get("pop_hex") if isinstance(entry, dict) else None
+                # BLS-normal public keys are 48-byte G1 multihashes. Their PoPs
+                # are 96-byte G2 signatures, verified by the chain at admission.
+                if not isinstance(peer, str) or not re.fullmatch(r"ea0130[0-9a-f]{96}", peer, re.I):
+                    raise GateError("invalid genesis BLS-normal validator key")
+                if peer.lower() in seen:
+                    raise GateError("duplicate genesis validator")
+                seen.add(peer.lower())
+                if not isinstance(proof, str) or not re.fullmatch(r"(?:0x)?[0-9a-f]{192}", proof, re.I):
+                    raise GateError("invalid genesis validator proof of possession")
+                pop = bytes.fromhex(proof[-192:])
+                members.append({"peer": peer, "pop": base64.b64encode(pop).decode()})
         if len(members) != VALIDATORS:
             raise GateError(f"genesis names {len(members)} validators, expected {VALIDATORS}")
         return members
@@ -1204,23 +1403,27 @@ class GateNetwork(soak.Localnet):
             stdin=json.dumps(lane_policy_parameter(policy)),
         )
 
+    def consensus_read(self, index: int, command: str, timeout: float) -> Any:
+        """Use Kagami's local operator credential for Torii's operator-only consensus routes."""
+        signer = self.net_dir / "runtime" / "operator-signer.key"
+        return json.loads(self.cli(
+            self.client_config(index),
+            ["--operator-private-key-file", str(signer), "--output-format", "json", "ops", "sumeragi", command],
+            timeout,
+        ))
+
     def lanes(self, deadline: Optional[float] = None) -> dict[str, Any]:
         """``/v1/sumeragi/lanes`` of every validator (``None`` where it did not answer)."""
         snapshot: dict[str, Any] = {}
         for index in range(self.validators):
             remaining = 3.0 if deadline is None else min(3.0, deadline - time.monotonic())
-            snapshot[self.node(index)] = (
-                http_json_any(
-                    f"http://127.0.0.1:{self.api_port(index)}/v1/sumeragi/lanes",
-                    timeout=remaining,
-                ) if remaining > 0 else None
-            )
+            snapshot[self.node(index)] = self.consensus_read(index, "lanes", remaining) if remaining > 0 else None
         return snapshot
 
     def statuses(self) -> dict[str, Any]:
         """``/v1/sumeragi/status`` of every validator."""
         return {
-            self.node(index): soak.http_json(f"http://127.0.0.1:{self.api_port(index)}/v1/sumeragi/status")
+            self.node(index): self.consensus_read(index, "status", 3.0)
             for index in range(self.validators)
         }
 
@@ -1261,35 +1464,41 @@ class GateNetwork(soak.Localnet):
 
 
 def lane_instances_running(snapshot: Mapping[str, Any], lanes: int) -> bool:
-    """Whether every validator's ``/v1/sumeragi/lanes`` shows an unhalted instance of each of
-    the fixed lanes ``1..lanes`` (a validator that did not answer is not running them)."""
+    """Require all four signers of each distinct fixed lane in the universal data space."""
     expected = {str(lane) for lane in range(1, lanes)}
-    if not snapshot:
+    if set(snapshot) != {f"peer{index}" for index in range(VALIDATORS)}:
         return False
+    pinned = {}
+    signers = set()
     for statuses in snapshot.values():
-        if not isinstance(statuses, list):
+        if not isinstance(statuses, list) or len(statuses) != len(expected):
             return False
-        running = {
-            str(status["record"].get("lane"))
-            for status in statuses
-            if isinstance(status, Mapping)
-            and isinstance(status.get("record"), Mapping)
-            and isinstance(status.get("instance"), Mapping)
-            and status["instance"].get("halted") is None
-        }
-        if not expected <= running:
+        running = set()
+        peer_keys = set()
+        for status in statuses:
+            if not isinstance(status, Mapping):
+                return False
+            record, instance = status.get("record"), status.get("instance")
+            if not isinstance(record, Mapping) or not isinstance(instance, Mapping):
+                return False
+            lane, identifier = str(record.get("lane")), instance.get("instance")
+            signer, committee = instance.get("signer"), record.get("committee")
+            if (lane not in expected or instance.get("halted") is not None
+                    or record.get("dataspace") != LANE_DATASPACE or record.get("closing") is not None
+                    or not record.get("incarnation") or not isinstance(identifier, str)
+                    or not _HEX64_RE.fullmatch(identifier) or not isinstance(signer, str) or not signer
+                    or not isinstance(committee, list) or len(committee) != VALIDATORS
+                    or not any(isinstance(member, Mapping) and member.get("peer") == signer for member in committee)):
+                return False
+            identity = identifier, record["incarnation"], committee
+            if pinned.setdefault(lane, identity) != identity:
+                return False
+            running.add(lane)
+            peer_keys.add(signer)
+        if running != expected or (expected and len(peer_keys) != 1):
             return False
-    return True
-
-
-def http_json_any(url: str, timeout: float = 3.0) -> Any:
-    """GET ``url`` as JSON of any shape, ``None`` on any failure."""
-    request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
-        return None
+        signers.update(peer_keys)
+    return (not expected or len(signers) == VALIDATORS) and len({row[0] for row in pinned.values()}) == len(expected)
 
 
 def applied_lane_blocks(log_root: Path, lanes_snapshot: Mapping[str, Any], since_ms: float, until_ms: float) -> dict[str, int]:
@@ -1447,11 +1656,11 @@ def run_one(
     run_index: int,
     pair: int,
     variant: str,
+    pair_secret: str,
 ) -> dict[str, Any]:
     """Launch one fresh network, collect its load and return its run record."""
     directory = run_directory(out, pair, variant)
-    runtime = directory / "runtime"
-    runtime.mkdir(parents=True, exist_ok=False)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     seed = pair_seed(options.seed_namespace, pair)
     lanes = LANES[variant]
     base_api = options.base_api_port + 10 * run_index
@@ -1472,7 +1681,8 @@ def run_one(
     }
     run_bins = dict(bins)
     run_bins["iroha3d"] = executable
-    net = GateNetwork(runtime, run_bins, VALIDATORS, f"scaling-{options.seed_namespace}-p{pair}", base_api, base_p2p)
+    runtime = Path(tempfile.mkdtemp(prefix="iroha-scaling-runtime-")).resolve()
+    net = GateNetwork(runtime, run_bins, VALIDATORS, pair_secret, base_api, base_p2p)
     load_window = (0.0, 0.0)
     try:
         ports = (*range(base_api, base_api + VALIDATORS), *range(base_p2p, base_p2p + VALIDATORS))
@@ -1483,8 +1693,8 @@ def run_one(
         net.patch_configs(None, options.storage_budget_mb * MIB)
         for index in range(VALIDATORS):
             net.start(index)
-        soak.wait_for_torii(net, timeout_s=300)
-        accounts = net.load_accounts(options.accounts, seed)
+        soak.wait_for_torii(net, timeout_s=300, max_restarts=0)
+        accounts = net.load_accounts(options.accounts, pair_secret)
         record["funding"] = net.register_and_fund(accounts, options.fund)
         record["accounts"] = [
             {"index": item["index"], "account_id": item["account_id"], "lane": lane_of_account(item["index"], lanes)}
@@ -1534,11 +1744,9 @@ def run_one(
         started = soak.now_ms()
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=schedule_s + 600)
         load_window = (started, soak.now_ms())
-        (runtime / "load.stderr").write_text(result.stderr)
         record["load"] = {
             "invocation_id": invocation_id,
             "exit_code": result.returncode,
-            "stderr_tail": result.stderr.strip()[-2000:],
             "started_at_ms": load_window[0],
             "finished_at_ms": load_window[1],
         }
@@ -1548,26 +1756,40 @@ def run_one(
         lanes_after = net.lanes()
         record["lanes_after"] = lanes_after
         if result.returncode != 0:
-            raise GateError(f"transaction load failed ({result.returncode}): {result.stderr.strip()[-600:]}")
+            raise GateError(f"transaction load failed ({result.returncode})")
         record["status"] = "complete"
-    except (GateError, OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
+    except subprocess.SubprocessError as error:
+        # A timeout's default message can include key-generation arguments.
+        record["failure"] = f"helper failed ({type(error).__name__})"
+    except GateError as error:
         record["failure"] = str(error)[-2000:]
+    except (OSError, ValueError, RuntimeError) as error:
+        # The shared launcher includes child stderr in its exceptions; do not publish it.
+        record["failure"] = f"localnet helper failed ({type(error).__name__})"
     finally:
         try:
-            net.stop_all()
+            try:
+                net.stop_all()
+            finally:
+                net.kill_everything()
+            if options.keep_state:
+                state = Path(tempfile.mkdtemp(prefix="iroha-scaling-state-", dir=runtime.parent))
+                record["state_directory"] = str(state)
+                for index in range(net.validators):
+                    source = net.state_dir(index)
+                    if source.is_dir():
+                        source.rename(state / net.node(index))
+            record["finished_at_ms"] = soak.now_ms()
+            finish_record(directory, record, options, load_window, net.log_dir)
         finally:
-            net.kill_everything()
-        if not options.keep_state:
-            # Durable state only (each peer's `nodes/peerN/state`); configs, keys and logs stay.
-            for index in range(net.validators):
-                shutil.rmtree(net.state_dir(index), ignore_errors=True)
-    record["finished_at_ms"] = soak.now_ms()
-    finish_record(directory, record, options, load_window)
+            shutil.rmtree(runtime)
     write_bounded_json(directory / "run.json", record, selected.run.run_receipt.max_bytes)
     return record
 
 
-def finish_record(directory: Path, record: dict[str, Any], options: Options, load_window: tuple[float, float]) -> None:
+def finish_record(
+    directory: Path, record: dict[str, Any], options: Options, load_window: tuple[float, float], log_root: Path
+) -> None:
     """Add resource, node-counter and lane observations of a finished run to its record."""
     geometry = options.geometry
     captures = directory / "captures"
@@ -1582,7 +1804,7 @@ def finish_record(directory: Path, record: dict[str, Any], options: Options, loa
     }
     variant = record["variant"]
     applied = (
-        applied_lane_blocks(directory / "runtime" / "logs", record.get("lanes_after") or {}, *load_window)
+        applied_lane_blocks(log_root, record.get("lanes_after") or {}, *load_window)
         if LANES[variant] > 1
         else {}
     )
@@ -1659,6 +1881,7 @@ def judge(out: Path) -> int:
     options = options_from_plan(plan)
     runs: list[dict[str, Any]] = []
     measurements: dict[tuple[int, str], RunMeasurement] = {}
+    authorities_by_pair: dict[int, tuple[str, ...]] = {}
     for pair, variant in run_order(options.pairs):
         directory = run_directory(out, pair, variant)
         path = directory / "run.json"
@@ -1676,18 +1899,39 @@ def judge(out: Path) -> int:
         if run.get("status") != "complete" or not trace_path.exists():
             continue
         try:
+            seed = pair_seed(options.seed_namespace, pair)
+            if (run.get("schema"), run.get("pair_index"), run.get("variant"), run.get("seed")) != (
+                RUN_SCHEMA, pair, variant, seed
+            ):
+                raise TraceError("run record belongs to another workload")
+            load = run.get("load") or {}
+            receipt = load.get("receipt") or {}
+            if (load.get("exit_code") != 0 or not load.get("invocation_id")
+                    or receipt.get("invocation_id") != load["invocation_id"]
+                    or receipt.get("pair_index") != pair or receipt.get("variant") != variant
+                    or receipt.get("seed") != seed):
+                raise TraceError("terminal receipt belongs to another invocation")
+            for path, key, cap in ((trace_path, "trace", options.trace_bytes),
+                                   (directory / "journal.jsonl", "collector_journal", options.journal_bytes)):
+                size = path.stat().st_size
+                if (not 0 < size <= cap or receipt.get(f"{key}_bytes") != size
+                        or receipt.get(f"{key}_sha256") != sha256_file(path)):
+                    raise TraceError(f"{key} differs from the terminal receipt")
+            binaries = plan.get("binaries")
+            daemon = binaries.get("iroha3d") if isinstance(binaries, dict) else None
+            digest = daemon.get("sha256") if isinstance(daemon, dict) else None
+            authorities, manifests = verified_captures(directory, options, pair, variant, seed, digest)
+            if authorities != authorities_by_pair.setdefault(pair, authorities):
+                raise TraceError("matched runs used different signing authorities or account order")
+            run["resources"] = resource_maxima(manifests, options.geometry.sample_count)
+            lanes = run.get("lanes") or {}
+            used, problems = lanes_used(variant, run.get("lanes_before") or {}, run.get("lanes_after") or {},
+                                        lanes.get("applied_lane_blocks") or {})
+            run["lanes"] = {**lanes, "used": used, "problems": problems}
             measurements[(pair, variant)] = measure_trace(
-                json.loads(trace_path.read_text()),
-                pair_index=pair,
-                variant=variant,
-                seed=pair_seed(options.seed_namespace, pair),
-                measurement_ns=options.measurement_ns,
-                rate=rate,
-                warmup_start_ns=-options.warmup_ns - options.drain_ns,
-                expected_warmup=cohort_count(options.warmup_ns, rate),
-                expected_measurement=cohort_count(options.measurement_ns, rate),
+                json.loads(trace_path.read_text()), pair_index=pair, variant=variant, seed=seed, schedule=options
             )
-        except (TraceError, ValueError) as error:
+        except (TraceError, ValueError, OSError) as error:
             run["status"] = "failed"
             run["failure"] = f"trace rejected: {error}"
     verdict = evaluate(runs, measurements, options.pairs, options.min_latency_samples, options.rate,
@@ -1750,7 +1994,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-status-requests", type=int, default=64)
     parser.add_argument("--poll-interval-ms", type=int, default=100)
     parser.add_argument("--journal-capacity", type=int, default=4096)
-    parser.add_argument("--keep-state", action="store_true", help="keep the validators' state directories")
+    parser.add_argument("--keep-state", action="store_true", help="retain validator state privately outside the report")
     return parser
 
 
@@ -1838,10 +2082,13 @@ def run_gate(args: argparse.Namespace) -> int:
         f"{decimal_text(options.rate_for('one_lane'))}/{decimal_text(options.rate_for('four_lane'))} tps, "
         f"{options.accounts} accounts, seed namespace {options.seed_namespace}, out {out}"
     )
+    pair_secrets = {pair: secrets.token_hex(32) for pair in range(1, options.pairs + 1)}
     for run_index, (pair, variant) in enumerate(run_order(options.pairs)):
         print(f"[{time.strftime('%H:%M:%S')}] pair {pair} {variant}: starting")
         try:
-            record = run_one(out, options, bins, executable, digests["iroha3d"], ledger, run_index, pair, variant)
+            record = run_one(
+                out, options, bins, executable, digests["iroha3d"], ledger, run_index, pair, variant, pair_secrets[pair]
+            )
         except GateError as error:
             # The run record itself could not be published; the verdict reports the run as missing.
             print(f"[{time.strftime('%H:%M:%S')}] pair {pair} {variant}: harness error: {error}", file=sys.stderr)

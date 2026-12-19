@@ -159,6 +159,18 @@ fn missing_inactive_closing_or_mismatched_lane_fails_closed() {
     );
     let members = install_members(&world, 11, true);
     let online = peers(&members);
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+    assert_eq!(
+        norito::with_decode_limits_scope(limits, || targets(
+            &world.view(),
+            5,
+            route(2),
+            &online,
+            None,
+            0
+        )),
+        Err("root_scope_deferred"),
+    );
     assert_eq!(
         targets(&world.view(), 5, route(2), &online, None, 0),
         Err("missing_native_lane")
@@ -347,12 +359,12 @@ fn restricted_receiver_must_be_a_live_member_of_the_current_incarnation() {
         .active_from = 0;
     block.commit();
     gossiper.self_peer_id = native[0].peer.clone();
-    assert_eq!(gossiper.validate_restricted_recipient(route(2)), Ok(()));
+    gossiper.validate_restricted_recipient(route(2)).unwrap();
     gossiper.self_peer_id = unrelated[0].peer.clone();
-    assert_eq!(
+    assert!(matches!(
         gossiper.validate_restricted_recipient(route(2)),
-        Err("not_native_lane_member")
-    );
+        Err(ExecutionAttemptError::Rejected("not_native_lane_member"))
+    ));
 }
 
 fn private_chain() -> crate::sumeragi::test_chain::CertifiedTestChain {
@@ -465,14 +477,14 @@ fn private_root_gossip_uses_only_its_authenticated_next_height_committee() {
     gossiper.state = std::sync::Arc::clone(state);
     for member in expected {
         gossiper.self_peer_id = member;
-        assert_eq!(gossiper.validate_restricted_recipient(route(0)), Ok(()));
+        gossiper.validate_restricted_recipient(route(0)).unwrap();
     }
     for outsider in unrelated {
         gossiper.self_peer_id = outsider;
-        assert_eq!(
+        assert!(matches!(
             gossiper.validate_restricted_recipient(route(0)),
-            Err("not_native_lane_member"),
-        );
+            Err(ExecutionAttemptError::Rejected("not_native_lane_member"))
+        ));
     }
 }
 
@@ -491,34 +503,46 @@ fn private_root_gossip_rejects_foreign_routes_and_unavailable_authority() {
             dataspace_id: DataSpaceId::new(10),
         },
     ] {
-        assert_eq!(
+        assert!(matches!(
             committee(&view.world, 1, wrong),
-            Err("private_root_route_mismatch"),
-        );
+            Err(ExecutionAttemptError::Rejected(
+                "private_root_route_mismatch"
+            ))
+        ));
     }
-    assert_eq!(
+    assert!(matches!(
         committee(&view.world, u64::MAX, route(0)),
-        Err("private_root_height_overflow"),
-    );
-    assert_eq!(
+        Err(ExecutionAttemptError::Rejected(
+            "private_root_height_overflow"
+        ))
+    ));
+    assert!(matches!(
         committee(&view.world, 1_000, route(0)),
-        Err("unavailable_private_root_committee"),
-    );
+        Err(ExecutionAttemptError::Rejected(
+            "unavailable_private_root_committee"
+        ))
+    ));
     let unsigned = crate::sumeragi::lanes::routing::test_support::world(chain.root_scope());
-    assert_eq!(
-        committee(&unsigned.view(), 1, route(0)),
-        Err("unavailable_private_root_committee"),
+    assert!(
+        matches!(
+            committee(&unsigned.view(), 1, route(0)),
+            Err(ExecutionAttemptError::Rejected(
+                "unavailable_private_root_committee"
+            ))
+        ),
         "root metadata alone cannot manufacture a voting committee",
     );
     let pristine = World::new();
-    assert_eq!(
+    assert!(matches!(
         committee(&pristine.view(), 1, route(0)),
-        Err("missing_root_scope"),
-    );
+        Err(ExecutionAttemptError::Rejected("missing_root_scope"))
+    ));
     let global = crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
-    assert_eq!(
-        committee(&global.view(), 1, route(0)),
-        Err("missing_native_lane"),
+    assert!(
+        matches!(
+            committee(&global.view(), 1, route(0)),
+            Err(ExecutionAttemptError::Rejected("missing_native_lane"))
+        ),
         "global lane zero never acquires private-root dissemination authority",
     );
 }

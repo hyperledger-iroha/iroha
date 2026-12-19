@@ -128,11 +128,11 @@ fn row(
     let attempt_outcome = if static_outcome == "Accepted" {
         match preflight_rejection_in(&*tx.world, &proposal) {
             None => {
-                preflight_attempt(&tx, &proposal).expect("attempt");
+                preflight_attempt(&mut tx, &proposal).expect("attempt");
                 "Accepted"
             }
             Some(PreflightRejection::Stale { .. }) => {
-                assert!(preflight_attempt(&tx, &proposal).is_err());
+                assert!(preflight_attempt(&mut tx, &proposal).is_err());
                 "Stale"
             }
             other => panic!("unexpected preflight result {other:?}"),

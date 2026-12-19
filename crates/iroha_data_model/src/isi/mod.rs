@@ -103,6 +103,7 @@ pub mod endorsement;
 pub mod governance;
 /// Ministry agenda intake instructions.
 pub mod ministry;
+pub mod parliament_candidate_activation;
 pub mod runtime_carrier;
 /// Typed one-time SoraFS successor repair instruction.
 pub mod sorafs_repair;
@@ -274,6 +275,10 @@ impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkX509CrlV1);
 impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyProofV1);
 impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyZkX509CertificateV1);
 impl_direct_instruction_box!(crate::isi::private_settlement::ActivatePrivateSettlementPoolV1);
+impl_direct_instruction_box!(
+    crate::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1,
+    crate::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1,
+);
 impl_direct_instruction_box!(crate::isi::private_settlement::RotatePrivateSettlementPoolPolicyV1);
 impl_direct_instruction_box!(
     crate::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1
@@ -462,6 +467,9 @@ impl_direct_instruction_box!(crate::isi::taira_read_scope::ScheduleTairaReadScop
 impl_direct_instruction_box!(
     crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1
 );
+impl_direct_instruction_box!(
+    crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1
+);
 impl_direct_instruction_box!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1);
 impl_direct_instruction_box!(crate::isi::child_runtime::AttestChildRuntimeSupportV1);
 impl_direct_instruction_box!(crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1);
@@ -533,6 +541,8 @@ impl_direct_instruction_box!(
     crate::isi::sccp::InitializeSccpV1,
     crate::isi::sccp::SubmitSccpForgeryEvidenceV1,
     crate::isi::sccp::RecordSccpMessage,
+    crate::isi::sccp::FundSccpReconciliationV1,
+    crate::isi::sccp::ProveSccpRotationV1,
     crate::isi::sccp::SubmitSccpInboundMessageV1,
     crate::isi::sccp::SettleSccpV1,
     crate::isi::sccp::SubmitSccpOutboundVoidV1,

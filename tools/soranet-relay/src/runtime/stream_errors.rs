@@ -146,7 +146,7 @@ enum HandshakeError {
     #[error("capability negotiation failed: {0}")]
     Capability(#[from] CapabilityError),
     #[error(
-        "strict constant-rate transport is unavailable pending end-to-end transport requalification with locked Quinn 0.11.12 / quinn-proto 0.11.18"
+        "strict constant-rate transport is unavailable pending end-to-end transport requalification with locked Quinn 0.11.12 / quinn-proto 0.11.19"
     )]
     StrictConstantRateUnavailable,
     #[error("invalid client handshake material: {0}")]

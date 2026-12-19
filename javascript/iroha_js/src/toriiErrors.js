@@ -98,9 +98,9 @@ export class ToriiStreamGapError extends ToriiError {
 }
 
 /**
- * A non-success HTTP response from Torii. `code` is the reject code when Torii
- * names one and the envelope's code otherwise; `envelopeCode` is always the
- * envelope's own `code`.
+ * A non-success HTTP response from Torii. `code` gives priority to a reject
+ * code. `envelopeCode` records the envelope's own code and stays null for a
+ * conflict that failed typed decoding.
  */
 export class ToriiHttpError extends ToriiError {
   /**
@@ -164,24 +164,34 @@ export class ToriiHttpError extends ToriiError {
   }
 }
 
-// Torii queue rejections for signed bytes it already holds: HTTP 409 with the
-// envelope code `already_committed`/`already_enqueued` and the matching reject code.
-const IDEMPOTENT_SUBMISSION_CODES = new Set(["already_committed", "already_enqueued"]);
-const IDEMPOTENT_SUBMISSION_REJECT_CODES = new Set([
-  "PRTRY:ALREADY_COMMITTED",
-  "PRTRY:ALREADY_ENQUEUED",
+const IDEMPOTENT_SUBMISSION_CODES = new Map([
+  ["already_committed", "PRTRY:ALREADY_COMMITTED"],
+  ["already_enqueued", "PRTRY:ALREADY_ENQUEUED"],
 ]);
 
 /**
  * Whether a submission error means Torii already queued or committed the same
  * signed transaction, so a caller can continue with the finality wait.
  */
-export function isIdempotentSubmissionRejection(error) {
+export function isIdempotentSubmissionRejection(error, hashHex) {
+  if (!(error instanceof ToriiHttpError) || error.status !== 409) return false;
+  // The capability probe can fail before any transaction bytes are sent.
+  // Its HTTP 200 contract cannot establish a duplicate HTTP 202 admission.
+  if (error.expected.length > 0 && !error.expected.includes(202)) return false;
+  const expected = IDEMPOTENT_SUBMISSION_CODES.get(error.envelopeCode);
+  if (!expected) return false;
+  for (const key of ["entrypoint_hash", "tx_hash"]) {
+    if (error.details && Object.hasOwn(error.details, key) && error.details[key] !== hashHex) {
+      return false;
+    }
+  }
+  // A proxy can omit the reject code. When present, the header takes precedence
+  // in rejectCode, so also check the body for a conflicting admission result.
   return (
-    error instanceof ToriiHttpError &&
-    error.status === 409 &&
-    (IDEMPOTENT_SUBMISSION_REJECT_CODES.has(error.rejectCode) ||
-      IDEMPOTENT_SUBMISSION_CODES.has(error.envelopeCode))
+    (error.code === null || error.code === error.envelopeCode || error.code === expected) &&
+    (error.rejectCode === null || error.rejectCode === expected) &&
+    (error.details?.reject_code == null || error.details.reject_code === expected) &&
+    (error.details?.axt?.code == null || error.details.axt.code === expected)
   );
 }
 
@@ -251,11 +261,15 @@ function compactJson(value) {
  * `x-iroha-reject-code` header (or `details.reject_code`) carries the precise
  * admission rejection code and takes precedence as `code` when present.
  * `envelopeCode` is the envelope's own `code` regardless of that precedence.
+ * When a typed decoder rejected a conflict, generic JSON fields can still
+ * explain the error but cannot authorize duplicate-submission recovery.
  *
- * @param {{bodyText?: string | null, bodyJson?: unknown, rejectCodeHeader?: string | null}} input
+ * @param {{bodyText?: string | null, bodyJson?: unknown, rejectCodeHeader?: string | null, untypedConflict?: boolean}} input
  * @returns {{code: string | null, envelopeCode: string | null, rejectCode: string | null, errorMessage: string | null, details: Record<string, unknown> | null}}
  */
-export function extractToriiErrorFields({ bodyText = null, bodyJson = null, rejectCodeHeader = null }) {
+export function extractToriiErrorFields({
+  bodyText = null, bodyJson = null, rejectCodeHeader = null, untypedConflict = false,
+}) {
   const payload = bodyJson && typeof bodyJson === "object" && !Array.isArray(bodyJson)
     ? bodyJson
     : null;
@@ -279,7 +293,7 @@ export function extractToriiErrorFields({ bodyText = null, bodyJson = null, reje
   const code = rejectCode ?? bodyCode ?? textCode ?? null;
   const errorMessage =
     messageFromValue(payload ?? bodyJson) ?? compactJson(bodyJson) ?? trimErrorText(bodyText);
-  return { code, envelopeCode, rejectCode, errorMessage, details };
+  return { code, envelopeCode: untypedConflict ? null : envelopeCode, rejectCode, errorMessage, details };
 }
 
 /**
@@ -330,7 +344,7 @@ export function parseErrorBodyJson(bodyText, contentType) {
 /**
  * Build a `ToriiHttpError` from a failed response's status, headers and text.
  *
- * @param {{status: number, statusText?: string | null, expected?: ReadonlyArray<number>, bodyText?: string | null, contentType?: string | null, rejectCodeHeader?: string | null}} input
+ * @param {{status: number, statusText?: string | null, expected?: ReadonlyArray<number>, bodyText?: string | null, contentType?: string | null, rejectCodeHeader?: string | null, untypedConflict?: boolean}} input
  * @returns {ToriiHttpError}
  */
 export function toriiHttpErrorFromResponseText({
@@ -340,10 +354,11 @@ export function toriiHttpErrorFromResponseText({
   bodyText = null,
   contentType = null,
   rejectCodeHeader = null,
+  untypedConflict = false,
 }) {
   const text = typeof bodyText === "string" ? bodyText : null;
   const bodyJson = parseErrorBodyJson(text, contentType);
-  const fields = extractToriiErrorFields({ bodyText: text, bodyJson, rejectCodeHeader });
+  const fields = extractToriiErrorFields({ bodyText: text, bodyJson, rejectCodeHeader, untypedConflict });
   return new ToriiHttpError({
     status,
     statusText,

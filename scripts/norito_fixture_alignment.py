@@ -15,7 +15,6 @@ import binascii
 import datetime as dt
 import hashlib
 import json
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,8 +32,14 @@ from norito_fixture_frame import (
     read_norito_field,
     signed_transaction_entrypoint_hash_hex,
     signed_transaction_payload,
+    transaction_domain_network_id,
 )
-
+from norito_fixture_validation import (
+    MANIFEST_ENTRY_FIELDS,
+    MANIFEST_FIELDS,
+    require_exact_fields,
+    validate_network_id,
+)
 
 DEFAULT_CANONICAL = Path("fixtures/norito_rpc/transaction_fixtures.manifest.json")
 DEFAULT_TARGETS: Mapping[str, Path] = {
@@ -46,25 +51,6 @@ DEFAULT_TARGETS: Mapping[str, Path] = {
     ),
     "swift": Path("IrohaSwift/Fixtures/transaction_fixtures.manifest.json"),
 }
-MANIFEST_ROOT_FIELDS = frozenset({"fixtures"})
-MANIFEST_FIXTURE_FIELDS = frozenset(
-    {
-        "authority",
-        "creation_time_ms",
-        "encoded_file",
-        "encoded_len",
-        "name",
-        "network_id",
-        "nonce",
-        "payload_base64",
-        "payload_hash",
-        "signed_base64",
-        "signed_hash",
-        "signed_len",
-        "time_to_live_ms",
-    }
-)
-NETWORK_ID_LITERAL = re.compile(r"hash:([0-9A-F]{64})#([0-9A-F]{4})")
 TRANSACTION_PAYLOAD_FIELDS = (
     "domain",
     "authority",
@@ -133,40 +119,14 @@ def _fingerprint_manifest(payload: MutableMapping[str, object]) -> str:
 def _require_exact_fields(
     record: Mapping[str, object], expected: frozenset[str], context: str
 ) -> None:
-    actual = set(record)
-    missing = sorted(expected - actual)
-    unexpected = sorted(actual - expected)
-    if missing or unexpected:
-        raise SystemExit(
-            f"[error] {context} has invalid fields: "
-            f"missing={missing}, unexpected={unexpected}"
-        )
-
-
-def _crc16_ccitt_false(payload: bytes) -> int:
-    crc = 0xFFFF
-    for byte in payload:
-        crc ^= byte << 8
-        for _ in range(8):
-            crc = (
-                ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-            )
-    return crc
-
-
-def _require_network_id(value: str, context: str) -> str:
-    matched = NETWORK_ID_LITERAL.fullmatch(value)
-    if matched is None:
-        raise SystemExit(f"[error] {context} is not a canonical network_id")
-    body, checksum = matched.groups()
-    expected_checksum = _crc16_ccitt_false(f"hash:{body}".encode("ascii"))
-    if checksum != f"{expected_checksum:04X}" or bytes.fromhex(body)[-1] & 1 != 1:
-        raise SystemExit(f"[error] {context} is not a canonical network_id")
-    return value
+    try:
+        require_exact_fields(record, expected, context)
+    except ValueError as exc:
+        raise SystemExit(f"[error] {exc}") from exc
 
 
 def _fixture_digest(entry: Mapping[str, object]) -> FixtureDigest:
-    _require_exact_fields(entry, MANIFEST_FIXTURE_FIELDS, "fixture manifest entry")
+    _require_exact_fields(entry, MANIFEST_ENTRY_FIELDS, "fixture manifest entry")
 
     def required_string(field: str) -> str:
         value = entry.get(field)
@@ -194,7 +154,10 @@ def _fixture_digest(entry: Mapping[str, object]) -> FixtureDigest:
 
     name = required_string("name")
     encoded_file = required_string("encoded_file")
-    network_id = _require_network_id(required_string("network_id"), "network_id")
+    try:
+        network_id = validate_network_id(required_string("network_id"), "network_id")
+    except ValueError as exc:
+        raise SystemExit("[error] network_id is not a canonical network_id") from exc
     authority = required_string("authority")
     payload_base64 = required_string("payload_base64")
     payload_hash = required_string("payload_hash")
@@ -324,17 +287,7 @@ def _transaction_payload_fields(data: bytes, context: str) -> Mapping[str, bytes
 
 def _transaction_payload_network_id(data: bytes, context: str) -> bytes:
     domain = _transaction_payload_fields(data, context)["domain"]
-    if len(domain) < 4:
-        raise ValueError(f"{context} has a truncated transaction domain")
-    tag = int.from_bytes(domain[:4], "little")
-    if tag == 1:
-        raise ValueError(f"{context} uses the genesis-only transaction domain")
-    if tag != 0:
-        raise ValueError(f"{context} has an unknown transaction domain tag {tag}")
-    network_id, offset = read_norito_field(domain, 4, f"{context}.domain.network_id")
-    if offset != len(domain) or len(network_id) != 32:
-        raise ValueError(f"{context} has a malformed transaction network_id")
-    return network_id
+    return transaction_domain_network_id(domain, context)
 
 
 def _require_transaction_network_id(
@@ -354,7 +307,7 @@ def load_manifest(path: Path) -> ManifestSnapshot:
         raise SystemExit(f"[error] failed to parse JSON from {path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise SystemExit(f"[error] manifest {path} must contain a JSON object")
-    _require_exact_fields(payload, MANIFEST_ROOT_FIELDS, f"manifest {path}")
+    _require_exact_fields(payload, MANIFEST_FIELDS, f"manifest {path}")
     fixtures_raw = payload.get("fixtures")
     if not isinstance(fixtures_raw, list):
         raise SystemExit(f"[error] manifest {path} missing fixtures array")

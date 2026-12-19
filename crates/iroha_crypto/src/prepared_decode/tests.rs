@@ -29,6 +29,46 @@ fn encode(value: &impl SerializePayload) -> Vec<u8> {
 }
 
 #[test]
+fn sccp_charged_signature_keeps_the_ordinary_field_limits_and_original_owner() {
+    use norito::core::{DecodeIntoError, with_decode_limits_measured};
+    for flags in [0, header_flags::COMPACT_LEN] {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let pool = AllocationBudget::new(64);
+        let value = Signature::from_bytes(&[0x45; 64]);
+        let bytes = encode(&value);
+        let limits = DecodeLimits::new(1024, 4096, 1024, 4096, 32);
+        let (ordinary, work) =
+            with_decode_limits_measured(limits, || Signature::decode_from_slice(&bytes));
+        assert_eq!(ordinary.unwrap().0, value);
+        let (charged, actual) = with_decode_limits_measured(limits, || {
+            ChargedSignature::try_decode_payload(&bytes, &pool)
+        });
+        assert_eq!(actual, work);
+        let charged = charged.unwrap();
+        assert!(charged.belongs_to(&pool));
+        assert_eq!(charged.get(), &value);
+        assert_eq!(pool.reserved_bytes(), 64);
+        assert!(matches!(
+            ChargedSignature::try_decode_payload(&bytes, &pool),
+            Err(DecodeIntoError::Destination(ChargedBufferError::Admission(
+                iroha_allocation::AllocationRefusal::Capacity { release, .. }
+            ))) if pool.is_source_of(&release)
+        ));
+        drop(charged);
+        for invalid in [
+            encode(&Signature::from_bytes(&[0; 64])),
+            bytes[..bytes.len() - 1].to_vec(),
+        ] {
+            assert!(matches!(
+                ChargedSignature::try_decode_payload(&invalid, &pool),
+                Err(DecodeIntoError::Codec(_))
+            ));
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
 fn prepared_signature_decodes_and_seals_exact_original_backing_without_allocation() {
     for flags in [0, header_flags::COMPACT_LEN] {
         let _flags = DecodeFlagsGuard::enter(flags);

@@ -803,7 +803,8 @@ get fun `test the outbound payload vector is what the minter builds for a burn`(
         SCCP_MAX_TAIRA_ACCOUNT_BYTES,
         SccpErrors.BadRecipient,
     );
-    expect(len).toEqual(35);
+    expect(len).toEqual(50);
+    expect(chunks.get(0).preloadUint(16)).toEqual(0x0401);
     val built = sccpBuildOutboundPayload(
         mainnetProfile(),
         VEC_OUTBOUND_NONCE,
@@ -928,7 +929,8 @@ get fun `test the ton-testnet payload vectors parse and build under the ton-test
         SCCP_MAX_TAIRA_ACCOUNT_BYTES,
         SccpErrors.BadRecipient,
     );
-    expect(len).toEqual(35);
+    expect(len).toEqual(50);
+    expect(chunks.get(0).preloadUint(16)).toEqual(0x0401);
     val built = sccpBuildOutboundPayload(
         testnetProfile(),
         VEC_TESTNET_OUTBOUND_NONCE,

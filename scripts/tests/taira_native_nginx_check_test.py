@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import copy
+import ctypes
+import inspect
 import fcntl
 import hashlib
 import importlib.util
@@ -22,6 +24,38 @@ SPEC = importlib.util.spec_from_file_location("taira_native_nginx_check", MODULE
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+
+
+def _fixture_uname():
+    return os.uname_result(("Linux", "fixture", "fixture", "fixture", "x86_64"))
+
+
+def _renameat2_fixture(library):
+    """Use real exclusive publication/exchange on a Darwin development filesystem."""
+    operation = library.renameatx_np
+    operation.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    operation.restype = ctypes.c_int
+
+    def rename(first_fd, first, second_fd, second, flag):
+        return operation(first_fd, first, second_fd, second, {1: 4, 2: 2}[flag])
+    return rename
+
+
+def linux_fixture(monkeypatch):
+    """Supply the Linux host identity and native rename primitive to local test owners."""
+    if os.geteuid() == 0:
+        pytest.skip("native edge tests require a non-root owner")
+    monkeypatch.setattr(os, "uname", _fixture_uname)
+    if sys.platform == "darwin":
+        monkeypatch.setattr(ctypes.CDLL, "renameat2", property(_renameat2_fixture), raising=False)
+
+
+def linux_child_prefix():
+    """Install the same filesystem fixture in the isolated test subprocess."""
+    prefix = "import os, ctypes\n" + inspect.getsource(_fixture_uname) + "os.uname = _fixture_uname\n"
+    if sys.platform == "darwin":
+        prefix += inspect.getsource(_renameat2_fixture) + "ctypes.CDLL.renameat2 = property(_renameat2_fixture)\n"
+    return prefix
 
 
 def _identity(path: Path, directory: bool = False) -> dict:
@@ -68,7 +102,8 @@ def test_native_guard_refuses_ambiguous_or_unbounded_main(configuration: str) ->
 
 
 @pytest.fixture
-def native_request():
+def native_request(monkeypatch):
+    linux_fixture(monkeypatch)
     # An owner-controlled repository ancestor avoids relying on a writable /tmp
     # namespace; production must satisfy the same no-follow parent checks.
     with tempfile.TemporaryDirectory(prefix=".nginx-check-test-", dir=MODULE_PATH.parent) as temporary:
@@ -101,7 +136,7 @@ if (root / "mutate-lock-mode").exists(): (root / ".taira-native-nginx-check.lock
         native.chmod(0o700)
         awk = Path(shutil.which("awk")).resolve()
         candidate = b"upstream selected { server 127.0.0.1:10080; }\n"
-        request = dict(host_kind="macos" if sys.platform == "darwin" else "linux",
+        request = dict(host_kind="linux",
                        candidate_base64=base64.b64encode(candidate).decode(),
                        candidate_sha256=hashlib.sha256(candidate).hexdigest(), renderer_source_sha256="a" * 64,
                        native=dict(owner_uid=os.geteuid(), trusted_group_gids=[],
@@ -219,7 +254,7 @@ def test_in_place_stage_mutation_cannot_emit_success_for_original_candidate(nati
 
 def test_public_remote_program_runs_same_maintained_owner_protocol(native_request) -> None:
     request, directory, _ = native_request
-    result = subprocess.run([sys.executable, "-I", "-"], input=MODULE.remote_program(request),
+    result = subprocess.run([sys.executable, "-I", "-"], input=linux_child_prefix().encode() + MODULE.remote_program(request),
                             capture_output=True, timeout=20)
     assert result.returncode == 0, result.stderr
     receipt = json.loads(result.stdout)
@@ -246,12 +281,13 @@ def test_controller_refuses_arbitrary_host_text_and_mismatched_candidate_receipt
 def test_closed_plan_preserves_large_native_identities_as_exact_decimal_text(native_request) -> None:
     request, directory, _ = native_request
     reference = dict(path=str(directory / "public.json"), sha256="a" * 64)
-    plan = dict(schema=MODULE.PLAN_SCHEMA, provider="macstadium-dublin", host_kind=request["host_kind"],
+    plan = dict(schema=MODULE.PLAN_SCHEMA, provider="ovh", host_kind=request["host_kind"],
                 deployment_reference=reference, renderer_source=reference,
                 candidate=dict(path=str(directory / "candidate.conf"), sha256="b" * 64, owner_uid=os.geteuid()),
                 native=request["native"])
     assert MODULE.validate_plan(json.loads(json.dumps(plan))) == plan
-    for changed in ({**plan, "provider": "unapproved"}, {**plan, "unknown": True}):
+    for changed in ({**plan, "provider": "macstadium-dublin"}, {**plan, "host_kind": "macos"},
+                    {**plan, "native": {**plan["native"], "owner_uid": 0}}, {**plan, "unknown": True}):
         with pytest.raises(MODULE.CheckError):
             MODULE.validate_plan(changed)
     for value in (1790834296307656104, "01790834296307656104", "1.790834296307656e18"):
@@ -322,3 +358,89 @@ def test_declared_public_reader_refuses_inode_or_in_place_drift(native_request, 
     monkeypatch.setattr(MODULE.os, "pread", changing_read)
     with pytest.raises(MODULE.CheckError, match="public_input_changed"):
         MODULE.read_declared_public_file(str(public), hashlib.sha256(body).hexdigest())
+
+
+@pytest.mark.parametrize("system,arch", [("Darwin", "x86_64"), ("Linux", "aarch64")])
+def test_refuses_foreign_platform_before_staging(native_request, monkeypatch, system, arch):
+    request, directory, _ = native_request
+    monkeypatch.setattr(os, "uname", lambda: os.uname_result((system, "", "", "", arch)))
+    assert MODULE.remote_check(request)["error_code"] == "host_owner_changed"
+    assert not (directory / ".taira-native-nginx-check.lock").exists()
+
+
+def ovh_deployment(monkeypatch, root):
+    monkeypatch.syspath_prepend(str(MODULE_PATH.parent))
+    import taira_retry as retry
+
+    wire = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(range(32))
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(wire).digest()).decode().rstrip("=")
+    monkeypatch.setattr(retry, "OVH_HOST_KEY_FINGERPRINT", fingerprint)
+    hosts = root / "known_hosts"
+    hosts.write_bytes(b"[51.161.218.175]:2222 ssh-ed25519 " + base64.b64encode(wire) + b"\n")
+    hosts.chmod(0o600)
+    argv = ["/usr/bin/ssh", "-T", "-F", "/dev/null", "-p", "2222", "-i", str(root / "identity")]
+    for option in ("BatchMode=yes", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes",
+                   "ForwardAgent=no", "ClearAllForwardings=yes", "GlobalKnownHostsFile=/dev/null",
+                   "UpdateHostKeys=no", "VerifyHostKeyDNS=no", "UserKnownHostsFile=" + str(hosts)):
+        argv.extend(["-o", option])
+    argv.append("ubuntu@51.161.218.175")
+    pins = [dict(path=str(hosts), sha256=hashlib.sha256(hosts.read_bytes()).hexdigest())]
+    def route(user):
+        return dict(argv=[*argv, f"/usr/bin/sudo -n -H -u {user} -- /usr/bin/python3 -I -"], pins=pins)
+    return dict(schema="taira.runtime-deployment.v1", provider="ovh", public_origin="https://taira.sora.org",
+                guest_ssh=route("root"), edge_ssh=route("taira-edge"))
+
+
+def test_only_observed_ovh_edge_account_can_publish(tmp_path, monkeypatch):
+    deployment = ovh_deployment(monkeypatch, tmp_path.resolve())
+    import taira_retry as retry
+
+    assert MODULE.edge_route(deployment, retry) == deployment["edge_ssh"]["argv"]
+    for change in (dict(backing_ssh={}), dict(provider="macstadium-dublin"), dict(public_origin="https://example.org"),
+                   dict(edge_ssh={"argv": ["macstadium-dublin"]})):
+        with pytest.raises(MODULE.CheckError):
+            MODULE.edge_route(dict(deployment, **change), retry)
+    for index, value in ((5, "22"), (-2, "taira-edge@51.161.218.175"), (-1, "/usr/bin/python3 -I -"),
+                         (-1, deployment["guest_ssh"]["argv"][-1]),
+                         (-1, deployment["edge_ssh"]["argv"][-1] + " ; true")):
+        invalid = copy.deepcopy(deployment)
+        invalid["edge_ssh"]["argv"][index] = value
+        with pytest.raises(retry.RetryError):
+            MODULE.edge_route(invalid, retry)
+
+
+def assert_edge_launch(monkeypatch, root, request, schema, launch):
+    """Stop at the SSH boundary after admission of the actual public plan and pins."""
+    from unittest.mock import Mock
+    deployment = ovh_deployment(monkeypatch, root)
+    def reference(name, data):
+        path = root / name
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return dict(path=str(path), sha256=hashlib.sha256(data).hexdigest())
+
+    plan = dict(schema=schema, provider="ovh",
+                deployment_reference=reference("deployment.json", json.dumps(deployment).encode()),
+                renderer_source=reference("renderer.py", b"# public source\n"),
+                candidate=dict(reference("candidate.conf", base64.b64decode(request["candidate_base64"])),
+                               owner_uid=os.geteuid()))
+    for field in ("host_kind", "native", "master", "operation_id", "publication", "destination"):
+        if field in request:
+            plan[field] = request[field]
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/fixture/agent")
+    monkeypatch.setenv("UNRELATED_TEST_VARIABLE", "unused")
+    runner = Mock(side_effect=subprocess.TimeoutExpired("offline", 1))
+    monkeypatch.setattr(subprocess, "run", runner)
+    with pytest.raises(subprocess.TimeoutExpired):
+        launch(plan)
+    runner.assert_called_once()
+    args, options = runner.call_args
+    assert args == (deployment["edge_ssh"]["argv"],)
+    assert request["candidate_base64"].encode() in options["input"]
+    assert options["env"]["SSH_AUTH_SOCK"] == "/fixture/agent"
+    assert "UNRELATED_TEST_VARIABLE" not in options["env"]
+
+
+def test_check_runs_as_the_approved_nonroot_sudo_user(native_request, monkeypatch):
+    request, root, _ = native_request
+    assert_edge_launch(monkeypatch, root, request, MODULE.PLAN_SCHEMA, MODULE.check)

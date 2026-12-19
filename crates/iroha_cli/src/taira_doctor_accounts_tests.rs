@@ -316,6 +316,21 @@ mod doctor_account_tests {
         }));
     }
     #[test]
+    fn doctor_reports_missing_sccp_latency_even_when_both_predicates_are_true() {
+        for (latency, warn) in [(Value::Null, true), (Value::from(0_u64), true), (Value::from(1_u64), false)] {
+            let mut body = parliament_readiness();
+            let fields = body.as_object_mut().unwrap();
+            fields.insert("parliament_binding_ballot_available".into(), Value::from(true));
+            fields.insert("reconciliation_available".into(), Value::from(true));
+            fields.insert("attempt_latency_ms".into(), latency);
+            let (result, report, _) = run_parliament_response(MockResponse::json(200, &body));
+            result.unwrap();
+            assert_eq!(report["warnings"].as_array().unwrap().iter().any(|warning| {
+                warning.as_str().unwrap().starts_with("parliament_attempt_latency:")
+            }), warn);
+        }
+    }
+    #[test]
     fn doctor_reports_a_measured_citizen_count_including_zero() {
         for count in [0_u64, 16] {
             let mut body = parliament_readiness();

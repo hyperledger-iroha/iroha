@@ -176,7 +176,7 @@ fn bench_enum_decode(c: &mut Criterion) {
                     let mut acc = 0u64;
                     for i in 0..view.len() {
                         acc = acc.wrapping_add(view.id(i));
-                        if let Ok(ncb::ColEnumRef::Code(v)) = view.payload(i) {
+                        if let Ok(ncb::EnumBorrow::Code(v)) = view.payload(i) {
                             acc = acc.wrapping_add(v as u64);
                         }
                     }
@@ -192,7 +192,7 @@ fn bench_enum_decode(c: &mut Criterion) {
                     let view = ncb::view_ncb_u64_enum_bool(&ncb_code_delta_bytes).unwrap();
                     let mut acc = 0u64;
                     for i in 0..view.len() {
-                        if let Ok(ncb::ColEnumRef::Code(v)) = view.payload(i) {
+                        if let Ok(ncb::EnumBorrow::Code(v)) = view.payload(i) {
                             acc = acc.wrapping_add(v as u64);
                         }
                     }
@@ -256,7 +256,7 @@ fn bench_enum_decode(c: &mut Criterion) {
                     let view = ncb::view_ncb_u64_enum_bool(&ncb_dict_code_delta_bytes).unwrap();
                     let mut acc = 0u64;
                     for i in 0..view.len() {
-                        if let Ok(ncb::ColEnumRef::Code(v)) = view.payload(i) {
+                        if let Ok(ncb::EnumBorrow::Code(v)) = view.payload(i) {
                             acc = acc.wrapping_add(v as u64);
                         }
                     }
@@ -351,7 +351,7 @@ fn bench_enum_decode(c: &mut Criterion) {
                     let mut sum = 0usize;
                     for i in 0..view.len() {
                         if view.flag(i)
-                            && let Ok(ncb::ColEnumRef::Name(s)) = view.payload(i)
+                            && let Ok(ncb::EnumBorrow::Name(s)) = view.payload(i)
                         {
                             sum = sum.wrapping_add(s.len());
                         }

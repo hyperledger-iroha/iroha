@@ -209,7 +209,7 @@ fn nested_tolerant_refusal_defers_the_private_scope_review_at_every_ceiling() {
         bind_scope(&mut tx, ds);
         let scope = execution_root_scope(&mut tx).expect("the fixture's private root");
         let result = within(ceiling, || {
-            ensure_private_instruction(&proposal, &mut tx, scope, ds, 0)
+            ensure_private_instruction(&proposal, &ALICE_ID, &mut tx, scope, ds, 0)
         });
         assert!(
             result.is_err(),

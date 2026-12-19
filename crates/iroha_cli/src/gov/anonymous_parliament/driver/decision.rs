@@ -51,6 +51,28 @@ impl<'a> Action<'a> {
     }
 }
 
+/// The only two permissionless sortition requests. A pending exhaustion item belongs
+/// to the pass and cannot be replaced with a retry by either driver.
+pub(crate) fn sortition_intent(state: &Attempt) -> Result<Option<Intent>> {
+    if state.attempt().status != GovernanceAttemptStatusV1::Active
+        || state.qualification().ended().is_none()
+    {
+        return Ok(None);
+    }
+    if state.generations().is_empty() {
+        return Ok(Some(Intent::RegisterInitialSortition));
+    }
+    if !state.no_roster_bodies().is_empty()
+        && !state
+            .lifecycle_items()?
+            .iter()
+            .any(|due| matches!(due.item, AnonymousLifecycleItemV1::RejectExhausted { .. }))
+    {
+        return Ok(Some(Intent::RegisterSortitionRetry));
+    }
+    Ok(None)
+}
+
 pub(super) fn next_actions<'a>(
     state: &'a Attempt,
     board: Option<&(ParliamentBody, ParliamentBallotBoardRecordV1)>,
@@ -63,11 +85,15 @@ pub(super) fn next_actions<'a>(
     {
         return Ok(actions);
     }
+    let registration = sortition_intent(state)?;
     if state.generations().is_empty() {
-        return Ok(vec![Action::Transition {
-            account: None,
-            intent: Intent::RegisterInitialSortition,
-        }]);
+        return Ok(registration
+            .into_iter()
+            .map(|intent| Action::Transition {
+                account: None,
+                intent,
+            })
+            .collect());
     }
     let id = state.attempt().id;
     for generation in state.generations() {
@@ -104,15 +130,10 @@ pub(super) fn next_actions<'a>(
             }
         }
     }
-    if !state.no_roster_bodies().is_empty()
-        && !state
-            .lifecycle_items()?
-            .iter()
-            .any(|due| matches!(due.item, AnonymousLifecycleItemV1::RejectExhausted { .. }))
-    {
+    if let Some(intent) = registration {
         actions.push(Action::Transition {
             account: None,
-            intent: Intent::RegisterSortitionRetry,
+            intent,
         });
     }
     for required in &state.policy().required_bodies {

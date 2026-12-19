@@ -119,6 +119,7 @@ export {
   openSorafsOrderbookEventsWebSocket,
   statusLivenessElapsedMs,
   verifyIdentifierResolutionReceipt,
+  verifyRamLfeExecutionReceipt,
 } from "./toriiClient.js";
 export {
   PARLIAMENT_API_VERSION_V1,

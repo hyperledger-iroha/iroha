@@ -4,7 +4,10 @@
 //! derivation, and XChaCha20-Poly1305 over one fixed-width private note. Associated data
 //! authenticates the pool, governed program, recipient, ephemeral key, and public note commitment.
 //! The action digest cannot be included because it already commits the ciphertext.
-use super::relation::{PrivateNotePlaintextV1, derive_note_commitment_v1};
+use super::relation::{
+    PrivateNotePlaintextV1, PrivateNoteRelationProfileV1, derive_note_commitment_v1,
+    derive_profiled_input_commitment_v1,
+};
 use crate::privacy_engines::{
     prover_randomness::{HealthCheckedCryptoRngV1, ProverRandomnessErrorV1},
     x25519_wallet::{
@@ -477,6 +480,26 @@ pub fn decrypt_ivm_private_wallet_note_v1(
     encrypted: &PrivacyEncryptedOutputV1,
     recipient_secret_key: &[u8; 32],
 ) -> Result<PrivateNotePlaintextV1, IvmPrivateNoteWalletErrorV1> {
+    decrypt_profiled_wallet_note_v1(
+        pool_id,
+        program_id,
+        expected_commitment,
+        encrypted,
+        recipient_secret_key,
+        PrivateNoteRelationProfileV1::IVM_PRIVATE_NOTE,
+    )
+}
+
+/// Authenticate an output as a prospective input, preserving its exact encrypted memo.
+/// A settlement cover has a real commitment but can never contribute input value.
+pub(crate) fn decrypt_profiled_wallet_note_v1(
+    pool_id: PrivacyPoolIdV1,
+    program_id: PrivacyProgramIdV1,
+    expected_commitment: PrivacyCommitmentV1,
+    encrypted: &PrivacyEncryptedOutputV1,
+    recipient_secret_key: &[u8; 32],
+    profile: PrivateNoteRelationProfileV1,
+) -> Result<PrivateNotePlaintextV1, IvmPrivateNoteWalletErrorV1> {
     validate_ivm_private_encrypted_output_v1(pool_id, program_id, expected_commitment, encrypted)?;
     let recipient_public_key = ivm_private_recipient_public_key_v1(recipient_secret_key)?;
     if derive_ivm_private_recipient_id_v1(recipient_public_key)? != encrypted.recipient {
@@ -488,7 +511,8 @@ pub fn decrypt_ivm_private_wallet_note_v1(
     )?;
     let note =
         decrypt_note_material_v1(pool_id, program_id, expected_commitment, encrypted, &shared)?;
-    if derive_note_commitment_v1(&note).map_err(|_| IvmPrivateNoteWalletErrorV1::Note)?
+    if derive_profiled_input_commitment_v1(&note, profile)
+        .map_err(|_| IvmPrivateNoteWalletErrorV1::Note)?
         != expected_commitment
     {
         return Err(IvmPrivateNoteWalletErrorV1::Note);

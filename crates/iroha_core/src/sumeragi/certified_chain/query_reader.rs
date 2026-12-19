@@ -94,13 +94,21 @@ pub(super) fn authority_retention_bytes(
         .ok_or_else(|| iroha_allocation::AllocationRefusal::DemandOverflow.into())
 }
 
+/// Maximum deep backing retained across native finality decode stages.
+/// Both the previous and replacement authority can coexist while advancing
+/// the prefix. Inline cursor fields belong to the source pool.
+pub(crate) fn native_finality_metadata_bytes() -> Option<usize> {
+    schedule_custody::retained_schedule_bytes()?
+        .checked_add(native_finality_authority_bytes()?.checked_mul(2)?)
+}
+
 /// Maximum retained backing of one successfully validated native query authority.
 ///
 /// The closed owner has only epoch material, core keys and the crypto constructor's
 /// backing; its inline fields live in the Arc shell. Geometric Vec allowances
 /// include spare `PoP` capacity. The post-validation gate checks actual material
 /// capacities before escape; this bound grants no protocol or allocation authority.
-pub fn native_finality_authority_bytes() -> Option<usize> {
+fn native_finality_authority_bytes() -> Option<usize> {
     use iroha_data_model::sumeragi::epoch::MAX_VALIDATORS;
     maximum_committee_bytes()?
         .checked_add(
@@ -112,6 +120,8 @@ pub fn native_finality_authority_bytes() -> Option<usize> {
         .checked_add(norito::core::owned_arc_allocation_bytes::<VerifiedAuthority>().ok()?)
 }
 
+// Include Vec growth and the key's tag. Schedule custody checks actual
+// capacities before any projected material escapes.
 pub(super) fn maximum_committee_bytes() -> Option<usize> {
     use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1};
     let committee = vector_capacity_series(MAX_VALIDATORS)?

@@ -1,4 +1,4 @@
-//! Bounded software custody for original authorized wallet inputs, without a key generator.
+//! Bounded software custody for authorized inputs and received private settlement notes.
 //! Native codecs alone handle witnesses; the index contains only opaque inner ciphertexts.
 
 use super::{
@@ -31,6 +31,9 @@ use iroha_fs::{PrivateDirectory, PublishMode};
 use norito::{Decode, Encode};
 use std::{collections::BTreeSet, fs::File, path::Path};
 use zeroize::Zeroizing;
+
+mod pool;
+pub use pool::{PrivateSettlementReceiveKey, PrivateSettlementWalletCursor};
 
 const STATE_NAME: &str = "authorized-inputs.wallet";
 const LOCK_NAME: &str = "authorized-inputs.wallet.lock";
@@ -65,6 +68,9 @@ pub enum PrivateSettlementWalletStorageError {
     /// No explicit original authorization has been staged for this intent and leg.
     #[error("private settlement wallet authorization unavailable")]
     Missing,
+    /// Missing, out-of-order or unauthenticated pool history. Retain the last verified checkpoint.
+    #[error("private settlement wallet requires complete history at the selected certified tip")]
+    IncompleteHistory,
     /// The original bounded custody allowance is exhausted.
     #[error("private settlement wallet capacity exhausted")]
     Capacity,
@@ -161,17 +167,27 @@ struct Reservation {
 
 #[derive(Default, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha::private_settlement::WalletInputReservationsV1")]
-struct State {
+struct ReservationIndex {
     // Strictly ordered by intent/leg; input exclusions cover pending and consumed, not aborted
     // or withdrawn.
     reservations: Vec<Reservation>,
 }
 
-/// Caller-key encrypted custody of explicitly authorized pending wallet legs.
+// The reservation subrecord and all watched outputs share one AEAD and one atomic rename.
+#[derive(Default, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha::private_settlement::WalletStateV1")]
+struct State {
+    inputs: ReservationIndex,
+    pools: Vec<pool::Pool>,
+    watches: Vec<pool::Watch>,
+}
+
+/// Caller-key encrypted custody of authorized legs and discovered pool outputs.
 ///
-/// The caller supplies real existing wallet inputs, membership witnesses, signed payer/view
-/// authorizations, and restricted governed openings. This owner selects no inputs and creates
-/// no signing keys. Explicit staging reserves every active input atomically; the first Prepare
+/// Use [`Self::scan_pool`] to discover incoming outputs, then [`Self::stage_received`]
+/// to spend a selected note with fresh controller signatures. [`Self::stage_authorized`]
+/// accepts externally funded inputs. [`Self::watch_outputs`] retains local change keys.
+/// Explicit staging reserves every active input atomically. The first Prepare
 /// or Run binds the original workflow round. Restart reopens the same authorization.
 /// The one-call adapter supplies one wallet for every leg; stage all its original authorized
 /// legs here before Prepare or Run. Reconciliation validates every original leg together.
@@ -225,6 +241,7 @@ impl FilePrivateSettlementWallet {
     /// Repeating exactly the same authorization is idempotent. Another intent, leg, or round
     /// cannot acquire an overlapping active input, including after restart. The native codec
     /// validates the original note bindings and controller signatures before publication.
+    /// A foreign opening is refused before creating a lock or reconciling staging files.
     /// The supplied secret owner is consumed and wiped by its existing native Drop contract.
     /// # Errors
     /// Invalid original authorization/terms/openings, overlap, completed inputs, busy custody,
@@ -241,10 +258,29 @@ impl FilePrivateSettlementWallet {
         opening: PrivateSettlementRestrictedOpening,
         authorized: AtomicPrivateSettlementAuthorizedWalletLegV1,
     ) -> Result<(), Error> {
-        check_terms(terms, authorized.plaintext())?;
         check_opening(intent, ordinal, terms, &opening)?;
+        let lock = self.writer()?;
+        let (mut state, exists) = self.load()?;
+        if self.stage(&mut state, intent, ordinal, terms, &opening, &authorized)? {
+            self.publish(&lock, exists, &state)?;
+        }
+        Ok(())
+    }
+
+    // Both callers check the immutable opening first. Received-note selection
+    // does so before signing. All reservation decisions stay under the writer lock.
+    fn stage(
+        &self,
+        state: &mut State,
+        intent: &PrivateSettlementProofIntentV1,
+        ordinal: u8,
+        terms: &PrivateSettlementBusinessTerms,
+        opening: &PrivateSettlementRestrictedOpening,
+        authorized: &AtomicPrivateSettlementAuthorizedWalletLegV1,
+    ) -> Result<bool, Error> {
+        check_terms(terms, authorized.plaintext())?;
         let (material, inspection) =
-            encode_atomic_private_settlement_reservation_v1(intent, ordinal, &authorized)?;
+            encode_atomic_private_settlement_reservation_v1(intent, ordinal, authorized)?;
         let opening_bytes = Zeroizing::new(norito::encode_canonical(&(
             opening.governance.clone(),
             opening.policy.clone(),
@@ -272,14 +308,13 @@ impl FilePrivateSettlementWallet {
         {
             return Err(Error::Binding);
         }
-        let lock = self.writer()?;
-        let (mut state, exists) = self.load()?;
         let position = state
+            .inputs
             .reservations
             .binary_search_by_key(&reservation.id, |r| r.id);
         let position = match position {
             Ok(index) => {
-                let original = &state.reservations[index];
+                let original = &state.inputs.reservations[index];
                 if original.pending.is_none() {
                     return Err(terminal_error(original));
                 }
@@ -290,11 +325,11 @@ impl FilePrivateSettlementWallet {
                     return Err(Error::Binding);
                 }
                 self.reopen(original, intent, ordinal, terms)?;
-                return Ok(());
+                return Ok(false);
             }
             Err(index) => index,
         };
-        if state.reservations.iter().any(|original| {
+        if state.inputs.reservations.iter().any(|original| {
             original
                 .input_ids
                 .iter()
@@ -306,8 +341,8 @@ impl FilePrivateSettlementWallet {
             opening: self.encrypt(&reservation, "opening", &opening_bytes)?,
             authorization: self.encrypt(&reservation, "authorization", &material)?,
         });
-        state.reservations.insert(position, reservation);
-        self.publish(&lock, exists, &state)
+        state.inputs.reservations.insert(position, reservation);
+        Ok(true)
     }
 
     /// Atomically erase the original payment's live witnesses after verified successful execution.
@@ -316,7 +351,8 @@ impl FilePrivateSettlementWallet {
     /// binds the native authorization's private plaintext/input commitments; its exact deltas
     /// must match the receipt, including the original nullifiers and output commitments. A
     /// public receipt DTO cannot call this API. Repeating the exact completed round is harmless.
-    /// Minimal consumed input identities remain durable; no spent input becomes available again.
+    /// Minimal consumed input identities remain durable. Watched output keys remain encrypted
+    /// until [`Self::scan_pool`] verifies the append order against a certified pool cut.
     /// # Errors
     /// Missing/substituted original, wrong round, mismatched receipt/artifacts, busy custody or
     /// original publication failure. Before publication the original pending record survives.
@@ -351,10 +387,11 @@ impl FilePrivateSettlementWallet {
             );
             let id = reservation_id(&intent, ordinal)?;
             let position = state
+                .inputs
                 .reservations
                 .binary_search_by_key(&id, |r| r.id)
                 .map_err(|_| Error::Missing)?;
-            let reservation = &state.reservations[position];
+            let reservation = &state.inputs.reservations[position];
             if reservation.round != Some(round) {
                 return Err(Error::Binding);
             }
@@ -382,8 +419,21 @@ impl FilePrivateSettlementWallet {
         }
         // All legs passed before any original ciphertext is removed. One atomic publication
         // turns the entire payment into consumed markers, and an uncertain ack is retryable.
+        // A signed delta authenticates its inputs and outputs. Preserve the
+        // exact receipt binding until a scan can place the watched outputs.
+        let mut receipt_hash = None;
         for (position, completion) in completed {
-            let reservation = &mut state.reservations[position];
+            let reservation = &mut state.inputs.reservations[position];
+            if let Some(watch) = state
+                .watches
+                .iter_mut()
+                .find(|w| w.reservation == reservation.id)
+            {
+                if receipt_hash.is_none() {
+                    receipt_hash = Some(Hash::new(norito::encode_canonical(actual)?));
+                }
+                watch.receipt = receipt_hash;
+            }
             reservation.pending = None;
             reservation.completion = Some(Completion::Consumed(completion));
         }
@@ -429,10 +479,11 @@ impl FilePrivateSettlementWallet {
             );
             let id = reservation_id(&intent, ordinal)?;
             let position = state
+                .inputs
                 .reservations
                 .binary_search_by_key(&id, |r| r.id)
                 .map_err(|_| Error::Missing)?;
-            let reservation = &state.reservations[position];
+            let reservation = &state.inputs.reservations[position];
             if reservation.round != Some(round) {
                 return Err(Error::Binding);
             }
@@ -458,7 +509,8 @@ impl FilePrivateSettlementWallet {
             return Ok(());
         }
         for (position, completion) in released {
-            let reservation = &mut state.reservations[position];
+            let reservation = &mut state.inputs.reservations[position];
+            state.watches.retain(|w| w.reservation != reservation.id);
             reservation.pending = None;
             reservation.input_ids.clear();
             reservation.completion = Some(Completion::Aborted(completion));
@@ -558,7 +610,7 @@ impl FilePrivateSettlementWallet {
             norito::canonical_decode_limits(plaintext.len()),
         )?;
         let mut input_ids = BTreeSet::new();
-        for (index, reservation) in state.reservations.iter().enumerate() {
+        for (index, reservation) in state.inputs.reservations.iter().enumerate() {
             if reservation.id == [0; 32]
                 || reservation.terms == [0; 32]
                 || reservation.original == [0; 32]
@@ -581,7 +633,7 @@ impl FilePrivateSettlementWallet {
                     .input_ids
                     .windows(2)
                     .any(|pair| pair[0] >= pair[1])
-                || (index > 0 && state.reservations[index - 1].id >= reservation.id)
+                || (index > 0 && state.inputs.reservations[index - 1].id >= reservation.id)
             {
                 return Err(Error::Binding);
             }
@@ -600,10 +652,12 @@ impl FilePrivateSettlementWallet {
                 return Err(Error::Capacity);
             }
         }
+        state.validate_pools()?;
         Ok((state, true))
     }
 
     fn publish(&self, lock: &File, exists: bool, state: &State) -> Result<(), Error> {
+        state.validate_pools()?;
         if norito::canonical_frame_len(state)? > self.maximum {
             return Err(Error::Capacity);
         }
@@ -767,6 +821,7 @@ impl FilePrivateSettlementWallet {
         for ordinal in 0..intent.legs.len() {
             let id = reservation_id(intent, u8::try_from(ordinal).map_err(|_| Error::Binding)?)?;
             let position = state
+                .inputs
                 .reservations
                 .binary_search_by_key(&id, |r| r.id)
                 .map_err(|_| Error::Missing)?;
@@ -774,15 +829,15 @@ impl FilePrivateSettlementWallet {
         }
         let originals = positions
             .iter()
-            .map(|&position| original_identity(&state.reservations[position]))
+            .map(|&position| original_identity(&state.inputs.reservations[position]))
             .collect::<Vec<_>>();
         // An earlier complete withdrawal: every marker equal, and the disposition this
         // invocation recomputes over the retained original identities.
-        let first = state.reservations[positions[0]].completion;
+        let first = state.inputs.reservations[positions[0]].completion;
         if let Some(Completion::Withdrawn(marker)) = first
             && positions
                 .iter()
-                .all(|&position| state.reservations[position].completion == first)
+                .all(|&position| state.inputs.reservations[position].completion == first)
         {
             return withdrawal
                 .replay(
@@ -795,7 +850,7 @@ impl FilePrivateSettlementWallet {
                 .map_err(|_| Error::Withdrawn.into());
         }
         for &position in &positions {
-            let reservation = &state.reservations[position];
+            let reservation = &state.inputs.reservations[position];
             if reservation.pending.is_none() {
                 return Err(terminal_error(reservation).into());
             }
@@ -809,7 +864,7 @@ impl FilePrivateSettlementWallet {
         for (ordinal, (&position, terms)) in positions.iter().zip(withdrawal.terms()).enumerate() {
             let ordinal = u8::try_from(ordinal).map_err(|_| Error::Binding)?;
             let (opening, authorized, _) =
-                self.reopen_original(&state.reservations[position], intent, ordinal, terms)?;
+                self.reopen_original(&state.inputs.reservations[position], intent, ordinal, terms)?;
             reopened.push((opening, authorized));
         }
         let receipt = withdrawal.decide(
@@ -829,7 +884,8 @@ impl FilePrivateSettlementWallet {
             class: decision.class(),
         };
         for position in positions {
-            let reservation = &mut state.reservations[position];
+            let reservation = &mut state.inputs.reservations[position];
+            state.watches.retain(|w| w.reservation != reservation.id);
             reservation.pending = None;
             reservation.input_ids.clear();
             reservation.completion = Some(Completion::Withdrawn(marker));
@@ -861,10 +917,11 @@ impl FilePrivateSettlementWallet {
         let _lock = self.writer()?;
         let (state, _) = self.load()?;
         let index = state
+            .inputs
             .reservations
             .binary_search_by_key(&id, |r| r.id)
             .map_err(|_| Error::Missing)?;
-        let reservation = &state.reservations[index];
+        let reservation = &state.inputs.reservations[index];
         if reservation.round.is_some_and(|original| original != round) {
             return Err(Error::Binding);
         }
@@ -883,10 +940,11 @@ impl FilePrivateSettlementWallet {
         let _lock = self.writer()?;
         let (state, _) = self.load()?;
         let index = state
+            .inputs
             .reservations
             .binary_search_by_key(&id, |r| r.id)
             .map_err(|_| Error::Missing)?;
-        let reservation = &state.reservations[index];
+        let reservation = &state.inputs.reservations[index];
         if reservation.terms != terms_digest(terms)? {
             return Err(Error::Binding);
         }
@@ -909,10 +967,11 @@ impl FilePrivateSettlementWallet {
         let lock = self.writer()?;
         let (mut state, exists) = self.load()?;
         let index = state
+            .inputs
             .reservations
             .binary_search_by_key(&id, |r| r.id)
             .map_err(|_| Error::Missing)?;
-        let reservation = &mut state.reservations[index];
+        let reservation = &mut state.inputs.reservations[index];
         if reservation.round.is_some_and(|original| original != round) {
             return Err(Error::Binding);
         }

@@ -9,6 +9,31 @@ import Iroha.Isi.Soracloud.Reconcile
 
 namespace Iroha.Isi.Soracloud
 
+/-- `requires_reporting_rollover_for_revision`. Before opening a fresh revision,
+reserve room for every slot. Already admitted identities may update their own counters. -/
+def Lease.needsRollover (l : Lease) (version : Nat) : Bool :=
+  decide (maxCheckpoints ≤ l.checkpoints.length) ||
+    (decide (maxCheckpoints < l.checkpoints.length + l.replicas) &&
+      !(l.checkpoints.any (·.version == version)))
+
+/-- A first checkpoint in the current epoch cannot consume the space needed by
+the rest of its revision. This says nothing about the timing of finalization. -/
+theorem first_open_fits {l : Lease} {v : Nat}
+    (fresh : l.checkpoints.any (·.version == v) = false)
+    (same : l.needsRollover v = false) :
+    l.checkpoints.length + l.replicas ≤ maxCheckpoints := by
+  simp [Lease.needsRollover, fresh] at same
+  omega
+
+/-- `validate_inrou_revision_reporter_capacity`. Matching counters remain reusable
+when returning to a prior revision, including its finalized counters. -/
+def Lease.reportersFit (l : Lease) (v : Nat) (slots : List Placement) : Bool :=
+  let missing := slots.filter (fun p => !l.checkpoints.any (fun c =>
+    c.epoch == l.epoch && c.version == v && c.placement.slot == p.slot &&
+    c.placement.incarnation == p.incarnation && c.placement.validator == p.validator))
+  decide (missing.length ≤ maxCheckpoints - l.checkpoints.length) ||
+    (missing.length == slots.length && l.needsRollover v && decide (l.epoch < maxU64))
+
 /-- `validate_soracloud_deployment_lease_volume_bindings`. -/
 def Deployment.volumesBound (d : Deployment) (b : Bundle) : Bool :=
   d.volumes.length == b.volumes.length &&
@@ -17,8 +42,10 @@ def Deployment.volumesBound (d : Deployment) (b : Bundle) : Bool :=
   | some l => d.volumes.all (fun s => s.started == l.started && s.expires == l.expires)
   | none => true
 
-/-- `resolve_active_inrou_placement_record`. -/
-def State.activeRecord (s : State) (service version : Nat) : Option (Option PlacementRecord) :=
+/-- `inrou_placement_record_at`. Both lookups require the original lease term.
+Only routing and mutation authority also require serving status. -/
+def State.placementRecordAt (s : State) (service version : Nat) (requireServing : Bool) :
+    Option (Option PlacementRecord) :=
   match s.inrou.placements (service, version) with
   | none => some none
   | some r =>
@@ -33,7 +60,10 @@ def State.activeRecord (s : State) (service version : Nat) : Option (Option Plac
         | some b =>
           if !(b.admissible && b.service == service && b.version == version && b.runtime == .inrou &&
               b.plane == .http && d.volumesBound b) then none
-          else match d.leaseActive s.env.height with
+          else if !d.lease.any (fun l => decide (l.started ≤ s.env.height ∧ s.env.height < l.expires))
+            then some none
+          else if !d.lease.any (fun l => r.placements.all (·.leaseStarted == l.started)) then none
+          else match (if requireServing then d.leaseActive s.env.height else some true) with
             | none => none
             | some false => some none
             | some true =>
@@ -42,10 +72,14 @@ def State.activeRecord (s : State) (service version : Nat) : Option (Option Plac
               else if r.desired == b.replicas && d.serviceHash == b.serviceHash &&
                   d.containerHash == b.containerHash then some (some r) else none
 
-/-- Reservation of every active record. Records of other revisions contribute nothing. -/
+/-- `resolve_active_inrou_placement_record`. -/
+def State.activeRecord (s : State) (service version : Nat) : Option (Option PlacementRecord) :=
+  s.placementRecordAt service version true
+
+/-- Reserve every current in-term placement, even while service is suspended or exhausted. -/
 def State.activeUsage (s : State) : Option UsageMap :=
   s.svc.deployments.foldlM (fun m d => do
-    match ← s.activeRecord d.service d.version with
+    match ← s.placementRecordAt d.service d.version false with
     | none => return m
     | some r =>
       let b ← s.svc.revisions d.service d.version

@@ -42,6 +42,10 @@ def pays (ctx : PCtx A) (w : World (PState A)) (p : Participant) (a : PrepareArg
   (p.heldFor (a.id ctx)).isNone && (w.ledger.bal l.source).any (fun q => decide (l.amount ≤ q)) &&
   ctx.kernel.supported w.fam.asset l.source l.destination
 
+/-- Preview the verified Begin height without publishing any pruning before funding succeeds. -/
+def prepareSpace (p : Participant) (height : Nat) : Bool :=
+  decide (p.prepared.length ≤ maxPending ∧ (p.observe height).prepared.length < maxPending)
+
 /-- The protocol checks of `AmxParticipantStateV1::prepare`. -/
 def protocolGuards (ctx : PCtx A) (p : Participant) (a : PrepareArgs) : Guards :=
   let b := a.tx.begun ctx.crypto
@@ -52,7 +56,7 @@ def protocolGuards (ctx : PCtx A) (p : Participant) (a : PrepareArgs) : Guards :
       .policy),
     ((p.entry (a.id ctx)).isNone, .alreadyExists),
     (decide (max p.globalHeight a.proof.block.height ≤ b.deadline), .policy),
-    (decide (p.prepared.length < maxPending), .policy) ]
+    (prepareSpace p a.proof.block.height, .policy) ]
 
 def legGuards (ctx : PCtx A) (w : World (PState A)) (p : Participant) (who : AccountId)
     (a : PrepareArgs) (l : TransferLeg) : Guards :=

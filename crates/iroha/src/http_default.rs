@@ -469,6 +469,31 @@ fn enforce_transport_response_bound(
     Ok(response)
 }
 
+// A private settlement can send a multi-megabyte proof to twelve local
+// validators at once. Let the blocking transport pull each large upload in
+// smaller buffers as the socket becomes writable.
+// The reader owns exactly the original signed bytes. Its known length keeps
+// Content-Length framing and the request still has a single dispatch.
+const LOOPBACK_PROOF_STREAM_THRESHOLD: usize = 1024 * 1024;
+
+fn blocking_body(method: &Method, url: &Url, body: Bytes) -> reqwest::blocking::Body {
+    use iroha_torii_shared::route_catalog::private_settlement::{AVAILABILITY_SHARE, LEG_UPLOAD};
+
+    // These two routes authenticate the entire body before settlement
+    // admission. Keep other requests unchanged because a failure to finish
+    // sending the body can obscure an early HTTP refusal.
+    if method == Method::POST
+        && body.len() > LOOPBACK_PROOF_STREAM_THRESHOLD
+        && crate::config::HttpTransportPolicy::DirectLoopback.permits_url(url)
+        && url.query().is_none()
+        && [AVAILABILITY_SHARE.path(), LEG_UPLOAD.path()].contains(&url.path())
+    {
+        let len = body.len() as u64;
+        return reqwest::blocking::Body::sized(std::io::Cursor::new(body), len);
+    }
+    body.into()
+}
+
 impl HttpTransport for ReqwestHttpTransport {
     fn send_blocking(&self, request: TransportRequest) -> Result<Response<Bytes>> {
         let started = std::time::Instant::now();
@@ -492,7 +517,7 @@ impl HttpTransport for ReqwestHttpTransport {
             builder = builder.header(name.clone(), value.clone());
         }
         if !body.is_empty() {
-            builder = builder.body(body);
+            builder = builder.body(blocking_body(&method, &url, body));
         }
         if let Some(timeout) = remaining_request_timeout(timeout, started)? {
             builder = builder.timeout(timeout);
@@ -1296,6 +1321,83 @@ mod tests {
             assert!(!followed, "one-shot signed body must not be redirected");
         }
     }
+
+    #[test]
+    fn large_loopback_posts_stream_only_the_two_settlement_proof_uploads() {
+        use iroha_torii_shared::route_catalog::private_settlement::{
+            AVAILABILITY_SHARE, LEG_UPLOAD,
+        };
+
+        let limit = LOOPBACK_PROOF_STREAM_THRESHOLD;
+        for path in [AVAILABILITY_SHARE.path(), LEG_UPLOAD.path()] {
+            for (method, endpoint, len, streamed) in [
+                (Method::POST, "http://127.0.0.1", limit, false),
+                (Method::POST, "http://127.0.0.1", limit + 1, true),
+                (Method::POST, "http://[::1]", limit + 1, true),
+                (Method::POST, "http://localhost", limit + 1, true),
+                (Method::PUT, "http://localhost", limit + 1, false),
+                (Method::POST, "https://localhost", limit + 1, false),
+                (Method::POST, "http://localhost.example", limit + 1, false),
+                (Method::POST, "http://localhost/prefix", limit + 1, false),
+            ] {
+                let mut url = Url::parse(&format!("{endpoint}{path}")).unwrap();
+                let body = blocking_body(&method, &url, vec![1; len]);
+                assert_eq!(body.as_bytes().is_none(), streamed);
+                url.set_query(Some("other"));
+                assert!(
+                    blocking_body(&method, &url, vec![1; len])
+                        .as_bytes()
+                        .is_some()
+                );
+            }
+        }
+        let unrelated = Url::parse("http://localhost/transactions").unwrap();
+        let body = blocking_body(&Method::POST, &unrelated, vec![1; limit + 1]);
+        assert!(body.as_bytes().is_some());
+    }
+
+    #[test]
+    fn large_loopback_post_preserves_bytes_length_and_single_dispatch() {
+        use std::io::{BufRead as _, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let path = iroha_torii_shared::route_catalog::private_settlement::AVAILABILITY_SHARE.path();
+        let url = Url::parse(&format!("http://{}{path}", listener.local_addr().unwrap())).unwrap();
+        let body: Vec<u8> = (0..=255).cycle().take(2_527_280).collect();
+        let expected = body.clone();
+        let bound = Duration::from_secs(30);
+        let server = thread::spawn(move || {
+            let stream = accept_within(&listener, bound).expect("loopback request");
+            stream.set_read_timeout(Some(bound)).unwrap();
+            let mut input = BufReader::new(stream);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(head.len() < 8192 && input.read_line(&mut head).unwrap() > 0);
+            }
+            let head = head.to_ascii_lowercase();
+            assert!(head.starts_with(&format!("post {path} http/1.1\r\n")));
+            assert!(head.contains(&format!("\r\ncontent-length: {}\r\n", expected.len())));
+            assert!(!head.contains("transfer-encoding:"));
+            let mut received = vec![0; expected.len()];
+            input.read_exact(&mut received).unwrap();
+            assert!(received == expected);
+            input.get_mut().write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ).unwrap();
+            drop(input);
+            assert!(accept_within(&listener, Duration::from_millis(250)).is_none());
+        });
+        let response = owned_request_builder(Method::POST, url)
+            .direct_loopback()
+            .timeout(bound)
+            .body(body)
+            .build()
+            .unwrap()
+            .send_blocking()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[test]
     fn owned_http_client_does_not_retry_signed_body_after_server_response() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("test listener");

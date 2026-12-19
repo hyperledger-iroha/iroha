@@ -83,6 +83,7 @@ pub use wallet::{
     ivm_private_recipient_public_key_v1, validate_ivm_private_encrypted_output_v1,
 };
 pub(crate) use wallet::{
+    decrypt_profiled_wallet_note_v1,
     encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1,
     validate_ivm_private_wallet_encryption_opening_v1,
 };

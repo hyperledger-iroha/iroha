@@ -68,9 +68,12 @@ structure Crypto where
   programHash : Nat → Nat
   /-- `identifier_hashes_from_output_hash`: opaque identifier and receipt hash. -/
   hashes : Nat → Nat → Nat × Nat
-  openingOk : Nat → Opening → Bool
-  phoneOk : Nat → Phone → Bool
-  receiptOk : Nat → Receipt → Bool
+  /-- ML-DSA-87 verification over the complete V1 opening transcript. -/
+  openingOk : AttestationKey → Opening → Bool
+  /-- ML-DSA-87 verification over the complete V1 phone canonicality transcript. -/
+  phoneOk : AttestationKey → Phone → Bool
+  /-- ML-DSA-87 verification over the complete V1 identifier resolution transcript. -/
+  receiptOk : AttestationKey → Receipt → Bool
 
 /-- `validate_identifier_receipt_metadata`. -/
 def metadataGuards (r : Receipt) : Guards :=

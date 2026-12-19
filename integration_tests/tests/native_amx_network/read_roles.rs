@@ -59,16 +59,16 @@ async fn assert_disclosure_denied(mut response: reqwest::Response) -> Result<()>
     Ok(())
 }
 
-fn verify_preserved_debit(
+pub(super) fn verify_preserved_debit(
     root: &Root,
     approval: &AmxDebitApprovalV1,
     expected: &VerifiedSumeragiBlock,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<()> {
     runtime.block_on(async {
-        // The separately authorized bank audit reader authenticates the exact
-        // direct permission row after the service's disclosure right is removed.
-        let cut = fees::world_cut(root).await?;
+        // A separately authorized bank reader authenticates the entire direct
+        // permission row, including absence of any earlier debit approval.
+        let cut = fees::world_cut(root, expected.height()).await?;
         let height = cut
             .attestation
             .body
@@ -115,7 +115,7 @@ fn verify_preserved_debit(
 #[test]
 #[ignore = "12 validators across 3 roots; set IROHA_TEST_NETWORK_PARALLELISM=3 and use isolated permits with --test-threads=1"]
 fn native_bank_read_role_revocation_preserves_debit_after_restart() -> Result<()> {
-    let exchange = Exchange::start()?;
+    let exchange = Exchange::start(InitialRelays::All)?;
     run_read_role_revocation(&exchange)
 }
 

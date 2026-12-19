@@ -11,8 +11,9 @@ use iroha_crypto::PublicKey;
 use iroha_data_model::{
     NetworkId, ValidationFail,
     isi::{
-        error::InstructionExecutionError, runtime_upgrade::AttestRuntimeSupportV1,
-        taira_activation::ScheduleTairaTimeIronwoodV1,
+        error::InstructionExecutionError,
+        parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
+        runtime_upgrade::AttestRuntimeSupportV1, taira_activation::ScheduleTairaTimeIronwoodV1,
         taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
         taira_read_scope::ScheduleTairaReadScopeV1,
     },
@@ -82,6 +83,7 @@ enum Schedule<'a> {
     TimeIronwood(&'a ScheduleTairaTimeIronwoodV1),
     ReadScope(&'a ScheduleTairaReadScopeV1),
     ParliamentBootstrap(&'a ScheduleTairaParliamentBootstrapV1),
+    ParliamentCandidate(&'a ScheduleParliamentCandidateActivationV1),
 }
 
 /// Rollback-owned authorization for the exact signed plan and instruction kind.
@@ -93,6 +95,8 @@ pub(crate) enum AdmittedSchedule {
     ReadScope([u8; 32]),
     /// The one anonymous Parliament activation.
     ParliamentBootstrap([u8; 32]),
+    /// Fresh testing network only. No Taira or enactment authority.
+    ParliamentCandidate([u8; 32]),
 }
 
 impl<'a> Schedule<'a> {
@@ -103,6 +107,11 @@ impl<'a> Schedule<'a> {
         }
         if let Some(schedule) = instruction.downcast_ref::<ScheduleTairaReadScopeV1>() {
             return Some(Self::ReadScope(schedule));
+        }
+        if let Some(schedule) =
+            instruction.downcast_ref::<ScheduleParliamentCandidateActivationV1>()
+        {
+            return Some(Self::ParliamentCandidate(schedule));
         }
         instruction
             .downcast_ref::<ScheduleTairaParliamentBootstrapV1>()
@@ -148,6 +157,18 @@ impl<'a> Schedule<'a> {
                 )
                 .map(AdmittedSchedule::ReadScope)
                 .map_err(ExecutionAttemptError::Rejected)
+            }
+            Self::ParliamentCandidate(schedule) => {
+                super::parliament_candidate_activation::validate_context(
+                    &schedule.certificate,
+                    world,
+                    chain,
+                    network,
+                    height,
+                    now_ms,
+                    committee,
+                )
+                .map(AdmittedSchedule::ParliamentCandidate)
             }
             Self::ParliamentBootstrap(schedule) => {
                 if !is_taira(chain, network) {
@@ -386,6 +407,10 @@ pub(crate) fn admitted_by_boundary(
         Some(AdmittedSchedule::ReadScope(_)) => {
             instruction.as_any().is::<ScheduleTairaReadScopeV1>()
         }
+        Some(AdmittedSchedule::ParliamentCandidate(_)) => instruction
+            .as_any()
+            .is::<ScheduleParliamentCandidateActivationV1>(
+        ),
         Some(AdmittedSchedule::ParliamentBootstrap(_)) => instruction
             .as_any()
             .is::<ScheduleTairaParliamentBootstrapV1>(

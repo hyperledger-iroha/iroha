@@ -29,6 +29,9 @@ Purpose
     the original step deadline; ignored or incomplete controls cannot establish a kill.
     A named step is a mutation's exact selector tuple. Baselines run each distinct
     tuple once; baseline and mutant randomized steps run one distinct scenario each.
+    For scenarios, --show-output supplies observed seed counts. A successful sweep must
+    report the configured count in its own captured output. A failing sweep reports
+    the first failing seed, or no totals if an assertion halted the sweep early.
     Cargo JSON identifies the exact owning libtest; every discovery/runtime must
     retain its original build executable identity and bytes before and after execution.
     A capture-only Cargo target runner records the owning package directory and
@@ -179,6 +182,7 @@ SCENARIOS = {
     "f34": "sim::tests::f34_late_entrants",
     "f35": "sim::tests::f35_local_queue_asymmetry",
     "f36": "sim::tests::f36_late_leaders",
+    "f38": "sim::tests::f38_lane_next_to_global",
     "f39": "sim::tests::f39_clock_guard",
     "exact-quorum": "sim::tests::exact_quorum_under_genuine_superset_attack",
     # F9 variant for ML5a: a vote blackout ending at GST (sim/mutation_group_2.rs).
@@ -187,6 +191,13 @@ SCENARIOS = {
     "f32s": "sim::mutation_group_3::f32s_cluster_restart_without_proposers",
     # F21 with the O3 halt oracle: the divergent node must halt by ApplyDiverged (MS34).
     "f21h": "sim::mutation_group_1::f21_divergent_executor_halts",
+}
+SWEEPS = {
+    **{f"F{i}": SCENARIOS[f"f{i:02}"] for i in range(1, 40) if i != 37},
+    "exact-quorum": SCENARIOS["exact-quorum"],
+    "F9r": SCENARIOS["f09r"],
+    "F21+O3": SCENARIOS["f21h"],
+    "F32s": SCENARIOS["f32s"],
 }
 
 
@@ -338,11 +349,11 @@ MUTATIONS = [
     m("MS31c", "on_status: probes answered while unanchored or abstaining",
       ["det_s31c_abstaining_node_does_not_answer"], ["f24"]),
     m("MS31d", "on_status: every member Status counts as a probe reply",
-      ["det_s31d_stale_status_is_not_a_reply"], ["f24"]),
+      ["det_s31d_stale_status_is_not_a_reply"], ["f24", "f10"]),
     m("MS31e", "on_status step 1: echo signature not verified",
       ["det_s31e_echo_signature"], ["f24"]),
     m("MS32a", "restore R5: parent_commit_qc committed without verification",
-      ["det_s32a_r5_forged_parent_qc"], ["f24"]),
+      ["det_s32a_r5_forged_parent_qc"], ["f24", "f26"]),
     m("MS32b", "restore: R6 classified as R3",
       ["det_s32b_store_behind_record"], ["f27"]),
     m("MS32c", "pending_apply flush: parent-link check deleted",
@@ -368,7 +379,7 @@ MUTATIONS = [
     m("MS38", "on_vote: pooled without the signature check",
       ["det_s38_forged_votes_never_pooled"], ["f18"]),
     m("MS39", "verify_qc accepts more than q genuine signers",
-      ["det_s39_qc_exact_signer_count"], []),
+      ["det_s39_qc_exact_signer_count"], ["exact-quorum"]),
     m("MS40", "verify_tc accepts more than q genuine timeout entries",
       ["det_s40_tc_exact_signer_count"], []),
     m("MS41", "form_qc emits certificates from more than q votes",
@@ -490,11 +501,11 @@ MUTATIONS = [
       ["det_l13_late_views_build_nonempty_work"], ["f19"]),
     m("ML14", "fake builder ignores PayloadRejected", ["det_l14_poison_quarantined_strong"],
       ["f19"]),
-    m("ML15", "Status at keepalive cadence only", ["det_l15_unsettled_status_rate"], ["f11"]),
+    m("ML15", "Status at keepalive cadence only", ["det_l15_unsettled_status_rate"], ["f13", "f11"]),
     m("ML16", "initial_stage returns 0", ["det_l16_hint_from_parent_commitqc"], ["f06"]),
     m("ML17", "discard_exec keeps the exec entries", ["det_l17_hidden_pqc_reexecutes"], ["f33"]),
     m("ML18", "leader: views over permutation slots",
-      ["det_l18_f_plus_1_distinct_leaders"], ["f01"]),
+      ["det_l18_f_plus_1_distinct_leaders"], ["f01", "f06"]),
     m("ML19a", "request_proposal clause (a) deleted", ["det_l19_late_entrant_repush"], ["f34"]),
     m("ML19b", "on_status: late-entrant re-push deleted", ["det_l19_late_entrant_repush"], ["f34"]),
     m("ML19c", "on_status: proposal request after the rate limit",
@@ -546,7 +557,12 @@ MUTATIONS = [
     m("MS53", "on_proposal: zero-payload signed-defect rejection omitted",
       ["empty_proposals_are_rejected_at_every_view"], []),
     m("MS54", "local signing refusal becomes a publishable and pooled signature",
-      ["det_signing_refusal_prepare_preserves_reservation_without_pooling"], []),
+      ["machine::tests::signing::det_signing_refusal_prepare_preserves_reservation_without_pooling",
+       "machine::tests::signing::det_signing_refusal_commit_preserves_lock_without_pooling"],
+      causes=(ExpectedFailure("assertion failed: votes(&out).is_empty()",
+                  "crates/iroha_sumeragi/src/machine/tests/signing.rs"),
+              ExpectedFailure("assertion failed: votes_of(&out, VoteKind::Commit).is_empty()",
+                  "crates/iroha_sumeragi/src/machine/tests/signing.rs"))),
     m("MS55", "aggregation refusal becomes a locally trusted certificate",
       ["det_aggregation_refusal_retains_verified_votes_without_certificates"], []),
     m("MS56", "safety envelope accepts another signature suite or certified-result contract",
@@ -657,6 +673,10 @@ MUTATIONS = [
     m("MX14", "GlobalState::vote: permit Commit at or after the signed time expiry",
       ["sim::amx::tests::det_amx_time_expiry_orders_last_yes_and_expire_identically"],
       causes=(ExpectedFailure("signed time expiry must dominate the last Yes at the exact boundary regardless of payload order",
+          "crates/iroha_sumeragi/src/sim/amx/tests.rs"),)),
+    m("MX16", "AMX replay: treat any previous-epoch certificate as a stale handoff",
+      ["sim::amx::tests::det_amx_stale_handoff_requires_the_exact_authenticated_boundary"],
+      causes=(ExpectedFailure("a previous-epoch certificate alone cannot prove a stale handoff",
           "crates/iroha_sumeragi/src/sim/amx/tests.rs"),)),
     m("MX15", "AMX carrier classification: omit Begin and Vote from stale-time admission",
       ["sim::amx::tests::det_amx_time_sensitive_carriers_refuse_stale_time_but_certified_replay_is_exempt"],
@@ -794,6 +814,10 @@ CORE_MUTATIONS = [
       ["smartcontracts::isi::sccp::forgery::execution::tests::exact_local_refusal_survives_instruction_mapping_and_protocol_error_does_not_poison"],
       causes=(ExpectedFailure("local SCCP refusal cannot allocate a replacement diagnostic",
           "crates/iroha_core/src/smartcontracts/isi/sccp/forgery/execution/tests.rs"),)),
+    m("HC908", "S8 substitute a foreign pool for the slash exposure",
+      ["smartcontracts::isi::staking::funded_numeric_tests::slash_exposure_preserves_original_capacity_and_physical_refusal_through_debit"],
+      causes=(ExpectedFailure("HC908 slash exposure must defer on the original execution pool",
+          "crates/iroha_core/src/smartcontracts/isi/staking_funded_numeric_tests.rs"),)),
     m("HC910", "S8 penalty action backing: accept a foreign original reservation",
       ["sumeragi::penalties::funded_actions::tests::action_backing_rejects_foreign_reservation_before_allocation"],
       causes=(ExpectedFailure("HC910 funded action backing must reject a foreign reservation before allocating",
@@ -826,11 +850,75 @@ CORE_MUTATIONS = [
       ["sumeragi::penalties::funded_actions::tests::duplicate_suppression_reads_only_the_ordered_current_key_run"],
       causes=(ExpectedFailure("HC916 an out-of-order evidence key must not escape duplicate suppression",
           "crates/iroha_core/src/sumeragi/penalties/funded_actions/tests.rs"),)),
+    m("HC917", "S8 proposal actions: replace original funded actions with an uncharged copy",
+      ["sumeragi::penalties::funded_actions::tests::proposal_actions_share_original_graph_until_last_clone"],
+      causes=(ExpectedFailure("HC917 proposal actions must retain original pool custody",
+          "crates/iroha_core/src/sumeragi/penalties/funded_actions/tests.rs"),)),
+    m("HC918", "S8 evidence: proposal custody copies original evidence into an uncharged vector",
+      ["sumeragi::evidence::tests::proposal_preserves_original_evidence_backing_and_refunds_after_last_clone"],
+      causes=(ExpectedFailure("HC918 the proposal must retain its original evidence charges",
+          "crates/iroha_core/src/sumeragi/evidence/tests.rs"),)),
+    m("HC919", "S8 evidence: allow a separately decoded evidence owner with the same wire and pool",
+      ["sumeragi::executor::decoded_custody_tests::original_evidence_owner_required_at_lend_and_validation_return"],
+      causes=(ExpectedFailure("HC919 a separate evidence owner must fail original lend",
+          "crates/iroha_core/src/sumeragi/executor_decoded_custody_tests.rs"),)),
+    m("HC920", "S8 evidence: erase the original evidence decoder refusal",
+      ["execution_attempt::evidence_decode_retains_the_original_pool_or_physical_failure"],
+      causes=(ExpectedFailure("HC920 retain the exact evidence capacity refusal",
+          "crates/iroha_core/src/execution_attempt.rs"),)),
     m("HC921", "S8 evidence restore: allocate an uncharged diagnostic string",
       ["sumeragi::evidence::record::tests::closed_native_envelope_reorders_without_accepting_bare_or_unknown_material", "sumeragi::evidence::record::tests::retained_record_restore_keeps_resource_refusal_and_canonical_negative_priority"],
       causes=(ExpectedFailure("HC921 restore diagnostics must be fixed allocation-free errors",
           "crates/iroha_core/src/sumeragi/evidence/record/tests.rs"),
       ExpectedFailure("HC921 restore diagnostics must be fixed allocation-free errors",
+          "crates/iroha_core/src/sumeragi/evidence/record/tests.rs"),)),
+    m("HC922", "S8 evidence restore: bypass the original pair comparison pool",
+      ["sumeragi::evidence::codec_tests::persisted_root_decode_refusal_retains_original_validation_cut_for_retry"],
+      causes=(ExpectedFailure("HC922 persisted comparison must preserve the first original pool refusal",
+          "crates/iroha_core/src/sumeragi/evidence/codec_tests.rs"),)),
+    m("HC990", "S8 observation: accept a pending evidence frame funded by a foreign pool",
+      ["sumeragi::evidence::tests::observation_retains_the_exact_original_wire_through_pending_custody"],
+      causes=(ExpectedFailure("HC990 a foreign frame must not enter original pending evidence custody",
+          "crates/iroha_core/src/sumeragi/evidence/tests.rs"),)),
+    m("HC991", "S8 lane observation: retain a redundant authenticated frame after a committed signer replay",
+      ["sumeragi::evidence_history::lane::tests::lane_replay_fences_cover_alternate_signed_proofs_of_the_same_vote_slot"],
+      causes=(ExpectedFailure("HC991 a committed lane signer replay must release the original pending frame",
+          "crates/iroha_core/src/sumeragi/evidence_history/lane/tests.rs"),)),
+    m("HC992", "S8 evidence restore: substitute a fresh pool for both World maps",
+      ["sumeragi::evidence::record::tests::evidence_storage_restore_requires_original_pool_before_either_map"],
+      causes=(ExpectedFailure("HC992 evidence maps must refuse before using a foreign storage pool",
+          "crates/iroha_core/src/sumeragi/evidence/record/tests.rs"),)),
+    m("HC993", "S8 terminal evidence: drop the original World refusal with the transaction",
+      ["sumeragi::penalties::tests::evidence_marker_storage_refusal_survives_child_discard_and_retries_once"],
+      causes=(ExpectedFailure("HC993 a refused evidence edit must keep the original World refusal",
+          "crates/iroha_core/src/sumeragi/penalties.rs"),)),
+    m("HC994", "S8 native evidence: accept an unrelated predecessor for a terminal marker",
+      ["sumeragi::evidence::lifecycle_tests::applied_native_evidence_requires_the_exact_pending_preimage"],
+      causes=(ExpectedFailure("HC994 a terminal marker must retain the exact original pending preimage",
+          "crates/iroha_core/src/sumeragi/evidence/lifecycle_tests.rs"),)),
+    m("HC995", "S8 pending evidence: refund a retained proof before unlocking",
+      ["sumeragi::evidence::tests::pending_evidence_refunds_wait_for_prune_and_capture_unlock"],
+      causes=(ExpectedFailure("HC995 original evidence refunds must wait for pending unlock",
+          "crates/iroha_core/src/sumeragi/evidence/tests.rs"),)),
+    m("HC998", "S8 native evidence: retain an applied row after mandatory pruning",
+      ["sumeragi::evidence::lifecycle_tests::pruned_native_preimage_authenticates_the_original_carrier_and_terminal_height"],
+      causes=(ExpectedFailure("HC998 a restored terminal row must be absent at its first prune height",
+          "crates/iroha_core/src/sumeragi/evidence/lifecycle_tests.rs"),)),
+    m("HC999", "S8 lane evidence: pin obsolete admission custody across an empty successor",
+      ["sumeragi::evidence_history::lane::tests::empty_successor_releases_obsolete_lane_admission_after_publication"],
+      causes=(ExpectedFailure("HC999 empty successor must refund obsolete evidence custody",
+          "crates/iroha_core/src/sumeragi/evidence_history/lane/tests.rs"),)),
+    m("HC923", "S8 root evidence: use a foreign pool for the demotion interval",
+      ["sumeragi::evidence_history::tests::root_demotion_headers_retain_original_slots_before_history_and_retry"],
+      causes=(ExpectedFailure("HC923 demotion slots must refuse on the original execution pool before history reads",
+          "crates/iroha_core/src/sumeragi/evidence_history/tests.rs"),)),
+    m("HC924", "S8 slash application: substitute a foreign execution pool for live share rows",
+      ["smartcontracts::isi::staking::tests::slash_row_array_uses_only_live_rows_and_preserves_original_refusals"],
+      causes=(ExpectedFailure("HC924 slash rows must defer on the original execution pool",
+          "crates/iroha_core/src/smartcontracts/isi/staking_index_demand_tests.rs"),)),
+    m("HC925", "S8 evidence restore: charge an impossible byte array before enforcing the native cap",
+      ["sumeragi::evidence::record::tests::native_restore_checks_frame_limit_before_proof_allocation"],
+      causes=(ExpectedFailure("HC925 oversized evidence must fail before decoder and pool admission",
           "crates/iroha_core/src/sumeragi/evidence/record/tests.rs"),)),
     m("HC926", "snapshot index: fund the State/World index from a substituted pool",
       ["state::deserialize::snapshot_map_tests::snapshot_index_retains_exact_original_layout_and_borrows_keys_through_moves"],
@@ -884,6 +972,10 @@ CORE_MUTATIONS = [
       ["sumeragi::certified_chain::artifacts::tests::admitted_prefix_rejects_foreign_completed_metadata_before_frame_allocation"],
       causes=(ExpectedFailure("HC955 prefix advancement rejects foreign metadata before allocating",
           "crates/iroha_core/src/sumeragi/certified_chain/artifacts/tests.rs"),)),
+    m("HC956", "S8 keep obsolete evidence reads until after parent capture",
+      ["sumeragi::evidence::admission::tests::due_penalty_retires_obsolete_admission_before_funding_parent_snapshot"],
+      causes=(ExpectedFailure("HC956 due penalty must reclaim obsolete admission custody before parent capture",
+          "crates/iroha_core/src/sumeragi/evidence/admission/tests.rs"),)),
     m("HC957", "S8 prefix restore: drop the new funded authority on later scratch refusal",
       ["sumeragi::certified_chain::tests::prefix_tests::admitted_parameter_change_retains_pending_authority_across_later_scratch_refusal"],
       causes=(ExpectedFailure("HC957 later scratch refusal must retain the original pending authority without satisfying its own release wait",
@@ -976,9 +1068,9 @@ CORE_MUTATIONS = [
           "crates/iroha_core/src/smartcontracts/isi/sccp/settle/tests.rs"),
           ExpectedFailure("HC972 local refund refusal must not write a pending-credit reason",
           "crates/iroha_core/src/smartcontracts/isi/sccp/settle/tests.rs"))),
-    m("HC973", "SCCP preflight account backing: retain charges from a foreign equal-limit allocation pool",
+    m("HC973", "SCCP preflight quantity backing: retain charges from a foreign equal-limit allocation pool",
       ["smartcontracts::isi::sccp::escrow::preflight::tests::bounded_inputs_keep_exact_original_charges_until_drop_and_unwind"],
-      causes=(ExpectedFailure("HC973 preflight account backing must retain the original allocation pool",
+      causes=(ExpectedFailure("HC973 preflight quantity backing must retain the original allocation pool",
           "crates/iroha_core/src/smartcontracts/isi/sccp/escrow/preflight.rs"),)),
     m("HC974", "SCCP shared policy decoder controls: substitute a foreign equal-limit pool",
       ["state::asset_uid::sccp_decode_tests::sccp_policy_controls_wait_only_for_original_pool_and_retry_after_release"],
@@ -996,13 +1088,21 @@ CORE_MUTATIONS = [
       ["state::asset_uid::binding_custody::retry::tests::native_binding_finish_notifies_original_pool_only_after_bank_unlock"],
       causes=(ExpectedFailure("binding completion callbacks must run after the original bank mutex unlocks",
           "crates/iroha_core/src/state/asset_uid/binding_custody/retry_tests.rs"),)),
+    m("HC978", "committee restore: accept invented service by a cancelled or pending target",
+      ["state::validator_committee::tests::restore::committee_restore_rejects_invented_target_service_even_after_retirement"],
+      causes=(ExpectedFailure("a pending or cancelled target cannot have served under a retired beacon",
+          "crates/iroha_core/src/state/validator_committee/tests/restore.rs"),)),
+    m("HC979", "beacon readiness: sign a different attempt or authority generation with the original share",
+      ["beacon::seat_readiness::tests::prepared_beacon_seat_readiness_requires_actual_share_and_exact_context"],
+      causes=(ExpectedFailure("the signed DKG must reject a relabeled challenge before custody lookup",
+          "crates/iroha_core/src/beacon/seat_readiness.rs"),)),
     m("HC984", "archive prefix resume: trust a retained point without rechecking its frame",
       ['query::archive_finality::tests::archive_prefix_refuses_a_changed_retained_frame_before_trusting_it']),
     m("HC980", "World control admission: allocate the refund scope before the complete field demand",
       ["state::world_acquisition::admission_tests::world_control_capacity_refusal_stays_pending_until_original_external_release"],
       causes=(ExpectedFailure("World control admission must not satisfy its own original release wait",
           "crates/iroha_core/src/state/world_acquisition/admission_tests.rs"),)),
-    m("HC982", "SCCP release input admission: allocate an escrow prefix before complete demand",
+    m("HC982", "SCCP release input admission: allocate the first amount before complete demand",
       ["smartcontracts::isi::sccp::escrow::preflight::tests::complete_release_inputs_refuse_without_refunding_an_admitted_prefix"],
       causes=(ExpectedFailure("SCCP input preparation must not satisfy its own original release wait",
           "crates/iroha_core/src/smartcontracts/isi/sccp/escrow/preflight.rs"),)),
@@ -1025,6 +1125,33 @@ CORE_MUTATIONS = [
       ["sumeragi::driver::tests::proposal_recovery::proposal_recovery_discard_retires_original_waiter_before_decode_refund"],
       causes=(ExpectedFailure("discarded proposal recovery must not reacquire its original body after decode refund",
           "crates/iroha_core/src/sumeragi/driver/tests/proposal_recovery.rs"),)),
+    m("HC876", "fresh global proposal signing ignores withdrawal during asynchronous authoring",
+      ["sumeragi::proposal_admission::tests::fresh_payment_receipt_cannot_sign_an_earlier_identical_payload"],
+      causes=(ExpectedFailure("a withdrawn receipt must not sign its own payload after same-hash readmission",
+          "crates/iroha_core/src/sumeragi/proposal_admission.rs",
+          worker_thread="funded-proposal-admission",
+          join_source="crates/iroha_core/src/sumeragi/proposal_admission.rs",
+          join_message="proposal admission fixture: Any { .. }"),)),
+    m("HC869", "fresh proposal signing accepts equal bytes from a retired Queue admission",
+      ["sumeragi::proposal_admission::tests::fresh_payment_receipt_cannot_sign_an_earlier_identical_payload"],
+      causes=(ExpectedFailure("fresh signing must reject the previous allocation after same-hash readmission",
+          "crates/iroha_core/src/sumeragi/proposal_admission.rs",
+          worker_thread="funded-proposal-admission",
+          join_source="crates/iroha_core/src/sumeragi/proposal_admission.rs",
+          join_message="proposal admission fixture: Any { .. }"),)),
+    m("HC841", "lend a completed Global proposal without its final Queue admission check",
+      ["sumeragi::executor::payload_owner::tests::cached_proposal_admission_rechecks_original_queue_input_before_publication",
+       "sumeragi::executor::payload_owner::tests::mixed_proposal_admission_rechecks_original_queue_input_after_encoding"],
+      causes=(ExpectedFailure("cached publication must recheck the original Queue admission",
+          "crates/iroha_core/src/sumeragi/executor/payload_owner.rs",
+          worker_thread="sumeragi-publication-test",
+          join_source="crates/iroha_core/src/sumeragi/executor_publication_tests.rs",
+          join_message="publication worker fixture: Any { .. }"),
+          ExpectedFailure("mixed publication must recheck the original Queue admission",
+          "crates/iroha_core/src/sumeragi/executor/payload_owner.rs",
+          worker_thread="sumeragi-original-lane-merge-test",
+          join_source="crates/iroha_core/src/sumeragi/lanes/merge_tests.rs",
+          join_message="original lane fixture: Any { .. }"))),
     m("HC380", "halt consensus when original completed proposal input custody retires",
       ["sumeragi::executor::payload_owner::tests::completed_original_payload_cannot_adopt_clear_and_readmission_during_original_build"],
       causes=(ExpectedFailure("withdrawn original input custody must retry instead of halting consensus",
@@ -1182,10 +1309,13 @@ CORE_MUTATIONS = [
       ["sumeragi::driver::tests::kernel::release_follows_its_lock_record"],
       causes=(ExpectedFailure("a release follows the durable record carrying its lock",
           "crates/iroha_core/src/sumeragi/driver/tests/kernel.rs"),)),
-    m("HC828", "Omit notification of durable body release to open reads",
-      ["sumeragi::driver::payload_worker_tests::lock_superseded_release_preserves_pending_serve_and_fetch"],
-      causes=(ExpectedFailure("a lock-superseded body must not stop the availability worker",
-          "crates/iroha_core/src/sumeragi/driver/payload_worker_tests.rs"),)),
+    m("HC828", "Skip notification to readers of a released body file",
+      ["sumeragi::bodies::tests::release_cancels_only_readers_of_the_original_file_after_republication",
+       "sumeragi::driver::payload_worker_tests::lock_superseded_release_preserves_pending_serve_and_fetch"],
+      causes=(ExpectedFailure("the released physical read must report absence",
+          "crates/iroha_core/src/sumeragi/bodies/tests.rs"),
+          ExpectedFailure("a lock-superseded body must not stop the availability worker",
+          "crates/iroha_core/src/sumeragi/driver/payload_worker_tests.rs"))),
 
     m("HC334", "omit native final freshness after original encoding and admission waits",
       ["sumeragi::executor::prepare_admission_tests::ct5_post_encoding_clock_advance_rolls_back_actual_begin_and_fees_with_original_decode",
@@ -1448,6 +1578,22 @@ CORE_MUTATIONS = [
        'sumeragi::lanes::evidence::tests::anchor_history_refusal_retains_exact_source_through_lane_evidence_retry']),
     m("HC62", "prepared block custody: accept a different shared control carrying identical certified bytes",
       ['sumeragi::executor::publication_tests::prepared_block_moves_original_graph_and_rejects_replaced_shared_control']),
+    m("HC885", "Executor replaces its funded Queue before validation",
+      ["sumeragi::test_chain::native_payment::funded_queue_payment_survives_kura_crash_cuts_refusal_and_replay"],
+      causes=(ExpectedFailure("the funded proposal must retain its original Queue before validation",
+          "crates/iroha_core/src/sumeragi/test_chain/native_payment.rs",
+          worker_thread="funded-queue-replay",
+          join_source="crates/iroha_core/src/sumeragi/test_chain/native_payment.rs",
+          join_message="called `Result::unwrap()` on an `Err` value: Any { .. }"),)),
+    m("HC871", "State publication: transfer a deferred fee journal to a replacement Queue",
+      ["sumeragi::executor::archive_tests::partial_archive_failure_retains_exact_decision_and_retries_without_reexecution_or_notifications"],
+      causes=(ExpectedFailure("State refusal must retain the original Queue for fee release and cleanup",
+          "crates/iroha_core/src/sumeragi/executor/archive_tests.rs",
+          worker_thread="sumeragi-archive-test",
+          join_source="crates/iroha_core/src/sumeragi/executor/archive_tests.rs",
+          join_message="called `Result::unwrap()` on an `Err` value: Any { .. }"),)),
+    m("HC870", "State publication: accept durable output substitution under the same signed header and certificate",
+      ['sumeragi::executor::publication_tests::publication_refuses_durable_substitution_with_identical_header_and_certificate']),
     m("HC63", "State publication: erase original physical lock or allocation refusal before scheduler retry",
       ['sumeragi::executor::publication::tests::state_publication_lock_refusals_reach_scheduler_with_original_execution_and_release',
        'sumeragi::executor::publication::tests::state_execution_and_membership_refusals_preserve_actual_release_owners']),
@@ -1535,6 +1681,16 @@ CORE_MUTATIONS = [
       ["sumeragi::epoch_election::tests::prepared_boundary_readiness_requires_every_frozen_seat_custody"]),
     m("HC103", "retention: demand fresh incumbent BLS publications for the retained authority generation",
       ["sumeragi::epoch_election::tests::frozen_boundary_refusal_returns_original_pool_and_does_not_need_fresh_incumbent_keys"]),
+    m("HC889", "election: immediately redraw every unavailable seat in a cancelled preparation",
+      ["sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats"]),
+    m("HC842", "committee readiness: publish a challenge with no remaining response block",
+      ["state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block"],
+      causes=(ExpectedFailure("new credentials must leave a full block for seat readiness",
+          "crates/iroha_core/src/state/validator_committee/tests/refusal.rs"),)),
+    m("HC845", "committee readiness: restore a superseded cancellation after a fresh selection",
+      ["state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat"],
+      causes=(ExpectedFailure("a new draw must supersede an earlier readiness suspension",
+          "crates/iroha_core/src/state/validator_committee/tests.rs"),)),
     m("HC104", "DKG checkpoint: allow a foreign native clock to supply generation source authority",
       ["beacon::dkg_local_seat::checkpoint_authority::tests::signed_genesis_authority_keeps_original_wider_cutoff_and_authenticates_no_h1_result"]),
     m("HC108", "DKG checkpoint: extend the original signed genesis cutoff",
@@ -1612,6 +1768,9 @@ CORE_MUTATIONS = [
       ["queue::payload_leases::tests::pending_payload_lease_retires_on_actual_certified_state_publication"]),
 
     m("HC141", "Queue payload lease: adopt clear/readmission during the original selection",
+      ["queue::payload_leases::tests::pending_payload_selection_cannot_adopt_clear_and_readmission_during_selection"]),
+
+    m("HC872", "Queue payload lease: adopt a retired input handle under a new selection",
       ["queue::payload_leases::tests::pending_payload_selection_cannot_adopt_clear_and_readmission_during_selection"]),
 
     m("HC142", "Queue payload lease: lend original selected inputs through a different Queue",
@@ -2301,6 +2460,11 @@ CORE_MUTATIONS = [
 
 
 
+    m("HC440", "Read-only lane source: accept a copy of the locked first frame",
+      ["sumeragi::lanes::store::tests::read_only_first_frame_requires_the_locked_file_even_for_identical_bytes"],
+      causes=(ExpectedFailure("frame one must be the file held by the original history lock",
+          "crates/iroha_core/src/sumeragi/lanes/store/tests.rs"),)),
+
     m("HC418", "Read-only lane source: discard a funded original on post-open NotFound",
       ["sumeragi::lanes::registry::tests::read_only_destruction_tests::read_only_post_open_not_found_retains_original_source"],
       causes=(ExpectedFailure("post-open NotFound must retain the original funded frame and authority without recapture",
@@ -2360,6 +2524,36 @@ CORE_MUTATIONS = [
       ["sumeragi::driver::startup::tests::cancelled_failed_joiner_cannot_report_startup_retirement_success"],
       causes=(ExpectedFailure("failed or missing original joiner must never certify retired startup success",
           "crates/iroha_core/src/sumeragi/driver/startup/tests.rs"),)),
+
+    m("HC860", "Lane retirement: ignore retained evidence custody",
+      ["sumeragi::lanes::store::retirement::tests::retirement_keeps_custody_and_interior_merge_dependencies_after_they_leave_the_tip"],
+      causes=(ExpectedFailure("the undo generation still needs original evidence ancestry",
+          "crates/iroha_core/src/sumeragi/lanes/store/retirement/tests.rs"),)),
+
+    m("HC861", "Lane retirement: ignore an interior global merge",
+      ["sumeragi::lanes::store::retirement::tests::retirement_keeps_custody_and_interior_merge_dependencies_after_they_leave_the_tip"],
+      causes=(ExpectedFailure("a retained interior merge still requires its exact lane frames",
+          "crates/iroha_core/src/sumeragi/lanes/store/retirement/tests.rs"),)),
+
+    m("HC862", "Lane retirement: skip independent reader exclusion",
+      ["sumeragi::lanes::store::retirement::tests::interrupted_frame_reclamation_waits_for_readers_and_rejects_misplaced_frames"],
+      causes=(ExpectedFailure("an independent inspection must retain every original frame",
+          "crates/iroha_core/src/sumeragi/lanes/store/retirement/tests.rs"),)),
+
+    m("HC875", "Lane retirement: accept a nonempty State without this startup's authenticated snapshot",
+      ["sumeragi::node::replay::check::tests::authenticated_restart_replays_the_original_suffix_after_reclaiming_merged_lane_history"],
+      causes=(ExpectedFailure("a nonempty State alone cannot release retired history",
+          "crates/iroha_core/src/sumeragi/node/replay/check/tests.rs"),)),
+
+    m("HC898", "Startup: persist a history boundary from an unauthenticated World",
+      ["sumeragi::node::replay::check::boundary_tests::publication_ignores_an_injected_world_only_boundary"],
+      causes=(ExpectedFailure("unauthenticated World data must not advance the durable boundary at startup",
+          "crates/iroha_core/src/sumeragi/node/replay/check/boundary_tests.rs"),)),
+
+    m("HC899", "Replay: classify an in-memory prefix as an authenticated snapshot",
+      ["sumeragi::node::replay::check::tests::absent_body_is_missing_history_above_the_reproduced_prefix"],
+      causes=(ExpectedFailure("a cold replay prefix must never qualify as a snapshot",
+          "crates/iroha_core/src/sumeragi/node/replay/check/tests.rs"),)),
 
     m("HC403", "Read-only lane source: retain initial absence as a corrupt committed restore job",
       ["sumeragi::lanes::store::tests::read_only_missing_frame_preserves_not_found_and_reopens_after_publication"],
@@ -2436,6 +2630,36 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("original ingress refund must run after the route lock releases",
           "crates/iroha_core/src/sumeragi/net.rs"),)),
 
+    m("HC890", "Shared ingress: always poll a busy lane's controls before disjoint manifests and rows",
+      ["sumeragi::net::tests::saturated_instance_cannot_starve_disjoint_manifests_and_rows"],
+      causes=(ExpectedFailure("a refused control backlog must preserve disjoint FIFO service and exact routing",
+          "crates/iroha_core/src/sumeragi/net.rs"),)),
+
+    m("HC896", "Queue gossip: retain a retired admission in the send FIFO",
+      ["queue::pending_order::tests::gossip_fifo_retains_one_position_per_live_admission"],
+      causes=(ExpectedFailure("retirement must release the original gossip position before the next poll",
+          "crates/iroha_core/src/queue/pending_order.rs"),)),
+
+    m("HC997", "Queue gossip: use the next resend in place of a retired position",
+      ["queue::pending_order::tests::gossip_retry_cannot_replace_another_position_in_the_same_poll"],
+      causes=(ExpectedFailure("a resend cannot occupy another admission's retired position",
+          "crates/iroha_core/src/queue/pending_order.rs"),)),
+
+    m("HC843", "Restricted gossip: accept a valid prefix of a frame spanning multiple routes",
+      ["gossiper::tests::gossip_accepts_restricted_route_match"],
+      causes=(ExpectedFailure("restricted batches must reject a foreign or incomplete route before admitting any prefix",
+          "crates/iroha_core/src/gossiper_restricted_route_tests.rs"),)),
+
+    m("HC844", "Shared relay: renew every route's cooldown on every observed drop",
+      ["gossiper::tests::sustained_relay_drops_cannot_extend_another_routes_gossip_cooldown"],
+      causes=(ExpectedFailure("shared relay drops must permit a gossip turn after each configured cooldown",
+          "crates/iroha_core/src/gossiper.rs"),)),
+
+    m("HC874", "Restricted gossip: discard the retained frame on local root authority read refusal",
+      ["gossiper::worker::tests::restricted_gossip_preserves_original_on_authority_refusal_and_rechecks_membership"],
+      causes=(ExpectedFailure("restricted root read refusal must retain the inbound owner",
+          "crates/iroha_core/src/gossiper/worker/tests.rs"),)),
+
     m("HC346", "Native Queue sampling: acquire SCCP history before an eligible candidate needs it",
       ["queue::tests::native_sampling_only_requires_original_time_for_live_sccp_candidates"],
       causes=(ExpectedFailure("ordinary native sampling has no SCCP committed-history dependency",
@@ -2456,6 +2680,10 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("authenticated final epoch boundary must deliver its handoff without an AMX row or successor",
           "crates/iroha_core/src/sumeragi/amx/native/tests/paid_borrowed_custody/handoffs.rs"),)),
 
+    m("HC879", "AMX approval scope: accept a non-owner under an installed executor",
+      ["executor::root_scope::tests::amx_approvals::permissive_executor_and_native_dispatch_cannot_issue_or_revoke_another_owners_amx_consent"],
+      causes=(ExpectedFailure("a permissive executor cannot stand in for the debit owner",
+          "crates/iroha_core/src/executor/root_scope/tests/amx_approvals.rs"),)),
     m("HC341", "AMX approval scope: omit the exact direct private-root consent classifier",
       ["sumeragi::amx::native::tests::paid_borrowed_custody::authorization::native_amx_exact_owner_grant_revocation_and_separate_relay_preserve_settlement",
        "sumeragi::amx::native::tests::paid_borrowed_custody::approval_proof::native_amx_approval_proof_requires_owner_grant_and_rechecks_exact_private_cut"],
@@ -2793,6 +3021,71 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("Decision delivery must recheck original namespace after instruction admission",
           "crates/iroha_core/src/sumeragi/amx/native/tests/paid_borrowed_custody.rs"),)),
 
+    m("HC886", "Lane queue scan: restart an ineligible bounded window at the FIFO front",
+      ["sumeragi::lanes::executor::queue_lease_tests::lane_scan_survives_a_saturated_prefix_and_competing_global_reads"],
+      causes=(ExpectedFailure("an independent lane must reach its own original admission behind a saturated prefix",
+          "crates/iroha_core/src/sumeragi/lanes/executor/queue_lease_tests.rs"),)),
+
+    m("HC887", "Lane queue selection: authorize a retiring worker solely by lane ID",
+      ["sumeragi::lanes::executor::queue_lease_tests::stale_lane_worker_cannot_select_or_lend_recreated_lane_work"],
+      causes=(ExpectedFailure("a retired worker must not receive a replacement incarnation's queue inputs",
+          "crates/iroha_core/src/sumeragi/lanes/executor/queue_lease_tests.rs"),)),
+
+    m("HC888", "Lane queue clock: wait on another route's future input",
+      ["sumeragi::lanes::executor::queue_lease_tests::lane_clock_ignores_future_inputs_routed_elsewhere"],
+      causes=(ExpectedFailure("another route's future input must not arm this lane's clock",
+          "crates/iroha_core/src/sumeragi/lanes/executor/queue_lease_tests.rs"),)),
+
+    m("HC873", "Lane queue scan: report empty after a replacement loses an admission wake",
+      ["sumeragi::lanes::executor::queue_lease_tests::lane_scan_retries_new_admissions_after_a_view_change"],
+      causes=(ExpectedFailure("a replacement build cannot report EMPTY past a new admission",
+          "crates/iroha_core/src/sumeragi/lanes/executor/queue_lease_tests.rs"),)),
+    m("HC877", "Lane first signature: ignore withdrawal during signed row authoring",
+      ["sumeragi::lanes::executor::queue_lease_tests::lane_first_signature_rechecks_original_admission_after_signed_row_authoring"],
+      causes=(ExpectedFailure("lane signature cannot borrow a later admission of the original input",
+          "crates/iroha_core/src/sumeragi/lanes/executor/queue_lease_tests.rs"),)),
+    m("HC878", "Lane commit: retain the funded builder until the next leader turn",
+      ["sumeragi::lanes::executor::tests::builds_executes_commits_and_deduplicates"],
+      causes=(ExpectedFailure("lane commit must release the completed builder before the next proposal",
+          "crates/iroha_core/src/sumeragi/lanes/executor.rs"),)),
+    m("HC883", "Fresh Global replacement: repeat the full certified backlog on every view",
+      ["sumeragi::executor::payload_owner::tests::fresh_replacement_bounds_certified_backlog_and_reuses_its_original_prefix"],
+      causes=(ExpectedFailure("a fresh replacement must bound the certified backlog",
+          "crates/iroha_core/src/sumeragi/executor/payload_owner.rs",
+          worker_thread="sumeragi-original-lane-merge-test",
+          join_source="crates/iroha_core/src/sumeragi/lanes/merge_tests.rs",
+          join_message="original lane fixture: Any { .. }"),)),
+
+    m("HC884", "Retired public lane: ignore the first missing certificate after a full outage",
+      ["sumeragi::lanes::runner::history::tests::first_missing_height_requires_an_authenticated_historical_status"],
+      causes=(ExpectedFailure("a lagging peer needs the retired lane's first commit certificate",
+          "crates/iroha_core/src/sumeragi/lanes/runner/history/tests.rs"),)),
+
+    m("HC891", "Start evidence retention while a settlement still holds the lane",
+      ["sumeragi::lanes::custody::tests::settlement_hold_defers_custody_clocks_until_actual_removal"],
+      causes=(ExpectedFailure("a held lane cannot start its evidence clock",
+          "crates/iroha_core/src/sumeragi/lanes/custody/tests.rs"),)),
+
+    m("HC892", "Reject authenticated retirement after a settlement hold",
+      ["sumeragi::runtime_availability::history::retired::tests::selection_rejects_gaps_private_records_and_post_retirement_merges"],
+      causes=(ExpectedFailure("a certified release after the scheduled height must retire the held lane",
+          "crates/iroha_core/src/sumeragi/runtime_availability/history/retired.rs"),)),
+
+    m("HC893", "Reclaim an incarnation released in the undo generation",
+      ["sumeragi::lanes::store::retirement::tests::bundle_release_at_the_undo_boundary_still_pins_the_original_incarnation"],
+      causes=(ExpectedFailure("the original lane remained held until the undo generation",
+          "crates/iroha_core/src/sumeragi/lanes/store/retirement/tests.rs"),)),
+
+    m("HC894", "Allow merges after the scheduled height of a held lane",
+      ["sumeragi::lanes::merge::storage_tests::held_lane_cannot_extend_its_frontier_after_retirement"],
+      causes=(ExpectedFailure("a settlement hold cannot extend the original merge window",
+          "crates/iroha_core/src/sumeragi/lanes/merge_storage_tests.rs"),)),
+
+    m("HC895", "Discard the original history scan when a Global append races a carrier read",
+      ["sumeragi::runtime_availability::history::capture_tests::concurrent_append_retries_the_original_carrier_but_stable_absence_fails"],
+      causes=(ExpectedFailure("a concurrent append must preserve the original history scan",
+          "crates/iroha_core/src/sumeragi/runtime_availability/history.rs"),)),
+
     m("HC259", "Proposer clock: select future signed inputs on Global and routing lanes",
       ["sumeragi::payload::resource_contract_tests::proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time",
        "sumeragi::payload::resource_contract_tests::lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advance"],
@@ -2872,6 +3165,11 @@ CORE_MUTATIONS = [
 
 # Model resource-custody rules execute only in the owning DataModel unit-test crate.
 MODEL_MUTATIONS = [
+    m("DM59", "materialize the frozen preparation while hashing a transition",
+      ["nexus::committee::tests::transition_id_streams_the_exact_bare_preparation_without_output_scratch"],
+      causes=(ExpectedFailure("transition identity must stream the original preparation without an output buffer",
+          "crates/iroha_data_model/src/nexus/committee.rs"),)),
+
     m("DM54", "Prepared canonical block counter refusal discards original construction",
       ["block::prepared_signatures::tests::prepared_block_counter_physical_refusals_keep_original_charges_prefix_source_and_retry"],
       causes=(ExpectedFailure("prepared block constructor refusal must retain both original counter charges", "crates/iroha_data_model/src/block/prepared_signatures/tests.rs"),)),
@@ -2966,6 +3264,10 @@ MODEL_MUTATIONS = [
       ["account::commitment::tests::numeric_sentinels_meet_the_resource_bound_before_any_conversion"]),
     m("DM58", "numeric I105 readings: record an allocator refusal as an undecodable reading and convert the rest",
       ["account::commitment::tests::numeric_conversion_refusal_ends_the_parse_before_a_later_reading"]),
+    m("DM60", "I105 scratch: replace an allocator refusal with the intrinsic symbol bound",
+      ["account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry"],
+      causes=(ExpectedFailure("I105 allocation failure must preserve the original limb layout",
+          "crates/iroha_data_model/src/account/commitment.rs"),)),
 
     m("DM25", "persisted AccountId storage keys: erase original typed refusal at canonical delegation",
       ["json_key_codec::tests::account_storage_keys_preserve_original_refusal_fields_scope_and_retry"]),
@@ -2990,6 +3292,17 @@ MODEL_MUTATIONS = [
           ExpectedFailure('epoch cache adds no heap graph beyond original context validation', 'crates/iroha_data_model/src/sumeragi_finality/epoch_graph/validation_tests.rs'),
       )),
 
+    m("DM61", "AMX admission: reject a full table before considering the certified height",
+      ["sumeragi_amx::tests::sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success",
+       "sumeragi_amx::tests::sumeragi_amx_full_held_table_reclaims_only_expired_decisions"],
+      causes=(ExpectedFailure("the certified Begin must admit the host attempt before reclaiming a closed row",
+          "crates/iroha_data_model/src/sumeragi_amx/tests.rs"),
+          ExpectedFailure("the certified Decision must reclaim the expired held row",
+          "crates/iroha_data_model/src/sumeragi_amx/tests.rs"))),
+    m("DM62", "AMX handoff: accept a previous-epoch block without its exact boundary",
+      ["sumeragi_amx::tests::sumeragi_amx_tracker_hands_off_epoch_by_epoch"],
+      causes=(ExpectedFailure("a certified non-boundary must not become a stale handoff",
+          "crates/iroha_data_model/src/sumeragi_amx/tests.rs"),)),
     m("DM35", "AMX decisions: discard authenticated authority while Yes escrow remains unresolved",
       ["sumeragi_amx::tests::sumeragi_amx_delayed_decisions_survive_three_rotations_and_restart"]),
 
@@ -3059,6 +3372,38 @@ DAEMON_MUTATIONS = [
       ["amx_relay::tests::restarted_route_visits_pending_epoch_boundaries_before_ordinary_heights"],
       causes=(ExpectedFailure("a restarted route must visit pending epoch boundaries before ordinary heights",
           "crates/irohad/src/amx_relay.rs"),)),
+    m("HC866", "AMX cold scan: block the resident handoff behind its own occupied reservation",
+      ["amx_relay::tests::cold_reserved_handoff_resumes_before_any_fresh_work"],
+      causes=(ExpectedFailure("a cold resident handoff must resume through its own capacity refusal",
+          "crates/irohad/src/amx_relay.rs"),)),
+    m("HC867", "AMX recovery: let a pruned status override an authenticated carrier checkpoint",
+      ["amx_relay::ledger::proof_tests::relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch"],
+      causes=(ExpectedFailure("pruned status must not override the authenticated carrier checkpoint",
+          "crates/irohad/src/amx_relay/ledger_tests.rs"),)),
+    m("HC868", "AMX recovery: walk past a certified carrier toward an inflated locator",
+      ["amx_relay::ledger::proof_tests::relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch"],
+      causes=(ExpectedFailure("an inflated locator must not skip the original certified carrier",
+          "crates/irohad/src/amx_relay/ledger_tests.rs"),)),
+    m("HC880", "AMX recovery: retransmit on a pruned locator before inspecting the available prefix",
+      ["amx_relay::ledger::proof_tests::pruned_locator_recovers_each_exact_carrier_before_retry_even_mid_walk"],
+      causes=(ExpectedFailure("one read cannot authenticate H2 or permit redispatch",
+          "crates/irohad/src/amx_relay/ledger_tests.rs"),)),
+    m("HC881", "AMX dispatch: check consent before asynchronous transport preflight",
+      ["amx_relay::ledger::approval_tests::prepare_rechecks_the_certified_grant_after_transport_preflight"],
+      causes=(ExpectedFailure("a revoke during preflight must withhold the signed Prepare",
+          "crates/irohad/src/amx_relay/approval_tests.rs"),)),
+    m("HC882", "AMX admission: let a refused unsigned Prepare occupy the only settlement slot",
+      ["amx_relay::ledger::approval_tests::unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_identity"],
+      causes=(ExpectedFailure("an unsigned Prepare must not monopolize the only settlement slot",
+          "crates/irohad/src/amx_relay/approval_tests.rs"),)),
+    m("HC996", "AMX relay: count a declined SDK probe as a send",
+      ["amx_relay::ledger::approval_tests::refused_transport_preflight_cannot_manufacture_an_ambiguous_send"],
+      causes=(ExpectedFailure("a transport preflight refusal must return no dispatch future",
+          "crates/irohad/src/amx_relay/approval_tests.rs"),)),
+    m("HC897", "AMX recovery: ignore the applied tip when the original locator is unusable",
+      ["amx_relay::ledger::proof_tests::stale_or_unavailable_locator_still_recovers_exact_final_tip"],
+      causes=(ExpectedFailure("an unusable locator must not strand the original certified carrier",
+          "crates/irohad/src/amx_relay/ledger_tests.rs"),)),
     m("HC266", "AMX relay journal identity substitutes an unrelated authenticated successful carrier",
       ["amx_relay::ledger::proof_tests::relay_journal_identity_cannot_substitute_an_unrelated_successful_carrier"]),
     m("HC105", "DKG generation restore: ignore original input marker or later producer intent",
@@ -3092,6 +3437,10 @@ SDK_MUTATIONS = [
     m("SDK1", "Public Norito reads: accept missing or foreign response media",
       ["http::public::tests::public_norito_reads_refuse_missing_foreign_media_and_elapsed_requests",
        "http::public::tests::public_norito_reads_select_only_fixed_media_and_retain_original_public_policies"]),
+    m("SDK2", "AMX workflow: spend a dispatch on a refused retransmission preflight",
+      ["workflow::engine_tests::preflight_refusal_preserves_earlier_ambiguous_dispatch"],
+      causes=(ExpectedFailure("preflight refusal consumed a dispatch without a send",
+          "crates/iroha/src/workflow/engine_tests.rs"),)),
 ]
 
 DEPLOY_MUTATIONS = [
@@ -3331,6 +3680,53 @@ class Step:
     panic_owners_valid: bool = False
     artifact: dict | None = None
     custody: dict = field(default_factory=dict)
+    seed_results: dict | None = None
+
+
+def captured_seed_counts(output):
+    """Associate each aggregate with its libtest stdout owner, including failed sweeps."""
+    counts = {}
+    owner = None
+    for line in output.splitlines():
+        if header := re.fullmatch(r"---- (\S+) stdout ----", line):
+            owner = header[1]
+        elif line in ("successes:", "failures:") or line.startswith("test result:"):
+            owner = None
+        elif count := re.match(r"(F\d+[\w+]*|exact-quorum): (\d+) seeds passed, (\d+) failed\b", line):
+            counts.setdefault(count[1], []).append((owner, int(count[2]), int(count[3])))
+    return counts
+
+
+def account_scenario_seeds(step, output, name, seeds, start, end):
+    """Only a complete owned observation can establish a successful scenario sweep."""
+    counts = captured_seed_counts(output)
+    if step.status == "fail" and not counts:
+        # An assertion in the World can stop a mutant before the ordered fold finishes.
+        step.detail.append("scenario failed before reporting seed totals")
+        return
+    label = next((key for key, test in SWEEPS.items() if test == name), None)
+    body = output[start:end]
+    section = "failures:" if name in step.failed else "successes:"
+    parts = body.split("\n" + section + "\n")
+    if (len(parts) != 3 or parts[1].count(f"---- {name} stdout ----") != 1
+            or name not in parts[2].split() or set(counts) != {label}
+            or len(counts[label]) != 1 or captured_seed_counts(parts[1]) != counts):
+        step.status = "execution-error"
+        step.detail.append(f"missing, duplicate or misplaced scenario counts for {name}")
+        return
+    owner, passed, failed = counts[label][0]
+    step.seed_results = {"passed": passed, "failed": failed}
+    if owner != name or passed + failed != seeds or (failed and name not in step.failed):
+        step.status = "execution-error"
+        step.detail.append(f"{name} requires {seeds} seeds, observed {counts[label]}")
+    elif failed:
+        first = re.findall(rf"^{re.escape(label)}: {failed} failing seeds; first \(seed (\d+)\):$",
+                           parts[1], re.M)
+        if len(first) != 1 or int(first[0]) >= seeds:
+            step.status = "execution-error"
+            step.detail.append(f"missing or invalid first failing seed for {name}")
+        else:
+            step.seed_results["first_failed"] = int(first[0])
 
 
 def executable_identity(path, target_dir):
@@ -3563,7 +3959,7 @@ def cargo_test(args, target_dir, mutation, filters, seeds, timeout, log_path, no
                 "SUMERAGI_MODEL_MUTATION", "SUMERAGI_SDK_MUTATION", "SUMERAGI_DEPLOY_MUTATION",
                 "SUMERAGI_TORII_MUTATION", "SUMERAGI_NORITO_MUTATION", "SUMERAGI_P2P_MUTATION",
                 "SUMERAGI_SIM_SEED", "SUMERAGI_SIM_SEED_BASE", "SUMERAGI_SIM_SEEDS",
-                "NORITO_JSON_CLEANUP_TEST_CHILD"):
+                "RUST_TEST_NOCAPTURE", "NORITO_JSON_CLEANUP_TEST_CHILD"):
         env.pop(key, None)
     _, _, mutation_env = package_options(args)
     if mutation:
@@ -3713,9 +4109,11 @@ def run_step(args, target_dir, mutation, filters, seeds, timeout, log_path, arti
     required = {name for name in selected
                 if any(test_selector_matches(selector, name) for selector in filters)}
     remaining = max(0.0, timeout - elapsed) if timeout else 0
+    options = ["--test-threads=1", "--format", "pretty", "--color", "never"]
+    if seeds is not None:
+        options.append("--show-output")
     code, out, runtime_elapsed, runtime_custody = cargo_test(
-        args, target_dir, mutation,
-        [*filters, "--test-threads=1", "--format", "pretty", "--color", "never"],
+        args, target_dir, mutation, [*filters, *options],
         seeds, remaining, log_path, expected_artifact=artifact)
     elapsed = max(time.monotonic() - started, discovery_elapsed + runtime_elapsed)
     terminals, terminal_owners_valid = serial_test_terminals(out)
@@ -3746,10 +4144,9 @@ def run_step(args, target_dir, mutation, filters, seeds, timeout, log_path, arti
         step.detail.append(f"cargo exited {code} without a normal completed test failure")
     elif failed:
         step.status = "fail"
-        seeds_failed = re.findall(r"failing seeds (\[[^\]]*\])", out)
         violations = re.findall(r"violation: (.*)", out)
         panics = re.findall(r"panicked at [^\n]*\n([^\n]*)", out)
-        step.detail = (seeds_failed[:3] + violations[:3] + panics[:3])[:6]
+        step.detail = violations[:3] + panics[:3]
     if missing and step.status in ("pass", "fail"):
         step.detail.append(f"no executed declared control: {missing}")
         step.status = "missing-test"
@@ -3773,6 +4170,8 @@ def run_step(args, target_dir, mutation, filters, seeds, timeout, log_path, arti
         if not exact or code != (101 if failed else 0):
             step.status = "execution-error"
             step.detail.append("cargo did not complete every discovered test exactly once with a matching summary")
+        elif seeds is not None:
+            account_scenario_seeds(step, out, filters[0], seeds, terminals[-1][3], completions[0].start())
     return step
 
 

@@ -82,6 +82,7 @@ impl NativePaymentRequest {
     /// Bind one Global asset debit to its payer-scoped payment identity and exact fees.
     ///
     /// The direct account authority must equal the namespace owner and sole debit owner.
+    /// An additional escrow leg makes the intent a composite settlement.
     /// The original request must be retained independently and supplied again on restart.
     /// # Errors
     /// Invalid payment or fee intent, unsupported movement scope or fee kind,
@@ -94,7 +95,7 @@ impl NativePaymentRequest {
             .validate()
             .map_err(NativePaymentError::InvalidRequest)?;
         // Refuse malformed authorizations before deriving an identity or opening
-        // custody for either an original payment or a linked full return.
+        // custody for an original payment or a linked full or partial return.
         fee_payment.validate().map_err(|_| {
             NativePaymentError::InvalidRequest(
                 "native payment requires positive sponsor revisions and canonical positive fee limits",
@@ -106,6 +107,7 @@ impl NativePaymentRequest {
             .map_err(NativePaymentError::InvalidRequest)?;
         let movements = movements.as_slice();
         if movements.len() != 1
+            || !intent.escrows.as_slice().is_empty()
             || movements[0].source.scope() != &AssetBalanceScope::Global
             || movements[0].source.account() != intent.settlement_id.owner()
         {

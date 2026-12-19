@@ -286,3 +286,31 @@ baseTest("claimFaucet requires the faucet authority key before any puzzle", asyn
   );
   assert.deepEqual(calls, ["/v1/accounts/faucet/policy", "/v1/accounts/faucet/policy"]);
 });
+
+baseTest("claimFaucet validates its wait policy before fetching faucet policy", async () => {
+  const calls = [];
+  const client = new ToriiClient("https://taira.example", {
+    fetchImpl: async (url) => { calls.push(url); throw new Error("unexpected fetch"); },
+  });
+  const request = { accountId: ACCOUNT, networkId: NETWORK_ID };
+  await assert.rejects(claimFaucet(client, request, { timeoutMs: -1 }), /timeoutMs/u);
+  client.waitForTransactionStatus = null;
+  await assert.rejects(claimFaucet(client, request), /waitForTransactionStatus/u);
+  assert.deepEqual(calls, []);
+});
+
+baseTest("claimFaucet retains the caller's policy across the first request", async () => {
+  const policy = { authority: FAUCET, assetDefinitionId: XOR, amount: "1" };
+  const client = new ToriiClient("https://taira.example", {
+    fetchImpl: async (url) => {
+      assert.equal(new URL(url).pathname, "/v1/accounts/faucet/policy");
+      policy.authorityPublicKey = FAUCET_PUBLIC_KEY;
+      return new Response(JSON.stringify({ network_id: NETWORK_ID.toString() }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  await assert.rejects(claimFaucet(client, { accountId: ACCOUNT, networkId: NETWORK_ID }, { policy }),
+    /faucet policy authority public key is required/u);
+  assert.equal(policy.authorityPublicKey, FAUCET_PUBLIC_KEY);
+});

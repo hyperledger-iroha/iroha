@@ -771,8 +771,21 @@ struct PreparedConsensusCatalogTransition {
     nexus: Box<iroha_config::parameters::actual::Nexus>,
     lane_manifests: LaneManifestRegistryHandle,
     lane_privacy_registry: LanePrivacyRegistry,
+    // Boxed during preparation so that publication stages them without allocating.
+    #[allow(
+        clippy::box_collection,
+        reason = "publication must not allocate; staging takes a Box"
+    )]
     lane_incarnations: Box<BTreeMap<LaneId, Hash>>,
+    #[allow(
+        clippy::box_collection,
+        reason = "publication must not allocate; staging takes a Box"
+    )]
     lane_incarnation_lineage: Box<BTreeMap<LaneId, LaneIncarnationLineage>>,
+    #[allow(
+        clippy::box_collection,
+        reason = "publication must not allocate; staging takes a Box"
+    )]
     lane_incarnation_activation_heights: Box<BTreeMap<LaneId, u64>>,
     pending_lane_lifecycle: PendingAutoscaleLaneLifecycle,
     canonical_runtime: Option<SnapshotNexusRuntime>,

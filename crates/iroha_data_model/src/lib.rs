@@ -290,6 +290,24 @@ pub use errors::{
 };
 pub use executor::ValidationFail;
 pub use id::{IdBox, NetworkId};
+
+/// Whether the execution chain is the Taira testnet.
+///
+/// Admission must use the chain from State. Signatures still bind the exact
+/// genesis-derived [`NetworkId`], even for different deployments of Taira.
+#[must_use]
+pub fn is_taira_testnet(chain_id: &iroha_model_base::chain::ChainId) -> bool {
+    chain_id.as_str() == iroha_primitives::chain_id::TAIRA_CHAIN_ID
+}
+
+#[test]
+fn taira_testnet_requires_the_exact_reserved_label() {
+    let label = iroha_primitives::chain_id::TAIRA_CHAIN_ID;
+    assert!(is_taira_testnet(&label.into()));
+    for other in ["taira", "369", "mainnet", &label.to_ascii_uppercase()] {
+        assert!(!is_taira_testnet(&other.parse().unwrap()));
+    }
+}
 pub use level::Level;
 /// Uniquely identifiable entity ([`domain::Domain`], [`account::Account`], etc.).
 /// This trait should always be derived with `IdEqOrdHash`.

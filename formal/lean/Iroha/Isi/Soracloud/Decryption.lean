@@ -57,7 +57,7 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   let d ← expect (w.fam.deployment x.service) .notFound
   let bundle ← expect (w.fam.activeBundle d) .notFound
   let b ← expect (bundle.bindings.find? (·.name == x.request.binding)) .notFound
-  require b.encryption.supported .policy
+  require (b.encryption.supported w.fam.svc.taira) .policy
   require (b.encryption != .plaintext) .policy
   require (x.prefixOk b.keyPrefix) .policy
   expectNone (w.fam.svc.decryptions x.service x.request.id) .alreadyExists
@@ -69,7 +69,7 @@ def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   ∃ n, w.fam.next = some n ∧ ∃ d, w.fam.deployment x.service = some d ∧
   ∃ bundle, w.fam.activeBundle d = some bundle ∧
   ∃ b, bundle.bindings.find? (·.name == x.request.binding) = some b ∧
-  b.encryption.supported = true ∧ (b.encryption != .plaintext) = true ∧
+  (b.encryption.supported w.fam.svc.taira) = true ∧ (b.encryption != .plaintext) = true ∧
   x.prefixOk b.keyPrefix = true ∧ w.fam.svc.decryptions x.service x.request.id = none ∧
   (d.event .decryption n w.fam.env.height).valid = true ∧
   w' = { w with fam := after w.fam x d n }

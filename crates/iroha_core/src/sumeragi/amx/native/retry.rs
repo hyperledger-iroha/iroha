@@ -346,6 +346,11 @@ impl<'attempt> NativeAmxLegExecution<'attempt> {
             if !slot.leg.belongs_to(budget) {
                 return Err(LegExecutionError::Invariant);
             }
+            #[cfg(test)]
+            super::retry_probe::dispatch(
+                (slot.occurrence.frame, slot.occurrence.frame_len),
+                slot.leg.canonical(),
+            );
             return execute(slot.leg.canonical()).map_err(LegExecutionError::Execution);
         }
         #[cfg(all(test, sumeragi_core_mutation = "HC150"))]
@@ -477,6 +482,11 @@ impl<'attempt> NativeAmxLegExecution<'attempt> {
         }
         // Current authorization, balances, proof verification, Candidate and fees
         // run on every retry. Only completed canonical materialization is reused.
+        #[cfg(test)]
+        super::retry_probe::dispatch(
+            (slot.occurrence.frame, slot.occurrence.frame_len),
+            slot.leg.canonical(),
+        );
         let result = execute(slot.leg.canonical()).map_err(LegExecutionError::Execution)?;
         self.bank.promote().map_err(widen)?;
         Ok(result)

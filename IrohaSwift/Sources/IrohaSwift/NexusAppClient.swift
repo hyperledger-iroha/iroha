@@ -3,12 +3,25 @@ import Foundation
 public let NexusSignatureAlgorithmEd25519 = "ed25519"
 
 public struct NexusAppError: Error, LocalizedError, Equatable {
+    /// What the facade knows about this transfer when it returns an error.
+    public enum SubmissionState: Equatable, Sendable {
+        /// The facade did not call the submitter.
+        case notSubmitted
+        /// The submitter was called but a matching acknowledgement was not established.
+        case unknown(transactionHashHex: String)
+        /// The submitter acknowledged the transaction before the status wait failed.
+        case submitted(transactionHashHex: String)
+    }
+
     public let code: String
     public let message: String
+    /// Reconcile the local hash through pipeline status before retrying a dispatched transfer.
+    public let submissionState: SubmissionState
 
-    public init(code: String, message: String) {
+    public init(code: String, message: String, submissionState: SubmissionState = .notSubmitted) {
         self.code = code
         self.message = message
+        self.submissionState = submissionState
     }
 
     public var errorDescription: String? { message }
@@ -125,8 +138,11 @@ public struct NexusTransferInput: Sendable {
     public let feePayment: FeePaymentIntent
     public let authority: String?
     public let signingPublicKey: Data?
+    /// The draft records the current Unix time in milliseconds when omitted.
     public let creationTimeMs: UInt64?
+    /// A missing lifetime selects the transaction builder default of 100 seconds.
     public let ttlMs: UInt64?
+    /// Optional nonce. A supplied value must be positive.
     public let nonce: UInt32?
     public let metadata: [String: String]
 
@@ -163,6 +179,19 @@ public struct NexusTransferInput: Sendable {
                            ttlMs: ttlMs,
                            nonce: nonce,
                            metadata: metadata)
+    }
+
+    /// Resolve the clock once per draft and match the Rust builder's lifetime.
+    fileprivate func resolvedTiming() throws -> (creationTimeMs: UInt64, ttlMs: UInt64, nonce: UInt32?) {
+        let lifetime = ttlMs ?? 100_000
+        guard lifetime > 0 else {
+            throw NexusAppError(code: "invalid_ttl", message: "Transfer ttlMs must be positive.")
+        }
+        guard nonce != 0 else {
+            throw NexusAppError(code: "invalid_nonce", message: "Transfer nonce must be positive when supplied.")
+        }
+        let timestamp = creationTimeMs ?? UInt64((Date().timeIntervalSince1970 * 1_000).rounded())
+        return (timestamp, lifetime, nonce)
     }
 }
 
@@ -208,12 +237,23 @@ public struct NexusWalletSignature: Sendable {
 
 public struct NexusFinalizeOptions: Sendable {
     public let waitForFinalStatus: Bool
+    /// Checked before requesting a signature or submitting when a final status is requested.
+    /// The wait starts after submission. Zero leaves it without a time limit.
     public let pipelineStatusPollOptions: PipelineStatusPollOptions
 
     public init(waitForFinalStatus: Bool = true,
                 pipelineStatusPollOptions: PipelineStatusPollOptions = .default) {
         self.waitForFinalStatus = waitForFinalStatus
         self.pipelineStatusPollOptions = pipelineStatusPollOptions
+    }
+
+    fileprivate func validateForSubmission() throws {
+        guard waitForFinalStatus else { return }
+        do {
+            try pipelineStatusPollOptions.validate()
+        } catch ToriiClientError.invalidPayload(let reason) {
+            throw NexusAppError(code: "status_wait_failed", message: reason)
+        }
     }
 }
 
@@ -250,16 +290,75 @@ public protocol NexusTransactionCodec: Sendable {
                                    signature: NexusWalletSignature) throws -> SignedTransactionEnvelope
 }
 
-public protocol NexusToriiSubmitting: AnyObject {
+public protocol NexusToriiSubmitting: AnyObject, Sendable {
+    /// Return nil for a successful minimal acknowledgement. An ordinary receipt
+    /// must bind both the entrypoint and signed transaction to the local hash.
+    /// Cancellation after dispatch leaves the outcome unknown until reconciled.
     func submitNexusTransaction(_ envelope: SignedTransactionEnvelope) async throws -> ToriiSubmitTransactionResponse?
+    /// Cooperate with task cancellation so the caller can stop an in-flight read at the deadline.
     func waitForNexusTransactionStatus(hashHex: String,
                                        options: PipelineStatusPollOptions) async throws -> String
 }
 
+private extension NexusToriiSubmitting {
+    func waitForResponse<Value: Sendable>(
+        deadline: DispatchTime = .distantFuture,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value? {
+        try Task.checkCancellation()
+        // Joining a task group would block the caller if a custom transport ignored cancellation.
+        // The first result closes the stream, so a late response cannot publish a receipt.
+        let (results, continuation) = AsyncThrowingStream<Value, Error>.makeStream()
+        // Do not start a POST before the caller's cancellation handler is installed.
+        let (start, permit) = AsyncStream<Void>.makeStream()
+        let waiter = Task {
+            do {
+                var pending = start.makeAsyncIterator()
+                guard await pending.next() != nil else { return }
+                try Task.checkCancellation()
+                let response = try await operation()
+                try Task.checkCancellation()
+                continuation.yield(response)
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        let timer = deadline == .distantFuture ? nil : Task {
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now < deadline.uptimeNanoseconds {
+                do {
+                    try await Task.sleep(nanoseconds: deadline.uptimeNanoseconds - now)
+                } catch {
+                    return
+                }
+            }
+            continuation.finish()
+        }
+        defer {
+            waiter.cancel()
+            timer?.cancel()
+            permit.finish()
+        }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            permit.yield()
+            var iterator = results.makeAsyncIterator()
+            return try await iterator.next()
+        } onCancel: {
+            // The worker is unstructured. Cancel it synchronously, even if
+            // this caller has not resumed from the response stream yet.
+            waiter.cancel()
+            timer?.cancel()
+        }
+    }
+}
+
 extension ToriiClient: NexusToriiSubmitting {
     public func submitNexusTransaction(_ envelope: SignedTransactionEnvelope) async throws -> ToriiSubmitTransactionResponse? {
-        try await submitTransaction(data: envelope.norito,
-                                    idempotencyKey: envelope.hashHex)
+        try envelope.validateSubmissionHash()
+        return try await submitTransaction(data: envelope.norito,
+                                            idempotencyKey: envelope.hashHex)
     }
 
     public func waitForNexusTransactionStatus(hashHex: String,
@@ -470,6 +569,7 @@ public final class NexusAppClient {
         )
         let quantity = try KotodamaNumericV1Codec
             .decodeQuantityJSON(input.quantity).canonicalString
+        let timing = try input.resolvedTiming()
         let normalized = NexusTransferInput(
             sourceAssetID: input.sourceAssetID,
             quantity: quantity,
@@ -477,9 +577,9 @@ public final class NexusAppClient {
             feePayment: input.feePayment,
             authority: authority,
             signingPublicKey: controller.publicKey,
-            creationTimeMs: input.creationTimeMs,
-            ttlMs: input.ttlMs,
-            nonce: input.nonce,
+            creationTimeMs: timing.creationTimeMs,
+            ttlMs: timing.ttlMs,
+            nonce: timing.nonce,
             metadata: input.metadata
         )
         let payloadBytes = try transactionCodec.buildTransferPayload(input: normalized,
@@ -539,6 +639,7 @@ public final class NexusAppClient {
     public func finalizeAndSubmit(signable: NexusSignableTransaction,
                                   signature: NexusWalletSignature,
                                   options: NexusFinalizeOptions = NexusFinalizeOptions()) async throws -> NexusTransferReceipt {
+        try options.validateForSubmission()
         let controller = try requireAccountSigningKey(
             signable.authority,
             context: "Signable authority",
@@ -555,40 +656,67 @@ public final class NexusAppClient {
             throw NexusAppError(code: "torii_client_unavailable",
                                 message: "Torii submitter is required to submit a signed Nexus transfer.")
         }
+        try Task.checkCancellation()
+        let hash = envelope.hashHex
         let submission: ToriiSubmitTransactionResponse?
         do {
-            submission = try await toriiSubmitter.submitNexusTransaction(envelope)
+            // A nil receipt is a valid acknowledgement. A stream that ended
+            // without yielding even that acknowledgement means cancellation.
+            guard let acknowledgement = try await toriiSubmitter.waitForResponse(operation: {
+                try await toriiSubmitter.submitNexusTransaction(envelope)
+            }) else { throw CancellationError() }
+            submission = acknowledgement
         } catch {
             throw NexusAppError(code: "submit_failed",
-                                message: "Failed to submit signed transfer to Torii: \(error.localizedDescription)")
+                                message: "Torii submission outcome is unknown: \(error.localizedDescription)",
+                                submissionState: .unknown(transactionHashHex: hash))
         }
-        if let submittedHash = submission?.hash, submittedHash != envelope.hashHex {
+        if let submission, submission.hash != hash || submission.payload.signedTransactionHash != hash {
             throw NexusAppError(code: "transaction_hash_mismatch",
-                                message: "Torii returned transaction hash \(submittedHash) but local hash is \(envelope.hashHex).")
+                                message: "Torii receipt hashes must both match the submitted transaction \(hash).",
+                                submissionState: .unknown(transactionHashHex: hash))
         }
         let status: String?
         if options.waitForFinalStatus {
-            let observedStatus: String
+            let submitted = NexusAppError.SubmissionState.submitted(transactionHashHex: hash)
+            let cancelled = NexusAppError(code: "status_wait_aborted",
+                                          message: "Status wait cancelled after submitting transaction \(hash).",
+                                          submissionState: submitted)
+            if Task.isCancelled { throw cancelled }
+            // A custom submitter can return a status even after cancellation or timeout.
+            let timeout = options.pipelineStatusPollOptions.timeout
+            let deadline = timeout > 0 ? DispatchTime.now() + timeout : .distantFuture
+            let observedStatus: String?
             do {
-                observedStatus = try await toriiSubmitter.waitForNexusTransactionStatus(
-                    hashHex: envelope.hashHex,
-                    options: options.pipelineStatusPollOptions
-                )
+                observedStatus = try await toriiSubmitter.waitForResponse(deadline: deadline) {
+                    try await toriiSubmitter.waitForNexusTransactionStatus(
+                        hashHex: hash, options: options.pipelineStatusPollOptions
+                    )
+                }
             } catch {
+                if Task.isCancelled || error is CancellationError { throw cancelled }
                 throw NexusAppError(code: "status_wait_failed",
-                                    message: "Failed while waiting for Torii pipeline status: \(error.localizedDescription)")
+                                    message: "Failed while waiting for Torii pipeline status: \(error.localizedDescription)",
+                                    submissionState: submitted)
+            }
+            if Task.isCancelled { throw cancelled }
+            guard let observedStatus, DispatchTime.now() < deadline else {
+                throw NexusAppError(code: "status_wait_failed",
+                                    message: "Timed out waiting for Torii pipeline status for transaction \(hash).",
+                                    submissionState: submitted)
             }
             guard observedStatus == PipelineTransactionState.applied.kind else {
                 throw NexusAppError(
                     code: "status_wait_non_applied",
-                    message: "Torii status waiter returned \(observedStatus); canonical Applied status is required."
+                    message: "Torii status waiter returned \(observedStatus). Canonical Applied status is required.",
+                    submissionState: submitted
                 )
             }
             status = observedStatus
         } else {
             status = nil
         }
-        return NexusTransferReceipt(transactionHashHex: envelope.hashHex,
+        return NexusTransferReceipt(transactionHashHex: hash,
                                     signedTransaction: envelope,
                                     submission: submission,
                                     finalStatus: status)
@@ -597,6 +725,7 @@ public final class NexusAppClient {
     public func transferWithWallet(session: NexusConnectSession,
                                    input: NexusTransferInput,
                                    options: NexusFinalizeOptions = NexusFinalizeOptions()) async throws -> NexusTransferReceipt {
+        try options.validateForSubmission()
         for (context, account) in [
             ("Connect session approved account", session.approvedAccount),
             ("Transfer authority", input.authority),
@@ -627,6 +756,7 @@ public final class NexusAppClient {
         )
         let draft = try buildTransferDraft(input: input.with(authority: authority,
                                                             signingPublicKey: controller.publicKey))
+        try Task.checkCancellation()
         let walletSignature = try await requestSignature(session: session, signable: draft.signable)
         return try await finalizeAndSubmit(signable: draft.signable,
                                            signature: walletSignature,
@@ -765,6 +895,7 @@ private enum SwiftNexusTransferPayloadEncoder {
                        accountChainDiscriminant: UInt16,
                        authority: String) throws -> Data {
         let quantity = try KotodamaNumericV1Codec.decodeQuantityJSON(input.quantity).canonicalString
+        let timing = try input.resolvedTiming()
         let instruction = TransferInstructionInput(
             sourceAssetID: input.sourceAssetID,
             quantity: quantity,
@@ -775,9 +906,9 @@ private enum SwiftNexusTransferPayloadEncoder {
             networkId: networkId,
             accountChainDiscriminant: accountChainDiscriminant,
             authority: authority,
-            creationTimeMs: input.creationTimeMs ?? currentTimeMillis(),
-            ttlMs: input.ttlMs,
-            nonce: input.nonce,
+            creationTimeMs: timing.creationTimeMs,
+            ttlMs: timing.ttlMs,
+            nonce: timing.nonce,
             feePayment: input.feePayment,
             metadata: input.metadata.mapValues { .string($0) }
         )
@@ -788,7 +919,7 @@ private enum SwiftNexusTransferPayloadEncoder {
                                       accountChainDiscriminant: UInt16,
                                       authority: String,
                                       creationTimeMs: UInt64,
-                                      ttlMs: UInt64?,
+                                      ttlMs: UInt64,
                                       nonce: UInt32?,
                                       feePayment: FeePaymentIntent,
                                       metadata: [String: ToriiJSONValue]) throws -> Data {
@@ -960,11 +1091,6 @@ private enum SwiftNexusTransferPayloadEncoder {
         entry.writeField(jsonField.data)
         return entry.data
     }
-
-    private static func currentTimeMillis() -> UInt64 {
-        UInt64((Date().timeIntervalSince1970 * 1_000).rounded())
-    }
-
 }
 
 /// A signing key supplied for a single-key account and bound to it by its commitment.

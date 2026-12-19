@@ -207,6 +207,7 @@ public struct ToriiDaIngestArtifacts: Sendable, Equatable {
 }
 
 public struct ToriiDaIngestSubmitResult: Sendable, Equatable {
+    /// A finalized Taikai pin is published locally. Other DA submissions return accepted.
     public let status: String
     public let duplicate: Bool
     public let receipt: ToriiDaIngestReceipt?
@@ -459,6 +460,27 @@ struct ToriiDaIngestSubmitPayload: Decodable {
 enum ToriiDaUpload {
     static let partBytes = 1024 * 1024
 
+    /// Bind multipart admission to the same opening transaction as the signed metadata.
+    static func streamTransaction(for submission: ToriiDaBlobSubmission) throws -> String? {
+        guard submission.blobClass == .taikaiSegment else { return nil }
+        let entries = submission.metadata.filter { $0.key == "taikai.stream_transaction" }
+        guard entries.count == 1, let entry = entries.first,
+              entry.visibility == .public, entry.encryption == .none, entry.value.count == 64,
+              let raw = String(data: entry.value, encoding: .utf8),
+              let literal = ToriiCanonicalHashLiteral.literal(fromNormalizedHex: raw),
+              let bytes = Data(hexString: raw) else {
+            throw ToriiClientError.invalidPayload("expected one public canonical Taikai stream transaction")
+        }
+        var epoch: UInt64 = 0xfa00_0000_0000_0000
+        for (index, byte) in bytes.prefix(7).enumerated() {
+            epoch |= UInt64(byte) << (8 * index)
+        }
+        guard submission.epoch == epoch else {
+            throw ToriiClientError.invalidPayload("Taikai stream transaction differs from upload epoch")
+        }
+        return literal
+    }
+
     /// Submit a signed metadata body with an empty payload over individually authenticated parts.
     static func transfer<Result>(_ submission: ToriiDaBlobSubmission, metadata: Data,
                                  post: (String, Data, Int) async throws -> (Data, Result)) async throws -> (Data, Result) {
@@ -469,8 +491,10 @@ enum ToriiDaUpload {
               request["payload"] as? String == "" else {
             throw ToriiClientError.invalidPayload("invalid signed multipart DA metadata or payload")
         }
+        let transaction: Any = try streamTransaction(for: submission).map { $0 as Any } ?? NSNull()
         let upload: [String: Any] = ["network_id": submission.networkId.literal, "lane_id": submission.laneId,
-                                      "epoch": submission.epoch, "wire_bytes": bytes.count, "wire_hash": [Array(hash)]]
+                                     "epoch": submission.epoch, "stream_transaction": transaction,
+                                     "wire_bytes": bytes.count, "wire_hash": [Array(hash)]]
         let count = (bytes.count + partBytes - 1) / partBytes
         func exchange(_ kind: String, _ value: Any, _ status: Int) async throws -> (Data, Result) {
             let action: [String: Any] = ["kind": kind, "value": value]

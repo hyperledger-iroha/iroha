@@ -511,3 +511,7 @@ pub fn prepare_atomic_private_settlement_leg_v1(
         },
     )?)
 }
+
+#[cfg(test)]
+#[path = "preparation/received_proof.rs"]
+mod received_proof;

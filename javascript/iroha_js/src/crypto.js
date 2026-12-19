@@ -743,7 +743,7 @@ function verifySm2WithRuntime(
 
 const KAIGI_AUTHORIZATION_ACTIONS_V1 = new Set(["hostCreate", "join", "leave", "hostEnd"]);
 const KAIGI_AUTHORIZATION_OPTION_KEYS_V1 = new Set([
-  "networkId", "callId", "hostId", "subjectId", "participationSequence", "action", "preRosterRoot", "blinding",
+  "networkId", "callId", "hostId", "subjectId", "participationSequence", "action", "preRosterRoot", "activeCommitment", "blinding",
 ]);
 const KAIGI_PASTA_FP_MODULUS_V1 = BigInt("0x40000000000000000000000000000000224698fc094cf91b992d30ed00000001");
 const clearKaigiBlindingV1 = Uint8Array.prototype.fill;
@@ -805,11 +805,20 @@ function buildKaigiAuthorizationProofV1WithRuntime(nativeRuntime, options) {
       throw new TypeError("participationSequence must be an unsigned 64-bit bigint");
     }
     if (!KAIGI_AUTHORIZATION_ACTIONS_V1.has(action)) throw new TypeError("unknown Kaigi authorization action");
-    const root = kaigiBytesV1(options.preRosterRoot, "preRosterRoot");
+    const hostAction = action === "hostCreate" || action === "hostEnd";
+    if (!hostAction && "preRosterRoot" in options) {
+      throw new TypeError("Kaigi membership proofs derive their own root from the participant's standing");
+    }
+    if (action !== "leave" && "activeCommitment" in options) {
+      throw new TypeError("only a Kaigi leave takes activeCommitment");
+    }
+    const state = hostAction ? kaigiBytesV1(options.preRosterRoot, "preRosterRoot")
+      : action === "leave" ? kaigiScalarV1(options.activeCommitment, "activeCommitment")
+      : Buffer.alloc(0);
     const native = resolveNativeRuntimeBinding(nativeRuntime);
     if (typeof native.buildKaigiAuthorizationProofV1 !== "function") throw new Error("Native binding does not expose buildKaigiAuthorizationProofV1");
     const raw = native.buildKaigiAuthorizationProofV1(network, domainId, callName, hostId,
-      subjectId, sequence, action, root, blinding);
+      subjectId, sequence, action, state, blinding);
     const proofBytes = raw.proof;
     const result = {
       commitment: kaigiScalarV1(raw.commitment, "commitment"),
@@ -818,7 +827,11 @@ function buildKaigiAuthorizationProofV1WithRuntime(nativeRuntime, options) {
       preRosterRoot: kaigiBytesV1(raw.preRosterRoot, "preRosterRoot"),
       proof: kaigiBytesV1(proofBytes, "proof", proofBytes?.byteLength),
     };
-    if (result.proof.length === 0 || !result.preRosterRoot.equals(root)) throw new Error("Native Kaigi proof returned an empty proof or different pre-state root");
+    if (result.proof.length === 0 || (result.preRosterRoot[31] & 1) !== 1 ||
+        (hostAction && !result.preRosterRoot.equals(state)) ||
+        (action === "leave" && !result.commitment.equals(state))) {
+      throw new Error("Native Kaigi proof returned an empty proof or inconsistent pre-state");
+    }
     return Object.freeze(result);
   } finally {
     Reflect.apply(clearKaigiBlindingV1, blinding, [0]);

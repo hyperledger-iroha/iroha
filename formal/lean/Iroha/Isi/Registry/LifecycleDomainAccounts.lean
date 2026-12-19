@@ -82,7 +82,7 @@ def kaigi (t : Tables) (s : LifecycleDomainLabels.State) (d : Domain)
   let static := worldLabels t s
   [((t.nftRefs d).getD 0 == 0,.policy), (row.isSome,.notFound),
     (!row.any (fun r => r.metadataKeys.any (fun k => k.startsWith "kaigi__" ||
-      k.startsWith "kaigi_relay__" || k.startsWith "kaigi_relay_feedback__")),.policy)] ++
+      k.startsWith "kaigi_relay__" || k.startsWith "kaigi_relay_lease__" || k.startsWith "kaigi_relay_feedback__")),.policy)] ++
   readCheck (do
     let aliases ← LifecycleDomainKaigi.matched static d (LifecycleDomainLabels.subjects static d)
     LifecycleDomainKaigi.preflight ⟨l,z,relayBindings t s⟩ t.calls aliases)

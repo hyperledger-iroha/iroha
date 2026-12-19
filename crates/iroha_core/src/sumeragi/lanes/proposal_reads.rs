@@ -17,6 +17,8 @@ pub(super) struct Control {
 #[derive(Default)]
 pub struct ProposalReadScope {
     control: Option<ChargedShared<Control>>,
+    /// Only fresh local selection uses this view. Incoming ranges are already fixed.
+    pub(super) build_view: u64,
 }
 
 impl ProposalReadScope {
@@ -24,6 +26,13 @@ impl ProposalReadScope {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(in crate::sumeragi) fn for_build(view: u64) -> Self {
+        Self {
+            control: None,
+            build_view: view,
+        }
     }
 
     pub(super) fn admit(&mut self, budget: &AllocationBudget) -> Result<(), Attempt<io::Error>> {

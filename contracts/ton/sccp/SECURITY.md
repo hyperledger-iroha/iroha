@@ -39,6 +39,11 @@ already retained height cannot inherit its authority. Conflicting authenticated
 certificates latch equivocation. Inline use that would require a latch reverts;
 `sccp_checkpoint` records it and emits `sccp_latched`. Rotations advance native generation state
 under the current certificate and validate successor keys when the root changes.
+Every installation emits the exact handoff height and `keccak256(X)` in
+`sccp_checkpointed` immediately before `sccp_committee_rotated`. When an inline
+call already stored that handoff, this repeats its authenticated binding without
+inserting a second slot, publishing an unchecked certificate or repeating the
+inline effect. Readers verify both messages in the same successful minter transaction.
 The committee deadline uses the specified destination progress bound.
 
 ## Controls and proof binding
@@ -134,8 +139,9 @@ capacity; native tests enforce both upper bounds and at most 5% headroom.
 Capacity is checked before effects, with no eviction or unbounded retry map.
 A mid-flight price change can require a newly funded retry, preserving the
 operation and receipt across failed deliveries.
-Current measured gas belongs in `gas-baseline.json` and must be regenerated with
-the pinned Acton toolchain after contract changes.
+After contract changes, the pinned Acton suite writes measurements to
+`gas-current.json` and compares them with the reviewed `gas-baseline.json`.
+Keep the original regression threshold unless the baseline is reviewed again.
 
 The emulator suite covers native BLS verification and rotation, checkpoint
 retention/latching, controls, deadline/cap boundaries (including duplicates in

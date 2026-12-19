@@ -74,7 +74,7 @@ pub(super) struct AuthenticatedPin {
     pub keys: Vec<[u8; 48]>,
 }
 
-fn bounded_read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+pub(super) fn bounded_read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(maximum as u64 + 1)
@@ -178,13 +178,26 @@ pub(super) struct AuthenticatedOrigin {
     verifier: SumeragiFinalityVerifier,
 }
 
+/// Installation and frozen-void evidence authenticated by the current unfrozen client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct VerifiedProgress {
+    pub rotation: Option<SccpCommitteePinV1>,
+    pub frozen_void: bool,
+}
+
+fn original_anchor(height: u64, block: &VerifiedSumeragiBlock) -> Result<SccpAnchorV1> {
+    ensure!(
+        block.height() == height,
+        "original native decision differs from the requested height"
+    );
+    Ok(SccpAnchorV1 {
+        core_hash: block.core_hash().0,
+        result: block.result().0,
+    })
+}
+
 impl AuthenticatedOrigin {
-    /// Reopen only an original retained Global decision at or before the selected cut.
-    /// A later transaction requires a new independently selected cut when resuming.
-    pub fn verify_retained_block(
-        &self,
-        proof: &SumeragiFinalityProof,
-    ) -> Result<VerifiedSumeragiBlock> {
+    fn retained_decision(&self, proof: &SumeragiFinalityProof) -> Result<VerifiedSumeragiBlock> {
         ensure!(
             proof.height() <= self.height(),
             "transaction is newer than the selected original cut; resume with a cut at or after its height"
@@ -192,11 +205,47 @@ impl AuthenticatedOrigin {
         let block = self.verifier.verify_retained_decision(proof)?;
         let network = self.verifier.initial_epoch().network_id;
         ensure!(
-            *network.as_bytes() == self.network && self.verifier.instance().0 == self.instance,
+            self.verifier.root_scope() == SumeragiRootScope::Global
+                && *network.as_bytes() == self.network
+                && self.verifier.instance().0 == self.instance,
             "retained verifier differs from the original native identity"
         );
-        block.verify_global_scope(network, self.verifier.chain_id())?;
         Ok(block)
+    }
+
+    /// Reopen only an original retained Global successor at or before the selected cut.
+    /// A later transaction requires a new independently selected cut when resuming.
+    pub fn verify_retained_block(
+        &self,
+        proof: &SumeragiFinalityProof,
+    ) -> Result<VerifiedSumeragiBlock> {
+        let block = self.retained_decision(proof)?;
+        block.verify_global_scope(
+            self.verifier.initial_epoch().network_id,
+            self.verifier.chain_id(),
+        )?;
+        Ok(block)
+    }
+
+    /// Reopen the exact decision for a certificate at or below the selected tip.
+    /// G1 starts at genesis. Its retained decision is bound to the independently
+    /// selected signed genesis and has no successor consensus header.
+    pub fn evidence_anchor(
+        &self,
+        height: u64,
+        fetch: impl FnOnce(NonZeroU64) -> Result<SumeragiFinalityProof>,
+    ) -> Result<Option<SccpAnchorV1>> {
+        let height = NonZeroU64::new(height).ok_or_else(|| eyre!("zero certificate height"))?;
+        if height.get() > self.height() {
+            return Ok(None);
+        }
+        let proof = fetch(height)?;
+        let block = if height.get() == 1 {
+            self.retained_decision(&proof)?
+        } else {
+            self.verify_retained_block(&proof)?
+        };
+        original_anchor(height.get(), &block).map(Some)
     }
 
     /// Public original cut identity retained with a journal's authenticated receipt.
@@ -290,6 +339,55 @@ impl AuthenticatedOrigin {
             "authenticated committee keys have a different root"
         );
         Ok(record)
+    }
+
+    /// Bind the root signed in X as well as the signer keys. A signature by
+    /// retained keys over a different committee root is not an SCCP claim.
+    pub fn evidence_generation(
+        &self,
+        requested: u64,
+        root: [u8; 32],
+        view: SccpGenerationV1,
+    ) -> Result<SccpCommitteeGenerationV1> {
+        let generation = self.verify_generation(requested, view)?;
+        ensure!(
+            generation.committee_root == root,
+            "NotEvidence: the claimed root differs from the original committee"
+        );
+        Ok(generation)
+    }
+
+    /// Only a completed chunk needs an external path. Cross-check it against both
+    /// the retained root and the native decision authenticated during the original walk.
+    pub fn completed_witness(
+        &self,
+        height: u64,
+        anchor: SccpAnchorV1,
+        fetch: impl FnOnce(NonZeroU64) -> Result<iroha_sccp::api::SccpAnchorWitnessBundleV1>,
+    ) -> Result<Option<SccpAnchorWitnessV1>> {
+        use iroha_sccp::v1::evidence::anchor_chunk_position;
+        let (chunk, _) = anchor_chunk_position(height)
+            .filter(|_| height <= self.height())
+            .ok_or_else(|| eyre!("anchor height is outside the selected cut"))?;
+        let (open, _) =
+            anchor_chunk_position(self.height()).ok_or_else(|| eyre!("zero native tip"))?;
+        if chunk == open {
+            return Ok(None);
+        }
+        let response = fetch(NonZeroU64::new(height).ok_or_else(|| eyre!("zero anchor height"))?)?;
+        ensure!(
+            response.height == height && response.chunk == chunk,
+            "anchor response names another height"
+        );
+        let witness = response
+            .witness
+            .ok_or_else(|| eyre!("completed anchor witness unavailable"))?;
+        self.verify_anchor_witness(height, &witness)?;
+        ensure!(
+            witness.core_hash == anchor.core_hash && witness.result == anchor.result,
+            "anchor witness differs from original contiguous native verification"
+        );
+        Ok(Some(witness))
     }
 
     /// Bind a completed anchor path to the exact original retained chunk root.
@@ -481,11 +579,9 @@ pub(super) fn authenticate_origin_with_anchor<C: RunContext>(
             verifier.root_scope(),
         )?;
         let authenticated = verifier.verify(&proof)?;
+        let exact = original_anchor(height, &authenticated)?;
         if anchor_height == Some(height) {
-            anchor = Some(SccpAnchorV1 {
-                core_hash: authenticated.core_hash().0,
-                result: authenticated.result().0,
-            });
+            anchor = Some(exact);
         }
         tip = Some(authenticated);
     }
@@ -682,6 +778,16 @@ mod tests {
         assert_eq!(original.height(), tip.height());
         assert!(original.verify_generation(1, row.clone()).unwrap().members[0].is_none());
         assert!(original.verify_generation(2, row.clone()).is_err());
+        original
+            .evidence_generation(1, row.committee_root, row.clone())
+            .unwrap();
+        let mut foreign = row.committee_root;
+        foreign[0] ^= 1;
+        assert!(
+            original
+                .evidence_generation(1, foreign, row.clone())
+                .is_err()
+        );
         let mut changed = row.clone();
         changed.end = Some(iroha::data_model::sccp::generation::SccpGenerationEndV1 {
             end_height: 2,
@@ -730,6 +836,23 @@ mod tests {
             verifier: native.verifier(),
         };
         original.verify_anchor_witness(1, &witness).unwrap();
+        let anchor = SccpAnchorV1 {
+            core_hash: witness.core_hash,
+            result: witness.result,
+        };
+        assert!(
+            original
+                .completed_witness(1, anchor, |_| panic!("open chunk"))
+                .unwrap()
+                .is_none()
+        );
+        for height in [0, original.height() + 1] {
+            assert!(
+                original
+                    .completed_witness(height, anchor, |_| panic!("outside cut"))
+                    .is_err()
+            );
+        }
         assert!(original.verify_anchor_witness(0, &witness).is_err());
         assert!(original.verify_anchor_witness(2, &witness).is_err());
         assert!(original.verify_anchor_witness(4097, &witness).is_err());
@@ -1492,6 +1615,63 @@ mod cut_tests {
             })
             .collect();
         (cut, proofs)
+    }
+
+    #[test]
+    fn evidence_reopens_only_the_exact_original_decision_including_genesis() {
+        let snapshot = WorldStateSnapshotV1 {
+            schema_hash: Hash::new(b"evidence anchor fixture"),
+            entries: Vec::new(),
+        };
+        let mut native = NativeFinalityFixture::start("sccp-evidence-cut");
+        let mut proofs = vec![native.genesis_proof().clone()];
+        for _ in 0..2 {
+            let block = native.block_with_submitted_work(native.next_header());
+            proofs.push(native.certify_with_world_root(block, snapshot.root().unwrap()));
+        }
+        let mut cut = test_cut(&native, &snapshot, &proofs[2]);
+        // Only an evidence anchor can use the retained genesis decision.
+        assert!(cut.verify_retained_block(&proofs[0]).is_err());
+        for proof in &proofs {
+            let height = proof.height();
+            let block = native.verifier().verify_retained_decision(proof).unwrap();
+            let anchor = cut
+                .evidence_anchor(height, |requested| {
+                    assert_eq!(requested.get(), height);
+                    Ok(proof.clone())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(anchor.core_hash, block.core_hash().0);
+            assert_eq!(anchor.result, block.result().0);
+        }
+        for (requested, index) in [(1, 1), (2, 0), (2, 2), (3, 1)] {
+            assert!(
+                cut.evidence_anchor(requested, |_| Ok(proofs[index].clone()))
+                    .is_err()
+            );
+        }
+        assert!(cut.evidence_anchor(0, |_| unreachable!()).is_err());
+        assert!(
+            cut.evidence_anchor(2, |_| Err(eyre!("decision unavailable")))
+                .is_err()
+        );
+        assert_eq!(cut.evidence_anchor(4, |_| unreachable!()).unwrap(), None);
+        // The fixture chain label selects the successor consensus instance.
+        // Change the signed genesis itself to exercise a different H1.
+        let other = NativeFinalityFixture::start_at("sccp-evidence-cut", 2);
+        assert_ne!(other.network_id(), native.network_id());
+        assert!(
+            cut.evidence_anchor(1, |_| Ok(other.genesis_proof().clone()))
+                .is_err()
+        );
+        let mut foreign = NativeFinalityFixture::start("different-sccp-evidence-cut");
+        let block = foreign.block_with_submitted_work(foreign.next_header());
+        let foreign_proof = foreign.certify_with_world_root(block, snapshot.root().unwrap());
+        assert!(cut.evidence_anchor(2, |_| Ok(foreign_proof)).is_err());
+        cut.instance[0] ^= 1;
+        assert!(cut.evidence_anchor(1, |_| Ok(proofs[0].clone())).is_err());
+        assert!(cut.evidence_anchor(2, |_| Ok(proofs[1].clone())).is_err());
     }
 
     #[test]

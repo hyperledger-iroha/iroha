@@ -1,12 +1,9 @@
-//! Privacy-preserving telemetry summaries for the `SoraNet` anonymity layer.
+//! Relay observations, collector shares and aggregated telemetry for `SoraNet`.
 //!
-//! These types model the aggregated metrics emitted by the SNNet-8 secure telemetry pipeline.
-//! Buckets are materialised at minute granularity (or any configured interval) once the secure
-//! aggregation collector validates that enough circuit events contributed to the window. Individual
-//! handshake events, GAR abuse reports, and RTT measurements remain unlinkable; only the aggregated
-//! statistics described here are persisted or forwarded to dashboards. This mirrors the behaviour
-//! implemented by the reference relay privacy aggregator while providing schema-stable Norito
-//! payloads for long-term storage and operator dashboards.
+//! An unsuppressed window counts successful handshakes toward its release
+//! threshold. This count does not identify distinct clients. The event schema
+//! also supports independent producers that can supply precise measurements.
+//! Access controls and the relay's own release filters remain necessary.
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use iroha_crypto::PublicKey;
@@ -323,7 +320,7 @@ pub struct SoranetPrivacyBucketMetricsV1 {
     pub bucket_start_unix: u64,
     /// Width of the bucket window in seconds.
     pub bucket_duration_secs: u32,
-    /// Total number of contributing handshake events counted towards the window.
+    /// Successful handshakes counted toward release, saturated at `u32::MAX`.
     pub contributor_count: u32,
     /// Successfully established anonymous circuits.
     pub handshake_accept_total: u64,

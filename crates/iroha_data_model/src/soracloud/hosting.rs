@@ -249,7 +249,7 @@ pub struct SoraInrouServicePlacementRecordV1 {
     pub eligible_validator_count: u32,
     /// Assigned replica placements in deterministic slot order.
     pub placements: Vec<SoraInrouReplicaPlacementV1>,
-    /// Timestamp of the last placement reconciliation.
+    /// Consensus timestamp of the reconciliation that last changed this record.
     pub reconciled_at_ms: u64,
     /// Latest placement error, when not all requested slots could be assigned.
     #[norito(required)]
@@ -1680,7 +1680,8 @@ pub struct SoraAgentApartmentAuditEventV1 {
     /// Optional mailbox channel associated with the event.
     #[norito(required)]
     pub channel: Option<String>,
-    /// Optional payload hash associated with the event.
+    /// Payload hash associated with the event. For a wallet request or approval
+    /// this commits the resolved asset and the selected manifest spend limit.
     #[norito(required)]
     pub payload_hash: Option<Hash>,
     /// Optional artifact hash associated with the event.
@@ -3397,11 +3398,15 @@ impl SoraServiceAuditEventV1 {
                 };
                 rollover.validate()?;
                 let usage = usage.expect("rollover action-field validation requires usage");
+                let placement = &usage.assignment.placement;
                 if usage.reporting_epoch != rollover.new_reporting_epoch
                     || usage.assignment.service_version != rollover.active_service_version
-                    || usage.assignment.placement.replica_slot != rollover.replica_slot
-                    || usage.assignment.placement.validator_account_id
-                        != rollover.reporter_account_id
+                    || self.to_version != rollover.active_service_version
+                    || placement.economic_clock != rollover.economic_clock
+                    || placement.lease_started_height != rollover.lease_started_height
+                    || placement.replica_slot != rollover.replica_slot
+                    || placement.placement_incarnation != rollover.placement_incarnation
+                    || placement.validator_account_id != rollover.reporter_account_id
                     || usage.replica_accounted_egress_bytes != 0
                     || usage.finalize_reporter
                 {

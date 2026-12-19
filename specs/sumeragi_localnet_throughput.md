@@ -701,7 +701,7 @@ the Nexus configuration and lane tables only with a staged lifecycle transition.
 Pipeline edits stay local. Rust callers replace an entire field through its
 mutable dereference, for example `*transaction.nexus = updated`.
 
-The World journal opens 298 ordinary map children as two-pointer slots.
+The World journal reserves a two-pointer slot for each ordinary map child.
 An untouched pair of attached writers can reuse its successful cursor
 and generation checks across siblings. Any mutable loan clears that
 result before use. Releasing, suspending or publishing the pair also

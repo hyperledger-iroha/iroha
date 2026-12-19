@@ -3,9 +3,18 @@
 
 use super::*;
 use iroha::client::{PreparedTransactionPayload, PrivateSettlementPhaseQuorumError};
-use iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1;
+use iroha_data_model::{
+    nexus::{
+        PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1, PrivateSettlementNullifierKeyV1,
+        PrivateSettlementOutputKeyV1,
+    },
+    sumeragi_finality::{
+        WorldStateElementKindV1, WorldStateSnapshotEntryV1, world_state_value_hash_v1,
+    },
+};
 
 const WINNERS: u8 = 4;
+const POOLS: usize = 2;
 
 struct FundedPool {
     leg: GovernedLeg,
@@ -215,6 +224,15 @@ fn prepare_payments(
         };
         certify_and_upload_fault_bundle(case.sponsor, &mut bundle, case.committees)?;
         audit_fault_bundle(case.sponsor, &bundle, case.committees)?;
+        // Check the original proof bytes and approval on every voter, including
+        // those preparing the deliberately conflicting payment.
+        verify_committee_proof_views(
+            case.network,
+            case.sponsor,
+            &bundle.manifest,
+            &bundle.prepared,
+            case.committees,
+        )?;
         winners.push(bundle);
     }
     let conflict = winners.pop().ok_or_else(|| eyre!("no competing payment"))?;
@@ -229,13 +247,15 @@ fn prepare_payments(
 /// The competing payment differs in bundle id and shares exactly one spent input.
 fn check_resources(payments: &Payments) -> Result<()> {
     ensure!(
-        payments.winners.len() == usize::from(WINNERS),
+        payments.winners.len() == usize::from(WINNERS) && payments.frontiers.len() == POOLS,
         "incomplete registration batch"
     );
     let mut ids = BTreeSet::new();
     let mut spends = BTreeSet::new();
     let mut outputs = BTreeSet::new();
     let mut recipients = BTreeSet::new();
+    let mut proofs = BTreeSet::new();
+    let mut proof_bytes = 0;
     for (i, bundle) in payments
         .winners
         .iter()
@@ -244,14 +264,23 @@ fn check_resources(payments: &Payments) -> Result<()> {
     {
         ensure!(
             ids.insert(bundle.manifest.bundle_id)
-                && bundle.deltas.len() == payments.frontiers.len(),
+                && bundle.deltas.len() == payments.frontiers.len()
+                && bundle.prepared.len() == POOLS,
             "duplicate or incomplete bundle"
         );
         for (j, delta) in bundle.deltas.iter().enumerate() {
+            let prepared = &bundle.prepared[j].prepared;
             ensure!(
-                delta.account_batch_digest.is_none(),
-                "expected a note-only leg"
+                delta.account_batch_digest.is_none()
+                    && delta.nullifiers.len() == 2
+                    && delta.output_commitments.len() == 3
+                    && delta.encrypted_outputs.len() == 3
+                    && delta == &prepared.delta
+                    && !prepared.proof.is_empty()
+                    && proofs.insert(delta.proof_digest),
+                "incomplete or repeated note proof"
             );
+            proof_bytes += prepared.proof.len();
             let origin = &payments.winners[0].deltas[j];
             let pool = (delta.route, delta.pool_id);
             ensure!(
@@ -278,16 +307,20 @@ fn check_resources(payments: &Payments) -> Result<()> {
             }
         }
     }
+    println!(
+        "pool-head-proofs native={} proof_bytes={proof_bytes} anchor_epoch=1",
+        proofs.len()
+    );
     Ok(())
 }
 
-/// Submit distinct, single-instruction carriers in one normal Torii batch. The common
-/// creation time makes them eligible together. Only certified successful outputs in
-/// one identical block on every process establish the property.
+/// Torii acknowledges admission separately for each transaction. Deliver the
+/// same four signed carriers directly to every possible Global proposer so
+/// their joint eligibility does not depend on the next gossip tick.
 fn register_together(
     case: &LiveCase<'_>,
     barriers: &[PrivateSettlementPrepareBarrierV1],
-) -> Result<u64> {
+) -> Result<BlockHeader> {
     let mut requests = barriers
         .iter()
         .map(|b| {
@@ -299,6 +332,12 @@ fn register_together(
                 )
         })
         .collect::<Result<Vec<_>>>()?;
+    // Finish the endpoint capability probes before starting the common clock.
+    let validators = case.network.validators();
+    for peer in validators {
+        peer.client().refresh_capabilities()?;
+    }
+    let dispatched = Instant::now();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let due = u64::try_from(now.as_millis())?
         .checked_add(SumeragiParameters::default().max_clock_drift_ms() * 3 / 4)
@@ -312,15 +351,35 @@ fn register_together(
         .iter()
         .map(|r| PreparedTransactionPayload::from_transaction(&r.transaction))
         .collect::<Vec<_>>();
-    let hashes = case
-        .sponsor
-        .submit_prepared_transaction_payload_batch(&payloads)?;
+    let hashes = requests
+        .iter()
+        .map(|r| r.transaction.hash())
+        .collect::<Vec<_>>();
     ensure!(
-        hashes
-            .iter()
-            .copied()
-            .eq(requests.iter().map(|r| r.transaction.hash())),
-        "batch response did not acknowledge all original carriers in order"
+        hashes.len() == usize::from(WINNERS)
+            && hashes.iter().collect::<BTreeSet<_>>().len() == hashes.len(),
+        "expected four distinct signed carriers"
+    );
+    let replies = collect_bounded_observations(validators.to_vec(), TEST_STACK_BYTES, |peer| {
+        peer.client()
+            .submit_prepared_transaction_payload_batch(&payloads)
+    });
+    ensure!(
+        replies.len() == VALIDATORS_PER_LANE,
+        "incomplete Global dispatch"
+    );
+    for (i, reply) in replies.into_iter().enumerate() {
+        ensure!(
+            reply.wrap_err_with(|| format!("registration admission on Global validator {i}"))?
+                == hashes,
+            "Global validator {i} did not acknowledge all original carriers in order"
+        );
+    }
+    println!(
+        "pool-head-admission validators={} distinct={} elapsed_ms={}",
+        validators.len(),
+        hashes.len(),
+        dispatched.elapsed().as_millis()
     );
     let mut common: Option<CertifiedSettlement> = None;
     for hash in hashes {
@@ -329,10 +388,15 @@ fn register_together(
         let evidence = wait_for_identical_settlement_finality(case.network, id)?;
         if let Some(first) = &common {
             ensure!(
-                first.block_wire == evidence.block_wire,
-                "registrations split across heights {} and {}",
+                first.block_wire == evidence.block_wire
+                    && first.context_id == evidence.context_id
+                    && first.executed_wire == evidence.executed_wire,
+                "registration mismatch heights={}+{} wire={} context={} execution={}",
                 first.block_header.height(),
-                evidence.block_header.height()
+                evidence.block_header.height(),
+                first.block_wire == evidence.block_wire,
+                first.context_id == evidence.context_id,
+                first.executed_wire == evidence.executed_wire
             );
         } else {
             common = Some(evidence);
@@ -340,14 +404,10 @@ fn register_together(
     }
     Ok(common
         .ok_or_else(|| eyre!("no registration evidence"))?
-        .block_header
-        .height()
-        .get())
+        .block_header)
 }
 
-/// The phase endpoint intentionally redacts its refusal reason. Check the typed SDK
-/// result, require explicit refusals from all four members and reproduce the committee
-/// replay decision on the spent keys of the authenticated winning receipt.
+/// Reproduce the committee replay decision on the authenticated winning receipt.
 fn check_conflict(
     case: &LiveCase<'_>,
     conflict: &FaultPreparedBundleV1,
@@ -371,8 +431,40 @@ fn check_conflict(
         "missing typed replay conflict"
     );
 
+    require_prepare_refusals(case, conflict, receipt.finalized_height)
+}
+
+/// The phase endpoint redacts its refusal reason. Check the signed view at
+/// each voter before counting a refusal, both under live locks and after spend.
+fn require_prepare_refusals(
+    case: &LiveCase<'_>,
+    conflict: &FaultPreparedBundleV1,
+    height: u64,
+) -> Result<()> {
     let endpoints = &case.committees[0].endpoints;
     let digest = conflict.manifest.legs[0].payload_digest;
+    let governed = &conflict.prepared[0].governed;
+    let signer = BorrowedKeyPairIdentityRequestSignerV1::new(&governed.auditor_signing);
+    let request = PrivateSettlementAuditorCapsuleRequestV1 {
+        audit_policy: governed.policy.clone(),
+    };
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let view = case
+            .sponsor
+            .client()
+            .private_settlement_auditor_capsule_from_v1(endpoint, digest, &request, &signer)?;
+        ensure!(
+            responder_is_endpoint(&view, &conflict.authorities[0], index)
+                && view.committee_authority == conflict.authorities[0]
+                && view.manifest == conflict.manifest
+                && view.statement == conflict.materials[0].statement
+                && view.delta == conflict.deltas[0]
+                && view.lifecycle == PrivateSettlementLifecycleDtoV1::Audited
+                && view.authoritative_height == height
+                && height <= conflict.manifest.expiry_height,
+            "conflicting leg missing or ineligible at voter {index}"
+        );
+    }
     let error = case
         .sponsor
         .client()
@@ -382,10 +474,11 @@ fn check_conflict(
             digest,
             &conflict.authorities[0],
         )
-        .expect_err("a spent positive note obtained a second Prepare quorum");
+        .err()
+        .ok_or_else(|| eyre!("a conflicting positive note obtained a second Prepare quorum"))?;
     let quorum = error
         .downcast_ref::<PrivateSettlementPhaseQuorumError>()
-        .ok_or_else(|| eyre!("expected typed Prepare quorum refusal, got {error}"))?;
+        .ok_or_else(|| eyre!("expected typed Prepare quorum refusal"))?;
     ensure!(
         quorum.verified_votes() == 0
             && quorum.substituted_roster_indices().is_empty()
@@ -407,75 +500,234 @@ fn check_conflict(
             reply.describe()
         );
     }
+    ensure!(
+        committed_height(case.sponsor)? == height,
+        "tip moved during refusal checks"
+    );
+    println!(
+        "pool-head-refusal height={height} audited={} verified_votes=0 refusals={}",
+        endpoints.len(),
+        endpoints.len()
+    );
     Ok(())
 }
 
-fn check_append(
-    case: &LiveCase<'_>,
-    chain: &mut QualificationChain,
-    receipt: &PrivateSettlementReceiptV1,
-    frontiers: &mut [ProofManagedFrontierPartsV1],
-    epoch: u64,
-    conflict: &FaultPreparedBundleV1,
-) -> Result<()> {
-    for (i, (leg, frontier)) in receipt.legs.iter().zip(frontiers).enumerate() {
-        let d = &leg.delta;
-        let key = PrivateSettlementPoolKeyV1 {
-            route: d.route,
-            pool_id: d.pool_id,
-        };
-        let next = append_outputs(
-            pool_namespace(key.pool_id)?,
-            frontier,
-            &d.output_commitments,
-        )?;
-        let (cut, block) = read_cut(case, chain, key)?;
-        ensure!(
-            cut.height == receipt.finalized_height,
-            "pool cut at height {} does not match receipt height {}",
-            cut.height,
-            receipt.finalized_height
-        );
-        ensure!(
-            next.root != frontier.root && row_matches(cut_pool(&cut.contexts)?, &next, epoch),
-            "authenticated pool does not extend the previous frontier at epoch {epoch}"
-        );
-        let proof = &cut.contexts.contexts[0].pool;
-        let world = proof.world.authenticate(&block)?;
-        world.verify_table_value(
-            "world.private_settlement_receipts",
-            &receipt.manifest.bundle_id,
-            receipt,
-        )?;
-        if i == 0 && epoch == 2 {
-            let verified = proof.verify(
-                chain.network_id,
-                native_world_schema_family_v1().as_slice(),
-                key,
-                &block,
-            )?;
-            let candidate = &conflict.deltas[0];
-            verified.verify_nullifier_absent(candidate.nullifiers[1])?;
-            ensure!(
-                verified
-                    .verify_nullifier_absent(candidate.nullifiers[0])
-                    .is_err(),
-                "shared spend is still available"
-            );
-            for output in &candidate.output_commitments {
-                verified.verify_output_absent(*output)?;
+/// The complete native World was authenticated before examining its rows. Compare
+/// the exact resource keys, so matching counts cannot hide a substituted spend.
+fn check_effects(
+    entries: &[WorldStateSnapshotEntryV1],
+    receipts: &[PrivateSettlementReceiptV1],
+    previous: Option<&BTreeMap<Hash, Hash>>,
+) -> Result<BTreeMap<Hash, Hash>> {
+    let remaining = usize::from(WINNERS)
+        .checked_sub(receipts.len())
+        .ok_or_else(|| eyre!("unexpected extra settlement"))?;
+    // One bundle row plus two nullifiers, three outputs and three recipients per leg.
+    let locks = remaining * (1 + 8 * POOLS);
+    let mut nullifiers = BTreeSet::new();
+    let mut outputs = BTreeSet::new();
+    for receipt in receipts {
+        ensure!(receipt.legs.len() == POOLS, "wrong number of settled pools");
+        for leg in &receipt.legs {
+            let delta = &leg.delta;
+            let pool = PrivateSettlementPoolKeyV1 {
+                route: delta.route,
+                pool_id: delta.pool_id,
+            };
+            for &nullifier in &delta.nullifiers {
+                nullifiers.insert(world_state_value_hash_v1(
+                    &PrivateSettlementNullifierKeyV1 { pool, nullifier },
+                )?);
+            }
+            for &commitment in &delta.output_commitments {
+                outputs.insert(world_state_value_hash_v1(&PrivateSettlementOutputKeyV1 {
+                    pool,
+                    commitment,
+                })?);
             }
         }
-        *frontier = next;
     }
-    Ok(())
+    ensure!(
+        nullifiers.len() == receipts.len() * POOLS * 2
+            && outputs.len() == receipts.len() * POOLS * 3,
+        "repeated settlement resource"
+    );
+    let mut staged = BTreeMap::new();
+    let mut finalized = 0;
+    for entry in entries {
+        match entry.field_id.as_str() {
+            "world.private_settlement_staged_locks" => {
+                let key = entry.key_hash.ok_or_else(|| eyre!("missing lock key"))?;
+                ensure!(
+                    staged.insert(key, entry.value_hash).is_none()
+                        && previous.is_none_or(|old| old.get(&key) == Some(&entry.value_hash)),
+                    "duplicate, new or changed lock during settlement"
+                );
+            }
+            "world.private_settlement_receipts" => finalized += 1,
+            "world.private_settlement_nullifiers" => ensure!(
+                entry.key_hash.is_some_and(|key| nullifiers.remove(&key)),
+                "unexpected spent marker"
+            ),
+            "world.private_settlement_outputs" => ensure!(
+                entry.key_hash.is_some_and(|key| outputs.remove(&key)),
+                "unexpected output"
+            ),
+            "world.private_settlement_aborts" => return Err(eyre!("unexpected abort")),
+            _ => continue,
+        }
+        ensure!(
+            entry.kind == WorldStateElementKindV1::Table && entry.key_hash.is_some(),
+            "malformed settlement table entry"
+        );
+    }
+    ensure!(
+        staged.len() == locks
+            && finalized == receipts.len()
+            && nullifiers.is_empty()
+            && outputs.is_empty(),
+        "wrong replicated locks, receipts or settled resources"
+    );
+    Ok(staged)
+}
+
+/// Read both pools directly from every process at the same pinned Global block.
+/// Reconstruct from the original activation and the ordered receipt prefix, never
+/// from a replica's reported head. Registration itself must leave both heads intact.
+fn check_replicas(
+    case: &LiveCase<'_>,
+    chain: &mut QualificationChain,
+    payments: &Payments,
+    registration: &BlockHeader,
+    receipts: &[PrivateSettlementReceiptV1],
+    previous: Option<&BTreeMap<Hash, Hash>>,
+) -> Result<BTreeMap<Hash, Hash>> {
+    let deadline = Instant::now() + FINALITY_TIMEOUT;
+    let height = receipts
+        .last()
+        .map_or(registration.height().get(), |r| r.finalized_height);
+    let block = chain.block_at(case.sponsor.client(), height)?;
+    if receipts.is_empty() {
+        ensure!(
+            block.header() == *registration,
+            "cut differs from registration block"
+        );
+    }
+    let request = PrivateSettlementContextRequestV1 {
+        pools: payments.winners[0]
+            .deltas
+            .iter()
+            .map(|delta| PrivateSettlementPoolKeyV1 {
+                route: delta.route,
+                pool_id: delta.pool_id,
+            })
+            .collect(),
+    };
+    let mut expected = payments.frontiers.clone();
+    let epoch = u64::try_from(receipts.len())? + 1;
+    for receipt in receipts {
+        ensure!(receipt.legs.len() == expected.len(), "incomplete receipt");
+        for (leg, frontier) in receipt.legs.iter().zip(&mut expected) {
+            let next = append_outputs(
+                pool_namespace(leg.delta.pool_id)?,
+                frontier,
+                &leg.delta.output_commitments,
+            )?;
+            ensure!(
+                next.root != frontier.root,
+                "settlement left the root unchanged"
+            );
+            *frontier = next;
+        }
+    }
+    let schema = native_world_schema_family_v1();
+    let mut endpoints = BTreeSet::new();
+    let mut locks = None;
+    for (index, peer) in case.network.all_peers().enumerate() {
+        let client = peer.client();
+        ensure!(
+            endpoints.insert(peer.api_address())
+                && client.account_client().endpoint() == &Url::parse(&peer.torii_url())?
+                && committed_height(&client)? == height,
+            "replica {index} is not at the requested endpoint and height"
+        );
+        let reader = client.client().with_request_deadline(deadline);
+        let contexts = case
+            .runtime
+            .block_on(reader.get_private_settlement_context_async(
+                NonZeroU64::new(height).ok_or_else(|| eyre!("invalid height"))?,
+                request.clone(),
+            ))
+            .wrap_err_with(|| format!("replica {index} context at height {height}"))?;
+        contexts.verify(chain.network_id, schema.as_slice(), &request, &block)?;
+        let staged = check_effects(&contexts.contexts[0].pool.world.entries, receipts, previous)?;
+        if let Some(first) = &locks {
+            ensure!(
+                first == &staged,
+                "replicated locks differ at replica {index}"
+            );
+        } else {
+            locks = Some(staged);
+        }
+        for (i, context) in contexts.contexts.iter().enumerate() {
+            let verified = context.pool.verify(
+                chain.network_id,
+                schema.as_slice(),
+                request.pools[i],
+                &block,
+            )?;
+            ensure!(
+                row_matches(verified.pool(), &expected[i], epoch),
+                "replica {index} pool {i} frontier differs at epoch {epoch}"
+            );
+            for receipt in receipts {
+                ensure!(
+                    verified.verify_receipt(receipt)? == &receipt.legs[i].delta,
+                    "replica {index} receipt order differs"
+                );
+            }
+            let candidate = &payments.conflict.deltas[i];
+            for (slot, &nullifier) in candidate.nullifiers.iter().enumerate() {
+                if i == 0 && slot == 0 && !receipts.is_empty() {
+                    // check_effects proved positive inclusion of this exact marker.
+                    ensure!(
+                        verified.verify_nullifier_absent(nullifier).is_err(),
+                        "shared spend is still available"
+                    );
+                } else {
+                    verified.verify_nullifier_absent(nullifier)?;
+                }
+            }
+            for &output in &candidate.output_commitments {
+                verified.verify_output_absent(output)?;
+            }
+        }
+        ensure!(
+            committed_height(&client)? == height,
+            "replica {index} tip moved during read"
+        );
+    }
+    ensure!(
+        endpoints.len() == TopologyShape::new(POOLS).process_count()
+            && committed_height(case.sponsor)? == height,
+        "incomplete replica cut"
+    );
+    let locks = locks.ok_or_else(|| eyre!("no replica cut"))?;
+    println!(
+        "pool-head-cut height={height} replicas={} pools={POOLS} epoch={epoch} tree_sizes={:?} locks={} receipts={}",
+        endpoints.len(),
+        expected.iter().map(|p| p.tree_size).collect::<Vec<_>>(),
+        locks.len(),
+        receipts.len()
+    );
+    Ok(locks)
 }
 
 fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()> {
     let started = Instant::now();
     let start = committed_height(case.sponsor)?;
     let mut chain = QualificationChain::new(case.network)?;
-    let mut payments = prepare_payments(case, &mut chain, routes)?;
+    let payments = prepare_payments(case, &mut chain, routes)?;
     check_resources(&payments)?;
     let matrix = fault_endpoint_matrix(case.committees);
     let client = case.sponsor.client();
@@ -492,9 +744,12 @@ fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()
         })
         .collect::<Result<Vec<_>>>()?;
     let prepared_at = started.elapsed();
-    let registered = register_together(case, &barriers)?;
+    let registration = register_together(case, &barriers)?;
+    let registered = registration.height().get();
     let mut last = registered;
-    let mut heights = Vec::new();
+    let mut receipts = Vec::new();
+    let mut locks = check_replicas(case, &mut chain, &payments, &registration, &receipts, None)?;
+    require_prepare_refusals(case, &payments.conflict, registered)?;
     // Only the original barriers and their pinned proof digests enter this loop.
     // Each subsequent Commit round starts after the preceding append was verified.
     for (bundle, barrier) in payments.winners.iter().zip(barriers) {
@@ -533,19 +788,23 @@ fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()
             "finalization changed the Prepare or Commit certificates"
         );
         last = receipt.finalized_height;
-        heights.push(last);
-        check_append(
+        receipts.push(receipt);
+        locks = check_replicas(
             case,
             &mut chain,
-            &receipt,
-            &mut payments.frontiers,
-            u64::try_from(heights.len())? + 1,
-            &payments.conflict,
+            &payments,
+            &registration,
+            &receipts,
+            Some(&locks),
         )?;
-        if heights.len() == 1 {
-            check_conflict(case, &payments.conflict, &receipt)?;
+        if receipts.len() == 1 {
+            check_conflict(case, &payments.conflict, &receipts[0])?;
         }
     }
+    let heights = receipts
+        .iter()
+        .map(|r| r.finalized_height)
+        .collect::<Vec<_>>();
     ensure!(
         heights.len() == usize::from(WINNERS),
         "some registered bundles did not finalize"
@@ -565,11 +824,17 @@ fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()
 }
 
 fn run_network() -> Result<()> {
-    let shape = TopologyShape::new(2);
+    let shape = TopologyShape::new(POOLS);
     shape.validate()?;
     let name = "disjoint_spends_share_one_registration_block";
     let started = sandbox::start_network_blocking_or_skip(
-        localnet_builder(shape).with_base_seed(name),
+        localnet_builder(shape).with_config_layer(|layer| {
+            layer.write(["logger", "filter"],
+                "iroha_torii::queue_plan_admission=debug,iroha_core::sumeragi::driver::audit=debug");
+        }).with_base_seed(format!(
+            "{name}-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        )),
         name,
     )?;
     let Some((network, runtime)) = sandbox::enforce_network_start_requirement(started, name)?
@@ -577,9 +842,27 @@ fn run_network() -> Result<()> {
         return Err(eyre!("required four-validator network was skipped"));
     };
     let result = (|| {
+        let mut processes = BTreeSet::new();
+        for peer in network.all_peers() {
+            let pid = runtime
+                .block_on(peer.process_id())
+                .ok_or_else(|| eyre!("missing validator process"))?;
+            ensure!(
+                pid != std::process::id() && processes.insert(pid),
+                "duplicate validator process"
+            );
+        }
         ensure!(
-            network.validators().len() == 4 && network.all_peers().count() == shape.process_count(),
+            network.validators().len() == 4
+                && network.all_peers().count() == shape.process_count()
+                && processes.len() == shape.process_count(),
             "missing Global or participant validators"
+        );
+        let genesis: Hash = network.genesis().0.hash().into();
+        println!(
+            "pool-head-start processes={} genesis={}",
+            processes.len(),
+            hash_hex(&genesis)
         );
         let sponsor = network.client();
         prepare_participant_assets(&network, shape)?;
@@ -594,6 +877,12 @@ fn run_network() -> Result<()> {
         settle(&case, &routes)
     })();
     runtime.block_on(network.shutdown());
+    for peer in network.all_peers() {
+        ensure!(
+            runtime.block_on(peer.process_id()).is_none(),
+            "validator still running"
+        );
+    }
     result
 }
 
@@ -608,6 +897,43 @@ fn disjoint_spends_share_one_registration_block() -> Result<()> {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+#[test]
+fn registration_rejects_missing_excess_and_premature_effects() -> Result<()> {
+    let mut entries = (1..=68)
+        .map(|i| WorldStateSnapshotEntryV1 {
+            field_id: "world.private_settlement_staged_locks".into(),
+            kind: WorldStateElementKindV1::Table,
+            key_hash: Some(hash(i)),
+            value_hash: hash(0xF0),
+        })
+        .collect::<Vec<_>>();
+    let registered = check_effects(&entries, &[], None)?;
+    assert_eq!(registered.len(), 68);
+    assert!(check_effects(&entries[..67], &[], None).is_err());
+    let mut changed = entries.clone();
+    changed[1].value_hash = hash(0xF1);
+    assert!(check_effects(&changed, &[], Some(&registered)).is_err());
+    changed[1] = changed[0].clone();
+    assert!(check_effects(&changed, &[], None).is_err());
+    let mut extra = entries[0].clone();
+    extra.key_hash = Some(hash(69));
+    entries.push(extra);
+    for field in [
+        "world.private_settlement_staged_locks",
+        "world.private_settlement_nullifiers",
+        "world.private_settlement_outputs",
+        "world.private_settlement_receipts",
+        "world.private_settlement_aborts",
+    ] {
+        entries[68].field_id = field.into();
+        assert!(
+            check_effects(&entries, &[], None).is_err(),
+            "accepted {field}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

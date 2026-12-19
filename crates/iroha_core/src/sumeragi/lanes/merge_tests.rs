@@ -171,6 +171,87 @@ fn policy() -> SumeragiLanePolicy {
     }
 }
 
+pub(in crate::sumeragi) use paid_quantity_source::{assert_original_burn, paid_instruction};
+
+/// Drive closure and successor certification with genuine paid global inputs.
+pub(in crate::sumeragi) fn advance_retirement(chain: &mut CertifiedTestChain) {
+    let work = paid_instruction(
+        chain,
+        &other_user(),
+        Log::new(Level::INFO, "retirement progress".to_owned()).into(),
+        GENESIS_MS + chain.height() - 1,
+    );
+    assert_eq!(chain.commit(vec![work]), [true]);
+}
+
+/// Two nodes apply the same signed lane input. The follower obtains the immutable
+/// certified frame before replay and never submits the transaction.
+pub(in crate::sumeragi) fn retirement_fixture() -> (
+    CertifiedTestChain,
+    CertifiedTestChain,
+    Arc<super::super::registry::LaneStores>,
+    KeyPair,
+    SignedTransaction,
+) {
+    let mut key = None;
+    let mut start = || {
+        Fixture::start_with_policy_and_configure(policy(), |config| {
+            let governor = config.genesis_key.clone();
+            key = Some(governor.clone());
+            paid_quantity_source::configure_paid_accounts(
+                config,
+                [lane_user(), other_user(), governor],
+            );
+            crate::runtime::activate_additions_for_testing(
+                &config.world,
+                crate::runtime::catalog::additions::RUNTIME_LIFECYCLE.module,
+            )
+            .unwrap();
+            crate::runtime::keyed_state::install_for_test(&mut config.world);
+            config.world.account_permissions.insert(
+                AccountId::new(config.genesis_key.public_key().clone()),
+                BTreeSet::from([iroha_data_model::Permission::from(
+                    iroha_executor_data_model::permission::parameter::CanSetParameters,
+                )]),
+            );
+        })
+    };
+    let mut source = start();
+    let mut recovery = start();
+    advance_retirement(&mut source.chain);
+    advance_retirement(&mut source.chain);
+    recovery.chain.replay_from(&source.chain).unwrap();
+    let transaction = paid_quantity_source::paid_log(
+        &source,
+        &lane_user(),
+        "original before closure",
+        GENESIS_MS + 2,
+    );
+    source.certify(1, 3, vec![transaction.clone()]);
+    advance_retirement(&mut source.chain);
+    paid_quantity_source::assert_paid_merge(&source.chain, &transaction);
+    let instance = source.stores.instance(LANE, &source.record().incarnation);
+    let name = super::super::store::frame_name(1);
+    let relative = hex::encode(instance.0);
+    let bytes = std::fs::read(source.stores.root().join(&relative).join(&name)).unwrap();
+    let directory =
+        iroha_fs::OwnerDirectory::open_or_create(recovery.stores.root().join(relative)).unwrap();
+    directory
+        .write_private_atomic(&name, &bytes, iroha_fs::PublishMode::CreateNew)
+        .unwrap();
+    recovery.chain.replay_from(&source.chain).unwrap();
+    assert!(recovery.committed(&transaction));
+    paid_quantity_source::assert_paid_merge(&recovery.chain, &transaction);
+    drop(source.publication.take());
+    (
+        source.chain,
+        recovery.chain,
+        recovery.stores,
+        key.unwrap(),
+        transaction,
+    )
+}
+
 struct NoTransactions;
 impl LaneTransactions for NoTransactions {
     type Lease = ();
@@ -218,7 +299,6 @@ struct Fixture {
     keys: Vec<KeyPair>,
     stores: Arc<super::super::registry::LaneStores>,
     crypto: SharedCrypto,
-    _dir: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -230,7 +310,6 @@ impl Fixture {
         policy: SumeragiLanePolicy,
         configure: impl FnOnce(&mut TestChainConfig),
     ) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
         let mut world = World::default();
         for key in [lane_user(), other_user()] {
             let id = AccountId::new(key.public_key().clone());
@@ -250,7 +329,7 @@ impl Fixture {
         let bls = Arc::new(BlsCrypto::new());
         let crypto: SharedCrypto = bls.clone();
         let stores = Arc::new(super::super::registry::LaneStores::new(
-            dir.path().to_path_buf(),
+            chain.kura().store_root().join("lanes"),
             chain.network_id(),
             chain.state().view().chain_id().to_string(),
             Arc::clone(&crypto),
@@ -268,7 +347,6 @@ impl Fixture {
             crypto,
             publication: OnceLock::new(),
             other_publications: std::cell::RefCell::default(),
-            _dir: dir,
         }
     }
 
@@ -601,7 +679,12 @@ fn native_lane_queue_splits_at_global_input_capacity_and_merges_both_frames() {
     assert_eq!(block_capacity(&state.world_view()), 11);
     let (_, clock) = TimeSource::new_mock(Duration::from_millis(GENESIS_MS + 3_000));
     let queue = Arc::new(Queue::test(Default::default(), &clock));
-    let lane = QueueLaneTransactions::new(LANE, Arc::clone(&queue), Arc::clone(&state), clock);
+    let lane = QueueLaneTransactions::new(
+        &fixture.record(),
+        Arc::clone(&queue),
+        Arc::clone(&state),
+        clock,
+    );
     let budget = state.ivm_execution_budget();
     let expected: Vec<_> = (0..12)
         .map(|i| fixture.log(&lane_user(), &format!("lane input {i}"), GENESIS_MS - 1))

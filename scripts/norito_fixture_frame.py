@@ -81,7 +81,8 @@ def iroha_hash_hex(data: bytes) -> str:
 
 
 def compact_length(value: int) -> bytes:
-    """Encode one canonical compact field length."""
+    """Encode a fixture field length as canonical unsigned LEB128."""
+
     if not 0 <= value < 1 << 64:
         raise ValueError("compact length must fit in u64")
     encoded = bytearray()
@@ -114,12 +115,29 @@ def _decode_compact_length(data: bytes, offset: int) -> tuple[int, int]:
 
 
 def read_norito_field(data: bytes, offset: int, context: str) -> tuple[bytes, int]:
-    """Read one length-delimited field in the compact fixture layout."""
+    """Read one compact-length field and return the next field's offset."""
+
     length, payload_offset = _decode_compact_length(data, offset)
     end = payload_offset + length
     if end > len(data):
         raise ValueError(f"truncated {context}")
     return data[payload_offset:end], end
+
+
+def transaction_domain_network_id(domain: bytes, context: str) -> bytes:
+    """Extract the 32-byte network identity from a TransactionDomain field."""
+
+    if len(domain) < 4:
+        raise ValueError(f"{context} has a truncated transaction domain")
+    tag = int.from_bytes(domain[:4], "little")
+    if tag == 1:
+        raise ValueError(f"{context} uses the genesis-only transaction domain")
+    if tag != 0:
+        raise ValueError(f"{context} has an unknown transaction domain tag {tag}")
+    network_id, offset = read_norito_field(domain, 4, f"{context}.domain.network_id")
+    if offset != len(domain) or len(network_id) != 32:
+        raise ValueError(f"{context} has a malformed transaction network_id")
+    return network_id
 
 
 def signed_transaction_payload(data: bytes) -> bytes:

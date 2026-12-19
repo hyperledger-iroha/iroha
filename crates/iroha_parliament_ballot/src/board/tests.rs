@@ -817,11 +817,18 @@ fn public_taira_casting_window_uses_committed_time_and_keeps_quorum() {
         board.context(),
         &crate::test_support::FIXTURE_BALLOTS[AYE_0],
     );
-    // Pinned 28-bit stamp for member 0's real proof under the retained Taira policy.
-    let ballot = canonical_bytes(&crate::test_support::envelope_of(
-        &authorization,
-        crate::test_support::offset_nonce(14_974_095),
-    ));
+    // The retained policy changes the stamp preimage. Report the exact public target
+    // if the proposal or credential fixture changes again.
+    let target = crate::stamp::StampTargetV1::for_ballot(&authorization, board.context().context())
+        .expect("retained-policy stamp target");
+    let nonce = crate::test_support::offset_nonce(800_361_965);
+    assert!(
+        target
+            .accepts(&iroha_data_model::governance::anonymous_ballot::AdmissionNonceV1::new(nonce)),
+        "re-mine retained-policy stamp for {}",
+        target.payload_digest().to_hex()
+    );
+    let ballot = canonical_bytes(&crate::test_support::envelope_of(&authorization, nonce));
     let mut before_deadline = boards(board.clone());
     let mut at_deadline = before_deadline.clone();
     let submit = |target: &mut BTreeMap<_, _>, timestamp_ms| {

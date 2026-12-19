@@ -130,7 +130,7 @@ fn verify_existing(
     faults.before(FsStep::SyncFile, &display.join(name))?;
     validate()?;
     dir.require_same_regular_file(name, &file)?;
-    file.sync_all()?;
+    iroha_fs::sync_file(&file)?;
     faults.before(FsStep::SyncDir, display)?;
     validate()?;
     dir.sync()?;

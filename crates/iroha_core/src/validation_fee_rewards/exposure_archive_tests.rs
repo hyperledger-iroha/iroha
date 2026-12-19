@@ -141,6 +141,7 @@ fn archived_tail_fixture() -> (
                     lane_id: LaneId::SINGLE,
                     validator: validator.clone(),
                     staker,
+                    lots: [(1, bonded.clone())].into(),
                     bonded,
                     pending_unbonds: BTreeMap::new(),
                     metadata: iroha_model_base::metadata::Metadata::default(),
@@ -311,6 +312,31 @@ fn archived_exposure_survives_hot_rollover_replay_and_signed_claims() {
     }
     fund_test_conversion(&mut stx, &binding, period, FUNDED);
     assert!(settlement::accrue_next_page(&mut stx, &binding).unwrap());
+    reconciliation::validate(&stx.world, &binding).unwrap();
+    let cursor_key = state_key(&binding, "AllocationCursor").unwrap();
+    let cursor: settlement::RewardAllocationCursor = read(&stx, &cursor_key).unwrap().unwrap();
+    assert_eq!(cursor.next_archive, Some(previous));
+    // Neither an impossible first-page offset nor a non-decreasing write
+    // height may be accepted just because the credited XOR still adds up.
+    for invalid in [
+        ValidationFeeExposureArchiveRef {
+            service_start: 1,
+            ..previous
+        },
+        ValidationFeeExposureArchiveRef {
+            recorded_at_height: head.latest.recorded_at_height,
+            ..previous
+        },
+    ] {
+        let forged = settlement::RewardAllocationCursor {
+            next_archive: Some(invalid),
+            ..cursor.clone()
+        };
+        write(&mut stx, cursor_key.clone(), &forged).unwrap();
+        assert!(reconciliation::validate(&stx.world, &binding).is_err());
+    }
+    write(&mut stx, cursor_key, &cursor).unwrap();
+    reconciliation::validate(&stx.world, &binding).unwrap();
     assert!(settlement::accrue_next_page(&mut stx, &binding).unwrap());
     assert!(!settlement::accrue_next_page(&mut stx, &binding).unwrap());
     for (claimant, amount) in expected {

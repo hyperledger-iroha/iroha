@@ -10,7 +10,11 @@
 use crate::zk::hash_vk;
 use ff::PrimeField as _;
 use iroha_config::parameters::actual::VerifyingKeyRef;
-use iroha_core_zk::{ZK_BACKEND_NATIVE_PIPA_R, native_pipa_r};
+use iroha_core_zk::{
+    ZK_BACKEND_NATIVE_PIPA_R,
+    kaigi_client_v1::{KaigiAuthorizationStateV1, kaigi_authorization_context_v1},
+    native_pipa_r,
+};
 use iroha_crypto::Hash;
 use iroha_data_model::{
     NetworkId,
@@ -32,8 +36,8 @@ pub use kaigi_zk::authorization_v1::KaigiAuthorizationActionV1;
 use kaigi_zk::native::NativeRelationV1;
 use kaigi_zk::{
     authorization_v1::{
-        KAIGI_AUTHORIZATION_INSTANCE_ROWS_V1, KaigiAuthorizationContextV1,
-        KaigiAuthorizationPublicInputsV1, KaigiAuthorizationWitnessV1, compute_authorization_v1,
+        KAIGI_AUTHORIZATION_INSTANCE_ROWS_V1, KaigiAuthorizationPublicInputsV1,
+        KaigiAuthorizationWitnessV1, compute_authorization_v1,
     },
     usage_v1::{
         KAIGI_USAGE_INSTANCE_ROWS_V1, KaigiUsageContextV1, KaigiUsagePublicInputsV1,
@@ -104,7 +108,7 @@ pub struct KaigiReleaseAuthorizationV1 {
     pub commitment: KaigiParticipantCommitment,
     /// Action-separated canonical nullifier.
     pub nullifier: KaigiParticipantNullifier,
-    /// Exact pre-action roster root supplied by the caller.
+    /// The action-specific pre-state digest bound by the proof.
     pub root: Hash,
     /// Canonical real `OpenVerifyEnvelope` proof bytes.
     pub proof: Vec<u8>,
@@ -202,17 +206,10 @@ pub fn build_kaigi_release_authorization_v1(
             PARTICIPANT_BLINDING
         }
     };
-    let identity = KaigiAuthorizationIdentitiesV1::new(network, &record.id, &record.host, subject)
-        .expect("full canonical identity");
-    let context = KaigiAuthorizationContextV1 {
-        network_id: *network.as_bytes(),
-        call_id: identity.call_id.words(),
-        host_id: identity.host_id.words(),
-        subject_id: identity.subject_id.words(),
-        participation_sequence: sequence,
-        action,
-        pre_roster_root: record.roster_root().into(),
-    };
+    let state = KaigiAuthorizationStateV1::from_record(record, subject, action).unwrap();
+    let context =
+        kaigi_authorization_context_v1(network, &record.id, &record.host, subject, sequence, state)
+            .unwrap();
     let witness = witness(blinding);
     let outputs =
         compute_authorization_v1(&context, &witness).expect("final authorization outputs");
@@ -226,7 +223,7 @@ pub fn build_kaigi_release_authorization_v1(
         nullifier: KaigiParticipantNullifier {
             digest: KaigiAuthorizationScalarV1::from_le_bytes(outputs.nullifier.to_repr()).unwrap(),
         },
-        root: record.roster_root(),
+        root: Hash::from_marked_bytes(context.pre_roster_root).unwrap(),
         proof: norito::encode_canonical(
             &native_pipa_r::prove_kaigi_authorization(context, witness).unwrap(),
         )

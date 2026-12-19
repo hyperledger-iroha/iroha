@@ -11,7 +11,11 @@ use iroha_core::{
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
 use iroha_core_zk::hash_vk;
-use iroha_core_zk::{ZK_BACKEND_NATIVE_PIPA_R, native_pipa_r};
+use iroha_core_zk::{
+    ZK_BACKEND_NATIVE_PIPA_R,
+    kaigi_client_v1::{KaigiAuthorizationStateV1, kaigi_authorization_context_v1},
+    native_pipa_r,
+};
 use iroha_crypto::Hash;
 use iroha_data_model::{
     block::BlockHeader,
@@ -34,8 +38,7 @@ use kaigi_zk::{Scalar, native::NativeRelationV1};
 use kaigi_zk::{
     authorization_v1::{
         KAIGI_AUTHORIZATION_INSTANCE_ROWS_V1, KaigiAuthorizationActionV1,
-        KaigiAuthorizationContextV1, KaigiAuthorizationPublicInputsV1, KaigiAuthorizationWitnessV1,
-        compute_authorization_v1,
+        KaigiAuthorizationPublicInputsV1, KaigiAuthorizationWitnessV1, compute_authorization_v1,
     },
     usage_v1::{
         KAIGI_USAGE_INSTANCE_ROWS_V1, KaigiUsageContextV1, KaigiUsagePublicInputsV1,
@@ -164,17 +167,10 @@ fn authorization_artifacts(
     blinding: [u8; 32],
 ) -> AuthorizationArtifacts {
     let network = *tx.network_id();
-    let identity = KaigiAuthorizationIdentitiesV1::new(network, &record.id, &record.host, subject)
-        .expect("full canonical identity");
-    let context = KaigiAuthorizationContextV1 {
-        network_id: *network.as_bytes(),
-        call_id: identity.call_id.words(),
-        host_id: identity.host_id.words(),
-        subject_id: identity.subject_id.words(),
-        participation_sequence: sequence,
-        action,
-        pre_roster_root: record.roster_root().into(),
-    };
+    let state = KaigiAuthorizationStateV1::from_record(record, subject, action).unwrap();
+    let context =
+        kaigi_authorization_context_v1(network, &record.id, &record.host, subject, sequence, state)
+            .unwrap();
     let witness = witness(blinding);
     let outputs =
         compute_authorization_v1(&context, &witness).expect("final authorization outputs");
@@ -188,7 +184,7 @@ fn authorization_artifacts(
         nullifier: KaigiParticipantNullifier {
             digest: KaigiAuthorizationScalarV1::from_le_bytes(outputs.nullifier.to_repr()).unwrap(),
         },
-        root: record.roster_root(),
+        root: Hash::from_marked_bytes(context.pre_roster_root).unwrap(),
         proof: norito::encode_canonical(
             &native_pipa_r::prove_kaigi_authorization(context, witness).unwrap(),
         )
@@ -303,6 +299,8 @@ fn seed(tx: &mut StateTransaction<'_, '_>, label: &str) -> (NewKaigi, AccountId,
         host.clone(),
     );
     call.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
+    call.room_policy = iroha_data_model::kaigi::KaigiRoomPolicy::Public;
+    call.gas_rate_per_minute = 17_250;
     (call, host, participant)
 }
 fn read_record(tx: &StateTransaction<'_, '_>, call: &KaigiId) -> KaigiRecord {
@@ -505,6 +503,69 @@ fn kaigi_private_create_join_leave_rejoin_and_end_use_real_ledger_bound_proofs()
 }
 
 #[test]
+fn independently_proved_memberships_survive_unrelated_changes_and_reject_replay() {
+    use KaigiAuthorizationActionV1::{HostEnd, Join, Leave};
+    let chain = new_chain(None);
+    let state = chain.state();
+    let mut block = state.block(post_genesis_header(&chain));
+    let mut tx = block.transaction();
+    let (call, host, first) = seed(&mut tx, "independent");
+    let (second, _) = gen_account_in("kaigi");
+    Register::account(Account::new(second.clone()))
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap();
+    create_private(&mut tx, &call);
+    let empty = read_record(&tx, call.id());
+    let a = authorization_artifacts(&tx, &empty, &first, 1, Join, PARTICIPANT_BLINDING);
+    let b = authorization_artifacts(&tx, &empty, &second, 1, Join, PARTICIPANT_BLINDING);
+    assert_ne!(a.root, b.root);
+    assert_ne!(a.root, empty.roster_root());
+
+    // Neither a global root nor another member's statement is a valid projection.
+    let mut wrong_root = a.join(call.id(), &first);
+    wrong_root.roster_root = Some(empty.roster_root());
+    assert!(wrong_root.execute(&first, &mut tx).is_err());
+    let mut cross_subject = a.join(call.id(), &second);
+    cross_subject.roster_root = Some(b.root);
+    assert!(cross_subject.execute(&second, &mut tx).is_err());
+    assert_eq!(read_record(&tx, call.id()), empty);
+
+    a.join(call.id(), &first).execute(&first, &mut tx).unwrap();
+    let one = read_record(&tx, call.id());
+    let stale_end = authorization_artifacts(&tx, &one, &host, 0, HostEnd, HOST_BLINDING);
+    b.join(call.id(), &second)
+        .execute(&second, &mut tx)
+        .unwrap();
+    let both = read_record(&tx, call.id());
+    assert_eq!(both.roster_commitments.len(), 2);
+    assert_ne!(both.roster_root(), one.roster_root());
+    assert!(stale_end.end(call.id()).execute(&host, &mut tx).is_err());
+    assert_eq!(read_record(&tx, call.id()), both);
+
+    let leave_a = authorization_artifacts(&tx, &both, &first, 1, Leave, PARTICIPANT_BLINDING);
+    let leave_b = authorization_artifacts(&tx, &both, &second, 1, Leave, PARTICIPANT_BLINDING);
+    leave_b
+        .leave(call.id(), &second)
+        .execute(&second, &mut tx)
+        .unwrap();
+    leave_a
+        .leave(call.id(), &first)
+        .execute(&first, &mut tx)
+        .unwrap();
+    let vacant = read_record(&tx, call.id());
+    assert_eq!(vacant.roster_root(), empty.roster_root());
+    assert_eq!(vacant.nullifier_log.len(), 5);
+    assert!(a.join(call.id(), &first).execute(&first, &mut tx).is_err());
+    assert!(
+        leave_b
+            .leave(call.id(), &second)
+            .execute(&second, &mut tx)
+            .is_err()
+    );
+    assert_eq!(read_record(&tx, call.id()), vacant);
+}
+
+#[test]
 fn kaigi_authorization_rejects_metadata_root_cap_and_admission_tampering() {
     let chain = new_chain(None);
     let state = chain.state();
@@ -585,8 +646,10 @@ fn kaigi_authorization_rejects_metadata_root_cap_and_admission_tampering() {
     wrong_root.roster_root = Some(Hash::new("different pre-state root"));
     let error = wrong_root
         .execute(&participant, &mut tx)
-        .expect_err("wrong roster root");
-    assert!(format!("{error:?}").contains("roster root differs"));
+        .expect_err("wrong participant digest");
+    assert!(
+        format!("{error:?}").contains("digest differs from authenticated participant standing")
+    );
     for mask in 0u8..15 {
         let mut instruction = joined.join(call.id(), &participant);
         if mask & 1 == 0 {
@@ -673,6 +736,18 @@ fn usage_summary_emitted_only_for_exact_host_context_and_fresh_segment() {
     let (call, host, participant) = seed(&mut tx, "usage");
     register_key(&mut tx, usage_key());
     create_private(&mut tx, &call);
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+    // The usage proof reports 1,200 ms. Advance the fixture's block clock
+    // by precisely that interval after the authenticated creation at 1 ms.
+    let mut block = state.block(BlockHeader::new(
+        NonZeroU64::new(chain.height().checked_add(1).unwrap()).unwrap(),
+        Some(chain.genesis().hash()),
+        None,
+        1_201,
+        0,
+    ));
+    let mut tx = block.transaction();
     let initial = read_record(&tx, call.id());
     let usage = usage_instruction(&tx, &initial);
     assert!(

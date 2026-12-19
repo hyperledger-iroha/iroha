@@ -425,6 +425,28 @@ fn native_linked_return_handles_keep_original_success_and_refuse_changed_terms()
         .clone();
     let reverse_id = bridge::insert(Owner::Receipt(reverse.clone())).unwrap();
     let linked_id = bridge::full_return_verify(original_id, reverse_id, b"100", &fees).unwrap();
+    // The caller's wait must move the shared, verified pair without copying either proof.
+    let linked = bridge::linked_return(linked_id).unwrap();
+    let recovered = bridge::runtime::Recovery::FullReturn {
+        receipt: Some(Arc::clone(&linked.original)),
+        carrier: None,
+    };
+    let outcome = bridge::outcomes::wait_recovered(owner, recovered);
+    assert!(outcome.failure.is_none());
+    assert!(outcome.carrier.is_none());
+    assert!(Arc::ptr_eq(
+        &outcome.linked_return.as_ref().unwrap().original,
+        &linked.original
+    ));
+    assert_eq!(
+        outcome
+            .receipt
+            .as_ref()
+            .unwrap()
+            .original
+            .transaction_hash(),
+        reverse.original.transaction_hash()
+    );
     let original_copy = bridge::linked_return_receipt(linked_id, true).unwrap();
     let reverse_copy = bridge::linked_return_receipt(linked_id, false).unwrap();
     assert_eq!(

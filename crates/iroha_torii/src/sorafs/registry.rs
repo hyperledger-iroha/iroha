@@ -1801,7 +1801,7 @@ impl RegistryReplicationOrder {
                 || completion.completion_epoch > record.deadline_epoch
                 || previous_completion_epoch
                     .is_some_and(|previous| completion.completion_epoch < previous)
-                || completion.assignment_revision != record.assignment_revision
+                || !record.accepts_retained_revision(completion.assignment_revision)
                 || !completion.completion_authority.is_valid()
                 || completion.completed_by != completion.completion_authority.completion_signer
                 || !completion.finalized_anchor.is_valid()

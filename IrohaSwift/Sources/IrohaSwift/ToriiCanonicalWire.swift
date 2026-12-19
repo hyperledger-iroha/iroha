@@ -61,55 +61,8 @@ enum ToriiCanonicalWire {
         return value
     }
 
-    static func crc16(_ bytes: [UInt8]) -> UInt16 {
-        var crc = UInt16.max
-        for byte in bytes {
-            crc ^= UInt16(byte) << 8
-            for _ in 0..<8 {
-                crc = (crc & 0x8000) != 0 ? (crc &<< 1) ^ 0x1021 : crc &<< 1
-            }
-        }
-        return crc
-    }
-
     static func isCanonicalHash(_ value: String) -> Bool {
-        guard value.hasPrefix("hash:") else { return false }
-        let components = value.dropFirst(5).split(
-            separator: "#",
-            maxSplits: 1,
-            omittingEmptySubsequences: false
-        )
-        guard components.count == 2 else { return false }
-        let body = String(components[0])
-        let checksum = String(components[1])
-        guard body.count == 64,
-              body.allSatisfy({ isAsciiHex($0, uppercaseOnly: true) }),
-              checksum.count == 4,
-              checksum.allSatisfy({ isAsciiHex($0, uppercaseOnly: true) }),
-              let bodyBytes = Data(hexString: body),
-              bodyBytes.count == 32,
-              let marker = bodyBytes.last,
-              marker & 1 == 1,
-              let parsedChecksum = UInt16(checksum, radix: 16) else {
-            return false
-        }
-        return parsedChecksum == crc16(Array("hash:\(body)".utf8))
-    }
-
-    static func canonicalHash<K: CodingKey>(
-        _ value: String,
-        key: K,
-        container: KeyedDecodingContainer<K>,
-        field: String
-    ) throws -> String {
-        guard isCanonicalHash(value) else {
-            throw DecodingError.dataCorruptedError(
-                forKey: key,
-                in: container,
-                debugDescription: "\(field) has malformed hex, marker bit, or CRC16 checksum."
-            )
-        }
-        return value
+        ToriiCanonicalHashLiteral.normalizedHex(from: value) != nil
     }
 
     static func isCanonicalUnsignedDecimal(_ value: String, allowFraction: Bool) -> Bool {

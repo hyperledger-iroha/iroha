@@ -68,8 +68,8 @@ use artifacts::{Artifact, ArtifactKey};
 use preparation::{NoPreparationEffects, PreparationDriver};
 pub use wallet_reconciliation::PrivateSettlementReconciliationPending;
 pub use wallet_store::{
-    FilePrivateSettlementWallet, MAX_PRIVATE_SETTLEMENT_WALLET_BYTES,
-    PrivateSettlementWalletStorageError,
+    FilePrivateSettlementWallet, MAX_PRIVATE_SETTLEMENT_WALLET_BYTES, PrivateSettlementReceiveKey,
+    PrivateSettlementWalletCursor, PrivateSettlementWalletStorageError,
 };
 
 /// Independently chosen private business terms; never copied to the workflow journal.

@@ -796,56 +796,55 @@ fn network_xor_resolver_requires_exact_committed_identity() {
 #[cfg(test)]
 #[test]
 fn original_canonical_account_refusal_does_not_fall_through_to_alias_absence() {
+    use std::alloc::Layout;
+
     let world = crate::state::World::default();
     let account = iroha_test_samples::ALICE_ID.clone();
     let literal = account.to_string();
+    let view = world.view();
     let read = |literal: &str| {
-        parse_account_literal_with_world(
-            &world.view(),
-            world.view().dataspace_catalog(),
-            literal,
-            0,
-        )
+        parse_account_literal_with_world(&view, view.dataspace_catalog(), literal, 0)
     };
     assert_eq!(read(&literal).unwrap(), Some(account.clone()));
-    // The ID parser's resource refusal: a payload over the bound. The parser
-    // reads no decode-limit scope, so the bound and an allocator refusal are
-    // its only resource causes, and both report `DecodeResourceLimit`.
+    // ALICE's 59 digits and six checksum symbols require digit storage,
+    // 15 conversion limbs and space for 13 significant output limbs.
+    let refuse = |layout| {
+        let (outcome, refused) =
+            crate::test_allocations::refuse_one_layout_during(layout, || read(&literal));
+        assert!(refused, "unreached I105 allocation {layout:?}");
+        assert!(
+            matches!(outcome, Err(crate::sns::SnsError::Deferred(ref reason))
+                if reason.reason() == ivm::error::ExecutionDeferral::AllocationUnavailable),
+            "I105 allocator refusal must defer account resolution: {outcome:?}"
+        );
+        assert_eq!(read(&literal).unwrap(), Some(account.clone()));
+    };
+    for layout in [
+        Layout::array::<u8>(65).unwrap(),
+        Layout::array::<u32>(15).unwrap(),
+        Layout::array::<u8>(52).unwrap(),
+    ] {
+        refuse(layout);
+    }
+    // B10: the intrinsic symbol bound is final even under a live observer.
     let over = format!(
         "{literal}{}",
         "2".repeat(iroha_data_model::account::commitment::MAX_I105_PAYLOAD_SYMBOLS)
     );
-    let refused = read(&over);
-    assert!(
-        matches!(refused, Err(crate::sns::SnsError::Deferred(ref reason))
-        if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
-        "{refused:?}"
-    );
-    assert_eq!(read(&literal).unwrap(), Some(account.clone()));
-    // B10: the same resource refusal still defers inside a live observer scope.
+    assert_eq!(read(&over).unwrap(), None);
     let observed = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
         || {
-            norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(read(&over)))
-                .expect("the observer returns the reader's own result")
+            norito::core::classify_decode_attempt(|| {
+                refuse(Layout::array::<u8>(65).unwrap());
+                Ok::<_, norito::Error>(read(&over))
+            })
+            .expect("the observer returns the reader's own result")
         },
     );
-    assert!(
-        matches!(observed, Err(crate::sns::SnsError::Deferred(ref reason))
-        if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
-        "{observed:?}"
-    );
+    assert_eq!(observed.unwrap(), None);
     assert_eq!(read(&literal).unwrap(), Some(account));
-    assert_eq!(
-        parse_account_literal_with_world(
-            &world.view(),
-            world.view().dataspace_catalog(),
-            "not-an-account",
-            0
-        )
-        .unwrap(),
-        None
-    );
+    assert_eq!(read("not-an-account").unwrap(), None);
 }
 #[cfg(test)]
 fn parse_account_from_access_key(

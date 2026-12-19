@@ -65,30 +65,31 @@ mismatches, making them useful for CI smoke checks ahead of Torii wiring.【crat
 
 ### PoR Proof Rehearsal
 
-Operators can now replay governance-issued PoR artefacts before uploading them
-to Torii. The same CLI wires into `NodeHandle::record_por_{challenge,proof,
-verdict}`, so local rehearsals surface the exact validation errors Torii would
-return.【crates/sorafs_node/src/bin/sorafs-node.rs:197】【crates/sorafs_node/tests/cli.rs:62】
+Use the offline helper to check the embedded signatures and binding of a
+challenge, proof and optional verdict. It uses an isolated tracker and leaves
+the node's live proof, repair and reputation state unchanged.
 
 ```bash
-cargo run -p sorafs_node --bin sorafs-node ingest por \
-  --data-dir ./storage/sorafs \
-  --challenge ./fixtures/sorafs_manifest/por/challenge_v1.to \
-  --proof ./fixtures/sorafs_manifest/por/proof_v1.to \
-  --verdict ./fixtures/sorafs_manifest/por/verdict_v1.to
+cargo run -p sorafs_node --bin sorafs-node -- ingest por \
+  --data-dir=./storage/sorafs \
+  --challenge=./fixtures/sorafs_manifest/por/challenge_v1.to \
+  --proof=./fixtures/sorafs_manifest/por/proof_v1.to \
+  --verdict=./fixtures/sorafs_manifest/por/verdict_v1.to
 ```
 
-The command emits a JSON summary containing the manifest digest, provider id,
-proof digest, sample count, and (optionally) verdict outcome. Pass
-`--manifest-id=<hex>` when you want the CLI to double-check that the stored
-manifest matches the challenge digest, and `--json-out=<path>` to archive the
-resulting summary alongside the original artefacts for audit evidence. Keep the
-`--verdict` flag handy when rehearsing verdict validation—missing verdicts still
-exercise challenge + proof ingestion, while a successful verdict proves that
-the verdict logic and telemetry counters line up before you call the HTTP API.
-The helper intentionally rejects a failed verdict before finalization because
-it has no native repair-transaction handoff. Exercise failed-verdict repair only
-through Torii's authenticated production lifecycle.
+The summary reports `metadata_valid`, the manifest digest, provider ID, proof
+digest, sample count and optional `claimed_verdict`. Supply `--manifest-id=<hex>`
+to compare the stored manifest digest with the challenge. Use
+`--json-out=<path>` to archive the check. This result alone establishes
+neither live admission nor possession of the sampled bytes.
+
+For live scheduled PoR, submit the provider-signed `proof_b64` and matching
+`witnesses_b64` in a single operator-signed request to
+`POST /v1/sorafs/capacity/por-proof`. Follow the
+[scheduled witness format](../../sorafs_por_plan.md#norito-payloads).
+Torii resolves the approved finalized pin and the node verifies the sampled
+bytes before recording a response. Send auditor decisions separately to
+`POST /v1/sorafs/capacity/por-verdict`.
 
 Once Torii is live you can retrieve the same artefacts via HTTP:
 
@@ -464,26 +465,11 @@ production.
 
 ## 7. PoR Proof Replay Helper
 
-Operators can now validate challenge/proof bundles locally before submitting
-them to Torii. Use the new CLI helper from the same host that stores the
-manifest:
-
-```
-sorafs-node ingest por \
-  --data-dir=/var/lib/sorafs \
-  --manifest-id=<manifest_cid_hex> \
-  --challenge=fixtures/por/challenge_v1.to \
-  --proof=fixtures/por/proof_v1.to \
-  --json-out=por_replay.json
-```
-
-The command decodes the Norito payloads, checks that the challenge/proof
-content matches the stored manifest, and feeds both objects through the same
-`NodeHandle` tracker Torii uses for live ingestion. The JSON summary contains the
-manifest digest, provider identifier, proof digest, and (optionally) the verdict
-metadata when `--verdict=<path>` is provided. Include the summary artefact in
-incident tickets so SRE/governance reviewers can confirm which proofs were
-replayed prior to submission.
+Follow the [offline metadata check](#por-proof-rehearsal). When checking a
+local manifest, provide its storage ID with `--manifest-id=<hex>` and the
+matching challenge and proof. Attach the JSON summary to the incident
+ticket as a metadata diagnostic. Use the authenticated live status endpoint
+to confirm whether the node accepted a witnessed proof or auditor decision.
 
 ## 8. Automation Hooks
 

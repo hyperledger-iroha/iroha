@@ -792,10 +792,9 @@ fn actual_completed_tail_allocator_refusal_retains_same_rows_and_retries_shell_o
     let before = (original.root, original.entries);
     let baseline_bytes = budget.reserved_bytes();
     let layout = ChargedShared::<CutCapsule>::allocation_layout();
-    let (result, denied) = crate::test_allocations::refuse_one_layout_during(layout, || {
+    let result = completion_observer::refuse_control_during(|| {
         original.prepare_retained(&block, native_tip, 2, &budget)
     });
-    assert!(denied, "actual final shared control reached the allocator");
     let (pending, error) = match result {
         Err(error) => error,
         Ok(_) => panic!("actual shell was refused"),

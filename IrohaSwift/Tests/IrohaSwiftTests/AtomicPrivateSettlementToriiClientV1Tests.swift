@@ -580,6 +580,23 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
                 _ = try await fetch(client, AtomicPrivateSettlementIdentifierV1(bytes: other))
                 XCTFail("response from another leg reached the caller")
             } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
+
+            if operation == .retainedProof {
+                let encoded = try XCTUnwrap(object["proof"] as? String)
+                let proof = try XCTUnwrap(Data(base64Encoded: encoded))
+                XCTAssertTrue(encoded.hasSuffix("=") && proof.base64EncodedString() == encoded)
+                // Keep the signed bytes intact and vary only their JSON representation.
+                let alternatives: [Any] = [Array(proof), String(encoded.dropLast())]
+                for alternative in alternatives {
+                    var substituted = object
+                    substituted["proof"] = alternative
+                    install(substituted)
+                    do {
+                        _ = try await fetch(client, payload)
+                        XCTFail("noncanonical retained proof reached the caller")
+                    } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
+                }
+            }
         }
     }
 

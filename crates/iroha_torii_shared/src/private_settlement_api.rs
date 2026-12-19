@@ -3,7 +3,7 @@
 //! Public status objects contain only protocol-allowlisted identifiers, routes,
 //! timing, commitments, roots, nullifiers, ciphertexts, quorum certificates,
 //! sponsor/fee terms, and terminal state.  Proof bytes and encrypted audit
-//! capsules appear only in authenticated restricted requests or auditor
+//! capsules appear only in authenticated restricted requests or restricted
 //! responses.  Auditor plaintext is never an HTTP DTO.
 
 use core::fmt;
@@ -15,8 +15,8 @@ use iroha_data_model::nexus::{
     PRIVATE_SETTLEMENT_LIFECYCLE_ABORTED_V1, PRIVATE_SETTLEMENT_LIFECYCLE_AUDITED_V1,
     PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1, PRIVATE_SETTLEMENT_LIFECYCLE_COMMIT_CERTIFIED_V1,
     PRIVATE_SETTLEMENT_LIFECYCLE_EXPIRED_V1, PRIVATE_SETTLEMENT_LIFECYCLE_FINALIZED_V1,
-    PRIVATE_SETTLEMENT_LIFECYCLE_PREPARED_V1, PrivateSettlementAbortReceiptV1,
-    PrivateSettlementAuditApprovalAcknowledgementAttestationV1,
+    PRIVATE_SETTLEMENT_LIFECYCLE_PREPARED_V1, PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1,
+    PrivateSettlementAbortReceiptV1, PrivateSettlementAuditApprovalAcknowledgementAttestationV1,
     PrivateSettlementAuditApprovalAcknowledgementDigestMaterialV1,
     PrivateSettlementAuditApprovalV1, PrivateSettlementAuditCapsuleV1,
     PrivateSettlementAuditPolicyV1, PrivateSettlementAuditorViewAttestationV1,
@@ -30,6 +30,50 @@ use iroha_data_model::nexus::{
 };
 use iroha_data_model::transaction::SignedTransaction;
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
+
+// Use the same standard padded Base64 as the upload. A decimal array of
+// 8 MiB of 255s already exceeds the 32 MiB SDK budget before the envelope.
+// This adapter changes only the JSON field. Digests cover the original bytes.
+mod proof_json {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use norito::json::{Error, Parser};
+    pub(super) use norito::json::{
+        write_base64_json as serialize, write_base64_json_to as serialize_bounded,
+    };
+
+    use super::PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1 as MAX_BYTES;
+
+    pub(super) fn deserialize(parser: &mut Parser<'_>) -> Result<Vec<u8>, Error> {
+        let invalid = || Error::Message("invalid private settlement proof encoding".into());
+        let encoded = parser.parse_string_with_buffer(|length| {
+            if length == 0 || !length.is_multiple_of(4) || length > MAX_BYTES.div_ceil(3) * 4 {
+                return Err(invalid());
+            }
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(length)
+                .map_err(|_| Error::AllocationFailed)?;
+            buffer.resize(length, 0_u8);
+            Ok(buffer)
+        })?;
+        // The maximum and its first excess byte can share an encoded length.
+        // Bound the destination itself and require canonical padding and pad bits.
+        let capacity = (encoded.len() / 4 * 3).min(MAX_BYTES);
+        // The parser charges the encoded string. The raw destination is live
+        // alongside it and shares the caller's cumulative allocation limit.
+        norito::core::reserve_decode_allocation(capacity).map_err(Error::from_decode_resource)?;
+        let mut proof = Vec::new();
+        proof
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::AllocationFailed)?;
+        proof.resize(capacity, 0);
+        let length = STANDARD
+            .decode_slice(&encoded, &mut proof)
+            .map_err(|_| invalid())?;
+        proof.truncate(length);
+        Ok(proof)
+    }
+}
 
 /// Durable first-release settlement lifecycle projected by Torii.
 #[derive(
@@ -386,7 +430,8 @@ pub struct PrivateSettlementCommitteeProofResponseV1 {
     pub committee_authority: PrivateSettlementCommitteeAuthorityV1,
     /// Restricted public proof statement.
     pub statement: PrivateSettlementProofStatementV1,
-    /// Native fixed-profile zero-knowledge proof bytes.
+    /// Native proof bytes. JSON uses a standard padded Base64 string.
+    #[norito(json = "proof_json")]
     pub proof: Vec<u8>,
     /// Opaque fixed-shape private-state delta.
     pub delta: PrivateSettlementDeltaV1,
@@ -553,7 +598,8 @@ pub struct PrivateSettlementRetainedProofResponseV1 {
     pub committee_authority: PrivateSettlementCommitteeAuthorityV1,
     /// Restricted public proof statement.
     pub statement: PrivateSettlementProofStatementV1,
-    /// Native fixed-profile zero-knowledge proof bytes.
+    /// Native proof bytes. JSON uses a standard padded Base64 string.
+    #[norito(json = "proof_json")]
     pub proof: Vec<u8>,
     /// Opaque fixed-shape private-state delta.
     pub delta: PrivateSettlementDeltaV1,
@@ -769,7 +815,7 @@ fn validate_response_availability_certificate_v1(
 ///
 /// This verifies the manifest, policy, authority and every validator proof of
 /// possession, that no auditor signing key is a committee validator key,
-/// proof statement, fixed-shape delta, availability certificate,
+/// proof length and statement, fixed-shape delta, availability certificate,
 /// proof/capsule/delta digests, and the canonical governed approval threshold.
 /// The response carries the capsule digest but not the capsule, so this
 /// verifier checks approvals against that digest and cannot inspect the
@@ -787,6 +833,9 @@ pub fn validate_private_settlement_committee_proof_response_v1(
     response: &PrivateSettlementCommitteeProofResponseV1,
 ) -> Result<(), PrivateSettlementResponseValidationErrorV1> {
     let invalid = PrivateSettlementResponseValidationErrorV1::CommitteeProofResponse;
+    if !(1..=PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1).contains(&response.proof.len()) {
+        return Err(invalid);
+    }
     response.manifest.validate().map_err(|_| invalid)?;
     response.audit_policy.validate().map_err(|_| invalid)?;
     response
@@ -1208,7 +1257,7 @@ fn retained_leg_is_bound_v1(
 /// The response must echo the requested manifest and certificate, and every
 /// returned field must be bound by them: the certificate verifies under the
 /// returned committee authority, the manifest leg names it and the requested
-/// payload digest, and the statement, delta, proof, policy and capsule
+/// payload digest, and the statement, delta, size-bounded proof, policy and capsule
 /// digest agree with that leg. A response therefore cannot substitute
 /// material, and a responder could only produce one for bytes the
 /// certificate covers.
@@ -1223,7 +1272,8 @@ pub fn validate_private_settlement_retained_proof_response_v1(
     request: &PrivateSettlementRetainedProofRequestV1,
     response: &PrivateSettlementRetainedProofResponseV1,
 ) -> Result<(), PrivateSettlementResponseValidationErrorV1> {
-    let bound = response.manifest == request.manifest
+    let bound = (1..=PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1).contains(&response.proof.len())
+        && response.manifest == request.manifest
         && response.availability == request.availability
         && response.delta.proof_digest == private_settlement_proof_digest_v1(&response.proof)
         && retained_leg_is_bound_v1(
@@ -1763,9 +1813,16 @@ mod tests {
         ))
     }
 
-    /// The fixture's committee validators use BLS seeds `0x50..=0x53`.
     fn response_validation_fixture_with_auditor_v1(
         auditor_signing: KeyPair,
+    ) -> ResponseValidationFixtureV1 {
+        signed_response_fixture_v1(auditor_signing, vec![0xB1; 128])
+    }
+
+    /// The fixture's committee validators use BLS seeds `0x50..=0x53`.
+    fn signed_response_fixture_v1(
+        auditor_signing: KeyPair,
+        proof: Vec<u8>,
     ) -> ResponseValidationFixtureV1 {
         let network_id = validation_network(0x31);
         let route = validation_route(7);
@@ -1934,7 +1991,6 @@ mod tests {
             expiry_height: manifest.expiry_height,
         };
         statement.validate().expect("fixture proof statement");
-        let proof = vec![0xB1; 128];
         let proof_digest = private_settlement_proof_digest_v1(&proof);
         let delta = PrivateSettlementDeltaV1 {
             account_batch_digest: None,
@@ -2953,6 +3009,107 @@ mod tests {
         );
         let debug = format!("{proof:?}");
         assert!(!debug.contains("proof:"), "{debug}");
+    }
+
+    #[test]
+    fn signed_proof_reads_enforce_raw_length_independently_of_json_size() {
+        use PrivateSettlementResponseValidationErrorV1::{
+            CommitteeProofResponse, RetainedLegResponse,
+        };
+        use norito::json::{from_slice, to_json_bounded_boxed};
+
+        // Recompute the delta and sign the approval for each synthetic proof.
+        // Substituting bytes after signing would only test the digest check.
+        let max = PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1;
+        for (len, byte, admitted) in [
+            (0, 0, false),
+            (1, 0, true),
+            (2_527_280, 255, true),
+            (max, 255, true),
+            (max + 1, 0, false),
+        ] {
+            let fixture = signed_response_fixture_v1(
+                KeyPair::from_seed(vec![0x41; 32], Algorithm::Ed25519),
+                vec![byte; len],
+            );
+            let (request, response) = retained_proof_v1(&fixture);
+            assert_eq!(
+                validate_private_settlement_committee_proof_response_v1(
+                    &fixture.network_id,
+                    fixture.payload_digest,
+                    &fixture.committee,
+                ),
+                admitted.then_some(()).ok_or(CommitteeProofResponse),
+                "committee proof length {len}",
+            );
+            assert_eq!(
+                validate_private_settlement_retained_proof_response_v1(
+                    &fixture.network_id,
+                    fixture.payload_digest,
+                    &request,
+                    &response,
+                ),
+                admitted.then_some(()).ok_or(RetainedLegResponse),
+                "retained proof length {len}",
+            );
+            // Exercise the actual response envelope and bounded writer for both
+            // routes. Even an oversized proof can fit the HTTP budget.
+            const BODY_LIMIT: usize = 32 * 1024 * 1024;
+            {
+                let body =
+                    to_json_bounded_boxed(&fixture.committee, BODY_LIMIT).expect("committee JSON");
+                let decoded = from_slice::<PrivateSettlementCommitteeProofResponseV1>(&body);
+                assert_eq!(decoded.is_ok(), admitted, "committee JSON length {len}");
+                if let Ok(decoded) = decoded {
+                    assert!(decoded == fixture.committee);
+                }
+            }
+            let body = to_json_bounded_boxed(&response, BODY_LIMIT).expect("retained JSON");
+            let decoded = from_slice::<PrivateSettlementRetainedProofResponseV1>(&body);
+            assert_eq!(decoded.is_ok(), admitted, "retained JSON length {len}");
+            if let Ok(decoded) = decoded {
+                assert!(decoded == response);
+            }
+        }
+    }
+
+    #[test]
+    fn restricted_proof_json_charges_both_buffers_before_decoding() {
+        let decode = |budget| {
+            norito::with_decode_limits_scope(
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, budget, usize::MAX),
+                || proof_json::deserialize(&mut norito::json::Parser::new(r#""AQID""#)),
+            )
+        };
+        assert!(decode(6).unwrap_err().is_decode_resource_limit());
+        assert_eq!(decode(7).unwrap(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn restricted_proof_json_requires_canonical_padded_standard_base64() {
+        let fixture = response_validation_fixture_v1();
+        let (_, mut response) = retained_proof_v1(&fixture);
+        response.proof = vec![0xff, 0xfe];
+        let json = norito::json::to_json(&response).expect("retained proof JSON");
+        let field = r#""proof":"//4=""#;
+        assert!(json.contains(field));
+        let parse =
+            |wire: &str| norito::json::from_json::<PrivateSettlementRetainedProofResponseV1>(wire);
+        assert!(parse(&json).is_ok_and(|value| value.proof == response.proof));
+        for retired_or_malformed in [
+            "[255,254]",
+            "null",
+            r#""""#,
+            r#""//4""#,
+            r#""__4=""#,
+            r#""//5=""#,
+            r#""//4 =""#,
+            r#""//4==""#,
+            r#""====""#,
+        ] {
+            let wrong = json.replace(field, &format!(r#""proof":{retired_or_malformed}"#));
+            assert!(parse(&wrong).is_err());
+        }
     }
 
     #[test]

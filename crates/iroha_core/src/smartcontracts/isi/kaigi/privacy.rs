@@ -30,7 +30,7 @@ pub struct PrivacyArtifacts<'a> {
     pub commitment: Option<&'a KaigiParticipantCommitment>,
     /// Exact action nullifier.
     pub nullifier: Option<&'a KaigiParticipantNullifier>,
-    /// Roster root used by the proof.
+    /// Global roster root for host actions or subject-specific pre-state digest.
     pub roster_root: Option<&'a Hash>,
     /// Canonical Norito `OpenVerifyEnvelope`.
     pub proof: Option<&'a [u8]>,
@@ -70,9 +70,17 @@ pub fn verify_authorization(
     }
     let root = artifacts
         .roster_root
-        .ok_or_else(|| privacy_error("privacy mode requires roster root"))?;
+        .ok_or_else(|| privacy_error("privacy mode requires the authorization pre-state digest"))?;
     if root.as_ref() != &context.pre_roster_root {
-        return Err(privacy_error(KAIGI_STALE_ROSTER_ROOT_ERROR_V1));
+        use kaigi_zk::authorization_v1::KaigiAuthorizationActionV1::{
+            HostCreate, HostEnd, Join, Leave,
+        };
+        return Err(privacy_error(match context.action {
+            Join | Leave => {
+                "Kaigi authorization digest differs from authenticated participant standing"
+            }
+            HostCreate | HostEnd => KAIGI_STALE_ROSTER_ROOT_ERROR_V1,
+        }));
     }
     let proof = artifacts
         .proof
@@ -441,8 +449,7 @@ mod tests {
                 &record.host,
                 &host,
                 0,
-                KaigiAuthorizationActionV1::HostCreate,
-                &record.roster_root(),
+                iroha_core_zk::kaigi_client_v1::KaigiAuthorizationStateV1::HostCreate,
             )
             .unwrap();
             tx.zk.kaigi_usage_vk = tx.zk.kaigi_authorization_vk.clone();

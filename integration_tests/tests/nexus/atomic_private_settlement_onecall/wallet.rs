@@ -9,12 +9,14 @@ use iroha::client::{PrivateSettlementRequest, VerifiedPrivateSettlementOutcome};
 use iroha::workflow::Digest32;
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
     AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementReservationInspectionV1,
+    inspect_atomic_private_settlement_authorized_leg_v1,
 };
 use iroha_data_model::nexus::PrivateSettlementProofIntentV1;
 use iroha_private_settlement::{
     FilePrivateSettlementWallet, MAX_PRIVATE_SETTLEMENT_WALLET_BYTES,
     OneCallPrivateSettlementError, PrivateSettlementBusinessTerms,
-    PrivateSettlementRestrictedOpening, PrivateSettlementWallet, PrivateSettlementWithdrawal,
+    PrivateSettlementRestrictedOpening, PrivateSettlementWallet,
+    PrivateSettlementWalletStorageError, PrivateSettlementWithdrawal,
     PrivateSettlementWithdrawalReceipt,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -37,9 +39,17 @@ pub(super) fn original_openings(governed: &[GovernedLeg]) -> Vec<OriginalOpening
         })
         .collect()
 }
+// Only fresh fixture inputs need an in-memory owner between sizing and reservation.
+// The native authorization wipes its secrets on drop, including a later leg's refusal.
+struct SizedOriginal {
+    round: Digest32,
+    bundle_id: Hash,
+    authorized: AtomicPrivateSettlementAuthorizedWalletLegV1,
+}
 pub(super) struct OriginalWallet {
     originals: Vec<OriginalOpening>,
     custody: FilePrivateSettlementWallet,
+    sized: std::sync::Mutex<[Option<SizedOriginal>; PARTICIPANT_COUNT]>,
     enabled: AtomicBool,
     pub(super) openings: AtomicUsize,
     pub(super) stages: AtomicUsize,
@@ -67,6 +77,7 @@ impl OriginalWallet {
         Ok(Self {
             originals,
             custody: FilePrivateSettlementWallet::open(path, key, MAX_WALLET_INDEX_BYTES)?,
+            sized: std::sync::Mutex::new(std::array::from_fn(|_| None)),
             enabled: AtomicBool::new(false),
             openings: AtomicUsize::new(0),
             stages: AtomicUsize::new(0),
@@ -84,30 +95,53 @@ impl OriginalWallet {
         intent: &PrivateSettlementProofIntentV1,
         ordinal: u8,
         terms: &PrivateSettlementBusinessTerms,
-    ) -> Result<(&OriginalOpening, PrivateSettlementLegPrivateData)> {
-        ensure!(
-            self.enabled.load(Ordering::SeqCst),
-            "read-only recovery invoked the original input supplier"
-        );
+    ) -> std::result::Result<
+        (&OriginalOpening, PrivateSettlementLegPrivateData),
+        OneCallPrivateSettlementError,
+    > {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
         let governed = self
             .originals
             .get(usize::from(ordinal))
-            .ok_or_else(|| eyre!("wallet leg absent"))?;
+            .ok_or(OneCallPrivateSettlementError::Binding)?;
+        let leg = intent
+            .legs
+            .get(usize::from(ordinal))
+            .ok_or(OneCallPrivateSettlementError::Binding)?;
+        let body = &governed.governance.body;
+        if intent.validate().is_err()
+            || leg.route != body.route
+            || leg.pool_id != body.pool_id
+            || leg.asset_binding_commitment != body.asset_binding_commitment
+            || leg.audit_policy_digest != governed.policy.policy_digest
+            || [intent.authority_context_height, intent.expiry_height]
+                .into_iter()
+                .any(|height| {
+                    governed
+                        .governance
+                        .validate_against_policy_at(&governed.policy, height)
+                        .is_err()
+                })
+        {
+            return Err(PrivateSettlementWalletStorageError::Binding.into());
+        }
         let data = default_private_settlement_leg_data(usize::from(ordinal));
-        ensure!(
-            terms.asset == governed.governance.body.asset_definition_id
-                && terms.payer == AccountId::new(data.payer.public_key().clone())
-                && terms.recipient == AccountId::new(data.recipient.public_key().clone())
-                && terms.amount == data.amount
-                && terms.reimbursement
-                    == if ordinal == intent.reimbursement_leg_ordinal {
-                        5
-                    } else {
-                        0
-                    }
-                && terms.memo == data.memo,
-            "independent original wallet terms changed"
-        );
+        let reimbursement = if ordinal == intent.reimbursement_leg_ordinal {
+            5
+        } else {
+            0
+        };
+        if terms.asset != body.asset_definition_id
+            || terms.payer != AccountId::new(data.payer.public_key().clone())
+            || terms.recipient != AccountId::new(data.recipient.public_key().clone())
+            || terms.amount != data.amount
+            || terms.reimbursement != reimbursement
+            || terms.memo != data.memo
+        {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
         Ok((governed, data))
     }
 }
@@ -120,34 +154,11 @@ impl PrivateSettlementWallet for OriginalWallet {
     ) -> std::result::Result<PrivateSettlementRestrictedOpening, OneCallPrivateSettlementError>
     {
         self.openings.fetch_add(1, Ordering::SeqCst);
-        let (opening, authorized) = (|| -> Result<_> {
-            let (governed, data) = self.terms(intent, ordinal, terms)?;
-            let funding = private_settlement_funding(
-                intent.network_id,
-                &governed.governance,
-                usize::from(ordinal),
-                &data,
-            )?;
-            let authorized = wallet_input::authorize_wallet_leg(
-                intent,
-                usize::from(ordinal),
-                &governed.governance,
-                &data,
-                funding,
-            )?;
-            Ok((
-                PrivateSettlementRestrictedOpening {
-                    governance: governed.governance.clone(),
-                    policy: governed.policy.clone(),
-                },
-                authorized,
-            ))
-        })()
-        .map_err(OneCallPrivateSettlementError::Provider)?;
-        self.custody
-            .stage_authorized(intent, ordinal, terms, opening, authorized)?;
-        self.stages.fetch_add(1, Ordering::SeqCst);
-        self.custody.open_policy(intent, ordinal, terms)
+        let (governed, _) = self.terms(intent, ordinal, terms)?;
+        Ok(PrivateSettlementRestrictedOpening {
+            governance: governed.governance.clone(),
+            policy: governed.policy.clone(),
+        })
     }
     fn preflight_authorized(
         &self,
@@ -160,11 +171,46 @@ impl PrivateSettlementWallet for OriginalWallet {
         OneCallPrivateSettlementError,
     > {
         self.preflights.fetch_add(1, Ordering::SeqCst);
-        if !self.enabled.load(Ordering::SeqCst) {
-            return Err(OneCallPrivateSettlementError::Binding);
-        }
-        self.custody
+        let (governed, data) = self.terms(intent, ordinal, terms)?;
+        // Reopen through production custody first. Only a missing original permits
+        // the explicit fixture supplier to reconstruct the funded authorization.
+        match self
+            .custody
             .preflight_authorized(round, intent, ordinal, terms)
+        {
+            Err(OneCallPrivateSettlementError::WalletCustody(
+                PrivateSettlementWalletStorageError::Missing,
+            )) => {}
+            result => return result,
+        }
+        let authorized = (|| -> Result<_> {
+            let funding = private_settlement_funding(
+                intent.network_id,
+                &governed.governance,
+                usize::from(ordinal),
+                &data,
+            )?;
+            wallet_input::authorize_wallet_leg(
+                intent,
+                usize::from(ordinal),
+                &governed.governance,
+                &data,
+                funding,
+            )
+        })()
+        .map_err(OneCallPrivateSettlementError::Provider)?;
+        let inspection =
+            inspect_atomic_private_settlement_authorized_leg_v1(intent, ordinal, &authorized)?;
+        let mut sized = self
+            .sized
+            .lock()
+            .map_err(|_| OneCallPrivateSettlementError::Binding)?;
+        sized[usize::from(ordinal)] = Some(SizedOriginal {
+            round,
+            bundle_id: intent.bundle_id,
+            authorized,
+        });
+        Ok(inspection)
     }
     fn reserve_or_reopen(
         &self,
@@ -177,8 +223,29 @@ impl PrivateSettlementWallet for OriginalWallet {
         OneCallPrivateSettlementError,
     > {
         self.reservations_called.fetch_add(1, Ordering::SeqCst);
-        if !self.enabled.load(Ordering::SeqCst) {
-            return Err(OneCallPrivateSettlementError::Binding);
+        let (governed, _) = self.terms(intent, ordinal, terms)?;
+        let fresh = {
+            let mut sized = self
+                .sized
+                .lock()
+                .map_err(|_| OneCallPrivateSettlementError::Binding)?;
+            let slot = &mut sized[usize::from(ordinal)];
+            if slot
+                .as_ref()
+                .is_some_and(|leg| leg.round != round || leg.bundle_id != intent.bundle_id)
+            {
+                return Err(OneCallPrivateSettlementError::Binding);
+            }
+            slot.take()
+        };
+        if let Some(fresh) = fresh {
+            let opening = PrivateSettlementRestrictedOpening {
+                governance: governed.governance.clone(),
+                policy: governed.policy.clone(),
+            };
+            self.custody
+                .stage_authorized(intent, ordinal, terms, opening, fresh.authorized)?;
+            self.stages.fetch_add(1, Ordering::SeqCst);
         }
         self.custody
             .reserve_or_reopen(round, intent, ordinal, terms)
@@ -325,13 +392,15 @@ fn cold_wallet_opening_continuity_child() -> Result<()> {
     // This explicit preparation continuation validates the supplied original openings again.
     // Read-only payment recovery never enters this supplier or restages inputs.
     wallet.open_policy(&input.intent, 0, &terms)?;
+    let sized = wallet.preflight_authorized(input.round, &input.intent, 0, &terms)?;
     let original = wallet.reserve_or_reopen(input.round, &input.intent, 0, &terms)?;
-    let (material, _) =
+    let (material, inspected) =
         encode_atomic_private_settlement_reservation_v1(&input.intent, 0, &original)?;
+    ensure!(sized == inspected);
     ensure!(Hash::new(&material) == input.original_authorization);
     ensure!(wallet.openings.load(Ordering::SeqCst) == 1);
-    ensure!(wallet.stages.load(Ordering::SeqCst) == 1);
-    ensure!(wallet.preflights.load(Ordering::SeqCst) == 0);
+    ensure!(wallet.stages.load(Ordering::SeqCst) == 0);
+    ensure!(wallet.preflights.load(Ordering::SeqCst) == 1);
     ensure!(wallet.reservations_called.load(Ordering::SeqCst) == 1);
     ensure!(wallet.reconciliations.load(Ordering::SeqCst) == 0);
     ensure!(wallet.withdrawals.load(Ordering::SeqCst) == 0);
@@ -341,7 +410,6 @@ fn cold_wallet_opening_continuity_child() -> Result<()> {
 #[test]
 fn cold_wallet_original_note_cas_reopens_only_the_original_round_and_intent() {
     use iroha_core_privacy::privacy_engines::atomic_private_settlement::encode_atomic_private_settlement_reservation_v1;
-    use iroha_private_settlement::PrivateSettlementWalletStorageError;
     let routes = (0..PARTICIPANT_COUNT)
         .map(|ordinal| PrivateSettlementRouteV1 {
             dataspace_id: DataSpaceId::new(ordinal as u64 + 1),
@@ -354,27 +422,70 @@ fn cold_wallet_original_note_cas_reopens_only_the_original_round_and_intent() {
     );
     let governed = governed_legs(&routes, 301, 401).unwrap();
     let intent = super::intent(network, 301, 401, &governed).unwrap();
-    let data = default_private_settlement_leg_data(0);
-    let terms = PrivateSettlementBusinessTerms {
-        asset: governed[0].governance.body.asset_definition_id.clone(),
-        payer: AccountId::new(data.payer.public_key().clone()),
-        recipient: AccountId::new(data.recipient.public_key().clone()),
-        amount: data.amount,
-        reimbursement: 5,
-        memo: data.memo.clone(),
+    let terms_for = |index: usize| {
+        let data = default_private_settlement_leg_data(index);
+        PrivateSettlementBusinessTerms {
+            asset: governed[index].governance.body.asset_definition_id.clone(),
+            payer: AccountId::new(data.payer.public_key().clone()),
+            recipient: AccountId::new(data.recipient.public_key().clone()),
+            amount: data.amount,
+            reimbursement: if index == 0 { 5 } else { 0 },
+            memo: data.memo,
+        }
     };
+    let terms = terms_for(0);
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("original-wallet");
     let key = [73; 32];
+    let replacement = governed_legs(&routes, 302, 401).unwrap();
+    let last = PARTICIPANT_COUNT - 1;
+    let mut mixed = original_openings(&governed);
+    mixed[last].policy = replacement[last].policy.clone();
+    let refused = OriginalWallet::open(mixed, &path, &key).unwrap();
+    refused.enable_explicit_continuation();
+    for i in 0..last {
+        refused
+            .open_policy(&intent, i as u8, &terms_for(i))
+            .unwrap();
+    }
+    assert!(matches!(
+        refused.open_policy(&intent, last as u8, &terms_for(last)),
+        Err(OneCallPrivateSettlementError::WalletCustody(
+            PrivateSettlementWalletStorageError::Binding
+        ))
+    ));
+    assert_eq!(refused.stages.load(Ordering::SeqCst), 0);
+    assert_eq!(refused.preflights.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+    drop(refused);
     let wallet = OriginalWallet::open(original_openings(&governed), &path, &key).unwrap();
     assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
     wallet.enable_explicit_continuation();
     wallet.open_policy(&intent, 0, &terms).unwrap();
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+    let changed = super::intent(network, 302, 401, &governed).unwrap();
+    let sized = wallet
+        .preflight_authorized([23; 32], &intent, 0, &terms)
+        .unwrap();
+    assert!(
+        wallet
+            .reserve_or_reopen([24; 32], &intent, 0, &terms)
+            .is_err()
+    );
+    assert!(
+        wallet
+            .reserve_or_reopen([23; 32], &changed, 0, &terms)
+            .is_err()
+    );
+    assert_eq!(wallet.stages.load(Ordering::SeqCst), 0);
+    // The file wallet may create its lock when checking for a prior reservation.
+    assert!(!path.join("authorized-inputs.wallet").try_exists().unwrap());
     let original = wallet
         .reserve_or_reopen([23; 32], &intent, 0, &terms)
         .unwrap();
     let (original_bytes, inspected) =
         encode_atomic_private_settlement_reservation_v1(&intent, 0, &original).unwrap();
+    assert_eq!(sized, inspected);
     drop(original);
     assert_eq!(wallet.stages.load(Ordering::SeqCst), 1);
     drop(wallet);
@@ -385,7 +496,10 @@ fn cold_wallet_original_note_cas_reopens_only_the_original_round_and_intent() {
         .unwrap();
     let (same_bytes, same_inspection) =
         encode_atomic_private_settlement_reservation_v1(&intent, 0, &same).unwrap();
-    assert_eq!(same_bytes.as_slice(), original_bytes.as_slice());
+    assert!(
+        same_bytes.as_slice() == original_bytes.as_slice(),
+        "original authorization changed"
+    );
     assert_eq!(inspected, same_inspection);
     drop(same);
     assert!(
@@ -393,7 +507,11 @@ fn cold_wallet_original_note_cas_reopens_only_the_original_round_and_intent() {
             .reserve_or_reopen([24; 32], &intent, 0, &terms)
             .is_err()
     );
-    let changed = super::intent(network, 302, 401, &governed).unwrap();
+    assert!(
+        reopened
+            .preflight_authorized([24; 32], &intent, 0, &terms)
+            .is_err()
+    );
     assert!(
         reopened
             .reserve_or_reopen([23; 32], &changed, 0, &terms)
@@ -414,7 +532,6 @@ fn cold_wallet_original_note_cas_reopens_only_the_original_round_and_intent() {
         original_envelope
     );
     assert_eq!(std::fs::read_dir(&path).unwrap().count(), 2);
-    let replacement = governed_legs(&routes, 302, 401).unwrap();
     let wrong_path = root.path().join("wrong-original-openings");
     let wrong = OriginalWallet::open(original_openings(&replacement), &wrong_path, &key).unwrap();
     wrong.enable_explicit_continuation();
@@ -427,8 +544,14 @@ fn cold_wallet_original_note_cas_reopens_only_the_original_round_and_intent() {
     assert_eq!(wrong.stages.load(Ordering::SeqCst), 0);
     assert_eq!(wrong.reservations_called.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read_dir(&wrong_path).unwrap().count(), 0);
+    // The changed intent can read the same authorized policy, but cannot acquire
+    // the live input when it presents its independently sized authorization.
+    reopened.open_policy(&changed, 0, &terms).unwrap();
+    reopened
+        .preflight_authorized([23; 32], &changed, 0, &terms)
+        .unwrap();
     assert!(matches!(
-        reopened.open_policy(&changed, 0, &terms),
+        reopened.reserve_or_reopen([23; 32], &changed, 0, &terms),
         Err(OneCallPrivateSettlementError::WalletCustody(
             PrivateSettlementWalletStorageError::InputReserved
         ))
@@ -449,6 +572,11 @@ fn cold_wallet_original_note_cas_reopens_only_the_original_round_and_intent() {
     );
     let foreign = OriginalWallet::open(original_openings(&governed), &path, &[74; 32]).unwrap();
     foreign.enable_explicit_continuation();
+    assert!(
+        foreign
+            .preflight_authorized([23; 32], &intent, 0, &terms)
+            .is_err()
+    );
     assert!(
         foreign
             .reserve_or_reopen([23; 32], &intent, 0, &terms)

@@ -5,8 +5,8 @@
 //! Action ordering and quantity comparisons use no allocator scratch.
 //! Pristine penalty preparation retains the complete action graph through apply.
 //! TODO(S8): slash planning/application storage and exposure arithmetic still need
-//! complete original-pool owners. The proposal effects handoff still copies into
-//! untrusted data-model transport and requires a coordinated immutable carrier migration.
+//! complete original-pool owners. Proposal evidence and actions retain their
+//! original allocations through the last shared clone.
 //! Evidence and history ownership is tracked by their respective modules.
 #[cfg(test)]
 use crate::smartcontracts::isi::staking::max_slash_amount;
@@ -21,8 +21,8 @@ use crate::{
         indexed_slashable_validator_exposure, validator_tenure_contains_height,
     },
     state::{
-        EvidencePreparationError, State, StateTransaction, StateView, WorldReadOnly,
-        public_lane_validator_record_matches_key,
+        EvidencePreparationError, State, StateStorageAdmissionError, StateTransaction, StateView,
+        WorldReadOnly, public_lane_validator_record_matches_key,
     },
 };
 use eyre::{Result, WrapErr, eyre};
@@ -356,33 +356,6 @@ fn selection_report(error: super::evidence::EvidenceAdmissionError) -> eyre::Rep
     }
 }
 
-/// Copy the funded selection into the bare proposal wire vector without an
-/// infallible allocation. The selection keeps its own custody until it drops.
-fn wire_evidence_admissions(
-    admissions: &[iroha_data_model::block::consensus::Evidence],
-) -> Result<Vec<iroha_data_model::block::consensus::Evidence>, EvidencePreparationError> {
-    use iroha_data_model::block::consensus::Evidence;
-    let backing = Layout::array::<Evidence>(admissions.len())
-        .map_err(|_| EvidencePreparationError::Admission(AllocationRefusal::DemandOverflow))?;
-    let mut wire = Vec::new();
-    wire.try_reserve_exact(admissions.len())
-        .map_err(|_| EvidencePreparationError::Allocator {
-            requested_bytes: backing.size(),
-        })?;
-    for evidence in admissions {
-        let frame = evidence.native_frame();
-        let mut native = Vec::new();
-        native
-            .try_reserve_exact(frame.len())
-            .map_err(|_| EvidencePreparationError::Allocator {
-                requested_bytes: frame.len(),
-            })?;
-        native.extend_from_slice(frame);
-        wire.push(Evidence { native });
-    }
-    Ok(wire)
-}
-
 #[path = "penalties/funded_actions.rs"]
 mod funded_actions;
 #[path = "penalties/sccp.rs"]
@@ -665,14 +638,10 @@ impl<'a> PenaltyApplier<'a> {
             self.derive_from_stable_parent(block_header, true)?;
         Ok(NposConsensusEffects {
             parent_service_commit_qc: None,
-            // TODO(S8): replace both independently owned wire copies with the
-            // shared admitted carrier in the coordinated proposal/block migration.
-            // This transport remains untrusted; never extract the funded vector
-            // and refund its ledger before its canonical allocations retire.
-            evidence_admissions: wire_evidence_admissions(evidence_admissions.as_slice())?,
-            penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
-                penalty_actions.as_slice().to_vec(),
-            ),
+            evidence_admissions: evidence_admissions
+                .into_proposal(self.state.evidence_preparation_budget())?,
+            penalty_actions: penalty_actions
+                .into_proposal(self.state.evidence_preparation_budget())?,
         })
     }
     /// Derive deterministic parent-state actions and retain their original funded
@@ -699,15 +668,18 @@ impl<'a> PenaltyApplier<'a> {
                 std::thread::yield_now();
                 continue;
             }
-            let view = self.state.view();
-            let result = Self::parent_snapshot(
-                &view,
-                block_header.height().get(),
-                self.state.evidence_preparation_budget(),
-                self.state.stake_index_budget(),
-            )
-            .and_then(|snapshot| {
-                drop(view);
+            let snapshot =
+                super::evidence::retire_obsolete_admissions(self.state, generation_before)
+                    .map_err(selection_report)
+                    .and_then(|()| {
+                        Self::parent_snapshot(
+                            &self.state.view(),
+                            block_header.height().get(),
+                            self.state.evidence_preparation_budget(),
+                            self.state.stake_index_budget(),
+                        )
+                    });
+            let result = snapshot.and_then(|snapshot| {
                 let admissions = if include_admissions {
                     super::evidence::pending_evidence_admissions(
                         self.state,
@@ -849,13 +821,13 @@ impl<'a> PenaltyApplier<'a> {
                         })?;
                         let original_exposure =
                             original_slashable_exposure(&snapshot.stake_index, lane_id, validator)?;
-                        if &current_exposure > original_exposure {
+                        if current_exposure.cmp_quantity(original_exposure).is_gt() {
                             return Err(eyre!(
                                 "slashable exposure increased while planning one penalty bundle"
                             ));
                         }
                         let amount = funded_actions::slash_amount(
-                            &current_exposure,
+                            current_exposure,
                             snapshot.max_slash_bps,
                             actions.budget(),
                         )?;
@@ -1048,7 +1020,10 @@ fn apply_npos_consensus_effects_to_transaction_inner(
         }
     }
     for key in evidence_prune_keys {
-        tx.world.consensus_evidence.remove(*key);
+        tx.world
+            .consensus_evidence
+            .try_remove_admitted(*key)
+            .map_err(|(_, error)| retain_evidence_storage_refusal(tx, error))?;
     }
     if tx
         .world
@@ -1119,10 +1094,13 @@ fn apply_npos_consensus_effects_to_transaction_inner(
                 "native Sumeragi evidence was already admitted by a committed block"
             ));
         }
-        tx.world.consensus_evidence.insert(
-            key,
-            admitted.record(evidence, current_height, current_view, now_ms)?,
-        );
+        tx.world
+            .consensus_evidence
+            .try_insert_admitted(
+                key,
+                admitted.record(evidence, current_height, current_view, now_ms)?,
+            )
+            .map_err(|(_, error)| retain_evidence_storage_refusal(tx, error))?;
     }
     for action in &effects.penalty_actions {
         match action {
@@ -1207,13 +1185,28 @@ fn apply_npos_consensus_effects_to_transaction_inner(
                 };
                 tx.world
                     .consensus_evidence
-                    .insert(action.evidence_key, record);
+                    .try_insert_admitted(action.evidence_key, record)
+                    .map_err(|(_, error)| retain_evidence_storage_refusal(tx, error))?;
                 outcome.applied = outcome.applied.saturating_add(1);
             }
         }
     }
     Ok(outcome)
 }
+
+/// The original World refusal must survive dropping the effects transaction,
+/// including a failed terminal marker after earlier monetary writes.
+fn retain_evidence_storage_refusal(
+    tx: &mut StateTransaction<'_, '_>,
+    error: mv::storage::AdmittedStorageError,
+) -> StateStorageAdmissionError {
+    let refusal = StateStorageAdmissionError::World(error);
+    if !cfg!(all(test, sumeragi_core_mutation = "HC993")) {
+        tx.arm_local_storage_refusal(refusal.clone());
+    }
+    refusal
+}
+
 fn ensure_evidence_penalty_is_unresolved(
     tx: &StateTransaction<'_, '_>,
     evidence_key: &Hash,
@@ -1428,6 +1421,7 @@ pub fn seed_penalty_validator_for_tests(
                     lane_id,
                     validator: validator.clone(),
                     staker: validator.clone(),
+                    lots: [(1, stake_quantity.clone())].into(),
                     bonded: stake_quantity,
                     pending_unbonds: BTreeMap::new(),
                     metadata: Metadata::default(),
@@ -1824,14 +1818,20 @@ mod tests {
             recorded_at_ms: recorded_at_height.saturating_mul(1_000),
             penalty_status: EvidencePenaltyStatus::Pending,
         };
-        let mut block = state.world.consensus_evidence.block();
-        let record = crate::state::RetainedEvidenceRecord::from_fixture(
-            record,
-            &state.ivm_execution_budget(),
-        )
-        .unwrap();
-        block.insert(key, record);
-        block.commit();
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|block| {
+                let record = crate::state::RetainedEvidenceRecord::from_fixture(
+                    record,
+                    &state.ivm_execution_budget(),
+                )
+                .unwrap();
+                block
+                    .try_insert_admitted(key, record)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
         key
     }
 
@@ -1955,26 +1955,24 @@ mod tests {
                 .public_key()
                 .clone(),
         );
-        let nested_key_bytes = |account: &AccountId| {
-            let mut bytes = 0_usize;
+        // The share-key and group arrays already own all eight inline IDs.
+        for account in [&first, &second, &delegator] {
             account
-                .for_each_admission_clone_layout(|layout| bytes += layout.size())
-                .expect("fixture account has canonical key material");
-            bytes
-        };
-        let expected_nested_key_bytes = 4 * nested_key_bytes(&first)
-            + 3 * nested_key_bytes(&second)
-            + nested_key_bytes(&delegator);
+                .for_each_admission_clone_layout(|_| panic!("inline ID requested a nested charge"))
+                .expect("fixture account has a canonical identity");
+        }
         let pending_id = Hash::new(b"indexed pending unbond");
         {
             let key = (LaneId::SINGLE, first.clone(), first.clone());
             let mut block = state.world.public_lane_stake_shares.block();
             let mut share = block.get(&key).cloned().expect("first self-share exists");
             share.bonded = Quantity::from(9_000_u64);
+            share.lots = [(1, share.bonded.clone())].into();
             share.pending_unbonds.insert(
                 pending_id,
                 PublicLaneUnbonding {
                     request_id: pending_id,
+                    lots: [(1, Quantity::from(1_000_u64))].into(),
                     amount: Quantity::from(1_000_u64),
                     release_at_ms: 10_000,
                     slashable_through_height: 1,
@@ -1988,6 +1986,7 @@ mod tests {
                     lane_id: LaneId::SINGLE,
                     validator: first.clone(),
                     staker: delegator,
+                    lots: [(1, Quantity::from(3_000_u64))].into(),
                     bonded: Quantity::from(3_000_u64),
                     pending_unbonds: BTreeMap::new(),
                     metadata: Metadata::default(),
@@ -2085,9 +2084,8 @@ mod tests {
                     Quantity,
                     Option<Quantity>,
                 )>()
-                + expected_nested_key_bytes
-                // Eight account-key charges and four aggregate charges per group.
-                + 16 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
+                // Four aggregate charges per group, including zero magnitudes.
+                + 8 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
                 // Both groups retain their bonded, self and exposure limbs;
                 // only the first group has a nonzero pending magnitude.
                 + 7 * std::mem::size_of::<usize>()
@@ -2110,10 +2108,9 @@ mod tests {
             .cloned()
             .expect("accepted source share");
         let budget = state.stake_index_budget();
-        let mut validator_key_bytes = 0_usize;
         validator
-            .for_each_admission_clone_layout(|layout| validator_key_bytes += layout.size())
-            .expect("fixture validator has canonical key material");
+            .for_each_admission_clone_layout(|_| panic!("inline ID requested a nested charge"))
+            .expect("fixture validator has a canonical identity");
         let backing = std::mem::size_of::<
             crate::smartcontracts::isi::staking::PublicLaneStakeShareKey,
         >() + std::mem::size_of::<(
@@ -2124,9 +2121,7 @@ mod tests {
             Quantity,
             Quantity,
             Option<Quantity>,
-        )>() + 3
-            * (validator_key_bytes + std::mem::size_of::<iroha_allocation::AllocationCharge>())
-            + 4 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
+        )>() + 4 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
             + 3 * std::mem::size_of::<usize>();
         let exact_held = budget
             .try_reserve_bytes(budget.limit_bytes() - backing)
@@ -2200,6 +2195,7 @@ mod tests {
             lane_id: LaneId::new(1),
             validator: validator.clone(),
             staker: staker.clone(),
+            lots: [(1, Quantity::from(1_u64))].into(),
             bonded: Quantity::from(1_u64),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -2243,6 +2239,7 @@ mod tests {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: [(1, Quantity::from(1_u64))].into(),
             bonded: Quantity::from(1_u64),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -2307,6 +2304,7 @@ mod tests {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: delegator.clone(),
+            lots: [(1, Quantity::from(1_u64))].into(),
             bonded: Quantity::from(1_u64),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -2344,6 +2342,7 @@ mod tests {
                 request_id,
                 PublicLaneUnbonding {
                     request_id,
+                    lots: [(1, Quantity::from(1_u64))].into(),
                     amount: Quantity::from(1_u64),
                     release_at_ms: 10_000,
                     slashable_through_height: 1,
@@ -2412,6 +2411,7 @@ mod tests {
             map_key,
             PublicLaneUnbonding {
                 request_id: payload_id,
+                lots: [(1, Quantity::from(1_u64))].into(),
                 amount: Quantity::from(1_u64),
                 release_at_ms: 10_000,
                 slashable_through_height: 1,
@@ -2547,11 +2547,17 @@ mod tests {
         let due = insert_evidence(&state, fixture_vote_evidence(1, 0), 1);
         let terminal = insert_evidence(&state, fixture_vote_evidence(2, 1), 1);
         let future = insert_evidence(&state, fixture_vote_evidence(0, 2), 2);
-        let mut rows = state.world.consensus_evidence.block();
-        let mut terminal_record = rows.get(&terminal).cloned().expect("terminal row exists");
-        terminal_record.penalty_status = EvidencePenaltyStatus::Applied { height: 1 };
-        rows.insert(terminal, terminal_record);
-        rows.commit();
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|rows| {
+                let mut terminal_record =
+                    rows.get(&terminal).cloned().expect("terminal row exists");
+                terminal_record.penalty_status = EvidencePenaltyStatus::Applied { height: 1 };
+                rows.try_insert_admitted(terminal, terminal_record)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
 
         let view = state.view();
         let snapshot = PenaltyApplier::parent_snapshot(
@@ -2634,14 +2640,12 @@ mod tests {
                 .unwrap();
         let demand = ValidatorMapDemand::from_world(&view).unwrap();
         assert_eq!(demand.rows, 1);
-        // The validator ID is 50 bytes inline and retains no allocation. The
-        // vacuous account ledger is deleted in phase 4 (spec ruling point 12).
+        // The validator ID is inline. Only the peer key owns nested bytes.
         assert_eq!(demand.account_charges, 0);
         let required = demand.retained_bytes().unwrap();
         assert_eq!(
             required,
             std::mem::size_of::<ValidatorLocator>()
-                + std::mem::size_of::<AllocationCharge>()
                 + original
                     .peer_id
                     .public_key()
@@ -2958,10 +2962,6 @@ mod tests {
                 ..ValidatorMapDemand::default()
             },
             ValidatorMapDemand {
-                account_charges: usize::MAX,
-                ..ValidatorMapDemand::default()
-            },
-            ValidatorMapDemand {
                 nested_bytes: usize::MAX,
                 ..ValidatorMapDemand::default()
             },
@@ -2973,16 +2973,25 @@ mod tests {
                 ))
             ));
         }
-        assert!(matches!(
+        // A malformed ledger count overflows at layout admission. Adding an
+        // inline account does not increment the nested charge count.
+        for demand in [
             ValidatorMapDemand {
                 rows: usize::MAX,
                 ..ValidatorMapDemand::default()
-            }
-            .retained_bytes(),
-            Err(EvidencePreparationError::Admission(
-                AllocationRefusal::DemandOverflow
-            ))
-        ));
+            },
+            ValidatorMapDemand {
+                account_charges: usize::MAX,
+                ..ValidatorMapDemand::default()
+            },
+        ] {
+            assert!(matches!(
+                demand.retained_bytes(),
+                Err(EvidencePreparationError::Admission(
+                    AllocationRefusal::DemandOverflow
+                ))
+            ));
+        }
     }
 
     #[test]
@@ -3220,13 +3229,24 @@ mod tests {
             assert_eq!(parent.hash(), original_parent);
             drop(registration);
             if !state_admission {
-                assert_eq!(budget.reserved_bytes(), 0);
+                assert!(
+                    proposal
+                        .npos_consensus_effects()
+                        .unwrap()
+                        .penalty_actions
+                        .admitted_to(&budget)
+                );
+                assert!(budget.reserved_bytes() > 0);
             }
             assert_eq!(
                 payload::encode(&proposal).unwrap(),
                 payload::encode(&payload::assemble(&state, assembly, &transactions).unwrap())
                     .unwrap()
             );
+            drop(proposal);
+            if !state_admission {
+                assert_eq!(budget.reserved_bytes(), 0);
+            }
         }
     }
 
@@ -3549,6 +3569,7 @@ mod tests {
     }
     #[test]
     fn penalty_derivation_fails_closed_on_missing_staking_custody_definition() {
+        use crate::execution_attempt::ExecutionAttemptError as Attempt;
         use iroha_data_model::{isi::error::InstructionExecutionError, query::error::FindError};
 
         let state = native_penalty_state();
@@ -3572,11 +3593,13 @@ mod tests {
         )
         .derive_npos_consensus_effects(&penalty_header(2))
         .expect_err("invalid custody must abort rather than silently terminalize evidence");
-        assert_eq!(
-            error.downcast_ref::<InstructionExecutionError>(),
-            Some(&InstructionExecutionError::Find(
-                FindError::AssetDefinition(asset_definition)
-            )),
+        assert!(
+            matches!(
+                error.downcast_ref::<Attempt<InstructionExecutionError>>(),
+                Some(Attempt::Rejected(InstructionExecutionError::Find(
+                    FindError::AssetDefinition(found)
+                ))) if found == &asset_definition
+            ),
             "the canonical XOR check must reject the exact missing custody definition: {error:#}"
         );
         assert_eq!(
@@ -3823,7 +3846,8 @@ mod tests {
             transaction
                 .world
                 .consensus_evidence
-                .insert(evidence_key, record);
+                .try_insert_admitted(evidence_key, record)
+                .unwrap();
             transaction.apply();
         }
 
@@ -3918,7 +3942,7 @@ mod tests {
         .expect("due evidence derives a complete penalty bundle");
         let effects = NposConsensusEffects {
             parent_service_commit_qc: None,
-            evidence_admissions: Vec::new(),
+            evidence_admissions: Default::default(),
             penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                 penalty_actions.as_slice().to_vec(),
             ),
@@ -4039,16 +4063,23 @@ mod tests {
         ))
         .unwrap();
         let key = insert_evidence(&state, proof, 21);
-        let mut rows = state.world.consensus_evidence.block();
-        let mut row = rows.get(&key).unwrap().canonical_projection();
-        row.attribution.scope = EvidenceScope::Lane(scope);
-        row.attribution.height = 1_000; // Native lane clock, intentionally above global carrier.
-        row.attribution.offenders[0].lane_stake = bound.then_some(binding);
-        let row =
-            crate::state::RetainedEvidenceRecord::from_fixture(row, &state.ivm_execution_budget())
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|rows| {
+                let mut row = rows.get(&key).unwrap().canonical_projection();
+                row.attribution.scope = EvidenceScope::Lane(scope);
+                row.attribution.height = 1_000; // Native lane clock, intentionally above global carrier.
+                row.attribution.offenders[0].lane_stake = bound.then_some(binding);
+                let row = crate::state::RetainedEvidenceRecord::from_fixture(
+                    row,
+                    &state.ivm_execution_budget(),
+                )
                 .unwrap();
-        rows.insert(key, row);
-        rows.commit();
+                rows.try_insert_admitted(key, row)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
         (state, key, validator)
     }
 
@@ -4090,6 +4121,24 @@ mod tests {
     }
 
     #[test]
+    fn lane_penalty_excludes_principal_added_after_original_root_creation() {
+        let (state, _, owner) = lane_penalty_fixture(true);
+        let mut shares = state.world.public_lane_stake_shares.block();
+        let share = shares
+            .get_mut(&(LaneId::new(42), owner.clone(), owner))
+            .unwrap();
+        share.lots = [(1, 4_000u64.into()), (2, 6_000u64.into())].into();
+        share.validate_lots().unwrap();
+        shares.commit();
+        let (actions, _) = PenaltyApplier::new(&state, None)
+            .derive_npos_penalty_actions(&penalty_header(22))
+            .unwrap();
+        assert!(actions.iter().any(|action| matches!(
+            action, NposPenaltyAction::ConsensusSlash(slash) if slash.amount == Quantity::from(400u64)
+        )));
+    }
+
+    #[test]
     fn original_lane_liability_slashes_retired_owner_without_using_native_height() {
         let (state, evidence_key, validator) = lane_penalty_fixture(true);
         let applier = PenaltyApplier::new(&state, None);
@@ -4128,7 +4177,7 @@ mod tests {
         let mut tx = block.consensus_effects_transaction().unwrap();
         let effects = NposConsensusEffects {
             parent_service_commit_qc: None,
-            evidence_admissions: Vec::new(),
+            evidence_admissions: Default::default(),
             penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                 actions.as_slice().to_vec(),
             ),
@@ -4226,6 +4275,92 @@ mod tests {
     }
 
     #[test]
+    fn evidence_marker_storage_refusal_survives_child_discard_and_retries_once() {
+        // With no registration the only edit is the terminal marker. Saturate
+        // the original World pool after acquiring the transaction checkpoints.
+        let _pin = crossbeam_epoch::pin();
+        let (state, key, _) = lane_penalty_fixture(false);
+        let (actions, _index) = PenaltyApplier::new(&state, None)
+            .derive_npos_penalty_actions(&penalty_header(22))
+            .unwrap();
+        let effects = NposConsensusEffects {
+            parent_service_commit_qc: None,
+            evidence_admissions: Default::default(),
+            penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
+                actions.as_slice().to_vec(),
+            ),
+        };
+        check_marker_attempt(&state, key, &effects, true);
+        check_marker_attempt(&state, key, &effects, false);
+    }
+
+    // Each probe owns a full StateBlock and transaction. Retire them before
+    // acquiring the next probe and keep both frames out of signed genesis.
+    #[inline(never)]
+    fn check_marker_attempt(
+        state: &State,
+        key: Hash,
+        effects: &NposConsensusEffects,
+        refuse: bool,
+    ) {
+        let apply = |tx: &mut StateTransaction<'_, '_>| {
+            apply_npos_consensus_effects_to_transaction(tx, effects, None, &[], &[], 22, 0, 22_000)
+        };
+        let mut block = state
+            .consensus_effects_probe_block(penalty_header(22))
+            .unwrap();
+        let mut tx = block.consensus_effects_transaction().unwrap();
+        if refuse {
+            let budget = tx.world.consensus_evidence.allocation_budget().clone();
+            let occupied = budget
+                .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+                .unwrap();
+            let error = apply(&mut tx)
+                .err()
+                .expect("terminal marker needs a funded undo edit");
+            let original = error.downcast::<StateStorageAdmissionError>().unwrap();
+            assert!(matches!(
+                &original,
+                StateStorageAdmissionError::World(mv::storage::AdmittedStorageError::Allocation(
+                    AllocationRefusal::Capacity { .. }
+                ))
+            ));
+            assert!(original.release_wait().is_some());
+            assert_eq!(
+                tx.require_storage_admission(),
+                Err(original.clone()),
+                "HC993 a refused evidence edit must keep the original World refusal"
+            );
+            drop(occupied);
+            drop(tx);
+            assert_eq!(block.require_storage_admission(), Err(original));
+            assert_eq!(
+                block
+                    .world
+                    .consensus_evidence
+                    .get(&key)
+                    .unwrap()
+                    .penalty_status,
+                EvidencePenaltyStatus::Pending
+            );
+            return;
+        }
+        let outcome = apply(&mut tx).unwrap();
+        assert_eq!((outcome.applied, outcome.slashed), (1, 0));
+        tx.apply_consensus_effects();
+        assert_eq!(
+            block
+                .world
+                .consensus_evidence
+                .get(&key)
+                .unwrap()
+                .penalty_status,
+            EvidencePenaltyStatus::Applied { height: 22 }
+        );
+        assert_eq!(block.require_storage_admission(), Ok(()));
+    }
+
+    #[test]
     fn terminalized_evidence_count_includes_unslashable_original_lane_record() {
         // This is explicit admitted monetary-kernel prestate, not an assertion that
         // seeded World attribution is certified history. Genesis execution is real.
@@ -4286,7 +4421,7 @@ mod tests {
         );
         let effects = NposConsensusEffects {
             parent_service_commit_qc: None,
-            evidence_admissions: Vec::new(),
+            evidence_admissions: Default::default(),
             penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                 actions.as_slice().to_vec(),
             ),
@@ -4490,9 +4625,11 @@ mod tests {
             .derive_npos_consensus_effects(&header)
             .expect("the same selection retries after its original capacity is released");
         assert_eq!(
-            effects.evidence_admissions,
+            effects.evidence_admissions.as_slice(),
             [Evidence::from_native(&native).unwrap()]
         );
+        assert!(effects.evidence_admissions.admitted_to(budget));
+        drop(effects);
         assert_eq!(budget.reserved_bytes(), observed);
     }
 
@@ -4520,39 +4657,6 @@ mod tests {
     }
 
     #[test]
-    fn proposal_wire_admissions_copy_exact_frames_and_refuse_typed_allocations() {
-        let frames = [fixture_vote_evidence(1, 0), fixture_vote_evidence(2, 1)];
-        let wire = wire_evidence_admissions(&frames).unwrap();
-        assert_eq!(wire, frames);
-        for (copy, original) in wire.iter().zip(&frames) {
-            assert_ne!(
-                copy.native_frame().as_ptr(),
-                original.native_frame().as_ptr(),
-                "the wire vector owns an independent frame copy"
-            );
-        }
-        assert!(wire_evidence_admissions(&[]).unwrap().is_empty());
-        for layout in [
-            Layout::array::<Evidence>(frames.len()).unwrap(),
-            Layout::array::<u8>(frames[0].native_frame().len()).unwrap(),
-        ] {
-            let (result, refused) =
-                crate::test_allocations::refuse_one_layout_during(layout, || {
-                    wire_evidence_admissions(&frames)
-                });
-            assert!(
-                refused,
-                "the exact wire layout {layout:?} reaches the allocator"
-            );
-            assert!(matches!(
-                result,
-                Err(EvidencePreparationError::Allocator { requested_bytes })
-                    if requested_bytes == layout.size()
-            ));
-        }
-    }
-
-    #[test]
     fn action_demand_reserves_one_marker_slot_per_retained_record() {
         use iroha_data_model::block::consensus::EvidenceOffender;
         let mut state = native_penalty_state();
@@ -4560,24 +4664,30 @@ mod tests {
         let key = insert_evidence(&state, fixture_vote_evidence(1, 0), 1);
         // Attribute every roster signer to the one retained record: four pending rows.
         {
-            let mut block = state.world.consensus_evidence.block();
-            let mut record = block.get(&key).unwrap().canonical_projection();
-            record.attribution.offenders = roster()
-                .into_iter()
-                .zip(0_u32..)
-                .map(|(peer_id, signer)| EvidenceOffender {
-                    lane_stake: None,
-                    signer,
-                    peer_id,
+            state
+                .world
+                .consensus_evidence
+                .try_with_admitted_block(|block| {
+                    let mut record = block.get(&key).unwrap().canonical_projection();
+                    record.attribution.offenders = roster()
+                        .into_iter()
+                        .zip(0_u32..)
+                        .map(|(peer_id, signer)| EvidenceOffender {
+                            lane_stake: None,
+                            signer,
+                            peer_id,
+                        })
+                        .collect();
+                    let record = crate::state::RetainedEvidenceRecord::from_fixture(
+                        record,
+                        &state.ivm_execution_budget(),
+                    )
+                    .unwrap();
+                    block
+                        .try_insert_admitted(key, record)
+                        .map_err(|(_, error)| error)
                 })
-                .collect();
-            let record = crate::state::RetainedEvidenceRecord::from_fixture(
-                record,
-                &state.ivm_execution_budget(),
-            )
-            .unwrap();
-            block.insert(key, record);
-            block.commit();
+                .unwrap();
         }
         let view = state.view();
         let snapshot = PenaltyApplier::parent_snapshot(

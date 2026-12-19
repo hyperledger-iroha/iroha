@@ -248,7 +248,7 @@ fn dispatcher_transition_completed_replays_do_not_republish() {
 #[test]
 fn dispatcher_transition_interrupted_publication_resumes_every_checked_boundary() {
     // Census the complete native transition, then inject every observed boundary;
-    // the independently captured Mac guard is not a fifth guest publication.
+    // the independently captured edge guard is not a fifth guest publication.
     for cut in 1..=checked_transition_boundaries(Action::Apply) {
         let f = fixture();
         let calls = Cell::new(0);
@@ -815,7 +815,7 @@ fn qualification_records() -> (PreparedCandidate, Vec<Value>) {
         "native_linker": "default",
         "environment_sha256": ("0".repeat(64)),
         "native_environment_sha256": ("1".repeat(64)),
-        "target": "aarch64-unknown-linux-gnu",
+        "target": "x86_64-unknown-linux-gnu",
         "profile": "release",
         "jobs": 6,
         "source_unchanged": true,
@@ -1043,7 +1043,7 @@ fn dispatcher_transition_requires_complete_qualified_transfer_producer_join() {
 #[test]
 fn dispatcher_transition_artifact_target_matches_each_preparation_record() {
     let (mut c, records) = qualification_records();
-    let target = "x86_64-unknown-linux-gnu";
+    let target = "aarch64-unknown-linux-gnu";
     c.revision.target = target.into();
     assert!(admission::qualification::validate_records(&c, &records).is_err());
     let mut r = records.clone();
@@ -1055,7 +1055,7 @@ fn dispatcher_transition_artifact_target_matches_each_preparation_record() {
     set(&mut r[2], "request", request);
     admission::qualification::validate_records(&c, &r).unwrap();
     // Artifact target agreement does not authorize this revision for the
-    // separately signed AArch64 host-pair corridor.
+    // signed OVH x86_64 deployment.
     assert!(crate::taira_public_reset::validate_revision_build_fields(&c.revision).is_err());
     for unsupported in ["", "x86_64-unknown-linux-musl", "aarch64-apple-darwin"] {
         c.revision.target = unsupported.into();

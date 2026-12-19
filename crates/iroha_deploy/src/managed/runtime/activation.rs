@@ -399,6 +399,7 @@ impl Recheck {
             |gateway| self.advertise(prepared, gateway, budget),
             |gateways, floors| self.observe_providers(prepared, gateways, floors, budget),
         )?;
+        budget.progress.enter(Phase::FinalValidation);
         validate_gateways(prepared, &mut live, budget)?;
         budget.check()?;
         Ok(Outcome::Complete(Some(Box::new(observation))))
@@ -445,6 +446,7 @@ impl Recheck {
         budget: &Budget,
     ) -> std::result::Result<maintenance::Observation, Failure> {
         let started = Instant::now();
+        budget.progress.enter(Phase::DiscoveryPreparation);
         // Verify the original process/plan bindings before starting the discovery interval.
         // The complete live set is fenced again in finish after the observation returns.
         let plans = budget.call(|_| {
@@ -487,6 +489,7 @@ impl Recheck {
         // Authenticate these very same enrollment records on one certified Global cut.
         let (currents, observed_at, observed_utc) =
             observe_enrolled_set(prepared, live, floors, enrollments, budget)?;
+        budget.progress.enter(Phase::ProviderObservation);
         budget.call(|_| {
             let bind = |index: usize, continuation| {
                 maintenance::ProviderObservation::new(
@@ -500,10 +503,9 @@ impl Recheck {
                 )
             };
             let [first, second, third] = continuations;
-            maintenance::Observation::new(
-                &plans,
-                [bind(0, first)?, bind(1, second)?, bind(2, third)?],
-            )
+            let providers = [bind(0, first)?, bind(1, second)?, bind(2, third)?];
+            budget.progress.enter(Phase::AggregateObservation);
+            maintenance::Observation::new(&plans, providers)
         })
     }
 }
@@ -522,6 +524,7 @@ pub(super) fn observe_native_set(
     ),
     Failure,
 > {
+    budget.progress.enter(Phase::DiscoveryPreparation);
     let enrollments = budget.call(|_| OwnedGateway::read_enrollments(live, floors))?;
     observe_enrolled_set(prepared, live, floors, enrollments, budget)
 }
@@ -541,9 +544,7 @@ fn observe_enrolled_set(
     Failure,
 > {
     budget.progress.enter(Phase::Discovery);
-    let observed_at = Instant::now();
-    let observed_utc = budget.call(|_| now_ms())?;
-    let currents = budget.call(|deadline| {
+    budget.call(|deadline| {
         let reads = std::array::from_fn(|index| build_registry::ServiceRead {
             provider: live[index].provider(),
             enrollment: enrollments[index],
@@ -555,8 +556,7 @@ fn observe_enrolled_set(
             reads,
             deadline,
         )
-    })?;
-    Ok((currents, observed_at, observed_utc))
+    })
 }
 
 // Complete all three publications before sampling either shared observation clock.

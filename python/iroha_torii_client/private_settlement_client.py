@@ -32,7 +32,8 @@ _RESPONSE_PUBLIC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024
 _RESPONSE_RESTRICTED_MAX_BYTES = 32 * 1024 * 1024
 _JSON_MAX_DEPTH = 128
 _JSON_MAX_NODES = 1_000_000
-_RETAINED_PROOF_MAX_BYTES = 8 * 1024 * 1024
+_PROOF_MAX_BYTES = 8 * 1024 * 1024
+_BASE64_ALPHABET = re.compile(r"[A-Za-z0-9+/]*")
 # Purpose domain that begins every approval signing preimage. A native module
 # built before approvals carried it verified a bare body hash and lacks the
 # domain export, so every restricted-response verifier refuses that module.
@@ -259,8 +260,25 @@ def _unique_object(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _validate_restricted_proof(value: Any) -> None:
+    """Preflight canonical standard Base64 without copying the full proof."""
+    if not isinstance(value, str) or not value or len(value) % 4:
+        raise ValueError("invalid private settlement proof")
+    # Each complete quartet before the last represents exactly three bytes.
+    # Only the final quartet can have padding or nonzero unused bits.
+    end = len(value) - 4
+    tail = value[end:]
+    decoded = base64.b64decode(tail, validate=True)
+    if (
+        end // 4 * 3 + len(decoded) > _PROOF_MAX_BYTES
+        or base64.b64encode(decoded).decode("ascii") != tail
+        or _BASE64_ALPHABET.fullmatch(value, 0, end) is None
+    ):
+        raise ValueError("invalid private settlement proof")
+
+
 def _parse_exact_json_object(
-    data: bytes, label: str, *, retained_proof: bool = False,
+    data: bytes, label: str, *, proof_response: bool = False,
 ) -> dict[str, Any]:
     try:
         text = data.decode("utf-8", "strict")
@@ -279,17 +297,8 @@ def _parse_exact_json_object(
     if not isinstance(parsed, dict):
         raise ValueError(f"{label} must be one strict JSON object")
 
-    # Norito represents a proof as a flat numeric array. Bound it by the
-    # protocol byte limit without allocating a stack entry per byte. All
-    # other arrays and objects still consume the structural node budget.
-    if retained_proof:
-        proof = parsed.get("proof")
-        if (
-            not isinstance(proof, list)
-            or not 0 < len(proof) <= _RETAINED_PROOF_MAX_BYTES
-            or any(type(byte) is not int or not 0 <= byte <= 255 for byte in proof)
-        ):
-            raise ValueError(f"{label} has an invalid retained proof")
+    if proof_response:
+        _validate_restricted_proof(parsed.get("proof"))
     nodes = 0
     stack: list[tuple[Any, int]] = [(parsed, 1)]
     while stack:
@@ -300,8 +309,6 @@ def _parse_exact_json_object(
         if isinstance(value, dict):
             stack.extend((child, depth + 1) for child in value.values())
         elif isinstance(value, list):
-            if retained_proof and value is parsed["proof"]:
-                continue
             stack.extend((child, depth + 1) for child in value)
     return parsed
 
@@ -1121,7 +1128,7 @@ def create_atomic_private_settlement_client_mixin(
                 body = _read_bounded_response(response, maximum_bytes)
                 parsed = _parse_exact_json_object(
                     body, "atomic private settlement response",
-                    retained_proof=route.endswith("/retained-proof"),
+                    proof_response=route.endswith(("/committee-proof", "/retained-proof")),
                 )
                 if frozenset(parsed) != _response_fields(route):
                     raise ValueError("settlement response has unexpected public fields")

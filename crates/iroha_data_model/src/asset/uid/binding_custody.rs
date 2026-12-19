@@ -20,6 +20,9 @@ pub enum AssetUidBindingDecodeError {
     /// The unchanged canonical field error.
     #[error(transparent)]
     Codec(#[from] norito::Error),
+    /// Original pool or allocator refusal for UID policy rosters and quantities.
+    #[error(transparent)]
+    Allocation(#[from] iroha_allocation::ChargedBufferError),
     /// Changed source, incomplete destination, or consumed original owner.
     #[error("asset UID binding destination: {0}")]
     Invariant(&'static str),

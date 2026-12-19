@@ -1,7 +1,6 @@
 import Iroha.Isi.Kaigi.RelayRegistry
 
-/-! `ReportKaigiRelayHealth`. The relay must be named by the call's manifest; neither the manifest's
-expiry nor the relay's registration is consulted. -/
+/-! `ReportKaigiRelayHealth`. Only a currently usable registered route admits health reports. -/
 
 namespace Iroha.Isi.Kaigi
 
@@ -45,7 +44,7 @@ def reported (ctx : Ctx) (f : State) (l : Ledger) (a : HealthArgs) (x : Feedback
 
 def healthBody (ctx : Ctx) (who : AccountId) (a : HealthArgs) : Body := fun f l r =>
   if sharesFresh f.lineage l who r.host = some true ∧ r.ended = false ∧
-      (r.manifest.any fun m => m.hops.any fun h => h.relay == a.relay) = true ∧
+      (r.manifest.any fun m => manifestLive ctx f l m && m.hops.any fun h => h.relay == a.relay) = true ∧
       r.createdAt ≤ a.at_ ∧ a.at_ ≤ ctx.now then
     reported ctx f l a (feedbackOf who r a) else none
 
@@ -69,14 +68,14 @@ theorem reportHealth_within (ctx : Ctx) (who : AccountId) (a : HealthArgs) :
 theorem healthBody_cases {ctx : Ctx} {who : AccountId} {a : HealthArgs} {f : State} {l : Ledger}
     {r : Record} {e : Edit} (h : healthBody ctx who a f l r = some e) :
     sharesFresh f.lineage l who r.host = some true ∧ r.ended = false ∧
-      (∃ m, r.manifest = some m ∧ ∃ x ∈ m.hops, x.relay = a.relay) ∧ r.createdAt ≤ a.at_ ∧
+      (∃ m, r.manifest = some m ∧ manifestLive ctx f l m = true ∧ ∃ x ∈ m.hops, x.relay = a.relay) ∧ r.createdAt ≤ a.at_ ∧
       a.at_ ≤ ctx.now ∧ e.record = none ∧ ∃ d, relayDomain f l a.relay = some d ∧
         (e.effect = id ∨ e.effect = fun f => withFeedback f d a.relay (feedbackOf who r a)) := by
   unfold healthBody at h
   split at h
   · rename_i hc
     obtain ⟨h1, h2, h3, h4, h5⟩ := hc
-    simp only [Option.any_eq_true, List.any_eq_true, beq_iff_eq] at h3
+    simp only [Option.any_eq_true, Bool.and_eq_true, List.any_eq_true, beq_iff_eq] at h3
     unfold reported at h
     split at h
     · simp only [Option.bind_eq_some_iff] at h
@@ -106,7 +105,7 @@ theorem reportHealth_authority {ctx : Ctx} {who : AccountId} {a : HealthArgs} {w
     (h : (reportHealth ctx who a).run w = .ok ((), w')) :
     ∃ r, stored ctx w.fam a.id = some r ∧ r.ended = false ∧
       sharesFresh w.fam.lineage w.ledger who r.host = some true ∧ r.createdAt ≤ a.at_ ∧
-      a.at_ ≤ ctx.now ∧ (∃ m, r.manifest = some m ∧ ∃ x ∈ m.hops, x.relay = a.relay) ∧
+      a.at_ ≤ ctx.now ∧ (∃ m, r.manifest = some m ∧ manifestLive ctx w.fam w.ledger m = true ∧ ∃ x ∈ m.hops, x.relay = a.relay) ∧
       w'.fam.calls = w.fam.calls := by
   obtain ⟨_, r, s, e, h⟩ := reportHealth_ok.1 h
   obtain ⟨h1, h2, h3, h4, h5, h6, d, _, h7⟩ := healthBody_cases h.action

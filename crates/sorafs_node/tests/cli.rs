@@ -531,8 +531,16 @@ fn sorafs_node_cli_ingest_por_flow() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(norito::json::Value::as_str),
         Some("e725de3d9e31f4d5150cb9f26122f7e4ca1c21b177c1c27a3e7047ae7832a9da")
     );
+    assert_eq!(
+        value.get("status").and_then(norito::json::Value::as_str),
+        Some("metadata_valid")
+    );
+    assert!(
+        fs::read_dir(&storage_dir)?.next().is_none(),
+        "offline diagnostics must not write a live checkpoint"
+    );
     let verdict = value
-        .get("verdict")
+        .get("claimed_verdict")
         .and_then(norito::json::Value::as_object)
         .expect("verdict summary present");
     assert_eq!(
@@ -616,7 +624,7 @@ fn sorafs_node_cli_ingest_por_replays_proof() -> Result<(), Box<dyn std::error::
         norito::json::from_str(por_stdout.trim()).expect("por JSON");
     assert_eq!(
         por_json.get("status").and_then(norito::json::Value::as_str),
-        Some("accepted")
+        Some("metadata_valid")
     );
     let digest_hex = hex::encode(manifest_digest);
     assert_eq!(

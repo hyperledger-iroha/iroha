@@ -15,6 +15,8 @@ impl Client {
     /// # Errors
     /// Noncanonical selector/response, unavailable exact cut, authorization failure, original
     /// request deadline/response cap or local decoding resource refusal.
+    /// After admission handling, a non-200 reply returns [`NativeReadHttpError`]
+    /// with the HTTP status only. It cannot authorize another read.
     pub async fn get_private_settlement_context_async(
         &self,
         height: std::num::NonZeroU64,
@@ -79,6 +81,11 @@ impl Client {
                 drop(response);
                 tokio::time::sleep(delay).await;
                 continue;
+            }
+            if response.status() != StatusCode::OK {
+                // Do not retain a provider's error body or diagnostic headers
+                // in a wallet report. Preserve the typed admission errors above.
+                return Err(NativeReadHttpError::new(response.status()).into());
             }
             let body = Self::bounded_norito_response_body(
                 &response,

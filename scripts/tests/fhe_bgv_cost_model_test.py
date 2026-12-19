@@ -268,9 +268,43 @@ class TrackedSummaryTest(unittest.TestCase):
         with redirect_stderr(StringIO()) as stderr:
             self.assertEqual(MODEL.main(["--check", "--summary", str(ROOT / "specs" / "missing.json")]), 1)
         self.assertIn("is missing", stderr.getvalue())
-        for operation in (["--write"], ["--rederive"], ["--build", "run"], ["--tables"], ["--plan"]):
-            with self.subTest(operation=operation), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-                MODEL.main(["--check", *operation])
+        for mode in ("--check", "--require-security-floor"):
+            for operation in (["--write"], ["--rederive"], ["--build", "run"], ["--tables"], ["--plan"]):
+                with self.subTest(mode=mode, operation=operation), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    MODEL.main([mode, *operation])
+
+    def test_security_floor_separates_incomplete_evidence_from_consistency(self) -> None:
+        with redirect_stdout(StringIO()) as stdout:
+            self.assertEqual(MODEL.main(["--check", "--require-security-floor"]), 1)
+        report = stdout.getvalue()
+        self.assertIn("consistent", report)
+        self.assertIn("128-bit floor", report)
+        for name, count in ((AFFINE, 24), (BOUNDED, 42), (REFRESH, 14)):
+            self.assertIn(f"{MODEL.REVIEW_PROFILES[name]}  {count} of 60 estimates  inconclusive", report)
+
+    def test_security_floor_requires_each_verified_review_profile(self) -> None:
+        summary = tracked_summary()
+        estimator = summary["security_estimate"]["lattice_estimator"]
+        blocks = {**estimator["profiles"], **estimator["proposals"]["shapes"]}
+        # Simulate completed verdicts at the reporting boundary.
+        for name in MODEL.REVIEW_PROFILES.values():
+            blocks[name]["joint_screen"] = "meets_floor"
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            self.assertEqual(MODEL.check_review_floor(summary), 0)
+            for name in MODEL.REVIEW_PROFILES.values():
+                for screen in ("inconclusive", "rejected", "unknown"):
+                    blocks[name]["joint_screen"] = screen
+                    self.assertEqual(MODEL.check_review_floor(summary), 1)
+                blocks[name]["joint_screen"] = "meets_floor"
+            # A file claiming these verdicts must fail before the reporting boundary.
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "summary.json"
+                path.write_text(json.dumps(summary))
+                with patch.object(MODEL, "check_review_floor") as report:
+                    self.assertEqual(MODEL.main(["--require-security-floor", "--summary", str(path)]), 1)
+                    report.assert_not_called()
+            del estimator["profiles"][BOUNDED]
+            self.assertEqual(MODEL.check_review_floor(summary), 1)
 
     def test_tracked_summary_matches_the_source_tree_and_its_own_measurements(self) -> None:
         self.assertEqual(MODEL.check_summary(tracked_summary()), [])
@@ -461,9 +495,12 @@ class TrackedSummaryTest(unittest.TestCase):
         usvp["ADPS16"]["attacks"]["usvp"]["log2_cost"]["value"] += 30
         self.assertIn(expected, MODEL.check_summary(mutated))
         mutated = copy.deepcopy(summary)
-        verdict = mutated["security_estimate"]["lattice_estimator"]["profiles"][REFRESH]["verdict"]["ADPS16"]
+        verdict = mutated["security_estimate"]["lattice_estimator"]["profiles"][REFRESH]["verdict"]["ADPS16-quantum"]
         self.assertFalse(verdict["meets_design_target_on_the_attacks_with_a_cost"])
         verdict["meets_design_target_on_the_attacks_with_a_cost"] = True
+        self.assertIn(expected, MODEL.check_summary(mutated))
+        mutated = copy.deepcopy(summary)
+        mutated["security_estimate"]["lattice_estimator"]["profiles"][BOUNDED]["joint_screen"] = "meets_floor"
         self.assertIn(expected, MODEL.check_summary(mutated))
         mutated = copy.deepcopy(summary)
         mutated["security_estimate"]["lattice_estimator"]["not_covered"].pop()
@@ -1091,6 +1128,9 @@ class EstimatorRecordTest(unittest.TestCase):
         index = next(index for index, line in enumerate(tracked) if line.startswith("RESULT "))
         original = json.loads(tracked[index][len("RESULT "):])
         substitutions = (
+            ({"model": "none", "attack": "usvp"}, "wrong cost model"),
+            ({"model": "ADPS16-quantum", "attack": "bkw"}, "wrong cost model"),
+            ({"log2_rop": 128.0}, "at the floor requires higher precision"),
             ({"cost": None}, "no cost dictionary"),
             ({"cost": []}, "no cost dictionary"),
             ({"status": None}, "unknown status"),
@@ -1166,7 +1206,8 @@ class EstimatorRecordTest(unittest.TestCase):
     def test_the_verdicts_follow_the_design_target(self) -> None:
         estimator = tracked_summary()["security_estimate"]["lattice_estimator"]
         self.assertEqual(estimator["design_target"]["classical_bits"]["value"], 128)
-        self.assertEqual(estimator["design_target"]["required_cost_models"], ["BDGL16", "ADPS16"])
+        self.assertEqual(estimator["design_target"]["quantum_bits"]["value"], 128)
+        self.assertEqual(estimator["design_target"]["required_cost_models"], ["BDGL16", "ADPS16", "ADPS16-quantum"])
         self.assertEqual(estimator["design_target"]["required_instances"], ["Q:n", "QP:n", "QP:oo"])
         for name, block in estimator["profiles"].items():
             for model in MODEL.ESTIMATOR_MODELS:
@@ -1178,16 +1219,13 @@ class EstimatorRecordTest(unittest.TestCase):
                 )
                 self.assertLessEqual(verdict["minimum_log2_cost"]["value"], lowest)
                 self.assertTrue(verdict["minimum_instance"].startswith("QP"), (name, model))
-                if model in MODEL.ESTIMATOR_CLASSICAL_MODELS:
-                    self.assertEqual(
-                        verdict["meets_design_target_on_the_attacks_with_a_cost"],
-                        verdict["minimum_log2_cost"]["value"] >= 128,
-                    )
-                    self.assertAlmostEqual(
-                        verdict["margin_bits"]["value"], verdict["minimum_log2_cost"]["value"] - 128, places=3
-                    )
-                else:
-                    self.assertNotIn("meets_design_target_on_the_attacks_with_a_cost", verdict)
+                self.assertEqual(
+                    verdict["meets_design_target_on_the_attacks_with_a_cost"],
+                    verdict["minimum_log2_cost"]["value"] >= 128,
+                )
+                self.assertAlmostEqual(
+                    verdict["margin_bits"]["value"], verdict["minimum_log2_cost"]["value"] - 128, places=3
+                )
             # The quantum exponent is below the classical one of the same model family.
             self.assertLess(
                 block["verdict"]["ADPS16-quantum"]["minimum_log2_cost"]["value"],
@@ -1202,7 +1240,7 @@ class EstimatorRecordTest(unittest.TestCase):
         self.assertTrue(verdicts[BOUNDED]["ADPS16"]["meets_design_target_on_the_attacks_with_a_cost"])
         self.assertFalse(verdicts[REFRESH]["ADPS16"]["meets_design_target_on_the_attacks_with_a_cost"])
         self.assertEqual(
-            {name: estimator["profiles"][name]["classical_screen"] for name in verdicts},
+            {name: estimator["profiles"][name]["joint_screen"] for name in verdicts},
             {AFFINE: "rejected", BOUNDED: "inconclusive", REFRESH: "rejected"},
         )
         # Nothing of this qualifies a profile, and the limits are stated beside the numbers.
@@ -1211,10 +1249,10 @@ class EstimatorRecordTest(unittest.TestCase):
         for phrase in ("ring structure", "circular-security", "not sampled honestly", "side channels", "maximum shape", "review"):
             self.assertIn(phrase, limits)
 
-    def test_classical_screen_checks_both_models_all_exposures_and_model_free_attacks(self) -> None:
+    def test_joint_screen_checks_every_model_exposure_and_model_free_attack(self) -> None:
         complete = {}
         for exposure in MODEL.ESTIMATOR_INSTANCES:
-            for model in MODEL.ESTIMATOR_CLASSICAL_MODELS:
+            for model in MODEL.ESTIMATOR_MODELS:
                 for attack in MODEL.ESTIMATOR_LATTICE_ATTACKS:
                     complete[AFFINE, exposure, model, attack] = dict(status="ok", log2_rop=128, cost={})
             for attack in MODEL.ESTIMATOR_MODEL_FREE_ATTACKS:
@@ -1226,27 +1264,28 @@ class EstimatorRecordTest(unittest.TestCase):
                 exposure: MODEL._instance_block(results, AFFINE, exposure, profile)
                 for exposure in MODEL.ESTIMATOR_INSTANCES
             }
-            return MODEL._classical_screen(MODEL._verdict_block(instances))
+            return MODEL._joint_screen(MODEL._verdict_block(instances))
 
         self.assertEqual(screen(complete), "meets_floor")  # Equality and infinite costs clear the floor.
         self.assertEqual(screen({}), "inconclusive")
-        for exposure in MODEL.ESTIMATOR_INSTANCES:
-            for model, attack in (("BDGL16", "bdd_hybrid"), ("ADPS16", "usvp"), ("none", "bkw")):
-                with self.subTest(exposure=exposure, model=model):
-                    key = (AFFINE, exposure, model, attack)
-                    results = complete.copy()
-                    del results[key]
-                    self.assertEqual(screen(results), "inconclusive")
-                    results[key] = dict(status="timeout", message="time limit", seconds=1)
-                    self.assertEqual(screen(results), "inconclusive")
-                    results[key] = dict(status="ok", log2_rop=127.99, cost={})
-                    # A different missing attack cannot rescue the rejected parameters.
-                    del results[AFFINE, exposure, "BDGL16", "dual"]
-                    self.assertEqual(screen(results), "rejected")
+        self.assertEqual(len(complete), 60)
+        for key in complete:
+            with self.subTest(key=key):
+                results = complete.copy()
+                del results[key]
+                self.assertEqual(screen(results), "inconclusive")
+                results[key] = dict(status="timeout", message="time limit", seconds=1)
+                self.assertEqual(screen(results), "inconclusive")
+                # This appears as 128.0 in the table. The screen uses the minimum directly.
+                results[key] = dict(status="ok", log2_rop=math.nextafter(128.0, 0), cost={})
+                self.assertEqual(screen(results), "rejected")
+                # A different missing attack cannot rescue the rejected parameters.
+                del results[next(other for other in complete if other != key)]
+                self.assertEqual(screen(results), "rejected")
         only_infinite = {key: dict(status="ok", log2_rop="oo", cost={}) for key in complete}
         self.assertEqual(screen(only_infinite), "meets_floor")
         complete[AFFINE, "QP:oo", "ADPS16-quantum", "bdd"] = dict(status="ok", log2_rop=32, cost={})
-        self.assertEqual(screen(complete), "meets_floor")
+        self.assertEqual(screen(complete), "rejected")
 
     def test_the_core_svp_sanity_numbers_are_kept_and_compared(self) -> None:
         summary = tracked_summary()
@@ -1336,6 +1375,8 @@ class EstimatorRecordTest(unittest.TestCase):
             (root / MODEL.ESTIMATOR_OUTPUT).unlink()
             self.assertEqual(MODEL.estimator_block(root)["status"], "not_run")
             self.assertEqual(MODEL.check_summary(summary, root), [f"{MODEL.ESTIMATOR_OUTPUT} is missing"])
+            with self.assertRaisesRegex(ValueError, "is missing"):
+                MODEL.rederive(summary, root)
 
     def test_the_numbers_quoted_in_the_crate_documentation_are_those_of_the_summary(self) -> None:
         estimator = tracked_summary()["security_estimate"]["lattice_estimator"]
@@ -1371,29 +1412,58 @@ class EstimatorRecordTest(unittest.TestCase):
         self.assertEqual(MODEL._variation_of((16, 257, (50, 40), (60, 2), 2)), (REFRESH, "main_primes"))
         self.assertIsNone(MODEL._variation_of((14, 257, (50, 4), (60, 3), 2)))
         proposals = tracked_summary()["security_estimate"]["lattice_estimator"]["proposals"]
-        self.assertIn("not changes", proposals["status"])
-        self.assertEqual(set(proposals["shortfalls_and_smallest_changes"]), set(MODEL.CANDIDATES))
+        self.assertIn("no production qualification", proposals["status"])
+        self.assertEqual(set(proposals["shortfall_bits_by_model"]), set(MODEL.CANDIDATES))
         # No shape of the proposals is a pinned profile, and each names the candidate it varies.
         for name, block in proposals["shapes"].items():
             self.assertNotIn(name, MODEL.estimated_profiles())
             self.assertIn(block["varies"]["candidate"], MODEL.CANDIDATES)
-        # A shortfall is recorded exactly where a classical verdict fails, with a change that meets it.
+        # Every failing model contributes its own shortfall.
         estimator = tracked_summary()["security_estimate"]["lattice_estimator"]
         for name in MODEL.CANDIDATES:
             failing = {
                 model
-                for model in MODEL.ESTIMATOR_CLASSICAL_MODELS
+                for model in MODEL.ESTIMATOR_MODELS
                 if not estimator["profiles"][name]["verdict"][model]["meets_design_target_on_the_attacks_with_a_cost"]
             }
-            shortfalls = proposals["shortfalls_and_smallest_changes"][name]
+            shortfalls = proposals["shortfall_bits_by_model"][name]
             self.assertEqual(set(shortfalls), failing, name)
             for model, entry in shortfalls.items():
-                self.assertGreater(entry["shortfall_bits"]["value"], 0)
-                chain = entry["longest_chain_clearing_this_model_on_completed_attacks_at_the_same_degree"]
-                self.assertTrue(chain["the_next_longer_chain_is_recorded_and_fails"], (name, model))
-                shape = proposals["shapes"][chain["shape"]]
-                self.assertTrue(shape["verdict"][model]["meets_design_target_on_the_attacks_with_a_cost"])
-                self.assertLess(chain["main_primes"]["value"], MODEL.CANDIDATES[name][2][1])
+                self.assertGreater(entry["value"], 0)
+                self.assertAlmostEqual(
+                    entry["value"], 128 - estimator["profiles"][name]["verdict"][model]["minimum_log2_cost"]["value"]
+                )
+
+    def test_quantum_shortfall_rejects_otherwise_plausible_chain(self) -> None:
+        summary = tracked_summary()
+        proposals = summary["security_estimate"]["lattice_estimator"]["proposals"]
+        name = "bgv.derive.n16.t257.q26x50.p2x60"
+        shape = proposals["shapes"][name]
+        for model in ("ADPS16", "BDGL16"):
+            self.assertTrue(shape["verdict"][model]["meets_design_target_on_the_attacks_with_a_cost"])
+        self.assertFalse(shape["verdict"]["ADPS16-quantum"]["meets_design_target_on_the_attacks_with_a_cost"])
+        self.assertEqual(shape["joint_screen"], "rejected")
+        row = next(line for line in MODEL.estimator_proposal_table(summary).splitlines() if name in line)
+        self.assertIn("| rejected |", row)
+        self.assertEqual(proposals["shapes"]["bgv.derive.n14.t257.q4x50.p2x60"]["joint_screen"], "inconclusive")
+
+    def test_rust_view_binds_each_review_to_its_own_identity_and_evidence(self) -> None:
+        summary = tracked_summary()
+        estimator = summary["security_estimate"]["lattice_estimator"]
+        proposals = estimator["proposals"]
+        view = MODEL.model_vectors_text(summary)
+        for name, degree in ((AFFINE, 15), (BOUNDED, 16), (REFRESH, 17)):
+            with self.subTest(name=name):
+                shape = (degree, *MODEL.CANDIDATES[name][1:])
+                review_name = proposals["review_profiles"][name]
+                review = {**estimator["profiles"], **proposals["shapes"]}[review_name]
+                self.assertEqual(review["profile_identity"], MODEL.profile_identity(shape))
+                self.assertEqual(review["joint_screen"], "inconclusive")
+                section = view.split(f"[candidate {name}]\n")[1].split("\n\n")[0].splitlines()
+                self.assertIn("security_floor_bits = 128", section)
+                self.assertIn(f"joint_screen = {estimator['profiles'][name]['joint_screen']}", section)
+                self.assertIn(f"review_identity = {review['profile_identity']}", section)
+                self.assertIn("review_joint_screen = inconclusive", section)
 
 
 if __name__ == "__main__":

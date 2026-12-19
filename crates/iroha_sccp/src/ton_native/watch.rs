@@ -4,6 +4,8 @@
 //! must pass the Core original-state forgery verifier before it can be submitted.
 
 use super::*;
+use crate::light_client::proof::SccpRotationObservationV1;
+use iroha_data_model::sccp::deployment::SccpCommitteePinV1;
 
 /// Exact transaction position used only to continue an untrusted account history scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,17 +30,14 @@ pub struct Certificate {
 /// Untrusted destination progress observation; never a consensus or funding fact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
-    /// A reported successor and its expiry.
-    Rotation {
-        /// Installed generation.
-        generation: u64,
-        /// Reported absolute expiry.
-        until_ms: u64,
-    },
+    /// A reported successor and its installing checkpoint in the same transaction.
+    Rotation(SccpRotationObservationV1),
     /// A reported stored checkpoint.
     Checkpoint {
         /// Checkpoint height.
         height: u64,
+        /// Header identifier published by the minter at this height.
+        checkpoint_id: H256,
     },
     /// A reported permanent latch.
     Latch {
@@ -114,10 +113,7 @@ fn skip_balance(reader: &mut TonBitReader<'_>) -> Option<()> {
 /// The proof's shard-state account key must equal the requested basechain account.
 #[must_use]
 pub fn account_cursor(network: SccpNetworkV1, proof: &[u8], account: &H256) -> Option<Cursor> {
-    let boc = parse_ton_boc(proof)?;
-    if boc.roots.is_empty() || boc.roots.len() > 2 {
-        return None;
-    }
+    let boc = parse_ton_boc_with_root_slots(proof, &Memory::detached(), &mut [0; 2])?;
     let mut found = None;
     for root in &boc.roots {
         let index = ton_virtual_root_index(&boc, *root)?;
@@ -144,7 +140,7 @@ pub fn account_cursor(network: SccpNetworkV1, proof: &[u8], account: &H256) -> O
             hash: leaf.read_h256()?,
             lt: leaf.read_u64(64)?,
         };
-        if !leaf.exhausted() || cursor.lt == 0 || found.is_some() {
+        if !leaf.exhausted() || cursor.lt == 0 || !nonzero(&cursor.hash) || found.is_some() {
             return None;
         }
         found = Some(cursor);
@@ -187,7 +183,37 @@ pub fn certificates(
     visit: impl FnMut(Certificate) -> bool,
     observe: impl FnMut(Progress),
 ) -> Result<Option<Cursor>, CertificatePageError> {
-    visit_page(bytes, account, cursor, visit, observe, |_| true, |_| true)
+    certificates_since(bytes, account, cursor, None, visit, observe)
+}
+
+/// Follow a page of new transactions back to the keeper's previously observed tip.
+///
+/// With a saved tip, return `None` only when the page contains an exact link
+/// to it. Continue checking the whole page even when that link is interior.
+/// Without a saved tip, follow the ordinary [`certificates`] discovery rules.
+///
+/// # Errors
+/// Refuses stale starts, missing or conflicting links, malformed pages and visitor refusal.
+pub fn certificates_since(
+    bytes: &[u8],
+    account: &H256,
+    cursor: Cursor,
+    saved: Option<Cursor>,
+    visit: impl FnMut(Certificate) -> bool,
+    observe: impl FnMut(Progress),
+) -> Result<Option<Cursor>, CertificatePageError> {
+    if saved.is_some_and(|tip| tip.lt == 0 || !nonzero(&tip.hash) || cursor.lt <= tip.lt) {
+        return Err(CertificatePageError::InvalidPage);
+    }
+    visit_page(
+        bytes,
+        account,
+        (cursor, saved),
+        visit,
+        observe,
+        |_| true,
+        |_| true,
+    )
 }
 
 /// Discover final mint/void effects in one bounded, hash-linked transaction page.
@@ -201,7 +227,15 @@ pub fn terminal_events(
     cursor: Cursor,
     visit: impl FnMut(TerminalObservation) -> bool,
 ) -> Result<Option<Cursor>, CertificatePageError> {
-    visit_page(bytes, account, cursor, |_| true, |_| {}, visit, |_| true)
+    visit_page(
+        bytes,
+        account,
+        (cursor, None),
+        |_| true,
+        |_| {},
+        visit,
+        |_| true,
+    )
 }
 
 /// Discover successful burns causally bound to their original wallet notification.
@@ -215,7 +249,15 @@ pub fn burns(
     cursor: Cursor,
     visit: impl FnMut(BurnObservation) -> bool,
 ) -> Result<Option<Cursor>, CertificatePageError> {
-    visit_page(bytes, account, cursor, |_| true, |_| {}, |_| true, visit)
+    visit_page(
+        bytes,
+        account,
+        (cursor, None),
+        |_| true,
+        |_| {},
+        |_| true,
+        visit,
+    )
 }
 
 fn burn_notification(
@@ -251,18 +293,17 @@ fn burn_notification(
 fn visit_page(
     bytes: &[u8],
     account: &H256,
-    cursor: Cursor,
+    (cursor, saved): (Cursor, Option<Cursor>),
     mut visit: impl FnMut(Certificate) -> bool,
     mut observe: impl FnMut(Progress),
     mut terminal: impl FnMut(TerminalObservation) -> bool,
     mut burn: impl FnMut(BurnObservation) -> bool,
 ) -> Result<Option<Cursor>, CertificatePageError> {
-    let boc = parse_ton_boc(bytes).ok_or(CertificatePageError::InvalidPage)?;
-    if boc.roots.is_empty() || boc.roots.len() > 16 {
-        return Err(CertificatePageError::InvalidPage);
-    }
+    let boc = parse_ton_boc_with_root_slots(bytes, &Memory::detached(), &mut [0; 16])
+        .ok_or(CertificatePageError::InvalidPage)?;
     let hashes = ton_boc_cell_hashes(&boc).ok_or(CertificatePageError::InvalidPage)?;
     let mut expected = cursor;
+    let mut joined = false;
     for root in &boc.roots {
         let cell = boc
             .cells
@@ -277,36 +318,64 @@ fn visit_page(
         {
             return Err(CertificatePageError::InvalidPage);
         }
-        let mut reader = TonBitReader::new(cell).ok_or(CertificatePageError::InvalidPage)?;
-        if reader.read_u64(4) != Some(7)
-            || reader.read_h256() != Some(*account)
-            || reader.read_u64(64) != Some(expected.lt)
-        {
-            return Err(CertificatePageError::InvalidPage);
-        }
+        let record = ton_account_transaction(&boc, *root, *account, expected.lt)
+            .ok_or(CertificatePageError::InvalidPage)?;
         let previous = Cursor {
-            hash: reader
-                .read_h256()
-                .ok_or(CertificatePageError::InvalidPage)?,
-            lt: reader
-                .read_u64(64)
-                .ok_or(CertificatePageError::InvalidPage)?,
+            hash: record.previous_hash,
+            lt: record.previous_lt,
         };
-        if previous.lt >= expected.lt {
+        if (previous.lt != 0) != nonzero(&previous.hash) {
             return Err(CertificatePageError::InvalidPage);
         }
-        if let Some(transaction) = ton_parse_transaction(&boc, *root, *account, expected.lt) {
+        // A descending chain must land on the saved hash before crossing
+        // its logical time. This includes the final edge out of the page.
+        if !joined
+            && let Some(tip) = saved
+            && previous.lt <= tip.lt
+        {
+            if previous != tip {
+                return Err(CertificatePageError::InvalidPage);
+            }
+            joined = true;
+        }
+        if let Some(transaction) = record.for_event() {
             for index in 0..transaction.out_message_count {
                 let message = ton_transaction_out_message(&boc, transaction, index)
                     .ok_or(CertificatePageError::InvalidPage)?;
                 if let Some(body) = ton_sccp_ext_out_body(&boc, message, account) {
                     let mut probe = body.clone();
-                    if probe.read_u64(32) == Some(0x5343_4346) {
+                    let opcode = probe.read_u64(32);
+                    if opcode == Some(0x5343_4346) {
                         let cert = certificate_body(&boc, body)
                             .ok_or(CertificatePageError::InvalidPage)?;
                         if !visit(cert) {
                             return Err(CertificatePageError::VisitorRefused);
                         }
+                    } else if opcode == Some(u64::from(TON_SCCP_ROTATED_OP)) {
+                        let Some(TonSccpEventV1::Rotation {
+                            generation,
+                            committee_root,
+                            until_ms,
+                            start_height,
+                            checkpoint_id,
+                            source_time_ms,
+                        }) = ton_parse_sccp_rotation(&boc, transaction, index, account, probe)
+                        else {
+                            return Err(CertificatePageError::InvalidPage);
+                        };
+                        if ton_transaction_succeeded(&boc, transaction) != Some(true) {
+                            return Err(CertificatePageError::InvalidPage);
+                        }
+                        observe(Progress::Rotation(SccpRotationObservationV1 {
+                            installed: SccpCommitteePinV1 {
+                                generation,
+                                committee_root,
+                                until_ms,
+                                start_height,
+                            },
+                            checkpoint_id,
+                            source_time_ms,
+                        }));
                     } else if let Some(event) = terminal_body(body.clone()) {
                         if ton_transaction_succeeded(&boc, transaction) != Some(true) {
                             return Err(CertificatePageError::InvalidPage);
@@ -355,7 +424,7 @@ fn visit_page(
         }
         expected = previous;
     }
-    Ok((expected.lt != 0).then_some(expected))
+    Ok((!joined && expected.lt != 0).then_some(expected))
 }
 
 fn terminal_body(mut body: TonBitReader<'_>) -> Option<TerminalEvent> {
@@ -376,20 +445,13 @@ fn terminal_body(mut body: TonBitReader<'_>) -> Option<TerminalEvent> {
 
 fn progress_body(mut body: TonBitReader<'_>) -> Option<Progress> {
     let event = match body.read_u64(32)? {
-        0x5343_5252 => {
-            let generation = body.read_u64(64)?;
-            body.read_h256()?;
-            let until_ms = body.read_u64(64)?;
-            body.read_u64(64)?;
-            Progress::Rotation {
-                generation,
-                until_ms,
-            }
-        }
-        0x5343_4b4e => {
+        value if value == u64::from(TON_SCCP_CHECKPOINTED_OP) => {
             let height = body.read_u64(64)?;
-            body.read_h256()?;
-            Progress::Checkpoint { height }
+            let checkpoint_id = body.read_h256()?;
+            Progress::Checkpoint {
+                height,
+                checkpoint_id,
+            }
         }
         0x5343_4c54 => {
             if !(1..=3).contains(&body.read_u64(8)?) {
@@ -458,6 +520,151 @@ fn certificate_body(boc: &TonBoc, mut body: TonBitReader<'_>) -> Option<Certific
 mod tests {
     use super::*;
     use crate::test_support::ton::{BitsV1, CellArenaV1, LeafV1, hashmap_edge, key_bits};
+
+    // Frame the fixture graphs as one liteserver BoC, with a root per item
+    // and all cell references relative to the combined table.
+    fn discovery_boc(items: &[&[u8]]) -> Vec<u8> {
+        let mut roots = Vec::new();
+        let mut data = Vec::new();
+        let mut count = 0;
+        for item in items {
+            let graph = parse_ton_boc(item).unwrap();
+            roots.push(u8::try_from(count + graph.roots[0]).unwrap());
+            for cell in &graph.cells {
+                data.extend([cell.descriptor, cell.data_descriptor]);
+                data.extend_from_slice(&cell.data);
+                data.extend(cell.refs.iter().map(|r| u8::try_from(count + r).unwrap()));
+            }
+            count += graph.cells.len();
+        }
+        let mut wire = TON_BOC_MAGIC.to_vec();
+        wire.extend([
+            1,
+            2,
+            u8::try_from(count).unwrap(),
+            u8::try_from(roots.len()).unwrap(),
+            0,
+        ]);
+        wire.extend(u16::try_from(data.len()).unwrap().to_be_bytes());
+        wire.extend(roots);
+        wire.extend(data);
+        wire
+    }
+
+    #[test]
+    fn transaction_page_follows_sixteen_exact_links_to_a_cached_installation() {
+        use crate::test_support::ton::{SyntheticTonChainV1, SyntheticTonEventV1};
+        let account = [7; 32];
+        let (wire, hash) = SyntheticTonChainV1::transaction_boc(
+            &account,
+            1,
+            &SyntheticTonEventV1::Rotation {
+                generation: 8,
+                committee_root: [3; 32],
+                until_ms: 50_000,
+                start_height: 10,
+                now: 10,
+                checkpoint: Some((account, 9, [4; 32])),
+            },
+            true,
+        );
+        let mut history = vec![(Cursor { lt: 1, hash }, wire)];
+        let mut arena = CellArenaV1::new();
+        let auxiliary = arena.cell(BitsV1::new().bit(false).bit(false), &[]);
+        let update = arena.cell(
+            BitsV1::new().uint(0x72, 8).bytes(&[1; 32]).bytes(&[2; 32]),
+            &[],
+        );
+        let description = arena.cell(&BitsV1::new(), &[]);
+        // Distinct transactions need not occupy consecutive logical times.
+        for lt in (3..=33_u64).step_by(2) {
+            let previous = history.last().unwrap().0;
+            let mut bits = BitsV1::new();
+            bits.uint(7, 4)
+                .bytes(&account)
+                .uint(u128::from(lt), 64)
+                .bytes(&previous.hash)
+                .uint(u128::from(previous.lt), 64)
+                .uint(10, 32)
+                .uint(0, 15)
+                .uint(2, 2)
+                .uint(2, 2)
+                .zero_currency();
+            let tx = arena.cell(&bits, &[auxiliary, update, description]);
+            history.push((
+                Cursor {
+                    lt,
+                    hash: arena.hash(tx),
+                },
+                arena.boc(tx),
+            ));
+        }
+        history.reverse();
+        let items: Vec<_> = history.iter().map(|(_, wire)| wire.as_slice()).collect();
+        let read = |items: &[&[u8]], cursor| {
+            let mut seen = Vec::new();
+            let next = certificates(
+                &discovery_boc(items),
+                &account,
+                cursor,
+                |_| panic!("cached installation"),
+                |progress| seen.push(progress),
+            );
+            (next, seen)
+        };
+        assert_eq!(
+            read(&items[..16], history[0].0),
+            (Ok(Some(history[16].0)), vec![])
+        );
+        let (next, seen) = read(&items[1..], history[1].0);
+        assert_eq!(next, Ok(None));
+        assert!(
+            matches!(seen.as_slice(), [Progress::Checkpoint { height: 9, .. }, Progress::Rotation(pair)] if pair.installed.generation == 8)
+        );
+        let invalid = (Err(CertificatePageError::InvalidPage), vec![]);
+        assert_eq!(read(&items, history[0].0), invalid);
+        let mut page = items[1..].to_vec();
+        page.swap(2, 3);
+        assert_eq!(read(&page, history[1].0), invalid);
+        page.remove(3);
+        assert_eq!(read(&page, history[1].0), invalid);
+
+        let catch_up = |items: &[&[u8]], cursor, saved| {
+            certificates_since(
+                &discovery_boc(items),
+                &account,
+                cursor,
+                Some(saved),
+                |_| panic!("cached installation"),
+                |_| {},
+            )
+        };
+        let tip = history[0].0;
+        let saved = history[16].0;
+        assert_eq!(catch_up(&items[..8], tip, saved), Ok(Some(history[8].0)));
+        assert_eq!(catch_up(&items[8..16], history[8].0, saved), Ok(None));
+        assert_eq!(catch_up(&items[..16], tip, history[5].0), Ok(None));
+        let invalid = Err(CertificatePageError::InvalidPage);
+        // Even the last edge and an edge interior to the page must match
+        // both fields of the saved tip. A jump over its time is a gap.
+        for index in [5, 16] {
+            let known = history[index].0;
+            let mut conflicting = known;
+            conflicting.hash[0] ^= 1;
+            assert_eq!(catch_up(&items[..16], tip, conflicting), invalid);
+            let skipped = Cursor {
+                lt: known.lt + 1,
+                ..known
+            };
+            assert_eq!(catch_up(&items[..16], tip, skipped), invalid);
+        }
+        for stale in [tip, history[1].0] {
+            assert_eq!(catch_up(&items[1..], history[1].0, stale), invalid);
+        }
+        let mut bad_tail = items[..16].to_vec();
+        bad_tail.swap(8, 9);
+        assert_eq!(catch_up(&bad_tail, tip, history[5].0), invalid);
+    }
 
     #[test]
     fn burn_discovery_binds_original_notification_query_and_wallet() {
@@ -739,33 +946,161 @@ mod tests {
     }
 
     #[test]
+    fn rotation_discovery_requires_the_adjacent_checkpoint_and_successful_transaction() {
+        use crate::test_support::ton::{SyntheticTonChainV1, SyntheticTonEventV1};
+        let account = [7; 32];
+        let checkpoint = Some((account, 9, [4; 32]));
+        for (pair, succeeds) in [
+            (checkpoint, true),
+            (checkpoint, false),
+            (None, true),
+            (Some(([8; 32], 9, [4; 32])), true),
+            (Some((account, 8, [4; 32])), true),
+            (Some((account, 9, [0; 32])), true),
+        ] {
+            let event = SyntheticTonEventV1::Rotation {
+                generation: 8,
+                committee_root: [3; 32],
+                until_ms: 50_000,
+                start_height: 10,
+                now: 10,
+                checkpoint: pair,
+            };
+            let (wire, hash) =
+                SyntheticTonChainV1::transaction_boc(&account, 100, &event, succeeds);
+            let mut progress = Vec::new();
+            let result = certificates(
+                &wire,
+                &account,
+                Cursor { lt: 100, hash },
+                |_| panic!("cached handoff"),
+                |step| progress.push(step),
+            );
+            if succeeds && pair == checkpoint {
+                let older = result.unwrap().expect("the synthetic previous transaction");
+                assert_eq!(older.lt, 99);
+                assert!(nonzero(&older.hash));
+                assert_eq!(
+                    progress,
+                    [
+                        Progress::Checkpoint {
+                            height: 9,
+                            checkpoint_id: [4; 32]
+                        },
+                        Progress::Rotation(SccpRotationObservationV1 {
+                            installed: SccpCommitteePinV1 {
+                                generation: 8,
+                                committee_root: [3; 32],
+                                start_height: 10,
+                                until_ms: 50_000,
+                            },
+                            checkpoint_id: [4; 32],
+                            source_time_ms: 10_000,
+                        }),
+                    ]
+                );
+            } else {
+                assert_eq!(result, Err(CertificatePageError::InvalidPage));
+                assert!(!progress.iter().any(|p| matches!(p, Progress::Rotation(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_account_history_cannot_advance_past_an_empty_transaction() {
+        let mut arena = CellArenaV1::new();
+        let account = [8; 32];
+        let auxiliary = arena.cell(BitsV1::new().bit(false).bit(false), &[]);
+        let update = arena.cell(
+            BitsV1::new().uint(0x72, 8).bytes(&[1; 32]).bytes(&[2; 32]),
+            &[],
+        );
+        let description = arena.cell(&BitsV1::new(), &[]);
+        for case in 0..5 {
+            let mut bits = BitsV1::new();
+            bits.uint(7, 4)
+                .bytes(&account)
+                .uint(100, 64)
+                .bytes(&[u8::from(case == 1); 32])
+                .uint(if case == 4 { 99 } else { 0 }, 64)
+                .uint(1, 32)
+                .uint(if case == 2 { 513 } else { 0 }, 15)
+                .uint(2, 2)
+                .uint(2, 2)
+                .zero_currency();
+            let refs = [auxiliary, update, description];
+            let root = arena.cell(&bits, &refs[..if case == 3 { 2 } else { 3 }]);
+            let cursor = Cursor {
+                lt: 100,
+                hash: arena.hash(root),
+            };
+            let wire = arena.boc(root);
+            let result = certificates(
+                &wire,
+                &account,
+                cursor,
+                |_| panic!("no outputs"),
+                |_| panic!("no outputs"),
+            );
+            if case == 0 {
+                assert_eq!(result, Ok(None));
+                let boc = parse_ton_boc(&wire).unwrap();
+                assert!(ton_parse_transaction(&boc, boc.roots[0], account, 100).is_none());
+            } else {
+                assert_eq!(result, Err(CertificatePageError::InvalidPage));
+            }
+        }
+    }
+
+    #[test]
     fn account_cursor_selects_exact_shard_account_and_progress_has_exact_shape() {
         let mut arena = CellArenaV1::new();
         let account = [7; 32];
         let hash = [8; 32];
-        let empty = arena.cell(&BitsV1::new(), &[]);
-        let mut data = BitsV1::new();
-        data.uint(0, 5).zero_currency().bytes(&hash).uint(123, 64);
-        let leaf = LeafV1 {
-            bits: data,
-            refs: vec![empty],
+        let mut shard = |hash: [u8; 32]| {
+            let empty = arena.cell(&BitsV1::new(), &[]);
+            let mut data = BitsV1::new();
+            data.uint(0, 5).zero_currency().bytes(&hash).uint(123, 64);
+            let leaf = LeafV1 {
+                bits: data,
+                refs: vec![empty],
+            };
+            let edge = hashmap_edge(&mut arena, &[(key_bits(&account, 256), leaf)], 256, None);
+            let edge = arena.cell(&edge.bits, &edge.refs);
+            let accounts = arena.cell(BitsV1::new().bit(true).uint(0, 5).zero_currency(), &[edge]);
+            let mut bits = BitsV1::new();
+            bits.uint(u128::from(TON_SHARD_STATE_CONSTRUCTOR), 32)
+                .int(-239, 32)
+                .shard_ident(0)
+                .uint(0, 32)
+                .uint(0, 32)
+                .uint(0, 32)
+                .uint(0, 64)
+                .uint(0, 32)
+                .bit(false)
+                .bit(false);
+            let state = arena.cell(&bits, &[empty, accounts, empty]);
+            arena.boc(state)
         };
-        let edge = hashmap_edge(&mut arena, &[(key_bits(&account, 256), leaf)], 256, None);
-        let edge = arena.cell(&edge.bits, &edge.refs);
-        let accounts = arena.cell(BitsV1::new().bit(true).uint(0, 5).zero_currency(), &[edge]);
-        let mut bits = BitsV1::new();
-        bits.uint(u128::from(TON_SHARD_STATE_CONSTRUCTOR), 32)
-            .int(-239, 32)
-            .shard_ident(0)
-            .uint(0, 32)
-            .uint(0, 32)
-            .uint(0, 32)
-            .uint(0, 64)
-            .uint(0, 32)
-            .bit(false)
-            .bit(false);
-        let state = arena.cell(&bits, &[empty, accounts, empty]);
-        let proof = arena.boc(state);
+        let empty_cursor = shard([0; 32]);
+        assert_eq!(
+            account_cursor(SccpNetworkV1::TonMainnet, &empty_cursor, &account),
+            None
+        );
+        let proof = shard(hash);
+        let other = shard([9; 32]);
+        let header = arena.cell(
+            BitsV1::new().uint(u128::from(TON_BLOCK_CONSTRUCTOR), 32),
+            &[],
+        );
+        let header = arena.boc(header);
+        let cursor = |items: &[&[u8]]| {
+            account_cursor(SccpNetworkV1::TonMainnet, &discovery_boc(items), &account)
+        };
+        assert_eq!(cursor(&[&header, &proof]), Some(Cursor { lt: 123, hash }));
+        assert_eq!(cursor(&[&proof, &header]), Some(Cursor { lt: 123, hash }));
+        assert_eq!(cursor(&[&proof, &other]), None);
+        assert_eq!(cursor(&[&header, &proof, &header]), None);
         assert_eq!(
             account_cursor(SccpNetworkV1::TonMainnet, &proof, &account),
             Some(Cursor { lt: 123, hash })
@@ -792,13 +1127,8 @@ mod tests {
             &[],
         );
         let boc = parse_ton_boc(&arena.boc(rotation)).unwrap();
-        assert_eq!(
-            progress_body(ordinary(&boc, boc.roots[0]).unwrap()),
-            Some(Progress::Rotation {
-                generation: 8,
-                until_ms: 99
-            })
-        );
+        // A rotation body alone no longer signals progress.
+        assert!(progress_body(ordinary(&boc, boc.roots[0]).unwrap()).is_none());
         assert!(
             certificates(
                 &proof,

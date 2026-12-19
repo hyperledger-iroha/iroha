@@ -3,6 +3,7 @@
 use super::*;
 use iroha_config::base::toml::WriteExt as _;
 use iroha_data_model::{
+    account::{AccountController, NewAccount},
     block::consensus::SumeragiGenesisContextParameters,
     isi::{Grant, Mint, Register},
     parameter::Parameter,
@@ -187,6 +188,130 @@ pub fn payer(index: usize) -> KeyPair {
 pub fn relay(index: usize) -> KeyPair {
     key(0x91 + u8::try_from(index).expect("fixture root index fits one byte"))
 }
+
+/// Bind the public key, account and signature of each private proof reader to
+/// the exact request. The listener credential is attached independently by the root.
+pub(super) fn signed_proof_request(
+    network: &iroha_data_model::NetworkId,
+    signer: &KeyPair,
+    method: reqwest::Method,
+    url: reqwest::Url,
+    body: Vec<u8>,
+    nonce: &str,
+) -> Result<reqwest::RequestBuilder> {
+    use iroha::client::{
+        canonical_network_request_signature_message, canonical_request_account_header_value,
+        canonical_request_public_key_header_value, canonical_request_signature_header_value,
+        canonical_request_timestamp_header_value,
+    };
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let timestamp = now_ms()?;
+    let message = canonical_network_request_signature_message(
+        network, &method, &url, &body, timestamp, nonce,
+    )?;
+    let signature = iroha_crypto::Signature::try_new(signer.private_key(), &message)?;
+    let mut request = client
+        .request(method, url)
+        .header("Accept", "application/x-norito")
+        .header(
+            "x-iroha-account",
+            canonical_request_account_header_value(&account(signer))?,
+        )
+        .header(
+            "x-iroha-public-key",
+            canonical_request_public_key_header_value(signer.public_key())?,
+        )
+        .header(
+            "x-iroha-signature",
+            canonical_request_signature_header_value(&signature)?,
+        )
+        .header(
+            "x-iroha-timestamp-ms",
+            canonical_request_timestamp_header_value(timestamp)?,
+        )
+        .header("x-iroha-nonce", nonce);
+    if !body.is_empty() {
+        request = request
+            .header("Content-Type", "application/x-norito")
+            .body(body);
+    }
+    Ok(request)
+}
+
+#[test]
+fn proof_reads_present_the_actual_relay_and_fee_auditor_signing_keys() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use iroha::client::{
+        canonical_network_request_signature_message, canonical_request_account_header_value,
+    };
+    use iroha_crypto::{Hash, HashOf, Signature};
+
+    let network = iroha_data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+        Hash::new(b"private proof reader"),
+    ));
+    for (signer, other, method, body, nonce) in [
+        (
+            relay(1),
+            genesis_key(1),
+            reqwest::Method::POST,
+            norito::encode_canonical(&1_u64)?,
+            "amx-bank-cut-1",
+        ),
+        (
+            genesis_key(1),
+            relay(1),
+            reqwest::Method::GET,
+            Vec::new(),
+            "amx-fee-audit-1",
+        ),
+    ] {
+        let url = reqwest::Url::parse("http://127.0.0.1/v1/proof")?;
+        let request = signed_proof_request(
+            &network,
+            &signer,
+            method.clone(),
+            url.clone(),
+            body.clone(),
+            nonce,
+        )?
+        .build()?;
+        assert_eq!(request.method(), &method);
+        assert_eq!(request.url(), &url);
+        assert_eq!(
+            request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .unwrap_or_default(),
+            body
+        );
+        let headers = request.headers();
+        let header = |name: &str| {
+            let mut values = headers.get_all(name).iter();
+            let value = values.next().expect("required proof authentication header");
+            assert!(values.next().is_none());
+            value.to_str().unwrap()
+        };
+        assert!(
+            header("x-iroha-account") == canonical_request_account_header_value(&account(&signer))?
+        );
+        assert!(
+            STANDARD.decode(header("x-iroha-public-key"))? == signer.public_key().try_to_bytes()?.1
+        );
+        assert_eq!(header("x-iroha-nonce"), nonce);
+        let timestamp = header("x-iroha-timestamp-ms").parse()?;
+        let message = canonical_network_request_signature_message(
+            &network, &method, &url, &body, timestamp, nonce,
+        )?;
+        let signature = Signature::try_from_bytes(&STANDARD.decode(header("x-iroha-signature"))?)?;
+        signature.verify(signer.public_key(), &message)?;
+        assert!(signature.verify(other.public_key(), &message).is_err());
+    }
+    Ok(())
+}
+
 pub fn fee_asset() -> AssetDefinitionId {
     AssetDefinitionId::parse_address_literal(
         &iroha_config::parameters::defaults::nexus::fees::fee_asset_id(),
@@ -226,6 +351,35 @@ pub enum BankFeeProfile {
     Metered,
     UnfundedRelay,
 }
+
+impl BankFeeProfile {
+    fn relay_registration(self, key: &KeyPair) -> NewAccount {
+        let registration = Account::new(account(key));
+        match self {
+            Self::Metered => registration,
+            // The rotation fixture funds exactly one native Prepare after its
+            // first dispatch. Record the public controller at registration so
+            // that first signature needs no additional controller-write gas.
+            Self::UnfundedRelay => registration
+                .with_controller(Some(AccountController::single(key.public_key().clone()))),
+        }
+    }
+}
+
+#[test]
+fn exact_fee_relay_registers_its_controller_before_the_first_prepare() {
+    let key = relay(2);
+    let exact = BankFeeProfile::UnfundedRelay.relay_registration(&key);
+    let metered = BankFeeProfile::Metered.relay_registration(&key);
+    assert_eq!(exact.id, account(&key));
+    assert_eq!(metered.id, exact.id);
+    assert_eq!(
+        exact.controller(),
+        Some(&AccountController::single(key.public_key().clone()))
+    );
+    assert_eq!(metered.controller(), None);
+}
+
 pub struct Root {
     pub network: Network,
     pub scope: SumeragiRootScope,
@@ -267,7 +421,7 @@ impl Root {
             AssetBalanceScope::Dataspace(DATASPACES[bank])
         });
         let mut instructions: Vec<InstructionBox> = vec![
-            Register::account(Account::new(account(&relay(index)))).into(),
+            Register::account(fees.relay_registration(&relay(index))).into(),
             Register::domain(Domain::new(domain.clone())).into(),
             Register::asset_definition(AssetDefinition::numeric(
                 fee_asset(),
@@ -690,35 +844,219 @@ impl Root {
         .await?
         .blocks;
         self.network.shutdown().await;
-        self.network.start_all().await?;
-        // Readiness and replay publication share this original finite phase.
-        // A completed relay restart does not grant a fresh polling deadline.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        self.restart_peer_until(true, deadline).await?;
-        // Startup can expose Kura before replay publishes the applied State. This
-        // locator only schedules proof reads; the independent verifier remains authority.
-        tokio::time::timeout_at(deadline, async {
-            loop {
-                let mut ready = true;
-                for peer in self.network.validators() {
-                    let status = status_poll::read_until(deadline, || peer.status()).await?;
-                    ready &= status.blocks >= height;
-                }
-                if ready {
-                    return Ok::<(), eyre::Report>(());
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
-        .await
-        .map_err(|error| {
-            eyre!(
-                "root {} failed to publish original State height {height} after restart: {error}",
-                self.index
-            )
-        })??;
-        Ok(())
+        self.restart_stopped_from(height).await
     }
+
+    pub(super) async fn restart_stopped_from(&self, height: u64) -> Result<()> {
+        // Reopen the original relay journal on the first launch of its owner.
+        // A second shutdown and replay would consume signed payment lifetime.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let validators = self.network.validators();
+        restart_until(
+            self.index,
+            height,
+            deadline,
+            validators.len(),
+            self.network
+                .restart_with_first_validator_layer(&self.relay_layer),
+            |index| validators[index].status(),
+        )
+        .await
+    }
+}
+
+// Kura can expose the original tip before replay publishes the applied State.
+// Status only schedules proof reads. The independent verifier remains authority.
+async fn restart_until<T, F>(
+    root: usize,
+    height: u64,
+    deadline: tokio::time::Instant,
+    validators: usize,
+    startup: impl std::future::Future<Output = Result<T>> + Send,
+    read: impl Fn(usize) -> F + Send + Sync,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<iroha_torii_shared::status::Status>> + Send,
+{
+    use eyre::WrapErr as _;
+    use tokio::time::Instant;
+
+    ensure!(
+        validators == 4,
+        "root {root} requires four original validators"
+    );
+    tokio::time::timeout_at(deadline, startup)
+        .await
+        .wrap_err_with(|| {
+            format!("root {root} restart deadline during validator startup before checking State height {height}")
+        })??;
+    // Each read owns its typed refusal and the same absolute deadline. An
+    // enclosing timeout here could replace a retained StateBusy with Elapsed.
+    let mut heights = Vec::new();
+    while Instant::now() < deadline {
+        let reads = (0..validators).map(|index| {
+            let read = &read;
+            async move {
+                let status = status_poll::read_until(deadline, || read(index))
+                    .await
+                    .wrap_err_with(|| {
+                        format!("root {root} validator {index} failed to report applied State height {height} after startup")
+                    })?;
+                Ok::<_, eyre::Report>(status.blocks)
+            }
+        });
+        heights = futures_util::future::try_join_all(reads).await?;
+        if Instant::now() >= deadline {
+            break;
+        }
+        if heights.iter().all(|observed| *observed >= height) {
+            return Ok(());
+        }
+        tokio::time::sleep_until((Instant::now() + Duration::from_millis(200)).min(deadline)).await;
+    }
+    Err(eyre!(
+        "root {root} restart deadline waiting for applied State height {height} after startup, last validator heights {heights:?}"
+    ))
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use std::{
+        future,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use iroha_torii_shared::status::Status;
+    use tokio::time::{Instant, sleep};
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_checks_all_four_validators_concurrently_until_the_last_catches_up() {
+        let barrier = tokio::sync::Barrier::new(4);
+        let calls = [const { AtomicUsize::new(0) }; 4];
+        let start = Instant::now();
+        restart_until(
+            0,
+            5,
+            start + Duration::from_secs(2),
+            4,
+            future::ready(Ok(())),
+            |index| {
+                let barrier = &barrier;
+                let call = &calls[index];
+                async move {
+                    barrier.wait().await;
+                    let previous = call.fetch_add(1, Ordering::Relaxed);
+                    Ok(Status {
+                        blocks: if index == 3 && previous == 0 { 4 } else { 5 },
+                        ..Status::default()
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.map(AtomicUsize::into_inner), [2; 4]);
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_distinguishes_startup_timeout_from_incomplete_state_replay() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = tokio::spawn(restart_until(
+            0,
+            5,
+            deadline,
+            4,
+            future::pending::<Result<()>>(),
+            |_| async { panic!("cannot poll State before startup") },
+        ))
+        .await
+        .expect("restart task must complete without panicking")
+        .unwrap_err();
+        assert!(error.to_string().contains("during validator startup"));
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(Instant::now(), deadline);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_until(
+            1,
+            5,
+            deadline,
+            4,
+            async {
+                sleep(Duration::from_millis(900)).await;
+                Ok(())
+            },
+            |index| {
+                future::ready(Ok(Status {
+                    blocks: if index == 2 { 4 } else { 5 },
+                    ..Status::default()
+                }))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("applied State height 5 after startup")
+        );
+        assert!(error.to_string().contains("[5, 5, 4, 5]"));
+        assert_eq!(Instant::now(), deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_retains_typed_status_refusal_at_shared_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let error = restart_until(
+            2,
+            3,
+            deadline,
+            4,
+            async {
+                sleep(Duration::from_secs(1)).await;
+                Ok(())
+            },
+            |index| async move {
+                if index == 1 {
+                    return Err(iroha::Error::StatusUnavailable {
+                        reason: Some(iroha::StatusFailureReason::StateBusy),
+                        retry_after: Some(Duration::from_secs(30)),
+                    }
+                    .into());
+                }
+                Ok(Status {
+                    blocks: 3,
+                    ..Status::default()
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("root 2 validator 1"));
+        assert!(matches!(
+            error.downcast_ref::<iroha::Error>(),
+            Some(iroha::Error::StatusUnavailable {
+                reason: Some(iroha::StatusFailureReason::StateBusy),
+                ..
+            })
+        ));
+        assert_eq!(Instant::now(), deadline);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn service_restart_refuses_uninitialized_validators_before_spawn() {
+    let network = NetworkBuilder::new().with_peers(4).build();
+    let error = network
+        .restart_with_first_validator_layer(&Table::new())
+        .await
+        .err()
+        .expect("a service restart cannot bootstrap a fresh network");
+    assert!(error.to_string().contains("retained genesis"));
+    assert!(network.all_peers().all(|peer| !peer.is_running()));
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {

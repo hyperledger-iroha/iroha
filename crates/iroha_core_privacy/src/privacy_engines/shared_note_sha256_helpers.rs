@@ -140,12 +140,11 @@ mod shared_note_sha256_tests {
         };
         let max = F::ZERO.sub(F::ONE);
         for x in [
+            [F::ONE; 32],
             [max; 32],
             core::array::from_fn(|i| [F::ZERO, F::ONE, max, F(1 << 63), F(7)][i % 5]),
             core::array::from_fn(|i| max.sub(F(i as u64))),
         ] {
-            let y = core::array::from_fn::<_, 32, _>(|i| x[(i + 5) % 32]);
-            let z = core::array::from_fn::<_, 32, _>(|i| x[(i + 19) % 32]);
             for len in 0..=32 {
                 assert_eq!(
                     pack_bits(&x[..len]),
@@ -172,6 +171,8 @@ mod shared_note_sha256_tests {
             assert_eq!(sigma_small_1_bits(&x), sigma(17, 19, 10, true));
             assert_eq!(sigma_big_0_bits(&x), sigma(2, 13, 22, false));
             assert_eq!(sigma_big_1_bits(&x), sigma(6, 11, 25, false));
+            let y = core::array::from_fn::<_, 32, _>(|i| x[(i + 5) % 32]);
+            let z = core::array::from_fn::<_, 32, _>(|i| x[(i + 19) % 32]);
             assert_eq!(
                 choose_word(&x, &y, &z),
                 word(&|i| x[i].mul(y[i]).add(F::ONE.sub(x[i]).mul(z[i])))

@@ -16,8 +16,8 @@ structure Call where
   deriving DecidableEq, Inhabited
 
 inductive Op where
-  | ordinary | bootstrapIronwood | submitIronwood | scheduleIronwood | outbound
-  | boxedRegister | typedRegister | proposal
+  | ordinary | bootstrapIronwood | submitIronwood | scheduleIronwood | outbound | fundReconciliation
+  | boxedRegister | typedRegister | proposal | typedProposal
   | call (c : Call)
   deriving DecidableEq
 
@@ -37,16 +37,22 @@ def Forest.needsIronwood : Forest → Bool
     | .boxedRegister | .typedRegister => children.needsIronwood
     | _ => false) || rest.needsIronwood
 
-/-- 65 inspected levels counting the initial list at depth zero. -/
-def Forest.outbound (active : Bool) : Forest → Nat → Bool
+/-- Both signed-only SCCP debits are forbidden through nested triggers and proposals.
+Current-binding proposals are typed and need no boxed multisig decode. The initial
+list is depth zero and depth 64 is the last inspected list. -/
+def Forest.signedDebit (active : Bool) : Forest → Nat → Bool
   | .nil, _ | _, 0 => false
   | .cons op _ _ children rest, n+1 =>
     (match op with
-    | .outbound => true
-    | .boxedRegister => children.outbound active n
-    | .proposal => (active || !children.needsIronwood) && children.outbound active n
-    | _ => false) || rest.outbound active (n+1)
+    | .outbound | .fundReconciliation => true
+    | .boxedRegister | .typedRegister | .typedProposal => children.signedDebit active n
+    | .proposal => (active || !children.needsIronwood) && children.signedDebit active n
+    | _ => false) || rest.signedDebit active (n+1)
 termination_by f _ => sizeOf f
+
+example : Forest.signedDebit false
+    (.cons .typedRegister none 0 (.cons .typedProposal none 0
+      (.cons .fundReconciliation none 0 .nil .nil) .nil) .nil) 65 = true := by decide +kernel
 
 def Forest.wires : Forest → List (Option String)
   | .nil => []

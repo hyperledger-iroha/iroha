@@ -74,6 +74,7 @@ fn benchmark_route_selection() {
                     policy,
                     &avoid_entry,
                 )
+                .unwrap()
                 .unwrap();
                 let mut avoid_both = avoid_entry.clone();
                 avoid_both.insert(middle.path_metadata.asn.unwrap());
@@ -88,6 +89,7 @@ fn benchmark_route_selection() {
                     policy,
                     &avoid_both,
                 )
+                .unwrap()
                 .unwrap();
                 (middle.relay_id, exit.relay_id)
             };

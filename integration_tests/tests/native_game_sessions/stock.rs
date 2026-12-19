@@ -63,6 +63,19 @@ use iroha_wallet::{
 };
 
 #[test]
+fn stock_gate_future_is_send() -> Result<()> {
+    fn assert_send<T: Send>(_: T) {}
+
+    // Check the entire read and restart path without polling the network future.
+    assert_send(run(
+        RelayWallet::Native(test_key(83)?),
+        None,
+        stringify!(stock_gate_future_is_send),
+    ));
+    Ok(())
+}
+
+#[test]
 #[ignore = "explicit Stock gate: requires the stock_pq_validator example as TEST_NETWORK_BIN_IROHAD"]
 fn ml_dsa_stock_relayer_settles_after_restart_four_validators() -> Result<()> {
     run_game_gate(|| async {
@@ -213,7 +226,7 @@ fn client(peer: &NetworkPeer, key: &KeyPair) -> Result<Client> {
     let signer = peer.client_for(&account(key), key.private_key().clone());
     let mut builder = signer.client().to_builder();
     builder.transaction_status_timeout = Duration::from_secs(120);
-    Ok(Client::from_client(builder.build()?)?)
+    Client::from_client(builder.build()?)
 }
 
 /// Only this disposable localhost harness uses the authenticated full-World
@@ -340,7 +353,7 @@ struct TestFinality {
     policy: StockFinalityPolicyV1,
     voters: Vec<usize>,
     exchange: PrivateDirectory,
-    next_read: std::cell::Cell<u8>,
+    next_read: u8,
     genesis: Option<SumeragiFinalityProof>,
     successors: Vec<StockSuccessorV1>,
     prefix_bytes: usize,
@@ -441,7 +454,7 @@ impl TestFinality {
             policy,
             voters,
             exchange,
-            next_read: std::cell::Cell::new(0),
+            next_read: 0,
             genesis: None,
             successors: Vec::new(),
             prefix_bytes: 0,
@@ -491,16 +504,16 @@ impl TestFinality {
     /// Reuse the verified prefix and recheck the supplied native tip, including
     /// its PQ digest, in StockTrustV1::prepare. Never cache the World response.
     async fn witnessed_cut<'a>(
-        &self,
+        &mut self,
         network: &Network,
         trust: &'a StockTrustV1,
         session: &'a GameSessionRecordV1,
     ) -> Result<WitnessedCut<'a>> {
         // Each witness must see its own peer's challenged native cut. Omit
         // peer zero so that the restarted validator also supplies a witness.
-        let read = self.next_read.get();
+        let read = self.next_read;
         ensure!(read < 16, "exhausted disposable Stock read budget");
-        self.next_read.set(read + 1);
+        self.next_read = read + 1;
         let height = self
             .verifier
             .authenticated_height()
@@ -514,13 +527,15 @@ impl TestFinality {
             .copied()
             .enumerate()
             .filter(|&(_, index)| index != 0);
+        let verifier = &self.verifier;
+        let exchange = &self.exchange;
         let replies = futures_util::future::try_join_all(voters.map(|(slot, index)| {
             Box::pin(async move {
                 let cut = Box::pin(world_cut(network, &network.peers()[index])).await?;
                 let membership =
                     StockMembershipV1::World(norito::encode_canonical(&cut.world_snapshot)?);
                 let pending = trust.prepare(
-                    &self.verifier,
+                    verifier,
                     &cut.attestation.body.finality_proof,
                     &membership,
                     session.session_id,
@@ -528,7 +543,7 @@ impl TestFinality {
                 )?;
                 // Each daemon selects its own archived tip, checks membership
                 // and repeats the replay. No signing preimage crosses this boundary.
-                let directory = self.exchange.open_child(format!("witness-{slot}"))?;
+                let directory = exchange.open_child(format!("witness-{slot}"))?;
                 let request = (height, session.clone(), membership.clone());
                 ensure!(
                     norito::canonical_frame_len(&request)?
@@ -588,7 +603,7 @@ impl TestFinality {
     /// Assemble both real wallet frames and independently replay the whole prefix
     /// before and after settlement. The complete hash inventory stays in memory.
     async fn wallet_read<'a>(
-        &self,
+        &mut self,
         network: &Network,
         trust: &'a StockTrustV1,
         session: &'a GameSessionRecordV1,

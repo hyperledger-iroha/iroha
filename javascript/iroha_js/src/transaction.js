@@ -6,6 +6,9 @@ import {
   normalizeCryptoAlgorithm,
 } from "./crypto.js";
 import { ToriiClient } from "./toriiClient.js";
+import { isIdempotentSubmissionRejection } from "./toriiErrors.js";
+import { followAbortSignal } from "./pipelineTransactionStatus.js";
+import { awaitWithSignal } from "./transportGuards.js";
 import { authorityWitnessJson, singleAuthorityWitness } from "./authorityWitness.js";
 import { CRYPTO_ALGORITHMS } from "./cryptoAlgorithms.js";
 import {
@@ -15,6 +18,7 @@ import {
   exactRegisterDataspaceAssetDefinitionJson,
 } from "./norito.js";
 import { networkIdBytes } from "./networkId.js";
+import { KotodamaQuantity, NumericV1, NumericV1Error } from "./numericV1.js";
 import { parseStrictLosslessJson } from "./strictLosslessJson.js";
 import {
   defaultNativeRuntime,
@@ -411,28 +415,30 @@ function canonicalFeeUnsigned(value, context, { nonZero = false } = {}) {
     throw new TypeError(`${context} must be a canonical unsigned integer`);
   }
   const parsed = BigInt(literal);
-  if (parsed > 0xffff_ffff_ffff_ffffn || (nonZero && parsed === 0n)) {
+  if (parsed < 0n || parsed > 0xffff_ffff_ffff_ffffn || (nonZero && parsed === 0n)) {
     throw new RangeError(`${context} is outside its canonical u64 range`);
   }
   return literal;
+}
+
+function parseFeeQuantity(literal, context) {
+  try {
+    const quantity = NumericV1.decodeQuantityJson(literal);
+    if (quantity.mantissa > 0n) return quantity;
+  } catch (error) {
+    if (!(error instanceof NumericV1Error)) throw error;
+  }
+  throw new TypeError(`${context} must be a canonical positive quantity`);
 }
 
 function canonicalFeeQuantity(value, context) {
   if (typeof value === "number") {
     throw new TypeError(`${context} must not use a JavaScript number`);
   }
-  let literal;
-  if (typeof value === "string" || typeof value === "bigint") {
-    literal = String(value);
-  } else if (value && typeof value.toString === "function") {
-    literal = value.toString();
-  } else {
-    throw new TypeError(`${context} must be a canonical positive quantity`);
-  }
-  if (!/^(?:0|[1-9]\d*)(?:\.\d*[1-9])?$/u.test(literal) || literal === "0") {
-    throw new TypeError(`${context} must be a canonical positive quantity`);
-  }
-  return literal;
+  const literal = value instanceof KotodamaQuantity
+    ? NumericV1.encodeQuantityJson(value)
+    : typeof value === "bigint" ? value.toString() : value;
+  return parseFeeQuantity(literal, context).toString();
 }
 
 /**
@@ -983,9 +989,15 @@ export function buildExecutableBatchTransaction(input, options = {}) {
  * @returns {{payload: object, payloadJson: string, payloadBytes: Buffer, payloadHash: Buffer}}
  */
 export function buildTransactionPayload(input, options = {}) {
+  return buildPreparedTransactionPayload(prepareTransactionInput(this, input, options));
+}
+
+// Capture the exact instruction and metadata JSON once, before an external
+// signer waits for a quote. Replaying the builder must not consult caller state.
+function prepareTransactionInput(context, input, options) {
   const wire = normalizeNativeCodecOptions(options);
   const networkId = transactionNetworkIdBytes(input, "input");
-  const native = resolveNativeBinding(this);
+  const native = resolveNativeBinding(context);
   if (!native || typeof native.buildTransactionPayload !== "function") {
     throw new Error("native binding 'build_transaction_payload' is unavailable");
   }
@@ -998,16 +1010,31 @@ export function buildTransactionPayload(input, options = {}) {
     ttlMs = null,
     nonce = null,
   } = input;
-  const result = native.buildTransactionPayload(
+  return {
+    native,
     networkId,
-    normalizeAuthority(authority),
-    serializeInstructionPayloads(instructions, "instructions"),
-    feePaymentIntentToNoritoJson(feePayment),
-    normalizeMetadataPayload(metadata, "transaction metadata"),
+    authority: normalizeAuthority(authority),
+    instructions: serializeInstructionPayloads(instructions, "instructions"),
+    feePayment: feePaymentIntentToNoritoJson(feePayment),
+    metadata: normalizeMetadataPayload(metadata, "transaction metadata"),
     creationTimeMs,
     ttlMs,
     nonce,
-    wire.layout,
+    layout: wire.layout,
+  };
+}
+
+function buildPreparedTransactionPayload(prepared) {
+  const result = prepared.native.buildTransactionPayload(
+    prepared.networkId,
+    prepared.authority,
+    prepared.instructions,
+    prepared.feePayment,
+    prepared.metadata,
+    prepared.creationTimeMs,
+    prepared.ttlMs,
+    prepared.nonce,
+    prepared.layout,
   );
   const payloadJson = result?.payload_json ?? result?.payloadJson ?? null;
   const payloadBytes = result?.payload_bytes ?? result?.payloadBytes ?? null;
@@ -1135,6 +1162,33 @@ export function signQuotedTransactionPayload(input, options = {}) {
   };
 }
 
+// Delegated clients can keep or change their request. Keep the validation and
+// signing draft private, including its byte buffers and nested fee selection.
+async function requestDraftQuote(client, draft, canonicalAuth, authorityWitness, cancellation) {
+  const request = {
+    payload: structuredClone(draft.payload),
+    payloadJson: draft.payloadJson,
+    payloadBytes: Buffer.from(draft.payloadBytes),
+    payloadHash: Buffer.from(draft.payloadHash),
+  };
+  cancellation?.throwIfAborted();
+  try {
+    const pending = client.quoteFees(request, {
+      canonicalAuth,
+      authorityWitness,
+      signal: followAbortSignal(cancellation),
+    });
+    const quote = await awaitWithSignal(pending, cancellation);
+    cancellation?.throwIfAborted();
+    // Validate and apply one observation, even if the client reuses its
+    // response object or implements a property as a computed value.
+    return structuredClone(quote);
+  } catch (error) {
+    cancellation?.throwIfAborted();
+    throw error;
+  }
+}
+
 /**
  * Guided fee flow: freeze one unsigned payload, quote it through Torii, replace
  * only the fee limits, and sign the exact result. Optional `feeLimitMarginBps`
@@ -1149,7 +1203,9 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
   if (!client || typeof client.quoteFees !== "function") {
     throw new TypeError("client must provide quoteFees(payload, options)");
   }
-  const { feeLimitMarginBps = 10_000 } = options;
+  const { feeLimitMarginBps = 10_000, signal } = options;
+  const cancellation = followAbortSignal(signal);
+  cancellation?.throwIfAborted();
   if (!Number.isSafeInteger(feeLimitMarginBps) || feeLimitMarginBps < 10_000) {
     throw new RangeError("options.feeLimitMarginBps must be a safe integer >= 10000");
   }
@@ -1159,10 +1215,6 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
     ...draftInput
   } = input ?? {};
   const draft = buildTransactionPayload.call(this, draftInput);
-  const canonicalAuth = options.canonicalAuth ?? {
-    accountId: draftInput.authority,
-    privateKey,
-  };
   // The signed transaction carries the signer's single-key witness; the quote
   // bills those bytes (specs/account_id_commitment.md section 5.8).
   const signerAlgorithm = normalizePrivateKeyAlgorithm(
@@ -1170,30 +1222,36 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
     "input.privateKeyAlgorithm",
     CRYPTO_ALGORITHMS.ED25519,
   );
-  const authorityWitness = authorityWitnessJson(singleAuthorityWitness(
-    signerAlgorithm,
-    transactionContext(this).crypto.publicKeyFromPrivate(
-      toBuffer(privateKey, "input.privateKey"),
-      { algorithm: signerAlgorithm },
-    ),
-  ));
-  const quote = ToriiClient.validateFeeQuoteForDraft(
-    draft,
-    await client.quoteFees(draft, {
-      canonicalAuth,
-      authorityWitness,
-      signal: options.signal,
-    }),
-    "quoteAndSignTransaction fee quote",
-  );
-  const signed = signQuotedTransactionPayload.call(this, {
-    networkId: draftInput.networkId,
-    payload: draft,
-    quotedFeePayment: feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps }),
-    privateKey,
-    privateKeyAlgorithm,
-  });
-  return { ...signed, draft, quote };
+  const signingKey = toBuffer(privateKey, "input.privateKey");
+  try {
+    const canonicalAuth = options.canonicalAuth ?? {
+      accountId: draft.payload.authority,
+      privateKey: Buffer.from(signingKey),
+    };
+    const authorityWitness = authorityWitnessJson(singleAuthorityWitness(
+      signerAlgorithm,
+      transactionContext(this).crypto.publicKeyFromPrivate(signingKey, { algorithm: signerAlgorithm }),
+    ));
+    const response = await requestDraftQuote(
+      client, draft, canonicalAuth, authorityWitness, cancellation,
+    );
+    cancellation?.throwIfAborted();
+    const quote = ToriiClient.validateFeeQuoteForDraft(
+      draft, response, "quoteAndSignTransaction fee quote",
+    );
+    const quotedFeePayment = feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps });
+    cancellation?.throwIfAborted();
+    const signed = signQuotedTransactionPayload.call(this, {
+      networkId: draftInput.networkId,
+      payload: draft,
+      quotedFeePayment,
+      privateKey: signingKey,
+      privateKeyAlgorithm,
+    });
+    return { ...signed, draft, quote };
+  } finally {
+    signingKey.fill(0);
+  }
 }
 
 /**
@@ -1268,17 +1326,14 @@ const FEE_LIMIT_MARGIN_BPS_DEFAULT = 20_000;
 
 /** Scale one canonical positive quantity by `marginBps / 10000`, rounding up. */
 function scaleFeeLimit(maxAmount, marginBps, context) {
-  const match = /^(0|[1-9]\d*)(?:\.(\d*[1-9]))?$/u.exec(String(maxAmount));
-  if (!match) {
-    throw new TypeError(`${context} must be a canonical positive quantity`);
-  }
-  const fraction = match[2] ?? "";
-  const mantissa = BigInt(match[1] + fraction);
+  const { mantissa, scale } = parseFeeQuantity(maxAmount, context);
   const scaled = (mantissa * BigInt(marginBps) + 9_999n) / 10_000n;
-  const digits = scaled.toString().padStart(fraction.length + 1, "0");
-  const whole = digits.slice(0, digits.length - fraction.length);
-  const decimals = digits.slice(digits.length - fraction.length).replace(/0+$/u, "");
-  return decimals.length === 0 ? whole : `${whole}.${decimals}`;
+  try {
+    return new KotodamaQuantity(scaled, scale).toString();
+  } catch (error) {
+    if (!(error instanceof NumericV1Error)) throw error;
+    throw new RangeError(`${context} exceeds the quantity range after scaling`);
+  }
 }
 
 /**
@@ -1305,15 +1360,23 @@ export function feePaymentFromQuote(quote, options = {}) {
   }
   const feePayment = {
     payer: intent.payer,
-    chargeLimits: value.charge_limits.map((limit, index) => ({
-      kind: limit?.kind?.kind === "pipeline_gas" ? "pipelineGas" : "nexus",
-      assetDefinitionId: limit?.asset_definition_id,
-      maxAmount: scaleFeeLimit(
-        limit?.max_amount,
-        marginBps,
-        `quote.intent.value.charge_limits[${index}].max_amount`,
-      ),
-    })),
+    chargeLimits: value.charge_limits.map((limit, index) => {
+      const kind = limit?.kind?.kind;
+      if ((kind !== "nexus" && kind !== "pipeline_gas") || limit.kind.value !== null) {
+        throw new TypeError(
+          `quote.intent.value.charge_limits[${index}].kind must tag nexus or pipeline_gas with a null value`,
+        );
+      }
+      return {
+        kind: kind === "pipeline_gas" ? "pipelineGas" : "nexus",
+        assetDefinitionId: limit.asset_definition_id,
+        maxAmount: scaleFeeLimit(
+          limit.max_amount,
+          marginBps,
+          `quote.intent.value.charge_limits[${index}].max_amount`,
+        ),
+      };
+    }),
   };
   if (value.gas_limit !== null && value.gas_limit !== undefined) {
     feePayment.gasLimit = value.gas_limit;
@@ -1345,6 +1408,8 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
   const {
     canonicalAuth, authorityWitness, feeLimitMarginBps = FEE_LIMIT_MARGIN_BPS_DEFAULT, signal,
   } = options;
+  const cancellation = followAbortSignal(signal);
+  cancellation?.throwIfAborted();
   if (!canonicalAuth || typeof canonicalAuth !== "object") {
     throw new TypeError("options.canonicalAuth is required to quote the wallet payload");
   }
@@ -1357,17 +1422,25 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
   if (input?.feePayment?.payer !== "authority") {
     throw new TypeError("input.feePayment must use payer authority for an external signer");
   }
-  const walletDraft = buildTransactionPayload.call(this, input);
+  const prepared = prepareTransactionInput(this, input, {});
+  const walletDraft = buildPreparedTransactionPayload(prepared);
+  const response = await requestDraftQuote(
+    client, walletDraft, canonicalAuth, authorityWitness, cancellation,
+  );
+  cancellation?.throwIfAborted();
   const quote = ToriiClient.validateFeeQuoteForDraft(
-    walletDraft,
-    await client.quoteFees(walletDraft, { canonicalAuth, authorityWitness, signal }),
-    "prepareExternalSignerTransactionPayload fee quote",
+    walletDraft, response, "prepareExternalSignerTransactionPayload fee quote",
   );
   if (quote.intent?.payer !== "authority") {
     throw new Error("fee quote did not return an authority-paid intent");
   }
   const feePayment = feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps });
-  const draft = buildTransactionPayload.call(this, { ...input, feePayment });
+  cancellation?.throwIfAborted();
+  const draft = buildPreparedTransactionPayload({
+    ...prepared,
+    creationTimeMs: prepared.creationTimeMs ?? walletDraft.payload.creation_time_ms,
+    feePayment: feePaymentIntentToNoritoJson(feePayment),
+  });
   return {
     ...draft,
     signingHash: transactionPayloadSigningHash.call(this, draft.payloadBytes),
@@ -3812,7 +3885,8 @@ export function buildRemoveSmartContractBytesTransaction(input, options = {}) {
 
 /**
  * Submit an exact canonical VersionedSignedTransaction V1 wire and optionally
- * wait for authoritative Applied finality.
+ * wait for authoritative Applied finality. When waiting, a duplicate HTTP 409
+ * for the same transaction supplies no receipt and returns `submission: null`.
  * @param {ToriiClient} client
  * @param {ArrayBufferView | ArrayBuffer | Buffer} signedTransaction
  * @param {{ waitForCommit?: boolean, pollIntervalMs?: number, timeoutMs?: number, networkId?: import("./networkId.js").NetworkId, privateKey?: ArrayBufferView | ArrayBuffer | Buffer }} [options]
@@ -3826,6 +3900,7 @@ export async function submitSignedTransaction(
   if (!(client instanceof ToriiClient)) {
     throw new TypeError("client must be an instance of ToriiClient");
   }
+  ToriiClient._requirePlainObject(options, "submitSignedTransaction options");
   rejectRetiredTransactionFinalityFields(options, "options");
   for (const field of RETIRED_TRANSACTION_DOMAIN_FIELDS) {
     if (Object.prototype.hasOwnProperty.call(options, field)) {
@@ -3834,7 +3909,19 @@ export async function submitSignedTransaction(
       );
     }
   }
-  let txBuffer = toBuffer(signedTransaction);
+  // Validate and retain the wait policy before signing or sending any bytes.
+  const { waitForCommit = false, pollIntervalMs, timeoutMs } = options;
+  if (typeof waitForCommit !== "boolean") {
+    throw new TypeError("submitSignedTransaction options.waitForCommit must be boolean");
+  }
+  const pollOptions = ToriiClient._normalizeTransactionStatusPollOptions(
+    { intervalMs: pollIntervalMs ?? 500, timeoutMs: timeoutMs ?? 30_000 },
+    "submitSignedTransaction options",
+  );
+  let txBuffer = Buffer.from(toBuffer(signedTransaction));
+  const wait = waitForCommit ? ToriiClient._captureTransactionWaiter(client) : null;
+  const submit = client.submitTransaction;
+  if (typeof submit !== "function") throw new TypeError("submitTransaction is required");
   if (Object.prototype.hasOwnProperty.call(options, "privateKey")) {
     txBuffer = resignSignedTransaction.call(
       this,
@@ -3844,22 +3931,19 @@ export async function submitSignedTransaction(
     );
   }
   const hashHex = hashSignedTransaction.call(this, txBuffer);
-  const submission = await client.submitTransaction(txBuffer);
+  let submission = null;
+  try {
+    submission = await Reflect.apply(submit, client, [txBuffer]);
+  } catch (error) {
+    if (!waitForCommit || !isIdempotentSubmissionRejection(error, hashHex)) throw error;
+  }
 
-  if (!options.waitForCommit) {
+  if (!wait) {
     return { hash: hashHex, submission };
   }
 
-  const status = await waitForAuthoritativeApplied(client, hashHex, options);
+  const status = await wait(hashHex, pollOptions);
   return { hash: hashHex, submission, status };
-}
-
-async function waitForAuthoritativeApplied(client, hashHex, options) {
-  const pollOptions = {
-    intervalMs: options.pollIntervalMs ?? 500,
-    timeoutMs: options.timeoutMs ?? 30_000,
-  };
-  return client.waitForTransactionStatus(hashHex, pollOptions);
 }
 
 /** @internal Source-level test facade; intentionally absent from package exports. */

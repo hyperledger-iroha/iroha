@@ -2,13 +2,13 @@
 
 use super::*;
 use iroha_allocation::AllocationReservation;
-use iroha_data_model::sumeragi_amx::AmxTransferLegV1;
+use iroha_data_model::{account::AccountIdBytes, sumeragi_amx::AmxTransferLegV1};
 use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub(crate) source: (usize, usize),
-    pub(crate) accounts: (usize, usize),
+    accounts: (AccountIdBytes, AccountIdBytes),
     pub(crate) retained_bytes: usize,
 }
 #[derive(Default)]
@@ -16,6 +16,7 @@ struct State {
     active: bool,
     completions: usize,
     first: Option<Sample>,
+    dispatched: Option<usize>,
     borrowed: usize,
     occupy: bool,
     blocker: Option<AllocationReservation>,
@@ -27,13 +28,11 @@ struct State {
 }
 thread_local! { static PROBE: RefCell<State> = RefCell::new(State::default()); }
 
-/// The addresses of the leg's two accounts. An account ID is 50 inline bytes of
-/// the retained leg, so a retry that borrows the original leg reports the same
-/// addresses.
-fn accounts(leg: &AmxTransferLegV1) -> (usize, usize) {
+/// Inline account IDs move with the leg from decoder to staged and completed slots.
+fn accounts(leg: &AmxTransferLegV1) -> (AccountIdBytes, AccountIdBytes) {
     (
-        std::ptr::from_ref(leg.source.account()).addr(),
-        std::ptr::from_ref(&leg.destination).addr(),
+        *leg.source.account().id_bytes(),
+        *leg.destination.id_bytes(),
     )
 }
 pub(super) fn decoded(
@@ -70,6 +69,19 @@ pub(super) fn decoded(
         }
     });
 }
+
+/// Capture the live slot only for the synchronous execution borrow. The signed
+/// frame, unlike the inline leg, must keep its physical identity across retries.
+pub(super) fn dispatch(source: (usize, usize), leg: &AmxTransferLegV1) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.active && probe.completions == 1 {
+            assert_eq!(source, probe.first.unwrap().source, "original signed frame");
+            probe.dispatched = Some(std::ptr::from_ref(leg).addr());
+        }
+    });
+}
+
 pub(super) fn borrowed(leg: &AmxTransferLegV1) {
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
@@ -77,9 +89,14 @@ pub(super) fn borrowed(leg: &AmxTransferLegV1) {
             probe.borrowed += 1;
             if probe.completions == 1 {
                 assert_eq!(
+                    Some(std::ptr::from_ref(leg).addr()),
+                    probe.dispatched.take(),
+                    "execution borrows the retained slot directly"
+                );
+                assert_eq!(
                     accounts(leg),
                     probe.first.unwrap().accounts,
-                    "retry borrows the exact original retained leg"
+                    "retry preserves both decoded account IDs"
                 );
             }
         }

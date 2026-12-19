@@ -999,6 +999,10 @@ pub(crate) fn authoritative_state_v1(
     .map_err(|_| "release authoritative state join failed")
 }
 #[cfg(test)]
+#[path = "signed_transport_tests.rs"]
+mod signed_transport_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::privacy_engines::zk_x509::{

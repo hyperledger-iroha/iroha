@@ -212,9 +212,8 @@ from .vpn_validation import (
     require_vpn_trust_digest as _vpn_require_trust_digest,
 )
 
-# Bounded response reads count the bytes yielded by Requests after transfer
-# decoding. Content-Length remains an early rejection hint, never the sole
-# authority, because it may be missing, dishonest, or describe encoded bytes.
+# Bounded reads count decoded bytes independently of Content-Length. An
+# uncompressed body must also match its declared length when one is supplied.
 _KAIGI_RELAY_RESPONSE_MAX_BYTES = 64 * 1024 * 1024
 
 IROHA_POEM_KANA_HALFWIDTH = _account_id_codec.IROHA_POEM_KANA_HALFWIDTH
@@ -461,6 +460,15 @@ def _canonical_numeric(value: Any, context: str) -> str:
     mantissa = int(matched.group(1) + matched.group(2) + fraction)
     if not -(1 << 511) <= mantissa <= _QUANTITY_MAX_MANTISSA:
         raise RuntimeError(f"{context} Numeric exceeds the signed 512-bit domain")
+    return value
+
+
+def _snapshot_fee_quote_value(value: Any) -> Any:
+    """Detach delegated JSON values without coercing non-array types into lists."""
+    if isinstance(value, Mapping):
+        return {key: _snapshot_fee_quote_value(value[key]) for key in value}
+    if type(value) is list:
+        return [_snapshot_fee_quote_value(item) for item in value]
     return value
 
 
@@ -1038,8 +1046,10 @@ def _read_bounded_response_body(
     response: requests.Response,
     maximum_body_bytes: int,
     context: str,
+    *,
+    check_deadline: Optional[Callable[[], object]] = None,
 ) -> bytes:
-    """Drain one streamed response through a strict actual-byte bound and close it."""
+    """Read bounded decoded bytes, checking the wait budget between chunks, then close."""
 
     if (
         isinstance(maximum_body_bytes, bool)
@@ -1057,8 +1067,13 @@ def _read_bounded_response_body(
                 raise ValueError(
                     f"{context} response Content-Length must be a canonical unsigned decimal integer"
                 )
+            # HEAD and 304 can advertise the length of a separate representation.
+            method = getattr(getattr(response, "request", None), "method", None)
+            status = getattr(response, "status_code", None)
             maximum_literal = str(maximum_body_bytes)
-            if len(raw_content_length) > len(maximum_literal) or (
+            if method == "HEAD" or status in (204, 205, 304) or status in range(100, 200):
+                raw_content_length = None
+            elif len(raw_content_length) > len(maximum_literal) or (
                 len(raw_content_length) == len(maximum_literal)
                 and raw_content_length > maximum_literal
             ):
@@ -1067,7 +1082,11 @@ def _read_bounded_response_body(
                 )
 
         body = bytearray()
+        if check_deadline is not None:
+            check_deadline()
         for chunk in response.iter_content(chunk_size=8192, decode_unicode=False):
+            if check_deadline is not None:
+                check_deadline()
             if not chunk:
                 continue
             if not isinstance(chunk, (bytes, bytearray)):
@@ -1077,6 +1096,13 @@ def _read_bounded_response_body(
                     f"{context} response exceeds its {maximum_body_bytes}-byte size bound"
                 )
             body.extend(chunk)
+        # Requests yields decoded chunks, whereas Content-Length counts encoded bytes.
+        if (
+            raw_content_length is not None
+            and response.headers.get("Content-Encoding", "identity").strip().lower() == "identity"
+            and raw_content_length != str(len(body))
+        ):
+            raise ValueError(f"{context} response Content-Length does not match its body")
         return bytes(body)
     finally:
         response.close()
@@ -2895,12 +2921,15 @@ class PipelineTransactionStatusResponse:
 
     @property
     def is_authoritatively_applied(self) -> bool:
-        """Return whether this is exact global, state-resolved Applied finality."""
+        """Return whether global state proves Applied at a positive block height."""
 
+        height = self.status.block_height
         return (
             self.status.kind == "Applied"
             and self.scope == "global"
             and self.resolved_from == "state"
+            and type(height) is int
+            and 0 < height < 1 << 64
         )
 
     @property
@@ -5469,7 +5498,7 @@ class ToriiClient(
         try:
             return cls._validate_fee_quote_response_for_draft_inner(
                 unsigned_payload,
-                response,
+                _snapshot_fee_quote_value(response),
             )
         except RuntimeError:
             raise
@@ -5502,8 +5531,11 @@ class ToriiClient(
         witness_json = normalize_authority_witness_json(
             authority_witness, "quote_fees.authority_witness"
         )
+        # A signing callback may edit the caller's request. Use the same
+        # authority and detached fee selection for dispatch and validation.
+        draft = dict(unsigned_payload)
         authority = self._require_exact_i105_account_id(
-            unsigned_payload.get("authority"),
+            draft.get("authority"),
             "quote_fees.unsigned_payload.authority",
         )
         canonical_auth = self._require_canonical_auth(
@@ -5521,16 +5553,16 @@ class ToriiClient(
             raise ValueError(
                 "quote_fees.canonical_auth.account_id must identify the payload authority"
             )
-        self._normalize_fee_payment_intent(
-            unsigned_payload.get("fee_payment"),
+        draft["fee_payment"] = self._normalize_fee_payment_intent(
+            draft.get("fee_payment"),
             context="quote_fees.unsigned_payload.fee_payment",
         )
         if urlsplit(self._base_url).scheme.lower() != "https":
-            raise RuntimeError("Sora VPN requests require an HTTPS Torii base URL")
+            raise RuntimeError("quote_fees requires an HTTPS Torii base URL")
         data = self._encode_json_body(
             {
                 "payload": self._clone_json_value(
-                    unsigned_payload,
+                    draft,
                     context="quote_fees.unsigned_payload",
                 ),
                 "authority_witness": witness_json,
@@ -5553,17 +5585,13 @@ class ToriiClient(
             allow_retry=False,
             allow_redirects=False,
         )
-        self._expect_status(
-            response,
-            (200,),
-            maximum_body_bytes=_FEE_QUOTE_RESPONSE_MAX_BYTES,
-            context="fee quote response",
+        payload = self._fee_json_response(
+            response, _FEE_QUOTE_RESPONSE_MAX_BYTES, "fee quote response"
         )
-        payload = self._fee_quote_json_response(response)
         if payload is None:
             raise RuntimeError("fee quote endpoint returned no payload")
         response_payload = dict(self._ensure_mapping(payload, "fee quote response"))
-        return self._validate_fee_quote_response_for_draft(unsigned_payload, response_payload)
+        return self._validate_fee_quote_response_for_draft(draft, response_payload)
 
     def get_fee_sponsor_program(
         self,
@@ -5600,7 +5628,7 @@ class ToriiClient(
         sponsor = requested_id["sponsor"]
         name = requested_id["name"]
         if urlsplit(self._base_url).scheme.lower() != "https":
-            raise RuntimeError("Sora VPN requests require an HTTPS Torii base URL")
+            raise RuntimeError("get_fee_sponsor_program requires an HTTPS Torii base URL")
         path = "/v1/fee-sponsor-programs/by-id"
         data = self._encode_json_body({"program_id": literal})
         headers = self._canonical_request_headers(
@@ -5623,13 +5651,7 @@ class ToriiClient(
             allow_retry=False,
             allow_redirects=False,
         )
-        self._expect_status(
-            raw_response,
-            (200,),
-            maximum_body_bytes=_FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES,
-            context="fee sponsor program response",
-        )
-        payload = self._bounded_strict_json_object_response(
+        payload = self._fee_json_response(
             raw_response,
             _FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES,
             "fee sponsor program response",
@@ -8543,21 +8565,24 @@ class ToriiClient(
                 f"{context} must use Content-Type application/json"
             )
 
-    @staticmethod
-    def _fee_quote_json_response(
-        response: requests.Response,
+    def _fee_json_response(
+        self, response: requests.Response, maximum_body_bytes: int, context: str,
     ) -> Optional[Mapping[str, Any]]:
-        return ToriiClient._bounded_strict_json_object_response(
-            response,
-            _FEE_QUOTE_RESPONSE_MAX_BYTES,
-            "fee quote response",
+        self._expect_status(
+            response, (200,), maximum_body_bytes=maximum_body_bytes, context=context,
         )
+        if _read_header_value(response.headers, "x-iroha-reject-code") is not None:
+            response.close()
+            raise RuntimeError(f"{context} HTTP 200 must not include x-iroha-reject-code")
+        return self._bounded_strict_json_object_response(response, maximum_body_bytes, context)
 
     @staticmethod
     def _bounded_strict_json_object_response(
         response: requests.Response,
         maximum_body_bytes: int,
         context: str,
+        *,
+        check_deadline: Optional[Callable[[], object]] = None,
     ) -> Optional[Mapping[str, Any]]:
         ToriiClient._require_application_json_media_type(response, context)
         try:
@@ -8565,6 +8590,7 @@ class ToriiClient(
                 response,
                 maximum_body_bytes,
                 context,
+                check_deadline=check_deadline,
             )
         except (TypeError, ValueError) as exc:
             raise RuntimeError(str(exc)) from exc
@@ -11143,15 +11169,13 @@ class ToriiClient(
         block_height = None
         if "block_height" in status_record:
             raw_block_height = status_record["block_height"]
-            if (
-                isinstance(raw_block_height, bool)
-                or not isinstance(raw_block_height, int)
-                or raw_block_height <= 0
-            ):
+            if type(raw_block_height) is not int or not 0 < raw_block_height < 1 << 64:
                 raise RuntimeError(
-                    f"{context}.status.block_height must be a positive integer"
+                    f"{context}.status.block_height must be a positive u64"
                 )
             block_height = raw_block_height
+        if status_kind == "Applied" and resolved_from == "state" and block_height is None:
+            raise RuntimeError(f"{context}.status.block_height is required for state-resolved Applied")
         return PipelineTransactionStatusResponse(
             hash=ToriiClient._require_exact_signed_transaction_hash(
                 record.get("hash"),

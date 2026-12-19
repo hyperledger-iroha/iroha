@@ -52,7 +52,7 @@ def crypto : Crypto where
   encodedSize _ := 900
   verifyReceipt r := r.signature == 41
   verifyVoucher v := v.signature == 42
-  hashAccount a := a.id + 500
+  hashAccount a session := a.id + session + 500
   hashReceipt r := r.session + 600
   hashVoucher v := v.session + 700
   hashTariff t := t.fee % 1000 + 800
@@ -149,7 +149,7 @@ def opened (now : UInt64) : World Full.Tables :=
 /-- Two minutes and one MiB, reported by the relay and bounded by the client's voucher. -/
 def voucher : Voucher := ⟨2096, 9, 11, 1, 1048576, 0, 120000, 123000, 31, 42⟩
 def receipt : Receipt :=
-  ⟨2096, 9, 77, 501, 11, 1048576, 0, 0, 120, 3000, 123000, 1, 800, 3 * one, 1, 2796, 41⟩
+  ⟨2096, 9, 77, 2597, 11, 1048576, 0, 0, 120, 3000, 123000, 1, 800, 3 * one, 1, 2796, 41⟩
 
 theorem settle'_succeeds :
     (settle' codec ctx operator 1091 receipt voucher).succeeds (opened 130000) = true := by

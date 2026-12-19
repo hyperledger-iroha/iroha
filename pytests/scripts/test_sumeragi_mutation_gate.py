@@ -140,6 +140,101 @@ def test_every_registered_mutation_has_a_current_source_switch_and_named_test():
             assert test.rsplit("::", 1)[-1] in functions, (mutation.id, test)
 
 
+@pytest.mark.parametrize(
+    "mid,required",
+    [
+        ("MS31d", {"f24", "f10"}),
+        ("MS32a", {"f24", "f26"}),
+        ("ML15", {"f13", "f11"}),
+        ("ML18", {"f01", "f06"}),
+    ],
+)
+def test_recovery_mutations_select_both_fault_scenarios(mid, required):
+    assert required <= set(gate.BY_ID[mid].scenarios)
+
+
+@pytest.mark.parametrize("defect", [
+    None, "short", "failed", "duplicate", "foreign", "outside", "missing", "wrong-label",
+])
+def test_scenario_success_requires_actual_seed_count_from_declared_test(monkeypatch, tmp_path, defect):
+    name = gate.SCENARIOS["f06"]
+    marker = "F6: 200 seeds passed, 0 failed"
+    output = ["running 1 test", f"test {name} ... ok", "successes:",
+              f"---- {name} stdout ----", marker, "successes:", f"    {name}",
+              "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.1s"]
+    if defect == "short":
+        output[4] = "F6: 20 seeds passed, 0 failed"
+    elif defect == "failed":
+        output[4] = "F6: 199 seeds passed, 1 failed"
+    elif defect == "duplicate":
+        output.insert(4, marker)
+    elif defect == "foreign":
+        output[3] = "---- sim::tests::foreign stdout ----"
+    elif defect == "outside":
+        output.extend(output[3:5])
+        del output[3:5]
+    elif defect == "missing":
+        output.pop(4)
+    elif defect == "wrong-label":
+        output[4] = "F1: 200 seeds passed, 0 failed"
+    selected_cargo_results(monkeypatch, 0, "\n".join(output), names=(name,))
+    step = gate.run_step(SimpleNamespace(), tmp_path, None, [name], 200, 5, tmp_path / "baseline.log")
+    assert step.status == ("execution-error" if defect else "pass")
+    if not defect:
+        assert step.seed_results == {"passed": 200, "failed": 0}
+
+
+@pytest.mark.parametrize("reproducer", ["11", "200", None])
+def test_scenario_failure_retains_first_reproducer_and_counts(monkeypatch, tmp_path, reproducer):
+    name = gate.SCENARIOS["f01"]
+
+    def cargo_test(args, target, mutation, filters, seeds, timeout, log, **kwargs):
+        if "--list" in filters:
+            return 0, f"{name}: test\n\n1 test, 0 benchmarks\n", 0.0, empty_custody()
+        assert "--show-output" in filters
+        first = f"F1: 2 failing seeds; first (seed {reproducer}):\n" if reproducer else ""
+        return 101, (
+            f"running 1 test\ntest {name} ... FAILED\nfailures:\n---- {name} stdout ----\n"
+            "F1: 198 seeds passed, 2 failed; heights 23\n"
+            f"thread '{name}' panicked at src/sim/sweep.rs:1:1:\n"
+            f"{first}failures:\n    {name}\n"
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.1s\n"
+        ), 0.1, empty_custody()
+
+    monkeypatch.setattr(gate, "cargo_test", cargo_test)
+    step = gate.run_step(SimpleNamespace(), tmp_path, "ML18", [name], 200, 5, tmp_path / "scenario.log")
+    if reproducer == "11":
+        assert step.status == "fail"
+        assert step.seed_results == {"passed": 198, "failed": 2, "first_failed": 11}
+    else:
+        assert step.status == "execution-error"
+
+
+def test_ms54_requires_both_refused_vote_paths():
+    rule = gate.BY_ID["MS54"]
+    assert rule.tests == (
+        "machine::tests::signing::det_signing_refusal_prepare_preserves_reservation_without_pooling",
+        "machine::tests::signing::det_signing_refusal_commit_preserves_lock_without_pooling",
+    )
+    # A failure at one switch alone must never qualify the other.
+    assert len(rule.causes) == len(rule.tests)
+    assert len({expected.cause for expected in rule.causes}) == 2
+
+
+def test_superset_mutation_keeps_named_control_and_genuine_attack():
+    rule = gate.BY_ID["MS39"]
+    assert rule.tests == ("det_s39_qc_exact_signer_count",)
+    assert rule.scenarios == ("exact-quorum",)
+    assert gate.SCENARIOS["exact-quorum"] == "sim::tests::exact_quorum_under_genuine_superset_attack"
+
+
+def test_all_fault_scenarios_have_distinct_libtest_selectors():
+    names = {"exact-quorum" if n == 37 else f"f{n:02d}" for n in range(1, 40)}
+    assert names.issubset(gate.SCENARIOS)
+    assert len({gate.SCENARIOS[name] for name in names}) == len(names)
+    assert gate.SCENARIOS["f38"] == "sim::tests::f38_lane_next_to_global"
+
+
 def test_actual_availability_boundaries_have_separate_strict_kill_tests():
     expected = {
         "MS20": "acquisition_rejects_corrupt_actual_row_before_counting_custody",
@@ -221,6 +316,9 @@ def test_restored_proposal_mutation_requires_original_block_binding_failure():
      "crates/iroha_sumeragi/src/sim/tests/amx_final_payment.rs"),
     ("MX14", "sim::amx::tests::det_amx_time_expiry_orders_last_yes_and_expire_identically",
      "signed time expiry must dominate the last Yes at the exact boundary regardless of payload order",
+     "crates/iroha_sumeragi/src/sim/amx/tests.rs"),
+    ("MX16", "sim::amx::tests::det_amx_stale_handoff_requires_the_exact_authenticated_boundary",
+     "a previous-epoch certificate alone cannot prove a stale handoff",
      "crates/iroha_sumeragi/src/sim/amx/tests.rs"),
     ("MX15", "sim::amx::tests::det_amx_time_sensitive_carriers_refuse_stale_time_but_certified_replay_is_exempt",
      "Begin and Vote carriers must enforce certified-time freshness alongside Expire",
@@ -485,8 +583,10 @@ def test_registered_core_rules_have_real_hooks_and_named_core_regressions():
     functions.update(re.findall(r"\bworld_test!\s*\(\s*(\w+)\s*\{", text))
     ids = [mutation.id for mutation in gate.CORE_MUTATIONS]
     assert len(ids) == len(set(ids))
+    # An unregistered switch would never be selected, even by a full strict run.
+    switches = set(re.findall(r'\bsumeragi_core_mutation = "([^"]+)"', text))
+    assert switches == set(ids)
     for mutation in gate.CORE_MUTATIONS:
-        assert gate.has_switch(mutation.id, core=True)
         assert not gate.has_switch(mutation.id)
         assert mutation.tests and not mutation.scenarios
         assert all(name.rsplit("::", 1)[-1] in functions for name in mutation.tests), mutation.id
@@ -552,6 +652,50 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
         assert f"SPEC: §13.4 {identifier}" in text
 
 
+@pytest.mark.parametrize("number,owner", [
+    (817, "sumeragi/lanes/merge.rs"),
+    (818, "sumeragi/lanes/merge.rs"),
+    (819, "sumeragi/lanes/global.rs"),
+    (820, "sumeragi/lanes/merge.rs"),
+    (886, "sumeragi/lanes/global.rs"),
+    (887, "sumeragi/lanes/global.rs"),
+    (888, "sumeragi/lanes/global.rs"),
+    (873, "sumeragi/lanes/global.rs"),
+    (877, "sumeragi/proposal_admission.rs"),
+    (878, "sumeragi/lanes/executor.rs"),
+    (883, "sumeragi/lanes/merge.rs"),
+    (884, "sumeragi/lanes/runner/history.rs"),
+    (891, "sumeragi/lanes/custody.rs"),
+    (892, "sumeragi/runtime_availability/history/retired.rs"),
+    (893, "sumeragi/lanes/store/retirement.rs"),
+    (894, "sumeragi/lanes/merge.rs"),
+    (895, "sumeragi/runtime_availability/history.rs"),
+    (896, "queue/pending_order.rs"),
+    (997, "queue/pending_order.rs"),
+    (890, "sumeragi/net.rs"),
+    (843, "gossiper.rs"),
+    (844, "gossiper.rs"),
+    (874, "gossiper.rs"),
+    (860, "sumeragi/lanes/store/retirement.rs"),
+    (861, "sumeragi/lanes/store/retirement.rs"),
+    (862, "sumeragi/lanes/store/retirement.rs"),
+    (875, "sumeragi/node.rs"),
+])
+def test_lane_isolation_and_retirement_controls_bind_their_native_cause(number, owner):
+    identifier = f"HC{number}"
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)[identifier]
+    (selector,) = rule.tests
+    (cause,) = rule.causes
+    name = selector.rsplit("::", 1)[-1]
+    source = (ROOT / "crates/iroha_core/src" / owner).read_text()
+    assert source.count(f'all(test, sumeragi_core_mutation = "{identifier}")') == 1
+    control = named_rust_function((ROOT / cause.source).read_text(), name)
+    assert cause.cause and cause.cause in control
+    spec = (ROOT / "specs/sumeragi.md").read_text()
+    (row,) = re.findall(rf"^\| {identifier} \| .+$", spec, re.MULTILINE)
+    assert name in row
+
+
 def test_visible_commit_marker_has_a_sync_recovery_control():
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC816"]
     name = "visible_marker_requires_successful_directory_sync_before_acknowledgement"
@@ -593,6 +737,19 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC973": {"smartcontracts/isi/sccp/escrow/preflight.rs"},
         "HC974": {"execution_attempt.rs"},
         "HC975": {"state/asset_uid/binding_custody.rs"},
+        "HC923": {"sumeragi/evidence_history.rs"},
+        "HC924": {"smartcontracts/isi/staking.rs"},
+        "HC925": {"sumeragi/evidence/record.rs"},
+        "HC908": {"smartcontracts/isi/staking.rs"},
+        "HC956": {"sumeragi/evidence.rs"},
+        "HC990": {"sumeragi/evidence.rs"},
+        "HC991": {"sumeragi/evidence.rs"},
+        "HC992": {"sumeragi/evidence/record.rs"},
+        "HC993": {"sumeragi/penalties.rs"},
+        "HC994": {"sumeragi/evidence.rs"},
+        "HC995": {"sumeragi/evidence.rs"},
+        "HC998": {"sumeragi/evidence.rs"},
+        "HC999": {"sumeragi/evidence/admission.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -1004,7 +1161,7 @@ def test_core_decode_gate_requires_original_source_and_sccp_policy_controls():
     )),
     ("HC973", (
         ("smartcontracts::isi::sccp::escrow::preflight::tests::bounded_inputs_keep_exact_original_charges_until_drop_and_unwind",
-         "HC973 preflight account backing must retain the original allocation pool",
+         "HC973 preflight quantity backing must retain the original allocation pool",
          "crates/iroha_core/src/smartcontracts/isi/sccp/escrow/preflight.rs"),
     )),
     ("HC974", (
@@ -2017,7 +2174,8 @@ def capture_command(monkeypatch,tmp_path):
         returncode=0
         def communicate(self,*,timeout=None): return ('').encode(),None
     def popen(command,**kwargs):
-        captured.update(command=command,seed_base=kwargs['env'].get('SUMERAGI_SIM_SEED_BASE'))
+        captured.update(command=command, seed_base=kwargs['env'].get('SUMERAGI_SIM_SEED_BASE'),
+                        nocapture=kwargs['env'].get('RUST_TEST_NOCAPTURE'))
         return Child()
     monkeypatch.setattr(gate.subprocess,'Popen',popen)
     stub_compiler_host(monkeypatch)
@@ -2030,6 +2188,12 @@ def test_actual_mutation_command_cannot_resolve_an_unlocked_dependency_graph(mon
 def test_actual_mutation_command_rejects_inherited_simulator_seed_base(monkeypatch,tmp_path):
     monkeypatch.setenv('SUMERAGI_SIM_SEED_BASE','123456789')
     assert capture_command(monkeypatch,tmp_path)['seed_base'] is None
+
+
+def test_mutation_commands_cannot_disable_owned_scenario_output(monkeypatch, tmp_path):
+    monkeypatch.setenv("RUST_TEST_NOCAPTURE", "1")
+    assert capture_command(monkeypatch, tmp_path)["nocapture"] is None
+
 
 @pytest.mark.parametrize('scenarios,expected',[ ((),[900]), (('F1',),[900,3600]) ])
 def test_actual_baseline_keeps_original_named_and_scenario_deadlines(monkeypatch,tmp_path,scenarios,expected):
@@ -2893,7 +3057,7 @@ def test_missing_required_baseline_cannot_be_relabelled_as_skipped(monkeypatch, 
 
 @pytest.mark.parametrize("workflow_name,step_name,expected_argv,explicit_count", (
     ("nightly_sumeragi.yml", "Run every fault scenario at 10 000 seeds",
-     ["test", "--locked", "-p", "iroha_sumeragi", "--release", "--features", "sim", "--lib", "--", "sim::"], "10000"),
+     ["test", "--locked", "-p", "iroha_sumeragi", "--release", "--features", "sim", "--lib", "--", "sim::", "--show-output"], "10000"),
     ("pr.yml", "Core, simulator, specification traceability and quorums (default seeds)",
      ["test", "--locked", "-p", "iroha_sumeragi", "--features", "sim"], None),
     ("pr.yml", "Node driver, lanes and four-validator node tests",
@@ -3088,6 +3252,10 @@ MODEL_NAMES = {
     "DM56": "account::json_tests::canonical_account_json_preserves_original_refusal_fields_scope_and_retry",
     "DM57": "account::commitment::tests::numeric_sentinels_meet_the_resource_bound_before_any_conversion",
     "DM58": "account::commitment::tests::numeric_conversion_refusal_ends_the_parse_before_a_later_reading",
+    "DM59": "nexus::committee::tests::transition_id_streams_the_exact_bare_preparation_without_output_scratch",
+    "DM60": "account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry",
+    "DM61": "sumeragi_amx::tests::sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success",
+    "DM62": "sumeragi_amx::tests::sumeragi_amx_tracker_hands_off_epoch_by_epoch",
 }
 MODEL_ALLOCATION_OBSERVER = "amx_prepare_streaming_allocations::observer_counts_all_three_allocation_routes_and_resets_after_unwind"
 
@@ -3112,6 +3280,8 @@ def test_model_mutations_have_owning_source_hooks_named_controls_and_exact_spec_
             expected = (name,
                 "parameter::system::tests::sumeragi_npos_synthetic_identity_is_exact_and_validation_never_allocates",
                 "nexus::committee::tests::frozen_policy_validation_borrows_fixed_synthetic_identity_without_allocation")
+        if identifier == "DM61":
+            expected = (name, "sumeragi_amx::tests::sumeragi_amx_full_held_table_reclaims_only_expired_decisions")
         assert rule.tests == expected
         assert all(test.rsplit("::", 1)[-1] in functions for test in expected)
         assert not rule.scenarios
@@ -3371,6 +3541,10 @@ def model_build_script(tmp_path_factory):
     (True, "DM56", "", True, True), (False, "DM56", "", True, False),
     (True, "DM57", "", True, True), (False, "DM57", "", True, False),
     (True, "DM58", "", True, True), (False, "DM58", "", True, False),
+    (True, "DM59", "", True, True), (False, "DM59", "", True, False),
+    (True, "DM60", "", True, True), (False, "DM60", "", True, False),
+    (True, "DM61", "", True, True), (False, "DM61", "", True, False),
+    (True, "DM62", "", True, True), (False, "DM62", "", True, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM41"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM42"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM43"', False, False),
@@ -3421,10 +3595,13 @@ def test_native_amx_leg_mutation_keeps_original_pool_rule_and_actual_allocator_c
     assert 'AllocationBudget::new(budget.limit_bytes())' in implementation
     assert 'PendingAmxTransferLegDecodeV1::new(bytes, budget).try_decode(bytes)' in implementation
     control = (ROOT / "crates/iroha_core/src/sumeragi/amx/native/tests.rs").read_text()
-    assert 'fn ' + name.rsplit('::', 1)[-1] + '(' in control
+    control = control.split('fn ' + name.rsplit('::', 1)[-1] + '(', 1)[1].split('\n}', 1)[0]
     assert 'crate::test_allocations::allocations_during' in control
     assert 'budget.try_reserve_layouts(controls)' in control
-    assert 'no key, alignment, quantity or graph copy may precede original pool refusal' in control
+    assert 'no alignment, quantity or graph copy may precede original pool refusal' in control
+    assert 'let exact_retained = transfer.amount.admission_clone_layout().unwrap().size();' in control
+    assert 'assert_eq!(retry.canonical(), &transfer)' in control
+    assert 'assert_eq!(retry.allocation_bytes(), Some(exact_retained))' in control
     assert 'budget.set_limit_bytes(0)' in control
 
 
@@ -3566,7 +3743,10 @@ UNIT_TEST_MUTATION_OWNERS = MANAGED_BOOTSTRAP_OWNERS + (
 
 def test_managed_bootstrap_owned_registry_has_real_hooks_and_original_named_controls():
     expected = {
-        "sdk": {"SDK1": "public_norito_reads_refuse_missing_foreign_media_and_elapsed_requests"},
+        "sdk": {
+            "SDK1": "public_norito_reads_refuse_missing_foreign_media_and_elapsed_requests",
+            "SDK2": "preflight_refusal_preserves_earlier_ambiguous_dispatch",
+        },
         "deploy": {
             "DEP1": "managed_amx_sources_refuse_partial_removed_and_substituted_custody_without_http_repair",
             "DEP2": "managed_amx_sources_bind_original_file_identity_and_exact_capsule_inventory",
@@ -3677,7 +3857,7 @@ def test_managed_bootstrap_kill_requires_actual_complete_named_failure(
                          panics=panics, panic_owners_valid=True)
     monkeypatch.setattr(gate, "run_step", named)
     args = SimpleNamespace(**{owner: True}, target_dir=tmp_path, timeout_test=900, fast=False)
-    rule = getattr(gate, owner.upper() + "_MUTATIONS")[0]
+    rule = gate.index_mutations(getattr(gate, owner.upper() + "_MUTATIONS"))[prefix + "1"]
     result = gate.evaluate(args, tmp_path, rule)
     assert result["verdict"] == verdict and result["id"] == prefix + "1"
     assert observed == [{owner: True}] and len(calls) == 1
@@ -4406,7 +4586,12 @@ def test_funded_offender_graph_moves_original_backing_into_admission_without_wor
     assert "ManuallyDrop<AllocationCharge>" in record
     assert "ManuallyDrop::drop(&mut self.fields)" in record
     assert record.index("ManuallyDrop::drop(&mut self.fields)") < record.index("ManuallyDrop::drop(&mut self.proof_charge)")
-    assert "native proof-decoder/canonical-pair scratch" in record
+    # Both canonical comparison frames now use the original proof pool. The
+    # decoded descendants still have a separate custody obligation.
+    assert "native proof descendants" in " ".join(record.replace("//!", "").split())
+    native = named_rust_function(record, "parse_native_record")
+    assert "EvidenceFrameError::Admission(refusal)" in native
+    assert "EvidencePreparationError::Admission(refusal)" in native
     tests = (source / "evidence_history/funded_attribution/tests.rs").read_text()
     for name in ["original_offender_graph_moves_exact_vector_keys_and_ledger_without_allocation",
                  "original_offender_graph_refuses_each_exact_physical_backing_and_retries",
@@ -4446,7 +4631,11 @@ def test_world_evidence_shared_body_mutation_has_exact_original_cow_control():
     assert 'all(test, sumeragi_core_mutation = "HC181")' in owner
     assert "Self::from_fixture(self.canonical_projection(), self.body.budget())" in owner
     assert "body: self.body.clone()" in owner
-    assert "AllocationBudget::new" not in owner
+    # Only the registered, test-only negative control may create a foreign pool.
+    foreign = ('#[cfg(all(test, sumeragi_core_mutation = "HC992"))]\n'
+               '    let storage_budget = AllocationBudget::new(budget.limit_bytes());')
+    assert owner.count(foreign) == 1
+    assert "AllocationBudget::new" not in owner.replace(foreign, "")
     body = (source / "lifecycle_tests.rs").read_text().split("fn " + name + "(", 1)[1]
     for obligation in ["let copied = pending.clone()", "World COW must share the original paid proof allocation",
                        "offenders_pointer", "compact_pointer", "source.current().get(&key)",
@@ -4463,18 +4652,70 @@ def test_world_evidence_restore_uses_explicit_original_pool_and_canonical_owner_
     owner = (root / "iroha_core/src/sumeragi/evidence/record.rs").read_text()
     assert "impl JsonDeserialize for RetainedEvidenceRecord" not in owner
     assert "impl DerefMut" not in owner
-    assert "parse_record" in owner and "Evidence::decode_native_frame(bytes.as_slice())" in owner
-    assert "restore_storage" in owner and "Storage::from_snapshot_parts(current, undo)" in owner
+    assert "parse_record" in owner
+    native = named_rust_function(owner, "parse_native_record")
+    assert "Evidence::decode_native_frame_in(bytes.as_slice(), preparation)" in native
+    assert "Evidence::decode_native_frame(" not in native
+    restore = named_rust_function(owner, "restore_storage")
+    assert ('#[cfg(not(all(test, sumeragi_core_mutation = "HC992")))]\n'
+            '    let storage_budget = budget.clone();') in restore
+    assert "EvidenceStorage::try_restore_admitted(storage_budget, |current, undo|" in restore
+    assert "parse_rows(parser, budget, parse_preimage, undo)" in restore
+    assert "parse_rows(parser, budget, parse_record, current)" in restore
+    assert "Storage::from_snapshot_parts" not in owner and "BTreeMap" not in owner
+    rows = named_rust_function(owner, "parse_rows")
+    assert rows.index("previous == Some(hash)") < rows.index("insert(hash, value)?")
+    assert rows.index("prior > hash") < rows.index("insert(hash, value)?")
+    assert "next_key_with_buffer" in rows and "KeyBuffer::new(length, budget)" in rows
+    world = (root / "iroha_core/src/state.rs").read_text()
+    assert "consensus_evidence: EvidenceStorage" in world
+    assert "EvidenceStorage::try_new_admitted($execution.clone())?" in world
     core = (root / "iroha_core/src/state/deserialize_world.rs").read_text()
     assert "decode_evidence(execution_budget)" in core
     crypto = (root / "iroha_crypto/src/lib.rs").read_text()
     assert "PublicKeyJsonAdmissionError" in crypto and "pub mod prepared_decode" not in crypto
     helpers = (root / "iroha_core/src/sumeragi/evidence/record/tests.rs").read_text()
     for name in ["retained_record_restore_and_borrowed_encoding_preserve_exact_canonical_schema",
+                 "native_restore_funds_both_comparison_frames_from_the_original_proof_pool",
                  "retained_record_storage_restores_complete_current_undo_claims_without_budgetless_decode",
+                 "evidence_storage_restore_requires_original_pool_before_either_map",
+                 "evidence_storage_refuses_private_undo_insertion_and_retries_same_source",
+                 "evidence_storage_rejects_partial_unsorted_duplicate_and_unwrapped_rows",
                  "retained_record_body_rejects_equivalent_foreign_graph_pool_before_shell_allocation",
                  "retained_record_reordered_fields_preserve_canonical_values_and_first_invalid_field"]:
         assert "fn " + name + "(" in helpers
+
+
+def test_world_evidence_edits_preserve_the_original_storage_refusal():
+    source = ROOT / "crates/iroha_core/src"
+    rules = gate.index_mutations(gate.CORE_MUTATIONS)
+    rows = (ROOT / "specs/sumeragi.md").read_text().splitlines()
+    for identifier, name in (
+        ("HC908", "smartcontracts::isi::staking::funded_numeric_tests::slash_exposure_preserves_original_capacity_and_physical_refusal_through_debit"),
+        ("HC956", "sumeragi::evidence::admission::tests::due_penalty_retires_obsolete_admission_before_funding_parent_snapshot"),
+        ("HC992", "sumeragi::evidence::record::tests::evidence_storage_restore_requires_original_pool_before_either_map"),
+        ("HC993", "sumeragi::penalties::tests::evidence_marker_storage_refusal_survives_child_discard_and_retries_once"),
+        ("HC994", "sumeragi::evidence::lifecycle_tests::applied_native_evidence_requires_the_exact_pending_preimage"),
+        ("HC995", "sumeragi::evidence::tests::pending_evidence_refunds_wait_for_prune_and_capture_unlock"),
+        ("HC998", "sumeragi::evidence::lifecycle_tests::pruned_native_preimage_authenticates_the_original_carrier_and_terminal_height"),
+        ("HC999", "sumeragi::evidence_history::lane::tests::empty_successor_releases_obsolete_lane_admission_after_publication"),
+    ):
+        assert rules[identifier].tests == (name,)
+        assert not rules[identifier].scenarios and gate.has_switch(identifier, core=True)
+        assert sum(line.startswith(f"| {identifier} |") and name in line for line in rows) == 1
+    penalties = (source / "sumeragi/penalties.rs").read_text()
+    apply = named_rust_function(penalties, "apply_npos_consensus_effects_to_transaction_inner")
+    assert apply.count("try_insert_admitted(") == 2
+    assert apply.count("try_remove_admitted(") == 1
+    assert apply.count("retain_evidence_storage_refusal(tx, error)") == 3
+    refusal = named_rust_function(penalties, "retain_evidence_storage_refusal")
+    assert "StateStorageAdmissionError::World(error)" in refusal
+    assert "tx.arm_local_storage_refusal(refusal.clone())" in refusal
+    forgery = (source / "smartcontracts/isi/sccp/forgery/execution.rs").read_text()
+    publish = named_rust_function(forgery, "publish")
+    insert = publish.index("try_insert_admitted(Hash::prehashed(evidence_id), record)")
+    armed = publish.index("stx.arm_local_storage_refusal(", insert)
+    assert insert < armed < publish.index("emit_sccp_forgery_events(")
 
 
 def test_administrative_amx_registration_mutation_preserves_permission_and_exact_carrier_authority():
@@ -6081,8 +6322,12 @@ ACCOUNT_RESOURCE_CONTROLS = {
                                        "assert!(conversions.is_empty())", "from_i105_for_discriminant(&over, 42)",
                                        "MAX_I105_PAYLOAD_SYMBOLS - I105_CHECKSUM_LEN")),
     "DM58": ("account/commitment.rs", ("converting(||", "REFUSED_CONVERSION.set(Some(0))", "Ok((42, single))",
-                                       "Err(AccountIdBytesError::DecodeResourceLimit)",
+                                       "Err(AccountIdBytesError::AllocationFailed { .. })",
                                        "assert_eq!(conversions.len(), 1)")),
+    "DM60": ("account/commitment.rs", ("REFUSED_CONVERSION.set(Some(0))", "converting(read)",
+                                       "DecodeResourceError::AllocationFailed { bytes: 60 }",
+                                       "AccountAddressError::DecodeResourceLimit", "ERR_DECODE_RESOURCE_LIMIT",
+                                       "assert_eq!(read().unwrap().id_bytes(), &original)")),
 }
 
 
@@ -6091,6 +6336,7 @@ ACCOUNT_RESOURCE_CONTROLS = {
     ("DM56", "account.rs", "fn reserve_account_literal_json_decode", "norito::json::Error::from_decode_resource(error)"),
     ("DM57", "account/commitment.rs", "fn decode_numeric_i105", "check_i105_payload(payload)"),
     ("DM58", "account/commitment.rs", "fn decode_numeric_i105", "decode_i105_payload(payload)"),
+    ("DM60", "account/commitment.rs", "fn i105_allocation_failure", "Self::AllocationFailed"),
 ])
 def test_account_resource_mutations_have_one_owning_omission_and_unchanged_genuine_controls(mid, path, function, required):
     """Account resource causes may be erased only by the owning test-only omission."""
@@ -6135,7 +6381,7 @@ def test_account_resource_mutation_gate_requires_declared_native_results(monkeyp
 
 
 def test_account_parser_carries_its_refusal_without_a_mutation_hook():
-    """The ID parser charges no decode allocation, so it has no resource cause to erase (DM22 retired)."""
+    """The ID parser propagates scratch allocation failures. The JSON reader owns the quota charge."""
     source = (ROOT / "crates/iroha_data_model/src/account.rs").read_text()
     assert 'sumeragi_model_mutation = "DM22"' not in source
     assert "fn from_address_error(" not in source
@@ -6838,6 +7084,54 @@ def test_terminal_verification_slot_kill_requires_complete_native_accounting(
         }
 
 
+def assert_original_native_decoder(acquisition):
+    """Both delivery paths must decode the same charged frame with the retained decoder."""
+    assert "decode_framed_signed_block(" not in acquisition
+    ordinary = named_rust_function(acquisition, "decode_original_body")
+    measured = named_rust_function(acquisition, "complete_measured")
+    assert "self.decode_into(|checked, shell| shell.initialize(checked.into_block()))" in ordinary
+    assert "self.decode_into(|checked, shell| checked.into_measured(shell))" in measured
+    decoder = named_rust_function(acquisition, "decode_into")
+    constructor = "PreparedSignedBlockSignaturesDecode::new(&self.budget)"
+    assert decoder.count(constructor) == 1
+    assert ".charged_source()" in decoder
+    assert decoder.index("self.decoder = Some(") < decoder.index(constructor) < decoder.index(".charged_source()")
+    assert decoder.index(".charged_source()") < decoder.index("let result = CheckedWire::decode_prepared(")
+    handoff = """
+        let source = self.bytes.as_ref().expect("original complete native frame").charged_source();
+        let result = CheckedWire::decode_prepared(
+            self.decoder.as_mut().expect("original retained model decoder"), source,
+        );
+    """
+    assert re.sub(r"\s+", "", handoff) in re.sub(r"\s+", "", decoder)
+    assert "if block.hash() != self.expected || block.header().height().get() != height" in decoder
+    wire = (ROOT / "crates/iroha_data_model/src/sumeragi_finality/checked_wire.rs").read_text()
+    decode = named_rust_function(wire, "decode_prepared")
+    assert "let wire = input.as_slice();" in decode
+    full_span = """
+        let block = decoder.decode(
+            input, core::SequenceSpan { start: 0, end: wire.len(), },
+            norito::canonical_decode_limits(wire.len()),
+        )?;
+    """
+    assert re.sub(r"\s+", "", full_span) in re.sub(r"\s+", "", decode)
+    assert "Ok(Self { block, wire })" in decode
+
+
+@pytest.mark.parametrize("link", [
+    "shell.initialize(checked.into_block())",
+    "checked.into_measured(shell)",
+    "PreparedSignedBlockSignaturesDecode::new(&self.budget)",
+    ".charged_source()",
+    "block.hash() != self.expected",
+])
+def test_original_native_decoder_rejects_broken_handoffs(link):
+    acquisition = (ROOT / "crates/iroha_core/src/sumeragi/certified_chain/native_acquisition.rs").read_text()
+    assert_original_native_decoder(acquisition)
+    with pytest.raises(AssertionError):
+        assert_original_native_decoder(acquisition.replace(link, "different_source()"))
+
+
 @pytest.mark.parametrize("mid,name,retirement", [
     ("HC233", "native_cursor_genesis_result_slot_refusal_retains_original_source_until_release", "self.initializing = None;"),
     ("HC234", "native_cursor_successor_result_slot_refusal_retains_original_source_until_release", "original.acquiring = None;"),
@@ -6878,15 +7172,7 @@ def test_native_cursor_retention_mutations_have_original_owner_and_causal_contro
     handle = state.split("macro_rules! impl_state_ro", 1)[1].split("fn kura_handle(&self) -> Arc<Kura> {", 1)[1].split("}", 1)[0]
     assert "Arc::clone(self.kura)" in handle
     acquisition = (core / "sumeragi/certified_chain/native_acquisition.rs").read_text()
-    assert "decode_framed_signed_block(" not in acquisition
-    decoder = named_rust_function(acquisition, "decode_original_body")
-    assert decoder.count("PreparedSignedBlockSignaturesDecode::new(&self.budget)") == 1
-    compact_decoder = re.sub(r"\s+", "", decoder)
-    assert "self.decoder.as_mut().expect(\"originalretainedmodeldecoder\").decode(" in compact_decoder
-    assert decoder.index("self.decoder = Some(") < decoder.index("let result = self")
-    assert ".charged_source()" in decoder
-    assert "norito::canonical_decode_limits(source.as_slice().len())" in decoder
-    assert "if block.hash() != self.expected || block.header().height().get() != height" in decoder
+    assert_original_native_decoder(acquisition)
     assert "KuraOwner::Owned(kura)" in acquisition and "self.budget.same_pool(budget)" in acquisition
     storage = (core / "kura/native_execution_reads.rs").read_text()
     binding = storage.split("impl NativeFrameBinding {", 1)[1].split("impl Kura {", 1)[0]
@@ -8791,7 +9077,9 @@ def test_ingress_retirement_mutation_retains_real_pool_refund_and_unlocked_reent
         'cfg!(all(test, sumeragi_core_mutation = "HC347"))',
         'let removed = { self.routes.write().remove(instance) };',
         'let replaced = { self.routes.write().insert(instance, sink) };',
-        'let sink = { self.routes.read().get(&frame.instance).cloned() };',
+        'let sink = self.routes.read().get(&instance).cloned();',
+        'let history = self.lane_history.read().as_ref().and_then(Weak::upgrade);',
+        'ingress.lane_history.try_write().is_some()',
         'ChargedBuffer::new(64, &budget)', 'ReleaseRegistration::from_reservation(',
         'ingress.routes.try_write()', 'AllocationRefusal::Capacity { release, .. }',
         'ingress.unregister(&self.instance)', 'self.probe.reentered.load(Ordering::SeqCst)',
@@ -10542,7 +10830,14 @@ def test_norito_json_mutations_keep_single_test_allocator_and_shipping_guards():
     for mid in range(9, 14):
         assert lib.count(f'sumeragi_norito_mutation = "NC{mid}"') == 1
     fast = lib[lib.index("pub fn from_json_fast<'a, T>"):lib.index("pub fn from_json_fast_smart<'a, T>")]
-    assert fast.index('sumeragi_norito_mutation = "NC7"') < fast.index("TapeWalker::new(s)") < fast.index("w.ensure_document_depth()?")
+    assert fast.count("document_json_value_depth(s)") == 1
+    assert (
+        fast.index("let depth = document_json_value_depth(s)")
+        < fast.index('sumeragi_norito_mutation = "NC7"')
+        < fast.index("ensure_json_value_depth(depth)?")
+        < fast.index("TapeWalker::with_document_depth(s, depth)")
+        < fast.index("w.ensure_document_depth()?")
+    )
     depth = lib[lib.index("fn ensure_json_value_depth("):lib.index("fn try_decode_vec_with_capacity")]
     assert depth.index("depth > MAX_JSON_VALUE_NESTING_DEPTH") < depth.index('sumeragi_norito_mutation = "NC6"') < depth.index("checked_decode_depth")
     gate_owner = gate.index_mutations(gate.NORITO_MUTATIONS)["NC7"]
@@ -10986,6 +11281,18 @@ def test_read_only_lane_authority_destruction_mutation_retains_native_owners():
 
 
 
+def test_hc440_requires_the_first_frame_descriptor_to_match_the_lock():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC440"]
+    name = "read_only_first_frame_requires_the_locked_file_even_for_identical_bytes"
+    cause = "frame one must be the file held by the original history lock"
+    source = "crates/iroha_core/src/sumeragi/lanes/store/tests.rs"
+    assert rule.tests == (f"sumeragi::lanes::store::tests::{name}",)
+    assert rule.causes == (gate.ExpectedFailure(cause, source),)
+    assert not rule.scenarios and gate.has_switch("HC440", core=True)
+    assert cause in named_rust_function((ROOT / source).read_text(), name)
+    assert name in (ROOT / "specs/sumeragi.md").read_text()
+
+
 def test_hc418_preserves_exact_original_owner_control():
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC418"]
     assert rule.tests == ("sumeragi::lanes::registry::tests::read_only_destruction_tests::read_only_post_open_not_found_retains_original_source",)
@@ -11143,7 +11450,10 @@ def test_committed_root_fee_projection_mutation_binds_execution_policy_and_actua
     admission = named_rust_function(fee_source, "execution_policy")
     assert "captured_execution_policy(execution_parameters(transaction), &transaction.nexus.fees)" in admission
     executor = (root / "executor.rs").read_text()
-    for function in ("charge_nexus_fees", "validate_root_fee_policy"):
+    wrapper = named_rust_function(executor, "charge_nexus_fees")
+    assert ("Self::charge_nexus_fee_input(state_transaction,authority,&ExecutionFeeInput::new(transaction),"
+            "sponsor,tx_bytes_len,instruction_count,gas_used,)" in re.sub(r"\s+", "", wrapper))
+    for function in ("charge_nexus_fee_input", "validate_root_fee_policy"):
         body = named_rust_function(executor, function)
         assert "let original_parameters = root_fees::execution_parameters(state_transaction).clone();" in body
         assert "root_fees::captured_execution_policy(" in body
@@ -11485,8 +11795,14 @@ def test_incoming_execution_uses_one_scoped_merge_algorithm_and_explicit_native_
     fields = re.findall(r"pub\(super\) (\w+): ([^,]+),", coordinates)
     assert fields == [("instance", "Hash32"), ("height", "u64"), ("view", "u64"),
                       ("block_hash", "Hash32"), ("scope", "lanes::ProposalReadScope")]
+    executor = (lanes.parent / "executor.rs").read_text()
+    wrapper = named_rust_function(executor, "run_execution_with_finisher")
+    decode = named_rust_function(executor, "prepare_execution_decode")
+    assert re.search(r"if attempt\.source != \*block\s*\{\s*return Err\(PublicationError::RecoveryRequired\(", decode)
+    assert re.search(r"if self\.finishing\.is_none\(\)\s*\{\s*self\.prepare_execution_decode\(block, block_hash\)\?;", wrapper)
+    assert wrapper.index("self.prepare_execution_decode(") < wrapper.index("self.run_attempt_with_finisher(")
     execution = execution_attempt()
-    assert execution.index("if attempt.source != *block") < execution.index("self.retain_incoming_lane_reads(")
+    assert execution.index("original.source != *block.source()") < execution.index("return finish(self);") < execution.index("self.retain_incoming_lane_reads(")
     assert execution.index("block.source().config() != &configured") < execution.index("self.retain_incoming_lane_reads(")
     assert execution.index("proposal_matches_header(") < execution.index("self.retain_incoming_lane_reads(")
     registry = (lanes / "registry.rs").read_text()
@@ -12193,7 +12509,16 @@ def test_semantic_parent_qc_custody_controls_have_unique_sources_and_exact_cause
         control = named_rust_function((ROOT / test_owner).read_text(), selector.rsplit("::", 1)[-1])
         assert cause in control
         if mid == "HC462":
-            assert "pool.try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())" in control
+            assert "assert!(pool.same_pool(&original_pool));" in control
+            assert "let occupied = external_blocker(pool, 0);" in control
+            assert "*blocker.borrow_mut() = Some(occupied);" in control
+            blocker = named_rust_function((ROOT / test_owner).read_text(), "external_blocker")
+            assert "let demand = pool.limit_bytes() - pool.reserved_bytes() - leave;" in blocker
+            assert "std::thread::scope" in blocker
+            assert "pool.try_reserve_bytes(demand.min(pool.limit_bytes() - pool.reserved_bytes()))" in blocker
+            assert "pool.try_reserve_bytes(local)" in blocker
+            assert "assert_eq!(pool.limit_bytes() - pool.reserved_bytes(), leave);" in blocker
+            assert "set_limit_bytes" not in blocker
             assert "AllocationRefusal::Capacity" in control and "requested_bytes: 1" in control
             assert "drop(retained.borrow_mut().take())" in control
             assert "worker.discard(block.header().height, &[])" in control
@@ -12325,9 +12650,7 @@ def test_native_block_continuation_rules_pin_original_physical_and_capacity_caus
         rows = re.findall(r"^\| " + mid + r" \|.*$", (ROOT / "specs/sumeragi.md").read_text(), re.M)
         assert len(rows) == 1 and selector in rows[0]
     source = (ROOT / "crates/iroha_core/src/sumeragi/certified_chain/native_acquisition.rs").read_text()
-    assert "decode_framed_signed_block(" not in source
-    assert "charged_source()" in source
-    assert source.index("PreparedSignedBlockSignaturesDecode::new") < source.index(".decode(")
+    assert_original_native_decoder(source)
 
 
 def test_raw_frame_continuation_rules_pin_original_charge_and_sidecar_image():

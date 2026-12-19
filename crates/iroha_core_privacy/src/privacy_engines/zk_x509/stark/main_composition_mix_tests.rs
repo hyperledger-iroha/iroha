@@ -33,6 +33,38 @@ fn fixture(length: usize, seed: u8) -> (Vec<F>, Vec<E>) {
 }
 
 #[test]
+fn partial_blocks_clear_on_consumption_drop_and_unwind() {
+    use crate::privacy_engines::zk_x509::private_table::inspection::observe_v1;
+    for length in [0, 8, 1023, 1024, 1025, 2049] {
+        let (r, a) = fixture(length, 17);
+        let (actual, clears) = observe_v1(|| streamed_mix(&r, &a));
+        assert_eq!(actual, scalar_mix(&r, &a));
+        assert_eq!(clears.len(), 2 * (length / TERMS_PER_BLOCK_V1) + 3);
+        assert!(clears.iter().all(|c| c.nonzero_after == 0));
+        let tail = &clears[clears.len() - 3..];
+        assert_eq!(tail.iter().map(|c| c.cells).collect::<Vec<_>>(), [1, 4, 4]);
+        assert_eq!(
+            tail[1].nonzero_before != 0,
+            length % TERMS_PER_BLOCK_V1 != 0
+        );
+    }
+    for unwind in [false, true] {
+        let (result, clears) = observe_v1(|| {
+            std::panic::catch_unwind(|| {
+                let mut mix = MainResidueMixV1::new_v1();
+                mix.push_v1(F::ONE, &E::ONE);
+                assert!(!unwind, "exercise partial-block unwind");
+                Err::<(), _>(())
+            })
+        });
+        assert_eq!(result.is_err(), unwind);
+        assert_eq!(clears.len(), 3);
+        assert_eq!(clears[1].nonzero_before, 1);
+        assert!(clears.iter().all(|c| c.nonzero_after == 0));
+    }
+}
+
+#[test]
 fn widened_composition_matches_scalar_reduction_at_carry_and_block_boundaries() {
     let p = crate::privacy_engines::transparent_stark::GOLDILOCKS_MODULUS_V1;
     assert_eq!(F::reduce(u128::MAX).add(F::ONE), F::ZERO.sub(F(1 << 32)));

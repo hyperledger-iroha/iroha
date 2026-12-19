@@ -505,6 +505,15 @@ pub fn receive_checkpoint(
     }
     builder.create(destination).map_err(io)?;
     let root = OwnerDirectory::open(destination).map_err(io)?;
+    // Fast opens the stopped store read-only for copied replay. Provision its lock
+    // locally and exclude competing Kura opens until the marker is durable.
+    let kura = root.create_child("kura").map_err(io)?;
+    let lock =
+        RetainedFile::create_new_private(kura.path().join(crate::kura::STORE_ROOT_LOCK_FILE_NAME))
+            .map_err(io)?;
+    lock.file().try_lock().map_err(|error| io(error.into()))?;
+    let lock = lock.seal().map_err(io)?;
+    kura.revalidate().map_err(io)?;
     let mut inventory = inventory_start(expected);
     let mut total = 0_u64;
     let mut marker_len = 0;
@@ -601,6 +610,7 @@ pub fn receive_checkpoint(
     // final local hashing work; a timed-out receive must never publish its completion marker.
     transport.finish(expected)?;
     root.revalidate().map_err(io)?;
+    lock.revalidate().map_err(io)?;
     root.write_private_atomic(
         TRANSFER_MARKER,
         marker_bytes,

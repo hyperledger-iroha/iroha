@@ -18,9 +18,10 @@
 // World layout change at that base.
 //
 // The snapshot is the full `to_json` form of the base World, so it holds every member the
-// base had, installed or not. The base selection predates the account controller and
-// priced private swap tables. The test reads each absent, uninstalled member as its
-// empty default and re-encodes the World without it (`specs/live_runtime_upgrades.md`
+// base had, installed or not. The controller, priced swap, SCCP risk and public padding tables
+// are uninstalled under the base selection and absent from the snapshot. The test
+// reads each such member as its empty default and re-encodes the World without it, as a
+// release reads a snapshot written before the addition (`specs/live_runtime_upgrades.md`
 // §5.5).
 
 const BASE_WORLD: &str =
@@ -98,9 +99,12 @@ fn frozen_pool_fields() -> (SnapshotJsonMap<'static>, Vec<&'static str>) {
         [
             "account_controllers",
             "priced_settlement_bundles",
+            "private_settlement_padding",
             "private_swap_head_locks",
             "private_swap_pools",
             "private_swap_transitions",
+            "sccp_release_at",
+            "sccp_risk",
         ],
         "the World members added after the base"
     );
@@ -148,8 +152,12 @@ fn rotated_pool_world_from_base_replays() {
             _marker: PhantomData,
         },
     )
-    .expect("decode the frozen fields");
+    .map_err(crate::state::deserialize::snapshot_format_error_for_test)
+    .expect("the base World fields decode");
     assert!(restored.account_controllers.view().is_empty());
+    assert!(restored.private_settlement_padding.view().is_empty());
+    assert!(restored.sccp_release_at.view().is_empty());
+    assert!(restored.sccp_risk.view().is_empty());
     assert_eq!(
         written_without(&restored, &added),
         BASE_WORLD,

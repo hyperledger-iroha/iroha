@@ -284,6 +284,52 @@ fn assert_local_package_cannot_qualify(
         .expect("fixture seed derives release reviewer keypair");
     let (release_audit_package, release_audit_package_digest) =
         local_signed_test_package_and_digest(params, material, artifacts, &reviewer_key_pair);
+    let mut audit = TairaBfvFullBootstrapAuditV1 {
+        chain_id: iroha_primitives::chain_id::TAIRA_CHAIN_ID,
+        package: &release_audit_package,
+        expected_package_digest: release_audit_package_digest,
+        trusted_reviewer_id: "local-conformance-signer-2026",
+        trusted_reviewer_public_key: reviewer_key_pair.public_key(),
+    };
+    let mode = BfvFullBootstrapExecutionProofBoundModeV1::ExactResidualMultiple;
+    assert_eq!(
+        audit
+            .evaluate(params, bootstrap_key, artifacts, galois_keys, mode, input)
+            .unwrap(),
+        full_bootstrap_ciphertext_with_artifacts_registered_rns_exact_v1(
+            params,
+            bootstrap_key,
+            artifacts,
+            galois_keys,
+            input
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        audit
+            .output_bound(
+                params,
+                bootstrap_key,
+                artifacts,
+                galois_keys,
+                mode,
+                input_bound
+            )
+            .unwrap(),
+        bfv_full_bootstrap_with_artifacts_output_residual_multiple_bound_v1(
+            params,
+            bootstrap_key,
+            artifacts,
+            galois_keys,
+            input_bound
+        )
+        .unwrap(),
+    );
+    audit.chain_id = "other";
+    assert!(audit.validate(params, bootstrap_key, artifacts).is_err());
+    audit.chain_id = iroha_primitives::chain_id::TAIRA_CHAIN_ID;
+    audit.expected_package_digest = Hash::new(b"stale package");
+    assert!(audit.validate(params, bootstrap_key, artifacts).is_err());
     let missing_qualification = BfvError::ProductionQualificationUnavailable(
         BfvProductionSupportBlockerV1::KnownInsecureExactProfile,
     );

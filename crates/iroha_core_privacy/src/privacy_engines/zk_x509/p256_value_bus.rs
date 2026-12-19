@@ -3307,14 +3307,13 @@ pub fn evaluate_p256_value_bus_stark_residues_over_field_v1<A: PolynomialAirFiel
     for slot in 0..P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1 {
         let base_offset = stark_base_offset_v1(slot);
         let fixed_offset = stark_fixed_offset_v1(slot);
-        let mut packed = A::ZERO;
-        for bit in 0..P256_VALUE_BUS_LIMBS_V1 {
-            let value = current[base_offset + STARK_BASE_BITS + bit];
-            residues.push(value.mul(value.sub(A::ONE)));
-            packed = packed.add(value.mul(A::from_base(F(1_u64 << bit))));
+        let bits_start = base_offset + STARK_BASE_BITS;
+        let bits = &current[bits_start..bits_start + P256_VALUE_BUS_LIMBS_V1];
+        for &bit in bits {
+            residues.push(bit.mul(bit.sub(A::ONE)));
         }
         let value = current[base_offset + STARK_BASE_VALUE];
-        residues.push(value.sub(packed));
+        residues.push(value.sub(A::pack_bits_v1(bits)));
         residues.push(fixed[fixed_offset + STARK_FIXED_PADDING].mul(value));
         for bit in 0..P256_VALUE_BUS_LIMBS_V1 {
             residues.push(

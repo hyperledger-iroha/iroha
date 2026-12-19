@@ -10,6 +10,7 @@ import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -89,6 +90,41 @@ class FeeQuoteRetryV1Test {
             val error = assertFailsWith<ExecutionException> { transport.quoteFees(payload, witness, auth()).get(5, TimeUnit.SECONDS) }
             assertEquals(429, assertIs<ToriiApiException>(error.cause).status)
             assertEquals(4, wire.requests.size)
+        }
+    }
+
+    @Test fun `blocked capacity retry cannot delay a transaction status deadline on the same client`() {
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val retry = CompletableFuture<TransportResponse>()
+        val status = CompletableFuture<TransportResponse>()
+        val wire = Wire { attempt ->
+            when (attempt) {
+                1 -> CompletableFuture.completedFuture(response(429))
+                2 -> {
+                    blocked.countDown()
+                    check(release.await(8, TimeUnit.SECONDS))
+                    retry
+                }
+                else -> status
+            }
+        }
+        client(wire).use { transport ->
+            val quote = transport.quoteFees(payload, witness, auth())
+            try {
+                assertTrue(blocked.await(3, TimeUnit.SECONDS))
+                val wait = transport.waitForTransactionStatus(
+                    "ab".repeat(32), PipelineStatusOptions(timeoutMillis = 500),
+                )
+                val error = assertFailsWith<ExecutionException> { wait.get(3, TimeUnit.SECONDS) }
+                assertIs<TransactionTimeoutException>(error.cause)
+                assertFailsWith<CancellationException> { status.get(2, TimeUnit.SECONDS) }
+                assertTrue(quote.cancel(false))
+            } finally {
+                release.countDown()
+            }
+            assertFailsWith<CancellationException> { retry.get(2, TimeUnit.SECONDS) }
+            assertEquals(3, wire.requests.size)
         }
     }
 

@@ -40,6 +40,10 @@ fn restore_refusal(with_allowlist: bool) {
     stored_domain
         .metadata_mut()
         .insert(registration_key.clone(), registration.clone());
+    stored_domain.metadata_mut().insert(
+        iroha_data_model::kaigi::kaigi_relay_lease_key(&relay).unwrap(),
+        iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1,
+    );
     let allowlist_key: Name = "kaigi_relay_allowlist".parse().unwrap();
     if with_allowlist {
         stored_domain.metadata_mut().insert(

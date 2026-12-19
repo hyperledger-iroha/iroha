@@ -14,6 +14,11 @@ gates (WP1-E/F/G) and the cross-SDK cadence council have a single reference.
   Apply the reviewed identity-relative patch from either sealed root, then run
   `norito-rpc-verify` and the consumer checks. There are no SDK-local fixture
   regeneration entry points.
+- Android, Swift and Python fixture checks share the
+  [descriptor rules](../../scripts/norito_fixture_validation.py) and
+  [Norito frame reader](../../scripts/norito_fixture_frame.py). Keep SDK-specific
+  requirements in the individual checkers. The
+  [manifest alignment check](../../scripts/norito_fixture_alignment.py) also verifies the transaction payload field order.
 - **Canonical playbook:** `specs/norito_binding_regen_playbook.md` spells out
   the rotation policy, expected evidence, and the escalation workflow for Android,
   Kotlin, Swift, Python, JavaScript, C#, and future bindings.

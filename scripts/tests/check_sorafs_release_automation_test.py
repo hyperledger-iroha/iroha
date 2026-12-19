@@ -2327,6 +2327,50 @@ def test_validate_release_automation_requires_two_candidate_builds(
         automation.validate_release_automation(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    (
+        (
+            "python scripts/package_sorafs_cli_candidate.py",
+            "echo python scripts/package_sorafs_cli_candidate.py",
+        ),
+        ('--out-dir "$replay_out"', '--out-dir "$first_out"'),
+        (
+            'replay_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-replay.XXXXXX")"',
+            'replay_out="$first_out"',
+        ),
+    ),
+)
+def test_platform_replay_requires_distinct_candidate_commands(
+    original: str, replacement: str,
+) -> None:
+    relative = ".github/workflows/sorafs-cli-release.yml"
+    source = (REPO_ROOT / relative).read_text(encoding="utf-8")
+    before, match, after = source.rpartition(original)
+    assert match
+    errors = automation._validate_workflow_source(relative, before + replacement + after)
+    assert any("built exactly twice" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    "path",
+    (
+        "scripts/release_artifact_windows.py",
+        "scripts/workspace_source_keeper_windows.py",
+        "scripts/tests/release_artifact_windows_test.py",
+        "scripts/tests/package_iroha_cli_windows_test.py",
+    ),
+)
+def test_windows_packaging_requires_real_release_trigger(path: str) -> None:
+    relative = ".github/workflows/sorafs-cli-release.yml"
+    source = (REPO_ROOT / relative).read_text(encoding="utf-8")
+    trigger = f'      - "{path}"\n'
+    assert source.count(trigger) == 1
+    changed = source.replace(trigger, "", 1) + "\n# " + trigger
+    errors = automation._validate_workflow_source(relative, changed)
+    assert any("Windows packaging" in error and path in error for error in errors)
+
+
 def test_validate_release_automation_requires_two_reference_validator_builds(
     tmp_path: Path,
 ) -> None:

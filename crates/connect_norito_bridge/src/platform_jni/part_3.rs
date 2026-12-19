@@ -75,8 +75,7 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_crypto_NativeSigner
         java_native_account_read_permission_multisig_payload_hash(
             env,
             network_id,
-            authority,
-            authority_policy,
+            (authority, authority_policy),
             reporting_account,
             change,
             creation_time_ms,

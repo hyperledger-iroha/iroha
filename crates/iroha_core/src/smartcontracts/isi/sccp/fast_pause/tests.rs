@@ -300,14 +300,22 @@ fn sccp_pause_original_account_refusal_survives_scope_retirement_and_carrier_map
     use norito::core::{DecodeLimits, DecodeLocalRefusalKind, with_decode_limits_scope};
     let original = panel(&[10]);
     let budget = iroha_allocation::AllocationBudget::new(1 << 20);
-    let error = with_decode_limits_scope(
-        DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
-        || accepted_panel(&original, &original.drawn[2], &budget),
-    )
-    .expect_err("actual nested account copy requires decoder allocation");
-    let PauseRecordError::Account(attempt) = &error else {
-        panic!("expected the original account-copy attempt: {error:?}");
-    };
+    // Fixed commitments copy inline, so panel admission funds its two real
+    // vectors without spending the enclosing decoder's allocation quota.
+    let limits = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let accepted = with_decode_limits_scope(limits, || {
+        accepted_panel(&original, &original.drawn[2], &budget)
+    })
+    .unwrap();
+    assert!(accepted.accepted.contains(&original.drawn[2]));
+    drop(accepted);
+    // Exercise the account-error carrier with a real decoder refusal from
+    // the canonical account sequence after the enclosing scope has retired.
+    let wire = norito::encode_canonical(&original.drawn).unwrap();
+    let attempt = with_decode_limits_scope(limits, || {
+        norito::core::classify_decode_attempt(|| norito::decode_canonical::<Vec<AccountId>>(&wire))
+    })
+    .unwrap_err();
     let captured = attempt.local_refusal().expect("original enclosing refusal");
     assert_eq!(captured.kind(), DecodeLocalRefusalKind::EnclosingLimit);
     assert_eq!(
@@ -318,7 +326,7 @@ fn sccp_pause_original_account_refusal_survives_scope_retirement_and_carrier_map
     let state = blank_state();
     let mut block = state.block(header(2));
     let mut tx = block.transaction();
-    let _ = construction_error(&mut tx, error);
+    let _ = construction_error(&mut tx, PauseRecordError::Account(attempt));
     let Err(Storage::SccpEvidence(Preparation::DecodeResource(retained))) =
         tx.require_storage_admission()
     else {
@@ -333,6 +341,36 @@ fn sccp_pause_original_account_refusal_survives_scope_retirement_and_carrier_map
     let restored = accepted_panel(&original, &original.drawn[2], &budget).unwrap();
     assert!(restored.accepted.contains(&original.drawn[2]));
     drop(restored);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn sccp_pause_real_accepted_vector_refusal_keeps_the_original_layout_and_rolls_back() {
+    use crate::state::{
+        EvidencePreparationError as Preparation, StateStorageAdmissionError as Storage,
+    };
+    let original = panel(&[10]);
+    let budget = iroha_allocation::AllocationBudget::new(1 << 20);
+    let layout = std::alloc::Layout::array::<AccountId>(original.accepted.len() + 1).unwrap();
+    let (result, refused) = crate::test_allocations::refuse_one_layout_during(layout, || {
+        accepted_panel(&original, &original.drawn[2], &budget)
+    });
+    assert!(refused);
+    let error = result.unwrap_err();
+    assert!(matches!(error, PauseRecordError::Allocator { bytes } if bytes == layout.size()));
+    assert_eq!(budget.reserved_bytes(), 0);
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    let _ = construction_error(&mut tx, error);
+    assert!(matches!(tx.require_storage_admission(),
+        Err(Storage::SccpEvidence(Preparation::Allocator { requested_bytes })) if requested_bytes == layout.size()));
+    drop(tx);
+    assert!(block.require_storage_admission().is_err());
+    assert!(!original.accepted.contains(&original.drawn[2]));
+    let retry = accepted_panel(&original, &original.drawn[2], &budget).unwrap();
+    assert!(retry.accepted.contains(&original.drawn[2]));
+    drop(retry);
     assert_eq!(budget.reserved_bytes(), 0);
 }
 

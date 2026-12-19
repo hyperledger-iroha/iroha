@@ -214,7 +214,8 @@ class SyntheticSampleBuilder:
                 'finished_received_ns':129,'packet_end_returned_ns':133,'resources_finished_ns':142}},'window')
         payload={'economic_vector_sha256':self.vector_sha256,'primary_payment_count':single['participants'],
             'monetary_movement_count':single['participants']+1,'successful_leg_applications':single['participants'],
-            'stages_ms':{stage:10 if stage=='end_to_end' else 1.25 for stage in single['payload']['stages']},
+            'stages_ms':{stage:{'end_to_end':10,'restricted_upload_availability':4}.get(stage,1.25)
+                         for stage in single['payload']['stages']},
             'proof_bytes':100 if single['payload']['profile']=='private' else 0,'receipt_bytes':200,'storage_growth_bytes':300,'finalized_receipt_observed':True,
             'each_leg_applied_exactly_once':True,'partial_visible_observations':0,'partial_spendable_observations':0}
         native={**{key:single[key] for key in ('version','protocol','request_id','invocation_nonce','commit','participants')},

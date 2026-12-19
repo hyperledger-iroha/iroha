@@ -1030,6 +1030,68 @@ fn operator_preseed_bundle_hydration_requires_exact_iroha_hash() -> Result<()> {
     )?);
     Ok(())
 }
+#[cfg(unix)]
+#[test]
+fn live_preseed_publishes_complete_qualification_without_mutating_inflight_reads() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let store = test_operator_preseed_store(&temp_dir);
+    let first = b"already-qualified";
+    let (plan, manifest) = build_sorafs_manifest(first)?;
+    let existing = ingest_operator_preseed_payload(&store, &plan, &manifest, first)?;
+    let manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(temp_dir.path().join("runtime-state")),
+        test_state(),
+    )
+    .with_operator_preseed_store(
+        Arc::clone(&store),
+        BTreeSet::from([*existing.manifest_digest()]),
+    )?;
+    let view = manager.operator_preseed_store.as_ref().unwrap();
+    let pinned = view.snapshot();
+    let next = b"newly-ingested";
+    let (plan, manifest) = build_sorafs_manifest(next)?;
+    let pending = ingest_operator_preseed_payload(&store, &plan, &manifest, next)?;
+    let cache = temp_dir.path().join("bundle");
+    let cached = temp_dir.path().join("previous-cache");
+    fs::write(&cached, next)?;
+    let hash = Hash::new(next);
+    assert!(!manager.cached_artifact_has_operator_preseed_qualification(&cached, hash, 1 << 20)?);
+    assert!(!manager.hydrate_operator_preseed_payload_to_cache(hash, &cache, 1 << 20)?);
+    assert!(!cache.exists());
+
+    let both = qualified_test_operator_preseed_manifests(&store);
+    let mut missing = both.clone();
+    missing.insert([0xff; 32]);
+    assert!(view.publish(missing).is_err());
+    assert!(
+        view.publish(BTreeSet::from([*pending.manifest_digest()]))
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&pinned, &view.snapshot()));
+
+    view.publish(both.clone()).map_err(eyre::Report::msg)?;
+    assert!(
+        pinned
+            .manifest_by_digest(pending.manifest_digest())?
+            .is_none()
+    );
+    assert!(
+        pinned
+            .manifest_by_digest(existing.manifest_digest())?
+            .is_some()
+    );
+    assert!(manager.cached_artifact_has_operator_preseed_qualification(&cached, hash, 1 << 20)?);
+    assert!(manager.hydrate_operator_preseed_payload_to_cache(hash, &cache, 1 << 20)?);
+    assert_eq!(fs::read(&cache)?, next);
+    view.publish(both).map_err(eyre::Report::msg)?;
+    assert!(manager.hydrate_operator_preseed_payload_to_cache(
+        Hash::new(first),
+        &cache,
+        1 << 20
+    )?);
+    assert_eq!(fs::read(&cache)?, first);
+    Ok(())
+}
 #[test]
 fn operator_preseed_cache_requires_both_digests_and_qualified_length() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;

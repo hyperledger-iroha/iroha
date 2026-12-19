@@ -12,11 +12,12 @@ structure FeePlan where
   src : AssetKey
   dst : AssetKey
   amount : Nat
+  /-- Number of completed claims of this original beneficiary. -/
   seq : Nat
   deriving DecidableEq
 
 def FeePlan.shape (p : FeePlan) (a : AccountId) :=
-  p.sealHash != 0 && p.amount > 0 && p.src.scope == .global &&
+  p.sealHash != 0 && p.amount > 0 && p.amount % nanoXor == 0 && p.src.scope == .global &&
     p.dst == (⟨a,p.src.definition,.global⟩ : AssetKey)
 
 structure ClaimRequest where
@@ -31,6 +32,7 @@ structure ObservedClaim where
   plan : FeePlan
   receipt : ClaimReceipt
   remaining : Nat
+  compacted : Nat
 
 def minorUnits (l : Ledger) (asset : AssetKey) (scale : Nat) : Except Err Nat := do
   let unit := 10^(maxScale-scale)
@@ -39,7 +41,7 @@ def minorUnits (l : Ledger) (asset : AssetKey) (scale : Nat) : Except Err Nat :=
   return b/unit
 
 def claimFields (s : State) (l : Ledger) (x : ClaimRequest) (b : Binding) :
-    Except Err (FeePlan × ClaimReceipt × Nat) := do
+    Except Err (ClaimReceipt × Nat) := do
   check (b.lane == x.lane)
   let original ← s.rewards.root b x.account
   let minor := (← s.rewards.credits (b.coordinates,original)).getD 0
@@ -48,8 +50,7 @@ def claimFields (s : State) (l : Ledger) (x : ClaimRequest) (b : Binding) :
   let v ← s.rewards.authenticatedOwner b original
   check (v.account == x.account) .unauthorized
   let src := (⟨b.pool,b.xor,.global⟩ : AssetKey)
-  let dst := {src with account := x.account}
-  let (reserved,seq) := (← s.rewards.reserves b.coordinates).getD (0,0)
+  let (reserved,receiptSeq) := (← s.rewards.reserves b.coordinates).getD (0,0)
   let balance ← minorUnits l src 9
   check (balance >= reserved)
   let unit := 10^(maxScale-9)
@@ -57,22 +58,27 @@ def claimFields (s : State) (l : Ledger) (x : ClaimRequest) (b : Binding) :
   Iroha.Isi.Asset.Numeric.reserveFloor s.numeric.custody l src (balance*unit)
   let sealHash ← get b.sealHash .malformed
   check (representable (minor*unit)) .arithmetic
-  let p : FeePlan := ⟨sealHash,original,v.revision,src,dst,minor*unit,seq⟩
-  check (p.shape x.account)
-  return (p,⟨original,v.revision,x.account,seq,minor,s.height,s.nowMs,sealHash⟩,reserved)
+  return (⟨original,v.revision,x.account,receiptSeq,minor,s.height,s.nowMs,sealHash⟩,reserved)
 
 def observedClaim (s : State) (l : Ledger) (x : ClaimRequest) : Except Err ObservedClaim := do
   validateRewardsRegistry s l
   let b ← get (← s.rewards.active s.height)
-  let (p,receipt,reserved) ← claimFields s l x b
-  check ((s.rewards.receipts (b.coordinates,p.seq)).isNone)
+  let (receipt,reserved) ← claimFields s l x b
+  let (seq,compacted) ← s.rewards.claimSequence (b.coordinates,receipt.original)
+  let src : AssetKey := ⟨b.pool,b.xor,.global⟩
+  let p : FeePlan := ⟨receipt.lifecycleSeal,receipt.original,receipt.revision,src,
+    {src with account := x.account},receipt.minor*10^(maxScale-9),seq⟩
+  check (p.shape x.account)
+  check ((s.rewards.receipts (b.coordinates,receipt.sequence)).isNone)
   check (receipt.minor <= reserved) .arithmetic
+  let _ ← bounded (receipt.sequence+1)
   let _ ← bounded (p.seq+1)
-  return ⟨b,p,receipt,reserved-receipt.minor⟩
+  return ⟨b,p,receipt,reserved-receipt.minor,compacted⟩
 
 def saveClaim (s : State) (c : ObservedClaim) : State :=
   let b := c.binding
-  let k := (b.coordinates,c.plan.seq)
+  let k := (b.coordinates,c.receipt.sequence)
+  let original := (b.coordinates,c.plan.original)
   let r := s.rewards
   let nc := s.numeric.custody
   let funding := nc.funding.map (Option.map fun f =>
@@ -80,8 +86,11 @@ def saveClaim (s : State) (c : ObservedClaim) : State :=
   let r := {r with
     receipts := Iroha.Isi.Asset.replace r.receipts k (some c.receipt)
     touchedClaims := (k::r.touchedClaims).eraseDups
-    credits := Iroha.Isi.Asset.replace r.credits (b.coordinates,c.plan.original) (.ok none)
-    reserves := Iroha.Isi.Asset.replace r.reserves b.coordinates (.ok (some (c.remaining,c.plan.seq+1)))}
+    credits := Iroha.Isi.Asset.replace r.credits original (.ok none)
+    sequences := Iroha.Isi.Asset.replace r.sequences original
+      (.ok (some ⟨c.plan.original,c.plan.seq+1,c.compacted⟩))
+    reserves := Iroha.Isi.Asset.replace r.reserves b.coordinates
+      (.ok (some (c.remaining,c.receipt.sequence+1)))}
   {s with rewards := r, numeric := {s.numeric with custody := {nc with funding}}}
 
 abbrev EncodedEvidence := Nat × List UInt8
@@ -168,13 +177,26 @@ theorem paid_keeps_rewards (c : ObservedClaim) (w v : World State)
 
 theorem claim_consumes (a x) {w v : World State} (h : (claim a x).run w = .ok ((),v)) :
     ∃ c, observedClaim w.fam w.ledger x = .ok c ∧ c.plan = x.plan ∧
-      v.fam.rewards.receipts (c.binding.coordinates,x.plan.seq) = some c.receipt ∧
+      v.fam.rewards.receipts (c.binding.coordinates,c.receipt.sequence) = some c.receipt ∧
       v.fam.rewards.credits (c.binding.coordinates,x.plan.original) = .ok none ∧
-      v.fam.rewards.reserves c.binding.coordinates = .ok (some (c.remaining,x.plan.seq+1)) := by
+      v.fam.rewards.sequences (c.binding.coordinates,x.plan.original) =
+        .ok (some ⟨x.plan.original,x.plan.seq+1,c.compacted⟩) ∧
+      v.fam.rewards.reserves c.binding.coordinates = .ok (some (c.remaining,c.receipt.sequence+1)) := by
   obtain ⟨_,_,_,_,c,hc,hp,hpay,_⟩ := (claim_ok ..).mp h
   refine ⟨c,hc,hp.symm,?_⟩
   rw [paid_keeps_rewards _ _ _ hpay, hp]
   simp [saveClaim, Iroha.Isi.Asset.replace]
+
+/-- No other beneficiary loses credit or has to sign a new sequence. -/
+theorem claim_preserves_other (a x) {w v : World State} (h : (claim a x).run w = .ok ((),v))
+    (key : Nat × AccountId) (other : key.2 ≠ x.plan.original) :
+    v.fam.rewards.sequences key = w.fam.rewards.sequences key ∧
+    v.fam.rewards.credits key = w.fam.rewards.credits key := by
+  obtain ⟨_,_,_,_,c,_,hp,hpay,_⟩ := (claim_ok ..).mp h
+  rw [hp] at other
+  have ne : key ≠ (c.binding.coordinates,c.plan.original) := fun eq => other (congrArg Prod.snd eq)
+  rw [paid_keeps_rewards _ _ _ hpay]
+  simp [saveClaim, Iroha.Isi.Asset.replace, ne]
 
 theorem claim_conservation (a x) {w v : World State} (h : (claim a x).run w = .ok ((),v)) (d) :
     ∃ c, observedClaim w.fam w.ledger x = .ok c ∧ v.ledger.supply d +
@@ -192,8 +214,10 @@ theorem claim_conservation (a x) {w v : World State} (h : (claim a x).run w = .o
 
 isi "iroha.instruction.v1::staking::ClaimPublicLaneRewards" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for ClaimPublicLaneRewards",
+    "crates/iroha_data_model/src/nexus/staking.rs::impl PublicLaneFeeRewardClaimV1",
     "crates/iroha_core/src/validation_fee_rewards.rs::pub(crate) fn prepare_fee_reward_claim(",
     "crates/iroha_core/src/validation_fee_rewards.rs::fn observed_fee_reward_claim(",
+    "crates/iroha_core/src/validation_fee_rewards.rs::fn claim_sequence(",
     "crates/iroha_core/src/validation_fee_rewards.rs::pub(crate) fn claim_fee_rewards(",
     "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub(super) fn owner_in_world(",
     "crates/iroha_core/src/validation_fee_rewards.rs::fn collect_pending_fee_evidence_records(",
@@ -206,6 +230,6 @@ isi "iroha.instruction.v1::staking::ClaimPublicLaneRewards" where
   effects := [claim_within]
   authority := [claim_authority]
   conservation := [claim_conservation]
-  invariant := [claim_consumes]
+  invariant := [claim_consumes, claim_preserves_other]
 
 end Iroha.Isi.Finance.Staking

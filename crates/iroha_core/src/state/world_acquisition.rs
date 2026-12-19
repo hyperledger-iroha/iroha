@@ -127,7 +127,7 @@ impl IntoWorldField for super::TriggerSetBlock<'_> {
     }
 }
 
-// Only the admitted table needs a scope argument. The entire aggregate retains
+// Admitted tables need a scope argument. The entire aggregate retains
 // that original scope until every ordinary and prepaid sibling has released.
 macro_rules! install_frozen_world_field {
     ($fields:ident, $target:ident, $scope:expr, runtime_generic_artifacts) => {
@@ -179,6 +179,11 @@ macro_rules! install_frozen_world_field {
         $fields
             .sccp_forgery_offences
             .install_frozen_publication_owned(&$target.sccp_forgery_offences, $scope)
+    };
+    ($fields:ident, $target:ident, $scope:expr, consensus_evidence) => {
+        $fields
+            .consensus_evidence
+            .install_frozen_publication_owned(&$target.consensus_evidence, $scope)
     };
     ($fields:ident, $target:ident, $scope:expr, $field:ident) => {
         $fields.$field.install_frozen_publication(&$target.$field)

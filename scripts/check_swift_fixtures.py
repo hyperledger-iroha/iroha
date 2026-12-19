@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
 import json
-import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -26,6 +24,24 @@ from norito_fixture_frame import (
     signed_transaction_entrypoint_hash_hex,
     signed_transaction_payload,
 )
+from norito_fixture_validation import (
+    CONTRACT_CALL_FIELDS,
+    INSTRUCTION_FIELDS,
+    MANIFEST_ENTRY_FIELDS,
+    MANIFEST_FIELDS,
+    MANIFEST_FILE,
+    MAX_TRANSACTION_NONCE,
+    MAX_U64,
+    PAYLOAD_ENTRY_FIELDS,
+    PAYLOAD_FIELDS,
+    PAYLOADS_FILE,
+    changed_descriptors,
+    collect_descriptor_pairs,
+    load_json_strict,
+    print_mirror_drift,
+    require_exact_fields,
+    validate_charge_limits,
+)
 
 DEFAULT_SOURCE = Path("fixtures/norito_rpc")
 DEFAULT_TARGET = Path("IrohaSwift/Fixtures")
@@ -33,10 +49,6 @@ DEFAULT_STATE = Path("artifacts/swift_fixture_regen_state.json")
 DEFAULT_ODD_OWNER = "android-foundations"
 DEFAULT_EVEN_OWNER = "swift-lead"
 DEFAULT_CADENCE_LABEL = "weekly-wed-1700utc"
-MANAGED_FIXTURES = (
-    Path("transaction_payloads.json"),
-    Path("transaction_fixtures.manifest.json"),
-)
 SWIFT_PAYLOADS = Path("swift_parity_payloads.json")
 SWIFT_MANIFEST = Path("swift_parity_manifest.json")
 EXPECTED_SWIFT_FIXTURES = frozenset(
@@ -55,179 +67,10 @@ SWIFT_INSTRUCTION_SEMANTICS = {
     "swift_transfer_asset_basic": ("Transfer", "TransferAsset"),
 }
 MAX_FIXTURE_BYTES = 16 * 1024 * 1024
-MAX_TRANSACTION_NONCE = 0xFFFF_FFFF
-MAX_QUANTITY_SCALE = 28
-MAX_QUANTITY_TEXT_LENGTH = 155
-MAX_QUANTITY_MANTISSA_TEXT = str((1 << 511) - 1)
-QUANTITY_LITERAL = re.compile(r"(0|[1-9][0-9]*)(?:\.([0-9]*[1-9]))?")
-FEE_CHARGE_KIND_ORDER = {"nexus": 0, "pipeline_gas": 1}
-
-SHARED_PAYLOAD_ENTRY_FIELDS = frozenset(
-    {
-        "authority",
-        "creation_time_ms",
-        "name",
-        "network_id",
-        "nonce",
-        "payload",
-        "payload_base64",
-        "payload_hash",
-        "signed_base64",
-        "signed_hash",
-        "time_to_live_ms",
-    }
-)
 SWIFT_PAYLOAD_ENTRY_FIELDS = frozenset({"name", "payload"})
-SHARED_PAYLOAD_FIELDS = frozenset(
-    {
-
-        "authority",
-        "creation_time_ms",
-        "executable",
-        "fee_payment",
-        "metadata",
-        "network_id",
-        "nonce",
-        "time_to_live_ms",
-    }
-)
-SWIFT_PAYLOAD_FIELDS = frozenset(
-    {
-
-        "authority",
-        "creation_time_ms",
-        "executable",
-        "fee_payment",
-        "metadata",
-        "network_id",
-        "nonce",
-        "time_to_live_ms",
-    }
-)
-MANIFEST_ENTRY_FIELDS = frozenset(
-    {
-        "authority",
-        "creation_time_ms",
-        "encoded_file",
-        "encoded_len",
-        "name",
-        "network_id",
-        "nonce",
-        "payload_base64",
-        "payload_hash",
-        "signed_base64",
-        "signed_hash",
-        "signed_len",
-        "time_to_live_ms",
-    }
-)
-SHARED_MANIFEST_FIELDS = frozenset({"fixtures"})
-SWIFT_MANIFEST_FIELDS = frozenset({"fixtures"})
 SWIFT_MANIFEST_ENTRY_FIELDS = frozenset(
     {"name", "payload_base64", "payload_hash", "signed_base64", "signed_hash"}
 )
-
-
-class DuplicateJsonKeyError(ValueError):
-    """Raised before a last-wins native JSON decoder can hide duplicate keys."""
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict:
-    result: dict = {}
-    for key, value in pairs:
-        if key in result:
-            raise DuplicateJsonKeyError(f"duplicate JSON object key {key!r}")
-        result[key] = value
-    return result
-
-
-def parse_json_strict(path: Path) -> object:
-    try:
-        return json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_json_keys,
-        )
-    except (DuplicateJsonKeyError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid JSON in {path}: {exc}") from exc
-
-
-def require_exact_fields(record: dict, expected: frozenset[str], context: str) -> None:
-    actual = set(record)
-    missing = sorted(expected - actual)
-    unexpected = sorted(actual - expected)
-    if missing or unexpected:
-        raise ValueError(
-            f"{context} has invalid fields: missing={missing}, unexpected={unexpected}"
-        )
-
-
-def require_positive_canonical_quantity(value: object, context: str) -> str:
-    """Require the exact positive Quantity spelling accepted by Numeric V1."""
-    if not isinstance(value, str) or len(value) > MAX_QUANTITY_TEXT_LENGTH:
-        raise ValueError(f"{context} must be a positive canonical Quantity string")
-    match = QUANTITY_LITERAL.fullmatch(value)
-    if match is None:
-        raise ValueError(f"{context} must be a positive canonical Quantity string")
-    fractional = match.group(2) or ""
-    mantissa = (match.group(1) + fractional).lstrip("0")
-    if (
-        len(fractional) > MAX_QUANTITY_SCALE
-        or not mantissa
-        or len(mantissa) > len(MAX_QUANTITY_MANTISSA_TEXT)
-        or (
-            len(mantissa) == len(MAX_QUANTITY_MANTISSA_TEXT)
-            and mantissa > MAX_QUANTITY_MANTISSA_TEXT
-        )
-    ):
-        raise ValueError(f"{context} must be a positive canonical Quantity string")
-    return value
-
-
-def validate_charge_limits(value: object, context: str) -> None:
-    """Validate the canonical authority fee limits shared with Rust."""
-    if not isinstance(value, list):
-        raise ValueError(f"{context} must be an array")
-    seen_kinds: set[str] = set()
-    previous_kind_order: Optional[int] = None
-    for index, limit in enumerate(value):
-        limit_context = f"{context}[{index}]"
-        if not isinstance(limit, dict):
-            raise ValueError(f"{limit_context} must be an object")
-        require_exact_fields(
-            limit,
-            frozenset({"asset_definition_id", "kind", "max_amount"}),
-            limit_context,
-        )
-        asset_definition_id = limit["asset_definition_id"]
-        if not isinstance(asset_definition_id, str) or not asset_definition_id.strip():
-            raise ValueError(
-                f"{limit_context}.asset_definition_id must be a non-empty string"
-            )
-        require_positive_canonical_quantity(
-            limit["max_amount"], f"{limit_context}.max_amount"
-        )
-        kind = limit["kind"]
-        if not isinstance(kind, dict):
-            raise ValueError(f"{limit_context}.kind must be an object")
-        require_exact_fields(
-            kind, frozenset({"kind", "value"}), f"{limit_context}.kind"
-        )
-        kind_name = kind["kind"]
-        if (
-            not isinstance(kind_name, str)
-            or kind_name not in FEE_CHARGE_KIND_ORDER
-            or kind["value"] is not None
-        ):
-            raise ValueError(
-                f"{limit_context}.kind must be exactly nexus/null or pipeline_gas/null"
-            )
-        if kind_name in seen_kinds:
-            raise ValueError(f"{context} contains duplicate kind {kind_name!r}")
-        kind_order = FEE_CHARGE_KIND_ORDER[kind_name]
-        if previous_kind_order is not None and kind_order < previous_kind_order:
-            raise ValueError(f"{context} is not in canonical fee-component order")
-        seen_kinds.add(kind_name)
-        previous_kind_order = kind_order
 
 
 def require_nonempty_string(value: object, context: str) -> str:
@@ -302,13 +145,7 @@ def validate_encoded_file(name: str, encoded_file: object, context: str) -> str:
 def validate_contract_call(value: object, context: str) -> None:
     if not isinstance(value, dict):
         raise ValueError(f"{context} must be an object")
-    require_exact_fields(
-        value,
-        frozenset(
-            {"arguments", "contract_address", "entrypoint", "expected_code_hash"}
-        ),
-        context,
-    )
+    require_exact_fields(value, CONTRACT_CALL_FIELDS, context)
     for field in ("contract_address", "entrypoint", "expected_code_hash"):
         require_nonempty_string(value[field], f"{context}.{field}")
     arguments = value["arguments"]
@@ -323,9 +160,7 @@ def validate_instruction(value: object, context: str, *, shared: bool) -> None:
     if not isinstance(value, dict):
         raise ValueError(f"{context} must be an object")
     if shared:
-        require_exact_fields(
-            value, frozenset({"payload_base64", "wire_name"}), context
-        )
+        require_exact_fields(value, INSTRUCTION_FIELDS, context)
         decode_canonical_base64(value["payload_base64"], f"{context}.payload_base64")
         require_nonempty_string(value["wire_name"], f"{context}.wire_name")
         return
@@ -426,7 +261,7 @@ def validate_fee_payment(
             gas_limit,
             f"{context}.value.gas_limit",
             minimum=1,
-            maximum=2**64 - 1,
+            maximum=MAX_U64,
         )
     if not shared and gas_limit is not None:
         raise ValueError(f"{context}.value.gas_limit must be exactly null")
@@ -471,19 +306,17 @@ class ManifestRecord:
 def validate_payload_body(value: object, context: str, *, shared: bool) -> PayloadRecord:
     if not isinstance(value, dict):
         raise ValueError(f"{context} must be an object")
-    require_exact_fields(
-        value, SHARED_PAYLOAD_FIELDS if shared else SWIFT_PAYLOAD_FIELDS, context
-    )
+    require_exact_fields(value, PAYLOAD_FIELDS, context)
     authority = require_nonempty_string(value["authority"], f"{context}.authority")
     network_id = require_network_id(value["network_id"], f"{context}.network_id")
     creation_time_ms = require_uint(
-        value["creation_time_ms"], f"{context}.creation_time_ms", maximum=2**64 - 1
+        value["creation_time_ms"], f"{context}.creation_time_ms", maximum=MAX_U64
     )
     time_to_live_ms = require_uint(
         value["time_to_live_ms"],
         f"{context}.time_to_live_ms",
         minimum=1,
-        maximum=2**64 - 1,
+        maximum=MAX_U64,
     )
     nonce = validate_nonce(value["nonce"], f"{context}.nonce")
     if not shared and nonce is None:
@@ -528,7 +361,7 @@ def validate_swift_fixture_semantics(name: str, payload: dict, context: str) -> 
 
 
 def load_payload_records(path: Path, *, shared: bool) -> Dict[str, PayloadRecord]:
-    document = parse_json_strict(path)
+    document = load_json_strict(path)
     if not isinstance(document, list):
         raise ValueError(f"payload descriptor at {path} must be an array")
     records: Dict[str, PayloadRecord] = {}
@@ -538,7 +371,7 @@ def load_payload_records(path: Path, *, shared: bool) -> Dict[str, PayloadRecord
             raise ValueError(f"{context} must be an object")
         require_exact_fields(
             entry,
-            SHARED_PAYLOAD_ENTRY_FIELDS if shared else SWIFT_PAYLOAD_ENTRY_FIELDS,
+            PAYLOAD_ENTRY_FIELDS if shared else SWIFT_PAYLOAD_ENTRY_FIELDS,
             context,
         )
         name = require_nonempty_string(entry["name"], f"{context}.name")
@@ -613,12 +446,10 @@ def load_payload_records(path: Path, *, shared: bool) -> Dict[str, PayloadRecord
 
 
 def load_manifest_records(path: Path, *, swift: bool) -> Dict[str, ManifestRecord]:
-    document = parse_json_strict(path)
+    document = load_json_strict(path)
     if not isinstance(document, dict):
         raise ValueError(f"manifest at {path} must be an object")
-    require_exact_fields(
-        document, SWIFT_MANIFEST_FIELDS if swift else SHARED_MANIFEST_FIELDS, str(path)
-    )
+    require_exact_fields(document, MANIFEST_FIELDS, str(path))
     fixtures = document["fixtures"]
     if not isinstance(fixtures, list):
         raise ValueError(f"{path}.fixtures must be an array")
@@ -662,13 +493,13 @@ def load_manifest_records(path: Path, *, swift: bool) -> Dict[str, ManifestRecor
             creation_time_ms = require_uint(
                 entry["creation_time_ms"],
                 f"{context}.creation_time_ms",
-                maximum=2**64 - 1,
+                maximum=MAX_U64,
             )
             time_to_live_ms = require_uint(
                 entry["time_to_live_ms"],
                 f"{context}.time_to_live_ms",
                 minimum=1,
-                maximum=2**64 - 1,
+                maximum=MAX_U64,
             )
             nonce = validate_nonce(entry["nonce"], f"{context}.nonce")
         payload_bytes = decode_canonical_base64(
@@ -813,29 +644,8 @@ def validate_fixture_set(
             )
 
 
-def fingerprint(path: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(path.read_bytes())
-    return digest.hexdigest()
-
-
 def compare(source: Path, target: Path) -> Tuple[List[Path], List[Path], List[Tuple[Path, Path]]]:
-    for root in (source, target):
-        if not root.is_dir():
-            raise FileNotFoundError(f"missing directory: {root}")
-
-    source_map = {}
-    target_map = {}
-    for relative in MANAGED_FIXTURES:
-        source_path = source / relative
-        if not source_path.is_file():
-            raise FileNotFoundError(f"missing canonical fixture: {source_path}")
-        source_map[relative] = source_path
-        target_path = target / relative
-        if target_path.is_file():
-            target_map[relative] = target_path
-
-    missing = sorted(rel for rel in source_map if rel not in target_map)
+    missing, pairs = collect_descriptor_pairs(source, target)
     extra = sorted(
         relative
         for path in target.rglob("*.norito")
@@ -843,19 +653,12 @@ def compare(source: Path, target: Path) -> Tuple[List[Path], List[Path], List[Tu
         for relative in (path.relative_to(target),)
         if relative.parent != Path(".") or not relative.name.startswith("swift_")
     )
-
-    diffs: List[Tuple[Path, Path]] = []
-    for rel, src_path in source_map.items():
-        tgt_path = target_map.get(rel)
-        if tgt_path is None:
-            continue
-        if fingerprint(src_path) != fingerprint(tgt_path):
-            diffs.append((src_path, tgt_path))
+    diffs = changed_descriptors(pairs)
 
     validate_fixture_set(
         source,
-        source / MANAGED_FIXTURES[0],
-        source / MANAGED_FIXTURES[1],
+        source / PAYLOADS_FILE,
+        source / MANIFEST_FILE,
         shared=True,
         require_blobs=True,
     )
@@ -864,8 +667,8 @@ def compare(source: Path, target: Path) -> Tuple[List[Path], List[Path], List[Tu
         # closed-schema enforcement applies on both sides of the parity gate.
         validate_fixture_set(
             source,
-            target / MANAGED_FIXTURES[0],
-            target / MANAGED_FIXTURES[1],
+            target / PAYLOADS_FILE,
+            target / MANIFEST_FILE,
             shared=True,
             require_blobs=False,
         )
@@ -1117,25 +920,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(f"[error] {exc}", file=sys.stderr)
         return 1
 
-    has_error = False
-    if missing:
-        has_error = True
-        print("[error] missing files in target:")
-        for rel in missing:
-            print(f"    {rel}")
-    if extra:
-        has_error = True
-        print("[error] unexpected files in target:")
-        for rel in extra:
-            print(f"    {rel}")
-    if diffs:
-        has_error = True
-        print("[error] content mismatches:")
-        for src, tgt in diffs:
-            rel = tgt.relative_to(args.target)
-            print(f"    {rel} (source={src}, target={tgt})")
-
-    if has_error:
+    if missing or extra or diffs:
+        print_mirror_drift(args.target, missing, extra, diffs)
         return 1
 
     if not args.quiet:

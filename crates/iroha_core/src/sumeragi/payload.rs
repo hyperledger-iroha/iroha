@@ -16,7 +16,7 @@ use super::lanes::routing::{GLOBAL_LANE, RoutingInputs, read_routing_root_scope}
 use crate::{
     block::{BlockBuilder, ValidBlock},
     execution_attempt::ExecutionAttemptError,
-    queue::Queue,
+    queue::{Queue, QueuedTransaction},
     state::{State, StateReadOnly, WorldReadOnly, compute_confidential_feature_digest},
     tx::AcceptedTransaction,
 };
@@ -488,8 +488,7 @@ pub(crate) fn recheck_progress_for_proposal(
         let fresh = !keepalive::needs_fresh_carrier(time_ms, wall_ms, policy.due_work_max_lag_ms);
         let mut kept = false;
         selected.retain(|transaction| {
-            let transaction = transaction.borrow();
-            let Some(payload) = keepalive::payload(transaction.entrypoint()) else {
+            let Some(payload) = keepalive::payload(transaction.borrow().entrypoint()) else {
                 return true;
             };
             if keepalive::count(&payload.instructions) == 0 {
@@ -584,12 +583,6 @@ fn build_at(
     work_tests::record_build_at();
     let height = assembly.parent.header().height().get().saturating_add(1);
     let (_, time_source) = TimeSource::new_mock(time);
-    // The block owns its graph. The live proposer keeps shared Queue handles
-    // through selection, progress checks and lease capture, then copies here.
-    let accepted = transactions
-        .iter()
-        .map(|tx| tx.borrow().clone())
-        .collect::<Vec<_>>();
     let nexus = state.nexus_snapshot();
     let view = state.view();
     let npos = view
@@ -646,6 +639,9 @@ fn build_at(
         Some((records, pins)) => (Some(records), Some(pins)),
         None => (None, None),
     };
+    // Transfer an owned input graph only at the block boundary. The FIFO selection,
+    // routing and final time checks all borrowed the original funded Queue shells.
+    let accepted = transactions.iter().map(|tx| tx.borrow().clone()).collect();
     let builder = BlockBuilder::new_with_time_source(accepted, time_source)
         .chain(assembly.view, Some(assembly.parent))
         .with_da_commitments(da_commitments)
@@ -868,21 +864,18 @@ pub fn select(
     merges: &MergeProposal,
     wall_time: Duration,
 ) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
-    select_with_input_limit(view, queue, max_bytes, usize::MAX, merges, wall_time).map(
-        |selection| {
-            selection
-                .transactions
-                .iter()
-                .map(|tx| tx.as_accepted().clone())
-                .collect()
-        },
-    )
+    let selected = select_with_input_limit(view, queue, max_bytes, usize::MAX, merges, wall_time)?;
+    Ok(selected
+        .transactions
+        .iter()
+        .map(|tx| tx.as_accepted().clone())
+        .collect())
 }
 
 /// Local packing observations at selection, before the progress recheck and wire fit.
 /// The queue can change during the scan. Only the selected inputs enter the proposal.
 pub(super) struct FreshSelection {
-    pub(super) transactions: Vec<crate::queue::QueuedTransaction>,
+    pub(super) transactions: Vec<QueuedTransaction>,
     pub(super) slots: usize,
     /// Eligible handles materialized, including lookahead in the last visited chunk.
     pub(super) candidates: usize,
@@ -891,7 +884,8 @@ pub(super) struct FreshSelection {
     pub(super) bytes: usize,
 }
 
-/// Pack fresh optional inputs within the measured execution hint after reserving mandatory merges.
+/// Keep the original Queue shells through rechecks, lease capture and proposal sizing.
+/// The input hint applies after reserving capacity for mandatory merges.
 pub(super) fn select_with_input_limit(
     view: &crate::state::StateView<'_>,
     queue: &std::sync::Arc<Queue>,
@@ -949,7 +943,7 @@ pub(super) fn select_with_input_limit(
                 .saturating_mul(cadence),
         )
     });
-    let mut selected: Vec<crate::queue::QueuedTransaction> = Vec::new();
+    let mut selected = Vec::<QueuedTransaction>::new();
     let mut bytes = 0usize;
     let committed_time_ms = crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
         .map_err(|error| PayloadError::SignatureCustodyInvariant(error.to_string()))?;

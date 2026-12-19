@@ -59,6 +59,9 @@ class JniSdkAndroidPairGuardTests(unittest.TestCase):
 
     def test_multisig_pairs_keep_network_policy_fee_and_signature_binding(self) -> None:
         for method, old, new in (
+            ("prehash network", "network_id,\n            (authority, authority_policy),",
+             "authority,\n            (network_id, authority_policy),"),
+            ("prehash policy", "(authority, authority_policy),", "(authority_policy, authority),"),
             ("payload", "env,\n            network_id,\n            authority,\n            authority_policy,\n            reporting_account,\n            change,\n            creation_time_ms,",
              "env,\n            authority,\n            network_id,\n            authority_policy,\n            reporting_account,\n            change,\n            creation_time_ms,"),
             ("policy", "authority,\n            authority_policy,\n            reporting_account,",

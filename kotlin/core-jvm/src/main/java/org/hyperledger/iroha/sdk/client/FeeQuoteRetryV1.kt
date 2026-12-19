@@ -16,85 +16,131 @@ import org.hyperledger.iroha.sdk.json.JsonNumber
 
 /** One read-only quote, with fresh authentication per capacity retry and one cancellation owner. */
 internal class FeeQuoteRetryV1<T>(
-    private val scheduler: ScheduledExecutorService,
+    private val deadlines: ScheduledExecutorService,
+    private val retries: ScheduledExecutorService,
     timeout: Duration,
     private val freshAuthentication: Boolean,
     private val request: () -> TransportRequest,
+    private val beforeDispatch: (TransportRequest) -> Unit,
     private val execute: (TransportRequest) -> CompletableFuture<TransportResponse>,
     private val consume: (TransportRequest, TransportResponse) -> T,
     private val failed: (TransportRequest, Throwable) -> Unit,
+    private val nanoTime: () -> Long = System::nanoTime,
 ) {
     val result = CompletableFuture<T>()
-    private val lock = Any()
+    // Publish and cancel timers under one lock. Signers, observers and
+    // transport calls run outside it so cancellation can still proceed.
+    private val timerLock = Any()
     private val budgetNanos = (if (timeout.isZero) Duration.ofSeconds(15)
         else minOf(timeout, Duration.ofSeconds(15))).toNanos()
-    private val started = System.nanoTime()
+    private val started = nanoTime()
     private var attempts = 0
-    private var lastCapacity: ToriiApiException? = null
-    private var active: CompletableFuture<TransportResponse>? = null
+    @Volatile private var lastCapacity: ToriiApiException? = null
+    @Volatile private var active: CompletableFuture<TransportResponse>? = null
     private var waiting: ScheduledFuture<*>? = null
     private var deadline: ScheduledFuture<*>? = null
 
     fun start(): CompletableFuture<T> {
-        result.whenComplete { _, _ -> synchronized(lock) {
-            waiting?.cancel(false)
-            deadline?.cancel(false)
+        result.whenComplete { _, _ ->
+            synchronized(timerLock) {
+                waiting?.cancel(false)
+                deadline?.cancel(false)
+            }
             active?.cancel(false)
-        } }
-        synchronized(lock) {
-            if (result.isDone) return result
-            try {
-                deadline = scheduler.schedule({ synchronized(lock) {
-                    result.completeExceptionally(lastCapacity ?: TimeoutException("fee quote exceeded its bounded deadline"))
-                } }, budgetNanos, TimeUnit.NANOSECONDS)
-                dispatch()
-            } catch (error: Exception) { result.completeExceptionally(error) }
+        }
+        try {
+            synchronized(timerLock) {
+                if (result.isDone) return result
+                deadline = deadlines.schedule(::timeout, remainingNanos(), TimeUnit.NANOSECONDS)
+            }
+            dispatch()
+        } catch (error: Exception) {
+            result.completeExceptionally(error)
         }
         return result
     }
 
-    private fun remainingNanos(): Long = budgetNanos - (System.nanoTime() - started)
+    private fun remainingNanos(): Long = budgetNanos - (nanoTime() - started)
 
-    private fun dispatch(): Unit = synchronized(lock) {
-        if (result.isDone) return@synchronized
-        val remaining = remainingNanos()
-        if (remaining <= 0) {
-            result.completeExceptionally(lastCapacity ?: TimeoutException("fee quote exceeded its bounded deadline"))
-            return@synchronized
-        }
+    private fun timeout() {
+        result.completeExceptionally(lastCapacity ?: TimeoutException("fee quote exceeded its bounded deadline"))
+    }
+
+    // Check the clock after synchronous callbacks even if the timer has yet to run.
+    private fun ended(remaining: Long = remainingNanos()): Boolean {
+        if (!result.isDone && remaining <= 0L) timeout()
+        return result.isDone
+    }
+
+    private fun dispatch() {
+        if (ended()) return
         var current: TransportRequest? = null
         try {
             val signed = request() // Never replay the prior nonce or signature.
-            current = TransportRequest(signed.method, signed.uri, signed.headers, signed.body,
+            if (ended()) return
+            // Keep one immutable request for all observer callbacks. Only
+            // the transport needs a copy with the remaining HTTP timeout.
+            current = signed
+            beforeDispatch(signed)
+            val remaining = remainingNanos()
+            if (ended(remaining)) return
+            val sent = TransportRequest(signed.method, signed.uri, signed.headers, signed.body,
                 Duration.ofNanos(remaining), signed.maximumResponseBytes)
-            if (result.isDone) return@synchronized
+            if (ended()) return
             attempts++
-            val sent = current
             val upstream = execute(sent)
             active = upstream
-            upstream.whenComplete { response, failure -> synchronized(lock) {
-                if (result.isDone) return@whenComplete
+            // Cancellation during execute() could not see the upstream yet.
+            if (ended()) {
+                if (!upstream.isDone) upstream.cancel(false)
+                return
+            }
+            upstream.whenComplete { response, failure ->
                 active = null
+                if (ended()) return@whenComplete
                 try {
                     if (failure != null) throw unwrap(failure)
-                    result.complete(consume(sent, response))
+                    // Check the destination before consuming either a price or a
+                    // capacity response that would authorize another signature.
+                    response.requireTransactionRead(signed.uri, "Fee quote")
+                    val quote = consume(signed, response)
+                    if (!ended()) result.complete(quote)
                 } catch (error: Throwable) {
-                    report(sent, error)
-                    if (response != null && error is ToriiApiException && error.status == 429 &&
+                    if (ended()) return@whenComplete
+                    // An observer may throw its own ToriiApiException after a
+                    // successful response. Only a real 429 permits a retry.
+                    if (response?.statusCode == 429 && error is ToriiApiException && error.status == 429 &&
                         freshAuthentication && attempts < 4) {
                         lastCapacity = error
-                        val delay = retryDelayMillis(attempts, response, error)
-                        if (delay < TimeUnit.NANOSECONDS.toMillis(remainingNanos())) {
-                            try { waiting = scheduler.schedule({ dispatch() }, delay, TimeUnit.MILLISECONDS) }
-                            catch (scheduleError: Exception) { result.completeExceptionally(scheduleError) }
-                        } else result.completeExceptionally(error)
-                    } else if (upstream.isCancelled) result.cancel(false)
+                        report(signed, error)
+                        if (!ended()) scheduleRetry(response, error)
+                        return@whenComplete
+                    }
+                    report(signed, error)
+                    if (ended()) return@whenComplete
+                    if (upstream.isCancelled) result.cancel(false)
                     else result.completeExceptionally(error)
                 }
-            } }
+            }
         } catch (error: Throwable) {
+            if (ended()) return
             current?.let { report(it, error) }
+            if (!ended()) result.completeExceptionally(error)
+        }
+    }
+
+    private fun scheduleRetry(response: TransportResponse, error: ToriiApiException) {
+        val delay = retryDelayMillis(attempts, response, error)
+        if (delay >= TimeUnit.NANOSECONDS.toMillis(remainingNanos())) {
             result.completeExceptionally(error)
+            return
+        }
+        try {
+            synchronized(timerLock) {
+                if (!result.isDone) waiting = retries.schedule(::dispatch, delay, TimeUnit.MILLISECONDS)
+            }
+        } catch (scheduleError: Exception) {
+            result.completeExceptionally(scheduleError)
         }
     }
 

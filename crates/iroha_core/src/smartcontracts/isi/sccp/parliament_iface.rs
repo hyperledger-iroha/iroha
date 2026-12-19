@@ -18,31 +18,93 @@ pub(crate) use crate::governance::parliament_anonymous::{
     pass::GovernancePassItemV1, world_pass::ForeignPassOwnerV1,
 };
 
-/// Return whether the qualified post-quantum binding ballot is active on the chain (§10.2).
-///
-/// While it is false the SCCP launch gate is closed: no route is registered and the genesis
-/// parameters hold, with no interim governance.
-///
-/// TODO: Parliament workstream (design §12.3 slices 4 and 5): this stays `false` until the
-/// ballot profile is qualified, signerless execution exists and a production attempt can be
-/// certified. The positioned pass alone does not make the ballot available, and neither does
-/// a network-bootstrap purpose: it is production authority for one deployment's runtime
-/// upgrades only, never a qualification.
-#[must_use]
-pub const fn parliament_binding_ballot_available() -> bool {
-    false
+use crate::{
+    execution_attempt::ExecutionAttemptError,
+    governance::parliament_anonymous::{
+        ballot_capacity, qualification, schedule::latency,
+        world_pass::AnonymousPassWorldErrorV1 as PassError,
+    },
+};
+
+/// The selected family, including the unrestricted creation path and terminal G3 owner.
+/// A test operator and the runtime-only bootstrap confer no ballot authority.
+pub(super) fn shared_pass_active(
+    world: &impl WorldReadOnly,
+) -> Result<bool, ExecutionAttemptError<super::Error>> {
+    use crate::runtime::{
+        catalog::{additions, parliament_runtime_enactment},
+        release_catalog,
+    };
+    use iroha_data_model::{
+        block::consensus::SumeragiRootScope,
+        governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
+        isi::{chain::Keepalive, governance::ProposeSccpRouteGovernance, wire_id_of},
+    };
+    let selection = world.runtime_selection();
+    if parliament_runtime_enactment::require_production_support(selection).is_err() {
+        return Ok(false);
+    }
+    let wire = CreateAnonymousParliamentAttemptV1::WIRE_ID;
+    let active = |id| super::risk::executable(selection, id, u64::MAX);
+    let Ok(catalog) = release_catalog() else {
+        return Ok(false);
+    };
+    Ok(active(wire)
+        && wire_id_of::<ProposeSccpRouteGovernance>().is_some_and(active)
+        && wire_id_of::<Keepalive>().is_some_and(active)
+        && selection.bindings.iter().any(|binding| {
+            binding.wire_id == wire
+                && catalog.native_module(&binding.implementation)
+                    == Some(additions::PARLIAMENT_ANONYMOUS.module)
+        })
+        && crate::sumeragi::lanes::routing::read_routing_root_scope(world)
+            .map_err(ExecutionAttemptError::Deferred)?
+            == Some(SumeragiRootScope::Global))
 }
 
-/// Return the worst-case latency of one full-track SCCP Parliament attempt to a terminal
-/// outcome, in milliseconds, or `None` while no qualified bound exists (§4.1, §10.1).
-///
-/// `None` never means zero: the lower bound of `fast_pause_hold_ms` is deferred, not met.
-///
-/// TODO: Parliament workstream (`iroha_core::governance::parliament::sccp_interface`): the
-/// stub returns `None` until the committed ballot windows give a qualified bound.
-#[must_use]
-pub const fn parliament_sccp_attempt_latency_ms() -> Option<u64> {
-    None
+/// The owner-qualified binding ballot is active on this root with a covered policy (§10.2).
+/// Local read refusals defer execution and cannot become a negative consensus decision.
+pub(crate) fn parliament_binding_ballot_available(
+    world: &impl WorldReadOnly,
+) -> Result<bool, ExecutionAttemptError<super::Error>> {
+    let Some(record) = qualification::qualified_record() else {
+        return Ok(false);
+    };
+    if !shared_pass_active(world)? {
+        return Ok(false);
+    }
+    match ballot_capacity::validated_parameters(world) {
+        Ok(ballot) => Ok(record.parameter_bounds.contains(&ballot)),
+        Err(PassError::Execution(original)) => Err(ExecutionAttemptError::Deferred(original)),
+        Err(error) if error.is_local() => Err(ExecutionAttemptError::Deferred(
+            ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+        )),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The release floor for parameter validation. Absence defers the floor at genesis.
+pub(crate) fn release_latency_floor_ms() -> Option<u64> {
+    qualification::qualified_record()?
+        .service_contract
+        .map(|service| service.attempt_latency_ms)
+}
+
+/// Recompute the signed bound under the root's current policy and native pulse schedule.
+/// A missing contract supplies no authority, even if the ballot itself is qualified.
+pub(crate) fn parliament_sccp_attempt_latency_ms(
+    world: &impl WorldReadOnly,
+    height: u64,
+) -> Result<Option<u64>, ExecutionAttemptError<super::Error>> {
+    let (Some(record), Some(service)) =
+        (qualification::qualified_record(), qualification::service())
+    else {
+        return Ok(None);
+    };
+    if !shared_pass_active(world)? {
+        return Ok(None);
+    }
+    latency::qualified_sccp_attempt_latency_ms(world, record, service, height)
 }
 
 /// Parliament's terms of `governance_due(parent, h, t)` (`specs/sccp.md` §4.7.3) on the
@@ -274,7 +336,11 @@ mod tests {
 
     #[test]
     fn the_binding_ballot_is_unavailable_until_the_parliament_provides_it() {
-        assert!(!parliament_binding_ballot_available());
+        use super::super::test_support::{blank_state, header};
+        let state = blank_state();
+        let block = state.block(header(2));
+        assert!(!shared_pass_active(&block.world).unwrap());
+        assert!(!parliament_binding_ballot_available(&block.world).unwrap());
         // The Taira network-bootstrap authority is production for runtime upgrades only; it
         // qualifies nothing, so SCCP's launch gate stays closed.
         assert!(
@@ -285,8 +351,36 @@ mod tests {
     }
 
     #[test]
+    fn selected_global_pass_is_distinct_from_binding_authority() {
+        use crate::{
+            runtime::{activate_additions_for_testing, catalog::additions::PARLIAMENT_ANONYMOUS},
+            state::World,
+            sumeragi::lanes::routing::test_support::metadata,
+        };
+        use iroha_data_model::block::consensus::SumeragiRootScope;
+        let world = World::new();
+        activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
+        let mut block = world.block();
+        assert!(!shared_pass_active(&block).unwrap());
+        block
+            .set_parameter_for_testing(metadata(SumeragiRootScope::Global))
+            .unwrap();
+        assert!(shared_pass_active(&block).unwrap());
+        assert!(!parliament_binding_ballot_available(&block).unwrap());
+        assert_eq!(parliament_sccp_attempt_latency_ms(&block, 2).unwrap(), None);
+        assert!(!super::super::governance::sccp_reconciliation_available(&block).unwrap());
+    }
+
+    #[test]
     fn the_attempt_latency_is_unavailable_and_never_zero() {
-        assert_eq!(parliament_sccp_attempt_latency_ms(), None);
+        use super::super::test_support::{blank_state, header};
+        let state = blank_state();
+        let block = state.block(header(2));
+        assert_eq!(release_latency_floor_ms(), None);
+        assert_eq!(
+            parliament_sccp_attempt_latency_ms(&block.world, 2).unwrap(),
+            None
+        );
     }
 
     #[test]

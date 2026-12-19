@@ -3828,6 +3828,12 @@ pub mod sorafs {
             .with_authentication(AuthenticationPolicy::CanonicalSignedBody)
             .with_effect(RouteEffect::Mutation)
             .with_admission(AdmissionPolicy::AuthenticatedAccount);
+    /// Prepare an unsigned supplemental replication order from a terminal ticket.
+    pub const REPAIR_PLAN: RouteDescriptor =
+        documented_post("sorafs.repair.plan", "/v1/sorafs/repair/plan")
+            .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
+            .with_effect(RouteEffect::ExpensiveCompute)
+            .with_admission(AdmissionPolicy::AuthenticatedAccount);
     /// Read one chunk under an exact finalized native repair lease.
     pub const REPAIR_SOURCE: RouteDescriptor =
         documented_post("sorafs.repair.source", "/v1/sorafs/repair/source")
@@ -4052,6 +4058,7 @@ pub mod sorafs {
         CID_LOOKUP,
         STORAGE_MANIFEST,
         STORAGE_PLAN,
+        REPAIR_PLAN,
         REPAIR_SOURCE,
         PROVIDER_SOURCE,
         PROVIDER_ATTESTATION,
@@ -4375,6 +4382,7 @@ pub mod application_api {
         RAM_LFE_PROGRAM_POLICIES_GET => app_get("application.ram_lfe_program_policies_get", "/v1/ram-lfe/program-policies");
         RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST => account_compute_post("application.ram_lfe_programs_by_program_id_execute_post", "/v1/ram-lfe/programs/{program_id}/execute");
         RAM_LFE_RECEIPTS_VERIFY_POST => account_compute_post("application.ram_lfe_receipts_verify_post", "/v1/ram-lfe/receipts/verify");
+        RAM_LFE_TAIRA_AFFINE_POST => account_compute_post("application.ram_lfe_taira_affine_post", "/v1/ram-lfe/taira/affine");
         IDENTIFIER_POLICIES_GET => app_get("application.identifier_policies_get", "/v1/identifier-policies");
         ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST => account_compute_post("application.accounts_by_account_id_identifiers_claim_receipt_post", "/v1/accounts/{account_id}/identifiers/claim-receipt");
         IDENTIFIERS_RECEIPTS_BY_RECEIPT_HASH_GET => app_get("application.identifiers_receipts_by_receipt_hash_get", "/v1/identifiers/receipts/{receipt_hash}");

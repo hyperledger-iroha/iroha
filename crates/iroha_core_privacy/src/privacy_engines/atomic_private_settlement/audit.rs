@@ -657,7 +657,7 @@ mod tests {
                 recipient.secret(),
             )
             .expect("governed auditor opens capsule");
-            assert_eq!(opened.as_slice(), fixture.plaintext.as_slice());
+            assert!(opened.as_slice() == fixture.plaintext.as_slice());
         }
     }
 
@@ -1132,7 +1132,7 @@ mod tests {
                     recipient_key.secret(),
                 )
                 .expect("governed auditor opens a fitting capsule");
-                assert_eq!(opened.as_slice(), canonical.as_slice());
+                assert!(opened.as_slice() == canonical.as_slice());
             }
         }
     }
@@ -1304,7 +1304,7 @@ mod tests {
                     leg.hybrid.secret(),
                 )
                 .expect("the governed auditor opens the capsule");
-                assert_eq!(opened.as_slice(), leg_plaintext.as_slice());
+                assert!(opened.as_slice() == leg_plaintext.as_slice());
                 let capsule_bytes = norito::encode_canonical(capsule)
                     .expect("capsule encodes")
                     .len();
@@ -1437,7 +1437,7 @@ mod tests {
             recipient.secret(),
         )
         .expect("canonical frame opens");
-        assert_eq!(opened.as_slice(), fixture.plaintext.as_slice());
+        assert!(opened.as_slice() == fixture.plaintext.as_slice());
 
         for position in [active_end, active_end + 1_000, canonical.len() - 1] {
             let mut covert = canonical.clone();

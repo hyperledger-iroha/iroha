@@ -17,44 +17,6 @@ pub trait JsonKeyCodec: Sized {
     /// Parse a key from a JSON string representation.
     fn decode_json_key(encoded: &str) -> Result<Self, json::Error>;
 }
-const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-fn append_hex_upper(bytes: &[u8], out: &mut String) {
-    out.reserve(bytes.len() * 2);
-    for &byte in bytes {
-        let hi = (byte >> 4) as usize;
-        let lo = (byte & 0x0F) as usize;
-        out.push(HEX_DIGITS[hi] as char);
-        out.push(HEX_DIGITS[lo] as char);
-    }
-}
-fn decode_hex_nibble(byte: u8) -> Result<u8, json::Error> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(json::Error::Message(format!(
-            "invalid hex digit `{}`",
-            byte as char
-        ))),
-    }
-}
-fn decode_hex_array<const N: usize>(encoded: &str) -> Result<[u8; N], json::Error> {
-    if encoded.len() != N * 2 {
-        return Err(json::Error::Message(format!(
-            "expected {len} hex digits, got {}",
-            encoded.len(),
-            len = N * 2
-        )));
-    }
-    let mut out = [0u8; N];
-    let bytes = encoded.as_bytes();
-    for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
-        let hi = decode_hex_nibble(chunk[0])?;
-        let lo = decode_hex_nibble(chunk[1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
 impl JsonKeyCodec for String {
     fn encode_json_key(&self, out: &mut String) {
         json::write_json_string(self, out);
@@ -68,7 +30,7 @@ impl JsonKeyCodec for String {
 }
 impl JsonKeyCodec for u64 {
     fn encode_json_key(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
     }
     fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
         json::write_json_display_to(self, out)
@@ -81,15 +43,22 @@ impl JsonKeyCodec for u64 {
 }
 impl<const N: usize> JsonKeyCodec for [u8; N] {
     fn encode_json_key(&self, out: &mut String) {
-        let mut buf = String::new();
-        append_hex_upper(self, &mut buf);
-        json::write_json_string(&buf, out);
+        json::FastJsonWrite::write_json(self, out);
     }
     fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
         json::write_upper_hex_json_string_to(self, out)
     }
     fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
-        decode_hex_array(encoded)
+        json::decode_hex_array(encoded).map_err(|error| {
+            json::Error::Message(match error {
+                json::HexError::Length => {
+                    format!("expected {} hex digits, got {}", N * 2, encoded.len())
+                }
+                json::HexError::Digit { byte, .. } => {
+                    format!("invalid hex digit `{}`", char::from(byte))
+                }
+            })
+        })
     }
 }
 /// Delimiter for tuple keys (chosen outside the ASCII printable range to avoid collisions).
@@ -132,11 +101,7 @@ impl<K: JsonKeyCodec> JsonKeyCodec for (K, u64, u64) {
 }
 impl JsonKeyCodec for (String, String) {
     fn encode_json_key(&self, out: &mut String) {
-        let mut buf = String::with_capacity(self.0.len() + self.1.len() + 1);
-        buf.push_str(&self.0);
-        buf.push(TUPLE_KEY_SEPARATOR);
-        buf.push_str(&self.1);
-        json::write_json_string(&buf, out);
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
     }
     fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
         out.push('"')?;
@@ -156,13 +121,7 @@ impl JsonKeyCodec for (String, String) {
 }
 impl JsonKeyCodec for (String, String, String) {
     fn encode_json_key(&self, out: &mut String) {
-        let mut buf = String::with_capacity(self.0.len() + self.1.len() + self.2.len() + 2);
-        buf.push_str(&self.0);
-        buf.push(TUPLE_KEY_SEPARATOR);
-        buf.push_str(&self.1);
-        buf.push(TUPLE_KEY_SEPARATOR);
-        buf.push_str(&self.2);
-        json::write_json_string(&buf, out);
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
     }
     fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
         out.push('"')?;
@@ -189,11 +148,7 @@ impl JsonKeyCodec for (String, String, String) {
 }
 impl JsonKeyCodec for (String, u32) {
     fn encode_json_key(&self, out: &mut String) {
-        let mut buf = String::with_capacity(self.0.len() + 11 + 1);
-        buf.push_str(&self.0);
-        buf.push(TUPLE_KEY_SEPARATOR);
-        buf.push_str(&self.1.to_string());
-        json::write_json_string(&buf, out);
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
     }
     fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
         out.push('"')?;
@@ -214,13 +169,7 @@ impl JsonKeyCodec for (String, u32) {
 }
 impl JsonKeyCodec for (String, String, u16) {
     fn encode_json_key(&self, out: &mut String) {
-        let mut buf = String::with_capacity(self.0.len() + self.1.len() + 6 + 2);
-        buf.push_str(&self.0);
-        buf.push(TUPLE_KEY_SEPARATOR);
-        buf.push_str(&self.1);
-        buf.push(TUPLE_KEY_SEPARATOR);
-        buf.push_str(&self.2.to_string());
-        json::write_json_string(&buf, out);
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
     }
     fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
         out.push('"')?;

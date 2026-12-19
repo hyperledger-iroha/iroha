@@ -267,8 +267,8 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
             .unwrap();
         }
     }
-    for x in (0..70).chain([u64::MAX - 1, u64::MAX, 1 << 63, (1 << 63) + 1]) {
-        writeln!(out, "ceil_log2 {x} = {}", ceil_log2(x)).unwrap();
+    for input in (0..70).chain([u64::MAX - 1, u64::MAX, 1 << 63, (1 << 63) + 1]) {
+        writeln!(out, "ceil_log2 {input} = {}", ceil_log2(input)).unwrap();
     }
     for _ in 0..cases {
         let (base, max) = (rng.word(), rng.word());
@@ -287,8 +287,8 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
         )
         .unwrap();
         writeln!(out, "level_cap {base} {max} = {}", level_cap(base, max)).unwrap();
-        let word = rng.word();
-        writeln!(out, "ceil_log2 {word} = {}", ceil_log2(word)).unwrap();
+        let input = rng.word();
+        writeln!(out, "ceil_log2 {input} = {}", ceil_log2(input)).unwrap();
         let n = seats(rng);
         let local = random_local(rng, n);
         let chain = random_chain(rng);
@@ -673,4 +673,14 @@ fn main() {
     }
     let _ = pacemaker::PHI_NUM;
     print!("{out}");
+}
+
+#[test]
+fn ceil_log2_vectors_include_boundaries_and_seeded_input() {
+    let mut out = String::new();
+    free_functions(&mut Rng(2), &mut out, 1);
+    let mut rows = out.lines().filter(|line| line.starts_with("ceil_log2 "));
+    assert_eq!(rows.next(), Some("ceil_log2 0 = 0"));
+    assert_eq!(rows.next_back(), Some("ceil_log2 80639 = 17"));
+    assert_eq!(rows.next_back(), Some("ceil_log2 9223372036854775809 = 64"));
 }

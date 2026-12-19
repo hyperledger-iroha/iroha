@@ -614,6 +614,25 @@ fn agent_wallet_mailbox_and_autonomy_instructions_record_authoritative_state()
     .execute(&ALICE_ID, &mut stx)?;
     stx.apply();
     state_block.commit_world_overlay_for_testing()?;
+    let mut restored = crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("restore signed wallet IDs after manual approval");
+    let mut approval = restored
+        .soracloud_agent_apartment_audit_events
+        .view()
+        .get(&4)
+        .expect("manual wallet approval")
+        .clone();
+    approval.request_id = Some("different-request".to_owned());
+    restored
+        .soracloud_agent_apartment_audit_events
+        .insert(approval.sequence, approval);
+    let error = crate::state::deserialize::decode_world_component_for_testing(&restored)
+        .err()
+        .expect("manual approval must name its exact pending spend");
+    assert!(
+        error.to_string().contains("exact pending request"),
+        "{error}"
+    );
     let view = state.view();
     let world = view.world();
     let ops_record = world
@@ -672,6 +691,108 @@ fn agent_wallet_mailbox_and_autonomy_instructions_record_authoritative_state()
     );
     Ok(())
 }
+#[test]
+fn wallet_approval_rechecks_rebound_limit_and_restores_historical_selection()
+-> Result<(), eyre::Report> {
+    let kura = Kura::blank_kura_for_testing();
+    let state = state_with_initial_soracloud_permission(&kura)?;
+    let mut state_block = state.block(initial_soracloud_header(&state, 2));
+    let mut stx = state_block.transaction();
+    let mut manifest = sample_agent_manifest_with_capabilities("wallet_agent", &["wallet.sign"]);
+    let asset = manifest.spend_limits[0].asset_definition.clone();
+    let id: AssetDefinitionId = asset.parse().expect("canonical asset");
+    Register::asset_definition(AssetDefinition::numeric(
+        id.clone(),
+        "xor".to_owned(),
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        None,
+    ))
+    .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    let alias: iroha_data_model::asset::AssetDefinitionAlias = "usd#lease".parse().expect("alias");
+    manifest.spend_limits.swap(0, 1);
+    manifest.spend_limits[0].asset_definition = alias.to_string();
+    let strict = manifest.spend_limits[0].clone();
+    let amount: Quantity = "0.003".parse().expect("wallet amount");
+    assert!(amount > strict.max_per_tx && amount < strict.max_per_day);
+    assert!(amount <= manifest.spend_limits[1].max_per_tx);
+    let name = manifest.apartment_name.clone();
+    isi::DeploySoracloudAgentApartment {
+        manifest: manifest.clone(),
+        lease_blocks: 120,
+        autonomy_budget_units: 500,
+        provenance: agent_deploy_provenance(manifest, 120, 500),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    let request_id = "alias-request";
+    let payload =
+        encode_agent_wallet_spend_provenance_payload(name.as_ref(), request_id, &asset, &amount)?;
+    isi::RequestSoracloudAgentWalletSpend {
+        apartment_name: name.clone(),
+        request_id: request_id.to_owned(),
+        asset_definition: asset.clone(),
+        amount,
+        provenance: ManifestProvenance {
+            signer: ALICE_KEYPAIR.public_key().clone(),
+            signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+        },
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    let payload = encode_agent_wallet_approve_provenance_payload(name.as_ref(), request_id)?;
+    let approve = isi::ApproveSoracloudAgentWalletSpend {
+        apartment_name: name.clone(),
+        request_id: request_id.to_owned(),
+        provenance: ManifestProvenance {
+            signer: ALICE_KEYPAIR.public_key().clone(),
+            signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+        },
+    };
+    stx.world
+        .bind_asset_definition_alias(&id, &alias, None, None, 1)?;
+    let err = approve
+        .clone()
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("the newly applicable per-transaction bound must apply");
+    assert_invariant_contains(&err, "exceeds max_per_tx");
+    let apartment = stx
+        .world
+        .soracloud_agent_apartments
+        .get(name.as_ref())
+        .expect("wallet");
+    assert!(apartment.pending_wallet_requests.contains_key(request_id));
+    assert!(apartment.wallet_daily_spend.is_empty());
+    assert_eq!(
+        stx.world
+            .soracloud_agent_apartment_audit_events
+            .iter()
+            .count(),
+        2
+    );
+    stx.world.clear_asset_definition_alias(&id);
+    approve.execute(&ALICE_ID, &mut stx)?;
+    stx.apply();
+    state_block.commit_world_overlay_for_testing()?;
+    let mut restored = crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("the canonical limit permits the request and the later approval");
+    let mut approval = restored
+        .soracloud_agent_apartment_audit_events
+        .view()
+        .get(&3)
+        .expect("wallet approval")
+        .clone();
+    approval.payload_hash = Some(wallet_limit_commitment(&asset, &strict));
+    restored
+        .soracloud_agent_apartment_audit_events
+        .insert(3, approval);
+    let error = crate::state::deserialize::decode_world_component_for_testing(&restored)
+        .err()
+        .expect("approval must satisfy the selected per-transaction bound");
+    assert!(
+        error.to_string().contains("per-transaction or daily limit"),
+        "{error}"
+    );
+    Ok(())
+}
+
 #[test]
 fn auto_approved_agent_wallet_request_id_cannot_be_replayed() -> Result<(), eyre::Report> {
     let kura = Kura::blank_kura_for_testing();
@@ -765,6 +886,10 @@ fn auto_approved_agent_wallet_request_id_cannot_be_replayed() -> Result<(), eyre
         audit_count_after_approval,
         "rejected auto-approval replay must not append an audit event"
     );
+    stx.apply();
+    state_block.commit_world_overlay_for_testing()?;
+    crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("restore signed wallet IDs after automatic approval");
     Ok(())
 }
 #[test]

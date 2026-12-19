@@ -4,8 +4,8 @@
 //! [`crate::soracloud::SoraServiceManifestV1`], [`crate::soracloud::SoraStateBindingV1`], [`crate::soracloud::AgentApartmentManifestV1`],
 //! [`crate::soracloud::FheParamSetV1`], and [`crate::soracloud::FheExecutionPolicyV1`]. Together they describe executable bundles,
 //! deployment/routing policy, state mutation limits, agent-policy envelopes, and deterministic
-//! policy metadata and audit trails. FHE remains unavailable for production: the exact
-//! BFV profile is insecure and no replacement encryption profile is qualified.
+//! policy metadata and audit trails. Taira admits the registered exact BFV profile for public
+//! test data only. The exact BFV profile is insecure and production admission remains closed.
 #![allow(clippy::module_name_repetitions)]
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
@@ -527,6 +527,90 @@ include!("soracloud/deployment.rs");
 include!("soracloud/hosting.rs");
 include!("soracloud/host_protocol.rs");
 include!("soracloud/prelude.rs");
+
+/// Apply the network's FHE qualification rule at admission and recovery.
+///
+/// Supply the chain ID from ledger state and the applicable production-support check.
+/// Taira may exercise unqualified FHE on synthetic data. Payload validation, permissions,
+/// provenance and cryptographic proof checks remain mandatory on every chain.
+///
+/// # Errors
+/// Propagates every error except [`SoracloudManifestError::FheUnavailable`] on Taira.
+pub fn require_fhe_support(
+    chain_id: &iroha_model_base::chain::ChainId,
+    requirement: Result<(), SoracloudManifestError>,
+) -> Result<(), SoracloudManifestError> {
+    match requirement {
+        Err(SoracloudManifestError::FheUnavailable) if crate::is_taira_testnet(chain_id) => Ok(()),
+        other => other,
+    }
+}
+
+/// Apply the chain's key policy to a governed version before admission or restoration.
+/// Always validate the complete material, policy and registered parameters separately.
+///
+/// # Errors
+/// Rejects unqualified production policies and Taira keys outside the public fixture.
+pub fn require_fhe_material_support(
+    chain_id: &iroha_model_base::chain::ChainId,
+    material: &SoracloudFheGovernedMaterialV1,
+) -> Result<(), SoracloudManifestError> {
+    let policy = &material.governance_bundle.execution_policy;
+    if !crate::is_taira_testnet(chain_id) {
+        return policy.require_production_support();
+    }
+    let (secret_key, public_key, relinearization_key) =
+        iroha_crypto::fhe_bfv::taira_public_test_keypair_v1()
+            .map_err(|_| SoracloudManifestError::FheUnavailable)?;
+    if policy.refresh_transcript_mode != BfvRefreshTranscriptModeV1::ExactLift
+        || material.evaluation_key_refresh_transcript.public_key != public_key
+        || material.evaluation_keys.relinearization_key != relinearization_key
+    {
+        return Err(SoracloudManifestError::InvalidField {
+            manifest: "soracloud fhe governed material",
+            field: "evaluation_keys",
+            reason: "Taira requires the public exact BFV test key and relinearization key".into(),
+        });
+    }
+    if let Some(key) = &material.evaluation_keys.bootstrap_key
+        && key.mode == iroha_crypto::fhe_bfv::BfvBootstrapKeyMode::RefreshOnlyV1
+    {
+        use iroha_crypto::fhe_bfv::{
+            TAIRA_PUBLIC_TEST_REFRESH_SEED_V1, taira_public_test_refresh_key_v1,
+            validate_bootstrap_key_zero_refresh_transcript, validate_bootstrap_key_zero_refreshes,
+        };
+        let mismatch = || SoracloudManifestError::InvalidField {
+            manifest: "soracloud fhe governed material",
+            field: "evaluation_keys.bootstrap_key",
+            reason: "Taira requires the public one-round encrypted-zero refresh and transcript"
+                .into(),
+        };
+        let transcript = &material.evaluation_key_refresh_transcript;
+        let refresh = transcript
+            .bootstrap_transcript
+            .as_ref()
+            .ok_or_else(mismatch)?;
+        let params = ram_lfe_bfv_parameters_v1();
+        if key != &taira_public_test_refresh_key_v1().map_err(|_| mismatch())?
+            || refresh.seed != TAIRA_PUBLIC_TEST_REFRESH_SEED_V1
+            || policy.max_bootstrap_count != key.max_refresh_rounds
+            || transcript
+                .bootstrap_key_zero_refresh_proof_statement_digest_for_evaluation_keys_with_mode(
+                    &params,
+                    &material.evaluation_keys,
+                    policy.refresh_transcript_mode,
+                )?
+                != policy.bootstrap_key_zero_refresh_proof_statement_digest
+        {
+            return Err(mismatch());
+        }
+        validate_bootstrap_key_zero_refresh_transcript(&params, &public_key, key, &refresh.seed)
+            .map_err(|_| mismatch())?;
+        validate_bootstrap_key_zero_refreshes(&params, &secret_key, key).map_err(|_| mismatch())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     mod hosting_validation;

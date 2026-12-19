@@ -160,7 +160,11 @@ resumable. Terminal evidence is stored before the next step starts.
 - **The same bytes.** Off by default. A call may authorize it
   (`retransmit_identical_bytes`). Then, after a fresh exact-absence read, the
   exact persisted bytes are dispatched once in that call, within the bound of 8
-  counted dispatches per identity. A proven non-admission releases its count
+  counted dispatches per identity. A preflight failure produces no send
+  future and spends no ordinal. This includes authorization and proof
+  refusals during an otherwise eligible retransmission. Any earlier
+  uncertain submission remains unresolved. Once the workflow records
+  dispatch intent, a proven non-admission releases its count
   only when no earlier dispatch may have admitted the bytes. Such an identity
   stays dispatchable after any number of backpressure or preflight failures;
   uncertain submissions and their retransmissions keep consuming the bound.
@@ -426,7 +430,20 @@ payload, and rejected replacement is disabled regardless of the options supplied
 A retained never-dispatched signed carrier may be submitted unchanged; an unknown
 carrier must be reconciled before the existing exact-byte retransmission rules
 apply. A known rejected identity remains rejected. `recover` remains read-only.
-The full-return wrapper uses the same explicit submission/resume boundary.
+The original payer binding also applies on restart. A replacement controller's
+key cannot sign as that payer, and its own account cannot reopen the original
+operation. A signed carrier's elapsed TTL never authorizes a fresh debit or
+invalidates a successful execution authenticated at its original height.
+
+Full and partial returns use the same explicit submission and resume boundary.
+Each return has independent finality custody and binds a directly authorized
+original Global payment. The receiver assigns a nonzero part number to each
+partial return before signing. Retain the same number across gateways and
+restarts. Its identity excludes the amount so a second amount under that
+number conflicts with the first successful return. The exact signed intent
+and reverse receipt still bind the amount. Core enforces the remaining
+principal when it executes each return. See the
+[settlement contract](native_atomic_settlement.md) for execution rules.
 
 Journal integrity does not grant signing or dispatch authority. Before either
 effect, the native-payment adapter decodes the exact canonical carrier and checks
@@ -483,6 +500,24 @@ successful block carries its own native certificate, so neither verification nor
 recovery requires subsequent unrelated traffic. The `payment_` SDK tests exercise
 real QCs with synthetic execution outputs; Core-to-SDK execution coverage remains
 owned by `integration_tests/tests/native_payment_receipt.rs`.
+
+The [certified-chain fixture](../integration_tests/tests/native_payment_receipt/sdk_vectors.rs)
+owns the [shared payment vectors](../fixtures/sdk/native_payment_v1.json).
+Regenerate them with `cargo test --locked -p integration_tests --test core_api write_native_payment_sdk_vectors -- --ignored`.
+The same authenticated 250,000-unit original starts two alternative histories.
+One returns the entire principal, the other returns 150,000 and 100,000 units
+under distinct part numbers. Each carrier burns one unit in the fixture.
+The fee schedule meters the canonical payload frame plus the encoded authority
+witness. JavaScript decodes the two I105 literals into account commitments and
+checks their Norito bytes against both directions of each transfer.
+The writer executes each carrier, verifies its certificate and compares the
+SDK receipt with World. The vectors retain the original transaction identity,
+remaining principal and canonical Norito header, evidence, intent, receipt,
+fee and return identity frames. The Rust SDK independently checks signatures
+and reprojects each paid result. Run
+`node --test javascript/iroha_js/test/nativePaymentVectors.test.js` to check
+the JavaScript SDK against the same effects and return identities. Reading
+these projections alone cannot establish finality.
 
 ## Prepared private settlement
 

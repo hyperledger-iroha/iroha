@@ -306,25 +306,6 @@ fn verified_claim_box_is_exactly_funded_refunds_late_refusal_and_retries() {
     )
     .unwrap();
     assert_eq!(scratch.reserved_bytes(), 0);
-    let copy_pool = AllocationBudget::new(1 << 20);
-    let copy_error = norito::core::with_decode_limits_scope(
-        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
-        || prepare_claim(&verified, verified.qc().signers, &copy_pool),
-    )
-    .err()
-    .expect("actual nested account copy must retain the original enclosing refusal");
-    let Preparation::DecodeResource(original) = copy_error else {
-        panic!("original nested account-copy refusal: {copy_error:?}");
-    };
-    assert_eq!(
-        original.kind(),
-        norito::core::DecodeLocalRefusalKind::EnclosingLimit
-    );
-    assert_eq!(
-        copy_pool.reserved_bytes(),
-        0,
-        "partial claim refunds its graph"
-    );
     let count = usize::try_from(verified.qc().signers.count_ones()).unwrap();
     let mut account_bytes = 0;
     let mut account_allocations = 0;
@@ -338,8 +319,9 @@ fn verified_claim_box_is_exactly_funded_refunds_late_refusal_and_retries() {
             })
             .unwrap();
     }
-    // Each compact BLS key owns its one-byte algorithm tag and exact 48-byte key.
-    // The ledger has one slot per account backing, key, vector, and record Box.
+    // Account identifiers are inline in the offender vector. Each compact BLS
+    // key owns its one-byte algorithm tag and exact 48-byte key.
+    assert_eq!((account_allocations, account_bytes), (0, 0));
     let expected = Layout::new::<SccpForgeryRecordV1>().size()
         + Layout::array::<SccpForgeryOffenderV1>(count)
             .unwrap()
@@ -375,7 +357,13 @@ fn verified_claim_box_is_exactly_funded_refunds_late_refusal_and_retries() {
     );
     drop(occupied);
     assert_eq!(pool.reserved_bytes(), 0);
-    let prepared = prepare_claim(&verified, verified.qc().signers, &pool).unwrap();
+    // Copying these already verified identifiers needs no decoder allocation.
+    // Every retained backing must still fit in the original preparation pool.
+    let prepared = norito::core::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || prepare_claim(&verified, verified.qc().signers, &pool),
+    )
+    .expect("inline account identifiers and precisely prepaid retained graph");
     assert_eq!(pool.reserved_bytes(), expected);
     assert_eq!(prepared.body.allocation_bytes(), Some(expected));
     assert!(prepared.body.belongs_to(&pool));

@@ -331,7 +331,7 @@ impl AdmissionRead {
             frame
                 .append(proof.native_frame())
                 .map_err(|_| EvidencePreparationError::Invariant)?;
-            let native = decode_candidate_source(&frame, &mut observe)?;
+            let native = decode_candidate_source(&frame, budget, &mut observe)?;
             let (instance, height, _) = super::super::evidence_history::subject(&native);
             let mut matching = view
                 .world()
@@ -444,6 +444,12 @@ impl AdmissionRead {
                 })
     }
     pub(in crate::sumeragi) fn complete(&mut self) -> Result<(), EvidenceAdmissionError> {
+        self.complete_observing_replay(&mut None)
+    }
+    fn complete_observing_replay(
+        &mut self,
+        replay: &mut Option<(Hash, LocalLane)>,
+    ) -> Result<(), EvidenceAdmissionError> {
         for index in 0..self.candidates.as_slice().len() {
             if self.candidates.as_slice()[index].verified.is_none() {
                 let candidate = &mut self.candidates.as_mut_slice()[index];
@@ -467,6 +473,25 @@ impl AdmissionRead {
                 .attribution();
             for fence in self.fences.as_slice() {
                 if fence.shares(current, self.signers.as_slice())? {
+                    // Only a committed fence proves the newly appended report redundant.
+                    // Lane fences last through the incarnation's entire admission interval.
+                    // A root fence may expire earlier, and a multi-signer proof may still
+                    // name an unaccounted signer. Neither authorizes local removal.
+                    if index + 1 == self.candidates.as_slice().len()
+                        && current.offenders.len() == 1
+                        && let iroha_data_model::block::consensus::EvidenceScope::Lane(scope) =
+                            &current.scope
+                    {
+                        *replay = Some((
+                            self.candidates.as_slice()[index].key,
+                            LocalLane {
+                                lane: scope.lane,
+                                incarnation: scope.incarnation,
+                                instance: current.instance,
+                                created_at: scope.created_at,
+                            },
+                        ));
+                    }
                     return Err(invalid(
                         "a retained report already accounts for an original signer in this epoch",
                     ));
@@ -524,13 +549,14 @@ impl AdmissionRead {
 // mandatory canonical reader borrow this one charged backing. The completed
 // candidate retains it; a failed initial capture retires it normally.
 // TODO: retain unfinished decoded graphs across refusal and physically fund
-// native descendants, model clone and canonical pair-comparison scratch.
+// native descendants beyond the charged frame and canonical pair outputs.
 fn decode_candidate_source(
     frame: &ChargedBuffer<u8>,
+    budget: &AllocationBudget,
     observe: &mut impl FnMut(&ChargedBuffer<u8>),
 ) -> Result<NativeEvidence, EvidenceAdmissionError> {
     observe(frame);
-    Evidence::decode_native_frame(frame.as_slice()).map_err(EvidenceAdmissionError::from)
+    Evidence::decode_native_frame_in(frame.as_slice(), budget).map_err(EvidenceAdmissionError::from)
 }
 
 /// The State owns one bounded original request. A newer publication cancels the obsolete cut;
@@ -539,6 +565,37 @@ fn decode_candidate_source(
 pub struct AdmissionCache {
     pending: Option<AdmissionRead>,
     pub(super) restore: Option<super::restoration::RestorationRead>,
+}
+
+impl AdmissionCache {
+    // Check after acquiring the cache. An old caller may have lost the race to
+    // a publication and a new reader since observing its original generation.
+    // Both callers defer refund notifications until after unlocking the cache.
+    pub(super) fn retain_generation(
+        &mut self,
+        state: &State,
+        generation: u64,
+    ) -> Result<(), EvidenceAdmissionError> {
+        if !crate::state::is_stable_state_view_generation(generation, state.state_view_generation())
+        {
+            return Err(EvidencePreparationError::OriginalHistoryPending.into());
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|read| read.generation != generation)
+        {
+            self.pending = None;
+        }
+        if self
+            .restore
+            .as_ref()
+            .is_some_and(|read| !read.belongs_to_generation(generation))
+        {
+            self.restore = None;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn retryable(error: &EvidenceAdmissionError) -> bool {
@@ -595,34 +652,60 @@ pub(super) fn retryable(error: &EvidenceAdmissionError) -> bool {
 }
 
 /// Capture World once, drop its view before native I/O, and retain local refusal in the State.
-/// Empty carriers do not wait behind an unrelated pending report: the next publication
-/// explicitly cancels that old cut. No empty block or observation publication is introduced.
+/// Even a carrier with no evidence can retire obsolete custody after publication.
+/// It never waits for the cache or cancels a same-generation acquisition.
 pub(in crate::sumeragi) fn prepare_admissions(
     state: &State,
     generation: u64,
     carrier: u64,
     proofs: &[Evidence],
 ) -> Result<ChargedBuffer<AdmittedEvidence>, EvidenceAdmissionError> {
+    prepare_admissions_observing_replay(state, generation, carrier, proofs, &mut None)
+}
+
+/// Only the matching request may report a committed lane replay to the local
+/// proposer. Completing an unrelated cached acquisition grants no such authority.
+pub(super) fn prepare_admissions_observing_replay(
+    state: &State,
+    generation: u64,
+    carrier: u64,
+    proofs: &[Evidence],
+    replay: &mut Option<(Hash, LocalLane)>,
+) -> Result<ChargedBuffer<AdmittedEvidence>, EvidenceAdmissionError> {
+    // Cancelling or completing an old acquisition can release both pools.
+    // Retire the cache guard before notifying waiters on either one.
+    with_deferred_evidence_refunds(state, || {
+        prepare_guarded(state, generation, carrier, proofs, replay)
+    })
+}
+
+#[inline(never)]
+fn prepare_guarded(
+    state: &State,
+    generation: u64,
+    carrier: u64,
+    proofs: &[Evidence],
+    replay: &mut Option<(Hash, LocalLane)>,
+) -> Result<ChargedBuffer<AdmittedEvidence>, EvidenceAdmissionError> {
+    *replay = None;
     if !crate::state::is_stable_state_view_generation(generation, state.state_view_generation()) {
         return Err(EvidencePreparationError::OriginalHistoryPending.into());
     }
+    let mut cache = state.native_evidence_admission.try_lock();
+    if let Some(cache) = cache.as_mut()
+        && !(cfg!(all(test, sumeragi_core_mutation = "HC999")) && proofs.is_empty())
+    {
+        cache.retain_generation(state, generation)?;
+    }
     if proofs.is_empty() {
+        drop(cache);
         let mut read = AdmissionRead::capture(state, &state.view(), generation, carrier, proofs)?;
         read.complete()?;
         return read.finish();
     }
-    let Some(mut cache) = state.native_evidence_admission.try_lock() else {
+    let Some(mut cache) = cache else {
         return Err(EvidencePreparationError::OriginalHistoryPending.into());
     };
-    if cache
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.generation != generation)
-    {
-        // Publication makes this exact old acquisition irrelevant. Cancellation drops every
-        // original owner; it never silently rebinds an old reader to a later source.
-        cache.pending = None;
-    }
     if let Some(pending) = cache.pending.as_mut()
         && !pending.matches(generation, carrier, proofs)
     {
@@ -642,7 +725,7 @@ pub(in crate::sumeragi) fn prepare_admissions(
         .pending
         .as_mut()
         .expect("original pending admission")
-        .complete();
+        .complete_observing_replay(replay);
     if let Err(error) = result {
         if !retryable(&error) {
             cache.pending = None;

@@ -367,20 +367,24 @@ impl<'a> PricedAvailabilityRequestV1<'a> {
         let authority =
             priced_authority_for_leg_v1(self.authorities, &routes, slot).map_err(|_| refused)?;
         let statement = &self.local.statement;
-        let governance = view
-            .ledger
-            .note_governance(&PrivateSettlementPoolKeyV1 {
-                route: statement.route,
-                pool_id: statement.pool_id,
-            })
-            .ok_or(refused)?;
+        let pool = PrivateSettlementPoolKeyV1 {
+            route: statement.route,
+            pool_id: statement.pool_id,
+        };
+        let governance = view.ledger.note_governance(&pool).ok_or(refused)?;
         governance
             .validate_against_policy_at(self.policy, material.authority_context_height)
             .map_err(|_| refused)?;
         self.capsule
             .validate_against(self.policy)
             .map_err(|_| refused)?;
-        if !authority.validators.contains(member)
+        // A class permitted by the network mask must also match this pool's
+        // declaration when the root selects public padding.
+        if !view.ledger.0.world().private_settlement_padding_matches(
+            pool,
+            governance.current_public_revision(),
+            self.policy.body.capsule_padding,
+        ) || !authority.validators.contains(member)
             || !self.policy.signing_keys_are_disjoint_from(&authority)
             || !self.policy.is_active_at(height)
             || !self.policy.is_active_at(material.expiry_height)
@@ -475,12 +479,7 @@ impl<'a> PricedAvailabilityRequestV1<'a> {
         self.intent
             .validate_against_config(&pool.config)
             .map_err(|_| refused)?;
-        #[expect(
-            clippy::suspicious_operation_groupings,
-            reason = "the committed book head must equal the swap's declared predecessor"
-        )]
-        if pool.head != swap.predecessor
-            || pool.config_digest != swap.config_digest
+        if (pool.head, pool.config_digest) != (swap.predecessor, swap.config_digest)
             || ledger.swap_head_lock(&swap.pool_id).is_some()
             || ledger.priced_bundle(&self.intent.bundle_id).is_some()
             || ledger.ordinary_terminal_exists(&self.intent.bundle_id.0)

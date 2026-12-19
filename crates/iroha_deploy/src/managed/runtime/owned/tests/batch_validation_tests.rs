@@ -120,11 +120,8 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let (temporary, prepared, launch) = super::launch();
-    let mut processes = PeerProcesses {
-        children: Vec::new(),
-        launch: Some(launch),
-        background: None,
-    };
+    let mut processes = PeerProcesses::with_background(Arc::new(AtomicBool::new(false)));
+    processes.launch = Some(launch);
     for _ in 0..4 {
         processes.children.push(Arc::new(Mutex::new(
             // The fixture owns the input pipe until EOF or explicit process cleanup.
@@ -197,6 +194,105 @@ fn acquire_gateway_handles_from_one_revision_preserves_each_child_and_closes_mat
     assert!(result.is_err());
     assert_eq!(changed.revisions, 2);
     fixture.processes.stop().unwrap();
+}
+
+#[test]
+fn deferred_gateway_selection_checks_the_original_launch_at_use() {
+    let _resources = crate::managed::native_test_guard();
+    let mut fixture = fixture();
+    let (selection, captured) = trace(|| fixture.processes.defer_gateways());
+    assert_eq!(captured.revisions, 0);
+    assert!(captured.running.is_empty());
+    let (acquired, validated) = trace(|| selection.unwrap().open());
+    assert_eq!(validated.revisions, 2);
+    for (original, current) in fixture.gateways.iter().zip(acquired.unwrap()) {
+        assert_eq!(original.provider(), current.provider());
+        assert!(Arc::ptr_eq(&original.child, &current.child));
+        assert!(Arc::ptr_eq(&original.launch, &current.launch));
+    }
+    let pending = fixture.processes.defer_gateways().unwrap();
+    fixture.processes.stop().unwrap();
+    assert!(pending.open().is_err());
+    assert!(fixture.processes.defer_gateways().is_err());
+}
+
+#[test]
+fn background_gateway_selection_keeps_status_responsive_and_refuses_changed_material() {
+    const CONTROL_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let _resources = crate::managed::native_test_guard();
+    let Fixture {
+        mut processes,
+        gateways,
+        _temporary: temporary,
+        ..
+    } = fixture();
+    let cancelled = Arc::clone(&processes.background.as_ref().unwrap().cancelled);
+    let deferred = processes.defer_gateways().unwrap();
+    let directory = PrivateDirectory::open_or_create(temporary.path().join("control")).unwrap();
+    let listener = transport::Listener::bind(&directory).unwrap();
+    let (entered, entered_rx) = mpsc::sync_channel(1);
+    let (release, release_rx) = mpsc::sync_channel(1);
+    let (result, result_rx) = mpsc::sync_channel(1);
+    processes
+        .spawn_refresh(move || {
+            // Hold the actual background validation path until the listener has replied.
+            // The full native launch/plan validation still runs after this scheduling gate.
+            entered.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            result.send(deferred.open().map(|_| ())).unwrap();
+        })
+        .unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let client_directory = PrivateDirectory::open_exact(directory.path()).unwrap();
+    let client = thread::spawn(move || {
+        transport::request_as_until::<ControlRequest>(
+            &client_directory,
+            &ControlRequest {
+                token: CONTROL_TOKEN.to_owned(),
+                action: ControlAction::Status,
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut connection = loop {
+        if let Some(connection) = listener.accept().unwrap() {
+            break connection;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "status must not wait for gateway validation"
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+    let request = connection.receive().unwrap();
+    assert!(same_token(&request.token, CONTROL_TOKEN));
+    assert_eq!(request.action, ControlAction::Status);
+    connection.reply(&request).unwrap();
+    assert_eq!(
+        client.join().unwrap().unwrap().action,
+        ControlAction::Status
+    );
+    assert!(matches!(
+        result_rx.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+
+    let path = gateways[0].launch.revision.peer(0).unwrap().path();
+    let original = std::fs::read(path).unwrap();
+    let mut changed = original.clone();
+    changed.extend_from_slice(b"\n# invalid before background validation\n");
+    std::fs::write(path, changed).unwrap();
+    release.send(()).unwrap();
+    assert!(
+        result_rx
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .is_err()
+    );
+    std::fs::write(path, original).unwrap();
+    cancelled.store(true, Ordering::Release);
+    processes.stop().unwrap();
 }
 
 fn original_handles(processes: &PeerProcesses) -> Result<[OwnedGateway; 3]> {

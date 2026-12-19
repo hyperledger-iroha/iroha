@@ -9,17 +9,23 @@ impl DurablePricedLocalV1 {
         let body = &self.body.local;
         let leg = &self.local;
         let statement = &leg.statement;
-        let aad = &self.capsule.aad;
         self.intent.validate().map_err(|_| invalid)?;
         body.validate_shape().map_err(|_| invalid)?;
         self.capsule
             .validate_against(&self.policy)
             .map_err(|_| invalid)?;
         leg.delta.validate_against(statement).map_err(|_| invalid)?;
-        #[expect(
-            clippy::suspicious_operation_groupings,
-            reason = "the capsule's plaintext_commitment binds the statement's audit_plaintext_commitment"
-        )]
+        let expected_aad = iroha_data_model::nexus::PrivateSettlementAuditAadV1 {
+            network_id: body.network_id,
+            bundle_id: body.bundle_id,
+            leg_ordinal: body.leg_ordinal,
+            route: body.route,
+            authority_digest: body.authority_digest,
+            authority_context_height: body.authority_context_height,
+            audit_policy_digest: statement.audit_policy_digest,
+            audit_key_epoch: statement.audit_key_epoch,
+            plaintext_commitment: statement.audit_plaintext_commitment,
+        };
         if self.magic != PRICED_LOCAL_MAGIC_V1
             || self.version != PRICED_RECORD_VERSION_V1
             || priced_staged_leg_key_v1(body.bundle_id, body.leg_ordinal) != key
@@ -36,15 +42,7 @@ impl DurablePricedLocalV1 {
             // The exact governed horizon was pinned at admission. Reopening
             // cannot substitute the current policy for the original promise.
             || body.retention_until_height <= statement.expiry_height
-            || body.authority_digest != aad.authority_digest
-            || body.route != aad.route
-            || body.authority_context_height != aad.authority_context_height
-            || body.network_id != aad.network_id
-            || body.bundle_id != aad.bundle_id
-            || body.leg_ordinal != aad.leg_ordinal
-            || aad.audit_policy_digest != statement.audit_policy_digest
-            || aad.audit_key_epoch != statement.audit_key_epoch
-            || aad.plaintext_commitment != statement.audit_plaintext_commitment
+            || self.capsule.aad != expected_aad
             || self.capsule.digest().map_err(|_| invalid)? != statement.audit_capsule_digest
             || leg.delta.proof_digest != private_settlement_proof_digest_v1(&leg.apz_proof)
             || body.payload_digest
@@ -194,90 +192,92 @@ impl PricedMaterialAdmissionV1<'_> {
         let held = &self.held;
         let address = held.body.shared_evidence_digest;
         let mut guard = store.state.lock().map_err(|_| Error::Backend)?;
-        let state = &mut *guard;
-        ensure_healthy_v1(state)?;
+        ensure_healthy_v1(&guard)?;
         validate_sidecar_writer_v1(&store.staging, &store.writer_lock)?;
-        let new_shared = !state.priced.shared.contains_key(&address);
-        if !new_shared {
-            let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
-            let on_disk = read_private_journal_bytes_v1(
-                directory,
-                &priced_file_name_v1(address, PRICED_SHARED_EVIDENCE_EXTENSION_V1),
-                PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
-            )?;
-            if on_disk.as_slice() != self.shared.as_slice() {
-                return Err(Error::Corrupt);
+        // Both records and their inventory pin reach the disk before the caller signs.
+        PrivateSettlementFileSidecarStoreV1::commit_transition_v1(&mut guard, |state| {
+            let new_shared = !state.priced.shared.contains_key(&address);
+            if !new_shared {
+                let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
+                let on_disk = read_private_journal_bytes_v1(
+                    directory,
+                    &priced_file_name_v1(address, PRICED_SHARED_EVIDENCE_EXTENSION_V1),
+                    PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
+                )?;
+                if on_disk.as_slice() != self.shared.as_slice() {
+                    return Err(Error::Corrupt);
+                }
             }
-        }
-        if !self.reserved {
-            if new_shared || state.priced.held.get(&key) != Some(held) {
+            if !self.reserved {
+                if new_shared || state.priced.held.get(&key) != Some(held) {
+                    return Err(Error::Conflict);
+                }
+                let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
+                state.inventory.check_priced(
+                    &store.inventory_directory,
+                    PricedRecordV1::Local(key),
+                    held.file_digest,
+                )?;
+                return if &read_priced_local_v1(directory, key)? == held {
+                    Ok(())
+                } else {
+                    Err(Error::Corrupt)
+                };
+            }
+            let pending = state.priced.pending.remove(&key).ok_or(Error::Corrupt)?;
+            self.reserved = false;
+            let added = if new_shared {
+                pending.charge
+            } else {
+                held.bytes
+            };
+            if state.priced.held.contains_key(&key) || added > pending.added.bytes {
                 return Err(Error::Conflict);
             }
-            let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
-            state.inventory.check_priced(
-                &store.inventory_directory,
-                PricedRecordV1::Local(key),
-                held.file_digest,
-            )?;
-            return if &read_priced_local_v1(directory, key)? == held {
-                Ok(())
-            } else {
-                Err(Error::Corrupt)
-            };
-        }
-        let pending = state.priced.pending.remove(&key).ok_or(Error::Corrupt)?;
-        self.reserved = false;
-        let added = if new_shared {
-            pending.charge
-        } else {
-            held.bytes
-        };
-        if state.priced.held.contains_key(&key) || added > pending.added.bytes {
-            return Err(Error::Conflict);
-        }
-        state.inventory.ensure_slot_available()?;
-        state.poisoned = true;
-        if state.priced.directory.is_none() {
-            state.priced.directory = Some(
-                store
-                    .root
-                    .create_child(PRICED_DIRECTORY_V1)
-                    .map_err(|_| Error::Backend)?,
-            );
-            store.root.sync().map_err(|_| Error::Backend)?;
-        }
-        let directory = state.priced.directory.as_ref().ok_or(Error::Backend)?;
-        if new_shared {
-            store.persist_priced_record_v1(
-                directory,
-                &priced_file_name_v1(address, PRICED_SHARED_EVIDENCE_EXTENSION_V1),
-                &self.shared,
-            )?;
-            state
-                .priced
-                .shared
-                .insert(address, self.shared.len() as u64);
-        }
-        state.inventory.change_priced(
-            store,
-            PricedRecordV1::Local(key),
-            None,
-            Some(held.file_digest),
-            || {
+            state.inventory.ensure_slot_available()?;
+            state.poisoned = true;
+            if state.priced.directory.is_none() {
+                state.priced.directory = Some(
+                    store
+                        .root
+                        .create_child(PRICED_DIRECTORY_V1)
+                        .map_err(|_| Error::Backend)?,
+                );
+                store.root.sync().map_err(|_| Error::Backend)?;
+            }
+            let directory = state.priced.directory.as_ref().ok_or(Error::Backend)?;
+            if new_shared {
                 store.persist_priced_record_v1(
                     directory,
-                    &priced_file_name_v1(key, PRICED_LOCAL_EXTENSION_V1),
-                    &self.bytes,
-                )
-            },
-        )?;
-        state
-            .accounting
-            .charge(&held.sponsor, true, false, pending.charge)?;
-        state.priced.canonical_bytes += added;
-        state.priced.held.insert(key, self.held.clone());
-        state.poisoned = false;
-        Ok(())
+                    &priced_file_name_v1(address, PRICED_SHARED_EVIDENCE_EXTENSION_V1),
+                    &self.shared,
+                )?;
+                state
+                    .priced
+                    .shared
+                    .insert(address, self.shared.len() as u64);
+            }
+            state.inventory.change_priced(
+                store,
+                PricedRecordV1::Local(key),
+                None,
+                Some(held.file_digest),
+                || {
+                    store.persist_priced_record_v1(
+                        directory,
+                        &priced_file_name_v1(key, PRICED_LOCAL_EXTENSION_V1),
+                        &self.bytes,
+                    )
+                },
+            )?;
+            state
+                .accounting
+                .charge(&held.sponsor, true, false, pending.charge)?;
+            state.priced.canonical_bytes += added;
+            state.priced.held.insert(key, self.held.clone());
+            state.poisoned = false;
+            Ok(())
+        })
     }
 }
 

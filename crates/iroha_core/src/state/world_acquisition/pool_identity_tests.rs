@@ -5,9 +5,9 @@ use crate::{
     kura::Kura,
     query::store::LiveQueryStore,
     state::{
-        AnchorStorage, CommitteeStorage, LightClientSetStorage, MergeLedgerCommitError, State,
-        StateStorageAdmissionError, World, sccp_forgery_custody::OffenceStorage,
-        sccp_reconciliation_store,
+        AnchorStorage, CommitteeStorage, EvidenceStorage, LightClientSetStorage,
+        MergeLedgerCommitError, State, StateStorageAdmissionError, World,
+        sccp_forgery_custody::OffenceStorage, sccp_reconciliation_store,
     },
     test_allocations::allocations_during,
 };
@@ -109,7 +109,10 @@ fn fresh_state_refuses_a_foreign_pool_before_resource_admission() {
 #[test]
 fn fresh_state_refuses_each_mixed_prepaid_pool_before_resource_admission() {
     type Replace = fn(&mut World, &AllocationBudget);
-    let cases: [(&str, Replace); 8] = [
+    let cases: [(&str, Replace); 9] = [
+        ("consensus_evidence", |world, source| {
+            world.consensus_evidence = EvidenceStorage::try_new_admitted(source.clone()).unwrap();
+        }),
         ("sccp_committee_generations", |world, source| {
             world.sccp_committee_generations =
                 CommitteeStorage::try_new_admitted(source.clone()).unwrap();

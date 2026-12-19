@@ -42,13 +42,14 @@ pub(super) fn prune(stx: &mut StateTransaction<'_, '_>) -> Result<(), StateStora
             break;
         }
     }
-    // Generation numbers can have gaps. The anchor boundary is the minimum retained
-    // start height, not a successor assumption or the first remaining generation key.
+    // Generation numbers can have gaps. Every retained successor needs the original
+    // handoff at start_height - 1 to authenticate its destination installation.
     let first_height = store::committee_generations::iter(&*stx.world)
         .filter(|(id, _)| !generations[..count].contains(id))
         .map(|(_, record)| record.start_height)
         .min()
         .ok_or(ForgeryStorageError::Invalid)?;
+    let first_anchor = first_height.saturating_sub(1);
     let mut chunks = [0_u64; MAX_RETIREMENTS];
     let mut chunk_count = 0;
     for (chunk, _) in store::anchor_chunks::iter(&*stx.world) {
@@ -56,7 +57,7 @@ pub(super) fn prune(stx: &mut StateTransaction<'_, '_>) -> Result<(), StateStora
             .checked_add(1)
             .and_then(|n| n.checked_mul(4096))
             .ok_or(ForgeryStorageError::Invalid)?;
-        if last_height >= first_height && !cfg!(all(test, sumeragi_core_mutation = "HC293")) {
+        if last_height >= first_anchor && !cfg!(all(test, sumeragi_core_mutation = "HC293")) {
             break;
         }
         chunks[chunk_count] = *chunk;

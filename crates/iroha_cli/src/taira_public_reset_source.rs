@@ -411,11 +411,25 @@ pub(super) fn export_manifest(root: &Path, output: &mut impl Write) -> Result<()
         return Err(eyre!("source identity changed during manifest capture"));
     }
     let manifest = assemble_manifest(identity, entries)?;
-    let rendered = json::to_json(&manifest).wrap_err("failed to encode source manifest")?;
-    if u64::try_from(rendered.len())? + 1 > MAX_JSON_BYTES {
+    write_manifest(&manifest, output)
+}
+
+fn write_manifest(manifest: &SourceManifestV1, output: &mut impl Write) -> Result<()> {
+    let rendered = json::to_json(manifest).wrap_err("failed to encode source manifest")?;
+    if u64::try_from(rendered.len())? + 1 > SOURCE_MANIFEST_MAX_BYTES {
         return Err(eyre!("source manifest exceeds the V1 JSON bound"));
     }
     writeln!(output, "{rendered}").wrap_err("failed to write source manifest")
+}
+
+/// Retain the exact encoded bytes for the release's independent SHA-256 check.
+pub(super) fn read_manifest(path: &Path) -> Result<(SourceManifestV1, Vec<u8>)> {
+    let label = "signed source manifest";
+    let (file, snapshot) = open_pinned_regular(path, label)?;
+    let bytes = read_pinned_bytes(path, label, file, &snapshot, SOURCE_MANIFEST_MAX_BYTES)?;
+    let manifest = json::from_slice(&bytes)
+        .wrap_err("failed to decode exact Norito JSON signed source manifest V1")?;
+    Ok((manifest, bytes))
 }
 
 #[cfg(all(test, unix))]

@@ -559,7 +559,8 @@ impl QueryIndexJournal {
         options.read(true).append(true);
         let mut file = options.open(&tmp_path).map_err(stage)?;
         file.write_all(&bytes).map_err(stage)?;
-        file.sync_all().map_err(stage)?;
+        // The directory sync after the rename makes both the bytes and the name durable.
+        iroha_fs::sync_file_before_rename(&file).map_err(stage)?;
         #[cfg(not(unix))]
         drop(file);
         #[cfg(unix)]

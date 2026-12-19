@@ -1,6 +1,6 @@
 //! Final V1 role-aware Kaigi authorization relation.
 //!
-//! One instance column binds all 25 ordered public scalars. Network and roster
+//! One instance column binds all 25 ordered public scalars. Network and pre-state
 //! bytes are injected as four little-endian u64 limbs; each identity uses all
 //! four complete little-endian u64 words. Core must authenticate these identities,
 //! the permanent call namespace, the pre-state, and participation sequence.
@@ -129,7 +129,8 @@ pub struct KaigiAuthorizationContextV1 {
     pub participation_sequence: u64,
     /// Exact authorization action.
     pub action: KaigiAuthorizationActionV1,
-    /// Complete authenticated pre-state roster root bytes.
+    /// Authenticated pre-state digest. Host actions use the global roster root.
+    /// Join and Leave use the original subject’s own participation digest.
     pub pre_roster_root: [u8; 32],
 }
 

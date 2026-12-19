@@ -138,7 +138,7 @@ and the [native wallet](../../crates/iroha_wallet/src/stock.rs).
 ## Paid browser entry
 
 The current profile is
-`0c1ba2b041d8c50f83d5ba02c798f7a4a1d9c198d4c3760b96c98458e9850765`.
+`e1a2d6fc425af6453a9f8c0e99b7e9375d71b13ee64ebce2f4c8743f01122f2b`.
 Every registered gameplay key must differ from every spending key in the
 room, including those belonging to other players. The browser checks
 `/v1/games/capabilities` for the Connect frame and session buffer limits

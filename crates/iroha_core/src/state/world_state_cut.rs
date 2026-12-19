@@ -607,11 +607,11 @@ impl CutCapsule {
     }
 }
 
-/// Thread-local real-pool refusal only after actual tail reconstruction succeeds.
+/// Thread-local pool and allocator refusals after actual tail reconstruction.
 #[cfg(test)]
 pub mod completion_observer {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     struct Original {
         budget: AllocationBudget,
@@ -621,35 +621,35 @@ pub mod completion_observer {
     }
     thread_local! {
         static ORIGINAL: RefCell<Option<Original>> = const { RefCell::new(None) };
-        static REFUSE_CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static DENY_CONTROL: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// Deny only the first actual shell allocation, even if earlier validation
-    /// requests an unrelated allocation with the very same layout.
+    /// Target the final shared control alone. Other allocations during publication
+    /// can have the same layout and may use infallible allocation APIs.
     pub(crate) fn refuse_control_during<R>(action: impl FnOnce() -> R) -> R {
-        struct Restore;
-        impl Drop for Restore {
+        struct Reset;
+        impl Drop for Reset {
             fn drop(&mut self) {
-                REFUSE_CONTROL.set(false);
+                DENY_CONTROL.set(false);
             }
         }
-        assert!(!REFUSE_CONTROL.replace(true), "nested shell refusal");
-        let _restore = Restore;
+        assert!(!DENY_CONTROL.replace(true), "nested World cut refusal");
+        let _reset = Reset;
         let result = action();
         assert!(
-            !REFUSE_CONTROL.get(),
-            "the publisher must request its shell"
+            !DENY_CONTROL.get(),
+            "publisher never attempted the World cut control"
         );
         result
     }
 
     pub(super) fn allocate_control<R>(allocate: impl FnOnce() -> R) -> R {
-        if !REFUSE_CONTROL.replace(false) {
+        if !DENY_CONTROL.take() {
             return allocate();
         }
         let (result, denied) =
             crate::test_allocations::refuse_one_layout_during(control_layout(), allocate);
-        assert!(denied, "the allocator must deny the original shell");
+        assert!(denied, "actual World cut control must reach the allocator");
         result
     }
 

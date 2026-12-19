@@ -638,13 +638,26 @@ fn public_bundle_derives_canary_from_topology_intent_without_key_file() {
     let fixture = Fixture::seated();
     let mut args = fixture.write(directory.path());
     let mut inventory = sample_inventory_fixture();
-    inventory.canary_onboarding_request = fixture.derive().unwrap().canary_onboarding_request;
-    let mut value = json::to_value(&inputs::ResetTopologyIntentV1::from(&inventory)).unwrap();
+    let public = fixture.derive().unwrap();
+    inventory.canary_onboarding_request = public.canary_onboarding_request;
+    let mut intent = inputs::ResetTopologyIntentV1::from(&inventory);
     let draft = directory.path().join("intent.json");
-    inputs::write_new_private(&draft, &json_line(&value).unwrap()).unwrap();
+    inputs::write_new_private(&draft, &json_line(&intent).unwrap()).unwrap();
     let key_path = args.canary_public_key.take().unwrap();
     fs::remove_file(key_path).unwrap();
     args.intent = Some(draft.clone());
+    // The sample inventory still carries the key for a different canary.
+    let error = prepare(&args, &mut Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not bind the canary account"),
+        "{error:#}"
+    );
+    assert!(!args.output_dir.exists());
+    intent.canary_public_key = public.canary_public_key.to_string();
+    let mut value = json::to_value(&intent).unwrap();
+    fs::write(&draft, json_line(&value).unwrap()).unwrap();
     prepare(&args, &mut Vec::new()).unwrap();
     assert_eq!(
         load(&args.output_dir).unwrap().canary_public_key,

@@ -260,13 +260,34 @@ fn gas_for_proof_attachment(
     gas = gas.saturating_add(zk_gas.per_commitment.saturating_mul(commitments_u64));
     Ok(gas)
 }
-fn gas_for_kaigi_proof_verification(
-    proof: &[u8],
-    public_inputs: u64,
-    nullifiers: u64,
-    commitments: u64,
-    zk_gas: &ActualConfidentialGas,
-) -> u64 {
+/// Quote the same proof work for the instruction total and its confidential subtotal.
+/// Each V1 relation has one fixed-width instance column. Count newly recorded
+/// commitments and nullifiers only, even when a proof also opens a stored commitment.
+fn gas_for_kaigi_proof_verification(instr: &InstructionBox, zk_gas: &ActualConfidentialGas) -> u64 {
+    use kaigi_zk::{
+        authorization_v1::KAIGI_AUTHORIZATION_INSTANCE_ROWS_V1 as AUTH_ROWS,
+        usage_v1::KAIGI_USAGE_INSTANCE_ROWS_V1 as USAGE_ROWS,
+    };
+
+    let any = instr.as_any();
+    let (proof, rows, nullifiers, commitments) =
+        if let Some(create) = any.downcast_ref::<dm_isi::kaigi::CreateKaigi>() {
+            (create.proof.as_deref(), AUTH_ROWS, 1, 1)
+        } else if let Some(join) = any.downcast_ref::<dm_isi::kaigi::JoinKaigi>() {
+            (join.proof.as_deref(), AUTH_ROWS, 1, 1)
+        } else if let Some(leave) = any.downcast_ref::<dm_isi::kaigi::LeaveKaigi>() {
+            (leave.proof.as_deref(), AUTH_ROWS, 1, 0)
+        } else if let Some(end) = any.downcast_ref::<dm_isi::kaigi::EndKaigi>() {
+            (end.proof.as_deref(), AUTH_ROWS, 1, 0)
+        } else if let Some(usage) = any.downcast_ref::<dm_isi::kaigi::RecordKaigiUsage>() {
+            (usage.proof.as_deref(), USAGE_ROWS, 0, 1)
+        } else {
+            return 0;
+        };
+    let Some(proof) = proof else {
+        return 0;
+    };
+    let public_inputs = u64::try_from(rows).unwrap_or(u64::MAX);
     let proof_bytes = u64::try_from(proof.len()).unwrap_or(u64::MAX);
     zk_gas
         .proof_base
@@ -394,6 +415,21 @@ fn sccp_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
     use dm_isi::sccp;
     if any.is::<sccp::AcceptSccpPausePanelSeatV1>() || any.is::<sccp::EndorseSccpFastPauseV1>() {
         return Some(BASE_SCCP);
+    }
+    if any.is::<sccp::FundSccpReconciliationV1>() {
+        return Some(BASE_SCCP.saturating_add(BASE_TRANSFER));
+    }
+    if let Some(rotation) = any.downcast_ref::<sccp::ProveSccpRotationV1>() {
+        let witness_bytes = if rotation.anchor.is_some() {
+            14 * 32
+        } else {
+            0
+        };
+        return Some(
+            BASE_SCCP
+                .saturating_add(sccp_proof_gas(rotation.proof.len()))
+                .saturating_add(sccp_byte_gas(221 + 32 + witness_bytes, PER_BYTE_SCCP, 1)),
+        );
     }
     if let Some(record) = any.downcast_ref::<sccp::RecordSccpMessage>() {
         return Some(
@@ -692,34 +728,25 @@ fn meter_instruction_without_proof_attachment(
         return BASE_CUSTOM.saturating_add(KAIGI_RECORD_READ_ESCROW);
     }
     if let Some(create) = any.downcast_ref::<dm_isi::kaigi::CreateKaigi>() {
-        let proof_gas = create.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 6, 1, 1, zk_gas)
-        });
         let relay_gas = create
             .call
             .relay_manifest
             .as_ref()
             .map_or(0, kaigi_relay_manifest_gas);
         return BASE_KAIGI_CREATE
-            .saturating_add(proof_gas)
+            .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas))
             .saturating_add(relay_gas)
             .saturating_add(kaigi_create_record_gas(create));
     }
-    // Private roster transitions remain fail-closed in production and do not dispatch a verifier;
-    // retain their calibrated payload bases while sourcing the byte price from governance.
     if let Some(join) = any.downcast_ref::<dm_isi::kaigi::JoinKaigi>() {
         let is_privacy = join.commitment.is_some()
             || join.nullifier.is_some()
             || join.roster_root.is_some()
             || join.proof.is_some();
         if is_privacy {
-            let proof_bytes = join
-                .proof
-                .as_ref()
-                .map_or(0, |proof| u64::try_from(proof.len()).unwrap_or(u64::MAX));
             return BASE_KAIGI_JOIN_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(zk_gas.per_proof_byte.saturating_mul(proof_bytes));
+                .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas));
         }
         return BASE_KAIGI_JOIN.saturating_add(KAIGI_RECORD_MUTATION_ESCROW);
     }
@@ -729,33 +756,23 @@ fn meter_instruction_without_proof_attachment(
             || leave.roster_root.is_some()
             || leave.proof.is_some();
         if is_privacy {
-            let proof_bytes = leave
-                .proof
-                .as_ref()
-                .map_or(0, |proof| u64::try_from(proof.len()).unwrap_or(u64::MAX));
             return BASE_KAIGI_LEAVE_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(zk_gas.per_proof_byte.saturating_mul(proof_bytes));
+                .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas));
         }
         return BASE_KAIGI_LEAVE.saturating_add(KAIGI_RECORD_MUTATION_ESCROW);
     }
-    if let Some(end) = any.downcast_ref::<dm_isi::kaigi::EndKaigi>() {
-        let proof_gas = end.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 6, 1, 0, zk_gas)
-        });
+    if any.is::<dm_isi::kaigi::EndKaigi>() {
         return BASE_KAIGI_END
             .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-            .saturating_add(proof_gas);
+            .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas));
     }
     if let Some(usage) = any.downcast_ref::<dm_isi::kaigi::RecordKaigiUsage>() {
         let is_privacy = usage.usage_commitment.is_some() || usage.proof.is_some();
         if is_privacy {
-            let proof_gas = usage.proof.as_deref().map_or(0, |proof| {
-                gas_for_kaigi_proof_verification(proof, 1, 0, 1, zk_gas)
-            });
             return BASE_KAIGI_USAGE_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(proof_gas);
+                .saturating_add(gas_for_kaigi_proof_verification(instr, zk_gas));
         }
         return BASE_KAIGI_USAGE.saturating_add(KAIGI_RECORD_MUTATION_ESCROW);
     }
@@ -890,21 +907,6 @@ fn confidential_gas_cost_without_proof_attachment(
     zk_gas: &ActualConfidentialGas,
 ) -> u64 {
     let any = instr.as_any();
-    if let Some(create) = any.downcast_ref::<dm_isi::kaigi::CreateKaigi>() {
-        return create.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 6, 1, 1, zk_gas)
-        });
-    }
-    if let Some(end) = any.downcast_ref::<dm_isi::kaigi::EndKaigi>() {
-        return end.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 6, 1, 0, zk_gas)
-        });
-    }
-    if let Some(usage) = any.downcast_ref::<dm_isi::kaigi::RecordKaigiUsage>() {
-        return usage.proof.as_deref().map_or(0, |proof| {
-            gas_for_kaigi_proof_verification(proof, 1, 0, 1, zk_gas)
-        });
-    }
     if let Some(transition) =
         any.downcast_ref::<dm_isi::governance::SubmitParliamentLifecycleTransitionV1>()
     {
@@ -918,7 +920,7 @@ fn confidential_gas_cost_without_proof_attachment(
     {
         return gas_for_fastpq_axt_proof(&allocation.proof_blob, zk_gas);
     }
-    0
+    gas_for_kaigi_proof_verification(instr, zk_gas)
 }
 /// Return the saturating confidential-gas total for an instruction sequence.
 ///
@@ -1860,18 +1862,18 @@ mod tests {
         let proof_len = u64::try_from(proof.len()).expect("fixture proof length fits u64");
         let expected_create_proof_gas = schedule
             .proof_base
-            .saturating_add(schedule.per_public_input.saturating_mul(6))
+            .saturating_add(schedule.per_public_input.saturating_mul(25))
             .saturating_add(schedule.per_nullifier)
             .saturating_add(schedule.per_commitment)
             .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len));
         let expected_end_proof_gas = schedule
             .proof_base
-            .saturating_add(schedule.per_public_input.saturating_mul(6))
+            .saturating_add(schedule.per_public_input.saturating_mul(25))
             .saturating_add(schedule.per_nullifier)
             .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len));
         let expected_usage_proof_gas = schedule
             .proof_base
-            .saturating_add(schedule.per_public_input)
+            .saturating_add(schedule.per_public_input.saturating_mul(21))
             .saturating_add(schedule.per_commitment)
             .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len));
 
@@ -1931,7 +1933,12 @@ mod tests {
             meter_instruction(&join, &schedule).expect("gas attempt must complete in this fixture"),
             BASE_KAIGI_JOIN_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len))
+                .saturating_add(expected_create_proof_gas)
+        );
+        assert_eq!(
+            confidential_gas_cost(&join, &schedule)
+                .expect("gas attempt must complete in this fixture"),
+            expected_create_proof_gas
         );
 
         let leave: InstructionBox = LeaveKaigi {
@@ -1948,7 +1955,12 @@ mod tests {
                 .expect("gas attempt must complete in this fixture"),
             BASE_KAIGI_LEAVE_ZK
                 .saturating_add(KAIGI_RECORD_MUTATION_ESCROW)
-                .saturating_add(schedule.per_proof_byte.saturating_mul(proof_len))
+                .saturating_add(expected_end_proof_gas)
+        );
+        assert_eq!(
+            confidential_gas_cost(&leave, &schedule)
+                .expect("gas attempt must complete in this fixture"),
+            expected_end_proof_gas
         );
 
         let end: InstructionBox = EndKaigi {
@@ -1991,6 +2003,12 @@ mod tests {
             confidential_gas_cost(&usage, &schedule)
                 .expect("gas attempt must complete in this fixture"),
             expected_usage_proof_gas
+        );
+
+        assert_eq!(
+            sum_confidential_gas_costs([&create, &join, &leave, &end, &usage], &schedule)
+                .expect("batch gas quote"),
+            2 * expected_create_proof_gas + 2 * expected_end_proof_gas + expected_usage_proof_gas
         );
 
         let proofless_create: InstructionBox = CreateKaigi {
@@ -2231,6 +2249,12 @@ mod tests {
                 .expect("gas attempt must complete in this fixture"),
             BASE_KAIGI_USAGE + KAIGI_RECORD_MUTATION_ESCROW
         );
+        for instruction in [&short_create, &join, &leave, &end, &usage] {
+            assert_eq!(
+                confidential_gas_cost(instruction, &DEFAULT_ZK_GAS).expect("proofless quote"),
+                0
+            );
+        }
         let manifest: InstructionBox = SetKaigiRelayManifest {
             call_id: call_id.clone(),
             relay_manifest: None,
@@ -2656,7 +2680,7 @@ mod tests {
         }
         assert_eq!(
             I::all().len(),
-            11,
+            13,
             "the complete current SCCP instruction surface"
         );
         assert_eq!(gas(I::initialize().into()), BASE_SCCP);

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { NetworkId } from "../src/networkId.js";
 import {
   assertOwnerReceiptNetwork,
@@ -9,10 +11,10 @@ import {
   ownerExecuteHashData,
   requireOwnerInput,
   requireOwnerInputNonce,
+  verifyResolverAttestation,
 } from "../src/identifierOwnerPrf.js";
 
-// Public SOFTWARE DATA envelope tests. No Native frame, authority, admission,
-// resolver/opener signature verification or private device material is invented.
+// Public SOFTWARE DATA envelope tests. No ledger admission or private inputs.
 const NETWORK = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
 const OTHER_NETWORK = NetworkId.fromBytes(Buffer.alloc(32, 0xa7));
 const HASH = NETWORK.literal;
@@ -30,6 +32,51 @@ function opening() {
 function fields() {
   return { policyId: "email#retail", normalizedInput: "alice@example.test", inputNonce: "a1".repeat(32) };
 }
+
+test("the Rust ML-DSA-87 execution message covers the original compact payload", () => {
+  const vector = JSON.parse(readFileSync(
+    new URL("../../../fixtures/soracloud/identifier_owner_execute_v1.json", import.meta.url), "utf8",
+  ));
+  const { payload, attestation } = vector.response.receipt;
+  const bytes = Buffer.from(vector.canonical_execution_payload_hex, "hex");
+  assert.deepEqual(
+    Buffer.from(vector.execution_message_hex, "hex"),
+    Buffer.concat([Buffer.from("iroha.ram_lfe.execution.v1\0", "ascii"), bytes]),
+  );
+  const policy = {
+    active: true, program_id: "identifier_lookup_retail", backend: "hkdf-sha3-512-prf-v1",
+    verification_mode: "signed", resolver_public_key: vector.resolver_public_key,
+    output_opening_public_key: vector.resolver_public_key,
+  };
+  assert.equal(verifyResolverAttestation(policy, payload, attestation.signature, "execution", bytes), true);
+  bytes[0] ^= 1;
+  assert.equal(verifyResolverAttestation(policy, payload, attestation.signature, "execution", bytes), false);
+});
+
+test("ML-DSA-87 signatures are role-specific even over identical payload bytes", () => {
+  const resolver = ml_dsa87.keygen(Buffer.alloc(32, 0x13));
+  const publicKey = `9224a014${Buffer.from(resolver.publicKey).toString("hex").toUpperCase()}`;
+  const execution = {
+    program_id: "identifier_lookup_retail", backend: "hkdf-sha3-512-prf-v1", verification_mode: "signed",
+  };
+  const program = {
+    ...execution, active: true, resolver_public_key: publicKey, output_opening_public_key: publicKey,
+  };
+  const identifier = { ...program, policy_id: "email#retail", normalization: "email_address" };
+  const payload = Buffer.from("domain separation test", "ascii");
+  const sign = (prefix) => Buffer.from(ml_dsa87.sign(
+    Buffer.concat([Buffer.from(prefix, "ascii"), payload]), resolver.secretKey, { extraEntropy: false },
+  )).toString("hex").toUpperCase();
+  const resolutionSignature = sign("iroha.identifier.resolution.v1\0");
+  const executionSignature = sign("iroha.ram_lfe.execution.v1\0");
+  assert.equal(verifyResolverAttestation(program, execution, executionSignature, "execution", payload), true);
+  assert.equal(verifyResolverAttestation(identifier, execution, resolutionSignature, "resolution", payload), true);
+  assert.equal(verifyResolverAttestation(program, execution, resolutionSignature, "execution", payload), false);
+  assert.equal(verifyResolverAttestation(identifier, execution, executionSignature, "resolution", payload), false);
+  assert.equal(verifyResolverAttestation(identifier, execution, executionSignature, "execution", payload), false);
+  assert.equal(verifyResolverAttestation(program, execution, executionSignature, "other", payload), false);
+  assert.equal(verifyResolverAttestation(program, execution, executionSignature.toLowerCase(), "execution", payload), false);
+});
 
 test("owner input and nonce preserve exact private originals and refuse aliases", () => {
   assert.equal(requireOwnerInput("é".repeat(256), "input"), "é".repeat(256));
@@ -71,6 +118,7 @@ test("original opening keeps strict typed Model grammar and bounded lease", () =
     (v) => { v.payload.input_ciphertext_hash = "a5".repeat(32); },
     (v) => { v.signature = v.signature.toLowerCase(); },
     (v) => { v.signature = "00".repeat(64); },
+    (v) => { v.signature = "AB".repeat(ml_dsa87.lengths.signature + 1); },
     (v) => { v.payload.opened_at_ms = "10"; },
     (v) => { v.payload.expires_at_ms = null; },
     (v) => { v.payload.expires_at_ms = 120011; },

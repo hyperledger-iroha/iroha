@@ -5,8 +5,7 @@
 use super::{
     replay_lock::ExclusiveLedgerLock,
     snapshot_file::{
-        BoundedWriter, create_temporary_direct_regular_file, persist_temporary_snapshot,
-        read_optional_bounded_regular_file,
+        BoundedWriter, create_temporary_direct_regular_file, read_optional_bounded_regular_file,
     },
 };
 use blake3::Hasher;
@@ -541,11 +540,11 @@ pub enum TicketRevocationStoreError {
     #[error("revocation expiry timestamp {0} overflows system time")]
     ExpiryTimestampOverflow(u64),
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct RevokedTicketRecord {
     expires_at: SystemTime,
 }
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, NoritoSerialize, NoritoDeserialize)]
 #[norito(decode_from_slice)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::soranet::pow::TicketRevocationSnapshot")]
@@ -555,7 +554,7 @@ struct TicketRevocationSnapshot {
     high_watermark_nanos: u32,
     entries: Vec<TicketRevocationSnapshotEntry>,
 }
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[derive(Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::soranet::pow::TicketRevocationSnapshotEntry")]
 struct TicketRevocationSnapshotEntry {
     fingerprint: [u8; 32],
@@ -567,17 +566,26 @@ struct TicketRevocationSnapshotEntry {
 /// Active entries are never evicted to admit newer entries: once the store is
 /// full, insertion fails closed until an entry expires. Persistent instances
 /// hold an exclusive sidecar lock so two processes cannot fork replay history.
+/// A detected loss of lock custody disables reads and writes until the store is reopened.
 /// Mutating operations and rejected insertion decisions durably advance a
 /// monotonic clock high-water mark. Read-only queries retain expired records
 /// and do not write merely because wall time advanced; after clock rollback, a
 /// retained record becomes active again and therefore fails closed.
-#[derive(Debug)]
 pub struct TicketRevocationStore {
     limits: TicketRevocationStoreLimits,
     high_watermark: SystemTime,
     records: HashMap<[u8; 32], RevokedTicketRecord>,
     dirty: bool,
     ledger_lock: Option<ExclusiveLedgerLock>,
+}
+impl fmt::Debug for TicketRevocationStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TicketRevocationStore")
+            .field("capacity", &self.limits.max_entries)
+            .field("records", &self.records.len())
+            .finish_non_exhaustive()
+    }
 }
 impl TicketRevocationStore {
     /// Create an in-memory store with the provided limits.
@@ -646,8 +654,7 @@ impl TicketRevocationStore {
     /// Check if a ticket payload has been revoked and is still within its TTL.
     ///
     /// # Errors
-    /// Returns [`TicketRevocationStoreError`] when a previously failed mutation
-    /// cannot be made durable.
+    /// Returns [`TicketRevocationStoreError`] on lost custody or failed persistence.
     pub fn is_ticket_payload_revoked(
         &mut self,
         ticket: &Ticket,
@@ -659,8 +666,7 @@ impl TicketRevocationStore {
     /// Number of active (non-expired) fingerprints.
     ///
     /// # Errors
-    /// Returns [`TicketRevocationStoreError`] when a previously failed mutation
-    /// cannot be made durable.
+    /// Returns [`TicketRevocationStoreError`] on lost custody or failed persistence.
     pub fn len(&mut self, now: SystemTime) -> Result<usize, TicketRevocationStoreError> {
         let effective_now = self.effective_now_for_read(now)?;
         Ok(self
@@ -672,8 +678,9 @@ impl TicketRevocationStore {
     /// Remove expired entries and persist updates.
     ///
     /// # Errors
-    /// Returns [`TicketRevocationStoreError`] when the updated snapshot cannot be written.
+    /// Returns [`TicketRevocationStoreError`] on lost custody or failed persistence.
     pub fn purge_expired(&mut self, now: SystemTime) -> Result<usize, TicketRevocationStoreError> {
+        self.require_owned()?;
         let before = self.records.len();
         let effective_now = self.observe_now(now);
         self.prune_expired_in_memory(effective_now);
@@ -683,12 +690,20 @@ impl TicketRevocationStore {
         }
         Ok(removed)
     }
+    fn require_owned(&mut self) -> Result<(), TicketRevocationStoreError> {
+        if let Some(lock) = &mut self.ledger_lock {
+            lock.require_owned()
+                .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
+        }
+        Ok(())
+    }
     fn insert(
         &mut self,
         fingerprint: [u8; 32],
         expires_at: SystemTime,
         now: SystemTime,
     ) -> Result<TicketRevocationInsertOutcome, TicketRevocationStoreError> {
+        self.require_owned()?;
         let effective_now = self.observe_now(now);
         self.prune_expired_in_memory(effective_now);
         if is_expired(expires_at, effective_now) {
@@ -847,6 +862,7 @@ impl TicketRevocationStore {
         &mut self,
         now: SystemTime,
     ) -> Result<SystemTime, TicketRevocationStoreError> {
+        self.require_owned()?;
         // Read-only observations never prune records or advance the durable
         // clock. Retaining an entry makes a later clock rollback stricter: the
         // entry becomes active again. A dirty mutation is different; no later
@@ -857,7 +873,7 @@ impl TicketRevocationStore {
         Ok(self.high_watermark.max(now))
     }
     fn persist(&mut self) -> Result<(), TicketRevocationStoreError> {
-        let Some(ledger_lock) = &self.ledger_lock else {
+        let Some(ledger_lock) = &mut self.ledger_lock else {
             self.dirty = false;
             return Ok(());
         };
@@ -901,12 +917,8 @@ impl TicketRevocationStore {
         tmp.as_file()
             .sync_all()
             .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
-        persist_temporary_snapshot(tmp, ledger_lock.custody(), "ticket revocation snapshot")
-            .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
-        #[cfg(unix)]
         ledger_lock
-            .custody()
-            .sync_parent()
+            .publish(tmp, "ticket revocation snapshot")
             .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
         self.dirty = false;
         Ok(())
@@ -2016,13 +2028,13 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("dirty-retry.norito");
         let mut store = TicketRevocationStore::load(&path, limits, now).expect("load");
-        std::fs::remove_file(&path).expect("remove initial snapshot");
-        std::fs::create_dir(&path).expect("block snapshot destination");
+        let blocker = std::fs::File::open(&path).expect("open original snapshot");
+        blocker.try_lock().expect("block publication before rename");
         let error = store
             .revoke_ticket_payload(&ticket, now)
             .expect_err("the first snapshot write must fail");
         assert!(matches!(error, TicketRevocationStoreError::Io(_)));
-        std::fs::remove_dir(&path).expect("remove snapshot blocker");
+        drop(blocker);
 
         assert!(
             store
@@ -2537,6 +2549,51 @@ mod tests {
         );
         drop(owner);
         TicketRevocationStore::load(&path, limits, now).expect("lock released with owner");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn revocation_store_permanently_refuses_replaced_lock() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(120)).unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tickets.nrt");
+        let sidecar = dir.path().join("tickets.nrt.lock");
+        let saved = dir.path().join("saved.lock");
+        let mut stale = TicketRevocationStore::load(&path, limits, now).unwrap();
+        std::fs::rename(&sidecar, &saved).unwrap();
+        let mut current = TicketRevocationStore::load(&path, limits, now).unwrap();
+        let ticket = ticket_with_expiry(1_060, 0xAB);
+        assert_eq!(
+            current.revoke_ticket_payload(&ticket, now).unwrap().status,
+            TicketRevocationInsertStatus::Accepted
+        );
+        let committed = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            stale.is_ticket_payload_revoked(&ticket, now),
+            Err(TicketRevocationStoreError::Io(_))
+        ));
+        drop(current);
+        std::fs::rename(saved, sidecar).unwrap();
+        assert!(stale.len(now).is_err());
+        assert!(stale.purge_expired(now).is_err());
+        assert!(stale.revoke_ticket_payload(&ticket, now).is_err());
+        assert!(stale.records.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        drop(stale);
+        let mut recovered = TicketRevocationStore::load(&path, limits, now).unwrap();
+        assert!(recovered.is_ticket_payload_revoked(&ticket, now).unwrap());
+    }
+    #[test]
+    fn revocation_store_debug_only_reports_capacity_and_count() {
+        let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(120)).unwrap();
+        let mut store = TicketRevocationStore::in_memory(limits).unwrap();
+        store
+            .revoke_ticket_payload(&ticket_with_expiry(60, 0xAB), UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            format!("{store:?}"),
+            "TicketRevocationStore { capacity: 4, records: 1, .. }"
+        );
     }
 }
 

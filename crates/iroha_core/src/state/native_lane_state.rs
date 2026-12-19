@@ -155,6 +155,9 @@ pub fn validate_sumeragi_lane_state(
             }
         } else if lane.merged_at <= lane.active_from
             || lane.merged_at > height
+            || lane
+                .retirement_height()
+                .is_some_and(|end| lane.merged_at > end)
             || lane.merged.block_hash == [0; 32]
             || lane.merged.result == [0; 32]
         {
@@ -321,6 +324,18 @@ mod tests {
         held.lanes[0].closing = Some(4);
         assert_eq!(held.lanes[0].retirement_height(), Some(21));
         assert!(validate_sumeragi_lane_state(network, 30, &held).is_ok());
+        // A hold preserves the last merge on the scheduled retirement carrier.
+        // It cannot authorize another merge on a later carrier.
+        let mut merged = held.clone();
+        merged.lanes[0].merged = SumeragiLaneFrontier {
+            height: 1,
+            block_hash: [3; 32],
+            result: [5; 32],
+        };
+        merged.lanes[0].merged_at = 21;
+        assert!(validate_sumeragi_lane_state(network, 30, &merged).is_ok());
+        merged.lanes[0].merged_at = 22;
+        assert!(validate_sumeragi_lane_state(network, 30, &merged).is_err());
         // The restore site keeps such a record only while a registered bundle of its World cut
         // holds the incarnation (`lane_closing` restores a World that holds it).
         let staged_locks = mv::storage::Storage::<

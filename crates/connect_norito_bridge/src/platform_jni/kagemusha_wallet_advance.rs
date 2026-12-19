@@ -124,7 +124,11 @@ const fn finality_bounds() -> jlong {
         kagemusha::KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1 as LEDGER,
         sumeragi_finality::MAX_COMMIT_CERTIFICATE_BYTES_V1 as EPOCH,
     };
-    const { assert!(EPOCH <= i32::MAX as usize && LEDGER <= i32::MAX as usize) };
+    // Kotlin narrows each half of the packed long to a signed Int.
+    const {
+        assert!(EPOCH <= i32::MAX as usize);
+        assert!(LEDGER <= i32::MAX as usize);
+    }
     ((EPOCH as jlong) << 32) | LEDGER as jlong
 }
 
@@ -133,6 +137,8 @@ fn finality_bounds_match_both_native_admission_paths() {
     let value = finality_bounds();
     let epoch = iroha_data_model::sumeragi_finality::MAX_COMMIT_CERTIFICATE_BYTES_V1;
     let ledger = iroha_data_model::kagemusha::KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1;
+    assert!(i32::try_from(value >> 32).is_ok());
+    assert!(i32::try_from(value & 0xffff_ffff).is_ok());
     assert_eq!(usize::try_from(value >> 32).unwrap(), epoch);
     assert_eq!(usize::try_from(value & 0xffff_ffff).unwrap(), ledger);
     assert_eq!(ledger, epoch + 1024 * 1024 + 16 * 1024);

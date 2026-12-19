@@ -1,6 +1,8 @@
 import Iroha.Isi.Asset.RetailDayNative
 
-/-! Concrete monetary handlers share the underlying numeric, DAY and transcript state. -/
+/-! Concrete monetary handlers share the underlying numeric, DAY and transcript state.
+`exactPolicy` and `exactActivation` describe completed reads of their physical keys.
+Local allocation refusals defer an attempt before it can consume an operation digest. -/
 namespace Iroha.Isi.Asset.RetailDay
 
 namespace MintToReserve
@@ -39,7 +41,12 @@ theorem conservation {a d r amount digest w v} (h : (run a d r amount digest).ru
 isi "iroha.asset.retail_day.monetary_movement.v1" / "MintToReserve" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/retail_daily_limit.rs::impl Execute for RetailMonetaryMovementV1",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_retail_reserve_mint(",
-    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn exact_retail_reserve_policy(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn policy_for_exact_in_transaction(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_with<",
+    "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn retail_state_lookup_v1(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_digest(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn monetary_operation_exists("]
   model := run
@@ -87,7 +94,12 @@ theorem conservation {a d r amount digest w v} (h : (run a d r amount digest).ru
 isi "iroha.asset.retail_day.monetary_movement.v1" / "BurnReserve" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/retail_daily_limit.rs::impl Execute for RetailMonetaryMovementV1",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_retail_reserve_burn(",
-    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn exact_retail_reserve_policy(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn policy_for_exact_in_transaction(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_with<",
+    "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn retail_state_lookup_v1(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_digest(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn monetary_operation_exists("]
   model := run
@@ -135,7 +147,11 @@ theorem conservation {a d r amount digest w v} (h : (run a d r amount digest).ru
 isi "iroha.asset.retail_day.monetary_movement.v1" / "CreditRetail" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/retail_daily_limit.rs::impl Execute for RetailMonetaryMovementV1",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_retail_monetary_transfer(",
-    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_attempt(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn policy_for_exact_in_transaction(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_with<",
+    "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn retail_state_lookup_v1(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_digest(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn monetary_operation_exists("]
   model := run
@@ -183,7 +199,11 @@ theorem conservation {a d r amount digest w v} (h : (run a d r amount digest).ru
 isi "iroha.asset.retail_day.monetary_movement.v1" / "DefundRetail" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/retail_daily_limit.rs::impl Execute for RetailMonetaryMovementV1",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_retail_monetary_transfer(",
-    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_attempt(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn policy_for_exact_in_transaction(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_with<",
+    "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn retail_state_lookup_v1(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_digest(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(",
     "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn monetary_operation_exists("]
   model := run

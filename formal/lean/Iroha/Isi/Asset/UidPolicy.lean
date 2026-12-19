@@ -77,7 +77,8 @@ theorem revision_and_membership {a p old w w'}
 isi "iroha.asset.uid.policy.set.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset_uid.rs::impl Execute for SetAssetUidPolicyV1",
     "crates/iroha_data_model/src/asset/uid.rs::pub fn validate_shape(",
-    "crates/iroha_core/src/state/asset_uid.rs::fn policy_with_owner(",
+    "crates/iroha_data_model/src/asset/uid.rs::fn validate_uid_shape(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn policy(",
     "crates/iroha_core/src/state/asset_uid.rs::fn validate_binding(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::fn system_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner("]

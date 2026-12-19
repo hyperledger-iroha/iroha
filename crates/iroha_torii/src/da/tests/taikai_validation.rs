@@ -122,31 +122,14 @@ pub(super) fn taikai_ssm_validation_fixture()
             .expect("envelope");
     (manifest, envelope)
 }
-fn taikai_alias_cache_policy() -> crate::sorafs::AliasCachePolicy {
-    crate::sorafs::AliasCachePolicy::new(
-        Duration::from_secs(600),
-        Duration::from_secs(60),
-        Duration::from_mins(20),
-        Duration::from_secs(60),
-        Duration::from_secs(120),
-        Duration::from_secs(10_000),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    )
-}
-
 #[test]
 fn validate_taikai_ssm_rejects_malformed_norito() {
     let (manifest, taikai) = taikai_ssm_validation_fixture();
-    let (_, telemetry) = telemetry_handle_for_tests();
     let err = taikai::validate_taikai_ssm(
         b"not-a-norito-signing-manifest",
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &taikai_alias_cache_policy(),
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect_err("malformed Norito SSM must fail admission");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -167,21 +150,18 @@ fn validate_taikai_ssm_accepts_matching_payload() {
         BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
         taikai.telemetry.segment_sequence,
         now_secs,
-        now_secs + 600,
     );
-    let alias_policy = taikai_alias_cache_policy();
-    let (_, telemetry) = telemetry_handle_for_tests();
     let outcome = taikai::validate_taikai_ssm(
         &ssm_bytes,
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &alias_policy,
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect("ssm valid");
-    assert_eq!(outcome.alias_label, "sora/docs");
+    let stream = iroha_data_model::taikai::TaikaiStreamBindingV1::new(
+        iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
+    );
+    assert_eq!(outcome.alias_binding, stream.alias_binding());
 }
 
 #[test]
@@ -194,19 +174,14 @@ fn validate_taikai_publisher_owner_binds_outer_principal() {
         BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
         taikai.telemetry.segment_sequence,
         now_secs,
-        now_secs + 600,
     );
     let signing_manifest: TaikaiSegmentSigningManifestV1 =
         norito::decode_from_bytes(&ssm_bytes).expect("decode signing manifest");
-    let telemetry = crate::routing::MaybeTelemetry::disabled();
     let outcome = taikai::validate_taikai_ssm(
         &ssm_bytes,
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &taikai_alias_cache_policy(),
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect("ssm valid");
     assert_eq!(
@@ -230,27 +205,20 @@ fn validate_taikai_publisher_owner_binds_outer_principal() {
 fn validate_taikai_ssm_rejects_unsupported_body_version() {
     let (manifest, taikai) = taikai_ssm_validation_fixture();
     let now_secs = crate::sorafs::unix_now_secs();
-    let ssm_bytes = build_ssm_bytes_with_alias_council_and_body_mutation(
-        manifest.manifest_hash,
+    let ssm_bytes = build_ssm_with_mutation(
         manifest.manifest_hash,
         taikai.car_digest,
         BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
         taikai.telemetry.segment_sequence,
         now_secs,
-        now_secs + 600,
         Algorithm::Ed25519,
-        &[[0x33; 32]],
         |body| body.version = TaikaiSegmentSigningBodyV1::VERSION + 1,
     );
-    let (_, telemetry) = telemetry_handle_for_tests();
     let err = taikai::validate_taikai_ssm(
         &ssm_bytes,
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &taikai_alias_cache_policy(),
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect_err("unknown SSM body version must fail admission");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -261,27 +229,20 @@ fn validate_taikai_ssm_rejects_unsupported_body_version() {
 fn validate_taikai_ssm_rejects_zero_signed_timestamp() {
     let (manifest, taikai) = taikai_ssm_validation_fixture();
     let now_secs = crate::sorafs::unix_now_secs();
-    let ssm_bytes = build_ssm_bytes_with_alias_council_and_body_mutation(
-        manifest.manifest_hash,
+    let ssm_bytes = build_ssm_with_mutation(
         manifest.manifest_hash,
         taikai.car_digest,
         BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
         taikai.telemetry.segment_sequence,
         now_secs,
-        now_secs + 600,
         Algorithm::Ed25519,
-        &[[0x33; 32]],
         |body| body.signed_unix_ms = 0,
     );
-    let (_, telemetry) = telemetry_handle_for_tests();
     let err = taikai::validate_taikai_ssm(
         &ssm_bytes,
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &taikai_alias_cache_policy(),
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect_err("zero SSM production timestamp must fail admission");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -297,16 +258,13 @@ fn validate_taikai_ssm_rejects_zero_signed_timestamp() {
 fn validate_taikai_ssm_rejects_publisher_account_key_mismatch() {
     let (manifest, taikai) = taikai_ssm_validation_fixture();
     let now_secs = crate::sorafs::unix_now_secs();
-    let ssm_bytes = build_ssm_bytes_with_alias_council_and_body_mutation(
-        manifest.manifest_hash,
+    let ssm_bytes = build_ssm_with_mutation(
         manifest.manifest_hash,
         taikai.car_digest,
         BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
         taikai.telemetry.segment_sequence,
         now_secs,
-        now_secs + 600,
         Algorithm::Ed25519,
-        &[[0x33; 32]],
         |body| {
             body.publisher_account = if AccountId::new(body.publisher_key.clone()) == *ALICE_ID {
                 BOB_ID.clone()
@@ -315,143 +273,15 @@ fn validate_taikai_ssm_rejects_publisher_account_key_mismatch() {
             };
         },
     );
-    let (_, telemetry) = telemetry_handle_for_tests();
     let err = taikai::validate_taikai_ssm(
         &ssm_bytes,
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &taikai_alias_cache_policy(),
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect_err("a valid signature must not authenticate another publisher account");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
     assert!(err.1.contains("publisher account does not match"));
-}
-#[test]
-fn validate_taikai_ssm_rejects_self_asserted_alias_council() {
-    let (manifest, taikai) = taikai_ssm_validation_fixture();
-    let now_secs = crate::sorafs::unix_now_secs();
-    let attacker_ssm = build_ssm_bytes(
-        manifest.manifest_hash,
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-    );
-    let trusted_policy = alias_council_policy(&[[0x44; 32]], 1);
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let err = taikai::validate_taikai_ssm(
-        &attacker_ssm,
-        (&manifest.manifest_hash, &taikai.car_digest),
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &taikai_alias_cache_policy(),
-        Some(&trusted_policy),
-        &telemetry,
-    )
-    .expect_err("self-asserted alias council must fail Taikai admission");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(err.1.contains("not trusted"), "unexpected error: {}", err.1);
-}
-#[test]
-fn validate_taikai_ssm_accepts_trusted_alias_council_threshold() {
-    let (manifest, taikai) = taikai_ssm_validation_fixture();
-    let now_secs = crate::sorafs::unix_now_secs();
-    let council_seeds = [[0x33; 32], [0x44; 32], [0x55; 32]];
-    let ssm = build_ssm_bytes_with_alias_council(
-        manifest.manifest_hash,
-        manifest.manifest_hash,
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-        Algorithm::Ed25519,
-        &council_seeds[..2],
-    );
-    let trusted_policy = alias_council_policy(&council_seeds, 2);
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let outcome = taikai::validate_taikai_ssm(
-        &ssm,
-        (&manifest.manifest_hash, &taikai.car_digest),
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &taikai_alias_cache_policy(),
-        Some(&trusted_policy),
-        &telemetry,
-    )
-    .expect("trusted 2-of-3 alias council must authorize Taikai admission");
-    assert_eq!(outcome.alias_label, "sora/docs");
-}
-#[test]
-fn validate_taikai_ssm_rejects_alias_manifest_binding_mismatch() {
-    let (manifest, taikai) = taikai_ssm_validation_fixture();
-    let now_secs = crate::sorafs::unix_now_secs();
-    let council_seeds = [[0x33; 32]];
-    let ssm = build_ssm_bytes_with_alias_council(
-        manifest.manifest_hash,
-        BlobDigest::from_hash(blake3_hash(b"different DA manifest")),
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-        Algorithm::Ed25519,
-        &council_seeds,
-    );
-    let trusted_policy = alias_council_policy(&council_seeds, 1);
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let err = taikai::validate_taikai_ssm(
-        &ssm,
-        (&manifest.manifest_hash, &taikai.car_digest),
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &taikai_alias_cache_policy(),
-        Some(&trusted_policy),
-        &telemetry,
-    )
-    .expect_err("alias proof for another manifest must fail Taikai admission");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1
-            .contains("does not commit to the canonical DA manifest"),
-        "unexpected error: {}",
-        err.1
-    );
-}
-#[test]
-fn validate_taikai_ssm_fails_closed_without_alias_council_policy() {
-    let (manifest, taikai) = taikai_ssm_validation_fixture();
-    let now_secs = crate::sorafs::unix_now_secs();
-    let ssm = build_ssm_bytes(
-        manifest.manifest_hash,
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-    );
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let err = taikai::validate_taikai_ssm(
-        &ssm,
-        (&manifest.manifest_hash, &taikai.car_digest),
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &taikai_alias_cache_policy(),
-        None,
-        &telemetry,
-    )
-    .expect_err("Taikai admission without a trust policy must fail closed");
-    assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        err.1
-            .contains("requires a configured SoraFS council trust policy"),
-        "unexpected error: {}",
-        err.1
-    );
 }
 #[test]
 fn validate_taikai_ssm_rejects_manifest_mismatch() {
@@ -463,18 +293,12 @@ fn validate_taikai_ssm_rejects_manifest_mismatch() {
         BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
         taikai.telemetry.segment_sequence,
         now_secs,
-        now_secs + 600,
     );
-    let alias_policy = taikai_alias_cache_policy();
-    let (_, telemetry) = telemetry_handle_for_tests();
     let err = taikai::validate_taikai_ssm(
         &bad_ssm,
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &alias_policy,
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect_err("manifest mismatch must fail");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -489,22 +313,16 @@ fn validate_taikai_ssm_rejects_tampered_signature() {
         BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
         taikai.telemetry.segment_sequence,
         now_secs,
-        now_secs + 600,
     );
     // Flip a byte in the signature payload to break verification.
     if let Some(last) = ssm_bytes.last_mut() {
         *last ^= 0xFF;
     }
-    let alias_policy = taikai_alias_cache_policy();
-    let (_, telemetry) = telemetry_handle_for_tests();
     let err = taikai::validate_taikai_ssm(
         &ssm_bytes,
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &alias_policy,
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect_err("tampered signature must fail");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -524,20 +342,14 @@ fn validate_taikai_ssm_rejects_malformed_ed25519_signature_r() {
         BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
         taikai.telemetry.segment_sequence,
         now_secs,
-        now_secs + 600,
     );
     let signing_manifest: TaikaiSegmentSigningManifestV1 =
         norito::decode_from_bytes(&ssm_bytes).expect("decode signing manifest");
-    let alias_policy = taikai_alias_cache_policy();
-    let (_, telemetry) = telemetry_handle_for_tests();
     taikai::validate_taikai_ssm(
         &ssm_bytes,
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &alias_policy,
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect("valid SSM should verify before mutation");
     let mut small_order_r = [0_u8; 32];
@@ -557,9 +369,6 @@ fn validate_taikai_ssm_rejects_malformed_ed25519_signature_r() {
             (&manifest.manifest_hash, &taikai.car_digest),
             &taikai.envelope_bytes,
             taikai.telemetry.segment_sequence,
-            &alias_policy,
-            Some(&alias_council_policy(&[[0x33; 32]], 1)),
-            &telemetry,
         )
         .expect_err("malformed Taikai SSM signature R must fail");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -580,21 +389,15 @@ fn validate_taikai_ssm_rejects_malformed_mldsa_signature_lengths() {
         BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
         taikai.telemetry.segment_sequence,
         now_secs,
-        now_secs + 600,
         Algorithm::MlDsa,
     );
     let signing_manifest: TaikaiSegmentSigningManifestV1 =
         norito::decode_from_bytes(&ssm_bytes).expect("decode ML-DSA signing manifest");
-    let alias_policy = taikai_alias_cache_policy();
-    let (_, telemetry) = telemetry_handle_for_tests();
     taikai::validate_taikai_ssm(
         &ssm_bytes,
         (&manifest.manifest_hash, &taikai.car_digest),
         &taikai.envelope_bytes,
         taikai.telemetry.segment_sequence,
-        &alias_policy,
-        Some(&alias_council_policy(&[[0x33; 32]], 1)),
-        &telemetry,
     )
     .expect("valid ML-DSA SSM should verify before mutation");
     let mut extended = signing_manifest.signature.payload().to_vec();
@@ -616,9 +419,6 @@ fn validate_taikai_ssm_rejects_malformed_mldsa_signature_lengths() {
             (&manifest.manifest_hash, &taikai.car_digest),
             &taikai.envelope_bytes,
             taikai.telemetry.segment_sequence,
-            &alias_policy,
-            Some(&alias_council_policy(&[[0x33; 32]], 1)),
-            &telemetry,
         )
         .expect_err("malformed Taikai SSM ML-DSA signature length must fail");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -629,6 +429,17 @@ fn validate_taikai_ssm_rejects_malformed_mldsa_signature_lengths() {
         );
     }
 }
+#[test]
+fn validate_taikai_trm_rejects_a_future_head() {
+    let envelope = taikai_envelope_fixture();
+    let mut trm = sample_trm_manifest_for_envelope(&envelope);
+    trm.segment_window.end_sequence = 64;
+    trm.renditions[0].ssm_range.end_sequence = 64;
+    let err = taikai::validate_taikai_trm(&to_bytes(&trm).unwrap(), &envelope, &trm.alias_binding)
+        .unwrap_err();
+    assert!(err.1.contains("final sequence"));
+}
+
 #[test]
 fn validate_taikai_trm_accepts_matching_manifest() {
     let (_, taikai) = taikai_ssm_validation_fixture();
@@ -728,7 +539,7 @@ fn validate_taikai_trm_rejects_oversized_window_before_lineage_mutation() {
 fn validate_taikai_trm_rejects_rendition_window_that_misses_segment() {
     let taikai = taikai_envelope_fixture();
     let mut trm = sample_trm_manifest_for_envelope(&taikai);
-    trm.renditions[0].ssm_range = TaikaiSegmentWindow::new(50, 64);
+    trm.renditions[0].ssm_range = TaikaiSegmentWindow::new(40, 41);
     let trm_bytes = to_bytes(&trm).expect("encode trm");
     let err = taikai::validate_taikai_trm(&trm_bytes, &taikai, &trm.alias_binding)
         .expect_err("rendition signing window must cover the admitted segment");
@@ -972,12 +783,9 @@ fn build_receipt_prefers_chunk_root_from_manifest() {
         manifest_stripe_layout_fields(chunk_store.chunks().len(), &request.erasure_profile)
             .expect("manifest stripe layout");
     let rent_policy = DaRentPolicyV1::default();
-    let (rent_gib, rent_months) =
-        rent_usage_from_request(request.total_size, &request.retention_policy)
-            .expect("rent usage should fit test inputs");
-    let rent_quote = rent_policy
-        .quote(rent_gib, rent_months)
-        .expect("compute rent quote for manifest");
+    let rent_quote =
+        taikai::media_rent(&rent_policy, request.total_size, &request.retention_policy)
+            .expect("compute rent quote for manifest");
     let manifest = DaManifestV1 {
         version: DaManifestV1::VERSION,
         client_blob_id: request.client_blob_id,

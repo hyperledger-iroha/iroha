@@ -526,6 +526,7 @@ named_route_policy_test!(
                 application_api::SPACE_DIRECTORY_MANIFESTS_REVOKE_POST,
                 application_api::RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST,
                 application_api::RAM_LFE_RECEIPTS_VERIFY_POST,
+                application_api::RAM_LFE_TAIRA_AFFINE_POST,
                 application_api::ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST,
                 application_api::IDENTIFIERS_RESOLVE_POST,
             ],

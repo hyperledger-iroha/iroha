@@ -2,6 +2,7 @@
 
 use super::*;
 use iroha_core::kura::{BlockIndex, BlockStore, Kura};
+use iroha_data_model::block::BlockHeader;
 use iroha_test_network::NetworkPeer;
 use std::{fs, fs::File, io::Read, os::unix::fs::MetadataExt as _, path::Path};
 
@@ -55,6 +56,7 @@ pub(super) fn verify_rows(
     peer: &NetworkPeer,
     pid: u32,
     verified: &VerifiedSumeragiBlock,
+    payload_len: usize,
     deadline: Instant,
 ) -> Result<()> {
     ensure!(Instant::now() < deadline);
@@ -67,7 +69,7 @@ pub(super) fn verify_rows(
         norito::decode_canonical(certificate.consensus_header())?;
     let layout = verified.commitment().schedule.current.da_layout;
     ensure!(layout == iroha_sumeragi::availability::recommended_data_availability_layout());
-    ensure!(header.payload_len as usize == verified.block().resultless_proposal_wire_len()?);
+    ensure!(header.payload_len as usize == payload_len);
     ensure!(header.payload_len as usize <= BLOCK_PAYLOAD_CAP);
     let shape = layout.shape(u64::from(header.payload_len))?;
     let key = |id: &iroha_model_base::peer::PeerId| -> Result<String> {
@@ -141,7 +143,7 @@ pub(super) fn verify_cold_stores(
     genesis: &[u8],
     pins: &SignedGenesisPinsV1,
     expected: [HashOf<SignedTransaction>; 2],
-    contexts: [iroha_crypto::Hash; 2],
+    decisions: [(iroha_crypto::Hash, BlockHeader); 2],
     deadline: Instant,
 ) -> Result<()> {
     let authenticated = authenticate_signed_genesis_v1(genesis, pins)?;
@@ -154,34 +156,37 @@ pub(super) fn verify_cold_stores(
             "maximum carrier recovery must preserve the final tip"
         );
         let mut trusted = verifier(genesis, pins)?;
-        let mut stored_proof = |height: u64| -> Result<SumeragiFinalityProof> {
-            ensure!(Instant::now() < deadline);
-            let mut indices = [BlockIndex::default()];
-            store.read_block_indices(height - 1, &mut indices)?;
-            let index = indices[0];
-            ensure!(
-                index.length > 0
-                    && index.length
-                        <= iroha_data_model::sumeragi_finality::MAX_FINALITY_BLOCK_BYTES as u64
-            );
-            let wire = store.block_bytes(index.start, index.length)?.to_vec();
-            let block = iroha_data_model::block::decode_framed_signed_block(&wire)?;
-            ensure!(block.header().height().get() == height);
-            Ok(SumeragiFinalityProof {
-                block_header: block.header(),
-                block_wire: wire,
-                committee: authenticated.validators().to_vec(),
-            })
-        };
+        let mut stored_proof =
+            |height: u64, block_header: BlockHeader| -> Result<SumeragiFinalityProof> {
+                ensure!(Instant::now() < deadline);
+                ensure!(block_header.height().get() == height);
+                let mut indices = [BlockIndex::default()];
+                store.read_block_indices(height - 1, &mut indices)?;
+                let index = indices[0];
+                ensure!(
+                    index.length > 0
+                        && index.length
+                            <= iroha_data_model::sumeragi_finality::MAX_FINALITY_BLOCK_BYTES as u64
+                );
+                // The verifier decodes the complete stored wire and compares its
+                // header with the one authenticated on the live network. Do not
+                // decode a second 10 MiB block to obtain its own expected header.
+                Ok(SumeragiFinalityProof {
+                    block_header,
+                    block_wire: store.block_bytes(index.start, index.length)?.to_vec(),
+                    committee: authenticated.validators().to_vec(),
+                })
+            };
         // A fresh verifier admits only the height after its prefix: the stored genesis
         // decision is authenticated before either payment frame.
-        trusted.verify(&stored_proof(1)?)?;
+        trusted.verify(&stored_proof(1, authenticated.block().header())?)?;
         for (offset, transaction_hash) in expected.iter().enumerate() {
             let height = offset as u64 + 2;
-            let verified = trusted.verify(&stored_proof(height)?)?;
+            let (context, header) = decisions[offset];
+            let verified = trusted.verify(&stored_proof(height, header)?)?;
             exact_payment(&verified, *transaction_hash)?;
             ensure!(
-                verified.context_id() == contexts[offset],
+                verified.context_id() == context,
                 "stored certificate differs from the original verified decision"
             );
             let (_, result) = verified
@@ -196,4 +201,85 @@ pub(super) fn verify_cold_stores(
     }
     ensure!(Instant::now() < deadline);
     Ok(())
+}
+
+/// The ordinary signed World route admits at most one eighth of a 48,000,000-byte
+/// working set per source block. Use the four peers' already authenticated common
+/// decision and re-execute one exact cold copy instead of raising that bound.
+/// The same context and receipt must also be freshly verified on every restart.
+#[inline(never)]
+pub(super) fn verify_replayed_world(
+    state: &iroha_core::state::State,
+    request: &SettleAtomic,
+    transaction: HashOf<SignedTransaction>,
+    context: iroha_crypto::Hash,
+    receipt_hash: HashOf<iroha_data_model::isi::SettlementReceipt>,
+    deadline: Instant,
+) -> Result<allowance::CheckedCut> {
+    use iroha_core::{
+        state::{StorageReadOnly as _, WorldReadOnly as _},
+        sumeragi::certified_chain::CertifiedChain,
+    };
+    use iroha_data_model::isi::NativePaymentReturnLink;
+
+    ensure!(Instant::now() < deadline);
+    let view = state.try_view_once()?;
+    let tip = CertifiedChain::new(&view)?.certified(3)?.into_committed();
+    ensure!(tip.id().0.as_ref() == context.as_ref());
+    let world = view.world();
+    let receipts = world.settlement_receipts();
+    ensure!(receipts.iter().count() == 1);
+    let receipt = receipts
+        .get(&request.settlement_id)
+        .ok_or_else(|| eyre!("missing original maximum receipt"))?;
+    ensure!(HashOf::try_new(receipt)? == receipt_hash);
+    let path = NativePaymentReturnLink::allowance_path(request.intent_hash()?);
+    let mut allowances = world.smart_contract_state().iter().filter(|(key, _)| {
+        key.as_ref()
+            .starts_with(NativePaymentReturnLink::STATE_ROOT)
+    });
+    let (key, bytes) = allowances
+        .next()
+        .ok_or_else(|| eyre!("missing maximum allowance"))?;
+    ensure!(key == &path && allowances.next().is_none());
+    let remaining = 250_000_u32;
+    ensure!(bytes == &norito::encode_canonical(&(transaction, Quantity::from(remaining)))?);
+    let [payment] = request.movements.as_slice() else {
+        return Err(eyre!("expected one maximum payment movement"));
+    };
+    let payer = request.settlement_id.owner();
+    let receiver = &payment.recipient;
+    for (asset, units) in [
+        (
+            AssetId::of(principal(), payer.clone()),
+            1_000_000 - remaining,
+        ),
+        (AssetId::of(principal(), receiver.clone()), remaining),
+        (AssetId::of(fee_asset(), payer.clone()), 98),
+        (AssetId::of(fee_asset(), ALICE_ID.clone()), 100),
+    ] {
+        ensure!(world.asset(&asset)?.value().as_ref() == &Quantity::from(units));
+    }
+    ensure!(
+        world
+            .assets()
+            .get(&AssetId::of(fee_asset(), receiver.clone()))
+            .is_none()
+    );
+    ensure!(world.asset_total_amount(&principal())? == Quantity::from(1_000_000_u32));
+    ensure!(world.asset_total_amount(&fee_asset())? == Quantity::from(198_u32));
+    ensure!(Instant::now() < deadline);
+    Ok(allowance::CheckedCut {
+        case: allowance::Case::Maximum,
+        height: 3,
+        context,
+        payer_fees: 98,
+        receiver_fees: 0,
+        original: Some(allowance::ReceiptIdentity {
+            transaction,
+            receipt: receipt_hash,
+        }),
+        reverse: None,
+        remaining,
+    })
 }

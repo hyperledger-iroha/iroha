@@ -1,35 +1,49 @@
 //! Real four-validator final Kaigi authorization/usage lifecycle and persisted replay rejection.
 //!
 //! Genesis installs the governed keys: post-genesis signers cannot register verifying keys under
-//! the default executor. Every proof binds the actual network identity and the latest identical
-//! call record fetched from all peers.
-//! The standard revision-4 RS16 path, exact four/three equal-vote committee and production proof budgets
+//! the default executor. Two participants prove independently from the same snapshot
+//! and submit through different peers after a host grants one-use invitations.
+//! Host operations still bind the complete roster read from all peers.
+//! The standard RS16 path, exact four/three equal-vote committee and production proof budgets
 //! remain enabled. The only resource override is one GiB of ordinary local storage per validator.
 //! TODO: Run against the exact retained release daemon before claiming deployment evidence.
 
+#[path = "kaigi_privacy_network/clock.rs"]
+mod clock;
+#[path = "kaigi_privacy_network/expiry.rs"]
+mod expiry;
+#[path = "kaigi_privacy_network/relay.rs"]
+mod relay;
+
 use super::privacy_exact12_network_support::{run_network_case, wait_for_transaction_on_peers};
+use clock::LedgerClock;
 use eyre::{Result, WrapErr as _, ensure, eyre};
 use integration_tests::sandbox;
 use iroha::{
     blocking::Client,
     client::{AccountTransactionDraft, FeeQuoteRequest, TransactionFinalityFailure},
+    kaigi::{
+        KaigiMediaError, KaigiMediaOffer, KaigiMediaRoster, KaigiMediaSession,
+        group::{KaigiGroupPublisher, KaigiGroupReceiver},
+    },
 };
 use iroha_core::privacy_release_evidence::kaigi::{
     KaigiAuthorizationActionV1, build_kaigi_release_authorization_v1, build_kaigi_release_usage_v1,
     kaigi_release_verifier_references_v1, kaigi_release_verifier_registrations_v1,
 };
-use iroha_crypto::HashOf;
+use iroha_crypto::{HashOf, KeyPair};
 use iroha_data_model::{
     Level, NetworkId, ValidationFail,
-    account::Account,
+    account::{Account, AccountId},
     domain::Domain,
     isi::{
         Grant, InstructionBox, Log, Register, Transfer,
         error::{InstructionExecutionError, InvalidParameterError},
+        kaigi::{JoinKaigi, LeaveKaigi},
     },
     kaigi::{
-        KAIGI_STALE_ROSTER_ROOT_ERROR_V1, KaigiId, KaigiPrivacyMode, KaigiRecord, KaigiStatus,
-        NewKaigi, kaigi_metadata_key,
+        KAIGI_STALE_ROSTER_ROOT_ERROR_V1, KAIGI_STALE_USAGE_CONTEXT_ERROR_V1, KaigiId,
+        KaigiPrivacyMode, KaigiRecord, KaigiRoomPolicy, KaigiStatus, NewKaigi, kaigi_metadata_key,
     },
     prelude::{AssetId, FindDomainById, HasMetadata},
     transaction::{FeePaymentIntent, SignedTransaction, error::TransactionRejectionReason},
@@ -42,7 +56,7 @@ use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use iroha_primitives::json::Json;
 use iroha_test_network::{NetworkBuilder, init_instruction_registry, read_on_dedicated_thread};
-use iroha_test_samples::{ALICE_ID, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -137,15 +151,24 @@ async fn applied(
     instructions: Vec<InstructionBox>,
 ) -> Result<SignedTransaction> {
     let transaction = prepare(signer, label, instructions).await?;
-    let hash = submit_exact(signer, &transaction)
+    submit_applied(clients, signer, label, &transaction).await?;
+    Ok(transaction)
+}
+
+async fn submit_applied(
+    clients: &[Client],
+    signer: &Client,
+    label: &str,
+    transaction: &SignedTransaction,
+) -> Result<()> {
+    let hash = submit_exact(signer, transaction)
         .await
         .wrap_err_with(|| format!("{label}: signed instruction must be Applied"))?;
     ensure!(
         hash == transaction.hash(),
         "Applied response substituted the transaction hash"
     );
-    wait_for_transaction_on_peers(clients, &transaction, label, CONVERGENCE_TIMEOUT).await?;
-    Ok(transaction)
+    wait_for_transaction_on_peers(clients, transaction, label, CONVERGENCE_TIMEOUT).await
 }
 
 async fn read_record(client: &Client, call: &KaigiId) -> Result<Option<KaigiRecord>> {
@@ -208,13 +231,28 @@ async fn standing(client: &Client, call: &KaigiId) -> Result<norito::json::Value
 fn ensure_standing(
     observed: &norito::json::Value,
     active: bool,
+    admission_granted: bool,
     sequence: u64,
     commitment: Option<&iroha_data_model::kaigi::KaigiParticipantCommitment>,
     record: &KaigiRecord,
 ) -> Result<()> {
     use norito::json::Value;
+    let status = match record.status {
+        KaigiStatus::Active => "active",
+        KaigiStatus::Ended => "ended",
+    };
     ensure!(
-        observed.get("active").and_then(Value::as_bool) == Some(active)
+        observed.get("call_id").and_then(Value::as_str) == Some(record.id.to_string().as_str())
+            && observed.get("privacy_mode").and_then(Value::as_str) == Some("private")
+            && observed.get("is_host").and_then(Value::as_bool) == Some(sequence == 0)
+            && observed.get("status").and_then(Value::as_str) == Some(status)
+            && observed.get("expires_at_ms").and_then(Value::as_u64)
+                == Some(record.expires_at_ms())
+            && observed.get("active").and_then(Value::as_bool) == Some(active)
+            && observed.get("admission_granted").and_then(Value::as_bool)
+                == Some(admission_granted)
+            && observed.get("segments_recorded").and_then(Value::as_u64)
+                == Some(u64::from(record.segments_recorded))
             && observed.get("sequence").and_then(Value::as_u64) == Some(sequence)
             && observed
                 .get("active_commitment_hex")
@@ -246,9 +284,15 @@ fn corrupt_native_proof(proof: &[u8]) -> Result<Vec<u8>> {
     Ok(norito::encode_canonical(&envelope)?)
 }
 
+fn smart_contract_error(message: &str) -> InstructionExecutionError {
+    InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
+        message.into(),
+    ))
+}
+
 fn require_native_rejection(
     result: Result<HashOf<SignedTransaction>>,
-    expected: &str,
+    expected: InstructionExecutionError,
 ) -> Result<()> {
     let error = result
         .err()
@@ -260,16 +304,9 @@ fn require_native_rejection(
             "transport, timeout, fee or unrelated rejection cannot establish Kaigi proof rejection: {error:?}"
         ));
     };
-    let message: &str = match reason {
-        InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-            message,
-        )) => message,
-        InstructionExecutionError::InvariantViolation(message) => message,
-        _ => return Err(eyre!("wrong native Kaigi rejection category: {reason:?}")),
-    };
     ensure!(
-        message == expected,
-        "expected exact native {expected:?}, got {message:?}"
+        reason == &expected,
+        "expected exact native {expected:?}, got {reason:?}"
     );
     Ok(())
 }
@@ -281,7 +318,7 @@ async fn rejected_unchanged(
     call: &KaigiId,
     label: &str,
     instruction: InstructionBox,
-    expected_error: &str,
+    expected_error: InstructionExecutionError,
     expected: Option<&KaigiRecord>,
 ) -> Result<()> {
     let transaction = prepare(signer, label, vec![instruction]).await?;
@@ -304,7 +341,7 @@ async fn rejected_unchanged(
     Ok(())
 }
 
-async fn common_commit(clients: &[Client]) -> Result<()> {
+async fn common_commit(clients: &[Client]) -> Result<u64> {
     let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
     loop {
         let mut subjects = Vec::new();
@@ -317,7 +354,7 @@ async fn common_commit(clients: &[Client]) -> Result<()> {
         }
         if subjects.len() == clients.len() && subjects.iter().all(|subject| *subject == subjects[0])
         {
-            return Ok(());
+            return Ok(subjects[0]);
         }
         ensure!(
             Instant::now() < deadline,
@@ -364,7 +401,430 @@ async fn restart_persisted(
     ensure!(old_pid != new_pid, "restart reused the original process");
     wait_for_transaction_on_peers(clients, &barrier, label, CONVERGENCE_TIMEOUT).await?;
     identical_records(clients, call, Some(expected)).await?;
-    common_commit(clients).await
+    common_commit(clients).await?;
+    Ok(())
+}
+
+fn invitation(call: &KaigiId, participant: &AccountId) -> InstructionBox {
+    JoinKaigi {
+        call_id: call.clone(),
+        participant: participant.clone(),
+        commitment: None,
+        nullifier: None,
+        roster_root: None,
+        proof: None,
+    }
+    .into()
+}
+
+/// This fixture has no account rekeys. Check the actual three-party encrypted
+/// stream using the full record all four validators agreed upon.
+fn open_group(
+    network: NetworkId,
+    record: &KaigiRecord,
+    ledger_ms: u64,
+    listeners: [&KeyPair; 2],
+) -> Result<(KaigiGroupPublisher, Vec<KaigiGroupReceiver>)> {
+    let roster = KaigiMediaRoster::from_private_record(network, record, |id| Some(id.clone()))?;
+    let view = roster.at(ledger_ms);
+    let mut senders = Vec::new();
+    let mut viewers = Vec::new();
+    for listener in listeners {
+        let (pending, offer) = KaigiMediaOffer::start(view, &ALICE_KEYPAIR, listener.public_key())?;
+        let (viewer, answer) =
+            KaigiMediaSession::accept(view, listener, ALICE_KEYPAIR.public_key(), &offer)?;
+        senders.push((
+            listener.public_key().clone(),
+            pending.finish(view, &answer)?,
+        ));
+        viewers.push(viewer);
+    }
+    let (mut sender, deliveries) = KaigiGroupPublisher::start(view, &ALICE_KEYPAIR, senders)?;
+    ensure!(
+        deliveries.len() == listeners.len(),
+        "incomplete group distribution"
+    );
+    let frame = sender.seal(view, b"before eviction")?;
+    let mut receivers = Vec::new();
+    for ((listener, mut channel), delivery) in listeners.into_iter().zip(viewers).zip(deliveries) {
+        ensure!(
+            &delivery.recipient == listener.public_key(),
+            "swapped delivery"
+        );
+        let mut receiver = KaigiGroupReceiver::accept(
+            view,
+            ALICE_KEYPAIR.public_key(),
+            listener.public_key(),
+            &mut channel,
+            &delivery.wire,
+        )?;
+        ensure!(
+            receiver.open(view, &frame)? == b"before eviction",
+            "wrong group payload"
+        );
+        ensure!(
+            receiver.open(view, &frame) == Err(KaigiMediaError::Replay),
+            "group replay accepted"
+        );
+        receivers.push(receiver);
+    }
+    Ok((sender, receivers))
+}
+
+/// Keep a second call live across the same restart that tests voluntary departure.
+/// One peer will have a live commitment, the other a host-revoked sequence.
+async fn authenticated_admission(
+    clients: &[Client],
+    member: &Client,
+    other_member: &Client,
+    domain: &DomainId,
+    clock: &LedgerClock,
+    listeners: [&KeyPair; 2],
+) -> Result<(KaigiRecord, JoinKaigi)> {
+    let host = &clients[0];
+    let network_id = *host.client().network_id();
+    let participant = member.client().account();
+    let other = other_member.client().account();
+    let call = KaigiId::new(domain.clone(), "authenticated_lifecycle".parse()?);
+    let mut template = NewKaigi::with_defaults(call.clone(), ALICE_ID.clone());
+    template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
+    template.room_policy = KaigiRoomPolicy::Authenticated;
+    template.max_participants = Some(2);
+    let created = build_kaigi_release_authorization_v1(
+        network_id,
+        &KaigiRecord::from_new(&template, 0),
+        &ALICE_ID,
+        0,
+        KaigiAuthorizationActionV1::HostCreate,
+    );
+    applied(
+        clients,
+        host,
+        "authenticated-create",
+        vec![created.create(template).into()],
+    )
+    .await?;
+    let initial = identical_records(clients, &call, None)
+        .await?
+        .ok_or_else(|| eyre!("authenticated Create omitted record"))?;
+    ensure!(
+        initial.room_policy == KaigiRoomPolicy::Authenticated
+            && initial.host_commitment == Some(created.commitment)
+            && initial.nullifier_log == [created.nullifier]
+            && initial.roster_commitments.is_empty()
+            && initial.private_participation.entries().is_empty()
+            && initial.participant_metadata.is_empty(),
+        "authenticated Create must not grant membership"
+    );
+    for signer in [member, other_member] {
+        ensure_standing(
+            &standing(signer, &call).await?,
+            false,
+            false,
+            1,
+            None,
+            &initial,
+        )?;
+    }
+    rejected_unchanged(
+        clients,
+        host,
+        member,
+        &call,
+        "non-host-invitation",
+        invitation(&call, other),
+        smart_contract_error("only the host may invite other accounts"),
+        Some(&initial),
+    )
+    .await?;
+    applied(
+        clients,
+        host,
+        "authenticated-invitations",
+        vec![invitation(&call, participant), invitation(&call, other)],
+    )
+    .await?;
+    let invited = identical_records(clients, &call, None)
+        .await?
+        .ok_or_else(|| eyre!("invitations removed call"))?;
+    let mut without_grants = invited.clone();
+    without_grants.participant_metadata.clear();
+    ensure!(
+        without_grants == initial,
+        "a grant changed the roster before consent"
+    );
+    for signer in [member, other_member] {
+        let pending = standing(signer, &call).await?;
+        ensure_standing(&pending, false, true, 1, None, &invited)?;
+        ensure!(
+            pending.get("host_account_id").is_none(),
+            "invitation disclosed the private host"
+        );
+    }
+
+    // The participants share this one committed snapshot. A rejected proof
+    // must leave both grants intact for the real, independently signed joins.
+    let first = build_kaigi_release_authorization_v1(
+        network_id,
+        &invited,
+        participant,
+        1,
+        KaigiAuthorizationActionV1::Join,
+    );
+    let second = build_kaigi_release_authorization_v1(
+        network_id,
+        &invited,
+        other,
+        1,
+        KaigiAuthorizationActionV1::Join,
+    );
+    ensure!(
+        first.root != second.root,
+        "different subjects shared a pre-state digest"
+    );
+    let prior_join = first.join(&call, participant);
+    let mut wrong_context = prior_join.clone();
+    wrong_context.roster_root = Some(invited.roster_root());
+    rejected_unchanged(
+        clients,
+        host,
+        member,
+        &call,
+        "whole-roster-instead-of-subject",
+        wrong_context.into(),
+        smart_contract_error(
+            "Kaigi authorization digest differs from authenticated participant standing",
+        ),
+        Some(&invited),
+    )
+    .await?;
+    let first_tx = prepare(member, "concurrent-join-a", vec![prior_join.clone().into()]).await?;
+    let second_tx = prepare(
+        other_member,
+        "concurrent-join-b",
+        vec![second.join(&call, other).into()],
+    )
+    .await?;
+    // Both fee quotes and signatures exist before either transaction is submitted.
+    // Never re-prove, re-sign or retry in the winning peer's order.
+    let (a, b) = tokio::join!(
+        submit_applied(clients, member, "concurrent-join-a", &first_tx),
+        submit_applied(clients, other_member, "concurrent-join-b", &second_tx),
+    );
+    a?;
+    b?;
+    let both = identical_records(clients, &call, None)
+        .await?
+        .ok_or_else(|| eyre!("concurrent joins removed call"))?;
+    // Only the two serial orders are legal. Commitments and nullifiers must
+    // have the same order, while ownership is always by original account.
+    let mut expected = initial;
+    let mut joins = [(participant, &first), (other, &second)];
+    if both.roster_commitments.first() == Some(&second.commitment) {
+        joins.reverse();
+    }
+    for (owner, proof) in joins {
+        expected
+            .private_participation
+            .commit_join(owner, 1, proof.commitment.commitment)?;
+        expected.push_commitment(proof.commitment);
+        expected.push_nullifier(proof.nullifier);
+    }
+    ensure!(
+        both == expected,
+        "concurrent joins did not consume exactly both grants"
+    );
+    for (signer, proof) in [(member, &first), (other_member, &second)] {
+        ensure_standing(
+            &standing(signer, &call).await?,
+            true,
+            false,
+            1,
+            Some(&proof.commitment),
+            &both,
+        )?;
+    }
+
+    let (mut sender, mut receivers) = open_group(network_id, &both, clock.now().await?, listeners)?;
+    let eviction = LeaveKaigi {
+        call_id: call.clone(),
+        participant: participant.clone(),
+        commitment: None,
+        nullifier: None,
+        roster_root: None,
+        proof: None,
+    };
+    applied(clients, host, "host-eviction", vec![eviction.into()]).await?;
+    expected
+        .private_participation
+        .commit_leave(participant, 1, first.commitment.commitment)?;
+    ensure!(
+        expected.remove_commitment(&first.commitment),
+        "missing evicted commitment"
+    );
+    // A host moderation action advances the sequence without a participant nullifier.
+    identical_records(clients, &call, Some(&expected)).await?;
+    let remaining =
+        KaigiMediaRoster::from_private_record(network_id, &expected, |id| Some(id.clone()))?;
+    let view = remaining.at(clock.now().await?);
+    ensure!(
+        sender.seal(view, b"after eviction") == Err(KaigiMediaError::Rekey),
+        "sender retained the old group key"
+    );
+    for receiver in &mut receivers {
+        ensure!(
+            receiver.open(view, &[]) == Err(KaigiMediaError::Rekey),
+            "listener retained the old group key"
+        );
+    }
+    ensure!(
+        matches!(
+            KaigiMediaOffer::start(view, &ALICE_KEYPAIR, listeners[0].public_key()),
+            Err(KaigiMediaError::Membership)
+        ),
+        "removed participant can negotiate a new channel"
+    );
+    ensure_standing(
+        &standing(member, &call).await?,
+        false,
+        false,
+        2,
+        None,
+        &expected,
+    )?;
+    ensure_standing(
+        &standing(other_member, &call).await?,
+        true,
+        false,
+        1,
+        Some(&second.commitment),
+        &expected,
+    )?;
+    Ok((expected, prior_join))
+}
+
+async fn authenticated_rejoin(
+    clients: &[Client],
+    member: &Client,
+    evicted: &KaigiRecord,
+    prior_join: JoinKaigi,
+) -> Result<KaigiRecord> {
+    let host = &clients[0];
+    let participant = member.client().account();
+    let network_id = *host.client().network_id();
+    let call = &evicted.id;
+    identical_records(clients, call, Some(evicted)).await?;
+    ensure_standing(
+        &standing(member, call).await?,
+        false,
+        false,
+        2,
+        None,
+        evicted,
+    )?;
+    let next = build_kaigi_release_authorization_v1(
+        network_id,
+        evicted,
+        participant,
+        2,
+        KaigiAuthorizationActionV1::Join,
+    );
+    rejected_unchanged(
+        clients,
+        host,
+        member,
+        call,
+        "evicted-without-fresh-invitation",
+        next.join(call, participant).into(),
+        smart_contract_error("Kaigi admission requires a fresh host invitation"),
+        Some(evicted),
+    )
+    .await?;
+    applied(
+        clients,
+        host,
+        "fresh-invitation",
+        vec![invitation(call, participant)],
+    )
+    .await?;
+    let invited = identical_records(clients, call, None)
+        .await?
+        .ok_or_else(|| eyre!("fresh invitation removed call"))?;
+    ensure_standing(
+        &standing(member, call).await?,
+        false,
+        true,
+        2,
+        None,
+        &invited,
+    )?;
+    // With a grant actually present, replay must fail on the old nullifier,
+    // not just the admission check. Failure must not consume the fresh grant.
+    rejected_unchanged(
+        clients,
+        host,
+        member,
+        call,
+        "evicted-old-proof-after-restart",
+        prior_join.into(),
+        smart_contract_error("nullifier already used"),
+        Some(&invited),
+    )
+    .await?;
+    applied(
+        clients,
+        member,
+        "authenticated-rejoin",
+        vec![next.join(call, participant).into()],
+    )
+    .await?;
+    let mut expected = evicted.clone();
+    expected
+        .private_participation
+        .commit_join(participant, 2, next.commitment.commitment)?;
+    expected.push_commitment(next.commitment);
+    expected.push_nullifier(next.nullifier);
+    identical_records(clients, call, Some(&expected)).await?;
+    ensure_standing(
+        &standing(member, call).await?,
+        true,
+        false,
+        2,
+        Some(&next.commitment),
+        &expected,
+    )?;
+    let end = build_kaigi_release_authorization_v1(
+        network_id,
+        &expected,
+        &ALICE_ID,
+        0,
+        KaigiAuthorizationActionV1::HostEnd,
+    );
+    applied(
+        clients,
+        host,
+        "authenticated-end",
+        vec![end.end(call).into()],
+    )
+    .await?;
+    let terminal = identical_records(clients, call, None)
+        .await?
+        .ok_or_else(|| eyre!("authenticated End removed call"))?;
+    expected.status = KaigiStatus::Ended;
+    let end_ms = terminal
+        .ended_at_ms
+        .ok_or_else(|| eyre!("missing end time"))?;
+    ensure!(
+        (expected.created_at_ms..expected.expires_at_ms()).contains(&end_ms),
+        "normal host End must precede the exclusive cutoff"
+    );
+    expected.ended_at_ms = Some(end_ms);
+    expected.push_nullifier(end.nullifier);
+    ensure!(
+        terminal == expected,
+        "authenticated End lost either participant history"
+    );
+    Ok(terminal)
 }
 
 #[test]
@@ -381,6 +841,7 @@ async fn lifecycle() -> Result<()> {
     init_instruction_registry();
     let domain = DomainId::try_new("kaigi", "universal")?;
     let (participant, participant_key) = gen_account_in("kaigi");
+    let (other, other_key) = gen_account_in("kaigi");
     let refs = kaigi_release_verifier_references_v1();
     let registrations = kaigi_release_verifier_registrations_v1();
     // The relation-selecting Kaigi verifying keys are committed chain policy: genesis
@@ -403,6 +864,7 @@ async fn lifecycle() -> Result<()> {
         ))
         .with_genesis_instruction(Register::domain(Domain::new(domain.clone())))
         .with_genesis_instruction(Register::account(Account::new(participant.clone())))
+        .with_genesis_instruction(Register::account(Account::new(other.clone())))
         .with_genesis_instruction(Grant::account_permission(
             CanModifyDomainMetadata {
                 domain: domain.clone(),
@@ -416,6 +878,8 @@ async fn lifecycle() -> Result<()> {
     for registration in registrations {
         builder = builder.with_genesis_instruction(registration);
     }
+    let (builder, historical) = expiry::provision(builder, &domain)?;
+    let (builder, operators) = relay::provision(builder, &domain)?;
     let builder = builder.with_config_layer(move |layer| {
         layer.write(
             ["nexus", "storage", "local_budget_bytes"],
@@ -439,37 +903,43 @@ async fn lifecycle() -> Result<()> {
         let member = bounded_client(
             network.peers()[0].client_for(&participant, participant_key.private_key().clone()),
         );
+        let other_member = bounded_client(
+            network.peers()[1].client_for(&other, other_key.private_key().clone()),
+        );
         let network_id: NetworkId = *host.client().network_id();
         ensure!(
             clients
                 .iter()
                 .all(|client| *client.client().network_id() == network_id)
-                && *member.client().network_id() == network_id,
+                && *member.client().network_id() == network_id
+                && *other_member.client().network_id() == network_id,
             "client network identities differ"
         );
-        // The generated participant is a real independent signer. Fund its ordinary
-        // fee asset through an Applied transfer, rather than bypassing fee admission.
-        let fee_definition =
-            iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
+        // Both independent signers pay ordinary fees from an Applied transfer.
+        let fee_source = AssetId::new(
+            iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?,
+            ALICE_ID.clone(),
+        );
         applied(
             &clients,
             &host,
             "fund-participant-fees",
             vec![
-                Transfer::asset_quantity(
-                    AssetId::new(fee_definition, ALICE_ID.clone()),
-                    100_000_u32,
-                    participant.clone(),
-                )
-                .into(),
+                Transfer::asset_quantity(fee_source.clone(), 100_000_u32, participant.clone()).into(),
+                Transfer::asset_quantity(fee_source, 100_000_u32, other.clone()).into(),
             ],
         )
         .await?;
+        let clock = LedgerClock::new(&network, &host)?;
+        let expired = historical.finalize(&network, &clock, &clients, &member).await?;
+        let mut route = operators.exercise(&network, &clock, &clients, &domain, &historical.relay).await?;
         let mut call = NewKaigi::with_defaults(
             KaigiId::new(domain.clone(), "private_lifecycle".parse()?),
             ALICE_ID.clone(),
         );
         call.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
+        call.room_policy = KaigiRoomPolicy::Public;
+        call.gas_rate_per_minute = 17_250;
         call.max_participants = Some(2);
         let empty = KaigiRecord::from_new(&call, 0);
         let created = build_kaigi_release_authorization_v1(
@@ -492,7 +962,7 @@ async fn lifecycle() -> Result<()> {
             call.id(),
             "tampered-create",
             corrupt.into(),
-            "failed to decode Kaigi authorization instances: invalid native PIPA-R envelope metadata",
+            smart_contract_error("failed to decode Kaigi authorization instances: invalid native PIPA-R envelope metadata"),
             None,
         )
         .await?;
@@ -503,6 +973,7 @@ async fn lifecycle() -> Result<()> {
             vec![created.create(call.clone()).into()],
         )
         .await?;
+        let created_at = Instant::now();
         let initial = identical_records(&clients, call.id(), None)
             .await?
             .ok_or_else(|| eyre!("Applied Create omitted record"))?;
@@ -520,12 +991,13 @@ async fn lifecycle() -> Result<()> {
         ensure_standing(
             &standing(&host, call.id()).await?,
             true,
+            false,
             0,
             Some(&created.commitment),
             &initial,
         )?;
         let newcomer = standing(&member, call.id()).await?;
-        ensure_standing(&newcomer, false, 1, None, &initial)?;
+        ensure_standing(&newcomer, false, true, 1, None, &initial)?;
         ensure!(
             newcomer.get("host_account_id").is_none(),
             "an account with no retained participation learned the private host"
@@ -537,6 +1009,13 @@ async fn lifecycle() -> Result<()> {
             1,
             KaigiAuthorizationActionV1::Join,
         );
+        let other_join = build_kaigi_release_authorization_v1(
+            network_id, &initial, &other, 1, KaigiAuthorizationActionV1::Join,
+        );
+        ensure!(
+            other_join.root != joined.root && joined.root != initial.roster_root(),
+            "join failed to bind a subject-specific pre-state"
+        );
         rejected_unchanged(
             &clients,
             &host,
@@ -544,7 +1023,7 @@ async fn lifecycle() -> Result<()> {
             call.id(),
             "host-cannot-impersonate-participant",
             joined.join(call.id(), &participant).into(),
-            "private Kaigi participation must be signed by the participant",
+            smart_contract_error("private Kaigi participation must be signed by the participant"),
             Some(&initial),
         )
         .await?;
@@ -557,7 +1036,7 @@ async fn lifecycle() -> Result<()> {
             call.id(),
             "tampered-native-join-proof",
             invalid_join.into(),
-            "kaigi authorization proof verification failed: proof or verifying key failed cryptographic verification",
+            smart_contract_error("kaigi authorization proof verification failed: proof or verifying key failed cryptographic verification"),
             Some(&initial),
         )
         .await?;
@@ -581,7 +1060,7 @@ async fn lifecycle() -> Result<()> {
             "join did not bind first participation"
         );
         let joined_standing = standing(&member, call.id()).await?;
-        ensure_standing(&joined_standing, true, 1, Some(&joined.commitment), &active)?;
+        ensure_standing(&joined_standing, true, false, 1, Some(&joined.commitment), &active)?;
         ensure!(
             joined_standing.get("host_account_id").is_some(),
             "a retained participant must learn the host it needs to prove against"
@@ -593,11 +1072,14 @@ async fn lifecycle() -> Result<()> {
             call.id(),
             "replayed-join",
             joined.join(call.id(), &participant).into(),
-            "Kaigi private subject is already active",
+            smart_contract_error("Kaigi private subject is already active"),
             Some(&active),
         )
         .await?;
         let usage = build_kaigi_release_usage_v1(network_id, &active);
+        // On fast local networks the negative cases may complete before a
+        // full usage segment has elapsed. Idle chains do not form blocks.
+        tokio::time::sleep_until(created_at + Duration::from_millis(usage.duration_ms)).await;
         let mut altered_usage = usage.clone();
         altered_usage.billed_gas += 1;
         rejected_unchanged(
@@ -607,7 +1089,7 @@ async fn lifecycle() -> Result<()> {
             call.id(),
             "tampered-usage",
             altered_usage.into(),
-            "Kaigi usage differs from authenticated call, host, root, segment or billed tuple",
+            smart_contract_error(KAIGI_STALE_USAGE_CONTEXT_ERROR_V1),
             Some(&active),
         )
         .await?;
@@ -628,7 +1110,7 @@ async fn lifecycle() -> Result<()> {
             call.id(),
             "replayed-usage",
             usage.into(),
-            "Kaigi usage commitment already recorded",
+            smart_contract_error("Kaigi usage commitment already recorded"),
             Some(&used),
         )
         .await?;
@@ -643,6 +1125,24 @@ async fn lifecycle() -> Result<()> {
             left.commitment == joined.commitment && left.nullifier != joined.nullifier,
             "leave changed opening or lost action separation"
         );
+        // Both joins were proved before the first mutation. Both departures are
+        // also ready before the first Leave, despite different intervening roots.
+        applied(
+            &clients,
+            &other_member,
+            "independent-join",
+            vec![other_join.join(call.id(), &other).into()],
+        )
+        .await?;
+        let both = identical_records(&clients, call.id(), None).await?.unwrap();
+        ensure!(
+            both.roster_commitments.len() == 2 && both.roster_root() != used.roster_root(),
+            "a second pre-proved join must update the actual roster"
+        );
+        ensure_standing(&standing(&other_member, call.id()).await?, true, false, 1, Some(&other_join.commitment), &both)?;
+        let other_leave = build_kaigi_release_authorization_v1(
+            network_id, &both, &other, 1, KaigiAuthorizationActionV1::Leave,
+        );
         applied(
             &clients,
             &member,
@@ -650,19 +1150,39 @@ async fn lifecycle() -> Result<()> {
             vec![left.leave(call.id(), &participant).into()],
         )
         .await?;
+        let remaining = identical_records(&clients, call.id(), None).await?.unwrap();
+        ensure!(
+            remaining.roster_commitments == vec![other_join.commitment] &&
+                remaining.roster_root() != both.roster_root(),
+            "first leave affected another member"
+        );
+        applied(
+            &clients,
+            &other_member,
+            "independent-leave",
+            vec![other_leave.leave(call.id(), &other).into()],
+        )
+        .await?;
         let departed = identical_records(&clients, call.id(), None).await?.unwrap();
         ensure!(
             departed.roster_commitments.is_empty()
                 && departed.roster_root() == initial.roster_root()
-                && departed.nullifier_log.len() == 3
-                && departed.private_participation.entries()[0].sequence() == 2
-                && departed.private_participation.entries()[0]
-                    .active_commitment()
-                    .is_none(),
-            "leave failed to preserve retired sequence"
+                && departed.nullifier_log.len() == 5
+                && departed.private_participation.entries().len() == 2
+                && departed.private_participation.entries().iter().all(|entry|
+                    entry.sequence() == 2 && entry.active_commitment().is_none()),
+            "leave failed to preserve retired sequences"
         );
-        ensure_standing(&standing(&member, call.id()).await?, false, 2, None, &departed)?;
+        ensure_standing(&standing(&other_member, call.id()).await?, false, true, 2, None, &departed)?;
+        ensure_standing(&standing(&member, call.id()).await?, false, true, 2, None, &departed)?;
+        let (evicted, previous_join) =
+            authenticated_admission(&clients, &member, &other_member, &domain, &clock, [&participant_key, &other_key]).await?;
+        route.retire(&clock, &clients).await?;
         restart_persisted(&network, &clients, call.id(), &departed, "departed-restart").await?;
+        route.verify_after_restart(&clients).await?;
+        historical.check_projection(&clients, &expired).await?;
+        let authenticated_terminal =
+            authenticated_rejoin(&clients, &member, &evicted, previous_join).await?;
         rejected_unchanged(
             &clients,
             &host,
@@ -670,26 +1190,26 @@ async fn lifecycle() -> Result<()> {
             call.id(),
             "replayed-old-join-after-restart",
             joined.join(call.id(), &participant).into(),
-            "nullifier already used",
+            smart_contract_error("nullifier already used"),
             Some(&departed),
         )
         .await?;
-        // A proof bound to any earlier root loses to the roster change that replaced it.
+        // Host end still requires an exact whole-roster snapshot.
         let stale = build_kaigi_release_authorization_v1(
             network_id,
             &active,
-            &participant,
-            2,
-            KaigiAuthorizationActionV1::Join,
+            &ALICE_ID,
+            0,
+            KaigiAuthorizationActionV1::HostEnd,
         );
         rejected_unchanged(
             &clients,
             &host,
-            &member,
+            &host,
             call.id(),
-            "stale-root-join",
-            stale.join(call.id(), &participant).into(),
-            KAIGI_STALE_ROSTER_ROOT_ERROR_V1,
+            "stale-root-end",
+            stale.end(call.id()).into(),
+            smart_contract_error(KAIGI_STALE_ROSTER_ROOT_ERROR_V1),
             Some(&departed),
         )
         .await?;
@@ -713,9 +1233,9 @@ async fn lifecycle() -> Result<()> {
         .await?;
         let reactivated = identical_records(&clients, call.id(), None).await?.unwrap();
         ensure!(
-            reactivated.private_participation.entries()[0].sequence() == 2
+            reactivated.private_participation.entries().iter().any(|entry| entry.original_account() == &participant && entry.sequence() == 2 && entry.active_commitment() == Some(rejoined.commitment.commitment))
                 && reactivated.roster_commitments == vec![rejoined.commitment.clone()]
-                && reactivated.nullifier_log.len() == 4,
+                && reactivated.nullifier_log.len() == 6,
             "rejoin state differs"
         );
         let ended = build_kaigi_release_authorization_v1(
@@ -733,18 +1253,30 @@ async fn lifecycle() -> Result<()> {
         let terminal = identical_records(&clients, call.id(), None).await?.unwrap();
         ensure!(
             terminal.status == KaigiStatus::Ended
-                && terminal.nullifier_log.len() == 5
+                && terminal.nullifier_log.len() == 7
                 && terminal.segments_recorded == 1
                 && terminal.total_billed_gas == 345
                 && terminal.total_duration_ms == 1200,
             "termination lost private lifecycle"
         );
         ensure!(
-            terminal.private_participation.entries()[0].original_account() == &participant
+            terminal.private_participation.entries().iter().any(|entry| entry.original_account() == &participant)
                 && terminal.participants.is_empty(),
             "terminal identity or privacy projection differs"
         );
         restart_persisted(&network, &clients, call.id(), &terminal, "terminal-restart").await?;
+        route.verify_after_restart(&clients).await?;
+        historical.check_projection(&clients, &expired).await?;
+        identical_records(&clients, &authenticated_terminal.id, Some(&authenticated_terminal)).await?;
+        for (signer, sequence) in [(&host, 0), (&member, 2), (&other_member, 1)] {
+            ensure_standing(
+                &standing(signer, &authenticated_terminal.id).await?, false, false, sequence, None,
+                &authenticated_terminal,
+            )?;
+        }
+        ensure_standing(&standing(&host, call.id()).await?, false, false, 0, None, &terminal)?;
+        ensure_standing(&standing(&member, call.id()).await?, false, false, 2, None, &terminal)?;
+        ensure_standing(&standing(&other_member, call.id()).await?, false, false, 2, None, &terminal)?;
         rejected_unchanged(
             &clients,
             &host,
@@ -752,7 +1284,7 @@ async fn lifecycle() -> Result<()> {
             call.id(),
             "replayed-end",
             ended.end(call.id()).into(),
-            "Kaigi already ended",
+            InstructionExecutionError::InvariantViolation("Kaigi already ended".into()),
             Some(&terminal),
         )
         .await?;
@@ -763,7 +1295,7 @@ async fn lifecycle() -> Result<()> {
             call.id(),
             "recreated-call",
             created.create(call.clone()).into(),
-            "Kaigi already exists",
+            InstructionExecutionError::InvariantViolation("Kaigi already exists".into()),
             Some(&terminal),
         )
         .await?;
@@ -774,7 +1306,8 @@ async fn lifecycle() -> Result<()> {
             CONVERGENCE_TIMEOUT,
         )
         .await?;
-        common_commit(&clients).await?;
+        let height = common_commit(&clients).await?;
+        ensure!(clock.tip().await?.height() == height, "verified history differs from the four-peer tip");
         // Hash the canonical Json metadata frame used by the ledger record owner.
         eprintln!(
             "KAIGI_PRIVACY_FOUR_VALIDATOR_V1:{TEST_NAME}:passed canonical_record_hash={}",
@@ -788,18 +1321,59 @@ async fn lifecycle() -> Result<()> {
 }
 
 #[test]
+fn kaigi_standing_requires_exact_admission_and_usage() -> Result<()> {
+    let id = KaigiId::new(
+        DomainId::try_new("kaigi", "universal")?,
+        "standing".parse()?,
+    );
+    let mut template = NewKaigi::with_defaults(id, ALICE_ID.clone());
+    template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
+    template.room_policy = KaigiRoomPolicy::Authenticated;
+    let mut record = KaigiRecord::from_new(&template, 10);
+    let pending = norito::json!({
+        "call_id": (record.id.to_string()),
+        "privacy_mode": "private",
+        "is_host": false,
+        "status": "active",
+        "expires_at_ms": (record.expires_at_ms()),
+        "active": false,
+        "admission_granted": true,
+        "sequence": 1,
+        "segments_recorded": 0,
+        "roster_root_hex": (hex::encode(<[u8; 32]>::from(record.roster_root())))
+    });
+    ensure_standing(&pending, false, true, 1, None, &record)?;
+    assert!(ensure_standing(&pending, true, false, 1, None, &record).is_err());
+    assert!(ensure_standing(&pending, false, false, 1, None, &record).is_err());
+    record.segments_recorded = 1;
+    assert!(ensure_standing(&pending, false, true, 1, None, &record).is_err());
+    Ok(())
+}
+
+#[test]
 fn kaigi_rejection_control_requires_exact_native_reason() {
     let rejected = TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
         InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
             "nullifier already used".into(),
         )),
     ));
-    require_native_rejection(Err(eyre!(rejected.clone())), "nullifier already used").unwrap();
-    assert!(require_native_rejection(Err(eyre!(rejected)), "other reason").is_err());
+    let expected = smart_contract_error("nullifier already used");
+    require_native_rejection(Err(eyre!(rejected.clone())), expected.clone()).unwrap();
+    assert!(
+        require_native_rejection(
+            Err(eyre!(rejected.clone())),
+            InstructionExecutionError::InvariantViolation("nullifier already used".into()),
+        )
+        .is_err()
+    );
+    assert!(
+        require_native_rejection(Err(eyre!(rejected)), smart_contract_error("other reason"))
+            .is_err()
+    );
     assert!(
         require_native_rejection(
             Err(eyre!("transport: nullifier already used")),
-            "nullifier already used"
+            expected.clone()
         )
         .is_err()
     );
@@ -808,7 +1382,7 @@ fn kaigi_rejection_control_requires_exact_native_reason() {
             Err(eyre!(TransactionRejectionReason::Validation(
                 ValidationFail::NotPermitted("nullifier already used".into())
             ))),
-            "nullifier already used"
+            expected
         )
         .is_err()
     );

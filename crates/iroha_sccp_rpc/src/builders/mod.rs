@@ -78,7 +78,7 @@ pub const FRESHNESS_MARGIN_MS: u64 = 3_600_000;
 
 /// Most `Backfill` segments one piece of evidence carries. Ethereum and BSC segments of 256
 /// headers walk 16 320 blocks down; a burn farther below the nearest checkpoint needs a nearer
-/// one (`InstallTrustedCheckpoint`, §4.13.2).
+/// one authenticated with earlier backfill advances (§4.13.2).
 pub const MAX_BACKFILL_SEGMENTS: usize = 64;
 
 /// Why a build failed.
@@ -218,10 +218,12 @@ pub fn plan_backfill(
     let step = segment_headers - 1;
     let needed = (checkpoint - event).saturating_sub(reach).div_ceil(step);
     if needed > MAX_BACKFILL_SEGMENTS as u64 {
+        let first = checkpoint.saturating_sub(step).max(event);
         return Err(BuildError::Unavailable(format!(
             "event block {event} lies {} blocks below the nearest stored checkpoint {checkpoint}: \
-             {needed} backfill segments exceed {MAX_BACKFILL_SEGMENTS}; a Parliament \
-             InstallTrustedCheckpoint nearer the event recovers it",
+             {needed} backfill segments exceed {MAX_BACKFILL_SEGMENTS}; start with \
+             iroha sccp light-client backfill --network <source> --first-height {first} \
+             --checkpoint-height {checkpoint}, then rebuild against the nearer anchor",
             checkpoint - event
         )));
     }
@@ -647,10 +649,11 @@ mod tests {
             plan_backfill(0, 5, 0, 1),
             Err(BuildError::Inconsistent(_))
         ));
-        assert!(matches!(
-            plan_backfill(0, 255 * 65 + 256, 256, 256),
-            Err(BuildError::Unavailable(_))
-        ));
+        let Err(BuildError::Unavailable(reason)) = plan_backfill(0, 255 * 65 + 256, 256, 256)
+        else {
+            panic!("an oversized plan must request an earlier verified backfill");
+        };
+        assert!(reason.contains("--first-height 16576 --checkpoint-height 16831"));
         assert_eq!(
             plan_backfill(0, 255 * 64 + 256, 256, 256)
                 .expect("plan")

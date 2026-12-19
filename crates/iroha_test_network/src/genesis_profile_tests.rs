@@ -112,6 +112,7 @@ fn genesis_preexecution_preserves_selected_profile_across_threads() {
                         iroha_core::state::default_genesis_confidential_policy_hash(),
                     ),
                     preview_cadence_ms: None,
+                    creation_time_base_ms: None,
                 },
             );
         assert!(

@@ -38,10 +38,16 @@ test("staking balance scope wraps the Rust DataSpaceId record exactly once", () 
   });
   withNoritoCompactLengths(() => {
     // Rust asset_balance_scope_dataspace_encoding_shape.
-    const bytes = Buffer.from("0100000009082a00000000000000", "hex");
-    const scope = { kind: "dataspace", value: 42n };
-    assert.deepEqual(codec.encode("AssetScope", scope), bytes);
-    assert.deepEqual(codec.decode("AssetScope", bytes), scope);
+    for (const [value, hex] of [
+      [0n, "0100000009080000000000000000"],
+      [42n, "0100000009082a00000000000000"],
+      [18446744073709551615n, "010000000908ffffffffffffffff"],
+    ]) {
+      const bytes = Buffer.from(hex, "hex");
+      const scope = { kind: "dataspace", value };
+      assert.deepEqual(codec.encode("AssetScope", scope), bytes);
+      assert.deepEqual(codec.decode("AssetScope", bytes), scope);
+    }
     for (const body of [
       "082a00000000000000", "08072a000000000000", "0a092a0000000000000000",
       "0a082a0000000000000000",
@@ -75,6 +81,22 @@ test("staking canonical Rust fixtures retain all monetary bindings and generatio
   assert.deepEqual(plan("monetary_bond_plan").precondition.value.peer_id, generation.validators[0]);
   assert.equal(plan("monetary_slash_plan").precondition.value.slashable_exposure, "1500");
   assert.deepEqual(plan("monetary_unbond_plan").source_asset, plan().destination_asset);
+});
+
+test("staking transfers and fee claims require whole XOR minor units", () => {
+  const minor = "0.000000001";
+  const subMinor = "1.0000000001";
+  for (const row of ["monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan"]) {
+    const value = plan(row);
+    const wire = encode("MonetaryPlan", { ...value, amount: minor });
+    assert.equal(decode("MonetaryPlan", wire).amount, minor);
+    assert.throws(() => encode("MonetaryPlan", { ...value, amount: subMinor }), /invalid staking monetary plan/);
+  }
+  const reward = claim();
+  const withAmount = (amount) => ({ ...reward, fee_claim: { ...reward.fee_claim, amount } });
+  const wire = encode("RewardClaimPlan", withAmount(minor));
+  assert.equal(decode("RewardClaimPlan", wire).fee_claim.amount, minor);
+  assert.throws(() => encode("RewardClaimPlan", withAmount(subMinor)), /fee reward custody/);
 });
 
 test("staking typed preconditions reject old opaque bindings, wrong hashes and malformed key geometry", () => {
@@ -139,7 +161,7 @@ test("staking validator geometry and epoch units are exact without certifying ob
 });
 
 
-test("staking scoped and multisig assets preserve canonical account controllers and source ordering", () => {
+test("staking plans accept multisig accounts and reject matching data space balances", () => {
   const value = plan();
   const multisig = AccountAddress.fromMultisigPolicy({
     threshold: 1,
@@ -149,11 +171,16 @@ test("staking scoped and multisig assets preserve canonical account controllers 
   assert.equal(decode("MonetaryPlan", encode("MonetaryPlan", exact)).source_asset.account, multisig);
   const scope = { kind: "dataspace", value: 18446744073709551615n };
   const scoped = { ...value, source_asset: { ...value.source_asset, scope }, destination_asset: { ...value.destination_asset, scope } };
-  const wire = encode("MonetaryPlan", scoped);
-  const scopeBytes = Buffer.from("010000000908ffffffffffffffff", "hex");
-  assert.ok(wire.indexOf(scopeBytes) >= 0);
-  assert.ok(wire.lastIndexOf(scopeBytes) > wire.indexOf(scopeBytes));
-  assert.equal(decode("MonetaryPlan", wire).source_asset.scope.value, scope.value);
+  assert.throws(() => encode("MonetaryPlan", scoped), /invalid staking monetary plan/);
   assert.throws(() => encode("MonetaryPlan", { ...scoped, destination_asset: value.destination_asset }), /invalid staking/);
-
+  const wire = withNoritoCompactLengths(() => {
+    const fields = decodeStructFields(rows.get("monetary_plan"), "plan", ["network", "expiry", "source", "destination", "amount", "precondition"]);
+    const scopeBytes = Buffer.from("010000000908ffffffffffffffff", "hex");
+    for (const name of ["source", "destination"]) {
+      const asset = decodeStructFields(fields[name], name, ["account", "definition", "scope"]);
+      fields[name] = encodeStructValue([[asset.account], [asset.definition], [scopeBytes]]);
+    }
+    return encodeStructValue(Object.values(fields).map((field) => [field]));
+  });
+  assert.throws(() => decode("MonetaryPlan", wire), /invalid staking monetary plan/);
 });

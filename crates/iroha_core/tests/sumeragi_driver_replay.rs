@@ -1,5 +1,6 @@
 //! Replay native Sumeragi actions through the node kernel with production BLS keys and frames.
 //! The timeout case also observes persistence, a refused directory sync, retry and restart.
+//! The paid transaction case loses pending Core feedback and boots from durable data.
 
 #[path = "sumeragi_driver_replay/apply.rs"]
 mod apply;

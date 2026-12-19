@@ -3290,7 +3290,10 @@ async fn anonymous_parliament_drafts_frame_only_the_requested_registered_instruc
             RegistrationAuthorizationV1, RegistrationProofBytesV1,
             SubmitAnonymousParliamentTransitionV1,
         },
-        types::{BodyElectionAttemptId, GovernanceAttemptId},
+        types::{BodyElectionAttemptId, GovernanceAttemptId, RuntimeUpgradeProposal},
+    };
+    use iroha_data_model::runtime::lifecycle::{
+        ChangeSetId, RuntimeNoticeV1, RuntimeUpgradeActionV1,
     };
     let app = mk_native_app_state_for_tests();
     let remote = ConnectInfo("127.0.0.1:44123".parse().unwrap());
@@ -3356,6 +3359,28 @@ async fn anonymous_parliament_drafts_frame_only_the_requested_registered_instruc
         assert_eq!(draft.wire_id, wire_id);
         assert_eq!(hex::decode(draft.payload_hex).unwrap(), frame);
     }
+    let runtime = CreateAnonymousParliamentAttemptV1 {
+        proposal: ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
+            proposal_operator: ALICE_ID.clone(),
+            action: RuntimeUpgradeActionV1::Cancel(ChangeSetId([9; 32])),
+            notice: RuntimeNoticeV1 {
+                blocks: 0,
+                ms: 0,
+                approval_cushion_ms: 0,
+            },
+            proposed_ms: 0,
+        }),
+        attempt_sequence: 0,
+    };
+    let error = anonymous_drafts::attempt(
+        State(app.clone()),
+        HeaderMap::new(),
+        remote,
+        NoritoJson(runtime),
+    )
+    .await
+    .expect_err("generic creation must not draft a caller-selected runtime notice");
+    assert!(format!("{error:?}").contains("original signed runtime creator"));
     let mut bad_attempt = attempt;
     bad_attempt.attempt_sequence = MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1 + 1;
     assert!(
@@ -3392,4 +3417,77 @@ async fn anonymous_parliament_drafts_frame_only_the_requested_registered_instruc
         .await
         .is_err()
     );
+}
+
+/// These vectors pin the public SDK request bytes to the registered instruction.
+/// The repeated proof byte is a structural fixture only. It cannot authorize a seat.
+#[test]
+fn anonymous_parliament_sdk_drafts_match_the_registered_instructions() {
+    use iroha_data_model::governance::anonymous_ballot::{
+        CreateAnonymousParliamentAttemptV1, RegisterParliamentCredentialV1,
+        SubmitAnonymousParliamentTransitionV1,
+    };
+    use iroha_torii_shared::route_catalog::runtime_governance as routes;
+    let fixtures: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../../fixtures/governance/anonymous_ballot_http_v1/drafts.json"
+    ))
+    .unwrap();
+    for (family, route) in [
+        ("attempts", routes::GOV_ANONYMOUS_PARLIAMENT_ATTEMPT_DRAFT),
+        (
+            "transitions",
+            routes::GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT,
+        ),
+        (
+            "credentials",
+            routes::GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT,
+        ),
+    ] {
+        let fixture = &fixtures[family];
+        assert_eq!(fixture["path"].as_str(), Some(route.path()));
+        let mut request = fixture["request"].clone();
+        let expected = if family == "credentials" {
+            let proof = vec![
+                u8::try_from(fixture["proof_byte"].as_u64().unwrap()).unwrap();
+                usize::try_from(fixture["proof_bytes"].as_u64().unwrap()).unwrap()
+            ];
+            request
+                .get_mut("registration")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert(
+                    "proof".into(),
+                    base64::engine::general_purpose::STANDARD
+                        .encode(&proof)
+                        .into(),
+                );
+            let mut bytes = hex::decode(fixture["payload_prefix_hex"].as_str().unwrap()).unwrap();
+            bytes.extend(proof);
+            bytes
+        } else {
+            hex::decode(fixture["payload_hex"].as_str().unwrap()).unwrap()
+        };
+        let instruction: InstructionBox = match family {
+            "attempts" => norito::json::from_value::<CreateAnonymousParliamentAttemptV1>(request)
+                .unwrap()
+                .into(),
+            "transitions" => {
+                norito::json::from_value::<SubmitAnonymousParliamentTransitionV1>(request)
+                    .unwrap()
+                    .into()
+            }
+            "credentials" => norito::json::from_value::<RegisterParliamentCredentialV1>(request)
+                .unwrap()
+                .into(),
+            _ => unreachable!(),
+        };
+        let (wire_id, frame) =
+            iroha_data_model::isi::framed_instruction_payload(&instruction).unwrap();
+        assert_eq!(fixture["wire_id"].as_str(), Some(wire_id));
+        assert!(
+            frame == expected,
+            "SDK {family} frame differs from the registered instruction"
+        );
+    }
 }

@@ -135,22 +135,18 @@ pub struct PreparedProviderAdvert {
     policy_admission: Arc<AdmissionRegistry>,
 }
 impl ProviderAdvertValidationPolicy {
-    /// Validate an advert without acquiring or retaining the provider-cache lock.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`AdvertError`] when the advert is malformed, expired, unsigned, outside the
-    /// configured capability policy, or not authorized by its provider admission envelope.
-    pub fn prepare(
+    /// Authenticate the candidate bytes and capability policy without choosing
+    /// the admission source. This alone grants no authority to publish a peer.
+    pub(super) fn verify_signed_candidate(
         &self,
-        advert: ProviderAdvertV1,
+        advert: &ProviderAdvertV1,
         now: u64,
-    ) -> Result<PreparedProviderAdvert, AdvertError> {
+    ) -> Result<(), AdvertError> {
         advert.validate_with_body(now)?;
         if !advert.signature_strict {
             return Err(AdvertError::SignaturePolicyDisabled);
         }
-        verify_signature(&advert)?;
+        verify_signature(advert)?;
         let unknown_capabilities = advert
             .body
             .capabilities
@@ -163,6 +159,21 @@ impl ProviderAdvertValidationPolicy {
                 capabilities: unknown_capabilities,
             });
         }
+        Ok(())
+    }
+
+    /// Validate an advert without acquiring or retaining the provider-cache lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`AdvertError`] when the advert is malformed, expired, unsigned, outside the
+    /// configured capability policy, or not authorized by its provider admission envelope.
+    pub fn prepare(
+        &self,
+        advert: ProviderAdvertV1,
+        now: u64,
+    ) -> Result<PreparedProviderAdvert, AdvertError> {
+        self.verify_signed_candidate(&advert, now)?;
         let known_capabilities = advert
             .body
             .capabilities
@@ -1069,6 +1080,11 @@ impl ProviderAdvertCache {
             replay_checkpoint_poisoned: false,
             admission,
         })
+    }
+    /// A batched discovery read must use this cache's original native State.
+    #[cfg(feature = "app_api")]
+    pub(super) fn can_project_routes(&self, state: &Arc<iroha_core::state::State>) -> bool {
+        !self.replay_checkpoint_poisoned && self.admission.uses_state(state)
     }
     /// Snapshot the immutable validation policy for lock-free advert verification.
     #[must_use]

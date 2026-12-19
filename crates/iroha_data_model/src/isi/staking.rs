@@ -58,8 +58,8 @@ isi! {
         pub stake_account: AccountId,
         /// Amount of stake bonded during registration.
         pub initial_stake: Quantity,
-        /// Descriptive metadata such as jurisdiction flags and telemetry ids.
-        /// Commission is zero; metadata cannot change reward allocation.
+        /// Signed immutable delegation terms and optional descriptive metadata.
+        /// Omitting both reserved fields authorizes self-staking only.
         pub metadata: Metadata,
         /// Signed exact transfer, custody effect, and current-state precondition.
         pub monetary_plan: PublicLaneMonetaryPlanV1,
@@ -149,7 +149,7 @@ impl RegisterPublicLaneValidator {
         }
     }
 }
-/// Domain-separated peer consent to a pending validator's replacement binding.
+/// Domain-separated peer consent to a replacement binding or a readiness renewal.
 #[derive(
     Debug,
     Clone,
@@ -176,12 +176,34 @@ pub struct PublicLanePeerBindingAuthorization {
     pub validator: AccountId,
     /// Replacement consensus peer consenting to the binding.
     pub peer_id: PeerId,
-    /// Pending validator tenure to which this consent is restricted.
+    /// Exact validator tenure to which this consent is restricted.
     pub activation_height: u64,
     /// Existing peer binding replaced by this consent.
     pub previous_peer_id: PeerId,
 }
 impl PublicLanePeerBindingAuthorization {
+    /// Renew the original global validator binding after a missed readiness proof.
+    /// The certified cutoff hash is unavailable when the failed attempt is selected
+    /// and uniquely scopes this consent to its cancellation, even in the same tenure.
+    #[must_use]
+    pub fn renew_readiness(
+        network_id: crate::NetworkId,
+        validator: AccountId,
+        peer_id: PeerId,
+        activation_height: u64,
+        cutoff_hash: iroha_crypto::HashOf<crate::block::BlockHeader>,
+    ) -> Self {
+        Self {
+            domain: format!("iroha.staking.renew_readiness.v1:{cutoff_hash}"),
+            network_id,
+            lane_id: LaneId::SINGLE,
+            validator,
+            previous_peer_id: peer_id.clone(),
+            peer_id,
+            activation_height,
+        }
+    }
+
     /// Construct the canonical replacement peer's consent message.
     #[must_use]
     pub fn new(
@@ -204,7 +226,7 @@ impl PublicLanePeerBindingAuthorization {
     }
 }
 isi! {
-    /// Rebind an existing public-lane validator to a new consensus peer identity.
+    /// Rebind a pending validator, or renew the same global peer's missed readiness consent.
     #[derive (crate :: DeriveJsonSerialize , crate :: DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::staking::RebindPublicLaneValidatorPeer")]
     pub struct RebindPublicLaneValidatorPeer {
@@ -248,7 +270,7 @@ isi! {
         pub staker: AccountId,
         /// Stake amount to lock.
         pub amount: Quantity,
-        /// Optional metadata captured for dashboards/audit trails.
+        /// A nominator must sign the validator’s exact reserved delegation terms.
         pub metadata: Metadata,
         /// Signed exact transfer, custody effect, and current-state precondition.
         pub monetary_plan: PublicLaneMonetaryPlanV1,
@@ -600,6 +622,44 @@ mod tests {
         for json in [r#"{"upto_epoch":null}"#, r#"{"upto_epoch":12}"#] {
             assert!(norito::json::from_str::<PublicLaneRewardClaimPlanV1>(json).is_err());
         }
+    }
+    #[test]
+    fn readiness_consent_is_specific_to_one_cancelled_preparation() {
+        let peer = KeyPair::try_from_seed(vec![0x22; 32], Algorithm::BlsNormal).unwrap();
+        let id = PeerId::new(peer.public_key().clone());
+        let owner = sample_account();
+        let network = crate::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"readiness-network")),
+        );
+        let challenge = |hash| {
+            PublicLanePeerBindingAuthorization::renew_readiness(
+                network,
+                owner.clone(),
+                id.clone(),
+                1,
+                iroha_crypto::HashOf::from_untyped_unchecked(hash),
+            )
+        };
+        let payload = challenge(Hash::new(b"first cancellation"));
+        let signature = SignatureOf::try_new(peer.private_key(), &payload).unwrap();
+        signature.verify(peer.public_key(), &payload).unwrap();
+        let later = challenge(Hash::new(b"later cancellation"));
+        assert!(signature.verify(peer.public_key(), &later).is_err());
+        let ordinary = PublicLanePeerBindingAuthorization::new(
+            network,
+            LaneId::SINGLE,
+            owner,
+            id.clone(),
+            1,
+            id,
+        );
+        assert!(signature.verify(peer.public_key(), &ordinary).is_err());
+        let waiting = crate::nexus::PublicLaneValidatorStatus::AwaitingReadiness(7);
+        let wire = norito::encode_canonical(&waiting).unwrap();
+        assert_eq!(
+            norito::decode_canonical::<crate::nexus::PublicLaneValidatorStatus>(&wire).unwrap(),
+            waiting
+        );
     }
     #[test]
     fn rebind_public_lane_validator_peer_new_sets_fields() {

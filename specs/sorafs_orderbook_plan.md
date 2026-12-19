@@ -30,8 +30,9 @@ settlement channels, receipt ranges, and committed events. Bounded
 expected revision, partitions funded buyer custody, and creates channels
 atomically. Bounded maintenance expires orders/channels and refunds custody.
 Receipt admission verifies the provider signature and settles the native lock
-atomically. The active policy commits exact matcher and settlement accounts;
-open channels prevent settlement-authority rotation.
+atomically. The governed reliability selection adds buyer approval before
+settlement. The active policy commits exact matcher and settlement accounts.
+Open channels prevent settlement-authority rotation.
 
 Torii POST routes accept one already-signed native transaction and validate the
 exact route instruction, policy digest, canonical payload, embedded signer, and
@@ -98,6 +99,31 @@ Torii SoraFS route patterns, and the reference validation surface in
 `sorafs_manifest`. The service and rollout sections below are target design
 until they are implemented and verified.
 
+## Buyer acknowledgement under `iroha.sorafs.reliability.v1`
+
+A root can select the successor only once all open or partly filled orders and
+open settlement channels have drained. Installing the binary alone leaves the
+predecessor's relay authorization unchanged. The receipt and instruction keep
+their exact wire formats.
+
+1. The provider signs a receipt for a range, including the BLAKE3 digest of
+   the delivered bytes, channel, trade, byte count and exact payment split.
+2. The buyer checks the received range against the requested content commitment
+   and finalized channel. Rust callers can use
+   `prepare_sorafs_delivery_acknowledgement_v1` with the independently verified
+   expected digest. The buyer signs a native transaction containing only that
+   receipt instruction and its policy digest. The transaction binds the network.
+3. Submit that transaction through the receipt route or normal signed ingress.
+   Anyone may forward the unchanged transaction. The executor consumes one
+   original signed instruction, rejects a substituted, batched, indirect or
+   seller-authorized instruction and records the buyer in `recorded_by`.
+   A settlement worker's own signature cannot replace the buyer's authorization.
+4. Each receipt settles one range. Keep the unacknowledged window small and
+   wait for finality before extending credit. A buyer can withhold acknowledgement
+   after receiving bytes. Unsettled custody is refunded on channel expiry by
+   maintenance. The chain checks consent and accounting. Content verification
+   is the buyer's responsibility.
+
 ## Goals & Scope
 - Deliver a governance-controlled limit orderbook that prices SoraFS storage and egress in XOR while supporting USD visibility through oracle feeds.
 - Provide streaming settlement so buyers pay per delivered byte/range while orders remain on-chain and auditable.
@@ -109,7 +135,7 @@ until they are implemented and verified.
 |-----------|----------------|--------------------------|
 | On-chain orderbook contract | Store bids/asks, match orders, record fills, and enforce escrow requirements. | Shipped locally: governance-chained policy with exact matcher/settlement identities, canonical signed admission/cancellation, price-time matching against an expected revision, atomic buyer-custody partitioning, channel creation, expiry/refund, replay-safe receipt settlement, typed finalized queries, and committed events. Four-peer promotion evidence remains external. |
 | Off-chain matching engine | Reconcile finalized state and submit bounded matching/maintenance transactions. | The supervised external-software-signer-backed durable worker derives one native operation from a finalized view per scan, persists it before signing, and reconciles exact/semantic finality with bounded retries and conflict dead letters. Storage keeps durable drain active when generation is disabled. If storage and generation are both disabled, the task is paused without mutating retained state and resumes under the same exactly-once rules on a later startup where either is re-enabled. Deployment and four-peer evidence remain external. |
-| Escrow and streaming-settlement service | Manage escrow channels and debit buyers per delivered chunk range. | Native matching creates funded channel locks, native maintenance refunds expiry, and native receipt admission atomically credits provider/treasury. The same durable worker forwards retained provider-signed receipts and reconciles settlement finality; live governance publication evidence remains open. |
+| Escrow and streaming-settlement service | Manage escrow channels and debit buyers per delivered chunk range. | Native matching creates funded channel locks, native maintenance refunds expiry, and native receipt admission atomically credits provider/treasury. The durable worker can forward retained transactions and reconcile settlement finality. Under the reliability selection the buyer must sign each receipt transaction. Live governance publication evidence remains open. |
 | Pricing oracle feeder | Supply XOR/USD price, tier multipliers, and fee schedules. | Generic oracle/pricing foundations exist, but no SoraFS orderbook feeder is wired. |
 | API gateway | Expose order placement, cancellation, depth, trades, settlement receipt submission, and event streams. | Torii POST routes validate and forward already-signed native transactions. GET/SSE/WebSocket routes return bounded finalized typed projections with cursor consistency and stale-anchor rejection. Client release smoke and live multi-peer stream evidence remain open. |
 | Analytics and dashboards | Publish pricing, fee, utilization, depth, and settlement reports. | The supervised worker now emits bounded finalized-ledger flow, depth, matcher, channel-age/runway, revision, projection-ready/height/freshness/failure metrics. API outcomes are counters with closed route/outcome labels; dashboards and alert rules consume those real emitters. Live scrape, alert-routing, and rollout evidence remain external. |
@@ -119,7 +145,7 @@ until they are implemented and verified.
 2. Torii validates the signed envelope and submits the canonical native transaction without a book mutation.
 3. The contract executes deterministic price-time matching and emits fill/cancel events.
 4. Consumers query or stream the typed finalized event journal; any cache is rebuildable and non-authoritative.
-5. Filled orders open settlement channels. Delivered ranges generate signed receipts that debit buyer escrow and credit providers.
+5. Filled orders open settlement channels. Under the reliability selection, each delivered range requires a provider-signed receipt and the buyer's signed acknowledgement before escrow can credit the provider.
 6. Trades and settlement receipts are written to governance evidence for audit and reconciliation.
 
 ## Implemented Data Model Foundation
@@ -172,8 +198,8 @@ The native ledger surface now exposes six first-release ISIs:
 - `MaintainSorafsOrderbook` requires that same governed matcher account and an
   exact expected revision before atomically expiring a bounded number of orders
   and channels and refunding their native custody.
-- `RecordSorafsOrderbookSettlementReceipt` requires the exact settlement
-  account committed in the active policy and bound into the channel. It verifies
+- `RecordSorafsOrderbookSettlementReceipt` preserves the settlement
+  account bound into the channel as the escrow release authority. It verifies
   exact canonical provider-signed receipt bytes, active policy, receipt
   age/future skew/byte bounds, global receipt-id replay protection,
   channel/trade consistency, and a bounded sorted non-overlapping byte-range
@@ -307,9 +333,10 @@ Implemented authoritative Torii routes:
   native orderbook instruction of the route-specific kind, verifies the
   transaction signature and active finalized policy digest, validates the
   canonical embedded payload and Ed25519 signature, binds order/cancel owner to
-  transaction authority, and binds receipt authority to the finalized channel.
-  Accepted requests enter the normal transaction pipeline; Torii does not
-  mutate an independent book.
+  transaction authority, and binds the receipt signer to the finalized
+  channel provider. Under the reliability selection Torii also checks the
+  outer receipt transaction against the channel buyer. Submission only
+  queues the transaction. Confirm settlement against finalized state.
 - `GET /v1/sorafs/orderbook/book`, `/trades`, `/channels`, and `/receipts`
   execute typed queries against one finalized state view. They use bounded
   `limit` and exclusive record cursors, accept an optional complete expected

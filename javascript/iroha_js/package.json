@@ -112,7 +112,7 @@
       "types": "./crypto.d.ts"
     },
     "./connect-browser": {
-      "import": "./dist/connect.browser.js",
+      "import": "./dist/public/connect.browser.js",
       "types": "./connect.browser.d.ts"
     },
     "./nexus-app": {

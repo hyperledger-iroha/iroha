@@ -5,7 +5,13 @@ unsigned fields, erasing positions and timestamps. Every realized anchor inspect
 by the native method is represented. The full World gate binds the same attempt
 map to both validation passes, with separate observations for external services. -/
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_height_v1(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn validate_sccp_proposals(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn restore_attempt_refusal(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn validate_runtime_enactments(
+-- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::fn restore_digest_refusal(
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs::pub(crate) fn validated_parameters(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn election_credentials(
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn derived_due_index(
 
@@ -131,11 +137,18 @@ structure WorldChecks (A : Type) where
   /-- Installation on the selected family in MEMBERS order. None is a local read failure. -/
   installed : Option (Fin 5 → Bool)
   registrations : Registrations
+  /-- Height and full Network input index projected from a boxed credential record. -/
+  registrationSource : Nat → Nat × Nat
   boards : List Board
   due : List (Nat × List Nat)
   receipts : List (Nat × Nat)
   accepted : A → List Nat
   terminal : A → Bool
+  /-- The retry validator observes the exact predecessor in the same immutable map. -/
+  retry : List (Nat × A) → A → Bool
+  /-- Observations of the same cut's live budgets, due index and proposal projection. -/
+  capacity : List (Nat × A) → List (Nat × List Nat) → Bool
+  sccpProposals : Nat → List (Nat × A) → Bool
   enactments : Nat → List (Nat × A) → List (Nat × Nat) → Bool
   chain : Nat
   purpose : A → Option BootstrapId
@@ -152,6 +165,13 @@ def derivedDue (w : WorldChecks A) (attempts : List (Nat × A)) : List (Nat × L
 
 def electionCredentials (r : Registrations) (accepted : List Nat) : Registrations :=
   accepted.filterMap fun a => (r.lookup a).map (fun value => (a, value))
+
+def registrationSources (w : WorldChecks A) : List (Nat × Nat) :=
+  w.registrations.map (fun pair => w.registrationSource pair.2)
+
+def sourcePositionsAdmitted (w : WorldChecks A) : Bool :=
+  decide (registrationSources w).Nodup &&
+    (registrationSources w).all (fun slot => decide (slot.2 < 2^32))
 
 def authorize (w : WorldChecks A) (network height : Nat) (a : A) (cached : Option BootstrapId) :
     Option (Option BootstrapId) := do
@@ -181,12 +201,16 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
+    decide (w.due.length ≤ 16) &&
     (attempts.all fun (key, a) => let st := heights a
       key == st.id && validate cut st.facts st.results st.certificate) &&
     w.due == derivedDue w attempts &&
-    w.enactments cut attempts w.receipts &&
+    ((w.installed.any fun has => !has 0 || w.capacity attempts w.due) &&
+      w.sccpProposals network attempts && w.enactments cut attempts w.receipts) &&
     (w.registrations.all fun pair => accepted.contains pair.1) &&
+    sourcePositionsAdmitted w &&
     (w.boards.all fun b => boardAdmitted cut (fun id => attempts.any (fun pair => pair.1 == id)) b) &&
-    checkWorldAttempts cut network structural w attempts none w.boards
+    checkWorldAttempts cut network (fun n a => structural n a && w.retry attempts a)
+      w attempts none w.boards
 
 end ParliamentUpgrade.SnapshotHeight

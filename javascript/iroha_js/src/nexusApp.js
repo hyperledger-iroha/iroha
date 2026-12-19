@@ -15,10 +15,25 @@ import {
   buildBrowserTransferPayload,
   _browserSignedTransferTransactionHashHex,
   finalizeBrowserSignedTransaction,
+  normalizeTransactionTiming,
   validateBrowserTransferSignable,
 } from "./transactionCodec.js";
+import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
+import { isExactJsonMediaType, matchesFetchContentLength } from "./toriiBoundedResponse.js";
 import { networkIdBytes } from "./networkId.js";
+import {
+  parseSubmissionReceiptJson,
+  requireNoRejectionCode,
+  requireSubmissionReceiptHeaders,
+  validateSubmissionReceipt,
+} from "./transactionSubmissionReceipt.js";
 import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
+import {
+  PIPELINE_STATUS_MISS_MAX_BYTES,
+  assertPipelineTransactionStatusMiss,
+  followAbortSignal,
+  pollPipelineTransactionStatus,
+} from "./pipelineTransactionStatus.js";
 import {
   KotodamaQuantity,
   NumericV1,
@@ -29,6 +44,7 @@ const ALGORITHM_ED25519 = "ed25519";
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_SIGNED_TRANSACTION_BYTES = MAX_PAYLOAD_BYTES + MAX_SIGNED_ENVELOPE_OVERHEAD;
 const MAX_TORII_RESPONSE_BYTES = 64 * 1024;
+const MAX_TORII_RESPONSE_CHUNKS = 16_384;
 const DEFAULT_TORII_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_STATUS_POLL_TIMEOUT_MS = 30_000;
@@ -463,6 +479,7 @@ const STATUS_WAIT_OPTION_FIELDS = Object.freeze([
   "signal",
 ]);
 const STATUS_READ_OPTION_FIELDS = new Set(["scope", "signal"]);
+const SIGNATURE_OPTION_FIELDS = new Set(["signal"]);
 const CONNECT_OPTION_FIELDS = new Set([
   "sid",
   "networkId",
@@ -1049,8 +1066,49 @@ function normalizeFinalizedTransaction(result, networkPrefix) {
   return { signedTransaction, hashHex: computedHashHex };
 }
 
-function submissionHashHex(submission) {
+// Copy delegated identity fields before waiting. Preserve opaque metadata and
+// avoid invoking callback-owned accessors when snapshotting the receipt.
+function snapshotSubmission(submission, includePayload = true) {
+  if (submission === null || typeof submission !== "object" || isBytesInput(submission)) {
+    return submission;
+  }
+  const fields = Object.getOwnPropertyDescriptors(submission);
+  for (const { key } of SUBMISSION_HASH_ALIASES) {
+    const field = fields[key];
+    if (field?.value !== null && typeof field?.value === "object") {
+      const bytes = toBuffer(field.value, `Torii submission.${key}`, { maxBytes: 32 });
+      if (Array.isArray(field.value)) field.value = Array.from(bytes);
+      else if (field.value instanceof ArrayBuffer) field.value = Uint8Array.from(bytes).buffer;
+      else if (Buffer.isBuffer(field.value)) field.value = bytes;
+      else field.value = Uint8Array.from(bytes);
+    }
+  }
+  if (includePayload && fields.payload?.value !== undefined) {
+    fields.payload.value = snapshotSubmission(fields.payload.value, false);
+  }
+  return Object.create(Object.getPrototypeOf(submission), fields);
+}
+
+function submissionHashHex(submission, expectedHash) {
+  if (submission === false) throw new TypeError("Torii submitter refused the transaction");
   if (submission === null || typeof submission !== "object") return null;
+  // Delegated submitters may acknowledge a dispatch without a receipt.
+  // An explicit refusal must never produce a successful transfer result.
+  const accepted = ownDataDescriptor(submission, "accepted", "Torii submission", "invalid_submission_response");
+  if (accepted && accepted.value !== true) {
+    throw new TypeError("Torii submission.accepted must be true when supplied");
+  }
+  if (Object.hasOwn(submission, "signature")) {
+    // The Node client attaches routing metadata outside the signed wire record.
+    const { route: _route, ...receipt } = snapshotDataFields(
+      submission,
+      new Set(["payload", "signature", "route"]),
+      "Torii submission",
+      "invalid_transaction_hash",
+    );
+    validateSubmissionReceipt(receipt, expectedHash);
+    return expectedHash;
+  }
   const direct = normalizeHashAliases(
     submission,
     SUBMISSION_HASH_ALIASES,
@@ -1187,14 +1245,6 @@ function throwIfAbortSignalAborted(signal) {
   if (aborted) throw abortReasonOrDefault(reason);
 }
 
-function abortControllerWithReason(controller, reason) {
-  if (reason === undefined) {
-    controller.abort();
-  } else {
-    controller.abort(reason);
-  }
-}
-
 function normalizeTransactionStatusOptions(options = {}) {
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
     throw new TypeError("transaction status options must be an object");
@@ -1258,8 +1308,55 @@ function normalizeTransactionStatusOptions(options = {}) {
     timeoutMs,
     maxAttempts,
     onStatus: options.onStatus ?? null,
-    signal,
+    signal: followAbortSignal(signal),
   });
+}
+
+function normalizeFinalizeOptions(rawOptions) {
+  const options = snapshotDataFields(
+    rawOptions,
+    FINALIZE_OPTION_FIELDS,
+    "finalize options",
+    "invalid_finalize_options",
+  );
+  if (options.wait !== undefined && typeof options.wait !== "boolean") {
+    throw new NexusAppError(
+      "invalid_finalize_options",
+      "finalize options.wait must be a boolean",
+    );
+  }
+  const shouldWait = options.wait !== false;
+  let statusOptions = null;
+  if (shouldWait) {
+    try {
+      const waitOptions = Object.fromEntries(
+        STATUS_WAIT_OPTION_FIELDS.map((field) => [field, options[field]]),
+      );
+      statusOptions = normalizeTransactionStatusOptions(waitOptions);
+    } catch (error) {
+      throw new NexusAppError(
+        "invalid_finalize_options",
+        "transaction status options are invalid",
+        error,
+      );
+    }
+  } else {
+    for (const field of STATUS_WAIT_OPTION_FIELDS) {
+      if (ownDataDescriptor(
+        options,
+        field,
+        "finalize options",
+        "invalid_finalize_options",
+      )) {
+        throw new NexusAppError(
+          "invalid_finalize_options",
+          `finalize options.${field} is not allowed when wait is false`,
+        );
+      }
+    }
+  }
+  throwIfStatusWaitAborted(statusOptions, shouldWait);
+  return { options, shouldWait, statusOptions };
 }
 
 function throwIfStatusWaitAborted(statusOptions, shouldWait, context = {}) {
@@ -1303,18 +1400,42 @@ async function cancelResponseBody(response, signal = null) {
   }
 }
 
-async function readBoundedResponseText(response, context, signal = null) {
+async function readBoundedResponseText(
+  response,
+  context,
+  signal = null,
+  maxBytes = MAX_TORII_RESPONSE_BYTES,
+) {
   const declaredLength = responseHeader(response, "content-length");
+  let contentEncoding;
   if (declaredLength !== null && declaredLength !== undefined) {
-    if (!/^(?:0|[1-9]\d*)$/u.test(declaredLength)) {
+    if (typeof declaredLength !== "string" || !/^(?:0|[1-9]\d*)$/u.test(declaredLength)) {
       await cancelResponseBody(response, signal);
       throw new Error(`${context} returned an invalid Content-Length`);
     }
-    if (BigInt(declaredLength) > BigInt(MAX_TORII_RESPONSE_BYTES)) {
+    if (BigInt(declaredLength) > BigInt(maxBytes)) {
       await cancelResponseBody(response, signal);
-      throw new Error(`${context} exceeds ${MAX_TORII_RESPONSE_BYTES} response bytes`);
+      throw new Error(`${context} exceeds ${maxBytes} response bytes`);
     }
+    contentEncoding = responseHeader(response, "content-encoding");
   }
+  const checkLength = (length) => {
+    if (length > maxBytes) {
+      throw new Error(`${context} exceeds ${maxBytes} response bytes`);
+    }
+    if (declaredLength != null && !matchesFetchContentLength(Number(declaredLength), length, contentEncoding)) {
+      throw new Error(`${context} Content-Length does not match its body`);
+    }
+  };
+  const decode = (bytes) => {
+    checkLength(bytes.byteLength);
+    try {
+      // Keep a BOM visible to the parser so it cannot count as an empty 202.
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch (error) {
+      throw new Error(`${context} must return valid UTF-8`, { cause: error });
+    }
+  };
   if (response?.body && typeof response.body.getReader === "function") {
     const reader = response.body.getReader();
     const chunks = [];
@@ -1325,26 +1446,33 @@ async function readBoundedResponseText(response, context, signal = null) {
           signal,
           timeoutMs: null,
         });
-        if (done) break;
-        if (!(value instanceof Uint8Array)) {
+        if (done === true) break;
+        if (done !== false || !(value instanceof Uint8Array)) {
           throw new Error(`${context} returned an invalid response stream`);
         }
-        total += value.byteLength;
-        if (total > MAX_TORII_RESPONSE_BYTES) {
-          throw new Error(`${context} exceeds ${MAX_TORII_RESPONSE_BYTES} response bytes`);
+        if (chunks.length >= MAX_TORII_RESPONSE_CHUNKS) {
+          throw new Error(`${context} returned too many response chunks`);
         }
-        chunks.push(value);
+        total += value.byteLength;
+        if (total > maxBytes) {
+          throw new Error(`${context} exceeds ${maxBytes} response bytes`);
+        }
+        // Custom transports can reuse the same storage on the next read.
+        chunks.push(new Uint8Array(value));
       }
     } catch (error) {
       try {
-        await awaitStatusWithGuards(reader.cancel(error), {
-          signal,
-          timeoutMs: null,
-        });
+        Promise.resolve(reader.cancel?.(error)).catch(() => {});
       } catch {
         // Preserve the original bounded-read failure.
       }
       throw error;
+    } finally {
+      try {
+        reader.releaseLock?.();
+      } catch {
+        // Some transports cannot release a reader with an outstanding read.
+      }
     }
     const bytes = new Uint8Array(total);
     let offset = 0;
@@ -1352,11 +1480,7 @@ async function readBoundedResponseText(response, context, signal = null) {
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch (error) {
-      throw new Error(`${context} must return valid UTF-8`, { cause: error });
-    }
+    return decode(bytes);
   }
   if (typeof response?.arrayBuffer === "function") {
     const bytes = new Uint8Array(
@@ -1365,40 +1489,17 @@ async function readBoundedResponseText(response, context, signal = null) {
         timeoutMs: null,
       }),
     );
-    if (bytes.byteLength > MAX_TORII_RESPONSE_BYTES) {
-      throw new Error(`${context} exceeds ${MAX_TORII_RESPONSE_BYTES} response bytes`);
-    }
-    try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch (error) {
-      throw new Error(`${context} must return valid UTF-8`, { cause: error });
-    }
+    return decode(bytes);
   }
   if (typeof response?.text === "function") {
     const text = await awaitStatusWithGuards(response.text(), {
       signal,
       timeoutMs: null,
     });
-    if (Buffer.byteLength(text, "utf8") > MAX_TORII_RESPONSE_BYTES) {
-      throw new Error(`${context} exceeds ${MAX_TORII_RESPONSE_BYTES} response bytes`);
-    }
+    checkLength(Buffer.byteLength(text, "utf8"));
     return text;
   }
   throw new Error(`${context} returned an unreadable response body`);
-}
-
-function parseJsonResponse(text, context) {
-  if (text === "") return null;
-  let payload;
-  try {
-    payload = JSON.parse(text);
-  } catch (error) {
-    throw new Error(`${context} must return JSON`, { cause: error });
-  }
-  if (payload !== null && (typeof payload !== "object" || Array.isArray(payload))) {
-    throw new Error(`${context} must return a JSON object or null`);
-  }
-  return payload;
 }
 
 function normalizePublicPipelineStatus(payload, context) {
@@ -1442,7 +1543,8 @@ function normalizePublicPipelineStatus(payload, context) {
     throw new TypeError(`${context}.status.kind is missing or unsupported`);
   }
   const status = { kind: payload.status.kind };
-  if (payload.status.block_height !== undefined) {
+  if (payload.status.block_height !== undefined ||
+      (status.kind === "Applied" && payload.resolved_from === "state")) {
     if (
       !Number.isSafeInteger(payload.status.block_height) ||
       payload.status.block_height <= 0
@@ -1467,16 +1569,20 @@ function normalizePublicPipelineStatus(payload, context) {
   });
 }
 
+function requirePipelineStatusIdentity(payload, expectedHash, expectedScope, context) {
+  if (payload.hash !== expectedHash) {
+    throw new TypeError(`${context}.hash must match the requested transaction`);
+  }
+  if (payload.scope !== expectedScope) {
+    throw new TypeError(`${context}.scope must be ${expectedScope}`);
+  }
+}
+
 function classifyPipelineStatus(payload, expectedHash, context) {
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
     throw new TypeError(`${context} must be an object`);
   }
-  if (payload.hash !== expectedHash) {
-    throw new TypeError(`${context}.hash must match the requested transaction`);
-  }
-  if (payload.scope !== "global") {
-    throw new TypeError(`${context}.scope must be global`);
-  }
+  requirePipelineStatusIdentity(payload, expectedHash, "global", context);
   if (
     payload.status === null ||
     typeof payload.status !== "object" ||
@@ -1491,22 +1597,22 @@ function classifyPipelineStatus(payload, expectedHash, context) {
   if (!PIPELINE_STATUS_SOURCES.has(resolvedFrom)) {
     throw new TypeError(`${context}.resolved_from is unsupported`);
   }
-  if (kind === "Applied") {
+  if (payload.status.block_height !== undefined || (kind === "Applied" && resolvedFrom === "state")) {
     if (
       !Number.isSafeInteger(payload.status.block_height) ||
       payload.status.block_height <= 0
     ) {
       throw new TypeError(
-        `${context} Applied status must have a positive block height`,
+        `${context} ${kind} status must have a positive block height`,
       );
     }
   }
   return { kind, resolvedFrom };
 }
 
-function requireAuthoritativeAppliedStatus(payload, expectedHash, context) {
+function requireAuthoritativeAppliedStatus(snapshot, expectedHash, context) {
   const { kind, resolvedFrom } = classifyPipelineStatus(
-    payload,
+    snapshot,
     expectedHash,
     context,
   );
@@ -1515,69 +1621,22 @@ function requireAuthoritativeAppliedStatus(payload, expectedHash, context) {
       `${context} must be state-resolved Applied finality`,
     );
   }
-  return payload;
+  Object.freeze(snapshot.status);
+  return Object.freeze(snapshot);
 }
 
-function delayWithSignal(milliseconds, signal) {
-  if (signal === null) {
-    return milliseconds === 0
-      ? Promise.resolve()
-      : new Promise((resolve) => setTimeout(resolve, milliseconds));
-  }
-  try {
-    throwIfAbortSignalAborted(signal);
-  } catch (error) {
-    return Promise.reject(error);
-  }
-  if (milliseconds === 0) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let timer = null;
-    const cleanup = () => {
-      if (timer !== null) clearTimeout(timer);
-      try {
-        removeAbortSignalListener(signal, onAbort);
-      } catch {
-        // Listener cleanup is best-effort after the delay has settled.
-      }
-    };
-    const finish = (callback, value) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      callback(value);
-    };
-    const onAbort = () => {
-      try {
-        const { reason } = abortSignalState(signal);
-        finish(reject, abortReasonOrDefault(reason));
-      } catch (error) {
-        finish(reject, error);
-      }
-    };
-    try {
-      addAbortSignalListener(signal, onAbort);
-      throwIfAbortSignalAborted(signal);
-    } catch (error) {
-      finish(reject, error);
-      return;
-    }
-    timer = setTimeout(() => finish(resolve), milliseconds);
-  });
-}
-
-function awaitStatusWithGuards(value, statusOptions) {
-  const { signal, timeoutMs } = statusOptions;
-  if (signal === null && timeoutMs === null) return Promise.resolve(value);
+function awaitStatusWithGuards(value, statusOptions, startedAt) {
+  const { signal, timeoutMs, snapshot, discard, preferReady } = statusOptions;
+  if (!snapshot && signal === null && timeoutMs === null) return Promise.resolve(value);
   return new Promise((resolve, reject) => {
     let settled = false;
     let timeout = null;
-    const deadline = timeoutMs === null ? null : Date.now() + timeoutMs;
+    const deadline = timeoutMs === null ? null : (startedAt ?? performance.now()) + timeoutMs;
     const cleanup = () => {
       if (timeout !== null) clearTimeout(timeout);
       if (signal !== null) {
         try {
-          removeAbortSignalListener(signal, onAbort);
+          removeAbortSignalListener(signal, listener);
         } catch {
           // Listener cleanup is best-effort after the wait has settled.
         }
@@ -1597,17 +1656,38 @@ function awaitStatusWithGuards(value, statusOptions) {
         finish(reject, error);
       }
     };
+    const listener = preferReady ? () => queueMicrotask(onAbort) : onAbort;
+    const expire = () => finish(reject, BrowserTransactionStatusTimeoutError.elapsed(timeoutMs));
     // Observe the underlying promise before any synchronous abort path can
     // settle this guard. A late rejection must never become unhandled merely
     // because cancellation won the race.
     Promise.resolve(value).then(
-      (result) => finish(resolve, result),
+      (result) => {
+        if (settled) {
+          discard?.(result);
+          return;
+        }
+        // Snapshot in the first reaction, before a transport can recycle the
+        // record. Keep validation errors distinct from transport failures.
+        if (deadline !== null && performance.now() >= deadline) expire();
+        else if (!snapshot) finish(resolve, result);
+        else {
+          try {
+            finish(resolve, { original: result, value: snapshot(result) });
+          } catch (error) {
+            finish(resolve, { original: result, error });
+          }
+        }
+      },
       (error) => finish(reject, error),
     );
     if (signal !== null) {
       try {
-        addAbortSignalListener(signal, onAbort);
-        throwIfAbortSignalAborted(signal);
+        // An already returned acknowledgement still counts if the submitter
+        // cancelled synchronously. A pending dispatch remains uncertain.
+        addAbortSignalListener(signal, listener);
+        if (preferReady && abortSignalState(signal).aborted) listener();
+        else throwIfAbortSignalAborted(signal);
       } catch (error) {
         finish(reject, error);
         return;
@@ -1615,34 +1695,11 @@ function awaitStatusWithGuards(value, statusOptions) {
     }
     const scheduleTimeout = () => {
       if (deadline === null || settled) return;
-      const remaining = Math.max(0, deadline - Date.now());
-      timeout = setTimeout(() => {
-        if (Date.now() < deadline) {
-          scheduleTimeout();
-          return;
-        }
-        finish(
-          reject,
-          new BrowserTransactionStatusTimeoutError(
-            `transaction status did not reach state-resolved Applied finality within ${timeoutMs}ms`,
-            null,
-            null,
-          ),
-        );
-      }, Math.min(remaining, 2_147_483_647));
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) expire();
+      else timeout = setTimeout(scheduleTimeout, Math.min(remaining, 2_147_483_647));
     };
-    if (timeoutMs === 0) {
-      finish(
-        reject,
-        new BrowserTransactionStatusTimeoutError(
-          "transaction status did not reach state-resolved Applied finality within 0ms",
-          null,
-          null,
-        ),
-      );
-    } else if (deadline !== null) {
-      scheduleTimeout();
-    }
+    scheduleTimeout();
   });
 }
 
@@ -1656,6 +1713,14 @@ class BrowserTransactionRejectedError extends Error {
 }
 
 class BrowserTransactionStatusTimeoutError extends Error {
+  static elapsed(timeoutMs, attempts = null, payload = null) {
+    return new BrowserTransactionStatusTimeoutError(
+      `transaction status did not reach state-resolved Applied finality within ${timeoutMs}ms`,
+      attempts,
+      payload,
+    );
+  }
+
   constructor(message, attempts, payload) {
     super(message);
     this.name = "BrowserTransactionStatusTimeoutError";
@@ -1665,9 +1730,10 @@ class BrowserTransactionStatusTimeoutError extends Error {
 }
 
 class BrowserToriiPipelineClient {
-  constructor(baseUrl, fetchImpl) {
+  constructor(baseUrl, fetchImpl, chainDiscriminant) {
     this.baseUrl = normalizeToriiBaseUrl(baseUrl);
     this.fetchImpl = fetchImpl ?? globalThis.fetch?.bind(globalThis);
+    this.chainDiscriminant = chainDiscriminant;
     if (typeof this.fetchImpl !== "function") {
       throw new TypeError("browser Nexus Torii submission requires fetch");
     }
@@ -1675,119 +1741,94 @@ class BrowserToriiPipelineClient {
 
   async _open(path, init, externalSignal) {
     const controller = new AbortController();
-    let externalListenerAttached = false;
-    const detachExternalListener = () => {
-      if (!externalListenerAttached) return;
-      externalListenerAttached = false;
-      try {
-        removeAbortSignalListener(externalSignal, onAbort);
-      } catch {
-        // Listener cleanup is best-effort once the request is closed.
-      }
-    };
-    const onAbort = () => {
-      try {
-        const { reason } = abortSignalState(externalSignal);
-        abortControllerWithReason(controller, reason);
-      } catch (error) {
-        controller.abort(error);
-      }
-    };
-    if (externalSignal !== undefined && externalSignal !== null) {
-      const initial = abortSignalState(externalSignal);
-      if (initial.aborted) {
-        abortControllerWithReason(controller, initial.reason);
-      } else {
-        externalListenerAttached = true;
-        try {
-          addAbortSignalListener(externalSignal, onAbort);
-          const registered = abortSignalState(externalSignal);
-          if (registered.aborted) onAbort();
-        } catch (error) {
-          detachExternalListener();
-          throw error;
-        }
-      }
-    }
+    if (externalSignal != null) abortSignalState(externalSignal);
+    const signal = externalSignal == null ? controller.signal
+      : AbortSignal.any([externalSignal, controller.signal]);
     const timeout = setTimeout(
       () => controller.abort(new Error("Torii request timed out")),
       DEFAULT_TORII_REQUEST_TIMEOUT_MS,
     );
     try {
-      throwIfAbortSignalAborted(controller.signal);
+      throwIfAbortSignalAborted(signal);
+      const url = new URL(`${this.baseUrl}${path}`).href;
       const response = await awaitStatusWithGuards(
-        this.fetchImpl(new URL(`${this.baseUrl}${path}`).toString(), {
+        this.fetchImpl(url, {
           credentials: "omit",
           redirect: "error",
           referrerPolicy: "no-referrer",
           ...init,
-          signal: controller.signal,
+          // Fetch listeners must not suppress the response deadline.
+          signal: followAbortSignal(signal),
         }),
-        { signal: controller.signal, timeoutMs: null },
+        { signal, timeoutMs: null, discard: (late) => { void cancelResponseBody(late, signal); } },
       );
       if (!response || !Number.isInteger(response.status)) {
         throw new Error("Torii fetch returned an invalid response");
       }
+      if (response.redirected === true) {
+        await cancelResponseBody(response, signal);
+        throwIfAbortSignalAborted(signal);
+        throw new Error("Torii refused a redirected response");
+      }
+      if (response.url && response.url !== url) {
+        await cancelResponseBody(response, signal);
+        throwIfAbortSignalAborted(signal);
+        const context = init.method === "GET" ? "transaction status" : "transaction receipt";
+        throw new TypeError(`${context} URL differs from the configured pipeline endpoint`);
+      }
       return {
         response,
-        signal: controller.signal,
+        signal,
         close: () => {
           clearTimeout(timeout);
-          detachExternalListener();
           controller.abort(new Error("Torii response closed"));
         },
       };
     } catch (error) {
       clearTimeout(timeout);
-      detachExternalListener();
       throw error;
     }
   }
 
-  async submitTransaction(payload) {
+  async submitTransaction(payload, { signal } = {}) {
     const signedTransaction = toBuffer(payload, "signed transaction", {
       maxBytes: MAX_SIGNED_TRANSACTION_BYTES,
     });
-    if (signedTransaction.length < 2) {
-      throw new TypeError("signed transaction must not be empty");
-    }
+    const hash = canonicalSignedTransactionHashHex(signedTransaction, this.chainDiscriminant);
+    const path = "/v1/pipeline/transactions";
     const request = await this._open(
-      "/v1/pipeline/transactions",
+      path,
       {
         method: "POST",
         cache: "no-store",
         headers: {
-          Accept: "application/json, application/x-norito",
+          Accept: "application/json",
           "Content-Type": "application/x-norito",
         },
         body: Buffer.from(signedTransaction),
       },
+      signal,
     );
     try {
       const { response, signal } = request;
-      if (![200, 201, 202, 204].includes(response.status)) {
+      if (response.status !== 202) {
         await cancelResponseBody(response, signal);
         throwIfAbortSignalAborted(signal);
         throw new Error(`Torii transaction submission returned HTTP ${response.status}`);
       }
-      if (response.status === 204) {
+      try {
+        requireSubmissionReceiptHeaders((name) => responseHeader(response, name), hash);
+      } catch (error) {
         await cancelResponseBody(response, signal);
         throwIfAbortSignalAborted(signal);
-        return null;
-      }
-      const contentType = responseHeader(response, "content-type")?.toLowerCase() ?? "";
-      if (contentType.includes("application/x-norito")) {
-        await cancelResponseBody(response, signal);
-        throwIfAbortSignalAborted(signal);
-        return null;
+        throw error;
       }
       const text = await readBoundedResponseText(
         response,
         "Torii submission",
         signal,
       );
-      if (text === "") return null;
-      return parseJsonResponse(text, "Torii submission");
+      return parseSubmissionReceiptJson(text, responseHeader(response, "content-type"), hash);
     } finally {
       request.close();
     }
@@ -1824,8 +1865,19 @@ class BrowserToriiPipelineClient {
     try {
       const { response, signal } = request;
       if (response.status === 404) {
-        await cancelResponseBody(response, signal);
+        const text = await readBoundedResponseText(
+          response,
+          "Torii transaction status",
+          signal,
+          PIPELINE_STATUS_MISS_MAX_BYTES,
+        );
         throwIfAbortSignalAborted(signal);
+        assertPipelineTransactionStatusMiss(
+          text,
+          responseHeader(response, "content-type"),
+          hash,
+          scope,
+        );
         return null;
       }
       if (response.status !== 200) {
@@ -1833,15 +1885,27 @@ class BrowserToriiPipelineClient {
         throwIfAbortSignalAborted(signal);
         throw new Error(`Torii transaction status returned HTTP ${response.status}`);
       }
+      try {
+        requireNoRejectionCode((name) => responseHeader(response, name), "Torii transaction status");
+        if (!isExactJsonMediaType(responseHeader(response, "content-type"))) {
+          throw new TypeError("Torii transaction status must use application/json");
+        }
+      } catch (error) {
+        await cancelResponseBody(response, signal);
+        throwIfAbortSignalAborted(signal);
+        throw error;
+      }
       const text = await readBoundedResponseText(
         response,
         "Torii transaction status",
         signal,
       );
-      return normalizePublicPipelineStatus(
-        parseJsonResponse(text, "Torii transaction status"),
+      const payload = normalizePublicPipelineStatus(
+        text === "" ? null : parseStrictLosslessIntegerJson(text, "Torii transaction status"),
         "Torii transaction status",
       );
+      requirePipelineStatusIdentity(payload, hash, scope, "Torii transaction status");
+      return payload;
     } finally {
       request.close();
     }
@@ -1849,135 +1913,28 @@ class BrowserToriiPipelineClient {
 
   async waitForTransactionStatus(hashHex, options = {}) {
     const normalized = normalizeTransactionStatusOptions(options);
-    const controller = new AbortController();
-    let externalListenerAttached = false;
-    let timeout = null;
-    const startedAt = Date.now();
-    const deadline =
-      normalized.timeoutMs === null
-        ? null
-        : startedAt + normalized.timeoutMs;
-    let attempts = 0;
-    let lastPayload = null;
-    const timeoutError = () =>
-      new BrowserTransactionStatusTimeoutError(
-        `transaction status did not reach state-resolved Applied finality within ${normalized.timeoutMs}ms`,
-        attempts,
-        lastPayload,
-      );
-    const throwIfDeadlineReached = () => {
-      if (deadline !== null && Date.now() >= deadline) {
-        throw timeoutError();
-      }
-    };
-    const onExternalAbort = () => {
-      try {
-        const { reason } = abortSignalState(normalized.signal);
-        abortControllerWithReason(controller, reason);
-      } catch (error) {
-        controller.abort(error);
-      }
-    };
-    const cleanup = () => {
-      if (timeout !== null) clearTimeout(timeout);
-      if (externalListenerAttached) {
-        externalListenerAttached = false;
-        try {
-          removeAbortSignalListener(normalized.signal, onExternalAbort);
-        } catch {
-          // Listener cleanup is best-effort after polling has settled.
+    return pollPipelineTransactionStatus({
+      ...normalized,
+      subscribeAbort: (signal, interrupt) => {
+        throwIfAbortSignalAborted(signal);
+        const onAbort = () => interrupt(abortReasonOrDefault(abortSignalState(signal).reason));
+        addAbortSignalListener(signal, onAbort);
+        return () => removeAbortSignalListener(signal, onAbort);
+      },
+      read: (signal) => this.getTransactionStatus(hashHex, { scope: "global", signal }),
+      classify: (payload) => classifyPipelineStatus(payload, hashHex, "transaction status response"),
+      statusError: (kind, payload) => new BrowserTransactionRejectedError(kind, payload),
+      timeoutError: (attempts, payload, attemptsExhausted) => {
+        if (!attemptsExhausted) {
+          return BrowserTransactionStatusTimeoutError.elapsed(normalized.timeoutMs, attempts, payload);
         }
-      }
-    };
-    const scheduleTimeout = () => {
-      if (deadline === null || abortSignalState(controller.signal).aborted) return;
-      const remaining = Math.max(0, deadline - Date.now());
-      timeout = setTimeout(() => {
-        if (Date.now() < deadline) {
-          scheduleTimeout();
-          return;
-        }
-        controller.abort(timeoutError());
-      }, Math.min(remaining, 2_147_483_647));
-    };
-    try {
-      if (normalized.signal !== null) {
-        const initial = abortSignalState(normalized.signal);
-        if (initial.aborted) {
-          abortControllerWithReason(controller, initial.reason);
-        } else {
-          externalListenerAttached = true;
-          try {
-            addAbortSignalListener(normalized.signal, onExternalAbort);
-            const registered = abortSignalState(normalized.signal);
-            if (registered.aborted) onExternalAbort();
-          } catch (error) {
-            cleanup();
-            throw error;
-          }
-        }
-      }
-      if (
-        normalized.timeoutMs === 0 &&
-        !abortSignalState(controller.signal).aborted
-      ) {
-        controller.abort(timeoutError());
-      } else {
-        scheduleTimeout();
-      }
-      while (true) {
-        throwIfAbortSignalAborted(controller.signal);
-        throwIfDeadlineReached();
-        attempts += 1;
-        lastPayload = await this.getTransactionStatus(hashHex, {
-          scope: "global",
-          signal: controller.signal,
-        });
-        throwIfAbortSignalAborted(controller.signal);
-        throwIfDeadlineReached();
-        const resolution =
-          lastPayload === null
-            ? null
-            : classifyPipelineStatus(
-                lastPayload,
-                hashHex,
-                "transaction status response",
-              );
-        const status = resolution?.kind ?? null;
-        if (normalized.onStatus) {
-          const callback = Promise.resolve().then(() =>
-            Reflect.apply(normalized.onStatus, undefined, [
-              status,
-              lastPayload,
-              attempts,
-            ]),
-          );
-          await awaitStatusWithGuards(callback, {
-            signal: controller.signal,
-            timeoutMs: null,
-          });
-        }
-        throwIfAbortSignalAborted(controller.signal);
-        throwIfDeadlineReached();
-        if (status === "Applied" && resolution.resolvedFrom === "state") {
-          return lastPayload;
-        }
-        const isFixedFailure = status === "Rejected" || status === "Expired";
-        if (isFixedFailure) {
-          throw new BrowserTransactionRejectedError(status, lastPayload);
-        }
-        if (normalized.maxAttempts !== null && attempts >= normalized.maxAttempts) {
-          throw new BrowserTransactionStatusTimeoutError(
-            `transaction status did not reach state-resolved Applied finality after ${attempts} attempts`,
-            attempts,
-            lastPayload,
-          );
-        }
-        await delayWithSignal(normalized.intervalMs, controller.signal);
-      }
-    } finally {
-      cleanup();
-    }
+        return new BrowserTransactionStatusTimeoutError(
+          `transaction status did not reach state-resolved Applied finality after ${attempts} attempts`,
+          attempts,
+          payload,
+        );
+      },
+    });
   }
 }
 
@@ -2058,6 +2015,7 @@ export class NexusAppClient {
         ? new BrowserToriiPipelineClient(
             config.toriiBaseUrl ?? config.baseUrl,
             config.fetchImpl,
+            config.chainDiscriminant,
           )
         : null);
   }
@@ -2389,19 +2347,6 @@ export class NexusAppClient {
         "transfer input requires a signature-bound feePayment intent",
       );
     }
-    const payloadInput = {
-      networkId,
-      networkPrefix: chainDiscriminant,
-      authority,
-      sourceAssetHoldingId,
-      quantity,
-      destinationAccountId,
-      metadata: input.metadata ?? null,
-      creationTimeMs: input.creationTimeMs ?? null,
-      ttlMs: input.ttlMs ?? null,
-      nonce: input.nonce ?? null,
-      feePayment: input.feePayment,
-    };
     let transactionCodec;
     let payloadBuilder = null;
     let payloadHasher = null;
@@ -2431,8 +2376,25 @@ export class NexusAppClient {
         }
       }
     }
+    let draftInput;
     let payloadResult;
     try {
+      const timing = normalizeTransactionTiming(input);
+      // Preserve explicit integers losslessly. Only the clock and default TTL
+      // are converted back to numbers for the public draft input.
+      draftInput = {
+        networkId,
+        authority,
+        sourceAssetHoldingId,
+        quantity,
+        destinationAccountId,
+        metadata: input.metadata ?? null,
+        creationTimeMs: input.creationTimeMs ?? Number(timing.creationTimeMs),
+        ttlMs: input.ttlMs ?? Number(timing.ttlMs),
+        nonce: input.nonce ?? null,
+        feePayment: input.feePayment,
+      };
+      const payloadInput = { ...draftInput, networkPrefix: chainDiscriminant };
       payloadResult =
         payloadBuilder === null
           ? defaultBuildTransferPayload(payloadInput)
@@ -2501,7 +2463,7 @@ export class NexusAppClient {
       "transfer signing public key",
     );
     return {
-      input: { ...payloadInput, signingPublicKey },
+      input: { ...draftInput, signingPublicKey },
       signable: {
         networkId,
         networkPrefix: chainDiscriminant,
@@ -2514,7 +2476,12 @@ export class NexusAppClient {
     };
   }
 
-  async requestSignature(session, signable) {
+  async requestSignature(session, signable, options = {}) {
+    const { signal = null } = snapshotDataFields(
+      options, SIGNATURE_OPTION_FIELDS, "signature options", "invalid_signature_options",
+    );
+    const guard = { signal: followAbortSignal(signal), timeoutMs: null };
+    throwIfStatusWaitAborted(guard, true);
     const chainDiscriminant = this.requireAccountChainDiscriminant();
     const normalizedSession = normalizeConnectSession(session);
     const configuredAuthority = normalizeAliasFamily(
@@ -2598,20 +2565,23 @@ export class NexusAppClient {
     try {
       const connect = this.connect;
       const requestSignature = connect?.requestSignature;
-      injected = await maybeInvoke(
+      throwIfStatusWaitAborted(guard, true);
+      injected = await awaitStatusWithGuards(maybeInvoke(
         requestSignature,
         connect,
         normalizedSession,
         copyValidatedSignable(canonicalSignable),
         this.config,
-      );
+      ), guard);
     } catch (error) {
+      throwIfStatusWaitAborted(guard, true);
       throw new NexusAppError(
         "wallet_signature_failed",
         "wallet signature request failed",
         error,
       );
     }
+    throwIfStatusWaitAborted(guard, true);
     if (injected !== undefined) {
       return validateTransactionSignature(canonicalSignable, normalizeSignature(injected, canonicalSignable.signatureAlgorithm));
     }
@@ -2634,60 +2604,24 @@ export class NexusAppClient {
     }
     let signature;
     try {
-      signature = await Reflect.apply(signTransaction, appSession, [
+      throwIfStatusWaitAborted(guard, true);
+      signature = await awaitStatusWithGuards(Reflect.apply(signTransaction, appSession, [
         Buffer.from(canonicalSignable.payloadBytes),
-      ]);
+      ]), guard);
     } catch (error) {
+      throwIfStatusWaitAborted(guard, true);
       throw new NexusAppError(
         "wallet_signature_failed",
         "Connect wallet signature request failed",
         error,
       );
     }
+    throwIfStatusWaitAborted(guard, true);
     return validateTransactionSignature(canonicalSignable, normalizeSignature(signature, canonicalSignable.signatureAlgorithm));
   }
 
-  async finalizeAndSubmit(signable, signature, options = {}) {
-    options = snapshotDataFields(
-      options,
-      FINALIZE_OPTION_FIELDS,
-      "finalize options",
-      "invalid_finalize_options",
-    );
-    if (options.wait !== undefined && typeof options.wait !== "boolean") {
-      throw new NexusAppError(
-        "invalid_finalize_options",
-        "finalize options.wait must be a boolean",
-      );
-    }
-    const shouldWait = options.wait !== false;
-    let statusOptions = null;
-    if (shouldWait) {
-      try {
-        statusOptions = normalizeTransactionStatusOptions(options);
-      } catch (error) {
-        throw new NexusAppError(
-          "invalid_finalize_options",
-          "transaction status options are invalid",
-          error,
-        );
-      }
-    } else {
-      for (const field of STATUS_WAIT_OPTION_FIELDS) {
-        if (ownDataDescriptor(
-          options,
-          field,
-          "finalize options",
-          "invalid_finalize_options",
-        )) {
-          throw new NexusAppError(
-            "invalid_finalize_options",
-            `finalize options.${field} is not allowed when wait is false`,
-          );
-        }
-      }
-    }
-    throwIfStatusWaitAborted(statusOptions, shouldWait);
+  async finalizeAndSubmit(signable, signature, rawOptions = {}) {
+    const { options, shouldWait, statusOptions } = normalizeFinalizeOptions(rawOptions);
     signable = snapshotDataFields(
       signable,
       SIGNABLE_FIELDS,
@@ -2872,11 +2806,14 @@ export class NexusAppClient {
       );
     }
     throwIfStatusWaitAborted(statusOptions, shouldWait);
-    let submission;
+    let acknowledgement;
     try {
-      submission = await Reflect.apply(submitTransaction, toriiClient, [
-        finalized.signedTransaction,
-      ]);
+      const signal = statusOptions?.signal ?? null;
+      const args = [Buffer.from(finalized.signedTransaction)];
+      if (signal) args.push({ signal: followAbortSignal(signal) });
+      acknowledgement = await awaitStatusWithGuards(Reflect.apply(submitTransaction, toriiClient, args), {
+        signal, timeoutMs: null, snapshot: snapshotSubmission, preferReady: true,
+      });
     } catch (error) {
       throw new NexusAppError(
         "submission_outcome_unknown",
@@ -2889,6 +2826,7 @@ export class NexusAppClient {
         },
       );
     }
+    const { original: submission, value: receipt } = acknowledgement;
     const submittedContext = {
       phase: "submission",
       submissionState: "submitted",
@@ -2897,7 +2835,8 @@ export class NexusAppClient {
     };
     let submittedHashHex;
     try {
-      submittedHashHex = submissionHashHex(submission);
+      if (Object.hasOwn(acknowledgement, "error")) throw acknowledgement.error;
+      submittedHashHex = submissionHashHex(receipt, finalized.hashHex);
     } catch (error) {
       throw new NexusAppError(
         "invalid_submission_response",
@@ -2922,15 +2861,40 @@ export class NexusAppClient {
         signedTransactionHashHex: finalized.hashHex,
         submission,
       };
-      throwIfStatusWaitAborted(statusOptions, true, waitContext);
+      const startedAt = performance.now();
+      const { timeoutMs } = statusOptions;
+      // The waiter can run synchronously. Snapshotting and validating its
+      // result also count against the original budget.
+      const checkWait = () => {
+        throwIfStatusWaitAborted(statusOptions, true, waitContext);
+        if (timeoutMs !== null && performance.now() - startedAt >= timeoutMs) {
+          throw new NexusAppError(
+            "status_wait_timeout",
+            "transaction status wait timed out",
+            BrowserTransactionStatusTimeoutError.elapsed(timeoutMs),
+            waitContext,
+          );
+        }
+      };
+      checkWait();
+      // Keep the guard's signal private. A delegated waiter can stop event
+      // propagation, and a local deadline should also stop its pending read.
+      const deadlineController = timeoutMs === null ? null : new AbortController();
+      const signals = [statusOptions.signal, deadlineController?.signal].filter(Boolean);
+      const waiterOptions = Object.freeze({
+        ...statusOptions,
+        signal: signals.length ? AbortSignal.any(signals) : null,
+      });
+      let observation;
       try {
         const pendingStatus = Reflect.apply(waitForTransactionStatus, toriiClient, [
           finalized.hashHex,
-          statusOptions,
+          waiterOptions,
         ]);
-        status = await awaitStatusWithGuards(
+        observation = await awaitStatusWithGuards(
           pendingStatus,
-          statusOptions,
+          { ...statusOptions, snapshot: structuredClone },
+          startedAt,
         );
       } catch (error) {
         throwIfStatusWaitAborted(statusOptions, true, waitContext);
@@ -2943,6 +2907,7 @@ export class NexusAppClient {
             message = "transaction reached a fixed failure status";
             observedStatus = error.status;
           } else if (error instanceof BrowserTransactionStatusTimeoutError) {
+            deadlineController?.abort(error);
             code = "status_wait_timeout";
             message = "transaction status wait timed out";
             observedStatus = error.payload;
@@ -2950,6 +2915,8 @@ export class NexusAppClient {
         } catch {
           // Hostile rejection values remain opaque causes.
         }
+        // Keep the original timeout payload when the poller supplied one.
+        if (code !== "status_wait_timeout") checkWait();
         throw new NexusAppError(
           code,
           message,
@@ -2962,33 +2929,35 @@ export class NexusAppClient {
           },
         );
       }
+      checkWait();
       try {
-        requireAuthoritativeAppliedStatus(
-          status,
+        if (Object.hasOwn(observation, "error")) throw observation.error;
+        status = requireAuthoritativeAppliedStatus(
+          observation.value,
           finalized.hashHex,
           "Torii status waiter response",
         );
       } catch (error) {
+        checkWait();
         throw new NexusAppError(
           "status_wait_non_applied",
           "Torii status waiter returned before exact Applied execution finality",
           error,
-          {
-            ...waitContext,
-            status,
-          },
+          { ...waitContext, status: observation.value ?? observation.original },
         );
       }
+      checkWait();
     }
     return {
       signedTransaction: finalized.signedTransaction,
       signedTransactionHashHex: finalized.hashHex,
-      submission,
+      submission: receipt,
       status,
     };
   }
 
-  async transferWithWallet(session, input, options = {}) {
+  async transferWithWallet(session, input, rawOptions = {}) {
+    const { options, shouldWait, statusOptions } = normalizeFinalizeOptions(rawOptions);
     const chainDiscriminant = this.requireAccountChainDiscriminant();
     input = snapshotDataFields(
       input,
@@ -3062,8 +3031,23 @@ export class NexusAppClient {
       authority,
       signingPublicKey,
     });
-    const signature = await this.requestSignature(normalizedSession, draft.signable);
-    return this.finalizeAndSubmit(draft.signable, signature, options);
+    throwIfStatusWaitAborted(statusOptions, shouldWait);
+    const signal = statusOptions?.signal ?? null;
+    const signable = draft.signable;
+    let signature;
+    try {
+      const sign = this.requestSignature;
+      throwIfStatusWaitAborted(statusOptions, shouldWait);
+      const pending = Reflect.apply(sign, this, [normalizedSession, signable, { signal: followAbortSignal(signal) }]);
+      signature = await awaitStatusWithGuards(pending, { signal, timeoutMs: null });
+    } catch (error) {
+      throwIfStatusWaitAborted(statusOptions, shouldWait);
+      throw error;
+    }
+    throwIfStatusWaitAborted(statusOptions, shouldWait);
+    const finalize = this.finalizeAndSubmit;
+    throwIfStatusWaitAborted(statusOptions, shouldWait);
+    return Reflect.apply(finalize, this, [signable, signature, options]);
   }
 }
 

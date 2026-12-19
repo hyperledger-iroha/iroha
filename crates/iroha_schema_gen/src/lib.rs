@@ -101,6 +101,8 @@ macro_rules! schema_types {
             iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1,
             iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1,
             iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
+            // Separate original-genesis grant and four-validator plan for test networks.
+            iroha_data_model::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
             iroha_data_model::smart_contract::ContractArtifactId,
             // Current finalized provider authority and signed discovery material.
             iroha_data_model::sorafs::provider_admission::discovery::ProviderDiscoveryProofV1,
@@ -461,6 +463,19 @@ mod tests {
         assert!(schemas.contains_key::<SorafsRepairCertificateV1>());
         assert!(schemas.contains_key::<SorafsRepairPlanV1>());
         assert!(schemas.contains_key::<SorafsBootstrapPayloadV1>());
+    }
+    #[test]
+    fn parliament_candidate_activation_exports_the_complete_signed_plan() {
+        use iroha_data_model::{
+            isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
+            runtime::parliament_candidate_activation::{
+                ParliamentCandidateActivationCertificateV1, ParliamentCandidateActivationPlanV1,
+            },
+        };
+        let schemas = super::build_schemas();
+        assert!(schemas.contains_key::<ScheduleParliamentCandidateActivationV1>());
+        assert!(schemas.contains_key::<ParliamentCandidateActivationCertificateV1>());
+        assert!(schemas.contains_key::<ParliamentCandidateActivationPlanV1>());
     }
     #[test]
     fn no_extra_or_missing_schemas() {

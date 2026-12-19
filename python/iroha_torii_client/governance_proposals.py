@@ -64,7 +64,7 @@ _SCCP_PARAMETER_BOUNDS = {
     "committee_heartbeat_ms": (3_600_000, _JSON_SAFE_UINT_MAX),
     "forgery_evidence_grace_ms": (86_400_000, 2_592_000_000),
     "destination_progress_cap_ms": (0, 2_592_000_000),
-    "outbound_ttl_ms": (86_400_000, 7_776_000_000),
+    "outbound_ttl_ms": (86_400_000, 2_502_000_000),
     "max_exempt_transactions_per_block": (8, 1024),
     "fast_pause_panel_seats": (5, 9),
     "fast_pause_panel_term_ms": (3_600_000, _JSON_SAFE_UINT_MAX),
@@ -571,6 +571,9 @@ def _sccp_parameters(value: Any, context: str) -> None:
         raise TypeError(f"{context}.fast_pause_panel_seats must be 5, 7 or 9")
     # Python integer arithmetic preserves every joint bound exactly.
     floor = record["fast_pause_hold_ms"] + 2 * record["committee_heartbeat_ms"] + 86_400_000
+    send_horizon = record["outbound_ttl_ms"] + record["committee_heartbeat_ms"] + 86_400_000
+    if record["committee_validity_ms"] < send_horizon:
+        raise TypeError(f"{context}.outbound_ttl_ms must leave one heartbeat and the pin margin")
     if record["committee_validity_ms"] < floor:
         raise TypeError(
             f"{context}.committee_validity_ms is below the hold, heartbeat and pin margin"

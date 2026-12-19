@@ -3,9 +3,11 @@ pub use self::model::SettlementId;
 mod atomic;
 mod id;
 mod payment_projection;
+mod payment_return;
 pub use payment_projection::{
     AtomicPaymentProjectionError, project_atomic_payment_receipt_unverified,
 };
+pub use payment_return::{NativePaymentPartialReturnLink, NativePaymentReturnLink};
 #[cfg(test)]
 mod id_tests;
 use super::*;
@@ -355,14 +357,25 @@ pub fn fx_corridor_escrow_account_id_v1(
     corridor_id: &FxCorridorId,
     asset_definition_id: &AssetDefinitionId,
 ) -> AccountId {
-    let corridor_id = corridor_id.encode();
-    let asset_definition_id = asset_definition_id.encode();
+    // The bare V1 compact layout frames each UUID byte with a one-byte
+    // length. Both lengths enclosing the bounded name fit in two bytes.
+    // Each data space contains one framed u64. Each of the four remaining
+    // corridor fields has a one-byte outer length.
+    const ASSET_BYTES: usize = 16 * 2;
+    const CORRIDOR_BYTES: usize =
+        2 + 2 + iroha_model_base::name::MAX_NAME_BYTES + 2 * (1 + 8) + 2 * ASSET_BYTES + 4;
+    let mut corridor = [0; CORRIDOR_BYTES];
+    let mut asset = [0; ASSET_BYTES];
+    let corridor_len = norito::codec::encode_adaptive_into(corridor_id, &mut &mut corridor[..])
+        .expect("bounded compact FX corridor");
+    let asset_len = norito::codec::encode_adaptive_into(asset_definition_id, &mut &mut asset[..])
+        .expect("bounded compact FX asset");
     AccountId::protocol(
         crate::account::protocol_domains::FX_CORRIDOR_ESCROW,
         &[
             network_id.as_bytes(),
-            corridor_id.as_slice(),
-            asset_definition_id.as_slice(),
+            &corridor[..corridor_len],
+            &asset[..asset_len],
         ],
     )
 }
@@ -428,7 +441,7 @@ impl FxCorridorPolicyRegistry {
     pub fn from_custom_parameter(
         custom: &crate::parameter::CustomParameter,
     ) -> Result<Option<Self>, norito::Error> {
-        if custom.id() != &Self::parameter_id() {
+        if custom.id().name().as_ref() != Self::PARAMETER_ID_STR {
             return Ok(None);
         }
         Ok(Some(custom.payload().try_into_any_norito::<Self>()?))
@@ -1479,6 +1492,53 @@ mod tests {
         let derived = fx_corridor_escrow_account_id_v1(&network, &corridor, asset);
         assert_eq!(derived, expected);
         assert_eq!(derived.class(), crate::account::AccountClass::Protocol);
+    }
+
+    #[test]
+    fn fx_escrow_preserves_exact_compact_fields_under_all_caller_layouts() {
+        use norito::core::{WireLayout, WireLayoutGuard};
+        let network =
+            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"fx-network")));
+        let mut corridor = fx_policy().corridor_id();
+        let asset = &corridor.destination_asset_definition_id;
+        for length in [1, 126, 127, 128, iroha_model_base::name::MAX_NAME_BYTES] {
+            corridor.policy_id = "x".repeat(length).parse().unwrap();
+            let expected = AccountId::protocol(
+                crate::account::protocol_domains::FX_CORRIDOR_ESCROW,
+                &[network.as_bytes(), &corridor.encode(), &asset.encode()],
+            );
+            for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                let _layout = WireLayoutGuard::enter(layout);
+                assert_eq!(
+                    fx_corridor_escrow_account_id_v1(&network, &corridor, asset),
+                    expected
+                );
+                assert_eq!(norito::core::effective_layout(), layout);
+            }
+        }
+    }
+
+    #[test]
+    fn fx_registry_checks_exact_parameter_name_before_decoding() {
+        use crate::parameter::CustomParameter;
+        let mut registry = FxCorridorPolicyRegistry::default();
+        registry.upsert(fx_policy());
+        let matching = registry.clone().into_custom_parameter();
+        assert_eq!(
+            FxCorridorPolicyRegistry::from_custom_parameter(&matching).unwrap(),
+            Some(registry)
+        );
+        let malformed = iroha_primitives::json::Json::new(17_u64);
+        let other = CustomParameter::new(
+            "iroha:fx_corridor_policies_other".parse().unwrap(),
+            malformed.clone(),
+        );
+        assert_eq!(
+            FxCorridorPolicyRegistry::from_custom_parameter(&other).unwrap(),
+            None
+        );
+        let bad = CustomParameter::new(FxCorridorPolicyRegistry::parameter_id(), malformed);
+        assert!(FxCorridorPolicyRegistry::from_custom_parameter(&bad).is_err());
     }
 
     #[test]

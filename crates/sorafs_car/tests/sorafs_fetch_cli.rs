@@ -1119,3 +1119,111 @@ fn fetch_cli_rejects_stale_provider_advert() {
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).expect("utf8 stderr");
     assert!(stderr.contains("is stale"));
 }
+
+#[test]
+fn gateway_fetch_refuses_strict_transport_before_opening_the_plan() {
+    let gateway = format!(
+        "--gateway-provider=name=alpha,provider-id={},gateway-key={},base-url=https://gateway.example/,stream-token=eA==",
+        "ab".repeat(32),
+        "cd".repeat(32)
+    );
+    for (base, requested) in [
+        ("soranet-first", "soranet-strict"),
+        ("soranet-strict", "direct-only"),
+    ] {
+        let output = sorafs_fetch_cmd()
+            .arg(&gateway)
+            .arg(format!("--transport-policy={base}"))
+            .arg(format!("--transport-policy-override={requested}"))
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(
+            stderr.contains("requires an established SoraNet route"),
+            "{stderr}"
+        );
+    }
+    for flag in ["--transport-policy", "--transport-policy-override"] {
+        let output = sorafs_fetch_cmd()
+            .arg(&gateway)
+            .arg(format!("{flag}=soranet-strict"))
+            .arg(format!("{flag}=direct-only"))
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(stderr.contains("duplicate"), "{stderr}");
+    }
+}
+
+#[test]
+fn gateway_cid_argument_rejects_noncanonical_spelling_before_transport() {
+    let (_temp, directory) = canonical_tempdir();
+    let payload = b"canonical gateway CID argument";
+    let plan = CarBuildPlan::single_file(payload).expect("plan");
+    let stats = CarWriter::new(&plan, payload)
+        .expect("writer")
+        .write_to(&mut std::io::sink())
+        .expect("CAR metadata");
+    let manifest = ManifestBuilder::new()
+        .root_cid(stats.root_cids[0].clone())
+        .dag_codec(DagCodecId(stats.dag_codec))
+        .chunking_from_profile(plan.chunk_profile, chunker_registry::DEFAULT_MULTIHASH_CODE)
+        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
+        .por_root(compute_por_root(payload, &plan).expect("PoR root"))
+        .content_length(plan.content_length)
+        .car_digest(*stats.car_archive_digest.as_bytes())
+        .car_size(stats.car_size)
+        .pin_policy(PinPolicy::default())
+        .governance(GovernanceProofs::default())
+        .build()
+        .expect("manifest");
+    let plan_path = directory.join("plan.json");
+    write_canonical_plan(&plan_path, &plan);
+    let manifest_path = directory.join("manifest.to");
+    fs::write(&manifest_path, to_bytes(&manifest).expect("manifest bytes"))
+        .expect("write manifest");
+    let digest = hex::encode(manifest.digest().expect("manifest digest").as_bytes());
+    let root = hex::encode(&manifest.root_cid);
+    assert_eq!(root.len(), 72);
+    assert_ne!(root, root.to_ascii_uppercase());
+    let arguments = [
+        TEST_NETWORK_ID_ARG.to_owned(),
+        format!("--plan={}", plan_path.display()),
+        format!("--manifest={}", manifest_path.display()),
+        format!("--gateway-manifest-id={digest}"),
+        format!(
+            "--gateway-provider=name=alpha,provider-id={},gateway-key={},base-url=http://127.0.0.1/,stream-token=eA==",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        ),
+    ];
+    // Both the derived default and exact explicit CID reach the HTTPS refusal.
+    // No request is issued: the deliberately insecure URL fails construction.
+    for supplied in [None, Some(root.as_str())] {
+        let mut command = sorafs_fetch_cmd();
+        command.args(&arguments);
+        if let Some(cid) = supplied {
+            command.arg(format!("--gateway-manifest-cid={cid}"));
+        }
+        let output = command.assert().failure();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(stderr.contains("URL must use HTTPS"), "{stderr}");
+    }
+    for invalid in [
+        root.to_ascii_uppercase(),
+        format!(" {root}"),
+        format!("{root} "),
+        digest,
+    ] {
+        let output = sorafs_fetch_cmd()
+            .args(&arguments)
+            .arg(format!("--gateway-manifest-cid={invalid}"))
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(
+            stderr.contains("--gateway-manifest-cid must equal the manifest's canonical 36-byte CIDv1 in lowercase hex"),
+            "{stderr}"
+        );
+    }
+}

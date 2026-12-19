@@ -5,7 +5,7 @@ import copy
 import hashlib
 import inspect
 import json
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote, urlsplit
@@ -59,6 +59,8 @@ from iroha_python.tx import (
     _normalize_rwa_quantity_fields,
     _normalize_u128_quantity,
 )
+
+from .helpers import signed_transaction_fixture
 
 CANONICAL_GENESIS_HASH = bytes([0xA5]) * 32
 NETWORK_ID = NetworkId.from_bytes(CANONICAL_GENESIS_HASH)
@@ -2349,17 +2351,19 @@ def test_submit_transaction_draft_result_wait_false_preserves_hash_after_submit_
     client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     class FakeEnvelope:
-        hash = bytes.fromhex("ab" * 32)
+        signed_transaction_versioned, hash = signed_transaction_fixture()
 
     envelope = FakeEnvelope()
     client._sign_transaction_draft = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: envelope
     )
 
-    def fake_submit(_envelope: object) -> object:
+    def fake_submit(method: str, path: str, **kwargs: object) -> object:
+        assert (method, path) == ("POST", "/v1/pipeline/transactions")
         raise requests.Timeout("submit timed out")
 
-    client.submit_transaction_envelope = fake_submit  # type: ignore[method-assign]
+    client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
+    client._request = fake_submit  # type: ignore[method-assign]
     client.wait_for_transaction_status = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: pytest.fail("wait=False must not poll status")
     )
@@ -2370,7 +2374,7 @@ def test_submit_transaction_draft_result_wait_false_preserves_hash_after_submit_
         wait=False,
     )
 
-    assert result["hash"] == "ab" * 32
+    assert result["hash"] == envelope.hash
     assert result["envelope"] is envelope
     assert result["submission"] == {
         "ok": False,
@@ -2384,16 +2388,18 @@ def test_submit_transaction_draft_result_wait_true_raises_submit_timeout() -> No
     client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     class FakeEnvelope:
-        hash = bytes.fromhex("cd" * 32)
+        signed_transaction_versioned, hash = signed_transaction_fixture()
 
     client._sign_transaction_draft = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: FakeEnvelope()
     )
 
-    def fake_submit(_envelope: object) -> object:
+    def fake_submit(method: str, path: str, **kwargs: object) -> object:
+        assert (method, path) == ("POST", "/v1/pipeline/transactions")
         raise requests.Timeout("submit timed out")
 
-    client.submit_transaction_envelope = fake_submit  # type: ignore[method-assign]
+    client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
+    client._request = fake_submit  # type: ignore[method-assign]
 
     with pytest.raises(requests.Timeout, match="submit timed out"):
         client._submit_transaction_draft_result(
@@ -2407,16 +2413,18 @@ def test_submit_transaction_draft_result_wait_false_does_not_hide_rejection() ->
     client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     class FakeEnvelope:
-        hash = bytes.fromhex("ef" * 32)
+        signed_transaction_versioned, hash = signed_transaction_fixture()
 
     client._sign_transaction_draft = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: FakeEnvelope()
     )
 
-    def fake_submit(_envelope: object) -> object:
+    def fake_submit(method: str, path: str, **kwargs: object) -> object:
+        assert (method, path) == ("POST", "/v1/pipeline/transactions")
         raise RuntimeError("signature rejected")
 
-    client.submit_transaction_envelope = fake_submit  # type: ignore[method-assign]
+    client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
+    client._request = fake_submit  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError, match="signature rejected"):
         client._submit_transaction_draft_result(
@@ -2462,7 +2470,21 @@ def test_asset_balance_rejects_wrong_network_prefix_without_retry() -> None:
     assert call["allow_redirects"] is False
 
 
-def test_asset_balance_sums_every_matching_bucket_across_pages() -> None:
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("1.5", "2", "3.5"),
+        pytest.param(
+            str((1 << 511) - 1),
+            "0." + "0" * 27 + "1",
+            f"{(1 << 511) - 1}.{'0' * 27}1",
+            id="largest-integer-plus-smallest-fraction",
+        ),
+    ],
+)
+def test_asset_balance_sums_every_matching_bucket_across_pages(
+    first: str, second: str, expected: str
+) -> None:
     account = account_address(0x6B)
     alias = "ds#wonderland.is"
     session = FakeSession(
@@ -2476,7 +2498,7 @@ def test_asset_balance_sums_every_matching_bucket_across_pages() -> None:
                             "asset_alias": alias,
                             "scope": "global",
                             "account_id": account,
-                            "quantity": "1.5",
+                            "quantity": first,
                         }
                     ],
                     "next_cursor": "c2",
@@ -2491,7 +2513,7 @@ def test_asset_balance_sums_every_matching_bucket_across_pages() -> None:
                             "asset_alias": alias,
                             "scope": "dataspace:7",
                             "account_id": account,
-                            "quantity": "2",
+                            "quantity": second,
                         },
                         {
                             "asset": "OTHER",
@@ -2508,7 +2530,11 @@ def test_asset_balance_sums_every_matching_bucket_across_pages() -> None:
     )
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
-    assert client.asset_balance(account, alias) == Decimal("3.5")
+    with localcontext() as context:
+        context.prec = 3
+        context.traps[Inexact] = True
+        assert client.asset_balance(account, alias) == Decimal(expected)
+        assert context.prec == 3
     expected_filter = {"op": "eq", "args": ["asset_alias", alias]}
     assert [json.loads(call["data"]) for call in session.calls] == [
         {"filter": expected_filter},

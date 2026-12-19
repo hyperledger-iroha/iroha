@@ -447,6 +447,92 @@ fn priced_journal_fixture_v1() -> (
 }
 
 #[test]
+fn priced_inventory_refuses_missing_untracked_and_rolled_back_records() {
+    use crate::private_swap::committee_tests::three_proof_tests::with_missing_record;
+
+    let (evidence, audits, leg, certificate) = priced_journal_fixture_v1();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("sidecar");
+    let refuses = || {
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(&root, Default::default()).unwrap_err(),
+            StoreError::Corrupt
+        );
+    };
+    let store = open_default(&root);
+    retain_payment_v1(&store, &evidence, &audits, 0).unwrap();
+    let slot = slot_zero(&store);
+    assert_ne!(slot, SidecarInventorySlotV1::Vacant);
+    drop(store);
+
+    // An availability promise is already live before any Prepare exists.
+    with_missing_record(tmp.path(), "apl1", refuses);
+    let directory = root.join(PRICED_DIRECTORY_V1);
+    let displaced = tmp.path().join("displaced");
+    fs::rename(&directory, &displaced).unwrap();
+    refuses();
+    fs::rename(&displaced, &directory).unwrap();
+
+    let store = open_default(&root);
+    publish_test_slot(
+        &store,
+        "0",
+        SidecarInventorySlotV1::Vacant,
+        PublishMode::Replace,
+    );
+    drop(store);
+    refuses();
+    fs::write(
+        root.join(".inventory/0"),
+        norito::encode_canonical(&slot).unwrap(),
+    )
+    .unwrap();
+
+    // A canonical payment for the same leg with a different retention promise
+    // must not replace the original even before the stage pins its digest.
+    let request = evidence.request(0);
+    let (upload, mut changed) = fixture_upload(&request, &audits[0]);
+    changed.local.retention_until_height += 1;
+    let other = tmp.path().join("other");
+    open_default(&other)
+        .retain_priced_material_v1(&upload, changed)
+        .unwrap();
+    let file = |extension: &str| {
+        fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == extension))
+            .unwrap()
+    };
+    let local = file("apl1");
+    let original = fs::read(&local).unwrap();
+    let replacement = other
+        .join(PRICED_DIRECTORY_V1)
+        .join(local.file_name().unwrap());
+    fs::write(&local, fs::read(replacement).unwrap()).unwrap();
+    refuses();
+    fs::write(&local, original).unwrap();
+
+    let store = open_default(&root);
+    store
+        .stage_priced_prepare_v1(&evidence.shared(), &leg)
+        .unwrap();
+    drop(store);
+    with_missing_record(tmp.path(), "apq1", refuses);
+    let stage = file("apq1");
+    let unregistered = fs::read(&stage).unwrap();
+    open_default(&root)
+        .record_priced_registration_v1(&leg, &certificate)
+        .unwrap();
+    let sponsor = evidence.manifest.intent.material.sponsor();
+    assert_eq!(open_default(&root).unbound_leg_count_v1(sponsor), 0);
+    with_missing_record(tmp.path(), "apq1", refuses);
+    assert_ne!(fs::read(&stage).unwrap(), unregistered);
+    fs::write(&stage, unregistered).unwrap();
+    refuses();
+}
+
+#[test]
 fn priced_inventory_detects_complete_loss_and_requires_exact_repair() {
     let (evidence, audits, verified, certificate) = priced_journal_fixture_v1();
     let shared = evidence.shared();
@@ -586,6 +672,43 @@ fn priced_journal_recovers_each_create_stage_certify_and_prune_cut() {
             assert_eq!(completed, events.len() < at);
             drop(store);
             let recovered = open_default(&root);
+            // The only legal outcomes of an interrupted rename or unlink
+            // are the old and new states of that exact record. Inspect
+            // recovery before a retry can hide an untracked or lost file.
+            let completed_events = &events[..events.len().min(at - 1)];
+            let touched = |extension: &str| {
+                use super::super::fault_tests::Event;
+                completed_events.iter().any(|event| match event {
+                    Event::Publish(path) | Event::Remove(path) => {
+                        path.extension().is_some_and(|ext| ext == extension)
+                    }
+                    _ => false,
+                })
+            };
+            let held = if step == 0 {
+                touched("apl1")
+            } else {
+                !touched("apl1")
+            };
+            let staged = match step {
+                0 => false,
+                1 => touched("apq1"),
+                2 => true,
+                _ => !touched("apq1"),
+            };
+            let registered = staged && (step == 3 || (step == 2 && touched("apq1")));
+            assert_eq!(recovered.priced_material_v1(bundle.0, 0).is_ok(), held);
+            assert_eq!(
+                recovered
+                    .staged_priced_prepare_v1(bundle.0, 0)
+                    .unwrap()
+                    .as_ref(),
+                staged.then_some(&verified)
+            );
+            assert_eq!(
+                recovered.unbound_leg_count_v1(evidence.manifest.intent.material.sponsor()),
+                usize::from(held && !registered)
+            );
             run(&recovered, step).unwrap();
             if step < 3 {
                 recovered.priced_material_v1(bundle.0, 0).unwrap();
@@ -603,6 +726,51 @@ fn priced_journal_recovers_each_create_stage_certify_and_prune_cut() {
             if completed {
                 break;
             }
+        }
+    }
+}
+
+#[test]
+fn each_priced_transition_flushes_once_and_a_failed_flush_stops_the_store() {
+    use super::super::fault_tests::cut_flush;
+    let (evidence, audits, verified, certificate) = priced_journal_fixture_v1();
+    let shared = evidence.shared();
+    let bundle = verified.bundle_id();
+    let tmp = tempfile::tempdir().unwrap();
+    for step in 0..4 {
+        for fails in [false, true] {
+            let root = tmp.path().join(format!("step-{step}-{fails}"));
+            let store = open_default(&root);
+            let run = |store: &PrivateSettlementFileSidecarStoreV1, operation| match operation {
+                0 => retain_payment_v1(store, &evidence, &audits, 0),
+                1 => store.stage_priced_prepare_v1(&shared, &verified),
+                2 => store.record_priced_registration_v1(&verified, &certificate),
+                3 => store.prune(u64::MAX).map(|_| ()),
+                _ => unreachable!(),
+            };
+            for prior in 0..step {
+                run(&store, prior).unwrap();
+            }
+            let (result, flushes) = cut_flush(if fails { 1 } else { 2 }, || run(&store, step));
+            assert_eq!(flushes, 1, "step {step}");
+            if !fails {
+                result.unwrap();
+                continue;
+            }
+            // Every write was issued, but none is known durable: nothing may be signed over
+            // them until a reopen has read back what the disk kept.
+            assert_eq!(result, Err(StoreError::Backend));
+            for operation in 0..4 {
+                assert_eq!(run(&store, operation), Err(StoreError::Backend));
+            }
+            drop(store);
+            let recovered = open_default(&root);
+            assert_eq!(
+                recovered.priced_material_v1(bundle.0, 0).is_ok(),
+                step < 3,
+                "step {step}"
+            );
+            run(&recovered, step).unwrap();
         }
     }
 }

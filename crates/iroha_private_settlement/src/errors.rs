@@ -50,7 +50,7 @@ fn wallet_custody_code(error: &PrivateSettlementWalletStorageError) -> WorkflowE
         E::Binding | E::InputReserved | E::Consumed | E::Aborted | E::Withdrawn => {
             WorkflowErrorCode::BindingMismatch
         }
-        E::Missing => WorkflowErrorCode::EvidenceUnavailable,
+        E::Missing | E::IncompleteHistory => WorkflowErrorCode::EvidenceUnavailable,
         E::Capacity | E::Busy | E::Io(_) | E::Encryption(_) => {
             WorkflowErrorCode::LocalResourceUnavailable
         }
@@ -318,6 +318,7 @@ mod tests {
             (E::Aborted, WorkflowErrorCode::BindingMismatch),
             (E::Withdrawn, WorkflowErrorCode::BindingMismatch),
             (E::Missing, WorkflowErrorCode::EvidenceUnavailable),
+            (E::IncompleteHistory, WorkflowErrorCode::EvidenceUnavailable),
             (E::Capacity, WorkflowErrorCode::LocalResourceUnavailable),
             (E::Busy, WorkflowErrorCode::LocalResourceUnavailable),
             (

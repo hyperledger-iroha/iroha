@@ -124,7 +124,7 @@ def checks (m : Option Mint) (n r proof : Nat) (w : World (State P)) : List (Boo
   let c := s.recon (n, r)
   let x := rev s n r
   let d := m.getD ⟨0, 0, 0, false⟩
-  [(c.isSome, .notFound), (c.all (fun c => c.rate.isNone && decide (s.now < c.closesAt)), .policy),
+  [(c.isSome, .notFound), (c.all (fun c => c.rate.isNone), .policy), (admitsProof s n r proof, .policy),
    (x.any Rev.quarantine, .policy), (m.isSome, .malformed), (d.bound, .malformed),
    ((s.outbound d.id).all (fun o => !(o.network == n && o.revision == r)), .policy),
    (!s.forgedMints (n, r, d.id), .alreadyExists),
@@ -152,12 +152,12 @@ theorem within (m : Option Mint) (n r proof : Nat) :
 Taira never recorded on this revision. -/
 theorem proof_required {m n r proof} {w w' : World (State P)} (h : (exec m n r proof).run w = .ok ((), w')) :
     ∃ d x c, m = some d ∧ rev w.fam n r = some x ∧ x.quarantine = true ∧ w.fam.recon (n, r) = some c ∧
-      c.rate = none ∧ w.fam.now < c.closesAt ∧ finalizes x.deployment d (w.fam.event n proof) = true ∧
+      c.rate = none ∧ admitsProof w.fam n r proof = true ∧ finalizes x.deployment d (w.fam.event n proof) = true ∧
       ∀ o, w.fam.outbound d.id = some o → ¬ (o.network = n ∧ o.revision = r) := by
   have hc := ((ok_iff ..).1 h).1
   have h₁ := hc ((w.fam.recon (n, r)).isSome, .notFound) (by simp [checks])
-  have h₂ := hc ((w.fam.recon (n, r)).all (fun c => c.rate.isNone && decide (w.fam.now < c.closesAt)), .policy)
-    (by simp [checks])
+  have h₂ := hc ((w.fam.recon (n, r)).all (fun c => c.rate.isNone), .policy) (by simp [checks])
+  have ha := hc (admitsProof w.fam n r proof, .policy) (by simp [checks])
   have h₃ := hc ((rev w.fam n r).any Rev.quarantine, .policy) (by simp [checks])
   have h₄ := hc (m.isSome, .malformed) (by simp [checks])
   obtain ⟨c, hcc⟩ := Option.isSome_iff_exists.1 h₁
@@ -167,8 +167,8 @@ theorem proof_required {m n r proof} {w w' : World (State P)} (h : (exec m n r p
     (by simp [checks])
   have h₆ := hc ((w.fam.outbound d.id).all (fun o => !(o.network == n && o.revision == r)), .policy)
     (by simp [checks])
-  simp only [hcc, Option.all_some, Bool.and_eq_true, Option.isNone_iff_eq_none, decide_eq_true_eq] at h₂
-  refine ⟨d, x, c, rfl, hx, hq, hcc, h₂.1, h₂.2, by simpa [hx] using h₅, fun o ho hb => ?_⟩
+  simp only [hcc, Option.all_some, Option.isNone_iff_eq_none] at h₂
+  refine ⟨d, x, c, rfl, hx, hq, hcc, h₂, ha, by simpa [hx] using h₅, fun o ho hb => ?_⟩
   simp [ho, hb.1, hb.2] at h₆
 
 /-- A forged mint counts once. -/
@@ -181,7 +181,11 @@ theorem once {m n r proof} {w w' : World (State P)} (h : (exec m n r proof).run 
   simp [after, learn] at this
 
 isi "iroha.instruction.v1::sccp::ProveSccpForgedMintV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    ProveSccpForgedMintV1 => |instruction, authority, state| reconciliation::execute_prove(&instruction, authority, state),", "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub fn execute_prove(", "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::fn bind_finalization("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    ProveSccpForgedMintV1 => |instruction, authority, state| reconciliation::execute_prove(&instruction, authority, state),", "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub fn execute_prove(", "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::fn bind_finalization(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn claims_closed(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn check_open(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn check_cutoff(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn accept_proof("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

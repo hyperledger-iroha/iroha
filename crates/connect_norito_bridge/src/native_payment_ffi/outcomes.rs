@@ -109,10 +109,10 @@ pub(super) fn start(
                     Action::Submit => original.submit(&options).await?,
                     Action::Resume => original.resume(&options).await?,
                     Action::Recover => {
-                        return original.recover(&options).await.map(Recovery::Payment);
+                        return original.recover(&options).await.map(Recovery::from);
                     }
                 };
-                Recovery::Payment(NativePaymentRecovery {
+                Recovery::from(NativePaymentRecovery {
                     carrier: Some(settled.carrier),
                     receipt: Some(settled.receipt),
                 })
@@ -122,10 +122,10 @@ pub(super) fn start(
                     Action::Submit => original.submit(&options).await?,
                     Action::Resume => original.resume(&options).await?,
                     Action::Recover => {
-                        return original.recover(&options).await.map(Recovery::FullReturn);
+                        return original.recover(&options).await.map(Recovery::from);
                     }
                 };
-                Recovery::FullReturn(NativePaymentReturnRecovery {
+                Recovery::from(NativePaymentReturnRecovery {
                     carrier: Some(settled.carrier),
                     receipt: Some(settled.receipt),
                 })
@@ -146,28 +146,28 @@ pub(super) fn wait(call: &Arc<Call>) -> Result<Arc<Outcome>, Error> {
     let discriminant = call.operation.session.discriminant;
     let mut linked_return = None;
     let (receipt, carrier, failure) = match call.native.wait().map_err(Error::Wait)? {
-        WaitOutcome::Native(Ok(Recovery::Payment(result))) => (
-            result.receipt.map(|original| {
+        WaitOutcome::Native(Ok(Recovery::Payment { receipt, carrier })) => (
+            receipt.map(|original| {
                 Arc::new(Receipt {
-                    original: Arc::new(original),
+                    original,
                     pool: pool.clone(),
                     discriminant,
                 })
             }),
-            result.carrier,
+            carrier,
             None,
         ),
-        WaitOutcome::Native(Ok(Recovery::FullReturn(result))) => {
-            linked_return = result.receipt.map(|original| {
+        WaitOutcome::Native(Ok(Recovery::FullReturn { receipt, carrier })) => {
+            linked_return = receipt.map(|original| {
                 Arc::new(LinkedReturn {
-                    original: Arc::new(original),
+                    original,
                     pool: pool.clone(),
                     discriminant,
                 })
             });
             (
                 linked_return.as_ref().map(|linked| linked.receipt(false)),
-                result.carrier,
+                carrier,
                 None,
             )
         }
@@ -362,4 +362,20 @@ impl Inbox {
             .acknowledge_notification(&receipt.original, &customer, &destination)
             .map_err(Error::Inbox)
     }
+}
+
+/// Exercise the original wait and projection with a local result and no transport.
+#[cfg(test)]
+pub(super) fn wait_recovered(operation: Arc<Operation>, result: Recovery) -> Arc<Outcome> {
+    let native = PaymentCall::new(
+        Box::pin(async move { Ok(result) }),
+        &operation.session.waits,
+        operation.session.pool.clone(),
+        operation.session.blocking_workers,
+    )
+    .unwrap();
+    let call = Arc::new(Call { native, operation });
+    let outcome = wait(&call).unwrap();
+    assert!(matches!(wait(&call), Err(Error::Wait(WaitError::Consumed))));
+    outcome
 }

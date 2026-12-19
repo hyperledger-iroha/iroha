@@ -33,6 +33,7 @@ pub mod outbound;
 pub mod params;
 pub mod reconciliation;
 pub mod registry;
+pub mod risk;
 
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -16,12 +16,21 @@ def advancedParticipant (p : Participant) (n : Epoch) (height : Nat) : Participa
 
 def handedOffGlobal (ctx : PCtx A) (f : PState A) (p : Participant) (b : Block) : Option (PState A) :=
   if p.tracker.verify ctx.crypto [] b = true then
-    if b.epoch ≠ p.tracker.current.number then some f
+    if b.epoch ≠ p.tracker.current.number then
+      if p.tracker.replaysBoundary ctx.crypto b then some f else none
     else (p.tracker.next ctx.crypto b).bind fun n =>
       if ctx.graphOk (advancedParticipant p n b.height) = true then
         some { f with participant := some (advancedParticipant p n b.height) }
       else none
   else none
+
+/-- The participant accepts only an exact replay of the installed Global boundary. -/
+theorem handedOffGlobal_stale_iff {ctx : PCtx A} {f g : PState A} {p : Participant} {b : Block}
+    (old : b.epoch ≠ p.tracker.current.number) :
+    handedOffGlobal ctx f p b = some g ↔ p.tracker.verify ctx.crypto [] b = true ∧
+      p.tracker.replaysBoundary ctx.crypto b = true ∧ f = g := by
+  cases hv : p.tracker.verify ctx.crypto [] b <;> cases hr : p.tracker.replaysBoundary ctx.crypto b <;>
+    simp [handedOffGlobal, old, hv, hr]
 
 def globalHandoff (ctx : PCtx A) (d : Nat) (b : Block) : Prog (PState A) Unit := do
   let w ← view
@@ -56,7 +65,9 @@ theorem handedOffGlobal_cases {ctx : PCtx A} {f g : PState A} {p : Participant} 
   split at h
   · rename_i hv
     split at h
-    · cases h; exact .inl rfl
+    · split at h
+      · cases h; exact .inl rfl
+      · cases h
     · simp only [Option.bind_eq_some_iff] at h
       obtain ⟨n, hn, h⟩ := h
       split at h
@@ -108,6 +119,7 @@ theorem globalHandoff_permissionless (ctx : PCtx A) (d : Nat) (b : Block) (w : W
 
 isi "iroha.sumeragi.amx.relay_global_handoff.v1" where
   rust := ["crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for RelayGlobalAmxHandoffV1",
+    "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::pub fn verify_handoff",
     "crates/iroha_core/src/runtime/native_amx_capture.rs::fn guard_participant_cohort_checked"]
   model := globalHandoff
   characterization := [globalHandoff_ok]

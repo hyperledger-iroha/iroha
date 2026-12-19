@@ -774,3 +774,40 @@ fn affine_candidate_encrypts_evaluates_and_decrypts_at_full_size() {
     .expect("rebuilt");
     assert_eq!(rebuilt, lowest);
 }
+
+/// Run the same fresh-key operation on each full-size review geometry.
+/// Decryption checks the whole polynomial, including the unused coefficients.
+/// This checks arithmetic and profile separation, never a security estimate.
+#[test]
+#[ignore = "full-sized RNS-BGV keys up to N131072, q32"]
+fn review_profiles_encrypt_evaluate_and_open_with_os_entropy() {
+    for candidate in BgvCandidate::ALL {
+        let params = candidate.review_parameters().unwrap();
+        let profile = BgvProfile::new(params).unwrap();
+        let secret = SecretKey::generate(&profile).unwrap();
+        let public = PublicKey::generate(&profile, &secret).unwrap();
+        let scalar = |x| Plaintext::constant(&profile, profile.master_plaintext(), x).unwrap();
+        let message = scalar(97);
+        let first = public.encrypt(&profile, &message).unwrap();
+        let second = public.encrypt(&profile, &message).unwrap();
+        assert_ne!(first.canonical_words(), second.canonical_words());
+        let sum = profile.add(&first, &second).unwrap();
+        let scaled = profile.mul_public_scalar(&sum, 11).unwrap();
+        let result = profile.add_plain(&scaled, &scalar(43)).unwrap();
+        let opened = secret.decrypt(&profile, &result).unwrap();
+        assert_eq!(
+            opened.coefficients(),
+            scalar((2 * 97 * 11 + 43) % 257).coefficients()
+        );
+        if candidate != BgvCandidate::BoundedF257 {
+            let measured = BgvProfile::candidate(candidate).unwrap();
+            assert!(public.encrypt(&measured, &message).is_err());
+            assert!(secret.decrypt(&measured, &result).is_err());
+        }
+        eprintln!(
+            "BGV review arithmetic passed for N={}, q{}",
+            profile.degree(),
+            profile.top_level() + 1
+        );
+    }
+}

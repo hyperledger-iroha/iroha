@@ -2442,6 +2442,27 @@ fn document_rows_follow_the_two_passes() {
     }
 }
 
+/// A relay can prove the handoff from the installation receipt alone, even if
+/// an earlier inline call recorded the same checkpoint.
+#[test]
+fn cached_handoff_receipt_repeats_the_exact_inline_checkpoint() {
+    let row = scenarios(&DOCUMENT)
+        .iter()
+        .find(|row| row["name"].as_str() == Some("v3_neighbour_rotation_at_high"))
+        .expect("the inline handoff scenario");
+    let [inline, installation] = steps_of(row) else {
+        panic!("expected inline use then installation");
+    };
+    let checkpoint = &inline["expected"]["events"][1];
+    assert_eq!(checkpoint["event"], text("SccpCheckpointed"));
+    let events = installation["expected"]["events"]
+        .as_array()
+        .expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(&events[0], checkpoint);
+    assert_eq!(events[1]["event"], text("SccpCommitteeRotated"));
+}
+
 /// Two rules have a row on each flavour, so that every harness sees them: a reference to the
 /// certified block that carries a history proof is `BadProof` (§5.1.5), and an inline entry
 /// point of an expired destination answers for its certificate before it answers for `Live`

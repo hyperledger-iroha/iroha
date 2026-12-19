@@ -6,7 +6,7 @@
 
 use super::{
     BoundedJsonError, Error, JsonSerialize, JsonWriteSink, KeyRef, MapVisitor, Number, Parser,
-    SeqVisitor, Value,
+    SeqVisitor, number,
 };
 
 /// Validate the exact compact, sorted-key JSON spelling with caller-owned scratch.
@@ -165,11 +165,7 @@ where
                 emitted::<E>(value.json_serialize_to(output))?;
             }
             Some(b'-' | b'0'..=b'9') => {
-                // This maintained kernel returns one scalar variant and never
-                // constructs a Value tree, String or rewritten source document.
-                let Value::Number(value) = super::parse_number_value(parser)? else {
-                    unreachable!("numeric kernel returns a scalar number")
-                };
+                let value = number::parse(parser, number::Target::Value)?;
                 emitted::<E>(match value {
                     Number::I64(value) => value.json_serialize_to(output),
                     Number::U64(value) => value.json_serialize_to(output),
