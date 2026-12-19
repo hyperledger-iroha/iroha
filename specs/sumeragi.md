@@ -4190,9 +4190,11 @@ nondeterministic executor at one honest node (only that node may halt) · F22 id
 retry intervals (zero committed idle heights, bounded live memory) · F23 `n ∉ {3f+1}` (5, 6, 8) with `f` Byzantine and
 partitions · F24 rotates each corruption, deletion and forged-parent slot through
 4, 7, 5 and 22 members over four eight-seed cycles. It exercises injected
-safety-record corruption and forged parents. O-HALT requires the targeted Core to
-restart and report `SafetyRecordCorrupt` or `SafetyRecordInconsistent`, respectively,
-while the other members continue. For R5, truncate the crashed replica's block
+safety-record corruption and forged parents. On the first restart after the crash,
+O-HALT requires the targeted Core to report `SafetyRecordCorrupt` or
+`SafetyRecordInconsistent`, respectively, with the retained tip unchanged. A
+later halt cannot satisfy this check. The other members must continue to make
+progress. For R5, truncate the crashed replica's block
 store to the height immediately below its durable parent certificate. The record
 must then be two heights above the retained tip. A one-block cut can instead
 exercise R4 or leave an older record outside the restart path. The simulator
@@ -4355,6 +4357,7 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS32d | F24 allows but does not require the forged record parent to halt the targeted replica | `det_s32d_f24_requires_the_forged_parent_to_halt_on_restart`: seed 2 omits only the forged record parent. O-HALT must detect the missing `SafetyRecordInconsistent` outcome even if the other members progress | deterministic | O-HALT |
 | MS32e | F24 always drops one block before forging the parent | `det_s32e_f24_restarts_from_the_forged_parent_at_r5` checks the retained tip, parent height, forged hash and durable encoding before restart. Seed 2 leaves height 13 at R4 after a one-block cut. | deterministic | R5 |
 | MS32f | F24 keeps a successful proposal signature bound to the old parent | `det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit` checks both R1 outcomes at seed 10. The reservation retains all voting constraints and reaches the parent check. | deterministic | R1, R5 |
+| MS32g | F24 checks the halt only at the end of the run | `det_s32g_f24_rejects_a_halt_only_on_a_later_restart` delays the seed 2 forgery until a second restart. The first restart with the genuine parent must fail the scenario even if the second one halts. | deterministic | O-HALT |
 | MS33a | fake driver record store — one file per instance for all keys | `det_s33_key_rotation_restart` (a): rotation K1 → K2 at h_new, restarts at h_new − 1 and h_new → each key keeps its own record, no halt, no double signature | F28 | O-SIGN, O-HALT |
 | MS33b | `enter_height` — `signer` = the first configured key, regardless of membership in `C_h` | `det_s33_key_rotation_restart` (a): X signs at h_new with K2, never with K1 | F28 | O-SIGN, O-LIVE |
 | MS33c | `restore` — keys classified against the pre-R5 tip rather than the advanced tip | `det_s33_key_rotation_restart` (b): one authenticated committee, K1 retired after its real height-t+1 round, active K2 with a real record at t+2; truncate the store to t and retain both original records → start in round t+2 from K2's record, exactly one `CommitBlock` for t+1, the tip never moves back | F28 with R4/R5 splits | O-AGR, O-SIGN |

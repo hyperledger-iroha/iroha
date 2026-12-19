@@ -704,13 +704,14 @@ fn det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit() {
 
     world.run_until(at);
     let durable = world.replicas[r].records.values().next().unwrap();
-    assert!(
-        SafetyRecord::decode(&world.hasher, &durable.bytes).is_ok(),
-        "F24 must reach R5 even if the victim signed a proposal"
-    );
     let mut expected = original;
     expected.proposal_signature = None;
     expected.parent_commit_qc.as_mut().unwrap().block_hash = crate::types::Hash32([0x66; 32]);
+    assert_eq!(
+        SafetyRecord::decode(&world.hasher, &durable.bytes).as_ref(),
+        Ok(&expected),
+        "F24 must reach R5 even if the victim signed a proposal"
+    );
     assert_eq!(durable.record, expected);
     // Retaining the successful proposal evidence makes this an R1 fault instead.
     expected.proposal_signature = Some(signature);
@@ -718,6 +719,39 @@ fn det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit() {
     assert_eq!(
         SafetyRecord::decode(&world.hasher, &bytes),
         Err(RecordError::Inconsistent)
+    );
+}
+
+#[test]
+fn det_s32g_f24_rejects_a_halt_only_on_a_later_restart() {
+    use super::scenario::Fault;
+
+    // Restart once with the genuine parent. Crash again and inject the forgery
+    // before any intervening network event or disk completion. The final halt
+    // is correct, but accepting the first restart must fail the scenario.
+    let mut scenario = scenarios::f24(2);
+    let (at, machine) = scenario
+        .script
+        .iter()
+        .find_map(|(time, fault)| match fault {
+            Fault::Restart(machine) => Some((*time, *machine)),
+            _ => None,
+        })
+        .unwrap();
+    scenario
+        .script
+        .retain(|(_, fault)| !matches!(fault, Fault::ForgeRecordParent(_, _)));
+    scenario.script.extend([
+        (at, Fault::Crash(machine)),
+        (at, Fault::ForgeRecordParent(machine, 0)),
+        (at, Fault::Restart(machine)),
+    ]);
+    let Err(report) = run(scenario) else {
+        panic!("F24 must reject a halt delayed until a second restart");
+    };
+    assert!(
+        report.contains(&format!("t={at} O-HALT: expected SafetyRecordInconsistent")),
+        "{report}"
     );
 }
 

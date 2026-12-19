@@ -1088,8 +1088,8 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
     sc
 }
 
-/// A consistent but wrong record: the block store lost its last block and the record's parent
-/// `CommitQC` is forged (valid checksum). R5 must refuse it (halt).
+/// The store ends just below the record's parent. The forged parent `CommitQC` passes
+/// the record's structural checks and checksum, but R5 must reject it before committing.
 fn f24_forged_parent(seed: u64) -> Scenario {
     let n = pick(seed / 8 + seed % 8, &[4, 7, 5, 22]);
     let mut sc = sized("F24", seed, n);

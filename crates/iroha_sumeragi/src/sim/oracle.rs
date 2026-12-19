@@ -1001,6 +1001,25 @@ impl World {
 
     /// A (re)start: contiguity restarts at the store tip, O-LIVE window restarts.
     pub fn oracle_on_start(&mut self, r: usize) {
+        // Inspect the result of restore before any queued input or later restart
+        // can mask a missed halt or a commit of the rejected parent.
+        let replica = &self.replicas[r];
+        if let Some((machine, instance, expected)) = self.checks.required_halt
+            && (replica.machine, replica.inst) == (machine, instance)
+            && self.machines[machine].crashes > 0
+            && !cfg!(sumeragi_mutation = "MS32g")
+        {
+            let retained = replica.applied.0;
+            let actual = replica.host.core().map(|core| {
+                let status = core.status();
+                (status.halted, status.committed_height)
+            });
+            if actual != Some((Some(expected), retained)) {
+                return self.fail(format!(
+                    "O-HALT: expected {expected:?} at tip {retained} on restart of machine {machine} instance {instance}, got {actual:?}"
+                ));
+            }
+        }
         let tip = u64::try_from(self.replicas[r].store.len()).unwrap_or(0);
         let obs = &mut self.oracle.reps[r];
         obs.emitted = tip;
@@ -1518,6 +1537,7 @@ impl World {
         if let Some((machine, instance, expected)) = self.checks.required_halt {
             let actual = self
                 .replica_of(machine, instance)
+                .filter(|_| self.machines[machine].crashes > 0)
                 .and_then(|r| self.replicas[r].host.core())
                 .and_then(|core| core.status().halted);
             if actual != Some(expected) {
