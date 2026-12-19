@@ -855,10 +855,11 @@ WRITERS = {
 
 
 def functions(mir):
-    for m in re.finditer(r"^fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{$", mir, re.M):
+    for m in re.finditer(r"^fn .*$", mir, re.M):
+        name, params, _ = reducer.function_header(m[0])
         end = mir.find("\n}", m.end())
-        require(end > 0, m[1][:60])
-        yield m[1], m[2], mir[m.start():end + 2]
+        require(end > 0, name[:60])
+        yield name, params, mir[m.start():end + 2]
 
 
 def short(name):

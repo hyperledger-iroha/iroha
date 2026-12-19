@@ -478,6 +478,63 @@ fn physical_credential_backing_refusal_refunds_pairing_and_keeps_original_pool()
 }
 
 #[test]
+fn funded_individual_verification_matches_fresh_key_parsing_without_allocating() {
+    let (members, signers) = fixture();
+    let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();
+    let budget = AllocationBudget::new(demand);
+    let funded = FundedBlsCommittee::admit(&members, &budget).unwrap();
+    drop(members);
+    budget.set_limit_bytes(0);
+    let parser = BlsCrypto::new();
+    let message_a = message(11);
+    let message_b = message(12);
+    let outsider =
+        KeyPairSigner::new(&KeyPair::from_seed(vec![93; 32], Algorithm::BlsNormal)).unwrap();
+    let invalid = PublicKey::new(vec![0; 48]).unwrap();
+    let malformed = Signature([0xff; iroha_sumeragi::types::SIGNATURE_LEN]);
+    for signer in signers.iter().chain([&outsider]) {
+        let key = signer.public_key();
+        let signature = signer.sign(&message_a).unwrap();
+        let other = if key == signers[0].public_key() {
+            signers[1].public_key()
+        } else {
+            signers[0].public_key()
+        };
+        assert_eq!(funded.lookup(key).is_some(), key != outsider.public_key());
+        for (candidate, bytes, share, expected) in [
+            (key, message_a.as_slice(), &signature, true),
+            (key, message_b.as_slice(), &signature, false),
+            (key, &[][..], &signature, false),
+            (key, message_a.as_slice(), &malformed, false),
+            (other, message_a.as_slice(), &signature, false),
+            (&invalid, message_a.as_slice(), &signature, false),
+        ] {
+            assert_eq!(parser.verify(candidate, bytes, share), expected);
+            assert_eq!(
+                observed(|| funded.verify(candidate, bytes, share)),
+                (expected, 0)
+            );
+        }
+        // A mismatched point cannot authenticate a statement for a different key.
+        assert!(!verify_individual(
+            other,
+            &message_a,
+            &signature,
+            funded.lookup(key)
+        ));
+        assert!(verify_individual(
+            key,
+            &message_a,
+            &signature,
+            funded.lookup(other)
+        ));
+        assert_eq!(budget.reserved_bytes(), demand);
+    }
+    drop(funded);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn shared_node_and_funded_kernels_preserve_grouped_and_invalid_verdicts() {
     let (members, signers) = fixture();
     let demand = FundedBlsCommittee::allocation_demand(&members).unwrap();
@@ -639,6 +696,8 @@ fn mldsa_commit_is_independently_checked_by_live_query_and_funded_readers() {
     let wrong = roster[1..].iter().collect::<Vec<_>>();
     let owners: [&dyn Crypto; 3] = [&node, &query, &reader];
     for owner in owners {
+        assert!(owner.verify(keys[0], &preimage, &signatures[0]));
+        assert!(!owner.verify(keys[0], &preimage, &signatures[1]));
         assert!(owner.verify_aggregate(&keys, &preimage, &bundle));
         assert!(!owner.verify_aggregate(&keys, &preimage, &forged));
         assert!(!owner.verify_aggregate(&wrong, &preimage, &bundle));

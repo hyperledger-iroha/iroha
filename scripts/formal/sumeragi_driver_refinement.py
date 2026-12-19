@@ -363,6 +363,7 @@ _WIRING = {
     "syncDir": (RECORDS, None, "pub fn sync_dir("),
     "syncFile": (f"{FS}/lib.rs", None, "pub fn sync_file_before_rename("),
     "appleSync": (f"{FS}/apple_sync.rs", None, "pub(crate) fn before_rename("),
+    "appleBarrierOrFlush": (f"{FS}/apple_sync.rs", None, "fn barrier_or_flush("),
     "appleBarrier": (f"{FS}/apple_sync.rs", None, "fn barrier(file:"),
 }
 

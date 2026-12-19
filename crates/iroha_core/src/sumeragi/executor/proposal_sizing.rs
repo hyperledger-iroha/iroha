@@ -75,13 +75,20 @@ impl ServiceHistory {
     /// above the aggregate rate. Leave the direct rate available.
     fn extrapolation_ceiling(&self, estimate: usize, fitted: usize, budget: Duration) -> usize {
         let mut misses = 0;
+        let mut saturated = true;
+        let mut crossed_misses = 0;
         let mut ceiling = usize::MAX;
         let mut best = 0;
         let mut second = 0;
         for &(n, elapsed) in &self.samples {
+            // A nearly flat fit through an entire ring close to the
+            // hint can jump well beyond every observed rate. Count
+            // repeated misses within that projection as well.
+            saturated &= n > 1 && elapsed >= budget - budget / 4;
             if n <= 1 || elapsed.is_zero() {
                 continue;
             }
+            crossed_misses += usize::from(elapsed > budget && n <= fitted);
             if n <= fitted && elapsed > budget.saturating_add(budget / 4) {
                 ceiling = estimate.saturating_add(estimate / 4);
             }
@@ -93,7 +100,7 @@ impl ServiceHistory {
                 best = best.max(rate);
             }
         }
-        if misses >= 2 {
+        if misses >= 2 || (saturated && crossed_misses >= 2) {
             ceiling.min(estimate.max(second))
         } else {
             ceiling
@@ -113,6 +120,7 @@ impl ServiceHistory {
         }
         let mut best = 0;
         let mut second = 0;
+        let mut largest_spare = 0;
         let mut best_rate = 0;
         let mut second_rate = 0;
         let mut ceiling = usize::MAX;
@@ -130,6 +138,7 @@ impl ServiceHistory {
                     && elapsed < budget
                 {
                     let rate = capacity(n, elapsed.as_nanos(), budget);
+                    largest_spare = largest_spare.max(n);
                     second_rate = second_rate.max(best_rate.min(rate));
                     best_rate = best_rate.max(rate);
                 }
@@ -143,6 +152,27 @@ impl ServiceHistory {
             // of the smaller of measured headroom and the current limit.
             let spare = second_rate.min(ceiling).saturating_sub(current);
             second = current.saturating_add(spare.min(current) / 8);
+        }
+        if let Some(current) = probe
+            && second_rate > 0
+            && largest_spare > second
+        {
+            // The current rotation served a larger batch but only once.
+            // Older service may confirm a size, never an extrapolated rate.
+            // Keep the ordinary probe independent of stale observations.
+            let mut earlier = 0;
+            let mut bound = largest_spare
+                .min(second_rate)
+                .min(current.saturating_mul(2));
+            for age in (count + 1)..=HISTORY {
+                let (n, elapsed) = self.samples[(self.next + HISTORY - age) % HISTORY];
+                if elapsed >= budget {
+                    bound = bound.min(capacity(n, elapsed.as_nanos(), budget));
+                } else if !elapsed.is_zero() {
+                    earlier = earlier.max(n);
+                }
+            }
+            second = second.max(earlier.min(bound));
         }
         second.min(ceiling)
     }
@@ -535,6 +565,102 @@ impl ProposalSizing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotating_leader_recovers_only_a_corroborated_size_after_a_larger_miss() {
+        // Disjoint, height 17. Use outer worker times as conservative inputs.
+        let prior = [
+            (820, 172_012),
+            (1000, 228_973),
+            (2000, 341_615),
+            (3184, 544_211),
+        ];
+        let current = [
+            (1000, 192_057),
+            (1125, 231_749),
+            (3184, 463_188),
+            (3671, 569_908),
+        ];
+        let decide = |prior: &[(usize, u64)], fresh: &[(usize, u64)], pending, busy| {
+            let mut sizing = ProposalSizing {
+                limit: Some((1000, 500)),
+                ..Default::default()
+            };
+            for &(n, us) in prior {
+                sizing.history.record(n, Duration::from_micros(us));
+            }
+            for &(n, us) in fresh {
+                sizing.observe(n, Duration::from_micros(us));
+            }
+            sizing.input_limit(500, pending, busy)
+        };
+        assert_eq!(decide(&prior, &current, 20_000, false), 2000);
+        assert_eq!(decide(&prior, &current, 20_000, true), 1000);
+        assert_eq!(decide(&prior, &current, 1000, false), 1000);
+        assert_eq!(decide(&[], &current, 20_000, false), 1125);
+        assert_eq!(decide(&[(2000, 0)], &current, 20_000, false), 1125);
+        assert_eq!(
+            decide(&[(2100, 794_000), (2000, 375_000)], &current, 20_000, false),
+            1322
+        );
+        assert_eq!(
+            decide(&[(1000, 750_000), (2000, 375_000)], &current, 20_000, false),
+            1125
+        );
+        assert_eq!(decide(&prior, &current[2..], 20_000, false), 1000);
+        // Current service has slowed. The older confirmation alone
+        // cannot raise the limit past the second current service rate.
+        let slower = [(1000, 420_000), (1125, 450_000), current[2], current[3]];
+        assert_eq!(decide(&prior, &slower, 20_000, false), 1250);
+        let mut full = vec![(1000, 200_000); 4];
+        full.extend(current);
+        assert_eq!(decide(&prior, &full, 20_000, false), 1125);
+    }
+
+    #[test]
+    fn sustained_near_budget_service_bounds_a_flat_fit_across_a_miss() {
+        // Disjoint, height 36. A very flat fit extrapolates well beyond
+        // both the direct rate and every affordable observation.
+        let budget = Duration::from_millis(500);
+        let mut sizing = ProposalSizing {
+            limit: Some((3443, 500)),
+            ..Default::default()
+        };
+        for (n, us) in [
+            (3651, 503_349),
+            (3142, 490_880),
+            (3142, 494_775),
+            (3341, 446_212),
+            (3760, 515_303),
+            (3176, 476_971),
+            (3176, 478_229),
+        ] {
+            sizing.history.record(n, Duration::from_micros(us));
+        }
+        sizing.observe(3443, Duration::from_micros(468_241));
+        assert!(
+            sizing
+                .history
+                .capacity(&sizing.observations, budget)
+                .unwrap()
+                > 5000
+        );
+        assert_eq!(sizing.input_limit(500, 20_000, false), 3676);
+        // Replacing the oldest miss releases the two-miss bound.
+        sizing.history.record(3651, Duration::from_millis(490));
+        assert_eq!(
+            sizing.history.extrapolation_ceiling(3676, 5455, budget),
+            usize::MAX
+        );
+        // Two misses with a genuinely fast batch do not fill the ring
+        // with near-saturation measurements.
+        sizing.history.record(3700, Duration::from_millis(510));
+        sizing.history.record(3000, Duration::from_millis(200));
+        assert_eq!(
+            sizing.history.extrapolation_ceiling(3676, 5455, budget),
+            usize::MAX
+        );
+    }
 
     #[test]
     fn short_fit_requires_two_consistent_positive_slopes() {

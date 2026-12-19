@@ -42,7 +42,8 @@ use norito::{
     },
 };
 
-mod parent_result;
+pub(crate) mod parent_result;
+use parent_result::ResultOverlap;
 
 /// Original prepared scope, complete-frame, source or signature-custody failure.
 #[derive(Debug, thiserror::Error)]
@@ -523,28 +524,38 @@ impl PreparedSignedBlockSignaturesDecode {
         span: SequenceSpan,
         limits: norito::DecodeLimits,
     ) -> Result<SignedBlock, PreparedSignatureBlockError> {
-        self.decode_with_parent_result(input, span, limits, false)
+        self.decode_with_parent_result(input, span, limits, ResultOverlap::Serial)
     }
 
-    /// Only an already checked simple parent can schedule its ordinary
-    /// result leaf alongside the payload. Funding and the canonical frame
-    /// comparison stay on the original prepared record walk.
+    /// Overlap an independently checked result with the payload only on
+    /// the first attempt. Funding and the complete canonical comparison
+    /// stay on the original prepared record walk.
     pub(crate) fn decode_with_parent_result(
         &mut self,
         input: &ChargedBuffer<u8>,
         span: SequenceSpan,
         limits: norito::DecodeLimits,
-        overlap_result: bool,
+        overlap_result: ResultOverlap<'_>,
     ) -> Result<SignedBlock, PreparedSignatureBlockError> {
         if !input.belongs_to(&self.budget) {
             return Err(PreparedSignatureBlockError::Source);
         }
-        let overlap_result = overlap_result
-            && self.source.is_none()
+        let overlap = if self.source.is_none()
+            && !matches!(overlap_result, ResultOverlap::Compare(body) if !body.belongs_to(&self.budget))
+            && !matches!(overlap_result, ResultOverlap::Checked(bytes, _) if !std::ptr::eq(bytes, input.as_slice()))
             && norito::core::unmetered_encode_root()
-            && norito::core::effective_decode_flags().is_none();
-        crate::block::prepared_source::with_borrow(input.as_slice(), || {
-            self.decode_borrowed(input, span, limits, overlap_result)
+            && norito::core::effective_decode_flags().is_none()
+        {
+            overlap_result
+        } else {
+            ResultOverlap::Serial
+        };
+        let digest = match overlap {
+            ResultOverlap::Checked(_, digest) => digest,
+            _ => None,
+        };
+        crate::block::prepared_source::with_source_digest(input.as_slice(), digest, || {
+            self.decode_borrowed(input, span, limits, overlap)
         })
     }
 
@@ -562,7 +573,7 @@ impl PreparedSignedBlockSignaturesDecode {
         input: &ChargedBuffer<u8>,
         span: SequenceSpan,
         limits: norito::DecodeLimits,
-        overlap_result: bool,
+        overlap_result: ResultOverlap<'_>,
     ) -> Result<SignedBlock, PreparedSignatureBlockError> {
         if let Some(source) = &self.source {
             if !source.matches(input.as_slice(), span) {
@@ -652,7 +663,7 @@ impl PreparedSignedBlockSignaturesDecode {
     }
 }
 struct Fields<'a> {
-    overlap_result: bool,
+    overlap_result: ResultOverlap<'a>,
     early_result: Option<parent_result::Candidate<'a>>,
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
@@ -741,11 +752,13 @@ impl DecodeField<1, BlockPayload> for Fields<'_> {
         &mut self,
         field: CanonicalField<'_, BlockPayload>,
     ) -> Result<(), DecodeIntoError<Self::Error>> {
-        if self.overlap_result
+        if !matches!(self.overlap_result, ResultOverlap::Serial)
             && let Some(tail) = parent_result::after_payload(self.input.as_slice(), field.bytes())
         {
             let (payload, result) =
-                parent_result::alongside_payload(tail, || self.decode_payload(field));
+                parent_result::alongside_payload(tail, self.overlap_result, || {
+                    self.decode_payload(field)
+                });
             payload?;
             self.early_result = result;
             return Ok(());

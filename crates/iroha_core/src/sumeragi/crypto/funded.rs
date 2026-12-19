@@ -406,7 +406,9 @@ impl Crypto for FundedBlsCommittee {
     }
 
     fn verify(&self, pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
-        verify_individual(pk, msg, sig)
+        // Parent availability tables verify many independent statements under
+        // one proposer. Borrow its original admitted point without copying it.
+        verify_individual(pk, msg, sig, self.lookup(pk))
     }
 
     fn aggregate(&self, signatures: &[Signature]) -> Result<AggregateSignature, AggregationError> {

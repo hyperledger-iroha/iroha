@@ -49,6 +49,7 @@ use iroha_data_model::{
     },
     kaigi::KaigiId,
     nexus::{LaneCatalog, LaneLifecycleParameterV1},
+    sumeragi_finality::ComparedProposal,
     transaction::signed::TransactionEntrypoint,
 };
 use iroha_file_mmap::ReadOnlyMmap;
@@ -6047,8 +6048,11 @@ impl Kura {
             .saturating_add(Self::file_len_or_zero(&data_tmp)?)
             .saturating_add(Self::file_len_or_zero(&index_tmp)?))
     }
-    fn block_required_bytes(block: &SignedBlock) -> Result<u64> {
-        let wire = block.canonical_wire()?;
+    fn block_required_bytes(
+        block: &SignedBlock,
+        proposal: Option<&ComparedProposal<'_>>,
+    ) -> Result<u64> {
+        let wire = block.canonical_wire_with_proposal(proposal)?;
         let frame = wire.into_vec();
         let frame_len = u64::try_from(frame.len())?;
         Ok(frame_len
@@ -6461,7 +6465,7 @@ impl Kura {
         let mut pending_bytes = 0u64;
         for block in pending_blocks {
             pending_bytes = pending_bytes
-                .checked_add(Self::block_required_bytes(&block)?)
+                .checked_add(Self::block_required_bytes(&block, None)?)
                 .ok_or_else(|| {
                     Self::invalid_lane_artifact_error(
                         self.store_root.clone(),
@@ -6517,7 +6521,11 @@ impl Kura {
         self.publish_durable_budget_snapshot(persisted_count, unindexed_bytes);
         Ok((persisted_count, unindexed_bytes))
     }
-    fn check_storage_budget(&self, block: &SignedBlock) -> Result<()> {
+    fn check_storage_budget(
+        &self,
+        block: &SignedBlock,
+        proposal: Option<&ComparedProposal<'_>>,
+    ) -> Result<()> {
         if self.max_disk_usage_bytes == 0 || self.store_root.as_os_str().is_empty() {
             return Ok(());
         }
@@ -6528,7 +6536,7 @@ impl Kura {
         let required = [
             pending,
             self.membership_storage.pending_bytes(),
-            Self::block_required_bytes(block)?,
+            Self::block_required_bytes(block, proposal)?,
         ]
         .into_iter()
         .try_fold(used, u64::checked_add)
@@ -10899,7 +10907,7 @@ impl BlockStore {
         // Borrow the original body through the same writer; offline persistence
         // needs neither a cloned execution graph nor a new shared control.
         let start_height = self.read_index_count()?;
-        self.append_block_batch_at(start_height, &[block], 0)
+        self.append_block_batch_at(start_height, &[block], 0, None)
     }
     /// Append multiple blocks to the chain in a single I/O batch.
     ///
@@ -10914,7 +10922,7 @@ impl BlockStore {
         blocks: &[iroha_data_model::block::SharedSignedBlock],
     ) -> Result<()> {
         let start_height = self.read_index_count()?;
-        self.append_block_batch_at(start_height, blocks, 0)
+        self.append_block_batch_at(start_height, blocks, 0, None)
     }
     // With the exclusive writer still held, a successful inline append
     // normally establishes the exact data and index lengths itself. Only
@@ -10938,6 +10946,7 @@ impl BlockStore {
         start_height: u64,
         blocks: &[B],
         max_disk_usage_bytes: u64,
+        proposal: Option<&ComparedProposal<'_>>,
     ) -> Result<()> {
         if blocks.is_empty() {
             return Ok(());
@@ -10984,7 +10993,7 @@ impl BlockStore {
                 block_idx = idx,
                 "append_block_batch encoding block"
             );
-            let wire = block.canonical_wire()?;
+            let wire = block.canonical_wire_with_proposal(proposal)?;
             let frame = wire.into_vec();
             let frame_len = u64::try_from(frame.len())?;
             frames.push(frame);

@@ -136,8 +136,22 @@ pub trait Signer: Send + Sync {
     }
 }
 
+/// A thread-safe verifier with an existing local worker pool. Only immutable row hashing and
+/// individual signature checks may run here. The caller retains the original table and signs
+/// sequentially. All submitted work must finish before this call returns.
+pub trait AvailabilityWorkers: Crypto + Sync {
+    /// Visit each index in `0..count` using the caller's bounded workers.
+    fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync));
+}
+
 /// Pure cryptographic primitives (§12.1): BLS in production, a fake scheme in the simulator.
 pub trait Crypto {
+    /// Return this same verifier when its own workers can run independent row operations.
+    /// Other owners, including non-thread-safe readers, run in the caller's thread.
+    fn availability_workers(&self) -> Option<&dyn AvailabilityWorkers> {
+        None
+    }
+
     /// The chain hash `H` over one contiguous input.
     fn hash(&self, bytes: &[u8]) -> Hash32 {
         self.hash_chunks(&[bytes])

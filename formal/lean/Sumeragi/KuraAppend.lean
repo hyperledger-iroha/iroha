@@ -286,6 +286,32 @@ theorem matchesProposal_iff (fast wire chunks) :
   | cons version payload =>
     cases fast <;> simp [matchesProposal,streamMatches_iff]
 
+/-- The compared field can be supplied to Kura only when the comparison and
+writer refer to the same graph and codec scope. For a closed proposal without
+a merged suffix, the second field of the canonical proposal is the ordinary bare
+payload. The typed writer keeps every other input, including the certificate.
+The result type can include a codec error and the subsequent length verdict. -/
+def storeWithComparison {α : Type} (current owner : Frame) (eligible : Bool)
+    (wire : Bytes) (field : Bytes → Option Bytes) (bare : Frame → Bytes)
+    (writeFrame : Frame → Bytes → α) : α :=
+  let payload := if eligible && current == owner then field wire else none
+  writeFrame current (payload.getD (bare current))
+
+theorem storeWithComparison_exact {α : Type} (current owner : Frame) (eligible : Bool)
+    (wire : Bytes) (chunks : List Bytes) (field : Bytes → Option Bytes)
+    (bare : Frame → Bytes) (writeFrame : Frame → Bytes → α)
+    (matched : matchesProposal owner.fastComparison wire chunks = true)
+    (layout : eligible = true → field (wireVersion :: chunks.flatten) = some (bare owner)) :
+    storeWithComparison current owner eligible wire field bare writeFrame =
+      writeFrame current (bare current) := by
+  rw [(matchesProposal_iff ..).mp matched]
+  by_cases same : current = owner
+  · subst current
+    cases eligible with
+    | false => rfl
+    | true => simp [storeWithComparison, layout rfl]
+  · simp [storeWithComparison, same]
+
 inductive Part where | header | qc | availability
 private def parts : List Part := [.header,.qc,.availability]
 
@@ -648,12 +674,13 @@ private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &
         }
         let identity =
             super::execution::validate_for_append(executed, self.root_scope, prepared.as_ref())?;
-        if !matches_payload(executed, body.payload().as_slice())? {
+        let Some(proposal) = matches_payload(executed, body.payload().as_slice())? else {
             return Err(invalid(\"staged proposal differs from the original signed payload\").into());
-        }
+        };
         let witness = prepared.as_ref().map(|prepared| PreparedIndexWitness {
             block: executed,
             prepared,
+            proposal: Some(&proposal),
         });
         self.kura
             .store_block_with_index_witness(executed.clone(), witness)
@@ -1202,8 +1229,11 @@ def rustRules : List (String × String) := [
     AvailabilitySource::new(instance, height, qc.block_hash, config)
         .map_err(|error| invalid(format!(\"invalid committed source: {error:?}\")).into())
 }"),
-  ("kuraMatchesPayload", "pub(super) fn matches_payload(block: &SignedBlock, payload: &[u8]) -> io::Result<bool> {
-    block.matches_original_proposal_wire(payload).map_err(codec)
+  ("kuraMatchesPayload", "pub(super) fn matches_payload<'a>(
+    block: &'a SignedBlock,
+    payload: &'a [u8],
+) -> io::Result<Option<ComparedProposal<'a>>> {
+    ComparedProposal::compare(block, payload).map_err(codec)
 }"),
   ("kuraOriginalProposal", "pub fn matches_original_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
         let proposal = proposal::Proposal::new(self)?;

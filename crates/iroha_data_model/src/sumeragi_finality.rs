@@ -14,7 +14,8 @@
 
 mod checked_wire;
 pub use checked_wire::{
-    CheckedWire, MeasuredBlockWire, ParentWireCache, QueryBlockWire, QueryWireScope,
+    CheckedWire, ComparedProposal, MeasuredBlockWire, ParentWireCache, QueryBlockWire,
+    QueryWireScope,
 };
 mod schedule;
 pub use schedule::{
