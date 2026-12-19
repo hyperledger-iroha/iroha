@@ -3772,23 +3772,27 @@ class ToriiClient(
         return peers
 
     def get_health_status(self) -> str:
-        """Return the plain-text payload exposed by ``GET /v1/health``."""
+        """Return the plain-text liveness response from ``GET /health``."""
 
-        response = self._request("GET", "/v1/health")
+        response = self._request("GET", "/health", headers={"Accept": "text/plain"})
         self._expect_status(response, {200})
         text = response.text.strip()
         if not text:
-            raise RuntimeError("/v1/health response was empty")
+            raise RuntimeError("/health response was empty")
         return text
 
     def get_node_version(self) -> str:
-        """Return the node version string exposed by ``GET /v1/version``."""
+        """Return the signed block wire version from ``GET /v1/api/version``."""
 
-        response = self._request("GET", "/v1/version")
+        # The version handler returns text, while the public API also negotiates
+        # JSON for error responses. A text-only request is rejected with 406.
+        response = self._request(
+            "GET", "/v1/api/version", headers={"Accept": "text/plain, application/json"}
+        )
         self._expect_status(response, {200})
         text = response.text.strip()
         if not text:
-            raise RuntimeError("/v1/version response was empty")
+            raise RuntimeError("/v1/api/version response was empty")
         return text
 
     # ------------------------------------------------------------------

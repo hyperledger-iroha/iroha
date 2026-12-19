@@ -36,7 +36,7 @@ from iroha_python.validator_staking import (
 def _rows():
     lines = (
         (Path(__file__).resolve().parents[3] / "fixtures/validator_staking/norito_v1.tsv")
-        .read_text()
+        .read_text(encoding="utf-8")
         .splitlines()
     )
     return {

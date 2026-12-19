@@ -1,5 +1,6 @@
 //! Offline minting, inspection, and revocation tooling for SoraNet admission tokens.
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use iroha_fs::FileMetadata;
 use norito::json::{self, Value};
 use rand::{Rng, SeedableRng, rng, rngs::StdRng};
 use soranet_pq::MlDsaSuite;
@@ -10,7 +11,7 @@ use soranet_relay::token_tool::{
 };
 use std::{
     fmt,
-    fs::{self, File, Metadata as FsMetadata, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     process,
@@ -92,55 +93,31 @@ const TOKEN_FILE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
     ))
 ))]
 compile_error!("SoraNet admission-token file loading requires a defined no-follow flag");
-#[cfg(unix)]
-type TokenFileIdentity = (u64, u64);
 #[cfg(windows)]
-type TokenFileIdentity = (Option<u32>, Option<u64>);
-#[cfg(not(any(unix, windows)))]
-type TokenFileIdentity = ();
-#[cfg(unix)]
-fn token_file_identity(metadata: &FsMetadata) -> TokenFileIdentity {
-    use std::os::unix::fs::MetadataExt as _;
-    (metadata.dev(), metadata.ino())
-}
-#[cfg(windows)]
-fn token_file_identity(metadata: &FsMetadata) -> TokenFileIdentity {
-    use std::os::windows::fs::MetadataExt as _;
-    (metadata.volume_serial_number(), metadata.file_index())
-}
-#[cfg(not(any(unix, windows)))]
-fn token_file_identity(_metadata: &FsMetadata) -> TokenFileIdentity {}
-#[cfg(unix)]
-const fn token_file_identity_available(_identity: TokenFileIdentity) -> bool {
-    true
-}
-#[cfg(windows)]
-const fn token_file_identity_available(identity: TokenFileIdentity) -> bool {
-    identity.0.is_some() && identity.1.is_some()
-}
-#[cfg(not(any(unix, windows)))]
-const fn token_file_identity_available(_identity: TokenFileIdentity) -> bool {
-    false
-}
-#[cfg(windows)]
-fn token_file_is_reparse_point(metadata: &FsMetadata) -> bool {
+fn token_file_is_reparse_point(metadata: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 #[cfg(not(windows))]
-fn token_file_is_reparse_point(_metadata: &FsMetadata) -> bool {
+fn token_file_is_reparse_point(_metadata: &FileMetadata) -> bool {
     false
 }
 fn validate_token_file_metadata(
-    metadata: &FsMetadata,
+    metadata: &FileMetadata,
     artifact: &str,
     expected_private_owner: Option<u32>,
 ) -> io::Result<()> {
+    #[cfg(not(unix))]
+    if expected_private_owner.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "private token-file owner checks require Unix custody",
+        ));
+    }
     if metadata.file_type().is_symlink()
         || token_file_is_reparse_point(metadata)
         || !metadata.file_type().is_file()
-        || !token_file_identity_available(token_file_identity(metadata))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -192,9 +169,9 @@ fn open_token_file_direct(_path: &Path) -> io::Result<File> {
     ))
 }
 #[cfg(unix)]
-fn token_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+fn token_file_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    token_file_identity(left) == token_file_identity(right)
+    left.identity() == right.identity()
         && left.len() == right.len()
         && left.mtime() == right.mtime()
         && left.mtime_nsec() == right.mtime_nsec()
@@ -203,17 +180,17 @@ fn token_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool 
         && left.mode() == right.mode()
 }
 #[cfg(windows)]
-fn token_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+fn token_file_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
-    token_file_identity_available(token_file_identity(left))
-        && token_file_identity(left) == token_file_identity(right)
+    left.identity() == right.identity()
+        && left.links() == right.links()
         && left.file_size() == right.file_size()
         && left.last_write_time() == right.last_write_time()
         && left.creation_time() == right.creation_time()
         && left.file_attributes() == right.file_attributes()
 }
 #[cfg(not(any(unix, windows)))]
-fn token_file_metadata_unchanged(_left: &FsMetadata, _right: &FsMetadata) -> bool {
+fn token_file_metadata_unchanged(_left: &FileMetadata, _right: &FileMetadata) -> bool {
     false
 }
 #[cfg(test)]
@@ -317,7 +294,7 @@ fn read_bounded_direct_file_with_owner(
     artifact: &str,
     expected_private_owner: Option<u32>,
 ) -> io::Result<Vec<u8>> {
-    let before = fs::symlink_metadata(path)?;
+    let before = FileMetadata::symlink_metadata(path)?;
     validate_token_file_metadata(&before, artifact, expected_private_owner)?;
     let maximum_u64 = u64::try_from(maximum).unwrap_or(u64::MAX);
     if before.len() > maximum_u64 {
@@ -332,7 +309,7 @@ fn read_bounded_direct_file_with_owner(
     #[cfg(test)]
     replace_token_file_for_test(path)?;
     let mut file = open_token_file_direct(path)?;
-    let opened = file.metadata()?;
+    let opened = FileMetadata::of(&file)?;
     validate_token_file_metadata(&opened, artifact, expected_private_owner)?;
     if !token_file_metadata_unchanged(&before, &opened) {
         return Err(io::Error::new(
@@ -369,8 +346,8 @@ fn read_bounded_direct_file_with_owner(
             format!("{artifact} grew while being read or exceeds its {maximum}-byte limit"),
         ));
     }
-    let after_file = file.metadata()?;
-    let after_path = fs::symlink_metadata(path)?;
+    let after_file = FileMetadata::of(&file)?;
+    let after_path = FileMetadata::symlink_metadata(path)?;
     validate_token_file_metadata(&after_file, artifact, expected_private_owner)?;
     validate_token_file_metadata(&after_path, artifact, expected_private_owner)?;
     if !token_file_metadata_unchanged(&opened, &after_file)
@@ -760,8 +737,8 @@ fn write_owner_private_new_file(path: &Path, data: &[u8]) -> io::Result<()> {
         .open(path)?;
     file.write_all(data)?;
     file.sync_all()?;
-    let opened = file.metadata()?;
-    let path_metadata = fs::symlink_metadata(path)?;
+    let opened = FileMetadata::of(&file)?;
+    let path_metadata = FileMetadata::symlink_metadata(path)?;
     validate_token_file_metadata(&opened, "admission-token output", Some(owner))?;
     validate_token_file_metadata(&path_metadata, "admission-token output", Some(owner))?;
     if !token_file_metadata_unchanged(&opened, &path_metadata) {
@@ -1262,6 +1239,23 @@ mod tests {
             Some((configured.clone(), replacement));
         let error = read_admission_token_file(&configured).expect_err("path replacement must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn public_key_reader_rejects_equal_byte_replacement_and_keeps_tokens_private() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("issuer");
+        let replacement = dir.path().join("replacement");
+        fs::write(&path, b"abcd").unwrap();
+        fs::write(&replacement, b"abcd").unwrap();
+        let read = || read_bounded_direct_file(&path, 4, "issuer public key");
+        assert_eq!(read().unwrap(), b"abcd");
+        *TOKEN_FILE_READ_REPLACEMENT.lock().unwrap() = Some((path.clone(), replacement));
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_admission_token_file(&path).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
     #[cfg(unix)]
     #[test]

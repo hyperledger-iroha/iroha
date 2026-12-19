@@ -35,9 +35,8 @@ pub fn capture_domains_table_once(
         return Ok(None);
     }
     let budget = state.ivm_execution_budget();
-    // The named single-Ed25519/max-domain reference is local capture policy.
-    // Wider controllers and quadratic prior images can require more admitted
-    // work without changing controller, row, gas or ledger validity rules.
+    // The local reference covers one fixed-width owner ID and a maximum-length
+    // domain. Quadratic scans can require more work without changing validity.
     let checked = CheckedDomainOwnership::capture(
         &state.world,
         limits.max_rows.saturating_mul(DOMAIN_OWNER_WORK_PER_ROW),
@@ -76,8 +75,8 @@ pub fn capture_domains_table_once(
 /// Retain the original account and identity-index readers, checking their exact
 /// current and predecessor relations before encoding the same account rows.
 /// Every physical advance and complete borrowed comparison is prepaid. The
-/// named Single Ed25519 reference is local work policy; wider keys, vectors and
-/// quadratic original images may need a larger admitted allowance. `None` means
+/// local allowance covers one account ID, one UAID and one opaque ID. Longer
+/// opaque lists and quadratic scans may need more local work. `None` means
 /// State or native publication overlapped this read. Neither result supplies finalized authority.
 #[expect(
     clippy::result_large_err,

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -122,7 +123,10 @@ internal static class ToriiExplorerJson
         }
 
         RequireCanonicalAccountId(response.Id, $"{context}.id");
-        RequireCanonicalAccountId(response.I105Address, $"{context}.i105_address");
+        if (response.Controller is null)
+        {
+            throw new JsonException($"{context}.controller must not be null.");
+        }
     }
 
     internal static void ValidateExplorerDomain(ToriiExplorerDomain? response, string context)
@@ -710,7 +714,6 @@ internal static class ToriiExplorerJson
             "SampledAt" => "sampled_at",
             "Id" => "id",
             "OwningDomain" => "owning_domain",
-            "I105Address" => "i105_address",
             "Logo" => "logo",
             "OwnedBy" => "owned_by",
             "Mintable" => "mintable",
@@ -1049,13 +1052,19 @@ internal sealed class ToriiExplorerAccountJsonConverter : JsonConverter<ToriiExp
         var payload = ToriiExplorerJson.ReadObject(ref reader, "explorer account");
         try
         {
+            ToriiExplorerJson.RequireExactProperties(
+                payload,
+                "explorer account",
+                "id",
+                "network_prefix",
+                "metadata",
+                "owned_domains",
+                "owned_assets",
+                "owned_nfts",
+                "controller");
             var response = new ToriiExplorerAccount
             {
                 Id = ToriiExplorerJson.ReadRequiredString(payload, "id", "explorer account.id"),
-                I105Address = ToriiExplorerJson.ReadRequiredString(
-                    payload,
-                    "i105_address",
-                    "explorer account.i105_address"),
                 NetworkPrefix = ToriiExplorerJson.ReadRequiredUInt16(
                     payload,
                     "network_prefix",
@@ -1070,6 +1079,11 @@ internal sealed class ToriiExplorerAccountJsonConverter : JsonConverter<ToriiExp
                     "owned_assets",
                     "explorer account.owned_assets"),
                 OwnedNfts = ToriiExplorerJson.ReadRequiredUInt32(payload, "owned_nfts", "explorer account.owned_nfts"),
+                Controller = ToriiExplorerJson.ReadRequiredObject<ToriiAccountControllerRead>(
+                    payload,
+                    "controller",
+                    "explorer account.controller",
+                    "account controller"),
             };
             ToriiExplorerJson.ValidateExplorerAccount(response, "explorer account");
             return response;
@@ -1089,13 +1103,14 @@ internal sealed class ToriiExplorerAccountJsonConverter : JsonConverter<ToriiExp
 
         writer.WriteStartObject();
         writer.WriteString("id", value.Id);
-        writer.WriteString("i105_address", value.I105Address);
         writer.WriteNumber("network_prefix", value.NetworkPrefix);
         writer.WritePropertyName("metadata");
         JsonSerializer.Serialize(writer, value.Metadata, options);
         writer.WriteNumber("owned_domains", value.OwnedDomains);
         writer.WriteNumber("owned_assets", value.OwnedAssets);
         writer.WriteNumber("owned_nfts", value.OwnedNfts);
+        writer.WritePropertyName("controller");
+        JsonSerializer.Serialize(writer, value.Controller, options);
         writer.WriteEndObject();
     }
 }
@@ -1168,6 +1183,7 @@ internal sealed class ToriiExplorerAssetDefinitionJsonConverter : JsonConverter<
                 "explorer asset definition",
                 "id",
                 "owning_domain",
+                "owning_dataspace",
                 "mintable",
                 "logo",
                 "metadata",
@@ -1183,6 +1199,12 @@ internal sealed class ToriiExplorerAssetDefinitionJsonConverter : JsonConverter<
                     payload,
                     "owning_domain",
                     "explorer asset definition.owning_domain"),
+                OwningDataspace = RowJson.ParseOwningDataspace(
+                    ToriiExplorerJson.ReadOptionalString(
+                        payload,
+                        "owning_dataspace",
+                        "explorer asset definition.owning_dataspace"),
+                    "explorer asset definition"),
                 Mintable = ToriiExplorerJson.ReadRequiredString(
                     payload,
                     "mintable",
@@ -1223,6 +1245,10 @@ internal sealed class ToriiExplorerAssetDefinitionJsonConverter : JsonConverter<
         writer.WriteStartObject();
         writer.WriteString("id", value.Id);
         ToriiExplorerJson.WriteNullableString(writer, "owning_domain", value.OwningDomain);
+        ToriiExplorerJson.WriteNullableString(
+            writer,
+            "owning_dataspace",
+            value.OwningDataspace?.ToString(CultureInfo.InvariantCulture));
         writer.WriteString("mintable", value.Mintable);
         ToriiExplorerJson.WriteNullableString(writer, "logo", value.Logo);
         writer.WritePropertyName("metadata");

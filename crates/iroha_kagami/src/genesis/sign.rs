@@ -27,6 +27,8 @@ use iroha_deploy::genesis::staging::{
     staged_signed_native_genesis, staged_signed_native_genesis_with_projection,
     staged_signed_sumeragi_context_hashes,
 };
+#[cfg(windows)]
+use iroha_fs::{OwnerDirectory, PrivateDurabilityFile, PublishMode};
 #[cfg(test)]
 use iroha_genesis::GenesisBlock;
 use iroha_genesis::{
@@ -38,11 +40,13 @@ use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::topology::LaneId;
+#[cfg(not(windows))]
+use std::fs::File;
 #[cfg(test)]
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
@@ -123,6 +127,9 @@ struct ResolvedArtifactPaths {
     signed_output: Option<PathBuf>,
     bound_manifest_output: Option<PathBuf>,
     expected_hash_output: Option<PathBuf>,
+    // Pin the operator's original, no-follow ancestry before canonicalizing outputs.
+    #[cfg(windows)]
+    _expected_hash_parent: Option<OwnerDirectory>,
     nexus_context_output: Option<PathBuf>,
 }
 
@@ -149,6 +156,10 @@ impl ResolvedArtifactPaths {
 
 fn artifact_paths_alias(left: &Path, right: &Path) -> bool {
     if left == right {
+        return true;
+    }
+    #[cfg(windows)]
+    if left.as_os_str().eq_ignore_ascii_case(right.as_os_str()) {
         return true;
     }
     matches!(
@@ -192,6 +203,18 @@ fn resolve_artifact_paths(args: &Args) -> Result<ResolvedArtifactPaths, color_ey
             "--replace-expected-hash requires --expected-hash-out, --out-file, --bound-manifest-out, and --nexus-context-output"
         ));
     }
+    #[cfg(windows)]
+    if args.replace_expected_hash.is_some() {
+        return Err(eyre!(
+            "--replace-expected-hash requires guarded identity replacement, unavailable on Windows"
+        ));
+    }
+    #[cfg(windows)]
+    let expected_hash_parent = args
+        .expected_hash_out
+        .as_deref()
+        .map(|path| windows_identity_target(path).map(|(parent, _)| parent))
+        .transpose()?;
     let genesis_input = fs::canonicalize(&args.genesis_file).wrap_err_with(|| {
         format!(
             "resolve input genesis manifest {}",
@@ -205,6 +228,8 @@ fn resolve_artifact_paths(args: &Args) -> Result<ResolvedArtifactPaths, color_ey
     };
     let resolved = ResolvedArtifactPaths {
         genesis_input,
+        #[cfg(windows)]
+        _expected_hash_parent: expected_hash_parent,
         signed_output: resolve(args.out_file.as_deref(), "signed genesis output")?,
         bound_manifest_output: resolve(
             args.bound_manifest_out.as_deref(),
@@ -269,8 +294,12 @@ fn read_existing_genesis_network_identity(
 }
 
 struct GenesisNetworkIdentityGuard {
+    #[cfg(not(windows))]
     file: File,
+    #[cfg(not(windows))]
     snapshot: fs::Metadata,
+    #[cfg(windows)]
+    file: PrivateDurabilityFile,
     bytes: Vec<u8>,
 }
 
@@ -299,6 +328,18 @@ impl GenesisNetworkIdentityGuard {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn revalidate(&mut self, path: &Path) -> Outcome {
+        let (parent, name) = windows_identity_target(path)?;
+        self.file.require_name(&parent, name)?;
+        if read_locked_identity(&mut self.file)? != self.bytes {
+            return Err(eyre!("held genesis expected-hash contents changed"));
+        }
+        self.file.require_name(&parent, name)?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
     fn revalidate(&mut self, path: &Path) -> Outcome {
         use std::io::{Read as _, Seek as _};
 
@@ -335,6 +376,71 @@ impl GenesisNetworkIdentityGuard {
     }
 }
 
+#[cfg(windows)]
+fn windows_identity_target(
+    path: &Path,
+) -> Result<(OwnerDirectory, &std::ffi::OsStr), color_eyre::eyre::Error> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| eyre!("genesis network identity must name a file"))?;
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok((
+        OwnerDirectory::open(parent).wrap_err("retain genesis identity directory")?,
+        name,
+    ))
+}
+
+#[cfg(windows)]
+fn read_locked_identity(
+    file: &mut PrivateDurabilityFile,
+) -> Result<Vec<u8>, color_eyre::eyre::Error> {
+    use std::io::{Read as _, Seek as _};
+
+    let len = file.snapshot()?.local_parts().2;
+    if len > MAX_GENESIS_NETWORK_IDENTITY_BYTES {
+        return Err(eyre!(
+            "existing genesis network identity exceeds the {MAX_GENESIS_NETWORK_IDENTITY_BYTES}-byte limit"
+        ));
+    }
+    file.rewind()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(len)?);
+    (&mut *file)
+        .take(MAX_GENESIS_NETWORK_IDENTITY_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len())? != len {
+        return Err(eyre!("genesis network identity length changed during read"));
+    }
+    file.revalidate()?;
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn open_existing_genesis_network_identity(
+    path: &Path,
+) -> Result<Option<GenesisNetworkIdentityGuard>, color_eyre::eyre::Error> {
+    let (parent, name) = windows_identity_target(path)?;
+    // This native open requires write access for flushing and shares only reads.
+    // Another publisher cannot acquire it or replace the name while we hold it.
+    let mut file = match parent.open_private_durability(name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            parent.revalidate()?;
+            return Ok(None);
+        }
+        Err(error) if error.raw_os_error() == Some(32) => {
+            return Err(error).wrap_err("another genesis publisher holds the expected-hash file");
+        }
+        Err(error) => return Err(error).wrap_err("retain private genesis network identity"),
+    };
+    let bytes = read_locked_identity(&mut file)?;
+    file.require_name(&parent, name)?;
+    Ok(Some(GenesisNetworkIdentityGuard { file, bytes }))
+}
+
+#[cfg(not(windows))]
 fn open_existing_genesis_network_identity(
     path: &Path,
 ) -> Result<Option<GenesisNetworkIdentityGuard>, color_eyre::eyre::Error> {
@@ -432,14 +538,42 @@ fn preflight_genesis_network_identity(
     let Some(existing) = read_existing_genesis_network_identity(path)? else {
         return Ok(GenesisNetworkIdentityTarget::Missing);
     };
+    require_matching_identity(path, &existing, &body)?;
+    Ok(GenesisNetworkIdentityTarget::Exact)
+}
+fn require_matching_identity(path: &Path, existing: &[u8], body: &str) -> Outcome {
     if existing != body.as_bytes() {
         return Err(eyre!(
             "refusing to replace a different genesis network identity: {}",
             path.display()
         ));
     }
-    Ok(GenesisNetworkIdentityTarget::Exact)
+    Ok(())
 }
+
+#[cfg(windows)]
+fn publish_genesis_network_identity(path: &Path, network_id: NetworkId) -> Outcome {
+    let (parent, name) = windows_identity_target(path)?;
+    if preflight_genesis_network_identity(path, network_id)? == GenesisNetworkIdentityTarget::Exact
+    {
+        return Ok(());
+    }
+    let body = genesis_network_identity_body(network_id);
+    match parent.write_private_atomic(name, body.as_bytes(), PublishMode::CreateNew) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if preflight_genesis_network_identity(path, network_id)?
+                != GenesisNetworkIdentityTarget::Exact
+            {
+                return Err(eyre!("raced genesis network identity disappeared"));
+            }
+            Ok(())
+        }
+        Err(error) => Err(error).wrap_err("publish private genesis network identity atomically"),
+    }
+}
+
+#[cfg(not(windows))]
 fn publish_genesis_network_identity(path: &Path, network_id: NetworkId) -> Outcome {
     let body = genesis_network_identity_body(network_id);
     if preflight_genesis_network_identity(path, network_id)? == GenesisNetworkIdentityTarget::Exact
@@ -1100,7 +1234,16 @@ impl<T: Write> RunArgs<T> for Args {
         if self.replace_expected_hash.is_none()
             && let Some(path) = artifact_paths.expected_hash_output.as_deref()
         {
-            preflight_genesis_network_identity(path, network_id)?;
+            if let Some(guard) = identity_guard.as_mut() {
+                guard.revalidate(path)?;
+                require_matching_identity(
+                    path,
+                    &guard.bytes,
+                    &genesis_network_identity_body(network_id),
+                )?;
+            } else {
+                preflight_genesis_network_identity(path, network_id)?;
+            }
         }
         let staged_signed_output = artifact_paths
             .signed_output
@@ -1140,8 +1283,8 @@ impl<T: Write> RunArgs<T> for Args {
             if self.replace_expected_hash.is_none() {
                 // Fresh publication remains no-clobber. Lock and recheck the winning identity
                 // before persisting any outputs, including when another publisher won this race.
-                publish_genesis_network_identity(path, network_id)?;
                 if identity_guard.is_none() {
+                    publish_genesis_network_identity(path, network_id)?;
                     identity_guard = GenesisNetworkIdentityGuard::acquire(path)?;
                 }
                 identity_guard
@@ -1228,6 +1371,13 @@ impl<T: Write> RunArgs<T> for Args {
             }
             (None, None) => {}
             _ => unreachable!("Nexus AMX context staging follows the requested output path"),
+        }
+        #[cfg(windows)]
+        if let (Some(guard), Some(path)) = (
+            identity_guard.as_mut(),
+            artifact_paths.expected_hash_output.as_deref(),
+        ) {
+            guard.revalidate(path)?;
         }
         tui::success("Genesis block signed");
         Ok(())
@@ -3311,6 +3461,9 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let identity_sentinel = format!("{foreign_network_id}\n");
         fs::write(&signed_path, signed_sentinel).expect("write signed output sentinel");
         fs::write(&bound_manifest_path, manifest_sentinel).expect("write manifest output sentinel");
+        #[cfg(windows)]
+        publish_genesis_network_identity(&identity_path, foreign_network_id).unwrap();
+        #[cfg(not(windows))]
         fs::write(&identity_path, &identity_sentinel).expect("write identity sentinel");
         let args = Args {
             genesis_file: minimal_genesis_file(),
@@ -3386,6 +3539,107 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(
             label,
         )))
+    }
+    #[cfg(windows)]
+    #[test]
+    fn native_identity_signing_reuses_the_original_and_refuses_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut fresh = replacement_args(temp.path(), identity_fixture(b"unused"));
+        fresh.replace_expected_hash = None;
+        let identity = fresh.expected_hash_out.clone().unwrap();
+        let signed = fresh.out_file.clone().unwrap();
+        let manifest = fresh.bound_manifest_out.clone().unwrap();
+        fresh.run(&mut BufWriter::new(Vec::new())).unwrap();
+        let block = decode_framed_signed_block(&fs::read(&signed).unwrap()).unwrap();
+        let current = NetworkId::from_genesis_hash(block.hash());
+        let snapshot = || {
+            iroha_fs::RetainedFile::open_private(&identity)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+        };
+        let original = snapshot();
+        let mut repeat = replacement_args(temp.path(), current);
+        repeat.genesis_file = manifest;
+        repeat.replace_expected_hash = None;
+        repeat.run(&mut BufWriter::new(Vec::new())).unwrap();
+        assert_eq!(snapshot(), original);
+        assert_eq!(
+            fs::read(&identity).unwrap(),
+            genesis_network_identity_body(current).as_bytes()
+        );
+        let signed_bytes = fs::read(&signed).unwrap();
+        let error = replacement_args(temp.path(), current)
+            .run(&mut BufWriter::new(Vec::new()))
+            .expect_err("Windows must refuse explicit replacement before any publication");
+        assert!(error.to_string().contains("--replace-expected-hash"));
+        assert_eq!(snapshot(), original);
+        assert_eq!(fs::read(signed).unwrap(), signed_bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_identity_guard_serializes_publishers_and_checks_exact_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("identity");
+        let other = temp.path().join("same-bytes");
+        let network = identity_fixture(b"native serialization");
+        assert!(
+            GenesisNetworkIdentityGuard::acquire(&path)
+                .unwrap()
+                .is_none()
+        );
+        publish_genesis_network_identity(&path, network).unwrap();
+        publish_genesis_network_identity(&other, network).unwrap();
+        let mut guard = GenesisNetworkIdentityGuard::acquire(&path)
+            .unwrap()
+            .unwrap();
+        assert!(GenesisNetworkIdentityGuard::acquire(&path).is_err());
+        assert!(fs::write(&path, b"substitute").is_err());
+        assert!(fs::rename(&path, temp.path().join("moved")).is_err());
+        assert!(guard.revalidate(&other).is_err());
+        guard.revalidate(&path).unwrap();
+        guard.require_identity(network).unwrap();
+        drop(guard);
+        GenesisNetworkIdentityGuard::acquire(&path)
+            .unwrap()
+            .unwrap()
+            .require_identity(network)
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_identity_refuses_unsafe_shared_and_oversized_files_without_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("identity");
+        let network = identity_fixture(b"native refusal");
+        publish_genesis_network_identity(&path, network).unwrap();
+        let alias = temp.path().join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(GenesisNetworkIdentityGuard::acquire(&path).is_err());
+        assert!(publish_genesis_network_identity(&alias, network).is_err());
+        fs::remove_file(alias).unwrap();
+        let grant = std::process::Command::new("icacls.exe")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success());
+        assert!(publish_genesis_network_identity(&path, network).is_err());
+        assert!(iroha_fs::RetainedFile::open_private(&path).is_err());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            genesis_network_identity_body(network).as_bytes()
+        );
+        let bytes = vec![0_u8; MAX_GENESIS_NETWORK_IDENTITY_BYTES as usize + 1];
+        OwnerDirectory::open(temp.path())
+            .unwrap()
+            .write_private_atomic("large", &bytes, PublishMode::CreateNew)
+            .unwrap();
+        let large = temp.path().join("large");
+        assert!(GenesisNetworkIdentityGuard::acquire(&large).is_err());
+        assert_eq!(fs::read(large).unwrap(), bytes);
     }
     #[cfg(unix)]
     #[test]
@@ -5888,6 +6142,27 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         }
         directory
     }
+    #[cfg(windows)]
+    fn test_private_key_file_for(key_pair: &KeyPair) -> PathBuf {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static PRIVATE_KEY_DIRS: RefCell<Vec<tempfile::TempDir>> = const { RefCell::new(Vec::new()) };
+        }
+        let directory = private_key_fixture_directory(".genesis-sign-private-");
+        let canonical = Zeroizing::new(format!(
+            "{}\n",
+            ExposedPrivateKey(key_pair.private_key().clone())
+        ));
+        let path = directory.path().join("genesis.key");
+        OwnerDirectory::open(directory.path())
+            .unwrap()
+            .write_private_atomic("genesis.key", canonical.as_bytes(), PublishMode::CreateNew)
+            .unwrap();
+        PRIVATE_KEY_DIRS.with(|dirs| dirs.borrow_mut().push(directory));
+        path
+    }
+    #[cfg(not(windows))]
     fn test_private_key_file_for(key_pair: &KeyPair) -> PathBuf {
         use std::cell::RefCell;
 

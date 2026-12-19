@@ -840,7 +840,10 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
         .load_operator_key_pair()
         .expect("Mochi's operator signer binds every validator");
     assert_genesis_applies(&directory);
-    let directory = directory.canonicalize().expect("canonical generation");
+    assert_eq!(
+        prepared.context.client_config,
+        directory.join("client.toml")
+    );
     for index in 0..4 {
         let table = assert_data_dir_form(&directory, &directory, index);
         assert_eq!(table["torii"]["mcp"]["enabled"].as_bool(), Some(true));

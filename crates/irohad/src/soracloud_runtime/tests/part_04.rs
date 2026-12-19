@@ -2897,6 +2897,105 @@ fn durable_inrou_egress_gc_keeps_finalized_revision_for_rollback_until_epoch_ret
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_inrou_egress_disabled_boot_and_restart_preserve_absence() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let state_dir = temp.path().join("nodes/peer0/state/soracloud_runtime");
+    let runtime = iroha_config::parameters::actual::SoracloudRuntime {
+        state_dir: state_dir.clone(),
+        ..Default::default()
+    };
+    let config = SoracloudRuntimeManagerConfig::from_runtime_config(&runtime);
+    assert!(!config.inrou.enabled);
+    let state = test_state();
+    for _ in 0..2 {
+        let manager = Arc::new(
+            SoracloudRuntimeManager::new(config.clone(), Arc::clone(&state))
+                .preflight_startup(&StorageConfig::builder().enabled(false).build())?,
+        );
+        assert!(fs::rename(&state_dir, state_dir.with_file_name("moved")).is_err());
+        manager.initialize_for_startup()?;
+        assert!(manager.restore_persisted_snapshot()?);
+        assert!(
+            !state_dir
+                .join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR)
+                .try_exists()?
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_inrou_egress_rejects_local_state_without_pruning() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let runtime = iroha_config::parameters::actual::SoracloudRuntime {
+        state_dir: temp.path().join("runtime"),
+        ..Default::default()
+    };
+    let config = SoracloudRuntimeManagerConfig::from_runtime_config(&runtime);
+    let manager = Arc::new(
+        SoracloudRuntimeManager::new(config, test_state())
+            .preflight_startup(&StorageConfig::builder().enabled(false).build())?,
+    );
+    let root = manager.retained_state_root()?;
+    require_absent_inrou_egress_state(root, true, &BTreeSet::new())
+        .expect_err("an enabled host cannot use the empty-state path");
+    let digest = [0x42; 32];
+    require_absent_inrou_egress_state(root, false, &BTreeSet::from([digest]))
+        .expect_err("a local reporter requires durable reconciliation");
+    let checkpoints = root.create_private_child(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR)?;
+    manager
+        .initialize_for_startup()
+        .expect_err("even an empty directory is residual state");
+    let name = format!("{}.bin", hex::encode(digest));
+    let record = encode_inrou_durable_egress_checkpoint(&digest, 19);
+    checkpoints.write_atomic(&name, &record, iroha_fs::PublishMode::CreateNew)?;
+    manager
+        .initialize_for_startup()
+        .expect_err("Windows cannot discard an old checkpoint");
+    assert_eq!(checkpoints.read(&name, record.len())?.as_slice(), &record);
+    assert!(!manager.runtime_snapshot_path().try_exists()?);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_inrou_egress_rejects_files_and_reparse_points() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = iroha_fs::OwnerDirectory::open_or_create(temp.path().join("runtime"))?;
+    let leaf = root.path().join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR);
+    fs::write(&leaf, b"unexpected")?;
+    require_absent_inrou_egress_state(&root, false, &BTreeSet::new())
+        .expect_err("a file is not absence");
+    assert_eq!(fs::read(&leaf)?, b"unexpected");
+    fs::remove_file(&leaf)?;
+    std::os::windows::fs::symlink_dir(temp.path().join("missing"), &leaf)?;
+    require_absent_inrou_egress_state(&root, false, &BTreeSet::new())
+        .expect_err("a dangling directory link is not absence");
+    assert!(fs::symlink_metadata(&leaf)?.file_type().is_symlink());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_inrou_egress_snapshot_preserves_bounds_and_single_link_custody() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("runtime/runtime_snapshot.json");
+    let snapshot = SoracloudRuntimeSnapshot::default();
+    let maximum = SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES;
+    write_json_atomic_bounded(&path, &snapshot, maximum, "snapshot")?;
+    let original = fs::read(&path)?;
+    assert!(read_json_optional::<SoracloudRuntimeSnapshot>(&path, 1, "snapshot").is_err());
+    assert!(write_json_atomic_bounded(&path, &snapshot, 1, "snapshot").is_err());
+    fs::hard_link(&path, temp.path().join("alias"))?;
+    assert!(read_json_optional::<SoracloudRuntimeSnapshot>(&path, maximum, "snapshot").is_err());
+    assert!(write_json_atomic_bounded(&path, &snapshot, maximum, "snapshot").is_err());
+    assert_eq!(fs::read(&path)?, original);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn durable_inrou_egress_restart_finalizes_a_replaced_revision_with_its_last_precharge() -> Result<()>

@@ -221,7 +221,7 @@ fn source_reference_failures_precede_index_checks_and_leave_sources_unchanged() 
 
 #[test]
 fn work_is_charged_before_rows_domain_lookups_and_absent_undo_inspections() {
-    for (context, exact, delta) in [(false, 428, 175), (true, 1206, 245)] {
+    for (context, exact, delta) in [(false, 556, 175), (true, 1334, 245)] {
         let world = fixture(context);
         assert_eq!(test_support::world_work(&world), exact);
         assert_eq!(check(&world, exact), Ok(()));

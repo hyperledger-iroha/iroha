@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -107,9 +107,8 @@ fn spawn_lite_smoke_renders_frames() {
 #[test]
 fn headless_max_frames_triggers_auto_exit() {
     let _serial = crate::serial_guard();
-    let bin = monitor_bin();
-    let status = Command::new(bin)
-        .args([
+    run_headless(
+        &[
             "--spawn-lite",
             "--peers",
             "2",
@@ -117,16 +116,38 @@ fn headless_max_frames_triggers_auto_exit() {
             "120",
             "--no-theme",
             "--no-audio",
-            "--headless-max-frames",
-            "3",
-        ])
-        .env("TERM", "dumb")
-        .status()
-        .expect("spawn iroha_monitor --spawn-lite with auto-exit");
-    assert!(
-        status.success(),
-        "monitor should exit cleanly with capped frames"
+        ],
+        3,
     );
+}
+fn run_headless(args: &[&str], frames: usize) -> String {
+    let mut child = Command::new(monitor_bin())
+        .args(args)
+        .arg("--headless-max-frames")
+        .arg(frames.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn iroha_monitor with auto-exit");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().expect("check monitor exit").is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().expect("reap timed-out monitor");
+            panic!("monitor did not exit after {frames} headless frames");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().expect("collect headless frames");
+    assert!(
+        output.status.success(),
+        "monitor should exit cleanly with capped frames: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("[headless]").count(), frames);
+    stdout.into_owned()
 }
 #[test]
 fn attach_mode_with_stubs_runs_cleanly() {

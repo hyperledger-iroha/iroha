@@ -89,6 +89,43 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(result)
 }
 
+/// Give Win32 an extended name only for a fully checked, normal local path.
+/// CreateDirectoryW has a shorter limit than CreateFileW. Keep the original
+/// spelling for retained identities, diagnostics and caller comparisons.
+fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    let mut units = wide(path.as_os_str())?;
+    // Includes the terminating NUL. Existing verbatim names need no conversion.
+    if units.len() <= 248 {
+        return Ok(units);
+    }
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(invalid("absolute local drive path required"));
+    };
+    if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+        return Ok(units);
+    }
+    if !matches!(prefix.kind(), Prefix::Disk(_)) || parts.next() != Some(Component::RootDir) {
+        return Err(invalid("absolute local drive path required"));
+    }
+    // The verbatim namespace bypasses Win32 normalization. Do not give an
+    // alias, a device name or a dot component different semantics by adding it.
+    let mut root = prefix.as_os_str().to_owned();
+    root.push(r"\");
+    let mut checked = PathBuf::from(root);
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(invalid("normal native components required"));
+        };
+        checked.push(checked_name(name)?);
+    }
+    if checked.as_os_str() != path.as_os_str() {
+        return Err(invalid("expected a normalized native path"));
+    }
+    units.splice(..0, r"\\?\".encode_utf16());
+    Ok(units)
+}
+
 mod user_directory;
 pub use crate::volume_observation::{observe_volume_identity, observe_volume_space};
 pub use user_directory::current_user_local_data_directory;
@@ -286,7 +323,9 @@ pub fn with_owner_security_attributes<R>(
     Ok(operation(from_mut(&mut attributes).cast()))
 }
 
-fn validate_acl(file: &File, private: bool, directory: bool) -> io::Result<()> {
+/// Validate the complete ACL and report whether the effective user owns the object.
+/// Only trusted system owners can return `Ok(false)`.
+fn validate_acl(file: &File, private: bool, directory: bool) -> io::Result<bool> {
     let user = UserSid::current()?;
     let mut owner = null_mut();
     let mut dacl: *mut ACL = null_mut();
@@ -308,7 +347,8 @@ fn validate_acl(file: &File, private: bool, directory: bool) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(status.cast_signed()));
     }
     let _allocation = LocalAllocation(descriptor);
-    if !user.equals(owner) && (private || !is_system_sid(owner)) {
+    let current_owner = user.equals(owner);
+    if !current_owner && (private || !is_system_sid(owner)) {
         return Err(denied("native object has foreign ownership"));
     }
     if dacl.is_null() {
@@ -368,7 +408,7 @@ fn validate_acl(file: &File, private: bool, directory: bool) -> io::Result<()> {
             return Err(denied("native object grants another principal access"));
         }
     }
-    Ok(())
+    Ok(current_owner)
 }
 
 fn info<T: Default>(file: &File, class: i32) -> io::Result<T> {
@@ -526,7 +566,7 @@ fn open_file(
     directory: bool,
     private_creation: bool,
 ) -> io::Result<File> {
-    let path = wide(path.as_os_str())?;
+    let path = wide_path(path)?;
     // Metadata-only opens do not participate in Windows sharing checks. A retained
     // no-delete-sharing ancestor therefore needs directory read access to pin its name.
     let access = access
@@ -1746,17 +1786,28 @@ impl Directory {
             return Err(changed());
         }
         drop(named);
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // SAFETY: this exact no-reparse regular file owns DELETE access and excludes
-        // write/delete sharing. Its full snapshot includes the admitted link count;
-        // only the explicit Cargo-output policy permits multiple initial links.
-        unsafe {
-            win_ok(SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileDispositionInfo,
-                from_ref(&disposition).cast(),
-                native_size::<FILE_DISPOSITION_INFO>()?,
-            ))?;
+        if !private && links == LinkPolicy::Single {
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+                FILE_DISPOSITION_INFO_EX, FileDispositionInfoEx,
+            };
+            // Retire the directory entry even when a cooperating reader still holds its
+            // bytes. Ordinary delete-pending would keep an otherwise empty height alive.
+            let disposition = FILE_DISPOSITION_INFO_EX {
+                Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+            };
+            // SAFETY: this admitted single-link original has DELETE access, excludes writers
+            // and other deleters, and is not a reparse point. Read-only protection remains.
+            unsafe {
+                win_ok(SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfoEx,
+                    from_ref(&disposition).cast(),
+                    native_size::<FILE_DISPOSITION_INFO_EX>()?,
+                ))?;
+            }
+        } else {
+            custody_io::dispose(&file)?;
         }
         if let Some(security) = &build_security {
             // NTFS decrements the admitted link count when disposition is set,
@@ -2147,7 +2198,7 @@ fn validate_current_owner(file: &File) -> io::Result<()> {
 }
 
 fn create_directory(path: &Path) -> io::Result<()> {
-    let path = wide(path.as_os_str())?;
+    let path = wide_path(path)?;
     with_owner_security_attributes(|attributes| {
         // SAFETY: terminated path and descriptor remain alive through creation.
         unsafe { win_ok(CreateDirectoryW(path.as_ptr(), attributes.cast())) }
@@ -2195,6 +2246,64 @@ fn sync_retained_directory_link(original: &Link) -> io::Result<()> {
     sync_directory_metadata(&writable)
 }
 
+impl OwnerDirectory {
+    /// Repair a possibly interrupted NTFS directory creation, from the original leaf to the root.
+    ///
+    /// As in directory creation, a write-through metadata change on each owned directory
+    /// orders its creation. Pre-existing system ancestors remain pinned and validated.
+    /// The observer runs before each step, including the trusted system prefix.
+    ///
+    /// # Errors
+    /// Refuses changed custody, any failed observation or any failed native barrier.
+    pub fn sync_owned_ancestry(
+        &self,
+        mut before: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.inner.require_current_owner()?;
+        for link in self.inner.links.iter().rev() {
+            before(&link.path)?;
+            if validate_acl(&link.file, link.private, true)? {
+                sync_retained_directory_link(link)?;
+            }
+        }
+        self.inner.require_current_owner()
+    }
+
+    /// Flush the exact regular file previously compared through this retained directory.
+    ///
+    /// Windows requires write access for a flush. Keep the original reader alive while
+    /// acquiring a matching handle that excludes writers and deletion. No bytes are written.
+    ///
+    /// # Errors
+    /// Refuses missing, changed or shared originals, lost custody and native flush errors.
+    pub fn sync_regular_file(
+        &self,
+        name: impl AsRef<OsStr>,
+        expected: crate::FileSnapshot,
+    ) -> io::Result<()> {
+        let name = checked_name(name.as_ref())?;
+        self.revalidate()?;
+        let file = open_file(
+            &self.path().join(name),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ,
+            OPEN_EXISTING,
+            false,
+            false,
+        )?;
+        let check = || {
+            if crate::FileSnapshot::of(&file, false)? != expected {
+                return Err(changed());
+            }
+            self.require_same_regular_file(name, &file)
+        };
+        check()?;
+        let result = file.sync_all();
+        let final_check = check();
+        result.and(final_check)
+    }
+}
+
 #[cfg(test)]
 mod retained_sync_tests;
 
@@ -2219,7 +2328,7 @@ fn rename_handle_with_policy(
     destination: &Path,
     mode: NativeRename,
 ) -> io::Result<()> {
-    let name = wide(destination.as_os_str())?;
+    let name = wide_path(destination)?;
     let name_bytes = (name.len() - 1)
         .checked_mul(2)
         .ok_or_else(|| invalid("native rename length overflow"))?;

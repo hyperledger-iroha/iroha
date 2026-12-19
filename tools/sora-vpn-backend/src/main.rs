@@ -1,5 +1,9 @@
 #![allow(unexpected_cfgs)]
 //! Runs the privileged local backend used by the Sora VPN client.
+//!
+//! Host operations require Unix socket credentials, private replay storage and
+//! process groups. The packet, framing and admission checks are also tested on
+//! hosts that cannot start the privileged backend.
 use clap::Parser;
 use norito::{
     DecodeLimits,
@@ -16,27 +20,38 @@ use std::os::unix::fs::{
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     ffi::OsStr,
-    fs::{self, File, OpenOptions},
-    io::{self, Read as _, Seek as _, SeekFrom, Write as _},
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
-    process::{Child, Command as ProcessCommand, ExitCode, ExitStatus, Stdio},
+    process::ExitCode,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+#[cfg(unix)]
+use std::{
+    collections::VecDeque,
+    fs::{self, File, OpenOptions},
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
+    process::{Child, Command as ProcessCommand, ExitStatus, Stdio},
+    time::Instant,
 };
 #[cfg(target_os = "linux")]
 use std::{ffi::CStr, os::fd::FromRawFd};
 use thiserror::Error;
+#[cfg(unix)]
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, unix::AsyncFd},
+    io::unix::AsyncFd,
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
     time::timeout,
@@ -44,6 +59,12 @@ use tokio::{
 const DEFAULT_BACKEND_ENDPOINT: &str = "unix:/run/sora-vpn-backend.sock";
 const DEFAULT_BOOTSTRAP_REPLAY_DIRECTORY: &str = "/run/sora-vpn-backend-replay";
 const DEFAULT_INTERFACE_PREFIX: &str = "svpn";
+// Linux interface names include a trailing NUL. Validate the same wire inputs
+// on other hosts without depending on their network interface ABI.
+const LINUX_IFNAMSIZ: usize = 16;
+#[cfg(target_os = "linux")]
+const _: () = assert!(LINUX_IFNAMSIZ == nix::libc::IFNAMSIZ);
+#[cfg(unix)]
 const DEFAULT_ROUTE_CMD: &str = "ip";
 const PACKET_LEN_PREFIX_BYTES: usize = 2;
 const VPN_BACKEND_BOOTSTRAP_MAGIC: &[u8; 8] = b"SVPNBE1\0";
@@ -52,15 +73,24 @@ const VPN_BACKEND_BOOTSTRAP_MAX_SKEW_MS: u64 = 60_000;
 // A frame may arrive at either edge of the accepted wall-clock window. Keep
 // its nonce through both edges so a future-dated frame cannot be replayed
 // after only one skew interval from its first receipt.
+#[cfg(unix)]
 const VPN_BACKEND_BOOTSTRAP_NONCE_RETENTION: Duration =
     Duration::from_millis(VPN_BACKEND_BOOTSTRAP_MAX_SKEW_MS * 2);
+#[cfg(unix)]
 const VPN_BACKEND_BOOTSTRAP_NONCE_CACHE_CAPACITY_V1: usize = 65_536;
+#[cfg(unix)]
 const VPN_BACKEND_REPLAY_LOCK_FILE: &str = ".lock";
+#[cfg(unix)]
 const VPN_BACKEND_REPLAY_HIGH_WATER_FILE: &str = ".time-high-water";
+#[cfg(unix)]
 const VPN_BACKEND_REPLAY_ENTRY_SUFFIX: &str = ".nonce";
+#[cfg(unix)]
 const VPN_BACKEND_BOOTSTRAP_SECRET_FILE_MAX_BYTES_V1: usize = 66;
+#[cfg(unix)]
 const VPN_BACKEND_MAX_CONCURRENT_SESSIONS_V1: usize = 128;
+#[cfg(unix)]
 const VPN_BACKEND_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const VPN_BACKEND_SOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const VPN_BACKEND_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const VPN_BACKEND_BOOTSTRAP_MAX_TUNNEL_ADDRESSES_V1: usize = 8;
@@ -69,6 +99,7 @@ const VPN_BACKEND_BOOTSTRAP_MAX_CIDR_BYTES_V1: usize = 64;
 const VPN_BACKEND_BOOTSTRAP_SESSION_ID_HEX_BYTES_V1: usize = 32;
 const VPN_BACKEND_BOOTSTRAP_DECODE_LIMITS_V1: DecodeLimits =
     DecodeLimits::new(16, 2 * 1024, 64, 32 * 1024, 8);
+#[cfg(unix)]
 const TRUSTED_COMMAND_TIMEOUT_V1: Duration = Duration::from_secs(10);
 const TRUSTED_COMMAND_MAX_OUTPUT_BYTES_V1: usize = 64 * 1024;
 const TRUSTED_COMMAND_MAX_ARGUMENTS_V1: usize = 32;
@@ -164,6 +195,7 @@ struct BackendConfig {
     bootstrap_secret: [u8; 32],
     allowed_uid: Option<u32>,
     allowed_gid: Option<u32>,
+    #[cfg(unix)]
     bootstrap_replay: Mutex<DurableBootstrapReplay>,
     interface_prefix: String,
     default_mtu: u16,
@@ -174,11 +206,13 @@ struct BackendConfig {
     egress_v4_interface: Option<String>,
     egress_v6_interface: Option<String>,
 }
+#[cfg(unix)]
 #[derive(Debug, Default)]
 struct SeenBootstrapNonces {
     nonces: HashSet<[u8; 16]>,
     receipts: VecDeque<(Instant, [u8; 16], u64)>,
 }
+#[cfg(unix)]
 struct DurableBootstrapReplay {
     seen: SeenBootstrapNonces,
     directory: PathBuf,
@@ -189,6 +223,7 @@ struct DurableBootstrapReplay {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BackendEndpoint(PathBuf);
+#[cfg(unix)]
 impl BackendConfig {
     fn from_cli(cli: Cli) -> Result<Self, BackendError> {
         let endpoint = parse_backend_endpoint(&cli.endpoint)?;
@@ -274,6 +309,7 @@ fn zeroize_secret(secret: &mut [u8; 32]) {
     secret.fill(0);
     std::hint::black_box(secret);
 }
+#[cfg(unix)]
 impl BackendEndpoint {
     fn label(&self) -> String {
         format!("unix:{}", self.0.display())
@@ -295,6 +331,7 @@ fn parse_backend_endpoint(endpoint: &str) -> Result<BackendEndpoint, BackendErro
             .to_owned(),
     ))
 }
+#[cfg(unix)]
 fn read_bootstrap_secret(path: &std::path::Path) -> Result<[u8; 32], BackendError> {
     let mut raw = read_bounded_private_file(
         path,
@@ -342,6 +379,7 @@ fn parse_bootstrap_secret(raw: &mut [u8]) -> Result<[u8; 32], BackendError> {
         }
     }
 }
+#[cfg(unix)]
 fn read_bounded_private_file(
     path: &std::path::Path,
     maximum: usize,
@@ -406,6 +444,7 @@ impl SensitiveReadBuffer {
         self.0.fill(0);
         std::hint::black_box(self.0.as_mut_slice());
     }
+    #[cfg(unix)]
     fn into_vec(mut self) -> Vec<u8> {
         std::mem::take(&mut self.0)
     }
@@ -427,6 +466,7 @@ impl Drop for SensitiveReadProbe {
         self.clear();
     }
 }
+#[cfg(unix)]
 fn trusted_private_file_path(
     path: &std::path::Path,
     artifact: &str,
@@ -452,6 +492,7 @@ fn trusted_private_file_path(
     validate_trusted_directory_chain(&canonical_parent, artifact)?;
     Ok(canonical_parent.join(name))
 }
+#[cfg(unix)]
 fn validate_trusted_directory_chain(
     directory: &std::path::Path,
     artifact: &str,
@@ -481,6 +522,7 @@ fn validate_trusted_directory_chain(
     }
     Ok(())
 }
+#[cfg(unix)]
 fn validate_private_file_metadata(
     metadata: &fs::Metadata,
     artifact: &str,
@@ -508,7 +550,7 @@ fn default_allowed_uid() -> Option<u32> {
     // SAFETY: geteuid has no preconditions and does not dereference pointers.
     Some(unsafe { nix::libc::geteuid() })
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn default_allowed_uid() -> Option<u32> {
     None
 }
@@ -517,7 +559,7 @@ fn default_allowed_gid() -> Option<u32> {
     // SAFETY: getegid has no preconditions and does not dereference pointers.
     Some(unsafe { nix::libc::getegid() })
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn default_allowed_gid() -> Option<u32> {
     None
 }
@@ -546,7 +588,7 @@ fn verify_unix_peer_credentials(
     }
     Ok(())
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn verify_unix_peer_credentials(
     _stream: &UnixStream,
     allowed_uid: Option<u32>,
@@ -707,6 +749,7 @@ fn validate_bootstrap_cidr_list(
     }
     Ok(())
 }
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 struct PreparedTunnel {
     device: Arc<LinuxTunDevice>,
@@ -748,6 +791,7 @@ struct ClientTunnelAddresses {
     ipv4: Ipv4Addr,
     ipv6: Ipv6Addr,
 }
+#[cfg(unix)]
 #[derive(Debug)]
 struct LinuxTunDevice {
     file: AsyncFd<fs::File>,
@@ -845,6 +889,22 @@ async fn main() -> ExitCode {
         }
     }
 }
+#[cfg(not(unix))]
+fn unsupported_backend() -> BackendError {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "sora-vpn-backend requires Unix socket peer credentials and durable Unix replay custody",
+    )
+    .into()
+}
+
+#[cfg(not(unix))]
+async fn run(_cli: Cli) -> Result<(), BackendError> {
+    // Reject before opening a secret, modifying replay state or binding an endpoint.
+    Err(unsupported_backend())
+}
+
+#[cfg(unix)]
 async fn run(cli: Cli) -> Result<(), BackendError> {
     let config = Arc::new(BackendConfig::from_cli(cli)?);
     let shared_network = Arc::new(Mutex::new(SharedNetworkState::default()));
@@ -939,6 +999,7 @@ fn ensure_backend_running(shutdown_requested: &AtomicBool) -> Result<(), Backend
     }
     Ok(())
 }
+#[cfg(unix)]
 fn ensure_unix_socket_path_available(path: &std::path::Path) -> Result<(), BackendError> {
     validate_unix_socket_path(path)?;
     match fs::symlink_metadata(path) {
@@ -953,6 +1014,7 @@ fn ensure_unix_socket_path_available(path: &std::path::Path) -> Result<(), Backe
     }
     Ok(())
 }
+#[cfg(unix)]
 #[derive(Debug)]
 struct UnixSocketGuard {
     path: PathBuf,
@@ -960,6 +1022,7 @@ struct UnixSocketGuard {
     inode: u64,
     armed: bool,
 }
+#[cfg(unix)]
 impl UnixSocketGuard {
     fn capture(path: &std::path::Path) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
@@ -995,6 +1058,7 @@ impl UnixSocketGuard {
         }
     }
 }
+#[cfg(unix)]
 impl Drop for UnixSocketGuard {
     fn drop(&mut self) {
         if let Err(error) = self.cleanup() {
@@ -1005,6 +1069,7 @@ impl Drop for UnixSocketGuard {
         }
     }
 }
+#[cfg(unix)]
 fn validate_unix_socket_path(path: &std::path::Path) -> Result<(), BackendError> {
     if !path.is_absolute() {
         return Err(BackendError::InvalidConfig(
@@ -1023,6 +1088,7 @@ fn validate_unix_socket_path(path: &std::path::Path) -> Result<(), BackendError>
     }
     validate_trusted_directory_chain(&canonical_parent, "backend Unix socket")
 }
+#[cfg(unix)]
 async fn serve_connection<S>(
     mut stream: S,
     config: Arc<BackendConfig>,
@@ -1119,6 +1185,7 @@ where
         ))),
     }
 }
+#[cfg(unix)]
 fn prepare_tunnel(
     config: &BackendConfig,
     session_config: &SessionRuntimeConfig,
@@ -1250,6 +1317,7 @@ fn prepare_tunnel(
         client_addresses: session_config.client_addresses,
     })
 }
+#[cfg(unix)]
 fn network_setup_error(
     setup_error: BackendError,
     applied: &AppliedNetworkState,
@@ -1262,6 +1330,7 @@ fn network_setup_error(
         )),
     }
 }
+#[cfg(unix)]
 fn cleanup_tunnel(
     prepared: PreparedTunnel,
     shared_network: &Arc<Mutex<SharedNetworkState>>,
@@ -1270,6 +1339,7 @@ fn cleanup_tunnel(
     drop(prepared);
     Ok(())
 }
+#[cfg(unix)]
 fn cleanup_network(
     applied: &AppliedNetworkState,
     shared_network: &Arc<Mutex<SharedNetworkState>>,
@@ -1352,6 +1422,7 @@ where
         )))
     }
 }
+#[cfg(unix)]
 async fn backend_packet_loop<S>(
     device: Arc<LinuxTunDevice>,
     stream: S,
@@ -1404,6 +1475,7 @@ fn vpn_backend_bootstrap_mac(
 fn bootstrap_mac_matches(expected: &[u8; 32], candidate: &[u8; 32]) -> bool {
     blake3::Hash::from_bytes(*expected) == blake3::Hash::from_bytes(*candidate)
 }
+#[cfg(unix)]
 impl DurableBootstrapReplay {
     fn open(directory: &std::path::Path, now_ms: u64, now: Instant) -> Result<Self, BackendError> {
         let directory = prepare_private_replay_directory(directory)?;
@@ -1653,6 +1725,7 @@ impl DurableBootstrapReplay {
     }
 }
 
+#[cfg(unix)]
 fn prepare_private_replay_directory(path: &std::path::Path) -> Result<PathBuf, BackendError> {
     if !path.is_absolute() {
         return Err(BackendError::InvalidConfig(
@@ -1700,6 +1773,7 @@ fn prepare_private_replay_directory(path: &std::path::Path) -> Result<PathBuf, B
     Ok(canonical)
 }
 
+#[cfg(unix)]
 fn open_private_replay_file(
     path: &std::path::Path,
     create: bool,
@@ -1728,6 +1802,7 @@ fn open_private_replay_file(
     Ok(file)
 }
 
+#[cfg(unix)]
 fn validate_replay_entry_metadata(
     metadata: &fs::Metadata,
     label: &str,
@@ -1746,6 +1821,7 @@ fn validate_replay_entry_metadata(
     Ok(())
 }
 
+#[cfg(unix)]
 fn load_or_initialize_replay_high_water(file: &mut File, now_ms: u64) -> Result<u64, BackendError> {
     let length = file.metadata()?.len();
     if length == 0 {
@@ -1763,6 +1839,7 @@ fn load_or_initialize_replay_high_water(file: &mut File, now_ms: u64) -> Result<
     Ok(u64::from_be_bytes(bytes))
 }
 
+#[cfg(unix)]
 fn write_replay_high_water(file: &mut File, now_ms: u64) -> Result<(), BackendError> {
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&now_ms.to_be_bytes())?;
@@ -1771,6 +1848,7 @@ fn write_replay_high_water(file: &mut File, now_ms: u64) -> Result<(), BackendEr
     Ok(())
 }
 
+#[cfg(unix)]
 fn replay_entry_path(directory: &std::path::Path, nonce: [u8; 16], expiry_ms: u64) -> PathBuf {
     directory.join(format!(
         "{}.{expiry_ms}{VPN_BACKEND_REPLAY_ENTRY_SUFFIX}",
@@ -1778,6 +1856,7 @@ fn replay_entry_path(directory: &std::path::Path, nonce: [u8; 16], expiry_ms: u6
     ))
 }
 
+#[cfg(unix)]
 fn parse_replay_entry_name(name: &str) -> Result<([u8; 16], u64), BackendError> {
     let body = name
         .strip_suffix(VPN_BACKEND_REPLAY_ENTRY_SUFFIX)
@@ -1809,6 +1888,7 @@ fn parse_replay_entry_name(name: &str) -> Result<([u8; 16], u64), BackendError> 
     Ok((nonce, expires_at_ms))
 }
 
+#[cfg(unix)]
 fn validate_and_remove_replay_entry(path: &std::path::Path) -> Result<(), BackendError> {
     let metadata = fs::symlink_metadata(path)?;
     validate_replay_entry_metadata(&metadata, "bootstrap replay entry")?;
@@ -1822,6 +1902,7 @@ fn validate_and_remove_replay_entry(path: &std::path::Path) -> Result<(), Backen
     Ok(())
 }
 
+#[cfg(unix)]
 fn sync_replay_directory(directory: &std::path::Path) -> Result<(), BackendError> {
     let file = OpenOptions::new()
         .read(true)
@@ -1870,12 +1951,18 @@ async fn read_vpn_backend_bootstrap<R: AsyncRead + Unpin>(
             "vpn backend bootstrap MAC is invalid".to_owned(),
         ));
     }
-    let mut replay = config
-        .bootstrap_replay
-        .lock()
-        .map_err(|_| BackendError::State("bootstrap nonce cache poisoned".to_owned()))?;
-    replay.admit(envelope.nonce, Instant::now(), now_ms)?;
-    Ok(envelope.bootstrap)
+    #[cfg(unix)]
+    {
+        let mut replay = config
+            .bootstrap_replay
+            .lock()
+            .map_err(|_| BackendError::State("bootstrap nonce cache poisoned".to_owned()))?;
+        replay.admit(envelope.nonce, Instant::now(), now_ms)?;
+        Ok(envelope.bootstrap)
+    }
+    // A valid MAC alone cannot authorize a session without durable replay custody.
+    #[cfg(not(unix))]
+    Err(unsupported_backend())
 }
 async fn read_vpn_backend_bootstrap_with_deadline<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -1960,6 +2047,7 @@ where
         ))),
     }
 }
+#[cfg(unix)]
 async fn tun_to_socket_loop<W: AsyncWriteExt + Unpin>(
     device: Arc<LinuxTunDevice>,
     writer: &mut W,
@@ -1986,6 +2074,7 @@ async fn tun_to_socket_loop<W: AsyncWriteExt + Unpin>(
             .map_err(|_| BackendError::State("vpn backend socket write timed out".to_owned()))??;
     }
 }
+#[cfg(unix)]
 async fn socket_to_tun_loop<R: AsyncReadExt + Unpin>(
     device: Arc<LinuxTunDevice>,
     reader: &mut R,
@@ -2329,11 +2418,12 @@ impl PacketStreamDecoder {
         Ok(())
     }
 }
+#[cfg(unix)]
 impl LinuxTunDevice {
     #[cfg(target_os = "linux")]
     fn create(requested_name: &str) -> Result<Self, BackendError> {
         let name_bytes = requested_name.as_bytes();
-        if name_bytes.is_empty() || name_bytes.len() >= nix::libc::IFNAMSIZ {
+        if name_bytes.is_empty() || name_bytes.len() >= LINUX_IFNAMSIZ {
             return Err(BackendError::InvalidConfig(format!(
                 "invalid Linux interface name {requested_name}"
             )));
@@ -2448,6 +2538,7 @@ fn prefix_packet_stream_frame(frame: &mut [u8]) -> Result<(), BackendError> {
     *prefix = packet_len.to_be_bytes();
     Ok(())
 }
+#[cfg(unix)]
 fn apply_tunnel_link_config(
     interface_name: &str,
     mtu: u16,
@@ -2473,6 +2564,7 @@ fn apply_tunnel_link_config(
     }
     Ok(())
 }
+#[cfg(unix)]
 fn apply_client_routes(
     interface_name: &str,
     routes: &[ParsedCidr],
@@ -2504,6 +2596,7 @@ fn route_add_args(interface_name: &str, route: &ParsedCidr) -> Vec<String> {
         interface_name.to_owned(),
     ]
 }
+#[cfg(unix)]
 fn acquire_forwarding(
     shared_network: &Arc<Mutex<SharedNetworkState>>,
     family: IpFamily,
@@ -2535,6 +2628,7 @@ fn acquire_forwarding(
         }
     }
 }
+#[cfg(unix)]
 fn release_forwarding(
     shared_network: &Arc<Mutex<SharedNetworkState>>,
     family: IpFamily,
@@ -2735,6 +2829,7 @@ fn session_firewall_rules(
     }
     rules
 }
+#[cfg(unix)]
 fn apply_firewall_rule(rule: &FirewallRule) -> Result<bool, BackendError> {
     let program = rule.family.nat_program();
     if !command_exists(program) {
@@ -2750,6 +2845,7 @@ fn apply_firewall_rule(rule: &FirewallRule) -> Result<bool, BackendError> {
         }
     }
 }
+#[cfg(unix)]
 fn remove_firewall_rule(rule: &FirewallRule) -> Result<(), BackendError> {
     let result = run_command(rule.family.nat_program(), firewall_rule_args("-D", rule));
     match result {
@@ -2778,6 +2874,7 @@ fn firewall_rule_args(action: &str, rule: &FirewallRule) -> Vec<String> {
     args.extend(rule.arguments.iter().cloned());
     args
 }
+#[cfg(unix)]
 fn apply_nat_rule(
     family: IpFamily,
     source_cidr: &str,
@@ -2822,6 +2919,7 @@ fn classify_rule_check(result: Result<String, BackendError>) -> Result<RuleCheck
         Err(error) => Err(error),
     }
 }
+#[cfg(unix)]
 fn remove_nat_rule(rule: &NatRule) -> Result<(), BackendError> {
     let result = run_command(
         rule.family.nat_program(),
@@ -2854,6 +2952,7 @@ fn nat_rule_args(action: &str, source_cidr: &str, egress_interface: &str) -> Vec
         "MASQUERADE".to_owned(),
     ]
 }
+#[cfg(unix)]
 fn resolve_egress_interface(
     override_interface: Option<&str>,
     family: IpFamily,
@@ -2907,7 +3006,7 @@ fn derive_interface_name(prefix: &str, session_id_hex: &str) -> Result<String, B
         .filter(|ch| ch.is_ascii_hexdigit())
         .collect::<String>()
         .to_ascii_lowercase();
-    let remaining = (nix::libc::IFNAMSIZ - 1).saturating_sub(normalized_prefix.len());
+    let remaining = (LINUX_IFNAMSIZ - 1).saturating_sub(normalized_prefix.len());
     if remaining == 0 {
         return Err(BackendError::InvalidConfig(format!(
             "interface prefix `{normalized_prefix}` leaves no room for a session suffix"
@@ -2923,7 +3022,7 @@ fn derive_interface_name(prefix: &str, session_id_hex: &str) -> Result<String, B
 fn validate_linux_interface_name(value: &str, label: &str) -> Result<String, BackendError> {
     let bytes = value.as_bytes();
     if bytes.is_empty()
-        || bytes.len() >= nix::libc::IFNAMSIZ
+        || bytes.len() >= LINUX_IFNAMSIZ
         || bytes[0] == b'-'
         || bytes
             .iter()
@@ -3041,6 +3140,7 @@ fn read_bounded_command_output_until<R: io::Read>(
         exceeded_limit,
     })
 }
+#[cfg(unix)]
 fn set_nonblocking(descriptor: i32) -> io::Result<()> {
     // SAFETY: `descriptor` is an open child-pipe descriptor, and both fcntl
     // operations only query/update its status flags.
@@ -3062,9 +3162,11 @@ fn set_nonblocking(descriptor: i32) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn command_exists(program: &str) -> bool {
     resolve_trusted_command(program).is_some()
 }
+#[cfg(unix)]
 fn resolve_trusted_command(program: &str) -> Option<PathBuf> {
     if program.contains('/') {
         return None;
@@ -3074,6 +3176,7 @@ fn resolve_trusted_command(program: &str) -> Option<PathBuf> {
         .map(|dir| PathBuf::from(dir).join(program))
         .find_map(|candidate| validate_trusted_command_path(&candidate))
 }
+#[cfg(unix)]
 fn validate_trusted_command_path(candidate: &std::path::Path) -> Option<PathBuf> {
     let canonical = fs::canonicalize(candidate).ok()?;
     let metadata = fs::symlink_metadata(&canonical).ok()?;
@@ -3098,7 +3201,7 @@ fn validate_trusted_command_path(candidate: &std::path::Path) -> Option<PathBuf>
     }
     Some(canonical)
 }
-fn run_command<I, S>(program: &str, args: I) -> Result<String, BackendError>
+fn bounded_command_arguments<I, S>(args: I) -> Result<Vec<String>, BackendError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -3116,6 +3219,15 @@ where
             "trusted command arguments exceed the first-release corridor".to_owned(),
         ));
     }
+    Ok(collected)
+}
+#[cfg(unix)]
+fn run_command<I, S>(program: &str, args: I) -> Result<String, BackendError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let collected = bounded_command_arguments(args)?;
     let program_path = resolve_trusted_command(program).ok_or_else(|| {
         BackendError::State(format!("{program} was not found in trusted system paths"))
     })?;
@@ -3126,6 +3238,7 @@ where
         TRUSTED_COMMAND_TIMEOUT_V1,
     )
 }
+#[cfg(unix)]
 fn execute_trusted_command(
     program: &str,
     program_path: &std::path::Path,
@@ -3247,6 +3360,7 @@ fn execute_trusted_command(
         detail,
     })
 }
+#[cfg(unix)]
 fn trusted_command_leader_exited(child_pid: u32) -> io::Result<bool> {
     let mut information = std::mem::MaybeUninit::<nix::libc::siginfo_t>::zeroed();
     // SAFETY: `information` points to writable storage for one siginfo_t.
@@ -3270,6 +3384,7 @@ fn trusted_command_leader_exited(child_pid: u32) -> io::Result<bool> {
     let observed_pid = unsafe { information.si_pid() };
     Ok(observed_pid > 0 && u32::try_from(observed_pid).ok() == Some(child_pid))
 }
+#[cfg(unix)]
 fn terminate_trusted_command(child: &mut Child) -> io::Result<ExitStatus> {
     let group_result = kill_trusted_command_process_group(child.id());
     if group_result.is_err() {
@@ -3283,6 +3398,7 @@ fn terminate_trusted_command(child: &mut Child) -> io::Result<ExitStatus> {
         (Ok(()), result) => result,
     }
 }
+#[cfg(unix)]
 fn kill_trusted_command_process_group(child_pid: u32) -> io::Result<()> {
     let process_group = i32::try_from(child_pid)
         .map_err(|_| io::Error::other("child PID does not fit a Unix process-group identifier"))?;
@@ -3297,9 +3413,13 @@ fn kill_trusted_command_process_group(child_pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::AtomicU64;
+    #[cfg(unix)]
     static TEST_DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    #[cfg(unix)]
     struct TestDirectory(PathBuf);
+    #[cfg(unix)]
     impl TestDirectory {
         fn new(label: &str) -> Self {
             Self::new_in(std::env::current_dir().expect("current directory"), label)
@@ -3328,11 +3448,13 @@ mod tests {
             &self.0
         }
     }
+    #[cfg(unix)]
     impl Drop for TestDirectory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[cfg(unix)]
     fn write_test_secret(byte: u8) -> (TestDirectory, PathBuf) {
         let directory = TestDirectory::new("secret");
         let path = directory.path().join("bootstrap.hex");
@@ -3391,6 +3513,7 @@ mod tests {
         packet[40..].copy_from_slice(b"test");
         packet
     }
+    #[cfg(unix)]
     #[test]
     fn backend_config_requires_bootstrap_secret_for_unix_endpoints() {
         let error = BackendConfig::from_cli(test_cli())
@@ -3451,6 +3574,7 @@ mod tests {
         verify_requested_tun_name("svpn0", "svpn0").expect("exact kernel name");
         assert!(verify_requested_tun_name("svpn0", "svpn1").is_err());
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn tun_file_registration_retains_io_and_closes_on_drop() {
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
@@ -4113,12 +4237,14 @@ mod tests {
         assert!(parse_backend_endpoint("tcp://127.0.0.1:19090").is_err());
         assert!(parse_backend_endpoint("tcp://192.0.2.1:19090").is_err());
     }
+    #[cfg(unix)]
     #[test]
     fn command_resolution_ignores_untrusted_paths() {
         assert!(resolve_trusted_command("../ip").is_none());
         assert!(resolve_trusted_command("/tmp/ip").is_none());
         assert!(resolve_trusted_command("soranet-command-that-does-not-exist").is_none());
     }
+    #[cfg(unix)]
     #[test]
     fn trusted_command_path_rejects_writable_executable() {
         let directory = TestDirectory::new("command");
@@ -4146,6 +4272,7 @@ mod tests {
         assert_eq!(oversized.bytes.len(), TRUSTED_COMMAND_MAX_OUTPUT_BYTES_V1);
         assert!(oversized.exceeded_limit);
     }
+    #[cfg(unix)]
     #[test]
     fn cancelled_nonblocking_command_reader_does_not_wait_for_inherited_writer() {
         let (reader, _writer) = std::os::unix::net::UnixStream::pair().expect("pipe fixture");
@@ -4163,6 +4290,7 @@ mod tests {
         assert!(output.bytes.is_empty());
         assert!(started.elapsed() < Duration::from_secs(1));
     }
+    #[cfg(unix)]
     #[test]
     fn cancelled_nonblocking_command_reader_drains_already_buffered_output() {
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().expect("pipe fixture");
@@ -4193,6 +4321,7 @@ mod tests {
         assert_eq!(output.bytes.len(), TRUSTED_COMMAND_MAX_OUTPUT_BYTES_V1);
         assert!(output.exceeded_limit);
     }
+    #[cfg(unix)]
     #[test]
     fn waitid_observes_child_exit_without_reaping_it() {
         let Some(program) = resolve_trusted_command("true") else {
@@ -4215,6 +4344,7 @@ mod tests {
             "waitid(WNOWAIT) must leave the child available for the owning Child handle"
         );
     }
+    #[cfg(unix)]
     #[test]
     fn trusted_command_deadline_terminates_stalled_process() {
         let Some(sleep) = resolve_trusted_command("sleep") else {
@@ -4229,6 +4359,7 @@ mod tests {
         .expect_err("stalled command must be terminated");
         assert!(error.to_string().contains("timed out"));
     }
+    #[cfg(unix)]
     #[test]
     fn trusted_command_deadline_terminates_descendants_holding_pipes() {
         let shell = std::path::Path::new("/bin/sh");
@@ -4249,6 +4380,7 @@ mod tests {
             "a descendant retained the command output pipes"
         );
     }
+    #[cfg(unix)]
     #[test]
     fn trusted_command_normal_exit_sweeps_descendants_before_reaping_leader() {
         let shell = std::path::Path::new("/bin/sh");
@@ -4270,10 +4402,15 @@ mod tests {
     }
     #[test]
     fn trusted_command_arguments_are_bounded() {
+        #[cfg(unix)]
         let error = run_command("sh", vec!["x"; TRUSTED_COMMAND_MAX_ARGUMENTS_V1 + 1])
+            .expect_err("too many arguments must fail before execution");
+        #[cfg(not(unix))]
+        let error = bounded_command_arguments(vec!["x"; TRUSTED_COMMAND_MAX_ARGUMENTS_V1 + 1])
             .expect_err("too many arguments must fail before execution");
         assert!(error.to_string().contains("arguments exceed"));
     }
+    #[cfg(unix)]
     #[test]
     fn unix_socket_startup_refuses_existing_regular_files() {
         let directory = TestDirectory::new("regular-socket");
@@ -4284,6 +4421,7 @@ mod tests {
         assert!(error.to_string().contains("refusing to unlink"));
         assert_eq!(fs::read(&path).expect("fixture remains"), b"operator data");
     }
+    #[cfg(unix)]
     #[test]
     fn unix_socket_startup_preserves_existing_live_socket() {
         let directory = TestDirectory::for_socket("live-socket");
@@ -4300,6 +4438,7 @@ mod tests {
         );
         drop(listener);
     }
+    #[cfg(unix)]
     #[test]
     fn unix_socket_guard_removes_only_the_endpoint_it_captured() {
         let directory = TestDirectory::for_socket("socket-guard");
@@ -4324,6 +4463,7 @@ mod tests {
         drop(old_listener);
         fs::remove_file(&path).expect("remove replacement fixture");
     }
+    #[cfg(unix)]
     #[test]
     fn unix_socket_path_rejects_attacker_writable_parent() {
         let directory = TestDirectory::new("writable-socket-parent");
@@ -4358,6 +4498,7 @@ mod tests {
         assert_eq!(&frame[..3], &[0, 1, 0xAA]);
         assert!(frame[3..].iter().all(|byte| *byte == 0xAA));
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn tun_to_socket_preserves_packet_boundaries_across_short_writes() {
         let (socket, peer) = std::os::unix::net::UnixDatagram::pair().expect("datagram pair");
@@ -4455,7 +4596,7 @@ mod tests {
     fn derive_interface_name_appends_session_suffix() {
         let name = derive_interface_name("svpn", "deadbeefcafebabe").expect("name");
         assert!(name.starts_with("svpn"));
-        assert!(name.len() < nix::libc::IFNAMSIZ);
+        assert!(name.len() < LINUX_IFNAMSIZ);
         assert_ne!(name, "svpn");
     }
     fn test_cli() -> Cli {
@@ -4474,6 +4615,7 @@ mod tests {
             enable_ipv6_nat: false,
         }
     }
+    #[cfg(unix)]
     fn test_backend_config() -> (TestDirectory, BackendConfig) {
         let (secret_directory, secret_path) = write_test_secret(0xA5);
         let replay_directory = secret_directory.path().join("replay");
@@ -4484,6 +4626,40 @@ mod tests {
         })
         .expect("test backend config");
         (secret_directory, config)
+    }
+    #[cfg(not(unix))]
+    fn test_backend_config() -> ((), BackendConfig) {
+        // In-memory protocol fixture only. No listener, secret file or replay
+        // directory can be opened, and even a correctly signed frame must fail.
+        let cli = test_cli();
+        (
+            (),
+            BackendConfig {
+                endpoint: parse_backend_endpoint(&cli.endpoint).unwrap(),
+                bootstrap_secret: [0xA5; 32],
+                allowed_uid: cli.allowed_uid,
+                allowed_gid: cli.allowed_gid,
+                interface_prefix: cli.interface_prefix,
+                default_mtu: normalize_mtu(cli.mtu).unwrap(),
+                ipv4_forward: cli.ipv4_forward,
+                ipv6_forward: cli.ipv6_forward,
+                enable_ipv4_nat: cli.enable_ipv4_nat,
+                enable_ipv6_nat: cli.enable_ipv6_nat,
+                egress_v4_interface: cli.egress_interface,
+                egress_v6_interface: None,
+            },
+        )
+    }
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn startup_refuses_before_opening_bootstrap_or_replay_files() {
+        let mut cli = test_cli();
+        cli.bootstrap_secret_path = Some(PathBuf::from("missing-bootstrap-secret"));
+        let error = run(cli).await.unwrap_err();
+        assert!(
+            matches!(&error, BackendError::Io(source) if source.kind() == io::ErrorKind::Unsupported)
+        );
+        assert!(error.to_string().contains("Unix socket peer credentials"));
     }
     #[tokio::test]
     async fn bootstrap_round_trips_from_framed_norito() {
@@ -4526,10 +4702,22 @@ mod tests {
             .expect("len");
         writer.write_all(&payload).await.expect("payload");
         let (_secret_directory, config) = test_backend_config();
-        let decoded = read_vpn_backend_bootstrap(&mut reader, &config)
-            .await
-            .expect("decoded");
-        assert_eq!(decoded, bootstrap);
+        let decoded = read_vpn_backend_bootstrap(&mut reader, &config).await;
+        #[cfg(unix)]
+        assert_eq!(decoded.expect("valid bootstrap"), bootstrap);
+        #[cfg(not(unix))]
+        {
+            let frame: VpnBackendBootstrapEnvelope =
+                norito::codec::decode_exact_from_slice_with_limits(
+                    &payload,
+                    VPN_BACKEND_BOOTSTRAP_DECODE_LIMITS_V1,
+                )
+                .expect("decode framed bootstrap");
+            assert_eq!(frame.bootstrap, bootstrap);
+            assert!(
+                matches!(decoded, Err(BackendError::Io(source)) if source.kind() == io::ErrorKind::Unsupported)
+            );
+        }
     }
     #[test]
     fn bootstrap_semantics_bound_privileged_network_operations() {
@@ -4572,6 +4760,7 @@ mod tests {
     #[tokio::test]
     async fn bootstrap_rejects_bad_mac_and_replay() {
         let secret = [0xA5; 32];
+        #[cfg(unix)]
         let (secret_directory, secret_path) = write_test_secret(0xA5);
         let bootstrap = VpnBackendBootstrap {
             session_id_hex: "aabbccddaabbccddaabbccddaabbccdd".to_owned(),
@@ -4596,12 +4785,15 @@ mod tests {
             mac: [0u8; 32],
         };
         envelope.mac = vpn_backend_bootstrap_mac(&secret, &bootstrap, timestamp_ms, &nonce);
+        #[cfg(unix)]
         let config = BackendConfig::from_cli(Cli {
             bootstrap_secret_path: Some(secret_path),
             replay_directory: secret_directory.path().join("replay"),
             ..test_cli()
         })
         .expect("config");
+        #[cfg(not(unix))]
+        let (_, config) = test_backend_config();
         let mut bad = envelope.clone();
         bad.mac[0] ^= 0xFF;
         let (mut writer, mut reader) = tokio::io::duplex(4096);
@@ -4629,16 +4821,24 @@ mod tests {
         assert!(stale_error.to_string().contains("stale"));
         let (mut writer, mut reader) = tokio::io::duplex(4096);
         write_bootstrap_test_frame(&mut writer, &envelope).await;
-        let decoded = read_vpn_backend_bootstrap(&mut reader, &config)
-            .await
-            .expect("valid bootstrap");
-        assert_eq!(decoded, bootstrap);
-        let (mut writer, mut reader) = tokio::io::duplex(4096);
-        write_bootstrap_test_frame(&mut writer, &envelope).await;
-        let replay = read_vpn_backend_bootstrap(&mut reader, &config)
-            .await
-            .expect_err("replay must fail");
-        assert!(replay.to_string().contains("replayed"));
+        #[cfg(not(unix))]
+        assert!(
+            matches!(read_vpn_backend_bootstrap(&mut reader, &config).await,
+            Err(BackendError::Io(source)) if source.kind() == io::ErrorKind::Unsupported)
+        );
+        #[cfg(unix)]
+        {
+            let decoded = read_vpn_backend_bootstrap(&mut reader, &config)
+                .await
+                .expect("valid bootstrap");
+            assert_eq!(decoded, bootstrap);
+            let (mut writer, mut reader) = tokio::io::duplex(4096);
+            write_bootstrap_test_frame(&mut writer, &envelope).await;
+            let replay = read_vpn_backend_bootstrap(&mut reader, &config)
+                .await
+                .expect_err("replay must fail");
+            assert!(replay.to_string().contains("replayed"));
+        }
     }
     #[test]
     fn bootstrap_mac_comparison_rejects_every_changed_digest() {
@@ -4650,6 +4850,7 @@ mod tests {
             assert!(!bootstrap_mac_matches(&expected, &changed));
         }
     }
+    #[cfg(unix)]
     #[test]
     fn private_bootstrap_secret_rejects_permissions_and_symlinks() {
         use std::os::unix::fs::symlink;
@@ -4753,6 +4954,7 @@ mod tests {
         drop(held);
         assert!(try_session_permit(&permits).is_some());
     }
+    #[cfg(unix)]
     #[test]
     fn durable_bootstrap_nonce_cache_fails_closed_at_capacity() {
         let parent = TestDirectory::new("durable-replay-capacity");
@@ -4785,6 +4987,7 @@ mod tests {
             .expect_err("full nonce cache must fail closed");
         assert!(full.to_string().contains("capacity"));
     }
+    #[cfg(unix)]
     #[test]
     fn bootstrap_nonce_replay_survives_restart_and_clock_rollback_fails_closed() {
         let parent = TestDirectory::new("durable-replay");
@@ -4817,6 +5020,7 @@ mod tests {
         };
         assert!(error.to_string().contains("high-water"));
     }
+    #[cfg(unix)]
     #[test]
     fn expired_durable_nonce_is_removed_and_can_be_reused() {
         let parent = TestDirectory::new("durable-replay-expiry");

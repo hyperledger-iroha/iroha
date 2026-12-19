@@ -397,7 +397,7 @@ pub(crate) fn prepare_localnet_at(
         block_cadence_ms: None,
         consensus_mode: SumeragiConsensusMode::Permissioned,
     };
-    Request::new(
+    let generated = Request::new(
         &opts,
         None,
         None,
@@ -408,7 +408,9 @@ pub(crate) fn prepare_localnet_at(
     )
     .and_then(|request| generate(&request))
     .map_err(|error| Error::Invalid(format!("localnet preparation failed: {error}")))?;
-    let directory = directory.canonicalize()?;
+    // Keep the same approved spelling used to render every captured path.
+    // Canonicalizing again on Windows can introduce a verbatim drive prefix.
+    let directory = generated.out_dir;
     let publication_root = publication_root.map_or_else(|| directory.clone(), Path::to_path_buf);
     let client_config = directory.join("client.toml");
     let bytes = iroha_fs::read_private(&client_config, 1024 * 1024)?;

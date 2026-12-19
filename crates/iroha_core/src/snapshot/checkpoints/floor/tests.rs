@@ -45,19 +45,52 @@ fn config(path: &Path) -> actual::Kura {
 // The producer is quiescent in this fixture. The actual owner below opens the resulting
 // original through production Fast admission and never gains a test-only lock bypass.
 fn copy_fixture(from: &Path, to: &Path) {
+    #[cfg(windows)]
+    let source = iroha_fs::OwnerDirectory::open(from).unwrap();
+    #[cfg(windows)]
+    let target = iroha_fs::OwnerDirectory::open(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         if entry.file_name() == crate::kura::STORE_ROOT_LOCK_FILE_NAME {
             continue;
         }
+        #[cfg(not(windows))]
         let destination = to.join(entry.file_name());
         let metadata = entry.metadata().unwrap();
         if metadata.is_dir() {
-            std::fs::create_dir(&destination).unwrap();
-            copy_fixture(&entry.path(), &destination);
-            std::fs::set_permissions(&destination, metadata.permissions()).unwrap();
+            #[cfg(windows)]
+            {
+                let child = target.create_private_child(entry.file_name()).unwrap();
+                copy_fixture(&entry.path(), child.path());
+                child.revalidate().unwrap();
+            }
+            #[cfg(not(windows))]
+            {
+                std::fs::create_dir(&destination).unwrap();
+                copy_fixture(&entry.path(), &destination);
+                std::fs::set_permissions(&destination, metadata.permissions()).unwrap();
+            }
         } else {
             assert!(metadata.is_file());
+            #[cfg(windows)]
+            {
+                // Plain NTFS copies inherit the destination ACL. Strict Kura must
+                // receive a private journal from its creation, before any write.
+                let name = entry.file_name();
+                let mut input = source.open_regular_optional(&name).unwrap().unwrap();
+                let before = iroha_fs::FileSnapshot::of(&input, false).unwrap();
+                let mut slot = None;
+                target.create_private_file_into(&name, &mut slot).unwrap();
+                let mut output = slot.unwrap();
+                let copied = std::io::copy(&mut input, &mut output).unwrap();
+                output.sync_all().unwrap();
+                target.require_same_lock(&name, &output).unwrap();
+                source.require_same_regular_file(&name, &input).unwrap();
+                assert_eq!(iroha_fs::FileSnapshot::of(&input, false).unwrap(), before);
+                assert_eq!(copied, input.metadata().unwrap().len());
+                assert_eq!(output.metadata().unwrap().len(), copied);
+            }
+            #[cfg(not(windows))]
             std::fs::copy(entry.path(), destination).unwrap();
         }
     }
@@ -111,6 +144,13 @@ fn fixture(suffix: usize) -> Fixture {
     }
     let source_dir = tempfile::tempdir().unwrap();
     copy_fixture(&chain.kura().store_root(), source_dir.path());
+    assert!(
+        !source_dir
+            .path()
+            .join(crate::kura::STORE_ROOT_LOCK_FILE_NAME)
+            .try_exists()
+            .unwrap()
+    );
     let configuration = config(source_dir.path());
     let nexus = chain.state().nexus_snapshot();
     // The copy deliberately excludes the producer's OS lock. Establish this
@@ -324,7 +364,9 @@ fn replayed_checkpoint_refuses_changed_original_artifacts_and_outside_committee_
             .snapshot_directory
             .join(snapshot::SNAPSHOT_SIGNATURE_FILE_NAME);
         let bytes = std::fs::read(&artifact).unwrap();
-        std::fs::remove_file(&artifact).unwrap();
+        // Preserve the retained original and free its name even on Windows, where
+        // removal can keep a name delete-pending until every handle closes.
+        std::fs::rename(&artifact, f.snapshots.path().join("original-signature")).unwrap();
         std::fs::write(&artifact, bytes).unwrap();
         assert!(matches!(
             completed.checked_replayed_state(),
@@ -387,8 +429,39 @@ fn cached_terminal_frame_does_not_hide_replaced_original_journal() {
         // journal handle must still detect same-byte replacement before signing.
         let path = Kura::canonical_storage_path(&f.source.store_root()).join("blocks.data");
         let moved = path.with_extension("original");
-        std::fs::rename(&path, &moved).unwrap();
-        std::fs::copy(&moved, &path).unwrap();
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&path, &moved).unwrap();
+            std::fs::copy(&moved, &path).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let error =
+                std::fs::rename(&path, &moved).expect_err("retained journal excludes rename");
+            assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+            assert!(!moved.try_exists().unwrap());
+            completed.source.journals.revalidate().unwrap();
+            // The original excludes deletion and data writes. Change its timestamp
+            // independently so the cached bytes still cannot authorize a signature.
+            const FILE_READ_ATTRIBUTES: u32 = 0x80;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let file = std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .unwrap();
+            let before = file.metadata().unwrap().modified().unwrap();
+            file.set_modified(before + std::time::Duration::from_secs(1))
+                .unwrap();
+            drop(file);
+            assert_ne!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                before
+            );
+        }
         assert!(matches!(
             crate::runtime::checkpoint::attest_replayed_floor(completed, &fixture_keys()[0]),
             Err(FloorRehearsalError::Storage(_))

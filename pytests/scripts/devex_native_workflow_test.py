@@ -1,12 +1,15 @@
 """Keep the native developer bundle gate distinct from cross-builds and local profiling."""
 
 from pathlib import Path
+import ctypes
 import json
+import os
 import platform
 import re
 import shutil
 import subprocess
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,8 +21,8 @@ def _workflow() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
 
 
-def _preflight() -> str:
-    source = _workflow().split("          python - <<'PY'\n", 1)[1]
+def _preflight(workflow=WORKFLOW) -> str:
+    source = workflow.read_text(encoding="utf-8").split("          python - <<'PY'\n", 1)[1]
     return textwrap.dedent(source.split("          PY\n", 1)[0])
 
 
@@ -100,7 +103,8 @@ def test_preflight_refuses_cross_host_and_insufficient_resources_before_runtime_
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     monkeypatch.setattr(platform, "machine", lambda: machine)
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: f"rustc 1.93.1\nhost: {host}\n")
-    monkeypatch.setattr("os.sysconf", lambda name: 4096 if name == "SC_PAGE_SIZE" else ram_gib * 1024**3 // 4096)
+    # Windows CPython has no sysconf. This fixture models the Linux preflight.
+    monkeypatch.setattr(os, "sysconf", lambda name: 4096 if name == "SC_PAGE_SIZE" else ram_gib * 1024**3 // 4096, raising=False)
     disk = type("Disk", (), {"free": disk_gib * 1024**3})()
     monkeypatch.setattr(shutil, "disk_usage", lambda _: disk)
     script = compile(_preflight(), str(WORKFLOW), "exec")
@@ -117,6 +121,61 @@ def test_preflight_refuses_cross_host_and_insufficient_resources_before_runtime_
     assert report["host"] == host
     assert report["profile"] == "release"
     assert report["reference_latency_qualified"] is False
+
+
+@pytest.mark.parametrize("workflow", [WORKFLOW, WORKFLOW.with_name("devex_renewal.yml")])
+def test_windows_checkout_and_msvc_precede_the_native_bundle_build(workflow):
+    source = workflow.read_text(encoding="utf-8")
+    checkout = source.split("\njobs:", 1)[0]
+    checks = 1 if workflow == WORKFLOW else 3
+    assert source.count('changes="$(git status --porcelain)"\n          test -z "$changes"') == checks
+    assert 'GIT_CONFIG_COUNT: "3"' in checkout
+    for index, name in enumerate(("core.symlinks", "core.longpaths"), start=1):
+        assert f"GIT_CONFIG_KEY_{index}: {name}" in checkout
+        assert f'GIT_CONFIG_VALUE_{index}: "true"' in checkout
+    assert "1.99.1-x86_64-pc-windows-msvc" in source
+    assert source.index("toolchain: ${{ env.RUSTUP_TOOLCHAIN }}") < source.index(
+        "python scripts/windows_native_consumers.py --check-host"
+    ) < source.index("cargo run --locked --release")
+
+
+@pytest.mark.parametrize("workflow", [WORKFLOW, WORKFLOW.with_name("devex_renewal.yml")])
+@pytest.mark.parametrize("ram_gib,disk_gib", [(13, 50), (12, 50), (13, 49), (None, 50)])
+def test_windows_resource_floor_and_runtime_selection(monkeypatch, tmp_path, workflow, ram_gib, disk_gib):
+    monkeypatch.chdir(tmp_path)
+    target = "x86_64-pc-windows-msvc"
+    environment = tmp_path / "runner-environment"
+    monkeypatch.setenv("EXPECTED_TARGET", target)
+    monkeypatch.setenv("BUNDLE_HOST", "windows-x86_64")
+    monkeypatch.setenv("SOURCE_SHA", "1" * 40)
+    monkeypatch.setenv("GITHUB_ENV", str(environment))
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: f"host: {target}\n")
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=disk_gib * 1024**3))
+
+    def installed_memory(pointer):
+        if ram_gib is None:
+            return 0
+        ctypes.cast(pointer, ctypes.POINTER(ctypes.c_ulonglong))[0] = ram_gib * 1024**2
+        return 1
+
+    kernel = SimpleNamespace(GetPhysicallyInstalledSystemMemory=installed_memory)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
+    script = compile(_preflight(workflow), str(workflow), "exec")
+    if ram_gib is None or ram_gib < 13 or disk_gib < 50:
+        with pytest.raises(SystemExit, match="measure installed Windows memory|13 GiB"):
+            exec(script, {})
+        assert not environment.exists()
+    else:
+        exec(script, {})
+        if workflow == WORKFLOW:
+            runtime = tmp_path / "target/devex-native/mochi-windows-x86_64-release/bin"
+            assert environment.read_text(encoding="utf-8").splitlines() == [
+                f"IROHA_DEVEX_BUNDLE_BIN={runtime}", f"IROHA_TEST_RUNTIME_DIRECTORY={runtime}",
+            ]
+        else:
+            assert environment.read_text(encoding="utf-8").splitlines() == ["BUNDLE_HOST=windows-x86_64"]
 
 
 @pytest.mark.parametrize("arch,machine", [("aarch64", "arm64"), ("x86_64", "x86_64")])

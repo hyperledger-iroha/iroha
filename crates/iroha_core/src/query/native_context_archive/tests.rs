@@ -513,6 +513,22 @@ fn interruption_after_native_rename_retries_the_same_single_link_original() {
     assert!(!stage_path(dir.path()).exists());
 }
 
+#[cfg(windows)]
+impl NativeContextArchive {
+    /// Keep the original directory pinned, but require the next real namespace
+    /// check to compare it to a different, independently opened NTFS directory.
+    pub(crate) fn expect_substituted_namespace_for_test(&mut self, namespace: &'static str) {
+        assert!(!self.writable);
+        self.recheck_namespace().unwrap();
+        let other = open_archive_directory_named(&self.root, namespace, false).unwrap();
+        assert_ne!(
+            self.directory.identity().unwrap(),
+            other.identity().unwrap()
+        );
+        self.namespace = namespace;
+    }
+}
+
 #[test]
 #[cfg(windows)]
 fn production_open_retains_native_kura_root_and_kernel_excludes_substitution() {

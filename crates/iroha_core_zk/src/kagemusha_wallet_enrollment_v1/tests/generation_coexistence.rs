@@ -22,6 +22,7 @@ use crate::kagemusha_wallet_advance_v1::{
 };
 use crate::kagemusha_wallet_artifacts_v1::InstallationV1;
 use crate::kagemusha_wallet_intake_v1::select_enrolled_source;
+use iroha_fs::{CustodyEntryKind, FileSnapshot, OwnerDirectory, PrivateDirectory, PublishMode};
 use p256::ecdsa::{Signature as P256Signature, signature::Signer as _};
 use std::{
     collections::BTreeMap,
@@ -582,45 +583,54 @@ fn sim_snapshot(d: &DeviceV1) -> BTreeMap<String, (Vec<u8>, u64)> {
 struct DiskFile {
     sha256: [u8; 32],
     len: u64,
-    inode: u64,
-    mtime: (i64, i64),
-    mode: u32,
+    // Includes the full native volume/object identity, timestamps and custody metadata.
+    native: FileSnapshot,
 }
 fn disk_snapshot(root: &Path) -> BTreeMap<String, DiskFile> {
-    use std::os::unix::fs::MetadataExt as _;
-    fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<String, DiskFile>) {
-        let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap())
-            .collect();
-        entries.sort_by_key(std::fs::DirEntry::file_name);
-        for entry in entries {
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path).unwrap();
-            if meta.is_dir() {
-                visit(root, &path, files);
-            } else {
-                assert!(meta.is_file(), "only files and directories: {path:?}");
-                let bytes = std::fs::read(&path).unwrap();
-                files.insert(
-                    path.strip_prefix(root)
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .to_owned(),
-                    DiskFile {
-                        sha256: sha2::Sha256::digest(&bytes).into(),
-                        len: meta.len(),
-                        inode: meta.ino(),
-                        mtime: (meta.mtime(), meta.mtime_nsec()),
-                        mode: meta.mode(),
-                    },
-                );
+    fn visit(dir: &PrivateDirectory, prefix: &str, files: &mut BTreeMap<String, DiskFile>) {
+        use std::io::Read as _;
+
+        for name in dir.entries(usize::MAX).unwrap() {
+            let path = format!("{prefix}{}", name.to_str().unwrap());
+            match dir.custody_entry_kind(&name).unwrap() {
+                CustodyEntryKind::Directory => {
+                    visit(&dir.open_child(&name).unwrap(), &format!("{path}/"), files);
+                    continue;
+                }
+                CustodyEntryKind::File => {}
+                CustodyEntryKind::Other => panic!("only files and directories: {path}"),
             }
+            // A provider may still own the writable lock. A private reader shares that
+            // handle on Windows. Hash precisely the observed length (zero for the lock)
+            // and check both the original descriptor and its name after the read.
+            let mut file = dir.open_read(&name).unwrap();
+            let native = FileSnapshot::of(&file, true).unwrap();
+            let len = native.local_parts().2;
+            let mut hash = sha2::Sha256::new();
+            let mut buffer = zeroize::Zeroizing::new([0_u8; 8192]);
+            let mut remaining = usize::try_from(len).unwrap();
+            while remaining != 0 {
+                let n = remaining.min(buffer.len());
+                file.read_exact(&mut buffer[..n]).unwrap();
+                hash.update(&buffer[..n]);
+                remaining -= n;
+            }
+            assert_eq!(FileSnapshot::of(&file, true).unwrap(), native);
+            let named = dir.open_read(&name).unwrap();
+            assert_eq!(FileSnapshot::of(&named, true).unwrap(), native);
+            files.insert(
+                path,
+                DiskFile {
+                    sha256: hash.finalize().into(),
+                    len,
+                    native,
+                },
+            );
         }
+        dir.revalidate().unwrap();
     }
     let mut files = BTreeMap::new();
-    visit(root, root, &mut files);
+    visit(&PrivateDirectory::open(root).unwrap(), "", &mut files);
     files
 }
 
@@ -2047,20 +2057,81 @@ fn spartan_bootstrap_beside_a_funded_retained_wallet_changes_nothing_of_it() {
 // ---------------------------------------------------------------------------------------
 // A real retained host custody tree written by an earlier Native build.
 
-fn copy_private_tree(from: &Path, to: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::create_dir(to).unwrap();
-    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_private_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+fn copy_private_tree(from: &PrivateDirectory, to: &Path) {
+    fn copy_into(from: &PrivateDirectory, to: &PrivateDirectory) {
+        for name in from.entries(usize::MAX).unwrap() {
+            match from.custody_entry_kind(&name).unwrap() {
+                CustodyEntryKind::Directory => copy_into(
+                    &from.open_child(&name).unwrap(),
+                    &to.create_child(&name).unwrap(),
+                ),
+                CustodyEntryKind::File => {
+                    let mut source = from.open_retained_private(&name).unwrap();
+                    let mut target = to.create_custody_writer(&name).unwrap();
+                    let len = source.file().metadata().unwrap().len();
+                    let copied = std::io::copy(source.file_mut(), target.file_mut()).unwrap();
+                    source.revalidate().unwrap();
+                    assert_eq!(copied, len);
+                    target.seal().unwrap();
+                }
+                CustodyEntryKind::Other => panic!("only files and directories: {name:?}"),
+            }
         }
+        from.revalidate().unwrap();
+        to.revalidate().unwrap();
     }
+    // Every destination is new and private from creation, including empty directories.
+    let parent = OwnerDirectory::open(to.parent().unwrap()).unwrap();
+    let target = parent
+        .create_private_child(to.file_name().unwrap())
+        .unwrap();
+    copy_into(from, &target);
+}
+
+#[test]
+fn host_copy_detects_same_byte_replacement_while_the_wallet_holds_its_lock() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = PrivateDirectory::open_or_create(scratch.path().join("original")).unwrap();
+    source
+        .write_atomic("root.norito", b"root", PublishMode::CreateNew)
+        .unwrap();
+    source
+        .create_child("slots")
+        .unwrap()
+        .write_atomic("record", b"retained", PublishMode::CreateNew)
+        .unwrap();
+    let custody = scratch.path().join("copy");
+    copy_private_tree(&source, &custody);
+    let original = disk_snapshot(source.path());
+    assert_eq!(
+        content_only(&original),
+        content_only(&disk_snapshot(&custody))
+    );
+
+    let wallet = KagemushaWalletStdFsV1::open(custody.clone()).unwrap();
+    let _lock = wallet.try_lock().unwrap();
+    let before = disk_snapshot(&custody);
+    assert_ne!(
+        original["slots/record"].native.local_parts().1,
+        before["slots/record"].native.local_parts().1
+    );
+    let copy = PrivateDirectory::open(&custody).unwrap();
+    copy.write_atomic("root.norito", b"root", PublishMode::Replace)
+        .unwrap();
+    copy.open_child("slots")
+        .unwrap()
+        .write_atomic("record", b"retained", PublishMode::Replace)
+        .unwrap();
+    let after = disk_snapshot(&custody);
+    assert_eq!(content_only(&before), content_only(&after));
+    assert_eq!(disk_changes(&before, &after), ["slots/record"]);
+    copy.write_atomic("root.norito", b"edit", PublishMode::Replace)
+        .unwrap();
+    assert_eq!(
+        disk_changes(&after, &disk_snapshot(&custody)),
+        ["root.norito"]
+    );
+    assert_eq!(original, disk_snapshot(source.path()));
 }
 
 fn env_path(name: &str) -> PathBuf {
@@ -2076,11 +2147,13 @@ fn env_seed(name: &str) -> u8 {
 /// (a)–(e) over a real funded wallet of the retained generation: a host custody tree written
 /// by an earlier Native build with genuine proofs (`KAGEMUSHA_COEXIST_RETAINED_ROOT/custody`),
 /// its simulated hardware key seed and its account key seed. Every step is followed by a
-/// content, size and inode comparison of every retained file.
+/// content, size and native identity comparison of every retained file.
 #[test]
 #[ignore = "requires a retained host custody tree and the authenticated Spartan program bundle"]
 fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
-    let source = env_path("KAGEMUSHA_COEXIST_RETAINED_ROOT").join("custody");
+    let source =
+        PrivateDirectory::open(env_path("KAGEMUSHA_COEXIST_RETAINED_ROOT").join("custody"))
+            .unwrap();
     let scratch = env_path("KAGEMUSHA_COEXIST_SCRATCH");
     let key_seed = env_seed("KAGEMUSHA_COEXIST_RETAINED_KEY_SEED");
     let account_seed = env_seed("KAGEMUSHA_COEXIST_RETAINED_ACCOUNT_SEED");
@@ -2092,9 +2165,12 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
         .unwrap();
 
     // The retained originals, decoded by this build.
-    let client =
-        std::fs::read(source.join(format!("prekey-{}-client.norito", hex::encode(OLD_ID))))
-            .unwrap();
+    let client = source
+        .read(
+            format!("prekey-{}-client.norito", hex::encode(OLD_ID)),
+            PREKEY_DISPATCH_MAX_BYTES,
+        )
+        .unwrap();
     let dispatch: PreKeyDispatchV1 = {
         // The pre-key record is the provider's envelope of the exact Client original.
         let pristine = work.path().join("decode");
@@ -2145,12 +2221,18 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
         platform
     };
     let old_slot = {
-        let names: Vec<_> = std::fs::read_dir(source.join("slots"))
+        let names = source
+            .open_child("slots")
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
+            .entries(usize::MAX)
+            .unwrap();
         assert_eq!(names.len(), 1, "one retained slot");
-        KagemushaWalletSlotIdV1(hex::decode(&names[0]).unwrap().try_into().unwrap())
+        KagemushaWalletSlotIdV1(
+            hex::decode(names[0].to_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
     };
     let pristine = HostRoot {
         custody: work.path().join("pristine"),

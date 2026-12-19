@@ -421,6 +421,7 @@ hedging_feed_trust_policy_path = "/run/iroha/sorafs-hedging-policy.to"
 #[test]
 fn sorafs_moderation_screening_authority_config_is_digest_bound_and_fail_closed() {
     let mut table = base_table();
+    let bundle = super::absolute_fixture_path("etc/iroha/sorafs-screening-authority.to");
     let native_signer_bindings =
         native_signer_bindings_toml("moderation", [0x50, 0x51, 0x52, 0x53]);
     let sorafs: Table = toml::from_str(&format!(
@@ -428,7 +429,7 @@ fn sorafs_moderation_screening_authority_config_is_digest_bound_and_fail_closed(
 [storage]
 enabled = true
 moderation_screening_enabled = true
-moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
+moderation_screening_authority_bundle_path = {bundle:?}
 moderation_screening_authority_bundle_digest_hex = "{}"
 moderation_quarantine_key_provider_handle = "software://sorafs/moderation/quarantine/primary"
 moderation_quarantine_key_provider_revision = 7
@@ -445,7 +446,7 @@ moderation_quarantine_key_provider_policy_digest_hex = "{}"
     assert!(storage.moderation_screening_enabled);
     assert_eq!(
         storage.moderation_screening_authority_bundle_path,
-        Some(PathBuf::from("/etc/iroha/sorafs-screening-authority.to"))
+        Some(bundle.clone())
     );
     assert_eq!(
         storage.moderation_screening_authority_bundle_digest,
@@ -484,7 +485,7 @@ moderation_screening_enabled = true
 [storage]
 enabled = true
 moderation_screening_enabled = true
-moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
+moderation_screening_authority_bundle_path = {bundle:?}
 moderation_screening_authority_bundle_digest_hex = "{}"
 "#,
             "00".repeat(32)
@@ -494,7 +495,7 @@ moderation_screening_authority_bundle_digest_hex = "{}"
 [storage]
 enabled = false
 moderation_screening_enabled = true
-moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
+moderation_screening_authority_bundle_path = {bundle:?}
 moderation_screening_authority_bundle_digest_hex = "{}"
 "#,
             "11".repeat(32)
@@ -514,7 +515,7 @@ moderation_screening_authority_bundle_digest_hex = "{}"
 [storage]
 enabled = true
 moderation_screening_enabled = true
-moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
+moderation_screening_authority_bundle_path = {bundle:?}
 moderation_screening_authority_bundle_digest_hex = "{}"
 moderation_quarantine_key_provider_handle = "software://sorafs/moderation/quarantine/test"
 moderation_quarantine_key_provider_revision = 0

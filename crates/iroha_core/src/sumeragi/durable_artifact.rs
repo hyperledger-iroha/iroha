@@ -19,7 +19,9 @@ use std::{
 
 pub use super::availability_schedule::AvailabilitySchedule;
 pub use super::body_read::{BodyReadError, BodyReadJob, BodyReadPoll, BodyReader};
-use crate::sumeragi::records::{Faults, FsStep, create_dir_durable, sync_dir};
+#[cfg(not(windows))]
+use crate::sumeragi::records::sync_dir;
+use crate::sumeragi::records::{Faults, FsStep, create_dir_durable};
 
 const COMPARE_BYTES: usize = 8192;
 const TEMP_ATTEMPTS: u32 = 16;
@@ -92,6 +94,10 @@ pub(super) fn check_exact_in(dir: &OwnerDirectory, name: &str, bytes: &[u8]) -> 
 pub(super) fn establish_dir(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
     let absolute = std::path::absolute(dir)?;
     create_dir_durable(faults, &absolute)?;
+    #[cfg(windows)]
+    OwnerDirectory::open(&absolute)?
+        .sync_owned_ancestry(|ancestor| faults.before(FsStep::SyncDir, ancestor))?;
+    #[cfg(not(windows))]
     for ancestor in absolute.ancestors() {
         sync_dir(faults, ancestor)?;
     }
@@ -127,9 +133,14 @@ fn verify_existing(
     let Some(file) = open_exact(dir, name, bytes)? else {
         return Ok(false);
     };
+    #[cfg(windows)]
+    let original = iroha_fs::FileSnapshot::of(&file, false)?;
     faults.before(FsStep::SyncFile, &display.join(name))?;
     validate()?;
     dir.require_same_regular_file(name, &file)?;
+    #[cfg(windows)]
+    dir.sync_regular_file(name, original)?;
+    #[cfg(not(windows))]
     iroha_fs::sync_file(&file)?;
     faults.before(FsStep::SyncDir, display)?;
     validate()?;

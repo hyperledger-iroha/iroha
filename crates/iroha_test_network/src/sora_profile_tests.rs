@@ -73,8 +73,8 @@ fn resolve_actual_config_applies_sora_profile_non_consensus_settings() {
         config_requires_sora_profile(&config_layers),
         "SoraFS-enabled configs should trigger --sora profile detection"
     );
-    let (_peer_directory, _peer, merged) = sora_profile_runtime_config_fixture(&config_layers);
-    let actual = parse_actual_config_for_genesis(merged, &config_layers)
+    let (_peer_directory, peer, merged) = sora_profile_runtime_config_fixture(&config_layers);
+    let actual = parse_actual_config_for_genesis(&peer, merged, &config_layers)
         .expect("should resolve runtime-equivalent config");
     assert!(actual.torii.sorafs_storage.enabled);
     assert!(
@@ -119,16 +119,19 @@ fn genesis_projection_preserves_explicit_default_sora_topology_and_execution_pol
     };
     let config_layers = vec![storage_layer, topology_layer];
     assert!(config_requires_sora_profile(&config_layers));
-    let (_peer_directory, _peer, merged) = sora_profile_runtime_config_fixture(&config_layers);
+    let (_peer_directory, peer, merged) = sora_profile_runtime_config_fixture(&config_layers);
     let before = ConfigReader::new()
         .with_env(MockEnv::default())
-        .with_toml_source(TomlSource::inline(merged.clone()))
+        .with_toml_source(TomlSource::new(
+            peer.dir.join("config.base.toml"),
+            merged.clone(),
+        ))
         .read_and_complete::<iroha_config::parameters::user::Root>()
         .expect("read explicit default geometry")
         .parse()
         .expect("parse explicit default geometry");
     assert!(!before.nexus.has_lane_overrides());
-    let projected = parse_actual_config_for_genesis_result(merged, &config_layers)
+    let projected = parse_actual_config_for_genesis_result(&peer, merged, &config_layers)
         .expect("source-selected genesis projection");
     assert_eq!(projected.nexus.lane_catalog, before.nexus.lane_catalog);
     assert_eq!(

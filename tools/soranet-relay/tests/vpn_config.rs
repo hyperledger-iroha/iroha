@@ -1,3 +1,4 @@
+//! VPN configuration bounds, wire round trips and local backend custody.
 use soranet_relay::config::{
     ConfigError, VPN_MAX_COVER_BURST_CELLS_V1, VpnConfig, VpnCoverTrafficConfig,
 };
@@ -11,6 +12,30 @@ fn secure_receipt_spool() -> tempfile::TempDir {
     }
     directory
 }
+
+#[cfg(not(unix))]
+fn assert_vpn_custody_refused(cfg: &mut VpnConfig) {
+    assert!(cfg.enabled);
+    assert_eq!(cfg.backend_expected_peer_ids(), Some((0, 0)));
+    let error = cfg
+        .validate()
+        .expect_err("an enabled relay must require Unix peer authentication");
+    assert!(
+        matches!(&error, ConfigError::Vpn(message)
+            if message.contains("Unix socket peer UID and GID authentication")),
+        "unexpected runtime error: {error:?}"
+    );
+    let error = cfg
+        .try_backend_endpoint()
+        .expect_err("pinned numeric IDs cannot authenticate a Unix socket on this host");
+    assert!(
+        matches!(&error, ConfigError::Vpn(message)
+            if message.contains("vpn.backend_endpoint")
+                && message.contains("Unix socket custody cannot be verified")),
+        "unexpected backend error: {error:?}"
+    );
+}
+
 #[test]
 fn vpn_defaults_apply_and_validate() {
     let receipt_spool = secure_receipt_spool();
@@ -47,12 +72,22 @@ fn vpn_defaults_apply_and_validate() {
         },
         billing: Default::default(),
     };
-    cfg.validate().expect("vpn defaults should validate");
+    #[cfg(unix)]
+    {
+        cfg.validate().expect("vpn defaults should validate");
+        assert_eq!(cfg.route_push[0], "10.0.0.0/24");
+        assert_eq!(cfg.dns_overrides[0], "1.1.1.1");
+    }
+    #[cfg(not(unix))]
+    {
+        assert_vpn_custody_refused(&mut cfg);
+        // Normalized routes and DNS are only committed after successful admission.
+        assert_eq!(cfg.route_push[0], "10.0.0.0/24 ");
+        assert_eq!(cfg.dns_overrides[0], " 1.1.1.1 ");
+    }
     assert_eq!(cfg.cell_size_bytes, 1_024);
     assert!(cfg.pacing_millis > 0);
     assert!(cfg.padding_budget_ms > 0);
-    assert_eq!(cfg.route_push[0], "10.0.0.0/24");
-    assert_eq!(cfg.dns_overrides[0], "1.1.1.1");
     assert_eq!(cfg.cover.cover_to_data_per_mille, 250);
     assert_eq!(cfg.cover.heartbeat_ms, 500);
     assert_eq!(cfg.cover.max_cover_burst, 3);
@@ -137,13 +172,22 @@ fn vpn_cover_burst_is_bounded() {
     );
 }
 #[test]
-fn vpn_runtime_available_allows_enable() {
+fn vpn_runtime_availability_requires_unix_peer_credentials() {
     let cfg = VpnConfig {
         enabled: true,
         ..VpnConfig::default()
     };
+    #[cfg(unix)]
     cfg.require_runtime_available()
         .expect("vpn runtime availability should pass");
+    #[cfg(not(unix))]
+    assert!(
+        matches!(cfg.require_runtime_available(), Err(ConfigError::Vpn(message))
+            if message.contains("Unix socket peer UID and GID authentication"))
+    );
+    VpnConfig::default()
+        .require_runtime_available()
+        .expect("disabled VPN must remain available on every host");
 }
 #[test]
 fn vpn_config_json_roundtrip_preserves_fields() {
@@ -175,7 +219,10 @@ fn vpn_config_json_roundtrip_preserves_fields() {
         cover: VpnCoverTrafficConfig::default(),
         billing: Default::default(),
     };
+    #[cfg(unix)]
     cfg.validate().expect("config should validate");
+    #[cfg(not(unix))]
+    assert_vpn_custody_refused(&mut cfg);
     let json = norito::json::to_vec(&cfg).expect("serialize vpn config");
     let decoded: VpnConfig = norito::json::from_slice(&json).expect("decode vpn config");
     assert_eq!(cfg.enabled, decoded.enabled);
@@ -195,6 +242,7 @@ fn vpn_config_json_roundtrip_preserves_fields() {
     );
     assert_eq!(cfg.backend_expected_uid, decoded.backend_expected_uid);
     assert_eq!(cfg.backend_expected_gid, decoded.backend_expected_gid);
+    assert_eq!(cfg.backend_endpoint, decoded.backend_endpoint);
     assert_eq!(
         cfg.usage_voucher_credit_window_bytes,
         decoded.usage_voucher_credit_window_bytes

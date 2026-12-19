@@ -356,7 +356,7 @@ impl InventoryChanges {
 
     fn begin_filtered(path: &Path, filter: u32) -> io::Result<Self> {
         use windows_sys::Win32::Storage::FileSystem::FindFirstChangeNotificationW;
-        let path = wide(path.as_os_str())?;
+        let path = wide_path(path)?;
         // SAFETY: the path is terminated and its original directory/ancestors remain pinned.
         let handle = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 0, filter) };
         if handle == INVALID_HANDLE_VALUE {

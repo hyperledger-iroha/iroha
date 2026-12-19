@@ -35,6 +35,9 @@ iroha_schema = { workspace = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0"
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [[bench]]
 name = "codec"
 harness = false

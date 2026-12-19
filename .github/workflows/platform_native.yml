@@ -50,9 +50,14 @@ on:
       - "scripts/write_release_checksum.py"
       - "scripts/release_artifact_contract.py"
       - "scripts/release_artifact_windows.py"
+      - "scripts/check_sorafs_release_automation.py"
       - "scripts/check_sorafs_release_version_map.py"
+      - "scripts/sorafs_evidence_json.py"
       - "scripts/sorafs_evidence_sensitivity.py"
       - "scripts/sorafs_path_identity.py"
+      - "scripts/tests/check_sorafs_release_version_map_test.py"
+      - "scripts/tests/sorafs_evidence_json_test.py"
+      - "IrohaSwift/VERSION"
       - "scripts/package_sorafs_cli_candidate.py"
       - "scripts/tests/package_iroha_cli_windows_test.py"
       - "scripts/tests/release_artifact_windows_test.py"
@@ -80,6 +85,10 @@ on:
       - "pytests/scripts/workspace_source_keeper_test.py"
       - "scripts/windows_native_consumers.py"
       - "pytests/scripts/test_windows_native_consumers.py"
+      - "pytests/scripts/devex_native_workflow_test.py"
+      - ".github/workflows/devex_native.yml"
+      - ".github/workflows/devex_renewal.yml"
+      - ".github/workflows/sorafs-cli-release.yml"
       - "python/iroha_native/src/iroha_native/**"
       - "python/iroha_python/tests/conftest.py"
       - "python/iroha_python/requirements-ci.*"
@@ -143,7 +152,7 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
-          toolchain: 1.99.1
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
           # Test jobs keep normal compiler warnings; explicit Clippy steps stay strict.
           rustflags: ""
           components: clippy
@@ -373,13 +382,18 @@ jobs:
             scripts/tests/sorafs_python_native_platform_test.py \
             pytests/scripts/workspace_source_manifest_test.py \
             pytests/scripts/workspace_source_keeper_test.py \
+            pytests/scripts/devex_native_workflow_test.py \
             pytests/scripts/test_windows_native_consumers.py \
             2>&1 | tee target/platform-native/source-delivery-python.log
       - name: Exercise native CLI packaging, replay and NTFS custody
         if: runner.os == 'Windows'
         run: |
           set -euo pipefail
+          python scripts/check_sorafs_release_automation.py
+          python scripts/check_sorafs_release_version_map.py
           python -m pytest -q \
+            scripts/tests/check_sorafs_release_version_map_test.py \
+            scripts/tests/sorafs_evidence_json_test.py \
             scripts/tests/release_artifact_windows_test.py \
             scripts/tests/package_iroha_cli_windows_test.py \
             scripts/tests/package_sorafs_cli_candidate_test.py \
@@ -403,7 +417,14 @@ jobs:
           set -euo pipefail
           # Give fixture callers a valid explicit compiler environment; refusal tests inject overrides.
           # The hosted setup actions export developer Cargo settings and Python library paths.
-          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN RUST_BACKTRACE
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN RUST_BACKTRACE RUST_LOG
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Fixture builds must still use MSVC after removing the rustup override.
+            compiler="$(rustup which --toolchain 1.99.1-x86_64-pc-windows-msvc rustc)"
+            compiler="$(cygpath -u "$compiler")"
+            export PATH="${compiler%/*}:$PATH"
+            rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
+          fi
           unset PKG_CONFIG_PATH LD_LIBRARY_PATH CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
           unset CARGO_UNSTABLE_SPARSE_REGISTRY CARGO_REGISTRIES_CRATES_IO_PROTOCOL
           export IROHA_TEST_PROCESS_BRIDGE_LIBRARY="$(python -c 'import os; from pathlib import Path; print((Path("target/debug") / ("iroha_process_bridge.dll" if os.name == "nt" else "libiroha_process_bridge.so")).resolve(), end="")')"
@@ -461,7 +482,7 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
-          toolchain: 1.99.1
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
           # Test jobs keep normal compiler warnings; explicit Clippy steps stay strict.
           rustflags: ""
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
@@ -516,7 +537,7 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
-          toolchain: 1.99.1
+          toolchain: 1.99.1-x86_64-pc-windows-msvc
           rustflags: ""
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -571,7 +592,7 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
-          toolchain: 1.99.1
+          toolchain: 1.99.1-x86_64-pc-windows-msvc
           rustflags: ""
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:

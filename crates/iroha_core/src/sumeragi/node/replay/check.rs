@@ -373,6 +373,10 @@ fn copy_tree(
     copied: &mut u64,
     progress: &mut dyn FnMut(u64),
 ) -> Result<(), ReplayCheckError> {
+    #[cfg(windows)]
+    let input = iroha_fs::OwnerDirectory::open(from).map_err(copy_failure(from))?;
+    #[cfg(windows)]
+    let output = iroha_fs::OwnerDirectory::open(to).map_err(copy_failure(to))?;
     for entry in std::fs::read_dir(from).map_err(copy_failure(from))? {
         let entry = entry.map_err(copy_failure(from))?;
         let source = entry.path();
@@ -383,15 +387,32 @@ fn copy_tree(
         let target = to.join(entry.file_name());
         let kind = entry.file_type().map_err(copy_failure(&source))?;
         if kind.is_dir() {
-            let permissions = entry
-                .metadata()
-                .map_err(copy_failure(&source))?
-                .permissions();
-            std::fs::create_dir(&target).map_err(copy_failure(&target))?;
-            copy_tree(&source, &target, false, copied, progress)?;
-            std::fs::set_permissions(&target, permissions).map_err(copy_failure(&target))?;
+            #[cfg(windows)]
+            {
+                let child = output
+                    .create_private_child(entry.file_name())
+                    .map_err(copy_failure(&target))?;
+                copy_tree(&source, child.path(), false, copied, progress)?;
+                child.revalidate().map_err(copy_failure(&target))?;
+                continue;
+            }
+            #[cfg(not(windows))]
+            {
+                let permissions = entry
+                    .metadata()
+                    .map_err(copy_failure(&source))?
+                    .permissions();
+                std::fs::create_dir(&target).map_err(copy_failure(&target))?;
+                copy_tree(&source, &target, false, copied, progress)?;
+                std::fs::set_permissions(&target, permissions).map_err(copy_failure(&target))?;
+            }
         } else if kind.is_file() {
-            *copied += std::fs::copy(&source, &target).map_err(copy_failure(&source))?;
+            #[cfg(windows)]
+            let length = copy_private_file(&input, &output, &entry.file_name())
+                .map_err(copy_failure(&source))?;
+            #[cfg(not(windows))]
+            let length = std::fs::copy(&source, &target).map_err(copy_failure(&source))?;
+            *copied += length;
             progress(*copied);
         } else {
             return Err(ReplayCheckError::Copy {
@@ -404,6 +425,31 @@ fn copy_tree(
         }
     }
     Ok(())
+}
+
+/// Ordinary NTFS copies inherit their destination ACL. A Strict reader needs each
+/// journal to have been created private, including files copied from a Fast store.
+#[cfg(windows)]
+fn copy_private_file(
+    input: &iroha_fs::OwnerDirectory,
+    output: &iroha_fs::OwnerDirectory,
+    name: &std::ffi::OsStr,
+) -> io::Result<u64> {
+    let mut source = input
+        .open_regular_optional(name)?
+        .ok_or(io::ErrorKind::NotFound)?;
+    let before = iroha_fs::FileSnapshot::of(&source, false)?;
+    let mut slot = None;
+    output.create_private_file_into(name, &mut slot)?;
+    let mut target = slot.ok_or_else(|| io::Error::other("missing replay copy original"))?;
+    let copied = io::copy(&mut source, &mut target)?;
+    target.sync_all()?;
+    output.require_same_lock(name, &target)?;
+    input.require_same_regular_file(name, &source)?;
+    if iroha_fs::FileSnapshot::of(&source, false)? != before || copied != source.metadata()?.len() {
+        return Err(io::Error::other("replay source changed during copy"));
+    }
+    Ok(copied)
 }
 
 fn copy_failure(path: &Path) -> impl FnOnce(io::Error) -> ReplayCheckError + '_ {

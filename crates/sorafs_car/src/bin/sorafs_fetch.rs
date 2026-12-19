@@ -105,6 +105,10 @@ fn run() -> Result<(), String> {
     if args.is_empty() {
         return Err(usage().to_string());
     }
+    if args == ["--help"] {
+        print!("{}", usage());
+        return Ok(());
+    }
     let mut plan_source: Option<JsonSource> = None;
     let mut manifest_source: Option<JsonSource> = None;
     let mut manifest_bytes_source: Option<BinarySource> = None;
@@ -1062,7 +1066,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 const USAGE: &str = concat!(
-    "usage: sorafs-fetch \
+    "usage: sorafs_fetch \
      --plan=chunk_fetch_plan.v1.json|- \
      --provider=name=/path/to/payload[#concurrency] \
      [--provider=name=/path/to/payload[#concurrency][@weight] ...] \

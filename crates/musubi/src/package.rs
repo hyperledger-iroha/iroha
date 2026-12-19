@@ -370,7 +370,7 @@ impl PackageCar {
     }
     /// Return the exact concatenated source payload expected by the CAR plan.
     #[must_use]
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub fn payload(&self) -> &[u8] {
         &self.payload
     }
@@ -391,7 +391,7 @@ impl PackageCar {
     }
     /// Return the source-tree file count, excluding three mandatory bundle metadata entries.
     #[must_use]
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub const fn source_file_count(&self) -> usize {
         self.source_file_count
     }
@@ -477,7 +477,7 @@ impl PackageCommitments {
     }
     /// Return the typed artifact descriptor.
     #[must_use]
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub const fn descriptor(&self) -> &MusubiArtifactDescriptorV1 {
         &self.descriptor
     }

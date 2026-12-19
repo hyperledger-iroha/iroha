@@ -186,7 +186,7 @@ def build_fixture(root: Path, receipts_root: Path) -> None:
             "manifest": f"sorafs-cli-{VERSION}-{target}.manifest.json",
             "manifest_sha256": hashlib.sha256(target.encode()).hexdigest(),
             "payload_file_count": 21,
-            "clean_smoke_binary_count": 3,
+            "clean_smoke_binary_count": 3 if target.endswith("windows-msvc") else 5,
         }
         write_json(candidate / "platform-archive/candidate-package-first.json", summary)
         write_json(candidate / "platform-archive/candidate-package-replay.json", summary)
@@ -492,6 +492,33 @@ def test_replay_summary_drift_fails_closed(tmp_path: Path) -> None:
         (root / path).exists()
         for path in SOURCES.DEFAULT_SOURCE_ARTIFACT_PATHS.values()
     )
+
+
+@pytest.mark.parametrize(
+    ("target", "wrong_count"),
+    [
+        ("x86_64-pc-windows-msvc", 5),
+        ("x86_64-unknown-linux-gnu", 3),
+        ("aarch64-apple-darwin", 3),
+    ],
+)
+def test_identical_replays_must_smoke_the_platform_binaries(
+    tmp_path: Path, target: str, wrong_count: int
+) -> None:
+    root = tmp_path / "signed-release"
+    receipts_root = tmp_path / "external-receipts"
+    build_fixture(root, receipts_root)
+    archive = (
+        root / "release-candidates" / f"sorafs-cli-{VERSION}-{target}" / "platform-archive"
+    )
+    for run in ("first", "replay"):
+        summary = archive / f"candidate-package-{run}.json"
+        payload = json.loads(summary.read_bytes())
+        payload["clean_smoke_binary_count"] = wrong_count
+        write_json(summary, payload)
+
+    with pytest.raises(MODULE.SourceBuildError, match="clean_smoke_binary_count"):
+        build(root, receipts_root)
 
 
 def test_source_parent_swap_between_stat_and_open_fails_closed(

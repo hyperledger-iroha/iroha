@@ -16,6 +16,22 @@ VERSION = "1.2.3"
 COMMIT = "ab" * 20
 REPOSITORY = "hyperledger/iroha"
 REF = "refs/tags/sorafs-cli-v1.2.3"
+WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+WINDOWS_POLICY = "WINDOWS-UNSUPPORTED-EXTERNAL-SOFTWARE-SIGNER.md"
+WINDOWS_NOTICE = (
+    Path(__file__).resolve().parents[2]
+    / "configs/sorafs/external_software_signer/WINDOWS-UNSUPPORTED.md"
+)
+
+
+def _write_checksums(candidate: Path) -> None:
+    checksums = []
+    for path in sorted(candidate.rglob("*")):
+        if path.is_file() and path.name != "SHA256SUMS":
+            relative = path.relative_to(candidate).as_posix()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            checksums.append(f"{digest}  {relative}\n")
+    (candidate / "SHA256SUMS").write_text("".join(checksums), encoding="utf-8")
 
 
 def _write_candidates(root: Path, version: str = VERSION) -> None:
@@ -25,9 +41,19 @@ def _write_candidates(root: Path, version: str = VERSION) -> None:
             version,
             target,
         )
+        if target == WINDOWS_TARGET:
+            # The workflow stages this notice even if the aggregate inventory drifts.
+            payload_paths.add(WINDOWS_POLICY)
         for relative in sorted(payload_paths):
             path = candidate / relative
             path.parent.mkdir(parents=True, exist_ok=True)
+            if relative == WINDOWS_POLICY:
+                path.write_bytes(WINDOWS_NOTICE.read_bytes())
+                continue
+            if relative == "iroha.exe":
+                # Windows text-mode reads would fold CRLF and stop at Ctrl-Z.
+                path.write_bytes(b"MZ\r\n\x1a\xff")
+                continue
             prefix = (
                 "common"
                 if relative in release_manifest.COMMON_TARGET_FILES
@@ -39,16 +65,15 @@ def _write_candidates(root: Path, version: str = VERSION) -> None:
                 else f"{prefix}:{relative}\n"
             )
             path.write_bytes(payload.encode())
-        checksums = []
-        for relative in sorted(payload_paths):
-            path = candidate / relative
-            relative = path.relative_to(candidate).as_posix()
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            checksums.append(f"{digest}  {relative}\n")
-        (candidate / "SHA256SUMS").write_text(
-            "".join(sorted(checksums)),
-            encoding="utf-8",
-        )
+        _write_checksums(candidate)
+
+
+@pytest.fixture
+def candidates(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    # Leave room for the Unix systemd drop-in names on MAX_PATH Windows hosts.
+    root = tmp_path_factory.mktemp("cli")
+    _write_candidates(root)
+    return root
 
 
 def _build(root: Path) -> dict[str, object]:
@@ -63,11 +88,8 @@ def _build(root: Path) -> dict[str, object]:
 
 def test_manifest_is_canonical_deterministic_and_checks_exact_inventory(
     tmp_path: Path,
+    candidates: Path,
 ) -> None:
-    candidates = tmp_path / "candidates"
-    candidates.mkdir()
-    _write_candidates(candidates)
-
     first = release_manifest.canonical_payload(_build(candidates))
     second = release_manifest.canonical_payload(_build(candidates))
     assert first == second
@@ -84,6 +106,15 @@ def test_manifest_is_canonical_deterministic_and_checks_exact_inventory(
     )
     assert decoded["artifact_count"] == expected_artifact_count
     assert len(decoded["artifacts"]) == expected_artifact_count
+    windows = {
+        entry["path"]: entry["sha256"]
+        for entry in decoded["artifacts"]
+        if entry["target"] == WINDOWS_TARGET
+    }
+    # 21 payloads, six platform archive files, four scan reports and SHA256SUMS.
+    assert len(windows) == 32
+    notice = f"sorafs-cli-{VERSION}-{WINDOWS_TARGET}/{WINDOWS_POLICY}"
+    assert windows[notice] == hashlib.sha256(WINDOWS_NOTICE.read_bytes()).hexdigest()
 
     manifest = tmp_path / "release_manifest.json"
     assert (
@@ -129,10 +160,7 @@ def test_manifest_is_canonical_deterministic_and_checks_exact_inventory(
     )
 
 
-def test_check_rejects_candidate_tampering(tmp_path: Path) -> None:
-    candidates = tmp_path / "candidates"
-    candidates.mkdir()
-    _write_candidates(candidates)
+def test_check_rejects_candidate_tampering(tmp_path: Path, candidates: Path) -> None:
     manifest = tmp_path / "release_manifest.json"
     manifest.write_bytes(release_manifest.canonical_payload(_build(candidates)))
 
@@ -173,10 +201,7 @@ def test_check_rejects_candidate_tampering(tmp_path: Path) -> None:
         "empty-scan-evidence",
     ],
 )
-def test_manifest_rejects_open_inventory(tmp_path: Path, mutation: str) -> None:
-    candidates = tmp_path / "candidates"
-    candidates.mkdir()
-    _write_candidates(candidates)
+def test_manifest_rejects_open_inventory(candidates: Path, mutation: str) -> None:
     target = release_manifest.TARGETS[0]
     candidate = candidates / f"sorafs-cli-{VERSION}-{target}"
     if mutation == "missing-target":
@@ -236,10 +261,35 @@ def test_manifest_rejects_open_inventory(tmp_path: Path, mutation: str) -> None:
         _build(candidates)
 
 
-def test_manifest_rejects_symlink_and_hardlink_candidates(tmp_path: Path) -> None:
-    candidates = tmp_path / "candidates"
-    candidates.mkdir()
-    _write_candidates(candidates)
+@pytest.mark.parametrize(
+    ("target", "remove", "insert"),
+    [
+        (WINDOWS_TARGET, WINDOWS_POLICY, None),
+        (WINDOWS_TARGET, WINDOWS_POLICY, f"platform-archive/{WINDOWS_POLICY}"),
+        (WINDOWS_TARGET, None, "sorafs_external_software_signer.exe"),
+        (WINDOWS_TARGET, None, "libexec/iroha-runtime-provider-broker-v1.exe"),
+        ("x86_64-unknown-linux-gnu", "sorafs_external_software_signer", None),
+        ("aarch64-apple-darwin", "libexec/iroha-runtime-provider-broker-v1", None),
+        ("x86_64-apple-darwin", None, WINDOWS_POLICY),
+    ],
+)
+def test_manifest_rejects_wrong_signer_inventory_even_when_checksummed(
+    candidates: Path, target: str, remove: str | None, insert: str | None
+) -> None:
+    candidate = candidates / f"sorafs-cli-{VERSION}-{target}"
+    if remove:
+        (candidate / remove).unlink()
+    if insert:
+        path = candidate / insert
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(WINDOWS_NOTICE.read_bytes())
+    _write_checksums(candidate)
+
+    with pytest.raises(release_manifest.ManifestError, match="file inventory mismatch"):
+        _build(candidates)
+
+
+def test_manifest_rejects_symlink_and_hardlink_candidates(candidates: Path) -> None:
     target = release_manifest.TARGETS[0]
     candidate = candidates / f"sorafs-cli-{VERSION}-{target}"
     symlink = candidate / "linked"
@@ -264,11 +314,8 @@ def test_manifest_rejects_symlink_and_hardlink_candidates(tmp_path: Path) -> Non
 
 
 def test_manifest_rejects_release_wide_file_drift_across_targets(
-    tmp_path: Path,
+    candidates: Path,
 ) -> None:
-    candidates = tmp_path / "candidates"
-    candidates.mkdir()
-    _write_candidates(candidates)
     target = release_manifest.TARGETS[-1]
     candidate = candidates / f"sorafs-cli-{VERSION}-{target}"
     common_file = candidate / "version-map.toml"
@@ -293,10 +340,7 @@ def test_manifest_rejects_release_wide_file_drift_across_targets(
         _build(candidates)
 
 
-def test_manifest_rejects_embedded_version_map_mismatch(tmp_path: Path) -> None:
-    candidates = tmp_path / "candidates"
-    candidates.mkdir()
-    _write_candidates(candidates)
+def test_manifest_rejects_embedded_version_map_mismatch(candidates: Path) -> None:
     target = release_manifest.TARGETS[0]
     candidate = candidates / f"sorafs-cli-{VERSION}-{target}"
     version_map = candidate / "version-map.toml"
@@ -319,12 +363,8 @@ def test_manifest_rejects_embedded_version_map_mismatch(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("version", ("01.2.3", "1.2", "release-1.2.3", "1.2.3-rc.01"))
 def test_manifest_rejects_noncanonical_semver(
-    tmp_path: Path, version: str
+    candidates: Path, version: str
 ) -> None:
-    candidates = tmp_path / "candidates"
-    candidates.mkdir()
-    _write_candidates(candidates)
-
     with pytest.raises(release_manifest.ManifestError, match="canonical SemVer"):
         release_manifest.build_manifest(
             candidates,
@@ -335,7 +375,10 @@ def test_manifest_rejects_noncanonical_semver(
         )
 
 
-def test_tag_binds_the_exact_version_including_build_metadata(tmp_path: Path) -> None:
+def test_tag_binds_the_exact_version_including_build_metadata(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    tmp_path = tmp_path_factory.mktemp("cli")
     version = "1.0.0-rc.10+001"
     ref = f"refs/tags/sorafs-cli-v{version}"
     _write_candidates(tmp_path, version)
@@ -349,12 +392,9 @@ def test_tag_binds_the_exact_version_including_build_metadata(tmp_path: Path) ->
 
 
 def test_manifest_candidate_discovery_enforces_depth_limit(
-    tmp_path: Path,
+    candidates: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    candidates = tmp_path / "candidates"
-    candidates.mkdir()
-    _write_candidates(candidates)
     target = release_manifest.TARGETS[0]
     candidate = candidates / f"sorafs-cli-{VERSION}-{target}"
     (candidate / "platform-archive/too-deep").mkdir()
@@ -365,12 +405,9 @@ def test_manifest_candidate_discovery_enforces_depth_limit(
 
 
 def test_manifest_candidate_discovery_enforces_entry_limit(
-    tmp_path: Path,
+    candidates: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    candidates = tmp_path / "candidates"
-    candidates.mkdir()
-    _write_candidates(candidates)
     monkeypatch.setattr(release_manifest, "MAX_ENTRIES_PER_TARGET", 3)
 
     with pytest.raises(release_manifest.ManifestError, match="3-entry limit"):

@@ -5870,7 +5870,7 @@ fn resolve_actual_config_result(
     for layer in config_layers {
         merge_tables(&mut merged, layer);
     }
-    parse_actual_config_for_genesis_result(merged, config_layers)
+    parse_actual_config_for_genesis_result(peer, merged, config_layers)
 }
 fn resolve_final_actual_config(
     peer: &NetworkPeer,
@@ -5924,10 +5924,11 @@ fn first_consensus_boot(run: usize, records: &Path, installation_log: &Path) -> 
 
 #[cfg(test)]
 fn parse_actual_config_for_genesis(
+    peer: &NetworkPeer,
     merged: Table,
     config_layers: &[Table],
 ) -> Option<iroha_config::parameters::actual::Root> {
-    match parse_actual_config_for_genesis_result(merged, config_layers) {
+    match parse_actual_config_for_genesis_result(peer, merged, config_layers) {
         Ok(config) => Some(config),
         Err(err) => {
             warn!(?err, "failed to parse merged config for genesis config");
@@ -5936,13 +5937,17 @@ fn parse_actual_config_for_genesis(
     }
 }
 fn parse_actual_config_for_genesis_result(
+    peer: &NetworkPeer,
     mut merged: Table,
     config_layers: &[Table],
 ) -> Result<iroha_config::parameters::actual::Root> {
     ensure_non_runtime_genesis_expected_hash_for_config_projection(&mut merged);
+    // Every run layer lives beside the peer's base config. The typed reader
+    // resolves relative Kura and consensus history paths against this parent
+    // before launch. An inline source would use the compiler's call site.
     let reader = ConfigReader::new()
         .with_env(MockEnv::default())
-        .with_toml_source(TomlSource::inline(merged));
+        .with_toml_source(TomlSource::new(peer.dir.join("config.base.toml"), merged));
     let sora_profile = iroha_config::sora_profile::SoraProfileSelection::from_reader(&reader);
     let user = reader
         .read_and_complete::<iroha_config::parameters::user::Root>()
@@ -9765,6 +9770,21 @@ impl NetworkPeer {
                 ["torii", "max_content_len"],
                 toml::Value::Integer(16 * 1024 * 1024),
             );
+        // Torii takes this path verbatim. Windows needs an absolute location
+        // before the first private attachment directory can be created. Keep
+        // the normal peer-local default in the base layer so overrides win.
+        #[cfg(windows)]
+        let config = {
+            let data_dir: PathBuf = self
+                .dir
+                .join(iroha_config::parameters::defaults::torii::data_dir())
+                .components()
+                .collect();
+            config.write(
+                ["torii", "data_dir"],
+                data_dir.to_str().expect("peer Torii data path is UTF-8"),
+            )
+        };
         #[cfg(unix)]
         if let (Some(endpoint), Some(binding)) = (
             self.disposable_runtime_provider_broker_endpoint(),
@@ -12027,6 +12047,32 @@ mod tests {
             );
         }
         assert_eq!(network.genesis().0.hash(), original_hash);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn peer_torii_persistence_uses_an_absolute_default_and_respects_overrides() -> Result<()> {
+        let root = tempdir()?;
+        let peer = NetworkPeer::builder().build(&Environment {
+            dir: root.path().to_path_buf(),
+        });
+        let written: Table =
+            toml::from_str(&fs::read_to_string(peer.dir.join("config.base.toml"))?)?;
+        let configured = get_nested_value(&written, &["torii", "data_dir"])
+            .and_then(Value::as_str)
+            .expect("Torii storage root in peer base config");
+        let expected = peer.dir.join("storage").join("torii");
+        assert!(Path::new(configured).is_absolute());
+        assert_eq!(Path::new(configured), expected);
+        let custom = peer.dir.join("custom-torii");
+        let override_layer = Table::new().write(
+            ["torii", "data_dir"],
+            custom.to_str().expect("UTF-8 fixture path"),
+        );
+        let actual =
+            resolve_actual_config_result(&peer, &[config::base_iroha_config(), override_layer])?;
+        assert_eq!(actual.torii.data_dir, custom);
         Ok(())
     }
 
@@ -17295,6 +17341,42 @@ mod tests {
             b"attacker-controlled replacement",
             "the harness must neither rewrite nor authenticate restart bytes from themselves"
         );
+        Ok(())
+    }
+    #[test]
+    fn consensus_history_checks_the_same_peer_paths_as_the_daemon() -> Result<()> {
+        let root = tempdir()?;
+        let env = Environment {
+            dir: root.path().to_path_buf(),
+        };
+        let peer = NetworkPeer::builder().build(&env);
+        let history = |layers: &[Table]| -> Result<(PathBuf, PathBuf)> {
+            let config = resolve_actual_config_result(&peer, layers)?;
+            Ok((
+                config.sumeragi.records_dir,
+                config.sumeragi.installation_log,
+            ))
+        };
+        let base = config::base_iroha_config();
+        let (records, log) = history(std::slice::from_ref(&base))?;
+        assert_eq!(records, peer.dir.join("storage-sumeragi-records"));
+        assert_eq!(log, peer.dir.join("storage-sumeragi-installation.log"));
+        assert!(first_consensus_boot(1, &records, &log)?);
+        fs::create_dir(peer.dir.join("storage-sumeragi-records"))?;
+        assert!(!first_consensus_boot(1, &records, &log)?);
+
+        let absolute_log = root.path().join("external-installation.log");
+        let overrides = Table::new()
+            .write(["sumeragi", "records_dir"], "custom-records")
+            .write(
+                ["sumeragi", "installation_log"],
+                absolute_log.to_str().expect("UTF-8 fixture path"),
+            );
+        let (records, log) = history(&[base, overrides])?;
+        assert_eq!(records, peer.dir.join("custom-records"));
+        assert_eq!(log, absolute_log);
+        fs::write(&absolute_log, b"retained installation")?;
+        assert!(!first_consensus_boot(1, &records, &log)?);
         Ok(())
     }
     #[test]

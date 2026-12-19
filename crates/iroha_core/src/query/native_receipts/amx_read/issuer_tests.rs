@@ -250,8 +250,29 @@ fn owned_issuer_retains_first_refused_archive_descriptor_after_original_view_dro
     drop(view);
 
     let retained_path = archive.with_extension("issued-original");
-    fs::rename(&archive, &retained_path).unwrap();
-    fs::write(&archive, vec![0; original_file.len()]).unwrap();
+    #[cfg(not(windows))]
+    {
+        fs::rename(&archive, &retained_path).unwrap();
+        fs::write(&archive, vec![0; original_file.len()]).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        // The first refused poll must already pin both the name and the bytes.
+        assert_eq!(
+            fs::rename(&archive, &retained_path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(
+            fs::write(&archive, vec![0; original_file.len()])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert!(!retained_path.try_exists().unwrap());
+        assert_eq!(fs::read(&archive).unwrap(), original_file);
+    }
     drop(pressure);
     let baseline = budget.reserved_bytes();
     assert!(matches!(original.poll().unwrap(), Poll::Pending));
@@ -291,8 +312,12 @@ fn owned_issuer_retains_first_refused_archive_descriptor_after_original_view_dro
     // The archive frame, projection and issued certificate retire at their normal owner
     // drops; native prefix internals remain a separate accounting boundary.
     drop(original);
+    #[cfg(not(windows))]
     fs::remove_file(&archive).unwrap();
+    #[cfg(windows)]
+    fs::rename(&archive, &retained_path).unwrap();
     fs::rename(&retained_path, &archive).unwrap();
+    assert_eq!(fs::read(&archive).unwrap(), original_file);
 }
 
 #[test]
@@ -512,7 +537,21 @@ fn owned_issuer_retains_original_decoder_refusal_and_rejects_substituted_carrier
             "archive differs from the certified carrier or original pool"
         ))
     ));
+    #[cfg(not(windows))]
     fs::write(&archive, original_file).unwrap();
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            fs::write(&archive, &original_file)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(
+            fs::read(&archive).unwrap(),
+            original.acquired_frame().unwrap()
+        );
+    }
     assert!(matches!(
         original.complete(),
         Err(Error::Source(
@@ -521,6 +560,11 @@ fn owned_issuer_retains_original_decoder_refusal_and_rejects_substituted_carrier
     ));
     assert_eq!(original.acquired_frame().unwrap().as_ptr(), pointer);
     assert!(original.source.budget.same_pool(&budget));
+    #[cfg(windows)]
+    {
+        drop(original);
+        fs::write(&archive, original_file).unwrap();
+    }
 }
 
 #[test]

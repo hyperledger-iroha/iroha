@@ -13,6 +13,14 @@ use color_eyre::eyre::{Result, eyre};
     target_os = "redox"
 ))]
 use std::path::Path;
+#[cfg(any(
+    windows,
+    all(
+        unix,
+        not(any(target_os = "espidf", target_os = "horizon", target_os = "redox"))
+    )
+))]
+const MAX_PRIVATE_FILE_BYTES: u64 = 1024 * 1024;
 #[cfg(all(test, unix))]
 /// Creates a named pipe for Unix special-file regression tests.
 #[allow(
@@ -41,6 +49,7 @@ pub fn create_fifo_for_test(path: &std::path::Path, mode: libc::mode_t) -> std::
     not(any(target_os = "espidf", target_os = "horizon", target_os = "redox"))
 ))]
 mod unix {
+    use super::MAX_PRIVATE_FILE_BYTES;
     use color_eyre::eyre::{Result, WrapErr as _, eyre};
     use rand::{TryRng as _, rngs::SysRng};
     use rustix::fs::{
@@ -59,7 +68,6 @@ mod unix {
     const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
     const PRIVATE_FILE_MODE: u32 = 0o600;
     const PRIVATE_EXECUTABLE_FILE_MODE: u32 = 0o700;
-    const MAX_PRIVATE_FILE_BYTES: u64 = 1024 * 1024;
     const MAX_PRIVATE_ROOT_COMPONENTS: usize = 64;
     const MAX_PRIVATE_TREE_DEPTH: usize = 64;
     const MAX_PRIVATE_TREE_ENTRIES: usize = 16_384;
@@ -1237,14 +1245,94 @@ pub fn harden_private_tree_with_owner_executables(
 pub fn write_private_file_atomic(_path: &Path, _raw: &[u8]) -> Result<()> {
     unsupported()
 }
+/// Read a nonempty, bounded, single-link private file under retained NTFS custody.
+#[cfg(windows)]
+pub fn read_private_file(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = iroha_fs::read_private(path, MAX_PRIVATE_FILE_BYTES as usize)?;
+    if bytes.is_empty() {
+        return Err(eyre!("private file must not be empty"));
+    }
+    // Transfer the allocation directly to the signing caller's zeroizing owner.
+    Ok(std::mem::take(&mut *bytes))
+}
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
 ))]
 pub fn read_private_file(_path: &Path) -> Result<Vec<u8>> {
     unsupported()
+}
+
+#[cfg(all(windows, test))]
+mod windows_tests {
+    use super::*;
+    use iroha_fs::{PrivateDirectory, PublishMode, RetainedFile};
+    use std::{fs, io::Write as _, process::Command};
+
+    #[test]
+    fn private_reader_enforces_both_size_bounds() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open_or_create(temp.path().join("private")).unwrap();
+        let path = root.path().join("input");
+        let mut bytes = vec![0xa5; MAX_PRIVATE_FILE_BYTES as usize];
+        root.write_atomic("input", &bytes, PublishMode::CreateNew)
+            .unwrap();
+        assert_eq!(read_private_file(&path).unwrap(), bytes);
+        bytes.push(0);
+        root.write_atomic("input", &bytes, PublishMode::Replace)
+            .unwrap();
+        assert!(read_private_file(&path).is_err());
+        root.write_atomic("input", b"", PublishMode::Replace)
+            .unwrap();
+        assert!(read_private_file(&path).is_err());
+    }
+
+    #[test]
+    fn private_reader_refuses_live_writers_shared_files_and_indirect_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open_or_create(temp.path().join("private")).unwrap();
+        let path = root.path().join("input");
+        let mut writer = RetainedFile::create_new_private(&path).unwrap();
+        writer.file_mut().write_all(b"fixture\n").unwrap();
+        assert!(read_private_file(&path).is_err());
+        drop(writer);
+        assert_eq!(read_private_file(&path).unwrap(), b"fixture\n");
+        assert!(read_private_file(root.path()).is_err());
+        assert!(read_private_file(&root.path().join("../private/input")).is_err());
+        let alias = root.path().join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(read_private_file(&path).is_err());
+        assert!(read_private_file(&alias).is_err());
+        fs::remove_file(alias).unwrap();
+        assert_eq!(read_private_file(&path).unwrap(), b"fixture\n");
+    }
+
+    #[test]
+    fn private_reader_refuses_a_dacl_granting_everyone_read_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open_or_create(temp.path().join("private")).unwrap();
+        let path = root.path().join("input");
+        root.write_atomic("input", b"fixture", PublishMode::CreateNew)
+            .unwrap();
+        assert_eq!(read_private_file(&path).unwrap(), b"fixture");
+        let grant = Command::new("icacls.exe")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "fixture DACL mutation failed");
+        assert_eq!(
+            iroha_fs::read_regular(&path, 16).unwrap().as_slice(),
+            b"fixture"
+        );
+        assert!(read_private_file(&path).is_err());
+        assert!(
+            RetainedFile::open_private(&path).is_err(),
+            "must not repair the DACL"
+        );
+    }
 }
 
 /// Whether two metadata snapshots describe the same unchanged regular-file inode.

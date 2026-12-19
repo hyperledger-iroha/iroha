@@ -1912,8 +1912,8 @@ internal sealed class ToriiAccountControllerReadJsonConverter : JsonConverter<To
         return (status, record) switch
         {
             (ToriiAccountControllerRead.RecordedStatus, { } value) => ToriiAccountControllerRead.Recorded(value),
-            (ToriiAccountControllerRead.AbsentStatus, null) => ToriiAccountControllerRead.Absent,
-            (ToriiAccountControllerRead.TooLargeStatus, null) => ToriiAccountControllerRead.TooLarge,
+            (ToriiAccountControllerRead.AbsentStatus, null) when !seenRecord => ToriiAccountControllerRead.Absent,
+            (ToriiAccountControllerRead.TooLargeStatus, null) when !seenRecord => ToriiAccountControllerRead.TooLarge,
             _ => throw new JsonException(Shape),
         };
     }
@@ -2444,7 +2444,6 @@ public sealed record class ToriiContractStateQuery
 public sealed record class ToriiExplorerAccount
 {
     private string id = string.Empty;
-    private string i105Address = string.Empty;
     private JsonNode? metadata = new JsonObject();
 
     [JsonPropertyName("id")]
@@ -2452,13 +2451,6 @@ public sealed record class ToriiExplorerAccount
     {
         get => id;
         init => id = ToriiExplorerDirectMetadata.RequireCanonicalAccountId(value, nameof(Id));
-    }
-
-    [JsonPropertyName("i105_address")]
-    public string I105Address
-    {
-        get => i105Address;
-        init => i105Address = ToriiExplorerDirectMetadata.RequireCanonicalAccountId(value, nameof(I105Address));
     }
 
     [JsonPropertyName("network_prefix")]
@@ -2479,6 +2471,10 @@ public sealed record class ToriiExplorerAccount
 
     [JsonPropertyName("owned_nfts")]
     public uint OwnedNfts { get; init; }
+
+    /// <summary>The controller record or the reason this response omits it.</summary>
+    [JsonRequired, JsonPropertyName("controller")]
+    public ToriiAccountControllerRead Controller { get; init; } = ToriiAccountControllerRead.Absent;
 }
 
 [JsonConverter(typeof(ToriiExplorerDomainJsonConverter))]
@@ -2555,6 +2551,10 @@ public sealed record class ToriiExplorerAssetDefinition
             value,
             nameof(OwningDomain));
     }
+
+    /// <summary>The definition's direct data space ID, absent for a domain or global definition.</summary>
+    [JsonPropertyName("owning_dataspace")]
+    public ulong? OwningDataspace { get; init; }
 
     [JsonPropertyName("mintable")]
     public string Mintable

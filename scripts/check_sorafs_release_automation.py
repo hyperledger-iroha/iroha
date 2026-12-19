@@ -17,6 +17,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from check_sorafs_release_version_map import (  # noqa: E402
+    _is_link,
     _read_bytes_no_follow,
     _require_regular_repo_file,
 )
@@ -1409,7 +1410,7 @@ def _release_auth_document_paths(root: Path) -> tuple[str, ...]:
         docs_metadata = docs_root.lstat()
     except OSError as error:
         raise ValueError("docs: release-auth documentation tree is missing") from error
-    if stat.S_ISLNK(docs_metadata.st_mode) or not stat.S_ISDIR(docs_metadata.st_mode):
+    if _is_link(docs_metadata) or not stat.S_ISDIR(docs_metadata.st_mode):
         raise ValueError("docs: release-auth documentation tree is missing")
 
     pending: list[tuple[Path, tuple[str, ...], os.stat_result]] = [
@@ -1428,7 +1429,7 @@ def _release_auth_document_paths(root: Path) -> tuple[str, ...]:
                 "changed during enumeration"
             ) from error
         if (
-            stat.S_ISLNK(observed_metadata.st_mode)
+            _is_link(observed_metadata)
             or not stat.S_ISDIR(observed_metadata.st_mode)
             or (observed_metadata.st_dev, observed_metadata.st_ino)
             != (expected_metadata.st_dev, expected_metadata.st_ino)
@@ -1457,13 +1458,15 @@ def _release_auth_document_paths(root: Path) -> tuple[str, ...]:
             entry_prefix = (*prefix, entry.name)
             relative = "/".join(("docs", *entry_prefix))
             try:
-                metadata = entry.stat(follow_symlinks=False)
+                # Windows DirEntry.stat() omits the file ID and link count.
+                # Require a full no-follow lookup for both files and directories.
+                metadata = (directory / entry.name).lstat()
             except OSError as error:
                 raise ValueError(
                     f"{relative}: release-auth documentation entry changed "
                     "during enumeration"
                 ) from error
-            if stat.S_ISLNK(metadata.st_mode):
+            if _is_link(metadata):
                 raise ValueError(
                     f"{relative}: release-auth documentation paths must not "
                     "contain symlinks"

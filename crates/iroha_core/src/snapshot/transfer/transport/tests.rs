@@ -345,7 +345,37 @@ struct ChangedDestination<'a> {
     destination: PathBuf,
     first_length: u64,
     append: bool,
+    #[cfg(windows)]
+    writer_excluded: bool,
     mutated: bool,
+}
+
+impl ChangedDestination<'_> {
+    fn open_writer(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.destination)
+    }
+
+    // Only alter the destination. The transport's original digest must still match.
+    fn mutate(&mut self) -> Attempt<()> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = self.open_writer().map_err(io)?;
+        if self.append {
+            file.seek(SeekFrom::Start(self.first_length)).map_err(io)?;
+            file.write_all(b"unexpected appended bytes").map_err(io)?;
+        } else {
+            let mut byte = [0];
+            file.read_exact(&mut byte).map_err(io)?;
+            byte[0] ^= 1;
+            file.seek(SeekFrom::Start(0)).map_err(io)?;
+            file.write_all(&byte).map_err(io)?;
+        }
+        file.sync_all().map_err(io)?;
+        self.mutated = true;
+        Ok(())
+    }
 }
 
 impl CheckpointTransport for ChangedDestination<'_> {
@@ -356,31 +386,30 @@ impl CheckpointTransport for ChangedDestination<'_> {
         self.source.descriptor()
     }
     fn artifact(&mut self, index: u64) -> Attempt<ArtifactV1> {
+        #[cfg(windows)]
+        if index == 1 {
+            // The first file is now sealed and closed. Exercise real modification
+            // at the first possible point, before verification of the package.
+            assert!(self.writer_excluded);
+            self.mutate()?;
+        }
         self.source.artifact(index)
     }
     fn read_range(&mut self, index: u64, offset: u64, output: &mut [u8]) -> Attempt<()> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
         self.source.read_range(index, offset, output)?;
         if index == 0 && offset > 0 && offset + output.len() as u64 == self.first_length {
             // The receiver has written earlier chunks but has not sealed this file yet.
-            // Do not alter transport bytes: their hash must still match the original artifact.
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.destination)
-                .map_err(io)?;
-            if self.append {
-                file.seek(SeekFrom::Start(self.first_length)).map_err(io)?;
-                file.write_all(b"unexpected appended bytes").map_err(io)?;
-            } else {
-                let mut byte = [0];
-                file.read_exact(&mut byte).map_err(io)?;
-                byte[0] ^= 1;
-                file.seek(SeekFrom::Start(0)).map_err(io)?;
-                file.write_all(&byte).map_err(io)?;
+            #[cfg(windows)]
+            {
+                let error = self
+                    .open_writer()
+                    .expect_err("partial artifact excludes writers");
+                assert_eq!(error.raw_os_error(), Some(32), "expected sharing violation");
+                assert_eq!(std::fs::metadata(&self.destination).unwrap().len(), offset);
+                self.writer_excluded = true;
             }
-            file.sync_all().map_err(io)?;
-            self.mutated = true;
+            #[cfg(not(windows))]
+            self.mutate()?;
         }
         Ok(())
     }
@@ -410,6 +439,8 @@ fn portable_transfer_transport_rejects_destination_changes_before_first_sealed_s
                 destination: output.join(relative(&descriptor, 0).unwrap()),
                 first_length,
                 append,
+                #[cfg(windows)]
+                writer_excluded: false,
                 mutated: false,
             };
             let result = receive_checkpoint(
@@ -423,7 +454,7 @@ fn portable_transfer_transport_rejects_destination_changes_before_first_sealed_s
             );
             assert!(
                 changed.mutated,
-                "fixture must alter a partially received file"
+                "fixture must alter the destination before package verification"
             );
             assert!(matches!(
                 result,

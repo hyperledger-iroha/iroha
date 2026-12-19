@@ -9,7 +9,7 @@ use iroha_core::sumeragi::{
     node::replay_check::{ComponentDifference, ReplayDivergence, ResultComponent},
     test_chain::{CertifiedTestChain, TestChainConfig},
 };
-use std::{collections::BTreeMap, time::SystemTime};
+use std::{collections::BTreeMap, io::Read, time::SystemTime};
 
 /// A minimal configuration whose Kura and snapshot roots live under `root`.
 pub(super) fn store_config(root: &Path) -> Config {
@@ -60,17 +60,34 @@ pub(super) fn tree(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
             if metadata.is_dir() {
                 pending.push(path);
             } else if metadata.is_file() {
+                // A read past EOF on the empty Kura lock conflicts with the live
+                // byte-range lock on Windows. Check every byte in the observed extent.
+                let mut file = std::fs::File::open(&path).expect("open store file");
+                let mut bytes = vec![0; usize::try_from(metadata.len()).expect("store file size")];
+                file.read_exact(&mut bytes).expect("read store file");
+                assert_eq!(file.metadata().unwrap().len(), metadata.len());
                 files.insert(
-                    path.clone(),
-                    (
-                        std::fs::read(&path).expect("read store file"),
-                        metadata.modified().expect("modification time"),
-                    ),
+                    path,
+                    (bytes, metadata.modified().expect("modification time")),
                 );
             }
         }
     }
     files
+}
+
+#[test]
+fn inventory_keeps_empty_locked_files_and_complete_nonempty_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let lock_path = root.path().join("locked");
+    let lock = std::fs::File::create_new(&lock_path).unwrap();
+    lock.lock().unwrap();
+    let data = root.path().join("block");
+    std::fs::write(&data, b"\0block\xff").unwrap();
+    let files = tree(root.path());
+    assert_eq!(files.len(), 2);
+    assert!(files[&lock_path].0.is_empty());
+    assert_eq!(files[&data].0, b"\0block\xff");
 }
 
 #[test]

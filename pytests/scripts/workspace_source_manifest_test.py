@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -256,6 +257,34 @@ def test_manifest_tracks_file_permissions(tmp_path: Path) -> None:
         executable = module._manifest_for_paths(tmp_path, ["gate.sh"])
         assert regular != executable
         assert os.access(script, os.X_OK)
+
+
+def test_windows_directory_size_is_not_a_source_identity_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module()
+    parent = tmp_path / "formal"
+    parent.mkdir()
+    observed = parent.lstat()
+    fields = {name: getattr(observed, name) for name in module._STABLE_FILE_FIELDS}
+    # A populated NTFS directory reported both 0 and 49152 during one
+    # clean-index scan, with the same original identity and timestamps.
+    first = SimpleNamespace(**(fields | {"st_size": 0}))
+    second = SimpleNamespace(**(fields | {"st_size": 49152}))
+    monkeypatch.setattr(module, "_windows_host_semantics", lambda: True)
+    assert not module._stable_metadata_changed(first, second)
+    assert not module._stable_metadata_changed(second, first)
+    module._require_same_portable_source_parents([(parent, second)])
+    for field in fields.keys() - {"st_size"}:
+        changed = SimpleNamespace(**(vars(second) | {field: fields[field] + 1}))
+        with pytest.raises(module.SourceSealError, match="parent changed"):
+            module._require_same_portable_source_parents([(parent, changed)])
+    for kind in (stat.S_IFREG, stat.S_IFLNK):
+        before = SimpleNamespace(**(vars(first) | {"st_mode": kind}))
+        after = SimpleNamespace(**(vars(second) | {"st_mode": kind}))
+        assert module._stable_metadata_changed(before, after)
+    monkeypatch.setattr(module, "_windows_host_semantics", lambda: False)
+    assert module._stable_metadata_changed(first, second)
 
 
 def test_windows_reader_normalizes_only_cross_api_ctime_and_execute_bits(
@@ -1692,9 +1721,12 @@ def test_release_identity_binds_clean_head_tree_manifest_and_lock(
     git_state = _git_mutable_state(index, objects)
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "hostile-git-dir"))
     monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "hostile-index"))
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.fsmonitor")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    # Append the hostile override. On Windows restoring an inherited empty
+    # value via os.putenv removes it from subsequent Git child environments.
+    slot = int(os.environ.get("GIT_CONFIG_COUNT") or "0")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(slot + 1))
+    monkeypatch.setenv(f"GIT_CONFIG_KEY_{slot}", "core.fsmonitor")
+    monkeypatch.setenv(f"GIT_CONFIG_VALUE_{slot}", "true")
     monkeypatch.setenv("GIT_EXTERNAL_DIFF", str(tmp_path / "hostile-diff"))
     trace_paths = [
         tmp_path / "hostile-trace",

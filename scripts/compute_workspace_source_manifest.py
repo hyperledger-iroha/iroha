@@ -564,6 +564,16 @@ def _stable_metadata_changed(
                 return True
             continue
         if getattr(before, field) != getattr(after, field):
+            # NTFS may report either zero or the directory index allocation
+            # for an unchanged directory. Keep all file and link extents and
+            # every other directory identity and timestamp check.
+            if (
+                field == "st_size"
+                and _windows_host_semantics()
+                and stat.S_ISDIR(before.st_mode)
+                and stat.S_ISDIR(after.st_mode)
+            ):
+                continue
             return True
     return False
 

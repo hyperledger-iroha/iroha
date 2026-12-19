@@ -71,6 +71,13 @@ public sealed class UnsignedTransactionPayload
     /// <summary>Exact transaction metadata.</summary>
     [JsonPropertyName("metadata")]
     public IReadOnlyDictionary<string, JsonNode?> Metadata => metadata;
+
+    // Torii requires the field even when absent. Match the managed wire codec's
+    // signed payload, which always encodes the attachments option as None.
+    [JsonInclude]
+    [JsonPropertyName("attachments")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    internal JsonNode? Attachments => null;
 }
 
 /// <summary>Canonical JSON representation of <c>TransactionDomain::Network</c>.</summary>

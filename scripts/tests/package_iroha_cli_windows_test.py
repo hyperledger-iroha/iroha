@@ -92,6 +92,7 @@ fn main() {
         assert_eq!(args[3], "validate");
         assert_eq!(args[7..], ["--now", "120", "--generated-at", "123", "--format", "json"]);
         let path = PathBuf::from(&args[6]);
+        assert!(path.is_relative(), "smoke output must not embed the checkout path");
         let (file, bytes): (_, &[u8]) = match (args[4].as_str(), args[5].as_str()) {
             ("advert", "--input") => (path, include_bytes!("advert.json")),
             ("bundle", "--bundle") => (
@@ -100,6 +101,7 @@ fn main() {
             ),
             _ => panic!("unexpected command"),
         };
+        assert_eq!(file, PathBuf::from("fixtures/sorafs_manifest/provider_admission/advert_v1.to"));
         assert_eq!(std::fs::read(file).unwrap(), [0, 26, 255]);
         bytes
     };
@@ -129,11 +131,15 @@ def test_windows_cli_package_replays_native_smoke_and_exact_binary_bytes(
     # Exercise Git Bash with the actual Windows installation and no python3 wrapper.
     env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
     for output in ("first", "replay"):
+        # Repeat from outside the checkout to exercise fixture path resolution.
+        cwd = root if output == "first" else root.parent
+        workspace = root.relative_to(cwd).as_posix()
         result = subprocess.run(
-            [bash_executable(), "scripts/package_iroha_cli_release.sh",
+            [bash_executable(), f"{workspace}/scripts/package_iroha_cli_release.sh",
              "--target", TARGET, "--version", "fixture", "--source-commit", commit,
-             "--source-date-epoch", str(EPOCH), "--binary", "validator.exe", "--out-dir", output],
-            cwd=root, env=env, capture_output=True, text=True,
+             "--source-date-epoch", str(EPOCH), "--binary", f"{workspace}/validator.exe",
+             "--out-dir", f"{workspace}/{output}"],
+            cwd=cwd, env=env, capture_output=True, text=True,
         )
         assert result.returncode == 0, result.stderr
 
