@@ -332,7 +332,7 @@ RULES = {
                     height, reason: format!($missing_message:literal), },);
             }
             let block = wtx.parameters.get().block();
-            super::lifecycle_support::selected_output_support(wtx.runtime_selection.get(),
+            super::lifecycle_support::selected_output_support(&*wtx,
                 block.execution_output(), block.fastpq_source(),)
                 .map_err(|reason| crate::state::StateStorageAdmissionError::UnsupportedRuntime {
                     height, reason },)?;

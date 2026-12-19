@@ -97,11 +97,14 @@ use soranet_record_io::{RecordReader, RecordWriter};
 use thiserror::Error;
 #[cfg(target_os = "linux")]
 use tokio::{io::AsyncRead, net::lookup_host};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 use tokio::{
     io::unix::AsyncFd,
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     signal::unix::{Signal, SignalKind, signal},
+};
+#[cfg(any(target_os = "linux", test))]
+use tokio::{
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::Notify,
     time::timeout,
 };
@@ -1579,13 +1582,15 @@ struct TunnelShutdown {
 // Off-Linux unit tests construct these values; only the Linux runtime reads their fields.
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-struct PreparedTunnel<D = Arc<LinuxTunDevice>> {
+struct PreparedTunnel<D> {
     device: D,
     interface_name: String,
     network_service: Option<String>,
     applied_network: AppliedNetworkState,
     packet_read_mtu: usize,
 }
+#[cfg(target_os = "linux")]
+type PreparedLinuxTunnel = PreparedTunnel<Arc<LinuxTunDevice>>;
 #[cfg(target_os = "linux")]
 struct CleanupGuard<T> {
     value: Option<T>,
@@ -1724,7 +1729,7 @@ struct TunnelTrafficConfig {
     packet_read_mtu: usize,
     expiry_deadline: tokio::time::Instant,
 }
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct LinuxTunDevice {
     file: AsyncFd<fs::File>,
@@ -1815,7 +1820,7 @@ struct PacketStreamDecoder {
     max_packet_len: usize,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct TunnelShutdownSignals {
     sigterm: Signal,
@@ -5483,7 +5488,7 @@ fn prepare_tunnel(
     payload: &AuthenticatedPrivilegedNetworkPlan,
     state: &mut State,
     network_worker: &NetworkWorkerProcess,
-) -> Result<PreparedTunnel, ControllerError> {
+) -> Result<PreparedLinuxTunnel, ControllerError> {
     // Pin the remaining signed lifetime to the monotonic clock once. A later wall-clock rollback
     // must not extend root mutation authority, and no system command may finish after this bound.
     let started = Instant::now();
@@ -5622,13 +5627,13 @@ fn prepare_tunnel_with<O: NetworkPrepareOps>(
     })
 }
 #[cfg(target_os = "linux")]
-fn cleanup_tunnel(prepared: PreparedTunnel) -> Result<(), ControllerError> {
+fn cleanup_tunnel(prepared: PreparedLinuxTunnel) -> Result<(), ControllerError> {
     drop(prepared);
     Ok(())
 }
 #[cfg(target_os = "linux")]
 fn cleanup_prepared_tunnel(
-    prepared: CleanupGuard<PreparedTunnel>,
+    prepared: CleanupGuard<PreparedLinuxTunnel>,
     state: &mut State,
     network_worker: &NetworkWorkerProcess,
 ) -> Result<(), ControllerError> {
@@ -5650,7 +5655,7 @@ fn cleanup_prepared_tunnel(
 }
 #[cfg(target_os = "linux")]
 fn finish_prepared_tunnel(
-    prepared: CleanupGuard<PreparedTunnel>,
+    prepared: CleanupGuard<PreparedLinuxTunnel>,
     state: &mut State,
     network_worker: &NetworkWorkerProcess,
     message: String,
@@ -5679,7 +5684,7 @@ fn finish_prepared_tunnel(
         }
     }
 }
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 impl TunnelShutdownSignals {
     fn install() -> Result<Self, ControllerError> {
         Ok(Self {
@@ -5704,8 +5709,9 @@ where
     C: Future<Output = Result<TunnelShutdown, ControllerError>>,
 {
     let expiry = tokio::time::sleep_until(traffic.expiry_deadline);
+    let ingress = Arc::clone(&device);
     let upstream = tun_to_vpn_loop(
-        Arc::clone(&device),
+        async move |buf: &mut [u8]| ingress.recv(buf).await,
         send,
         traffic,
         voucher_signer,
@@ -5740,7 +5746,7 @@ where
 }
 #[cfg(any(target_os = "linux", test))]
 async fn tun_to_vpn_loop<W>(
-    device: Arc<LinuxTunDevice>,
+    mut read_packet: impl AsyncFnMut(&mut [u8]) -> io::Result<usize>,
     send: &mut W,
     traffic: TunnelTrafficConfig,
     mut voucher_signer: UsageVoucherSigner,
@@ -5776,7 +5782,7 @@ where
     voucher_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            packet = device.recv(&mut frame_buf[PACKET_LEN_PREFIX_BYTES..]) => {
+            packet = read_packet(&mut frame_buf[PACKET_LEN_PREFIX_BYTES..]) => {
                 let packet_len = packet?;
                 if packet_len == 0 {
                     continue;
@@ -6125,7 +6131,7 @@ impl PacketStreamDecoder {
         Ok(packets)
     }
 }
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 impl LinuxTunDevice {
     #[cfg(target_os = "linux")]
     fn create(requested_name: &str) -> Result<Self, ControllerError> {
@@ -11243,6 +11249,7 @@ mod tests {
         assert!(string.is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn tun_file_registration_retains_io_and_closes_on_drop() {
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
@@ -11284,6 +11291,7 @@ mod tests {
         drop(device);
         assert_eq!(peer.read(&mut received).expect("peer observes close"), 0);
     }
+    #[cfg(unix)]
     #[test]
     fn tun_file_registration_preserves_failure_and_closes_original_owner() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -13216,6 +13224,32 @@ mod tests {
         .expect_err("non-Linux system command execution must be unreachable");
         assert!(error.to_string().contains("supported only on Linux"));
     }
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn privileged_controller_commands_refuse_before_state_or_stdin_outside_linux() {
+        for command in [
+            Command::Status,
+            Command::Connect,
+            Command::Disconnect {
+                session_id: TEST_SESSION_ID.to_owned(),
+            },
+            Command::Repair {
+                session_id: TEST_SESSION_ID.to_owned(),
+            },
+        ] {
+            let error = run(Cli { command }).expect_err("Linux caller authentication is required");
+            assert!(matches!(error, ControllerError::State(message)
+                if message.contains("caller authentication is only available on Linux")));
+        }
+        assert!(
+            matches!(run_tunnel_entry(), Err(ControllerError::State(message))
+            if message.contains("caller authentication is only available on Linux"))
+        );
+        assert!(
+            matches!(run_network_worker_entry(), Err(ControllerError::State(message))
+            if message.contains("network worker is only supported on Linux"))
+        );
+    }
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires root and a writable cgroup-v2 mount"]
@@ -13263,6 +13297,7 @@ mod tests {
             "setsid moved the descendant out of its PGID, but it must remain in recursive cgroup custody"
         );
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn tunnel_shutdown_handlers_install_before_network_setup() {
         let signals = TunnelShutdownSignals::install().expect("install Unix signal handlers");
@@ -13915,15 +13950,35 @@ mod tests {
     }
     #[tokio::test]
     async fn tun_to_vpn_frames_consecutive_packets_and_counts_only_completed_payloads() {
-        let (socket, peer) = std::os::unix::net::UnixDatagram::pair().expect("datagram pair");
-        socket.set_nonblocking(true).expect("nonblocking device");
-        let device = Arc::new(
-            LinuxTunDevice::from_owned_file(
+        #[cfg(unix)]
+        let (read_packet, queue_packet) = {
+            let (socket, peer) = std::os::unix::net::UnixDatagram::pair().expect("datagram pair");
+            socket.set_nonblocking(true).expect("nonblocking device");
+            let device = LinuxTunDevice::from_owned_file(
                 fs::File::from(std::os::fd::OwnedFd::from(socket)),
                 "fixture".to_owned(),
             )
-            .expect("register device"),
-        );
+            .expect("register device");
+            (
+                async move |buf: &mut [u8]| device.recv(buf).await,
+                move |packet: &[u8]| {
+                    assert_eq!(peer.send(packet).expect("queue packet"), packet.len())
+                },
+            )
+        };
+        #[cfg(not(unix))]
+        let (read_packet, queue_packet) = {
+            // Keep one packet per read without a Unix descriptor or network access.
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
+            (
+                async move |buf: &mut [u8]| {
+                    let packet = rx.recv().await.expect("queued packet");
+                    buf[..packet.len()].copy_from_slice(&packet);
+                    Ok(packet.len())
+                },
+                move |packet: &[u8]| tx.try_send(packet.to_vec()).expect("queue packet"),
+            )
+        };
         let ticket = test_helper_ticket(TEST_SESSION_ID);
         let raw_payload = test_connect_payload_json(TEST_SESSION_ID, &ticket, None);
         let payload = parse_connect_payload(Some(&raw_payload)).expect("payload");
@@ -13941,11 +13996,11 @@ mod tests {
         signer.interval = test_timeout;
         let counters = UsageVoucherCounters::default();
         let (mut writer, mut reader) = tokio::io::duplex(31);
-        let send = tun_to_vpn_loop(device, &mut writer, traffic, signer, counters.clone());
+        let send = tun_to_vpn_loop(read_packet, &mut writer, traffic, signer, counters.clone());
         let receive = async move {
             let large = vec![0xAB; size];
-            peer.send(&large).expect("queue full packet");
-            peer.send(&[1, 2, 3]).expect("queue short packet");
+            queue_packet(&large);
+            queue_packet(&[1, 2, 3]);
             let framed = [&(size as u16).to_be_bytes()[..], &large].concat();
             let mut padded = VpnPaddedCellV1::zeroed();
             for (sequence, expected) in [
@@ -13970,7 +14025,7 @@ mod tests {
                 }
             }
             drop(reader);
-            peer.send(&[4]).expect("queue packet for closed stream");
+            queue_packet(&[4]);
         };
         let (result, ()) = tokio::time::timeout_at(traffic.expiry_deadline, async {
             tokio::join!(send, receive)

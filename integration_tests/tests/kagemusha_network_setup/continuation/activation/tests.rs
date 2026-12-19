@@ -6,7 +6,7 @@ fn command(phase: &str, selected: &str) -> norito::json::Value {
         "phase":phase, "setup_sha256":(hash(b"setup")), "previous_sha256":(hash(b"previous"))});
     value.as_object_mut().unwrap().insert(
         selected.into(),
-        norito::json!({"path":"/private/original", "sha256":(hash(b"original"))}),
+        norito::json!({"path":(absolute_fixture_path("/private/original")), "sha256":(hash(b"original"))}),
     );
     value
 }
@@ -33,8 +33,8 @@ fn activation_commands_require_closed_phase_and_exact_selected_original() {
         assert!(require_command(&foreign, phase).is_err());
         for reference in [
             norito::json!({"path":"relative", "sha256":(hash(b"original"))}),
-            norito::json!({"path":"/private/original", "sha256":("00".repeat(32))}),
-            norito::json!({"path":"/private/original", "sha256":(hash(b"original")), "confirmed":true}),
+            norito::json!({"path":(absolute_fixture_path("/private/original")), "sha256":("00".repeat(32))}),
+            norito::json!({"path":(absolute_fixture_path("/private/original")), "sha256":(hash(b"original")), "confirmed":true}),
         ] {
             let mut changed = original.clone();
             changed

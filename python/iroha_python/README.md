@@ -1553,6 +1553,14 @@ If the response is lost or invalid, check global status by the local hash before
 submitting again. After a signed dispatch starts, `ToriiClient` attaches
 `signed_transaction_hash_hex` to errors from the dispatch, acknowledgment or
 subsequent wait. This also applies to interrupted submissions.
+
+`register_sorafs_pin_manifest(envelope)` checks the signed bytes against the
+envelope hash before dispatch. It sends the
+registration POST once, even with POST retries enabled. The bounded JSON
+admission must name that same transaction. If the reply is lost or inconsistent,
+use `signed_transaction_hash_hex` on the exception to check global status.
+Admission alone does not establish finality or storage custody.
+
 `NexusAppClient` retains the local transaction identifier on
 `NexusAppError.signed_transaction_hash_hex` when submission or receipt validation
 fails. This identifies the transaction to reconcile without proving dispatch or
@@ -1600,7 +1608,8 @@ header fails before the SDK reads the body or calls the status observer.
 Status reads return `None` only for an HTTP `404`
 `application/json` error of at most 4096 bytes with code
 `pipeline_transaction_status_not_found` and the same hash and
-scope in `details.pipeline_transaction_status_not_found`. Other responses, including
+scope in `details.pipeline_transaction_status_not_found`. If supplied, the
+`x-iroha-reject-code` header must match that code. Other responses, including
 unrelated `404` errors, `202`, and `204`, raise an error.
 An uncompressed status or absence response must match any declared
 `Content-Length`. The SDK checks the wait deadline between streamed chunks.
@@ -3081,9 +3090,9 @@ no environment variables need to be exported.
 - Expose typed wrappers for `DomainId`, `AccountId`, `AssetDefinitionId`, and
   `AssetId` so Python code can compose Norito payloads with on-chain
   identifiers while preserving Rust validation semantics.
-- Extend the Torii client with configurable retries/auth headers, JSON helper
-  methods for `/status`, `/v1/health`, `/v1/configuration`, `/v1/metrics`,
-  and block queries, laying the groundwork for optional gRPC parity.
+- The Torii client reads plain-text liveness from `/health` and the signed block
+  wire version from `/v1/api/version`. Its JSON helpers cover `/status`,
+  `/v1/configuration`, `/v1/metrics` and block queries.
 - Extend the Torii client with governance helpers (proposal deployment, ballot
   submission, referendum status) so clients can orchestrate governance flows
   without hand-crafted HTTP requests.
@@ -3169,7 +3178,8 @@ The `validator_staking` module exposes immutable `StakingMonetaryPlanV1`,
 compact layout uses the existing Norito codec and mandatory native identity
 validation. Monetary preconditions are typed; `fee_claim` binds one mandatory
 automatic entitlement, its custody, beneficiary revision, and replay sequence.
-Amounts use `KotodamaQuantity`. These
+Amounts use `KotodamaQuantity`. Monetary plans require a positive activation
+height and a slash amount no greater than the declared exposure. These
 codecs do not authenticate preparation observations, the network's pinned XOR,
 custody, signatures or finality; those remain execution/evidence checks.
 
@@ -3191,13 +3201,16 @@ with no retry or redirect. Execution must recompute all monetary effects and
 preconditions before any signed plan changes ledger balances.
 
 Python preparation uses one original absolute deadline, including request
-preparation, worker startup, headers, body and validation. On POSIX, its owned
-Requests worker prepares the request and resolves the original Session and
+preparation, worker startup, headers, body and validation. On POSIX and Windows,
+its owned Requests worker prepares the request and resolves the original Session and
 ambient authentication, proxy, TLS and certificate settings exactly once, so
 NETRC reads and system proxy discovery share the same deadline. A bounded Norito
 pipe returns the exact prepared request metadata and at most
-256 KiB. Deadline expiry terminates and reaps only that worker. Cleanup allows
-up to 1.2 seconds beyond the deadline. Before starting the worker, the parent
+256 KiB. Windows starts the worker suspended, assigns it to a private
+kill-on-close Job before resuming it and uses nonblocking anonymous pipes.
+The Job includes the Python virtual environment launcher and its interpreter.
+Deadline expiry terminates and reaps the owned worker. Cleanup allows up to
+1.2 seconds beyond the deadline. Before starting the worker, the parent
 requires the exact ToriiClient and rejects relevant instance method overrides,
 custom client/default-header storage and altered request graphs before parent
 header copying, formatting or virtual dispatch. The original request graph is
@@ -3208,9 +3221,12 @@ mappings and modified pool settings without invoking their methods. Scalar and
 collection bounds, including the 512 KiB IPC envelope, are checked before the
 full encoder runs. The worker bounds the prepared URL before dispatch and rejects
 compressed responses and response cookie mutation before reading their bodies.
-The same worker runs the canonical native SoraFS alias-proof policy. Successful
-outcomes retain the exact alias evaluation and increment the current client
-counters once. Standard warning logging runs only in that worker, through owned
+It also rejects HTTP 200 responses carrying `x-iroha-reject-code`, even when
+the header is empty, before reading the plan or evaluating alias proofs.
+The same worker runs the canonical native SoraFS alias-proof policy. Only after
+the complete response passes validation within the deadline does the client
+store the alias evaluation and increment its counters once. Standard warning
+logging runs only in that worker, through owned
 duplicates of the admitted stream descriptors; the parent never writes, flushes
 or closes the original log stream. A blocked log sink shares the original
 deadline. Timed-out operations do not publish a completed alias evaluation.
@@ -3218,7 +3234,10 @@ Custom warning callbacks, logger/handler/filter subclasses, nonstandard streams,
 custom formatters and custom counter storage are rejected before dispatch. The
 bounded route supports standard Logger/RootLogger chains, NullHandler and
 StreamHandler with the default message formatter, including the standard
-last-resort stderr handler. Other client routes retain their configured hooks.
+last-resort stderr handler. Windows accepts redirected standard streams with
+the system ANSI code page. Interactive Windows console streams lack transferable
+file descriptors for the worker. Use a standard file or pipe handler, or a
+NullHandler, for that route. Other client routes retain their configured hooks.
 Configured ordinary request headers (including API authorization) are preserved.
 Other platforms are explicitly unsupported by this bounded owner. There are no
 redirects, retries, transport fallback or credentials in IPC files/arguments.

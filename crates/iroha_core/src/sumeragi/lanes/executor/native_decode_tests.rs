@@ -300,6 +300,134 @@ impl Fixture {
         )
     }
 }
+#[test]
+fn live_and_recovered_lane_admission_agree_at_committed_closing_anchor() {
+    use crate::{
+        state::WorldReadOnly as _,
+        sumeragi::{
+            lanes::{
+                global::{AppliedWatch, GlobalAnchors, StatelessChecks},
+                lane_policy,
+                merge::{advance_retirement, paid_instruction, retirement_fixture},
+            },
+            test_chain::fixture_keys,
+        },
+    };
+    use iroha_data_model::{isi::SetParameter, parameter::Parameter};
+
+    crate::sumeragi::threads::sumeragi_thread_builder("lane-closing-anchor")
+        .spawn(|| {
+            let (mut chain, mut follower, stores, governor, _) = retirement_fixture();
+            let state = Arc::clone(follower.state());
+            let record = || state.view().world().sumeragi_lanes().lanes[0].clone();
+            let original = record();
+            assert_eq!(original.closing, None);
+            let instance = stores.instance(original.lane, &original.incarnation);
+            let store = stores.store(original.lane, &original.incarnation).unwrap();
+            let config = lane_height_config(&original).unwrap();
+            let network = chain.network_id();
+            let genesis = lane_genesis_hash(&network, &original);
+            let budget = state.ivm_execution_budget();
+            let bls = BlsCrypto::new();
+            bls.admit_committee(
+                original.committee.iter().map(|member| (member.peer.public_key(), member.pop.as_slice())),
+            ).unwrap();
+            let crypto: SharedCrypto = Arc::new(bls);
+            let watch = Arc::new(AppliedWatch::new(follower.height(), None));
+            let recover = || {
+                LaneExecutor::<_, _, NoRows>::begin_recover(
+                    (record(), config.clone(), instance),
+                    (
+                        Arc::new(GlobalAnchors::new(state.clone(), watch.clone())),
+                        StatelessChecks::new(network),
+                        None,
+                    ),
+                    genesis,
+                    store.clone(),
+                    crypto.clone(),
+                    budget.clone(),
+                    iroha_primitives::time::TimeSource::new_system(),
+                )
+                .complete()
+                .unwrap_or_else(|(_, error)| panic!("original lane recovery: {error}"))
+            };
+            let mut live = recover();
+            live.anchor_wait = Duration::ZERO;
+            assert_eq!(live.applied.height, 1);
+            let mut policy = lane_policy(chain.state().view().world()).unwrap().unwrap();
+            policy.fixed.clear();
+            policy.routes.clear();
+            let close = paid_instruction(
+                &chain,
+                &governor,
+                SetParameter::new(Parameter::Custom(policy.into_custom_parameter())).into(),
+                19_999,
+            );
+            assert_eq!(chain.commit_at(20_000, vec![close]), [true]);
+            advance_retirement(&mut chain);
+            let closing = chain.height();
+            let signed = paid_instruction(
+                &chain,
+                &governor,
+                Log::new(Level::INFO, "incoming lane batch".into()).into(),
+                19_998,
+            );
+            let signer = KeyPairSigner::new(&fixture_keys()[0]).unwrap();
+            let incoming = |anchor_height, origin_view| {
+                let bytes = LaneBatch {
+                    anchor_height,
+                    anchor_hash: chain.committed(anchor_height).block_hash(),
+                    transactions: vec![TransactionEntrypoint::External(signed.clone())],
+                }.to_payload();
+                let mut payload = PayloadBytes::from_untrusted(bytes).unwrap();
+                payload.admit(&budget).unwrap();
+                let header = NativeHeader {
+                    instance,
+                    epoch: config.epoch.id,
+                    height: live.applied.height + 1,
+                    origin_view,
+                    parent_hash: live.applied.block_hash,
+                    parent_result: live.applied.result,
+                    payload_hash: iroha_sumeragi::preimage::payload_hash(&*crypto, payload.as_slice()),
+                    availability_digest: Hash32::ZERO,
+                    payload_len: u32::try_from(payload.as_slice().len()).unwrap(),
+                    proposer: 0,
+                    skipped_leaders: Vec::new(),
+                    control_witness: iroha_sumeragi::types::ControlWitness::empty(),
+                };
+                PayloadAuthoring::new(header, payload)
+                    .complete(instance, &config, &budget, &*crypto, &signer)
+                    .unwrap_or_else(|(_, error)| panic!("original signed lane body: {error:?}"))
+                    .body
+            };
+            let at_close = incoming(closing, 0);
+            let before_close = incoming(closing - 1, 1);
+            let hash = at_close.hash(&*crypto);
+            // The body precedes local application of the carrier setting the closing height.
+            assert!(matches!(
+                live.execute(&at_close, &hash, false),
+                Err(PublicationError::Retryable(_))
+            ));
+            follower.replay_from(&chain).unwrap();
+            watch.publish(closing, chain.committed(closing).block_hash());
+            assert_eq!(record().closing, Some(closing));
+            let mut restarted = recover();
+            for lane in [&mut restarted, &mut live] {
+                assert!(
+                    matches!(lane.execute(&at_close, &hash, false), Ok(Some(ExecOutcome::Invalid))),
+                    "a worker started before closure must reject the same closing anchor as a restarted worker"
+                );
+                assert!(matches!(
+                    lane.execute(&before_close, &before_close.hash(&*crypto), false),
+                    Ok(Some(ExecOutcome::Valid { .. }))
+                ));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 fn allocation_scope<T>(run: impl FnOnce() -> T) -> T {
     // Match the actual standard-library reservation made by Norito's vector decoder.
     let mut destination = Vec::<TransactionEntrypoint>::new();

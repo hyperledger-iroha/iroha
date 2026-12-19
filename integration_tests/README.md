@@ -318,7 +318,22 @@ with the offender's real consensus key. No daemon has a fault control.
   certified replacement and liability expiry, followed by all-seat restarts and
   consumed-plan rejection.
 
-Run one case with the daemon built first:
+Run all six staking scenarios on Unix from the workspace root with
+
+```bash
+python3 scripts/validator_staking_network.py
+```
+
+This builds the optimized daemon, ceremony executable and disposable broker
+separately from the debug test harness. It runs the two cases above, retention
+with five and eleven candidates, missing incumbent custody with eight candidates,
+and missing target custody after successful DKG. The runner requires each exact
+test to execute and pass, uses a private temporary directory under the user's
+home for broker sockets, and removes the disposable state on exit. Use
+`--target-dir` for a separate Cargo directory during concurrent builds.
+For candidate qualification run from a clean checkout at the chosen commit.
+
+To diagnose the slash case alone with the daemon built first, run
 
 ```bash
 IROHA_TEST_SKIP_BUILD=1 IROHA_TEST_REQUIRE_NETWORK=1 TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" scripts/cargo_fast.sh --stable-local-metadata --incremental -- test -p integration_tests --test sumeragi_npos_committee_transition double_signing_voter_is_slashed -- --test-threads=1 --nocapture
@@ -1138,15 +1153,22 @@ This fixture stops at Parliament approval (`ParliamentApprovalUnavailable`). The
 requires the Policy Jury's retired timed-OVN ballot and has no authority to bootstrap the
 anonymous family. Its draft includes the G3 result service and all five World tables.
 The four-validator control checks the draft and verifies that no node attests or changes
-selection without approval. The positive baseline activation test stays ignored. Run the
-control against a same-source `iroha3d` with
+selection without approval. Run the control against a same-source `iroha3d` with
 `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api governed_activation::governed_activation_reaches_parliament_and_schedules_nothing_without_it -- --exact`.
+
+The ignored `governed_activation::four_validators_activate_the_anonymous_ballot_candidate_and_replay`
+uses a separate disposable genesis grant, a four-signature candidate certificate, four
+node attestations, native DKG workers and the three ballot examples. That grant authorizes
+only the anonymous ballot candidate. Production ballot qualification and permission to
+enact other additions remain separate requirements.
 
 The [deployment-specific bootstrap](../specs/runtime/taira_parliament_bootstrap_v1.md)
 binds a proposer and enables runtime proposals only after activation. The Core
 `universal_g3_` tests use a local bootstrap certificate and compact ballot records for
 three separate additions (multisig registration, C10 and runtime lifecycle). Each test
 restores the same enacted G3 schedule twice to check lapse with three statements and
-activation with all four. Run `cargo test --locked -p iroha_core --lib universal_g3_`
+activation with all four. The delayed C10 case also restores three statements in a
+three-height window and checks last-height activation or lapse after a policy change.
+Run `cargo test --locked -p iroha_core --lib universal_g3_`
 for World snapshot and block-start coverage. Real-peer enactment and ballot qualification
 remain separate.

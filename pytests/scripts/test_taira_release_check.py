@@ -788,6 +788,7 @@ class BeaconGateTests(unittest.TestCase):
                 "validation_fee_rewards::tests::reward_restore_binds_journal_and_checkpoint_to_their_block",
                 "validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots",
+                "validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::staking_principal_and_distinct_retail_payment_enforce_signed_payer_bounds",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims",
                 "state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts",
                 "state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights",

@@ -8,6 +8,7 @@ use std::{
     io::Write as _,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use iroha_allocation::{AllocationBudget, AllocatorRefusal, ChargedBuffer, ChargedBufferError};
@@ -255,6 +256,8 @@ fn check_marker(value: &CheckpointTransferV1, descriptor: &PackageDescriptorV1) 
 
 /// Source-bound transport. Implementations never select root authority or expose arbitrary paths.
 pub trait CheckpointTransport {
+    /// The receiver's original local deadline, if any. It cannot be extended by a response.
+    fn deadline(&self) -> Option<Instant>;
     /// Return the source's original fixed inventory identity, preserving local refusals.
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1>;
     /// Return exactly one fixed inventory entry; caller checks its index and size independently.
@@ -412,6 +415,9 @@ impl ExportedCheckpoint {
     }
 }
 impl CheckpointTransport for ExportedCheckpoint {
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1> {
         self.root.revalidate().map_err(io)?;
         Ok(self.descriptor.clone())
@@ -484,6 +490,7 @@ pub fn receive_checkpoint(
     destination: &Path,
 ) -> Attempt<CheckpointTransferV1> {
     let count = check_descriptor(expected, chain, network, limits)?;
+    let deadline = transport.deadline();
     if &transport.descriptor()? != expected {
         return Err(invalid("transfer changed its pinned inventory"));
     }
@@ -606,11 +613,25 @@ pub fn receive_checkpoint(
             ));
         }
     }
-    // Recheck the remote originals (and the transport owner's absolute deadline) after the
-    // final local hashing work; a timed-out receive must never publish its completion marker.
+    // The final round trip can block after hashing. Recheck each original sealed file
+    // snapshot across that wait, using the charged inventory and one open file at a time.
     transport.finish(expected)?;
+    let check_deadline = || {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "original checkpoint transfer deadline elapsed before publication",
+            )));
+        }
+        Ok(())
+    };
+    for original in written.as_slice() {
+        check_deadline()?;
+        original.reopen(&root, expected)?;
+    }
     root.revalidate().map_err(io)?;
     lock.revalidate().map_err(io)?;
+    check_deadline()?;
     root.write_private_atomic(
         TRANSFER_MARKER,
         marker_bytes,

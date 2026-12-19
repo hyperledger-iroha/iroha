@@ -300,7 +300,9 @@ public sealed class FeeQuoteResponseValidationTests
             using var document = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(cancellationToken));
             var root = document.RootElement;
             Assert.Equal(2, root.EnumerateObject().Count());
-            Assert.Equal(AuthorityAccountId, root.GetProperty("payload").GetProperty("authority").GetString());
+            var payload = root.GetProperty("payload");
+            Assert.Equal(AuthorityAccountId, payload.GetProperty("authority").GetString());
+            Assert.Equal(JsonValueKind.Null, payload.GetProperty("attachments").ValueKind);
             var witness = root.GetProperty("authority_witness");
             Assert.Equal(2, witness.EnumerateObject().Count());
             Assert.Equal("Single", witness.GetProperty("kind").GetString());

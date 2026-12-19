@@ -1165,6 +1165,17 @@ mod artifact_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+impl HistoryScan {
+    pub(super) fn expect_substituted_namespace_for_test(&mut self, namespace: &'static str) {
+        assert!(self.completed);
+        self.archive
+            .as_mut()
+            .expect("completed original archive")
+            .expect_substituted_namespace_for_test(namespace);
+    }
+}
+
 #[cfg(test)]
 mod capture_tests {
     use super::*;
@@ -1214,12 +1225,35 @@ mod capture_tests {
     fn original_cut_capture_does_not_open_the_archive_and_never_upgrades_to_a_successor() {
         let (mut chain, record, _epoch) = super::super::tests::fixed_lane_chain();
         let state = Clone::clone(chain.state());
+        let path = chain.kura().store_root().join("native-contexts");
+        #[cfg(windows)]
+        let path = {
+            // Kura pins the archive directory on NTFS. Prove it cannot move, then
+            // make the first actual record unavailable throughout the capture.
+            let error = std::fs::rename(&path, path.with_extension("capture-held")).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(32));
+            path.join(format!(
+                "{:020}-{}.nrt",
+                1,
+                hex::encode(chain.genesis().hash().as_ref())
+            ))
+        };
+        let held = path.with_extension("capture-held");
+        std::fs::rename(&path, &held).unwrap();
+        #[cfg(windows)]
+        assert!(matches!(
+            NativeContextArchive::open_existing(
+                chain.kura(),
+                state.ivm_execution_budget(),
+                chain.kura().native_context_archive_max_bytes(),
+            )
+            .unwrap()
+            .read_exact(1, chain.genesis().hash()),
+            Err(NativeContextArchiveError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
         let generation = state.state_view_generation();
         let view = state.view();
         let original = view.native_execution_tip().unwrap();
-        let path = chain.kura().store_root().join("native-contexts");
-        let held = path.with_extension("capture-held");
-        std::fs::rename(&path, &held).unwrap();
         let captured = HistoryCapture::from_view(&state, &view, generation)
             .unwrap()
             .unwrap();

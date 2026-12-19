@@ -27,6 +27,11 @@ class _Attributes(c.Structure):
     _fields_ = [("length", w.DWORD), ("descriptor", c.c_void_p), ("inherit", w.BOOL)]
 
 
+class _RenameInfo(c.Structure):
+    _fields_ = [("replace", w.BOOL), ("root", w.HANDLE), ("length", w.DWORD),
+                ("name", w.WCHAR * 1)]
+
+
 _open_token = native._function(native.security, "OpenProcessToken",
                                [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)], w.BOOL)
 _token_info = native._function(native.security, "GetTokenInformation",
@@ -45,6 +50,7 @@ _FILE_EXECUTE = 0x20
 _DELETE = 0x10000
 _WRITE_THROUGH = 0x80000000
 _GENERIC_WRITE = 0x40000000
+_FILE_SHARE_WRITE = 2
 # Generic all/write, write owner/DACL, delete, write attributes/EA, delete
 # child, append/create subdirectory and write data/create file.
 _MUTATION_RIGHTS = 0x500D0156
@@ -121,13 +127,45 @@ def _local(path: Path) -> Path:
 
 
 @contextmanager
-def _parents(directory: Path, *, root: Path):
+def publication_directory(directory: Path):
+    """Keep the original directory pinned while allowing NTFS rename operations."""
+    original = native.WindowsOriginal(directory, ancestor=True)
+    try:
+        native.require_local_ntfs(directory, original)
+        # A rename needs write sharing on the immediate parent. Open and
+        # compare the replacement handle before releasing the stricter handle.
+        handle = native._create(
+            str(directory), native.GENERIC_READ | native.READ_CONTROL,
+            native.SHARE_READ | _FILE_SHARE_WRITE, None, native.OPEN_EXISTING,
+            native.OPEN_REPARSE_POINT | native.BACKUP_SEMANTICS, None,
+        )
+        if handle == native.INVALID_HANDLE:
+            raise native._error()
+        try:
+            if native._snapshot(handle) != original.before:
+                raise OSError("release publication directory changed while opening")
+        except BaseException:
+            native._close(handle)
+            raise
+        native._close(original.handle)
+        original.handle = handle
+        yield original
+        original.revalidate()
+    finally:
+        original.close()
+
+
+@contextmanager
+def _parents(directory: Path, *, root: Path, publication: bool = False):
     user = _current_user()
     with ExitStack() as stack:
         chain = []
         for entry in (*reversed(directory.parents), directory):
-            original = native.WindowsOriginal(entry, ancestor=True)
-            stack.callback(original.close)
+            if publication and entry == directory:
+                original = stack.enter_context(publication_directory(entry))
+            else:
+                original = native.WindowsOriginal(entry, ancestor=True)
+                stack.callback(original.close)
             if not chain:
                 native.require_local_ntfs(entry, original)
             if entry.is_relative_to(root):
@@ -254,7 +292,7 @@ def _discard(handle: int) -> None:
         raise native._error()
 
 
-def _new_output(path: Path, user: str, mode: int) -> int:
+def _new_output(path: Path, user: str, mode: int, *, readback: bool = False) -> int:
     if (mode == 0o755) != (path.suffix.lower() == ".exe"):
         raise OSError("executable release outputs require both mode 0755 and the .exe suffix")
     # Unlike chmod on Windows, the protected descriptor enforces the requested
@@ -266,14 +304,18 @@ def _new_output(path: Path, user: str, mode: int) -> int:
         raise native._error()
     try:
         attributes = _Attributes(c.sizeof(_Attributes), descriptor, False)
-        handle = native._create(str(path), _GENERIC_WRITE | _FILE_READ_ATTRIBUTES | _DELETE,
+        access = _GENERIC_WRITE | _FILE_READ_ATTRIBUTES | _DELETE
+        if readback:
+            access |= native.GENERIC_READ
+        handle = native._create(str(path), access,
                                 0, c.byref(attributes), 1, native.OPEN_REPARSE_POINT | _WRITE_THROUGH, None)
         if handle == native.INVALID_HANDLE:
             raise native._error()
     finally:
         _free(descriptor)
     try:
-        return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY | os.O_NOINHERIT)
+        mode_flags = os.O_RDWR if readback else os.O_WRONLY
+        return msvcrt.open_osfhandle(handle, mode_flags | os.O_BINARY | os.O_NOINHERIT)
     except BaseException:
         try:
             _discard(handle)
@@ -296,13 +338,33 @@ def _sync_parent(parent) -> None:
             raise native._error()
 
 
+def _publish_original(handle: int, path: Path) -> None:
+    """Install the retained creator in its own directory without replacing a name."""
+    name = str(path).encode("utf-16-le")
+    # FILE_RENAME_INFO has a variable-length WCHAR array. Its offset excludes
+    # trailing structure padding. The zeroed ReplaceIfExists field stays false.
+    data = c.create_string_buffer(c.sizeof(_RenameInfo) + len(name))
+    _RenameInfo.from_buffer(data).length = len(name)
+    c.memmove(c.addressof(data) + _RenameInfo.name.offset, name, len(name))
+    if not _set_info(handle, 3, data, c.sizeof(data)):  # FileRenameInfo
+        raise native._error()
+
+
 @contextmanager
-def output(path: Path, mode: int):
+def output(path: Path, mode: int, *, staging: Path | None = None):
+    """Optionally verify a staged archive on its original descriptor before publication."""
     path = _local(path)
+    if staging is not None:
+        staging = _local(staging)
+        if (mode != 0o644 or path.suffix.lower() == ".exe" or
+                str(staging.parent) != str(path.parent) or staging == path):
+            raise OSError("archive staging requires distinct non-executable sibling paths")
     user = _current_user()
     with ExitStack() as stack:
-        parent = stack.enter_context(_parents(path.parent, root=path.parent))
-        fd = _new_output(path, user, mode)
+        parent = stack.enter_context(_parents(
+            path.parent, root=path.parent, publication=staging is not None
+        ))
+        fd = _new_output(staging or path, user, mode, readback=staging is not None)
         handle = msvcrt.get_osfhandle(fd)
         try:
             before = native._snapshot(handle)
@@ -312,6 +374,8 @@ def output(path: Path, mode: int):
                 raise OSError("expected a new regular release output")
             yield fd
             os.fsync(fd)
+            if staging is not None:
+                _publish_original(handle, path)
             _sync_parent(parent)
             after = native._snapshot(handle)
             with _metadata(path, 0) as named:

@@ -364,6 +364,7 @@ const SORACLOUD_INROU_EGRESS_RESERVATION_BYTES: usize = 16 * 1024;
 const SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR: &str = "inrou_egress_checkpoints";
 const SORACLOUD_INROU_EGRESS_CHECKPOINT_MAGIC_V1: &[u8; 8] = b"INREGV1\0";
 const SORACLOUD_INROU_EGRESS_CHECKPOINT_RECORD_BYTES_V1: usize = 80;
+#[cfg(not(windows))]
 const SORACLOUD_INROU_EGRESS_CHECKPOINT_MAX_FILES_V1: usize = 65_536;
 const SORACLOUD_INROU_LEASE_USAGE_RETRY_MS: u64 = 10_000;
 const SORACLOUD_INROU_RUNTIME_STATE_RETRY_MS: u64 = SORACLOUD_INROU_LEASE_USAGE_RETRY_MS;
@@ -3926,6 +3927,8 @@ impl InrouStartupCapabilitySnapshot {
 }
 pub struct SoracloudRuntimeManager {
     config: SoracloudRuntimeManagerConfig,
+    #[cfg(windows)]
+    state_root: std::sync::OnceLock<iroha_fs::OwnerDirectory>,
     state: Arc<State>,
     snapshot: Arc<RwLock<SoracloudRuntimeSnapshot>>,
     hosted_http_workers: SharedHostedHttpWorkers,
@@ -4480,6 +4483,8 @@ impl SoracloudRuntimeManager {
     pub fn new(config: SoracloudRuntimeManagerConfig, state: Arc<State>) -> Self {
         Self {
             config,
+            #[cfg(windows)]
+            state_root: std::sync::OnceLock::new(),
             state,
             snapshot: Arc::new(RwLock::new(SoracloudRuntimeSnapshot::default())),
             hosted_http_workers: Arc::new(Mutex::new(BTreeMap::new())),
@@ -4524,6 +4529,8 @@ impl SoracloudRuntimeManager {
             self.operator_preseed_store.is_some(),
             storage.enabled(),
         )?;
+        #[cfg(windows)]
+        self.reconcile_inrou_egress_checkpoint_files(&self.state.view())?;
         if !self.config.inrou.enabled || self.inrou_startup_checked_config.is_some() {
             self.qualify_inrou_startup_capability()?;
             return Ok(self);
@@ -4570,6 +4577,18 @@ impl SoracloudRuntimeManager {
             "Continuing validator startup with Inrou fenced until restart and requesting host withdrawal"
         );
         Ok(())
+    }
+    #[cfg(windows)]
+    fn retained_state_root(&self) -> io::Result<&iroha_fs::OwnerDirectory> {
+        // Pin the original NTFS ancestry across preflight, startup and subsequent
+        // reconciliations. Never interpret a lost or replaced parent as empty.
+        if self.state_root.get().is_none() {
+            let root = iroha_fs::OwnerDirectory::open_or_create(&self.config.state_dir)?;
+            let _ = self.state_root.set(root);
+        }
+        let root = self.state_root.get().expect("state root initialized above");
+        root.revalidate()?;
+        Ok(root)
     }
     /// Attach the authoritative mutation sink used for runtime-originated Soracloud health reports.
     #[must_use]
@@ -4685,6 +4704,8 @@ impl SoracloudRuntimeManager {
         ))
     }
     fn initialize_for_startup(self: &Arc<Self>) -> eyre::Result<()> {
+        #[cfg(windows)]
+        self.reconcile_inrou_egress_checkpoint_files(&self.state.view())?;
         self.restore_persisted_snapshot().wrap_err_with(|| {
             format!(
                 "restore persisted Soracloud runtime-manager snapshot from {}",
@@ -4848,6 +4869,8 @@ impl SoracloudRuntimeManager {
         {
             eyre::bail!("retrying quarantined Inrou shutdown before reconciling service state");
         }
+        #[cfg(windows)]
+        self.retained_state_root()?;
         fs::create_dir_all(self.services_root())
             .wrap_err_with(|| format!("create {}", self.services_root().display()))?;
         fs::create_dir_all(self.apartments_root())
@@ -5694,6 +5717,13 @@ impl SoracloudRuntimeManager {
         Ok(())
     }
     fn reconcile_inrou_egress_checkpoint_files(&self, view: &StateView<'_>) -> io::Result<()> {
+        #[cfg(windows)]
+        if !self.inrou_revision_egress_accounting.lock().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows cannot recover local Inrou revision egress accounting",
+            ));
+        }
         let mut retained_digests = BTreeSet::new();
         for (service_name, deployment) in view.world().soracloud_service_deployments().iter() {
             let current_revision_key = (
@@ -5727,6 +5757,19 @@ impl SoracloudRuntimeManager {
                             "service `{service_name}` contains an Inrou reporter checkpoint from another lease incarnation or reporting epoch"
                         ),
                     ));
+                }
+                // A non-host observes remote validators' on-chain counters too.
+                // Only a known foreign reporter rules out local recovery here.
+                #[cfg(windows)]
+                if self
+                    .config
+                    .local_validator_account_id
+                    .as_ref()
+                    .is_some_and(|local| {
+                        local != &checkpoint.assignment.placement.validator_account_id
+                    })
+                {
+                    continue;
                 }
                 self.recover_retired_inrou_reporter(view, service_name.as_ref(), checkpoint)?;
                 // Rollback reopens even a finalized reporter at its exact
@@ -5851,6 +5894,13 @@ impl SoracloudRuntimeManager {
                 )?);
             }
         }
+        #[cfg(windows)]
+        require_absent_inrou_egress_state(
+            self.retained_state_root()?,
+            self.config.inrou.enabled,
+            &retained_digests,
+        )?;
+        #[cfg(not(windows))]
         reconcile_inrou_egress_checkpoint_directory(
             &self.config.state_dir,
             &retained_digests,
@@ -13948,7 +13998,33 @@ fn reconcile_inrou_egress_checkpoint_directory(
     Ok(stale.len())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn require_absent_inrou_egress_state(
+    root: &iroha_fs::OwnerDirectory,
+    enabled: bool,
+    retained_digests: &BTreeSet<[u8; 32]>,
+) -> io::Result<()> {
+    // PortableVM hosting requires Linux. Windows cannot validate or prune
+    // reporter journals. Even an empty checkpoint directory requires review.
+    if enabled || !retained_digests.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows cannot host Inrou or recover local Inrou egress accounting",
+        ));
+    }
+    if root
+        .open_private_child_optional(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR)?
+        .is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Inrou egress checkpoint directory must be absent on Windows",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn reconcile_inrou_egress_checkpoint_directory(
     _state_dir: &Path,
     _retained_digests: &BTreeSet<[u8; 32]>,
@@ -22872,7 +22948,28 @@ where
             ),
         ));
     }
+    #[cfg(windows)]
+    {
+        // The last-write timestamp can change when a Windows writer closes.
+        // Publish through the retained NTFS owner instead of comparing timestamps.
+        let (parent, name) = windows_snapshot_location(path)?;
+        iroha_fs::OwnerDirectory::open_or_create(parent)?.write_atomic(
+            name,
+            payload.as_bytes(),
+            iroha_fs::PublishMode::Replace,
+        )
+    }
+    #[cfg(not(windows))]
     write_bytes_atomic(path, payload.as_bytes())
+}
+#[cfg(windows)]
+fn windows_snapshot_location(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
+    path.parent().zip(path.file_name()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a named Soracloud state file",
+        )
+    })
 }
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_file(path, |file| {
@@ -23118,6 +23215,29 @@ fn read_json_optional<T>(path: &Path, maximum_bytes: u64, label: &str) -> io::Re
 where
     T: norito::json::JsonDeserialize,
 {
+    #[cfg(windows)]
+    let payload = {
+        let (parent, name) = windows_snapshot_location(path)?;
+        if maximum_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} byte limit must be positive"),
+            ));
+        }
+        let maximum = usize::try_from(maximum_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot byte bound exceeds usize",
+            )
+        })?;
+        let Some(payload) =
+            iroha_fs::OwnerDirectory::open(parent)?.read_regular_optional(name, maximum)?
+        else {
+            return Ok(None);
+        };
+        payload
+    };
+    #[cfg(not(windows))]
     let payload = match read_soracloud_regular_file_bounded(path, maximum_bytes, label) {
         Ok(payload) => payload,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

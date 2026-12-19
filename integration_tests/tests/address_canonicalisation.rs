@@ -1960,6 +1960,12 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
             client.account_client().authority().to_canonical_hex()?,
         )
         .header(
+            iroha_torii::HEADER_PUBLIC_KEY,
+            iroha_torii::canonical_public_key_header_value(
+                client.client().key_pair().public_key(),
+            )?,
+        )
+        .header(
             iroha_torii::HEADER_SIGNATURE,
             iroha_torii::signature_header_value(&signature)?,
         )

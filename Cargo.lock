@@ -4648,6 +4648,7 @@ dependencies = [
  "iroha_aigis",
  "iroha_allocation",
  "iroha_fhe",
+ "iroha_fs",
  "iroha_primitives",
  "iroha_schema",
  "k256",
@@ -7158,6 +7159,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "url",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 
@@ -7174,6 +7176,7 @@ dependencies = [
  "hex",
  "iroha_crypto",
  "iroha_data_model",
+ "iroha_fs",
  "iroha_model_base",
  "iroha_primitives",
  "iroha_schema",
@@ -10225,6 +10228,7 @@ dependencies = [
  "hex",
  "iroha_crypto",
  "iroha_data_model",
+ "iroha_fs",
  "iroha_model_base",
  "iroha_primitives",
  "norito",

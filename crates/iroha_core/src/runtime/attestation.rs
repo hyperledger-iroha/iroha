@@ -3,8 +3,9 @@
 //!
 //! Whether a validator supports a change set is a property of its release, so the node decides
 //! it, not its operator: it resolves the successor selection the change set produces from
-//! committed State and checks that this release implements every definition the selection
-//! relies on. Only then does it sign the attestation with its own validator key. An operator
+//! committed State, checks that this release implements every required definition and
+//! checks the output capacity for that selection. Only then does it sign the attestation
+//! with its own validator key. An operator
 //! relays the signed attestation on chain in `AttestRuntimeSupportV1`; the key never leaves the
 //! node. The same check tells an operator, before the boundary, which scheduled selection this
 //! release cannot execute and which definition it lacks.
@@ -99,6 +100,9 @@ pub enum NodeAttestationError {
     /// The original selected carrier capability check failed.
     #[error(transparent)]
     Support(#[from] ReleaseSupportError),
+    /// The successor cannot execute within the committed output and source policies.
+    #[error("successor output support failed: {0}")]
+    OutputSupport(String),
     /// The release catalog cannot be built (a build defect).
     #[error(transparent)]
     Catalog(#[from] CatalogError),
@@ -217,19 +221,11 @@ fn successor_projection(
     Ok((record, projection))
 }
 
-/// Resolve and check a scheduled successor against its original projected publications.
-///
-/// # Errors
-/// Original projection/qualification failure, capability rejection, or an unchanged local
-/// codec refusal. A local refusal is never an unresolved or missing-definition verdict.
-pub fn successor_release_support(
+/// The operator observation and validator signature require the same executable successor.
+fn projected_release_support(
     world: &impl WorldReadOnly,
-    id: ChangeSetId,
-) -> Result<
-    (ChangeSetRecordV1, RootSelectionV1, ReleaseSupport),
-    ExecutionAttemptError<NodeAttestationError>,
-> {
-    let (record, projection) = successor_projection(world, id)?;
+    projection: &SuccessorProjection,
+) -> Result<ReleaseSupport, ExecutionAttemptError<NodeAttestationError>> {
     let catalog = release_catalog().map_err(NodeAttestationError::from)?;
     let support = release_support_with_definitions(
         catalog,
@@ -241,6 +237,28 @@ pub fn successor_release_support(
             .into_attempt()
             .map_rejection(NodeAttestationError::Support)
     })?;
+    if support == ReleaseSupport::Supported {
+        super::lifecycle_support::projected_output_support(world, &projection.selection)
+            .map_err(NodeAttestationError::OutputSupport)?;
+    }
+    Ok(support)
+}
+
+/// Resolve and check a scheduled successor against its original projected publications.
+///
+/// # Errors
+/// Original projection/qualification failure, insufficient output capacity, capability
+/// rejection, or an unchanged local codec refusal. A local refusal is never an unresolved
+/// or missing-definition verdict.
+pub fn successor_release_support(
+    world: &impl WorldReadOnly,
+    id: ChangeSetId,
+) -> Result<
+    (ChangeSetRecordV1, RootSelectionV1, ReleaseSupport),
+    ExecutionAttemptError<NodeAttestationError>,
+> {
+    let (record, projection) = successor_projection(world, id)?;
+    let support = projected_release_support(world, &projection)?;
     Ok((record, projection.selection, support))
 }
 
@@ -305,17 +323,7 @@ pub fn sign_support(
         return Err(NodeAttestationError::NotInCommittee.into());
     }
     let change_set = &record.change_set;
-    let catalog = release_catalog().map_err(NodeAttestationError::from)?;
-    let support = release_support_with_definitions(
-        catalog,
-        &projection.selection,
-        &projection.definitions(&PublishedDefinitions(world.runtime_definitions())),
-    )
-    .map_err(|original| {
-        original
-            .into_attempt()
-            .map_rejection(NodeAttestationError::Support)
-    })?;
+    let support = projected_release_support(world, &projection)?;
     if let ReleaseSupport::Missing(definition) = support {
         return Err(NodeAttestationError::Unsupported {
             selection: change_set.successor,

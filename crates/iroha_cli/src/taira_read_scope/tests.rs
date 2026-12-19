@@ -320,7 +320,7 @@ fn signing_uses_owner_private_custody_and_assembly_writes_only_the_verified_inst
         let secret = ExposedPrivateKey(fixture.keys[usize::from(index)].private_key().clone())
             .try_to_multihash_string()
             .expect("test key text");
-        write_new(&key_path, secret.as_bytes()).expect("private test key file");
+        crate::tests::write_private_signing_fixture(&key_path, secret.as_bytes());
         let share_path = fixture.directory.path().join(format!("{index}.to"));
         Command::Sign(SignArgs {
             draft: DraftArgs {

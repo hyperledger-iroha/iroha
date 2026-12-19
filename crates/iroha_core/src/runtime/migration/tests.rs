@@ -582,6 +582,156 @@ fn a_root_without_the_lifecycle_state_admits_no_migration() {
 }
 
 #[test]
+fn inactive_migration_cannot_authorize_retirement_or_leave_an_orphan_cursor() {
+    with_migration(|| {
+        let world = world();
+        let original = rows(&world);
+        let catalog = release_catalog().unwrap();
+        let migration = migration_id(&world);
+        let from = catalog.world_storage[FROM];
+        let selection = world.view().runtime_selection().clone();
+        for step in [MigrationStep::CutOver, MigrationStep::Retire] {
+            assert!(draft_step(&world.view(), network(), MODULE, step, 10, [0; 32]).is_err());
+        }
+        // A hand-authored change can still be closed over its published definitions.
+        // Even unanimous support cannot turn the identity exclusion into a drain.
+        for (height, retire) in [(10, true), (11, false)] {
+            let view = world.view();
+            let mut change = draft_step(
+                &view,
+                network(),
+                MODULE,
+                MigrationStep::Start,
+                height,
+                [0; 32],
+            )
+            .unwrap();
+            let mut successor = selection.clone();
+            change.transitions.clear();
+            if retire {
+                successor.installed_storage.retain(|id| *id != from);
+                change
+                    .transitions
+                    .push(SelectionTransitionV1::RetireStorage(from));
+            } else {
+                change
+                    .transitions
+                    .push(SelectionTransitionV1::Activate(migration));
+            }
+            change.transitions.extend([
+                SelectionTransitionV1::Restrict {
+                    definition: migration,
+                    restriction: RestrictionKindV1::Disabled,
+                },
+                SelectionTransitionV1::Deactivate(migration),
+            ]);
+            change.successor = successor.id().unwrap();
+            change
+                .apply(
+                    &selection,
+                    &PublishedDefinitions(view.runtime_definitions()),
+                )
+                .expect("the selection alone cannot authorize these migration effects");
+            drop(view);
+            schedule(&world, &change);
+            run_block(&world, height, |_| {});
+            assert_eq!(
+                status_of(&world, &change),
+                ChangeSetStatusV1::Lapsed(height)
+            );
+            assert_eq!(rows(&world), original);
+            let view = world.view();
+            assert_eq!(view.runtime_selection(), &selection);
+            assert!(view.runtime_definitions().get(&migration).is_none());
+            assert!(view.runtime_migrations().is_empty());
+        }
+    });
+}
+
+#[test]
+fn an_inactive_exclusion_cannot_replace_the_live_migration_cursor() {
+    use crate::runtime::catalog::migrations::MigrationAddition;
+    let second = MigrationAddition {
+        module: "iroha.test.migration.second",
+        ..SEQUENCES
+    };
+    let third = MigrationAddition {
+        module: "iroha.test.migration.third",
+        ..SEQUENCES
+    };
+    test_catalog::with_release(
+        &[MIGRATED, RUNTIME_LIFECYCLE],
+        &[SEQUENCES, second, third],
+        || {
+            let world = world();
+            schedule_step(&world, MigrationStep::Start, 10);
+            run_block(&world, 10, |_| {});
+            let first = migration_id(&world);
+            let mut current = first;
+            for (height, module) in [(11, second.module), (12, third.module)] {
+                let view = world.view();
+                let mut change = draft_step(
+                    &view,
+                    network(),
+                    module,
+                    MigrationStep::Start,
+                    height,
+                    [0; 32],
+                )
+                .unwrap();
+                let mut successor = view.runtime_selection().clone();
+                let (next, _) = release_catalog()
+                    .unwrap()
+                    .migration_definition(module, &successor)
+                    .unwrap();
+                let index = successor.active.binary_search(&current).unwrap();
+                successor.active[index] = next;
+                successor.active.sort_unstable();
+                change.successor = successor.id().unwrap();
+                // At height 12 the exclusion of the already replaced first migration
+                // precedes the deactivation of the one that actually owns the barrier.
+                for id in [Some(first), (current != first).then_some(current)]
+                    .into_iter()
+                    .flatten()
+                {
+                    change.transitions.extend([
+                        SelectionTransitionV1::Restrict {
+                            definition: id,
+                            restriction: RestrictionKindV1::Disabled,
+                        },
+                        SelectionTransitionV1::Deactivate(id),
+                    ]);
+                }
+                drop(view);
+                schedule(&world, &change);
+                run_block(&world, height, |_| {});
+                assert_eq!(
+                    status_of(&world, &change),
+                    ChangeSetStatusV1::Activated(height)
+                );
+                let view = world.view();
+                assert_eq!(view.runtime_selection(), &successor);
+                assert_eq!(
+                    view.runtime_migrations().get(&current).unwrap().status,
+                    MigrationStatusV1::Replaced(height)
+                );
+                assert_eq!(
+                    view.runtime_migrations().get(&first).unwrap().status,
+                    MigrationStatusV1::Replaced(11)
+                );
+                current = next;
+            }
+            let view = world.view();
+            let latest = view.runtime_migrations().get(&current).unwrap();
+            assert_eq!(latest.status, MigrationStatusV1::Complete(12));
+            assert_eq!((latest.started_at, latest.rows, latest.stages), (10, 5, 3));
+            let (old, new) = rows(&world);
+            assert_eq!(new, copied(&old));
+        },
+    );
+}
+
+#[test]
 fn the_change_sets_of_a_migration_are_structurally_bound() {
     with_migration(|| {
         let world = world();

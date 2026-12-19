@@ -141,8 +141,8 @@ fn active_migrations<'a>(
 /// move no row.
 ///
 /// - Activating a migration or retiring storage needs the lifecycle State in `committed`.
-/// - A migration is activated over old storage the predecessor installs, and no other migration
-///   the successor activates shares storage with it.
+/// - A migration is activated over old storage the predecessor installs, stays active in the
+///   successor, and shares no storage with another active migration.
 /// - Storage is retired only together with the deactivation of an active migration whose old
 ///   storage it is, and that deactivation retires all of the migration's old storage.
 /// - A migration is otherwise deactivated only together with the activation of a replacement
@@ -200,6 +200,13 @@ pub(super) fn unsupported_transition(
         );
     }
     for (id, descriptor) in &activated {
+        // A transient activation would create a cursor that no selection ever runs.
+        // It must not stand in for a replacement when removing a live migration.
+        if deactivated.iter().any(|(old, _)| old == id) {
+            return Some(format!(
+                "migration {id} cannot activate and deactivate in one change set"
+            ));
+        }
         if let Some(missing) = descriptor.from.iter().find(|storage| {
             predecessor
                 .installed_storage
@@ -225,9 +232,11 @@ pub(super) fn unsupported_transition(
         }
     }
     for storage in &retired {
-        let owned = deactivated
-            .iter()
-            .any(|(_, descriptor)| descriptor.from.contains(storage));
+        // Governance may exclude an inactive identity. Only a migration the root
+        // actually selected has a drain obligation for this storage.
+        let owned = deactivated.iter().any(|(id, descriptor)| {
+            predecessor.active.binary_search(id).is_ok() && descriptor.from.contains(storage)
+        });
         if !owned {
             return Some(format!(
                 "storage {storage} is retired outside the retirement of its migration"
@@ -357,8 +366,9 @@ pub(super) fn activated(
         })
         .collect();
     for (id, descriptor) in started {
-        // The migration this one replaces: deactivated by the same change set over the same
-        // storage and cursor. The structural rules allow at most one.
+        // Only the current barrier owner can hand over its cursor. A change set
+        // can also exclude inactive identities, including a prior replacement
+        // with a historical cursor over this same pair of tables.
         let replaced = change_set
             .transitions
             .iter()
@@ -370,20 +380,18 @@ pub(super) fn activated(
                                 && old_descriptor.to == descriptor.to
                                 && old_descriptor.cursor == descriptor.cursor =>
                         {
-                            Some(*old)
+                            world
+                                .runtime_migrations
+                                .get(old)
+                                .filter(|record| record.barrier_holds())
+                                .map(|record| (*old, record.clone()))
                         }
                         _ => None,
                     }
                 }
                 _ => None,
             });
-        let record = match replaced.and_then(|old| {
-            world
-                .runtime_migrations
-                .get(&old)
-                .cloned()
-                .map(|record| (old, record))
-        }) {
+        let record = match replaced {
             Some((old, mut record)) => {
                 let taken_over = record.taken_over();
                 record.status = MigrationStatusV1::Replaced(height);

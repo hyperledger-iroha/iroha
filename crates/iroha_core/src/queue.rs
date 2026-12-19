@@ -1661,6 +1661,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
             *self.view.network_id(),
             transaction.payload(),
             pause_time,
+            &self.view.gov.citizenship_bond_amount,
         )
         .map_err(|error| Error::NexusFeeAdmissionRejected {
             code: FeeRejectionCode::OperationNotAllowed,

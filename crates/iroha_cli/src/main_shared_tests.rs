@@ -21,6 +21,19 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use url::Url;
+pub(super) fn write_private_signing_fixture(path: &std::path::Path, bytes: &[u8]) {
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        let mut file =
+            iroha_fs::RetainedFile::create_new_private(path).expect("owner-private test key");
+        file.file_mut().write_all(bytes).expect("write test key");
+        file.seal().expect("seal test key");
+    }
+    #[cfg(not(windows))]
+    crate::commands::sorafs::toolkit::bootstrap::write_new(path, bytes)
+        .expect("private test key file");
+}
 fn fixture_key_pair(seed: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
         .expect("fixture seed must derive a valid keypair")
@@ -2919,10 +2932,11 @@ fn cli_loader_owns_filesystem_sections_before_sdk_validation() {
         include_str!("../../../defaults/client.toml")
     );
     fs::write(file.path(), source).expect("write composite CLI configuration");
-    let (config, filesystem) = load_cli_client_config(LoadPath::Explicit(file.path().into()))
+    let path = file.into_temp_path();
+    let (config, filesystem) = load_cli_client_config(LoadPath::Explicit(path.to_path_buf()))
         .expect("CLI-owned sections are removed before SDK validation");
     assert_eq!(config.torii_api_url.as_str(), "http://127.0.0.1:8080/");
-    let source_dir = file.path().parent().expect("configuration directory");
+    let source_dir = path.parent().expect("configuration directory");
     assert_eq!(
         filesystem.connect_queue_root,
         source_dir.join("queue-state")

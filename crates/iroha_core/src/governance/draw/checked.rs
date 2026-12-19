@@ -1,4 +1,4 @@
-//! Original-codec-refusal ranking for the separately selected anonymous family.
+//! Checked governance rankings preserving original account codec refusals.
 
 use super::*;
 use norito::core::DecodeAttemptError;
@@ -34,6 +34,67 @@ fn score(
     let mut output = [0; 32];
     output.copy_from_slice(&digest[..32]);
     Ok(output)
+}
+
+/// Rank a single SCCP draw without materializing either the electorate or a score per
+/// citizen. The SCCP seed is already network-, pulse- and sequence-bound. The same
+/// checked account scoring and ordering as Parliament apply to this separate domain.
+/// The input borrows unique keys in canonical order from the original citizen table.
+/// An oversized snapshot has no usable prefix.
+pub(crate) fn pause_panel_ranking<'a>(
+    seed: &[u8; 32],
+    candidates: impl Iterator<Item = &'a AccountId>,
+    winners: &mut [Option<&'a AccountId>],
+) -> Result<Option<usize>, DecodeAttemptError> {
+    use iroha_data_model::governance::types::{
+        MAX_PARLIAMENT_CANDIDATE_SNAPSHOT_BYTES_V1, MAX_PARLIAMENT_CITIZENS_V1,
+    };
+    use norito::core;
+
+    let prefix = Blake2b512::new()
+        .chain_update(b"iroha:beacon-sortition:v1:sccp:pause-panel|")
+        .chain_update(seed);
+    let mut top = [([0_u8; 32], None); 27];
+    winners.fill(None);
+    if winners.len() > top.len() {
+        return Ok(None);
+    }
+    let mut count = 0;
+    let flags = core::default_encode_flags();
+    let mut entries_bytes: usize = 0;
+    for (index, account) in candidates.enumerate() {
+        if index >= MAX_PARLIAMENT_CITIZENS_V1 as usize {
+            return Ok(None);
+        }
+        let size = {
+            let _guard = core::DecodeFlagsGuard::enter(flags);
+            core::classify_decode_attempt(|| core::encoded_payload_len(account))?
+        };
+        let prefix_bytes = core::seq_len_prefix_len_with_flags(index + 1, flags);
+        let Some(next) = entries_bytes
+            .checked_add(core::len_prefix_len_with_flags(size, flags))
+            .and_then(|n| n.checked_add(size))
+            .filter(|n| {
+                *n <= MAX_PARLIAMENT_CANDIDATE_SNAPSHOT_BYTES_V1.saturating_sub(prefix_bytes)
+            })
+        else {
+            return Ok(None);
+        };
+        entries_bytes = next;
+        let rank = score(&prefix, account)?;
+        // Ties follow the ascending canonical input order. Never retain more
+        // than 3k scores, even at the 65,536-citizen limit.
+        let position = top[..count].partition_point(|(previous, _)| previous >= &rank);
+        if position < winners.len() {
+            count = (count + 1).min(winners.len());
+            top.copy_within(position..count - 1, position + 1);
+            top[position] = (rank, Some(account));
+        }
+    }
+    for (winner, (_, account)) in winners.iter_mut().zip(top) {
+        *winner = account;
+    }
+    Ok(Some(count))
 }
 
 /// Derive the bounded body plan of [`bounded_plan_from_rankings`] while retaining original

@@ -1134,7 +1134,12 @@ still yields to the event loop between attempts so cancellation can run.
 An attempt limit can end a wait before its deadline. Each poll snapshots
 its result before classification. A timeout retains only the last response
 validated within the deadline, even if a custom reader reuses its response
-object. Node and Nexus pass `onStatus` a separate copy.
+object. All three clients pass `onStatus` a separate copy. An injected waiter
+can report progress only while its wait is active. When using
+`ToriiBrowserClient` directly or through `NexusAppClient`, an explicit
+`timeoutMs: null` disables the polling deadline and `maxAttempts: null`
+disables the attempt limit. With no deadline, only an explicit positive
+`maxAttempts` limits the number of reads.
 Transaction waits and the Node rejection subscription observe cancellation
 even if another listener stops propagation on the caller's signal. The
 browser clients use `AbortSignal.any` for cancellation and timeouts. Cancelling a wait
@@ -1647,6 +1652,9 @@ retry an `unknown` or `submitted` outcome. This cancellation behavior is scoped
 to status-waiting submissions; `wait: false` must omit `signal` and every other
 status-only polling option. See `recipes/nexus_app_transfer.mjs` for an offline,
 canonical end-to-end example.
+Nexus preserves the SDK poller's rejection or timeout for the same transaction
+when you inject a `ToriiBrowserClient` or `ToriiClient`. An unrelated waiter
+error remains `status_wait_failed` with its original cause.
 Only global state can settle a wait. A state-resolved `Applied` requires a
 positive block height on both direct reads and waits. A state-resolved
 `Rejected` or `Expired` fails the wait. Queue and cache observations remain
@@ -2400,7 +2408,8 @@ console.log(receipt?.payload?.submitted_at_height);
 // A 200 response must match the requested hash and scope. A 404 returns null
 // only for an application/json envelope of at most 4096 bytes with code
 // pipeline_transaction_status_not_found and the same hash and scope in
-// details.pipeline_transaction_status_not_found. Other 404s throw.
+// details.pipeline_transaction_status_not_found. Any x-iroha-reject-code
+// header must match that code. Other 404s throw.
 //
 // Waits always read global status. State-resolved Applied succeeds and
 // state-resolved Rejected or Expired fails. Queue and cache hints stay pending.
@@ -3305,8 +3314,10 @@ These APIs expose projections only; automatic hedge execution remains absent.
 Pin registration accepts only an exact canonical `VersionedSignedTransaction`
 V1 containing exactly one native `RegisterPinManifest` instruction. Build and fee-quote that
 transaction locally; neither the raw private key nor any secret-bearing JSON
-request is sent to Torii. The immediate response is only an admission identity,
-not a finality, fee, custody, or pin-status receipt.
+request is sent to Torii. Both registration methods check the returned transaction
+hash against the signed bytes and reject conflicting headers. A missing or
+inconsistent response requires reconciliation by the local hash before retrying.
+Queue admission does not establish finality, fees, custody or pin status.
 The manifest submission epoch is derived from the block consensus timestamp;
 clients cannot supply or override it.
 
@@ -6534,7 +6545,8 @@ Canonical staking values are available through `encodeValidatorStakingValueV1`
 and `decodeValidatorStakingValueV1` on the root and `norito` exports. The typed
 monetary preconditions, automatic reward entitlements (with mandatory exact
 `fee_claim`), signing generations and epoch authorizations use the Rust shared
-fixtures. Amounts remain exact decimal strings and unsigned heights accept
+fixtures. Monetary plans require a positive activation height and a slash amount
+no greater than the declared exposure. Amounts remain exact decimal strings and unsigned heights accept
 `bigint`; native identity validation is mandatory. These are bare value codecs,
 not preparation observations or evidence of authority. The executing network
 still verifies its pinned XOR, custody, signer and finality obligations.
@@ -6553,7 +6565,8 @@ block identity; it is not an independently authenticated state proof.
 Requests and responses use exact bounded Norito frames. The client checks the
 echoed request, epoch cut, expiry, recipients, selected accruals, and complete
 ordered balance set before returning the plan for review. There is one dispatch
-with no retry or redirect. Execution must recompute all monetary effects and
+with no retry or redirect. The client rejects an unexpected response URL or
+an HTTP 200 carrying a rejection code. Execution must recompute all monetary effects and
 preconditions before any signed plan changes ledger balances.
 
 JavaScript preparation retains one cancellation deadline through dispatch,

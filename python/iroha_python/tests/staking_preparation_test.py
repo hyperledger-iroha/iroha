@@ -3,10 +3,8 @@
 import json
 import logging
 import struct
-import time
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import requests
@@ -20,8 +18,6 @@ from norito.errors import (
 from norito.header import WireLayout
 
 from iroha_python import KotodamaQuantity, LocalSigningContext, ToriiClient
-from iroha_python import client as client_module
-from iroha_python import requests_deadline as owner
 from iroha_python.crypto import NetworkId
 from iroha_python.validator_staking import (
     StakingAssetScopeV1,
@@ -38,13 +34,13 @@ from iroha_python.validator_staking import (
 from iroha_python.validator_staking import (
     validate_staking_preparation_v1 as validate,
 )
-from staking_transport_server import observation_server
+from staking_transport_server import expire_at_phase, observation_server
 
 
 def fixture(name="registration"):
     lines = (
         (Path(__file__).resolve().parents[3] / "fixtures/validator_staking/preparation_v1.tsv")
-        .read_text()
+        .read_text(encoding="utf-8")
         .splitlines()
     )
     rows = dict(row.split("\t") for row in lines if row and not row.startswith("#"))
@@ -223,11 +219,8 @@ def test_preparation_binding_rejects_changed_request_network_xor_effects_and_bal
     reject(replace(prepared, balances=prepared.balances[:1]))
     reject(replace(prepared, plan=replace(prepared.plan, amount=KotodamaQuantity("999"))))
     reject(replace(prepared, plan=replace(prepared.plan, valid_until_height=211)))
-    reject(
-        replace(
-            prepared, plan=replace(prepared.plan, precondition=StakingMonetaryRegistrationV1(0))
-        )
-    )
+    with pytest.raises(ValueError, match="invalid staking monetary plan"):
+        replace(prepared.plan, precondition=StakingMonetaryRegistrationV1(0))
     scope = StakingAssetScopeV1(7)
     with pytest.raises(ValueError, match="invalid staking monetary plan"):
         replace(
@@ -280,6 +273,16 @@ def test_transport_sends_one_unsigned_exact_canonical_request_and_closes_stream(
         assert body == request_bytes
         assert headers["Content-Type"] == "application/x-norito"
         assert not any(key.lower() == "x-iroha-signature" for key in headers)
+
+
+@pytest.mark.parametrize("code", [REFUSED, ""])
+def test_success_with_rejection_header_cannot_return_a_valid_staking_plan(code):
+    request, prepared, _, body = fixture()
+    with observation_server(body, headers={"X-Iroha-Reject-Code": code}) as server:
+        torii = client(server["url"], prepared.network_id)
+        with pytest.raises(ValueError):
+            torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
+        assert len(server["calls"]) == 1 and server["finished"].wait(1)
 
 
 @pytest.mark.parametrize(
@@ -409,36 +412,8 @@ def test_transport_original_operation_deadline_covers_late_headers_and_slow_body
     ) as server:
         timeout = 120
         torii = client(server["url"], prepared.network_id, timeout=timeout)
-        start = time.monotonic_ns()
-        deadline = start + timeout * 1_000_000_000
-        started = False
-        exchange = owner._exchange
-        dispatches = []
-
-        def checked_exchange(frame, deadline_ns, *args):
-            dispatches.append(deadline_ns)
-            assert dispatches == [deadline]
-            payload = owner._unframe(frame, owner._REQUEST, owner._REQUEST_SCHEMA)
-            assert payload["deadline_ns"] == deadline
-            return exchange(frame, deadline_ns, *args)
-
-        # Control only the parent's clock. After the initial timestamp, give
-        # the real selector 10 ms polls until the server flushes a body prefix.
-        # The isolated worker and server use real time and a real socket.
-        def monotonic_ns():
-            nonlocal started
-            if not started:
-                started = True
-                return start
-            assert time.monotonic_ns() < deadline, "transport stalled"
-            return deadline if server["first_chunk"].is_set() else deadline - 10_000_000
-
-        clock = SimpleNamespace(monotonic_ns=monotonic_ns)
-        monkeypatch.setattr(client_module, "time", clock)
-        monkeypatch.setattr(owner, "time", clock)
-        monkeypatch.setattr(owner, "_exchange", checked_exchange)
-        with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
-            torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
-        assert dispatches == [deadline]
+        with expire_at_phase(monkeypatch, server["first_chunk"].is_set, timeout=timeout):
+            with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+                torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
         assert server["finished"].wait(30) and len(server["calls"]) == 1
         assert server["peer_closed"] and 0 < server["body_writes"] < len(body)

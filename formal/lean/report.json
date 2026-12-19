@@ -23029,7 +23029,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Panel.Accept.once",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Panel.State},\n  (Iroha.Isi.Governance.Sccp.Panel.Accept.exec a seq).run w = Except.ok ((), w') →\n    ∃ p,\n      w.fam.panel = some p ∧\n        ¬a ∈ p.accepted ∧\n          w'.fam.panel =\n              some\n                { seq := p.seq, acceptUntil := p.acceptUntil, drawn := p.drawn, accepted := a :: p.accepted,\n                  primary := p.primary, backup := p.backup } ∧\n            w'.fam.armed = none ∧\n              ∀ (s : Nat) (v : Iroha.World Iroha.Isi.Governance.Sccp.Panel.State),\n                (Iroha.Isi.Governance.Sccp.Panel.Accept.exec a s).run w' ≠ Except.ok ((), v)",
+     "title": "∀ {a : Iroha.AccountId} {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Panel.State},\n  (Iroha.Isi.Governance.Sccp.Panel.Accept.exec a seq).run w = Except.ok ((), w') →\n    ∃ p,\n      w.fam.panel = some p ∧\n        ¬a ∈ p.accepted ∧\n          w'.fam.panel =\n              some\n                { seq := p.seq, seatedAt := p.seatedAt, acceptUntil := p.acceptUntil, drawn := p.drawn,\n                  accepted := a :: p.accepted, primary := p.primary, backup := p.backup } ∧\n            w'.fam.armed = none ∧\n              ∀ (s : Nat) (v : Iroha.World Iroha.Isi.Governance.Sccp.Panel.State),\n                (Iroha.Isi.Governance.Sccp.Panel.Accept.exec a s).run w' ≠ Except.ok ((), v)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -23042,7 +23042,7 @@
      "id": "Iroha.Isi.Witness.SccpEvidence.acceptSeat_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Sccp.Panel.Accept.exec { id := 21 } 1).succeeds\n    { ledger := Iroha.Isi.Witness.SccpEvidence.emptyLedger, authz := Iroha.Isi.Witness.SccpEvidence.noAuthz,\n      fam := Iroha.Isi.Witness.SccpEvidence.panelState } =\n  true",
+     "title": "(Iroha.Isi.Governance.Sccp.Panel.Accept.exec { id := 21 } 1).succeeds\n    { ledger := Iroha.Isi.Witness.SccpEvidence.panelLedger, authz := Iroha.Isi.Witness.SccpEvidence.noAuthz,\n      fam := Iroha.Isi.Witness.SccpEvidence.panelState } =\n  true",
      "location": null,
      "axioms": [],
      "counterexample": null,
@@ -23151,6 +23151,14 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause.rs::fn check_current_endorsement(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause.rs::fn conditions(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause.rs::fn seats(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause.rs::pub(super) fn panel_fits(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause.rs::fn counts(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub(super) fn pause_eligibility",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub(super) fn for_original(",
+    "crates/iroha_core/src/governance/pause_panel.rs::pub(crate) fn eligible_now(",
+    "crates/iroha_core/src/governance/pause_panel.rs::fn eligible<'a>(",
+    "crates/iroha_core/src/governance/pause_panel.rs::fn expired<'a>(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn meets_citizenship_bond(",
     "crates/iroha_core/src/state/sccp_pause_entrypoint.rs::pub(crate) fn consume_direct_sccp_pause("
    ],
    "obligations": [
@@ -23158,7 +23166,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Panel.Endorse.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (i : Iroha.Isi.Governance.Sccp.Panel.Endorse.Input)\n  (w w' : Iroha.World Iroha.Isi.Governance.Sccp.Panel.State),\n  (Iroha.Isi.Governance.Sccp.Panel.Endorse.exec a i).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Sccp.Panel.Endorse.checks a i w → g.fst = true) ∧\n      w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Governance.Sccp.Panel.Endorse.after a i w.fam }",
+     "title": "∀ (a : Iroha.AccountId) (i : Iroha.Isi.Governance.Sccp.Panel.Endorse.Input)\n  (w w' : Iroha.World Iroha.Isi.Governance.Sccp.Panel.State),\n  (Iroha.Isi.Governance.Sccp.Panel.Endorse.exec a i).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Sccp.Panel.Endorse.checks a i w → g.fst = true) ∧\n      w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Governance.Sccp.Panel.Endorse.after a i w }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -23183,7 +23191,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Panel.Endorse.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {i : Iroha.Isi.Governance.Sccp.Panel.Endorse.Input}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Panel.State},\n  (Iroha.Isi.Governance.Sccp.Panel.Endorse.exec a i).run w = Except.ok ((), w') →\n    w.fam.armed = some (Iroha.Isi.Governance.Sccp.Panel.Operation.endorse i.network i.panel i.head i.incident i.chain) ∧\n      ∃ p q r,\n        w.fam.params = some p ∧\n          w.fam.panel = some q ∧\n            Iroha.Isi.Governance.Sccp.Panel.roleOf q i.panel = some r ∧\n              Iroha.Isi.Governance.Sccp.Panel.counts w.fam q p.seats r a = true",
+     "title": "∀ {a : Iroha.AccountId} {i : Iroha.Isi.Governance.Sccp.Panel.Endorse.Input}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Panel.State},\n  (Iroha.Isi.Governance.Sccp.Panel.Endorse.exec a i).run w = Except.ok ((), w') →\n    w.fam.armed = some (Iroha.Isi.Governance.Sccp.Panel.Operation.endorse i.network i.panel i.head i.incident i.chain) ∧\n      w.fam.observed = true ∧\n        w.ledger.account a = true ∧\n          (∃ c, w.fam.citizen a = some c ∧ c.owner = a ∧ w.fam.minimumBond ≤ c.amount) ∧\n            Iroha.Isi.Governance.Sccp.Panel.Restriction.expired w.fam.now (w.fam.slash a) = true ∧\n              Iroha.Isi.Governance.Sccp.Panel.Restriction.expired w.fam.now (w.fam.suspension a) = true ∧\n                ∃ p q r,\n                  w.fam.params = some p ∧\n                    w.fam.panel = some q ∧\n                      q.seatedAt ≤ w.fam.now ∧\n                        Iroha.Isi.Governance.Sccp.Panel.roleOf q i.panel = some r ∧\n                          Iroha.Isi.Governance.Sccp.Panel.counts w q p.seats r a = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -23209,7 +23217,7 @@
      "id": "Iroha.Isi.Witness.SccpEvidence.endorse_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Sccp.Panel.Endorse.exec { id := 21 }\n        { network := 1, panel := 7, head := 4, incident := 5, chain := 9 }).succeeds\n    { ledger := Iroha.Isi.Witness.SccpEvidence.emptyLedger, authz := Iroha.Isi.Witness.SccpEvidence.noAuthz,\n      fam :=\n        have __src := Iroha.Isi.Witness.SccpEvidence.panelState;\n        { height := __src.height, now := __src.now, chain := __src.chain, params := __src.params, panel := __src.panel,\n          rounds := __src.rounds, armed := some (Iroha.Isi.Governance.Sccp.Panel.Operation.endorse 1 7 4 5 9),\n          live := __src.live, head := __src.head, suspendedUntil := __src.suspendedUntil,\n          pauseUntil := __src.pauseUntil, eligible := __src.eligible, observed := __src.observed } } =\n  true",
+     "title": "(Iroha.Isi.Governance.Sccp.Panel.Endorse.exec { id := 21 }\n        { network := 1, panel := 7, head := 4, incident := 5, chain := 9 }).succeeds\n    { ledger := Iroha.Isi.Witness.SccpEvidence.panelLedger, authz := Iroha.Isi.Witness.SccpEvidence.noAuthz,\n      fam := Iroha.Isi.Witness.SccpEvidence.armedPanel } =\n  true",
      "location": null,
      "axioms": [
       "propext"

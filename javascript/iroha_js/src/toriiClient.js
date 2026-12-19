@@ -2402,6 +2402,7 @@ export class ToriiClient {
       const response = await waitForResponseWithSignal(this._request("POST", "/v1/nexus/staking/prepare", {
         headers: { "Content-Type": APPLICATION_NORITO, Accept: APPLICATION_NORITO },
         body, signal, disableRetries: true, redirect: "error",
+        paymentResponseLabel: "staking preparation",
       }), signal, "staking preparation");
       // A refusal's envelope arrives in the negotiated Norito encoding, which is
       // not UTF-8 text; classify it before the generic error-body handling.
@@ -4363,6 +4364,7 @@ export class ToriiClient {
       rawTransaction,
       this._nativeRuntime,
     );
+    const expectedHash = this.#signedTransactionHashHex(body);
     await waitForPromiseWithSignal(this._ensureDataModelValidation(signal), signal);
     throwIfAborted(signal);
     const response = await this._request("POST", "/v1/sorafs/pin/register", {
@@ -4373,14 +4375,26 @@ export class ToriiClient {
       body,
       disableRetries: true,
       redirect: "error",
+      enforceFetchSignal: true,
+      paymentResponseLabel: "SoraFS pin registration",
       signal,
     });
     await this._expectStatus(response, [202]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      rejectError("sorafs pin register endpoint returned no payload");
+    const payload = await this._readBoundedLosslessIntegerJson(
+      response, PIPELINE_RECEIPT_MAX_BYTES, "SoraFS pin registration", { signal },
+    );
+    const admission = normalizeSorafsPinRegisterResponse(payload);
+    if (admission.tx_hash_hex !== expectedHash) {
+      rejectType("SoraFS pin registration does not match the signed transaction");
     }
-    return payload;
+    // Torii returns the identity in JSON. Any additional hash headers must agree.
+    for (const name of ["x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"]) {
+      const hash = this._getHeader(response, name);
+      if (hash !== null && hash !== expectedHash) {
+        rejectType(`SoraFS pin registration ${name} does not match the signed transaction`);
+      }
+    }
+    return admission;
   }
 
   /**
@@ -4390,11 +4404,7 @@ export class ToriiClient {
    * @returns {Promise<SorafsPinRegisterResponse>}
    */
   async registerSorafsPinManifestTyped(signedTransaction, options = {}) {
-    const payload = await this.registerSorafsPinManifest(
-      signedTransaction,
-      options,
-    );
-    return normalizeSorafsPinRegisterResponse(payload);
+    return this.registerSorafsPinManifest(signedTransaction, options);
   }
 
   /**
@@ -5524,6 +5534,7 @@ export class ToriiClient {
         this._getHeader(response, "content-type"),
         normalizedHash,
         scope,
+        this._getHeader(response, "x-iroha-reject-code"),
       );
       return null;
     }
@@ -24213,7 +24224,7 @@ function normalizeSorafsPinRegisterResponse(
       record.tx_hash_hex,
       `${context}.tx_hash_hex`,
     ),
-    manifest_digest_hex: normalizeHex32String(
+    manifest_digest_hex: requireExactLowerHex32String(
       record.manifest_digest_hex,
       `${context}.manifest_digest_hex`,
     ),

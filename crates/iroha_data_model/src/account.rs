@@ -274,9 +274,15 @@ fn invalid_account_id_json() -> norito::json::Error {
     }
 }
 
-pub(super) fn reserve_account_literal_json_decode(
-    literal: &str,
-) -> Result<(), norito::json::Error> {
+/// Charge the I105 conversion scratch space before parsing a borrowed JSON literal.
+///
+/// Use this once when decoding account text directly from a parameter. The
+/// JSON decoders for [`AccountId`] and [`address::AccountAddress`] already
+/// reserve this space. The prefix-independent address parser does not.
+///
+/// # Errors
+/// Returns the original decode budget refusal or a size overflow.
+pub fn reserve_account_literal_json_decode(literal: &str) -> Result<(), norito::json::Error> {
     let bytes =
         commitment::i105_decode_scratch(literal).ok_or(norito::json::Error::DecodeResourceLimit)?;
     norito::core::reserve_decode_allocation(bytes).map_err(|error| {

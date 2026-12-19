@@ -341,6 +341,8 @@ impl QueueLaneTransactions {
         let Some(merge_budget) = super::merge::MergeBudget::at(view.world(), next_height) else {
             return Ok((Vec::new(), None));
         };
+        let fresh_capacity = merge_budget
+            .fresh_capacity(self.queue.reserved_ballot_slots(view.world().parameters()));
         // Inspect shared queue handles; only the selected inputs are copied below.
         let window = crate::sumeragi::payload::queue_scan_limit(merge_budget.capacity);
         let scan = *self.scan.lock();
@@ -355,7 +357,7 @@ impl QueueLaneTransactions {
         let wall_time = self.time_source.now();
         let mut future = scan.saw_future;
         for transaction in pending {
-            if selected.len() == merge_budget.capacity {
+            if selected.len() == fresh_capacity {
                 break;
             }
             if skip.contains(&transaction.hash_as_entrypoint()) {
@@ -386,8 +388,7 @@ impl QueueLaneTransactions {
             let count = selected.len().saturating_add(1);
             // SPEC: §13.4 HC819 — lane selection bounds a frame by its merged slot cost.
             if !cfg!(all(test, sumeragi_core_mutation = "HC819"))
-                && merge_budget.frame_cost(count, lane_payload_bound(next, count))
-                    > merge_budget.capacity
+                && merge_budget.frame_cost(count, lane_payload_bound(next, count)) > fresh_capacity
             {
                 continue;
             }

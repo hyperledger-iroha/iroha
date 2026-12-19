@@ -393,8 +393,10 @@ The advertised layout determines every length prefix.
   Borrowed slices stream without copying their backing bytes.
 - Other sequences use `[len][payload]` for each element, except for the
   [dense byte sequences](#dense-layout-header-minor-1) described above.
-  In dense layout, `write_element_slice` writes byte runs directly from the
-  source slice with the same write boundaries and charges as the iterator.
+  `write_element_slice` reads byte runs directly from the source slice.
+  Dense writes them raw. Minor 0 frames up to 256 bytes per write, using
+  the same length-one prefixes, write boundaries and charges as the iterator.
+  A full run includes the charge for the next byte when one is available.
   `SmallVec` always frames its elements, with fixed-width prefixes in both
   minor-0 layouts and varints in dense.
 

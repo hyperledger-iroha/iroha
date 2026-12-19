@@ -960,6 +960,82 @@ fn ordinary_sccp_admission_needs_no_history_but_exempt_shapes_bind_original_time
 }
 
 #[test]
+fn sccp_pause_queue_rechecks_reserve_at_the_committed_tip_and_original_bond_floor() {
+    use crate::smartcontracts::isi::sccp::{
+        pause_record::RetainedSccpPausePanel,
+        store,
+        test_support::{sample_pause_panel, sample_route, signed_sccp_chain},
+    };
+    use iroha_data_model::{
+        IntoKeyValue, Registrable, account::Account, bridge::SccpNetworkV1,
+        isi::sccp::EndorseSccpFastPauseV1, sccp::registry::SccpRouteActivationV1,
+    };
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+
+    let mut chain = signed_sccp_chain(std::num::NonZeroU64::new(1_000).unwrap(), |config| {
+        config.governance = Some(iroha_config::parameters::actual::Governance {
+            citizenship_bond_amount: 10_u64.into(),
+            ..Default::default()
+        });
+    });
+    chain.commit_at(2_000, Vec::new());
+    let network = SccpNetworkV1::EthereumMainnet;
+    let mut panel = sample_pause_panel(1);
+    assert_eq!(panel.accept_until_ms, 2_000);
+    panel.drawn[18] = ALICE_ID.clone();
+    panel.accepted = [ALICE_ID.clone()].into_iter().collect();
+    chain.setup_world_at(3_000, |tx| {
+        let (_, account) = Account::new(ALICE_ID.clone())
+            .build(&ALICE_ID)
+            .into_key_value();
+        tx.world.accounts.insert(ALICE_ID.clone(), account);
+        let retained =
+            RetainedSccpPausePanel::admit(&panel, tx.sccp_evidence_preparation_budget()).unwrap();
+        store::pause_panel::set(tx, Some(retained));
+        let mut route = sample_route(network);
+        route.revisions.get_mut(&1).unwrap().activation = SccpRouteActivationV1::Bidirectional;
+        store::routes::insert(tx, network, route).unwrap();
+    });
+    let signed = chain.sign(
+        &ALICE_KEYPAIR,
+        [EndorseSccpFastPauseV1 {
+            network_id: chain.network_id(),
+            network,
+            panel_id: panel.primary_id,
+            head: 0,
+            incident_digest: [7; 32],
+        }
+        .into()],
+        1_999,
+    );
+    // Both the queue clock and the fee horizon precede reserve replacement.
+    let (_, time) = TimeSource::new_mock(Duration::from_millis(1_999));
+    let queue = Queue::test(config_factory(), &time);
+    for amount in [9_u64, 10, 9] {
+        chain.setup_world_at(3_000, |tx| {
+            tx.world.citizens.insert(
+                ALICE_ID.clone(),
+                crate::state::CitizenshipRecord::new(ALICE_ID.clone(), amount.into(), 1),
+            );
+        });
+        let view = chain.state().view();
+        let mut access = EagerAdmissionStateAccess::new(&view, 3, 1_999);
+        let admission = access.sccp_exempt_admission(&queue, &signed);
+        if amount == 10 {
+            assert!(
+                matches!(admission, Ok(None)),
+                "endorsements still pay the ordinary fee"
+            );
+        } else {
+            assert!(matches!(admission,
+                Err(Error::NexusFeeAdmissionRejected { code: FeeRejectionCode::OperationNotAllowed, reason })
+                    if reason.contains("currently eligible seat holder")));
+        }
+    }
+    assert_eq!((queue.active_len(), queue.queued_len()), (0, 0));
+}
+
+#[test]
 fn public_pause_admission_checks_authority_and_original_time_before_fee_exemption() {
     use crate::smartcontracts::isi::sccp::{admission, hold::SccpCommittedTimeError};
     use iroha_data_model::{

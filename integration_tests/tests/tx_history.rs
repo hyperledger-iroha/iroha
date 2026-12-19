@@ -22,8 +22,9 @@ use iroha_primitives::nonzero;
 use iroha_test_network::*;
 use iroha_test_samples::ALICE_ID;
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method, Uri,
-    canonical_network_request_signature_message, signature_header_value,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    Uri, canonical_network_request_signature_message, canonical_public_key_header_value,
+    signature_header_value,
 };
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -860,6 +861,10 @@ fn authenticated_get(
         .header(
             HEADER_ACCOUNT,
             client.account_client().authority().to_canonical_hex()?,
+        )
+        .header(
+            HEADER_PUBLIC_KEY,
+            canonical_public_key_header_value(client.client().key_pair().public_key())?,
         )
         .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
         .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())

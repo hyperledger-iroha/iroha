@@ -3538,6 +3538,27 @@ SccpPausePanelV1 { panel_seq: u64, pulse_id: [u8; 32], seated_height: u64, seate
   budget. Seating freezes and retains no bond: a seat holder whose bond falls
   below the floor, or who is slashed or suspended, only stops counting at the
   next eligibility recheck.
+- **Parent and current observations.** G0 takes account existence, citizenship
+  and restrictions from the same pre-block World and evaluates expiry at the
+  authenticated parent timestamp. The citizenship owner must match the account.
+  A restriction is a native Parliament cell under
+  `sc/native/parliament_citizen_v1/{slashed_until_ms,suspended_until_ms}/`
+  followed by the lowercase hex of the complete account ID bytes. V1 specifies
+  one fixed-width Norito `u64` exclusive deadline in milliseconds. Absence
+  means unrestricted. A zero, truncated or trailing value excludes that member.
+  User contracts cannot update these cells. No issuer is authorized by this
+  reader. Validator penalties, referendum locks and the chain-wide fast-pause
+  suspension have separate effects.
+  The governance score is the first 32 bytes of
+  `Blake2b512("iroha:beacon-sortition:v1:sccp:pause-panel|" ‖ seed ‖ Encode(account))`.
+  Visit keys in canonical order, retain the largest `3k` scores and break ties
+  by ascending account. A local resource refusal discards the overlay for
+  retry of the identical block. It cannot produce an unavailable-panel event.
+  Admission and reads use the committed tip. Execution, G2 certification and
+  G3 enactment each observe their current World at the block time. Each uses
+  the current `k` and quorum. If a parameter change leaves the draw outside
+  `[2k, 3k]`, G2 and G3 conclude `PanelChanged`. A still-compatible draw
+  uses the new seat boundaries and rechecks the role of every endorser.
 - **Seats and acceptance.** `AcceptSccpPausePanelSeatV1 { panel_seq }` is an
   account-signed transaction from a drawn member, paying the ordinary fee; it
   records acceptance (`SccpPausePanelSeatAccepted`), and an endorsement by a
@@ -7125,8 +7146,9 @@ because only `iroha_crypto` produces that transcript.
    enactment and blockless lapse), per-revision hold and Parliament release,
    and original live finalize/control/void bundles cannot run end to end before
    the qualified post-quantum Parliament ballot supplies genuine authority and
-   routes. Its draw, eligibility, casting-open anchor and shared-pass positions
-   are external dependencies. The harness supplies no launch bypass.
+   routes. The parent draw, current eligibility, casting-open anchor and
+   shared-pass positions have component coverage. The harness supplies no
+   launch bypass.
 
 ### 11.5 Required tests
 
@@ -7373,13 +7395,13 @@ still missing is named separately from external authority and audit gates.
 | Self-contained penalty records, L3 release gate and daemon L1 refusal (§4.8–§4.9) | Implemented forgery evidence, immutable offence ownership, closed penalty records, liability release checks and configuration refusal. Unit tests and the four-peer earlier-generation forgery scenario cover delayed penalty/stake reduction. On the SCCP paths, the forgery event graph, penalty actions and slash amounts, evidence decode bounds, the certified-prefix authority, metadata and RS16 scratch, the BLS pairing scratch and the snapshot evidence index and comparison are charged to the captured original pool; exhaustion and allocator failure are typed local refusals that keep the original source (registered mutation controls in the reserved HC900–HC999 block). Dependency owned by the Sumeragi workstream (`specs/sumeragi_goals.md` S8/H3): original-pool custody of the block carrier for consensus effects, the live World evidence table, the generic staking and asset State tables, the vendored Concread trees and a shared admitted AccountId parser. External gate: liability audit. |
 | Committee generations, anchors, `X`, degradation/resync and pruning (§4.2, §4.5, §4.6, §4.11) | Implemented retained current/undo custody, genesis/key/heartbeat/resync transitions, destination clearance, original-parent anchors and sealed X publication. Tests cover bounded pruning, sparse generations and pending-penalty retention. Current-candidate combined qualification remains required. |
 | Shared Keepalive, `governance_due`, positions and millisecond clock (§4.7) | Implemented SCCP due predicates, quotas, certified-time handling and positioned rank-3 pause/reconciliation consumers, with boundary tests. Rank three and the pause enactments are items of the one positioned pass that Parliament's owner begins (`sccp::governance_clock::SccpPassOwnerV1`): they share its budget and positions with ranks 0–2, and `governance_due` reads Parliament's terms from that owner. A root whose selection does not install the anonymous family has no Parliament term; an observation that cannot be made is never an empty due set. The due index is bounded by `K`. Qualify keeper progress under full admitted load. |
-| Control leaf and fast-pause track (§3.4, §4.14.6–§4.14.7) | Implemented pause-only consumers for funded panels, acceptance/replacement, endorsements, certification, suspension, capacity/nonce checks, enactment, expiry and selective lift. Tests and shared fixtures bind certificate id/effect/s0 and the original pulse. External gates: qualified Parliament eligibility/draw, casting-open authority and shared-pass positions for the complete lifecycle. |
+| Control leaf and fast-pause track (§3.4, §4.14.6–§4.14.7) | G0 seats the independent panel from the original boundary pulse and parent electorate. Current checks cover reserve replacement, endorsement, certification and enactment. Expiry, suspension, capacity/nonce checks and selective lift remain pause-only. End-to-end lifecycle qualification requires an authorized route. |
 | Liability clock, L5, evidence and L1 checks (§4.8–§4.9) | Implemented parent-time clamping, generation parameter bounds, keeper L5 progress, forgery floors and release guards, with shared liability fixtures and component tests. External gates: liability audit and ballot-authorized monetary deployment/value qualification. |
 | Per-revision holds, quarantine and reconciliation (§4.10) | Implemented permanent causes, monotone floors, proof-window accounting and bounded due settlement, with forged-mint, reservation and refused-credit tests. External gates: qualified Parliament enactment/shared-pass authority and reconciliation audit. |
 | Launch gates (§10.2) | The root and release checks both return `false` without approved evidence. The separately checked latency is absent. Tests refuse proposal/registration without authority. Production genesis omits the §4.14.8 operator, and genesis creates no routes. Opening the Parliament gates requires the external qualified post-quantum ballot and authenticated shared pass. |
 | SCCP-owned governance specification | Implemented contract in this specification and `specs/governance_pipeline.md`: SCCP consumes certificate id, effect hash and source-bound casting-open s0, with no Parliament key or certificate cryptography in SCCP. The shared pass and G3 adapter require independent qualification. |
 | First-release retirement | Implemented removal of TRON, EIP-712 attestations, attestor rosters, bridge-key files/signature sets and obsolete readers. Live OpenAPI, inventory and test descriptions name native finality. Remaining rejection/removal references, native validator schedules and ordinary EVM signing/recovery serve distinct current purposes. |
-| Parliament post-quantum ballot | External launch dependency. Proof components do not supply the qualified binding ballot, authoritative eligibility/draw/due positions, casting-open anchor or finite attempt-latency contract. Both SCCP launch gates stay false until those authorities are integrated and qualified. |
+| Parliament post-quantum ballot | The shared pass supplies positions and the Policy Jury opening anchor. Both launch gates remain closed pending binding ballot qualification and a signed finite attempt-latency contract. Standing-panel eligibility confers no binding authority. |
 
 **Allocation boundary.** Original-pool custody is implemented for the penalty,
 forgery, certified-prefix, BLS and snapshot paths listed above. Settlement
@@ -7483,9 +7505,9 @@ version, since no backward compatibility is required).
    An epoch-length term remains a supported Parliament parameter change.
 2. **Parliament authority integration.** SCCP consumes the certificate id,
    effect hash and original casting-open `s0` through the implemented narrow
-   interface. The Parliament owner must still supply the qualified ballot,
-   standing-panel eligibility and draw, and service evidence for the attempt
-   bound. Qualify G1–G3 ordering, remaining capacity and original positions
+   interface. The Parliament owner must still supply the qualified ballot
+   and service evidence for the attempt bound. Qualify the independent
+   panel, G1–G3 ordering, remaining capacity and original positions
    together. The adapter refuses an unavailable casting-open anchor.
 3. **Reconciliation (launch blocker).** R1–R6 (§4.10) are normative: the
    quarantine's hold on settlement ends when enrollment closes. Registered

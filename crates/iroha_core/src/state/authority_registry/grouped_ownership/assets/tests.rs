@@ -390,7 +390,7 @@ fn predecessor_partition_search_charges_masked_current_and_absent_undo_rows() {
                 &ALICE_ID,
                 &definition("coin"),
                 nonzero,
-                &mut AssetBalanceWork::bounded(218)
+                &mut AssetBalanceWork::bounded(282)
             ),
             Err(GroupedOwnershipError::WorkLimit)
         );
@@ -401,7 +401,7 @@ fn predecessor_partition_search_charges_masked_current_and_absent_undo_rows() {
                 &ALICE_ID,
                 &definition("coin"),
                 nonzero,
-                &mut AssetBalanceWork::bounded(219)
+                &mut AssetBalanceWork::bounded(283)
             ),
             Ok(false)
         );

@@ -2,10 +2,8 @@
 use super::*;
 
 fn directory() -> (tempfile::TempDir, PathBuf) {
-    let temporary = tempfile::Builder::new()
-        .prefix(".portable-signer-journal-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
+    let temporary =
+        crate::runtime_credential::credential_fixture_directory(".portable-signer-journal-");
     let private = PrivateDirectory::open_or_create(temporary.path().join("receipts")).unwrap();
     let path = private.path().to_owned();
     drop(private);

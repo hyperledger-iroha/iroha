@@ -440,6 +440,18 @@ impl MergeBudget {
         }
     }
 
+    /// Target for fresh lane frames and additional merge work. Give the
+    /// verified ballot partition its reserved slots and keep one direct input
+    /// opportunity alongside it. This never reprices an already certified
+    /// frame or changes the validation budget or bytes per slot.
+    pub(super) fn fresh_capacity(self, slots: usize) -> usize {
+        if slots == 0 {
+            self.capacity
+        } else {
+            self.capacity.saturating_sub(slots.saturating_add(1))
+        }
+    }
+
     /// Slots a fresh merged lane block with `transactions` inputs and lane payload length
     /// `payload_len` takes: its inputs, or its executed bytes (`payload_len` and
     /// [`MERGED_INPUT_OVERHEAD_BYTES`] per input) in slots, whichever is larger. A block without
@@ -929,6 +941,7 @@ pub fn propose<V: StateReadOnly>(
         return Ok(MergeProposal::default());
     };
     let capacity = budget.capacity;
+    let fresh_capacity = budget.fresh_capacity(request.direct_inputs.unwrap_or_default());
     request.admit(&view.execution_budget())?;
     let start = usize::try_from(height % u64::try_from(active.len()).unwrap_or(1)).unwrap_or(0);
     // Each authenticated frame costs a read even when its inputs have gone stale.
@@ -981,10 +994,14 @@ pub fn propose<V: StateReadOnly>(
                 Some((cost, batch)) => (cost, batch.transactions.as_slice()),
                 None => (0, &[][..]),
             };
-            if used.saturating_add(cost) > capacity {
+            // Honor the first indivisible certified frame even when it was
+            // created before the reservation. Leave the rest of the prefix
+            // in its lane for later heights. Stale frames still cost no slots.
+            let next = used.saturating_add(cost);
+            if next > capacity || (used != 0 && cost != 0 && next > fresh_capacity) {
                 break;
             }
-            used = used.saturating_add(cost);
+            used = next;
             time_floor_ms = time_floor_ms.max(time_floor(fresh));
             end = Some((lane_height, block));
         }

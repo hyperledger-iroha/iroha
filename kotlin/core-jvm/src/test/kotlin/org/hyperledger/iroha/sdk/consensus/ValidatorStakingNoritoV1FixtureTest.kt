@@ -219,6 +219,38 @@ class ValidatorStakingNoritoV1FixtureTest {
     }
 
     @Test
+    fun rebindAndBeaconRecordsRejectMalformedIdentitiesAndSignatures() {
+        val rows = fixtureRows()
+        val rebind = fields(rows.getValue("rebind_peer"))
+        for (signature in listOf(
+            uint(0, 64), uint(-1, 64), rebind[3] + byteArrayOf(0),
+            vector(List(64) { byteArrayOf(0) }),
+            uint(1, 64) + record(listOf(byteArrayOf(1, 2))),
+        )) {
+            assertFails { ValidatorStakingNoritoV1.RebindPeer.decode(replacing(rebind, 3, signature)) }
+        }
+        for (index in listOf(1, 2)) {
+            assertFails {
+                ValidatorStakingNoritoV1.RebindPeer.decode(replacing(rebind, index, rebind[index] + byteArrayOf(0)))
+            }
+        }
+        val transcript = fields(rows.getValue("dkg_transcript"))
+        for (index in 3..6) {
+            val records = vectorFields(transcript[index]).toMutableList()
+            val signed = fields(records[0])
+            // The rebind fixture contains a valid Ed25519 envelope. DKG requires BLS-normal.
+            for (signature in listOf(rebind[3], vector(List(96) { byteArrayOf(0) }))) {
+                records[0] = replacing(signed, signed.lastIndex, signature)
+                assertFails {
+                    ValidatorStakingNoritoV1.DkgTranscript.decode(replacing(transcript, index, vector(records)))
+                }
+            }
+        }
+        val recipient = fields(vectorFields(transcript[4])[0])
+        assertFails { ValidatorStakingNoritoV1.DkgRecipientKey.decode(replacing(recipient, 1, rebind[2])) }
+    }
+
+    @Test
     fun monetaryBindingsRejectMalformedPeerHashAndExposure() {
         val rows = fixtureRows()
         fun assertRejected(kind: String, tag: Long, body: List<ByteArray>) {
@@ -264,13 +296,49 @@ class ValidatorStakingNoritoV1FixtureTest {
     }
 
     @Test
+    fun monetaryPlanRequiresActiveTenureAndSufficientSlashableExposure() {
+        val rows = fixtureRows()
+        for (kind in listOf("monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan")) {
+            val plan = fields(rows.getValue(kind))
+            val variant = plan[5]
+            val binding = fields(fields(variant.copyOfRange(4, variant.size))[0])
+            val zero = variant.copyOf(4) + record(listOf(replacing(binding, 0, uint(0, 64))))
+            assertFails { ValidatorStakingNoritoV1.MonetaryPlan.decode(replacing(plan, 5, zero)) }
+        }
+
+        val slash = fields(rows.getValue("monetary_slash_plan"))
+        fun payload(amount: ByteArray, exposure: ByteArray): ByteArray {
+            val plan = slash.toMutableList()
+            plan[4] = amount
+            plan[5] = uint(3, 32) + record(listOf(record(listOf(uint(201, 64), exposure))))
+            return record(plan)
+        }
+        val one = quantity(byteArrayOf(1), 0)
+        val justOver = quantity(byteArrayOf(101), 2)
+        val wide = quantity(ByteArray(50) + byteArrayOf(1), 0)
+        val wider = quantity(byteArrayOf(1) + ByteArray(49) + byteArrayOf(1), 0)
+        for (bytes in listOf(
+            payload(justOver, justOver), payload(justOver, quantity(byteArrayOf(2), 0)),
+            payload(one, justOver), payload(wide, wide),
+        )) {
+            assertContentEquals(bytes, ValidatorStakingNoritoV1.MonetaryPlan.decode(bytes).encode())
+        }
+        for (bytes in listOf(
+            payload(one, quantity(byteArrayOf(), 0)), payload(one, quantity(byteArrayOf(99), 2)),
+            payload(justOver, one), payload(wider, wide),
+        )) {
+            assertFails { ValidatorStakingNoritoV1.MonetaryPlan.decode(bytes) }
+        }
+    }
+
+    @Test
     fun monetaryBindingsPreserveUnsignedHeightAndOwnedValues() {
         val rows = fixtureRows()
         for ((kind, tag) in listOf("monetary_bond_plan" to 1L, "monetary_unbond_plan" to 2L, "monetary_slash_plan" to 3L)) {
             val plan = fields(rows.getValue(kind)).toMutableList()
             val variant = plan[5]
             val binding = fields(fields(variant.copyOfRange(4, variant.size))[0]).toMutableList()
-            for (height in listOf(0L, -1L)) {
+            for (height in listOf(1L, -1L)) {
                 binding[0] = uint(height, 64)
                 plan[5] = uint(tag, 32) + record(listOf(record(binding)))
                 val bytes = record(plan)
@@ -518,6 +586,8 @@ class ValidatorStakingNoritoV1FixtureTest {
             replacing(claim, 0, ByteArray(31) { 0x77 }),
             replacing(claim, 0, ByteArray(33) { 0x77 }),
             replacing(claim, 0, record(List(32) { byteArrayOf(0x77) })),
+            replacing(claim, 1, byteArrayOf(1)),
+            replacing(claim, 1, claim[1] + byteArrayOf(0)),
             replacing(claim, 5, quantity(byteArrayOf(), 0)),
             replacing(claim, 3, scopedSource),
             replacing(claim, 4, replacing(destination, 1, record(List(16) { byteArrayOf(9) }))),

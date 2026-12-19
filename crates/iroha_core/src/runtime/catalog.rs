@@ -1227,6 +1227,11 @@ impl ReleaseCatalog {
             reason,
         };
         let (migration, descriptor) = self.migration_definition(module, current)?;
+        if matches!(step, MigrationStep::CutOver | MigrationStep::Retire)
+            && current.active.binary_search(&migration).is_err()
+        {
+            return Err(fail("the migration is not active on this root".to_owned()));
+        }
         let mut successor = current.clone();
         let mut publish = Vec::new();
         let mut transitions = Vec::new();

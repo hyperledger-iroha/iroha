@@ -785,6 +785,34 @@ fn the_block_budget_charges_one_reservation_and_the_copied_bytes_per_ballot() {
 }
 
 #[test]
+fn a_small_actual_context_cannot_take_another_reserved_proposal_slot() {
+    let (mut rows, _) = deliberating();
+    let limit = iroha_data_model::parameter::ParliamentBallotParametersV1::MIN_VERIFIER_INPUT_BYTES;
+    rows.ballot_budget = Some((8, 2 * limit - 1));
+    let state = rows.state();
+    let view = state.view();
+    let world = view.world();
+    let mut full = BallotBlockBudgetV1::of(world.parameters()).unwrap();
+    let mut honest = full.for_proposal();
+    assert_eq!(full.proposal_slots(), 1);
+    let one = verifier_input_bytes(
+        |scope| world.parliament_anonymous_boards().get(scope),
+        &envelope(AYE_0),
+    )
+    .unwrap();
+    assert!(2 * one < 2 * limit - 1);
+    full.charge(one).unwrap();
+    full.charge(one).unwrap();
+    honest.charge(one).unwrap();
+    let remaining = honest;
+    assert!(matches!(
+        honest.charge(one),
+        Err(BallotBudgetErrorV1::Reservations { .. })
+    ));
+    assert_eq!(honest, remaining);
+}
+
+#[test]
 fn a_charge_that_does_not_fit_takes_nothing() {
     let parameters = iroha_data_model::parameter::Parameters::default();
     let mut budget = BallotBlockBudgetV1::of(&parameters).expect("the default policy");

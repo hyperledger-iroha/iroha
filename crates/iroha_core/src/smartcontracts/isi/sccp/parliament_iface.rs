@@ -280,16 +280,77 @@ impl<'world> PauseDraw<'_, 'world> {
             && self.seed == seed
     }
 }
-/// TODO: supply the Parliament-owned canonical parent citizen snapshot and existing draw.
-/// Unavailable dependency is a governance-local wait, not an empty candidate population.
+/// Authorize exactly the G0 draw of this block. A missing pulse never
+/// reaches this function. Local inability to compute a scheduled draw must
+/// retry the original overlay, never skip to a different boundary.
 pub(super) fn pause_draw<'a, 'world>(
-    _: &'a crate::state::WorldBlock<'world>,
-    _: [u8; 32],
-    _: u64,
-    _: [u8; 32],
-    _: usize,
-) -> Result<PauseDraw<'a, 'world>, super::keepalive::DueWorkUnavailable> {
-    Err(super::keepalive::DueWorkUnavailable)
+    state: &'a crate::state::StateBlock<'world>,
+    pulse_id: [u8; 32],
+    sequence: u64,
+    seed: [u8; 32],
+    k: usize,
+) -> Result<PauseDraw<'a, 'world>, crate::execution_attempt::ExecutionDeferred> {
+    use crate::{governance::pause_panel::parent_draw, state::StateReadOnly};
+    use iroha_data_model::sccp::events::SccpPausePanelUnavailableReasonV1;
+    use ivm::error::ExecutionDeferral::LocalInvariantViolation;
+
+    let world = &state.world;
+    let pulse = state
+        .sumeragi_schedule
+        .original_native_pulse()
+        .ok_or(LocalInvariantViolation)?;
+    let parent = state
+        .native_execution_tip()
+        .ok_or(LocalInvariantViolation)?;
+    let expected: [u8; 32] = *iroha_crypto::Hash::new_from_chunks(&[
+        b"sccp/pause-panel/v1",
+        state.network_id().as_bytes(),
+        &pulse.pulse_id,
+        &sequence.to_be_bytes(),
+    ])
+    .as_ref();
+    let previous = super::store::pause_panel::get(world).as_ref();
+    if pulse_id != pulse.pulse_id
+        || pulse.network_id != *state.network_id()
+        || parent.root_scope() != iroha_data_model::block::consensus::SumeragiRootScope::Global
+        || pulse.height != state._curr_block.height().get()
+        || parent.height().checked_add(1) != Some(pulse.height)
+        || seed != expected
+        || !matches!(k, 5 | 7 | 9)
+        || super::store::parameters::get(world)
+            .as_ref()
+            .map(|p| p.fast_pause_panel_seats as usize)
+            != Some(k)
+        || previous.is_some_and(|panel| state._curr_block.creation_time_ms < panel.term_ends_at_ms)
+        || previous.map_or(Some(1), |panel| panel.panel_seq.checked_add(1)) != Some(sequence)
+    {
+        return Err(LocalInvariantViolation.into());
+    }
+    let mut draw = PauseDraw {
+        source: world,
+        pulse_id,
+        sequence,
+        seed,
+        members: [None; 27],
+        count: 0,
+        unavailable: None,
+    };
+    match parent_draw(
+        world,
+        &state.gov.citizenship_bond_amount,
+        parent.creation_time_ms(),
+        &seed,
+        &mut draw.members[..3 * k],
+    ) {
+        Ok(Some(count)) => draw.count = count,
+        Ok(None) => draw.unavailable = Some(SccpPausePanelUnavailableReasonV1::SnapshotTooLarge),
+        Err(error) => {
+            return Err(error
+                .local_refusal()
+                .map_or_else(|| LocalInvariantViolation.into(), Into::into));
+        }
+    }
+    Ok(draw)
 }
 
 /// Eligibility for exactly one borrowed World, panel graph and observation time.
@@ -318,16 +379,39 @@ impl<W: crate::state::WorldReadOnly + ?Sized> PauseEligibility<'_, W> {
         Ok(self.members)
     }
 }
-/// Read citizenship, bond, slash, suspension and active-account eligibility at the exact
-/// observation. TODO: connect the Parliament-owned eligible-citizen producer once landed.
+/// Recompute at every endorsement, certification and enactment. Only the
+/// current retained graph may be observed, including at a native query cut.
 pub(super) fn pause_eligibility<'a, W: crate::state::WorldReadOnly + ?Sized>(
-    _: &'a W,
-    _: &'a super::pause_record::PausePanelBody,
-    _: u64,
+    world: &'a W,
+    panel: &'a super::pause_record::PausePanelBody,
+    time: u64,
+    minimum_bond: &iroha_primitives::numeric::Quantity,
 ) -> Result<PauseEligibility<'a, W>, super::Error> {
-    Err(super::Error::InvariantViolation(
-        "SCCP Parliament citizen eligibility is unavailable".into(),
-    ))
+    let k = super::store::parameters::get(world)
+        .as_ref()
+        .map(|p| p.fast_pause_panel_seats as usize);
+    if !super::store::pause_panel::get(world)
+        .as_ref()
+        .is_some_and(|stored| core::ptr::eq(&**stored, panel))
+        || time < panel.seated_at_ms
+        || !k.is_some_and(|k| super::fast_pause::panel_fits(panel, k))
+    {
+        return Err(super::Error::InvariantViolation(
+            "SCCP eligibility requires the current seated panel".into(),
+        ));
+    }
+    let mut members = 0;
+    for (i, account) in panel.drawn.iter().enumerate() {
+        if crate::governance::pause_panel::eligible_now(world, account, minimum_bond, time) {
+            members |= 1_u32 << i;
+        }
+    }
+    Ok(PauseEligibility {
+        world,
+        panel,
+        time,
+        members,
+    })
 }
 
 #[cfg(test)]
@@ -403,18 +487,66 @@ mod tests {
     }
 
     #[test]
+    fn pause_eligibility_is_bound_to_the_original_world_panel_and_time() {
+        use crate::smartcontracts::isi::sccp::{
+            pause_record::RetainedSccpPausePanel,
+            store,
+            test_support::{blank_state, header, sample_pause_panel},
+        };
+        use iroha_data_model::sccp::params::SccpParametersV1;
+
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let minimum = block.gov.citizenship_bond_amount.clone();
+        let body = sample_pause_panel(1);
+        let now = body.seated_at_ms;
+        let retain =
+            || RetainedSccpPausePanel::admit(&body, &state.ivm_execution_budget()).unwrap();
+        let other = retain();
+        {
+            let mut tx = block.transaction();
+            store::parameters::set(&mut tx, Some(SccpParametersV1::taira_default()));
+            store::pause_panel::set(&mut tx, Some(retain()));
+            tx.apply();
+        }
+        let world = &block.world;
+        let panel = store::pause_panel::get(world).as_ref().unwrap();
+        assert!(pause_eligibility(world, panel, now - 1, &minimum).is_err());
+        assert!(pause_eligibility(world, &other, now, &minimum).is_err());
+        let observed = pause_eligibility(world, panel, now, &minimum).unwrap();
+        assert_eq!(observed.for_original(world, panel, now).unwrap(), 0);
+        assert!(observed.for_original(world, panel, now + 1).is_err());
+        assert!(observed.for_original(world, &other, now).is_err());
+        let second = blank_state();
+        let second_block = second.block(header(2));
+        assert!(
+            observed
+                .for_original(&second_block.world, panel, now)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn unavailable_pause_authorities_never_supply_an_empty_draw_or_eligibility() {
         use crate::smartcontracts::isi::sccp::test_support::{
             blank_state, header, sample_pause_panel,
         };
         let state = blank_state();
         let block = state.block(header(2));
-        assert!(pause_draw(&block.world, [1; 32], 1, [2; 32], 9).is_err());
+        assert!(pause_draw(&block, [1; 32], 1, [2; 32], 9).is_err());
         let panel = super::super::pause_record::RetainedSccpPausePanel::admit(
             &sample_pause_panel(1),
             &state.ivm_execution_budget(),
         )
         .unwrap();
-        assert!(pause_eligibility(&block.world, &panel, 8000).is_err());
+        assert!(
+            pause_eligibility(
+                &block.world,
+                &panel,
+                8000,
+                &block.gov.citizenship_bond_amount
+            )
+            .is_err()
+        );
     }
 }

@@ -618,6 +618,67 @@ fn det_s31f_f24_requires_the_corrupted_record_to_halt_on_restart() {
 }
 
 #[test]
+fn det_s31g_f24_requires_unanchored_restart_after_record_deletion() {
+    use super::scenario::Fault;
+
+    // Keep the original restart, but leave the installed record intact. The
+    // quorum progresses and the victim ends anchored without ever probing.
+    let mut scenario = scenarios::f24(25);
+    let before = scenario.script.len();
+    scenario
+        .script
+        .retain(|(_, fault)| !matches!(fault, Fault::DeleteRecord(_, 0)));
+    assert_eq!(scenario.script.len() + 1, before);
+    let Err(report) = run(scenario) else {
+        panic!("F24 must detect an intact record at the deletion restart");
+    };
+    assert!(
+        report.contains("expected an unanchored restart"),
+        "{report}"
+    );
+}
+
+#[test]
+fn det_s31h_f24_requires_the_deleted_replica_to_recover() {
+    use super::scenario::Fault;
+
+    // Three of the four validators still commit if the victim stays down.
+    let mut scenario = scenarios::f24(25);
+    let before = scenario.script.len();
+    scenario
+        .script
+        .retain(|(_, fault)| !matches!(fault, Fault::Restart(_)));
+    assert_eq!(scenario.script.len() + 1, before);
+    let Err(report) = run(scenario) else {
+        panic!("F24 must detect the missing restart of the deleted replica");
+    };
+    assert!(
+        report.contains("expected a live anchored replica"),
+        "{report}"
+    );
+
+    // Exercise each loss path even when the sweep is restricted to one seed.
+    // Replacing the record store or reinstalling the key loses both instances.
+    for (seed, losses) in [(1, 2), (3, 1), (4, 2), (5, 1), (6, 1), (13, 2), (25, 1)] {
+        let scenario = scenarios::f24(seed);
+        assert_eq!(
+            scenario.checks.required_reanchor.len(),
+            losses,
+            "F24 seed {seed}"
+        );
+        let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+        for &(machine, instance) in &world.checks.required_reanchor {
+            let r = world.replica_of(machine, instance).unwrap();
+            let status = world.replicas[r].host.core().unwrap().status();
+            assert!(
+                !status.unanchored && status.halted.is_none(),
+                "F24 seed {seed}"
+            );
+        }
+    }
+}
+
+#[test]
 fn det_s32d_f24_requires_the_forged_parent_to_halt_on_restart() {
     assert_f24_restart_halt(
         2,

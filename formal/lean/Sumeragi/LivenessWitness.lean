@@ -345,9 +345,9 @@ theorem skewedCutCommit :
     (initial := 0) (fun _ _ => Nat.zero_le _) (fun _ _ _ => True.intro)
 
 /-! A one-block global merge opportunity for lane slot 1 of 2. The previous
-height gives the other lane priority. At height 3 one fresh input uses the
-whole budget; the next frame waits. This reuses the full timeout/vote trace
-above, whose first leader is silent. -/
+height gives the other lane priority. At height 3 a sample of two ballots
+reduces the optional prefix to eight slots. After the silent first leader,
+view one can read two frames under the four-frame policy. Only the first fits. -/
 
 private def serviceHeight : LaneLiveness.Height :=
   ⟨committee, quorum, rotation, online, work, clock, budget, trace, history, 0, 0⟩
@@ -359,9 +359,9 @@ private def window : LaneLiveness.Window where
   native _ := serviceHeight
   core _ := serviceHeight
   frontier k := k
-  selection _ _ := .rotated 0 [1, 1]
-  maxMerge _ := 2
-  capacity _ := 1
+  selection _ _ := .rotated 0 2 [8, 3]
+  maxMerge _ := 4
+  capacity _ := 11
 
 private theorem served : LaneLiveness.Served window 1 1 where
   consensus _ _ :=
@@ -371,13 +371,27 @@ private theorem served : LaneLiveness.Served window 1 1 where
     subst k
     intro _ _ _ _ _ _
     rfl
-  fairOrigin _ _ _ _ _ _ := ⟨0, [1, 1], rfl⟩
-  positiveLimit _ _ := (by decide : 0 < 2)
+  fairOrigin _ _ _ _ _ _ := ⟨0, 2, [8, 3], rfl⟩
+  positiveLimit _ _ := (by decide : 0 < 4)
 
 private theorem reads : LaneLiveness.ReadableThrough window 1 1 := by
-  intro k _ _ _ x used costs _ selected
+  intro k _ _ _ x used demand costs _ selected
   cases selected
-  exact ⟨1, [1], rfl, Nat.le_refl 1⟩
+  exact ⟨8, [3], rfl, (by decide : 8 ≤ 11)⟩
+
+/-- The verified two-ballot fixture holds back the second frame while the original
+full-width frame and zero-cost frames still advance. A new empty offer releases the prefix. -/
+theorem ballotReservation :
+    LaneLiveness.packed 1 0 2 0 [1, 1] = 1 ∧
+    LaneLiveness.freshCapacity 11 2 = 8 ∧
+    LaneLiveness.packed 11 2 2 0 [8, 3] = 1 ∧
+    LaneLiveness.packed 11 0 2 0 [8, 3] = 2 ∧
+    LaneLiveness.packed 11 2 4 0 [0, 11, 0, 1] = 3 ∧
+    LaneLiveness.packed 11 2 3 0 [9, 0, 1] = 2 ∧
+    LaneLiveness.packed 11 2 3 0 [5, 3, 1] = 2 ∧
+    LaneLiveness.packed 11 2 1 0 [0, 1] = 1 ∧
+    LaneLiveness.packed 11 12 2 0 [1, 1] = 1 ∧
+    LaneLiveness.Selection.count 2 11 false (.rotated 8 2 [0, 3]) = 1 := by decide +kernel
 
 /-- The bounds and origin assumptions are jointly satisfiable at a real first
 turn of the abstract merge scheduler. The honest quorum commits after a failed

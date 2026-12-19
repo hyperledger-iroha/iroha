@@ -8,6 +8,7 @@ import {
   nexusPayloadHashHex,
 } from "../src/nexusApp.js";
 import { NetworkId } from "../src/networkId.js";
+import { ToriiBrowserClient } from "../src/toriiBrowserClient.js";
 import {
   browserSignedTransactionHashHex,
   finalizeBrowserSignedTransaction,
@@ -1844,6 +1845,168 @@ test("NexusAppClient rejects Torii hash mismatches and maps submit/status failur
   );
 });
 
+test("NexusAppClient waits through ToriiBrowserClient with default options and an observer", async () => {
+  const hash = fixtureSignedTransactionHashHex;
+  const methods = [];
+  const toriiClient = new ToriiBrowserClient("https://torii.example", {
+    networkPrefix: fixtureChainDiscriminant,
+    async fetchImpl(url, { method }) {
+      methods.push(method);
+      if (method === "POST") {
+        return new Response(null, {
+          status: 202,
+          headers: { "x-iroha-entrypoint-hash": hash, "x-iroha-signed-transaction-hash": hash },
+        });
+      }
+      assert.equal(new URL(url).searchParams.get("hash"), hash);
+      return Response.json({
+        hash, scope: "global", resolved_from: "state", status: { kind: "Applied", block_height: 5 },
+      });
+    },
+  });
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant, signingPublicKey: fixturePublicKey, toriiClient,
+  });
+  const observed = [];
+  const onStatus = (kind, payload, attempt) => {
+    observed.push([kind, payload.hash, attempt]);
+    payload.status.kind = "Rejected";
+  };
+  for (const options of [undefined, { onStatus }]) {
+    const receipt = await client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, options);
+    assert.equal(receipt.status.status.kind, "Applied");
+    assert.equal(receipt.status.status.block_height, 5);
+  }
+  assert.deepEqual(methods, ["POST", "GET", "POST", "GET"]);
+  assert.deepEqual(observed, [["Applied", hash, 1]]);
+});
+
+for (const [kind, code] of [
+  ["Rejected", "transaction_rejected"],
+  ["Expired", "transaction_rejected"],
+  ["Queued", "status_wait_timeout"],
+]) {
+  test(`NexusAppClient preserves ${kind} from an injected ToriiBrowserClient`, async () => {
+    const hash = fixtureSignedTransactionHashHex;
+    const observation = {
+      hash, scope: "global", resolved_from: kind === "Queued" ? "queue" : "state",
+      status: { kind, block_height: 5 },
+    };
+    const toriiClient = new ToriiBrowserClient("https://torii.example", {
+      networkPrefix: fixtureChainDiscriminant,
+      fetchImpl: async () => Response.json(observation),
+    });
+    toriiClient.submitTransaction = async () => null;
+    const client = new NexusAppClient({
+      chainDiscriminant: fixtureChainDiscriminant, signingPublicKey: fixturePublicKey, toriiClient,
+    });
+    await assert.rejects(client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, {
+      maxAttempts: 1,
+    }), (error) => {
+      assert.equal(error.code, code);
+      assert.equal(error.signedTransactionHashHex, hash);
+      assert.equal(error.submissionState, "submitted");
+      assert.deepEqual(error.status, kind === "Queued" ? observation : kind);
+      assert.equal(error.cause.hashHex, hash);
+      return true;
+    });
+  });
+}
+
+test("NexusAppClient keeps unrelated waiter errors separate from its own transaction", async () => {
+  const other = "ab".repeat(32);
+  const toriiClient = new ToriiBrowserClient("https://torii.example", {
+    networkPrefix: fixtureChainDiscriminant,
+    fetchImpl: async () => Response.json({
+      hash: other, scope: "global", resolved_from: "state", status: { kind: "Rejected", block_height: 2 },
+    }),
+  });
+  const foreign = await toriiClient.waitForTransactionStatus(other, { maxAttempts: 1 }).catch((error) => error);
+  assert.equal(foreign.status, "Rejected");
+  toriiClient.submitTransaction = async () => null;
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant, signingPublicKey: fixturePublicKey, toriiClient,
+  });
+  for (const failure of [foreign, Object.assign(new Error(), {
+    name: foreign.name, hashHex: fixtureSignedTransactionHashHex, status: "Rejected",
+  })]) {
+    toriiClient.waitForTransactionStatus = async () => { throw failure; };
+    await assert.rejects(client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature), {
+      code: "status_wait_failed", cause: failure, signedTransactionHashHex: fixtureSignedTransactionHashHex,
+    });
+  }
+});
+
+for (const transport of ["NexusAppClient", "ToriiBrowserClient"]) {
+  const submitWithWaiter = (waiter, options) => {
+    const toriiClient = new ToriiBrowserClient("https://torii.example", {
+      networkPrefix: fixtureChainDiscriminant,
+    });
+    toriiClient.submitTransaction = async () => null;
+    toriiClient.waitForTransactionStatus = waiter;
+    if (transport === "ToriiBrowserClient") {
+      return toriiClient.submitTransactionAndWait(fixtureSignedTransaction, options);
+    }
+    const client = new NexusAppClient({
+      chainDiscriminant: fixtureChainDiscriminant, signingPublicKey: fixturePublicKey, toriiClient,
+    });
+    return client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, options);
+  };
+
+  test(`${transport} isolates delegated status from observer edits`, async () => {
+    const rejected = authoritativeAppliedStatus();
+    rejected.status.kind = "Rejected";
+    let observed = 0;
+    await assert.rejects(submitWithWaiter(async (_hash, { onStatus }) => {
+      await onStatus("Rejected", rejected, 1);
+      return rejected;
+    }, {
+      onStatus(kind, record, attempt) {
+        observed++;
+        assert.deepEqual([kind, attempt], ["Rejected", 1]);
+        record.status.kind = "Applied";
+      },
+    }), transport === "NexusAppClient"
+      ? { code: "status_wait_non_applied" }
+      : { hashHex: fixtureSignedTransactionHashHex });
+    assert.equal(observed, 1);
+    assert.equal(rejected.status.kind, "Rejected");
+  });
+
+  test(`${transport} ignores delegated callbacks after cancellation, expiry or completion`, async (t) => {
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    for (const phase of ["abort", "snapshot", "expiry", "complete"]) {
+      const controller = new AbortController();
+      const reason = new Error("cancel wait");
+      let notify;
+      const observed = [];
+      const result = submitWithWaiter((_hash, { onStatus }) => {
+        notify = onStatus;
+        if (phase === "abort") controller.abort(reason);
+        if (phase === "expiry") now += 10;
+        const record = authoritativeAppliedStatus();
+        if (phase === "snapshot") {
+          Object.defineProperty(record, "summary", {
+            enumerable: true,
+            get() { controller.abort(reason); return "Applied"; },
+          });
+        }
+        notify("Applied", record, 1);
+        return authoritativeAppliedStatus();
+      }, {
+        timeoutMs: 10, signal: controller.signal, onStatus: (kind) => { observed.push(kind); },
+      });
+      if (phase === "complete") await result;
+      else await assert.rejects(result, (error) => phase === "expiry"
+        ? error.name === "ToriiBrowserTransactionTimeoutError" || error.code === "status_wait_timeout"
+        : error === reason || error.cause === reason);
+      notify("Applied", authoritativeAppliedStatus(), 2);
+      assert.deepEqual(observed, phase === "complete" ? ["Applied"] : [], phase);
+    }
+  });
+}
+
 test("NexusAppClient never turns a delegated refusal into a transfer receipt", async () => {
   let reads = 0;
   for (const wait of [true, false]) {
@@ -2623,12 +2786,14 @@ for (const phase of ["synchronous", "microtask", "throw", "rejection", "validati
     });
     let waits = 0;
     let submissions = 0;
+    let waiterSignal;
     const toriiClient = {
       async submitTransaction() {
         submissions += 1;
         return { hashHex: fixtureSignedTransactionHashHex };
       },
-      waitForTransactionStatus() {
+      waitForTransactionStatus(_hashHex, { signal }) {
+        waiterSignal = signal;
         waits += 1;
         const finish = () => {
           now += 10;
@@ -2647,6 +2812,10 @@ for (const phase of ["synchronous", "microtask", "throw", "rejection", "validati
       }),
       (error) => {
         assert.equal(error.code, "status_wait_timeout");
+        if (phase !== "zero budget") {
+          assert.equal(waiterSignal.aborted, true);
+          assert.equal(waiterSignal.reason, error.cause);
+        }
         assert.equal(error.submissionState, "submitted");
         assert.equal(error.signedTransactionHashHex, fixtureSignedTransactionHashHex);
         return true;

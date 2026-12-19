@@ -10,23 +10,27 @@ The relation adds no account/domain existence, quantity, reference, time,
 controller validity or embedded identifier authority.
 
 Each physical advance is prepaid. Predecessor masks scan every undo key and
-retain absent/noop entries; lookup and member scans continue after matches.
-Typed equality prepays both complete original operands: domain name+dataspace,
-NFT name, RWA hash32, borrowed AccountId controller/member/key geometry,
-Option status tag+active Name bytes and bool1. It uses borrowed typed equality,
-never point lookup, Ord, parsing, surrogate hashes or reconstructed production
-maps. Work refusal remains local preparation refusal, separate from physical
-allocation refusal and index inconsistency.
+retain absent and no-op entries. Lookup and membership scans continue after
+matches. Equality prepays both complete operands. A domain pays for its name
+and data space name. An NFT ID adds its name and an RWA ID adds a 32-byte
+hash. Each owner pays for one 50-byte `AccountId` commitment, regardless of
+account class. Status pays for its option tag and any name bytes. The frozen
+flag costs one unit. Comparisons use borrowed typed equality without reading
+keys or members, parsing, point lookup or rebuilding maps. Work refusal remains
+local to preparation, separate from allocation refusal and index inconsistency.
 
 For a no-undo singleton group the two-image cost is `8+8*ID+8*group`.
-The original fixture has domain16, NFT ID19, RWA ID48, Single Ed25519 account34,
-None status1 and bool1: NFT `432+288=720`, RWA `664+400+400=1464`; active
-Name6 status7 gives RWA1512. A Name6 absent NFT undo adds `4*44`, giving896;
-an absent RWA undo adds `6*99`, giving2058. Local per-row schedules4320/4608
-refer only to singleton/no-undo geometry with two domain components63, NFT
-Name63 or RWA Some(Name63), and Single Ed25519. They are not worst-case bounds,
-name or physical limits, numeric gas, or ledger validity rules. Larger retained
-names, controllers, memberships and undo images can require more admitted work.
+The fixture has a 16-byte domain, a 19-byte NFT ID and a 48-byte RWA ID.
+The NFT owner and domain cost `560+288=848`. The RWA owner, absent status
+and frozen flag cost `792+400+400=1592`. The six-byte status `active` raises
+the RWA total to 1640. An absent NFT undo with a six-byte name adds `4*44`
+to the original fixture for 1024. An absent RWA undo adds `6*99` for 2186.
+
+The local per-row references are 4448 for NFTs and 4736 for RWAs. Both assume
+one row, no undo and two 63-byte domain components. The NFT name and the
+present RWA status each have 63 bytes. Longer names, additional memberships
+and undo images can require more admitted work. These references set no
+physical bound, gas charge or ledger validity rule.
 
 Committed capture materializes all three NFT or four RWA native currentness
 Results before propagation. It holds the actual row encoder Result and original

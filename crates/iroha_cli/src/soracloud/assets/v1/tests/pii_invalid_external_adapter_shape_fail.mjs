@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 const SERVER_PATH = __SERVER_PATH__;
 const EXPECTED = "globalThis.__soracloudSharedStateAdapter.putIfAbsent must be a function";
@@ -23,7 +24,7 @@ const result = spawnSync(
         delete: () => {},
         entries: () => []
       };
-      await import(${JSON.stringify(SERVER_PATH)});
+      await import(${JSON.stringify(pathToFileURL(SERVER_PATH).href)});
     `
   ],
   { encoding: "utf8", timeout: 3000 }

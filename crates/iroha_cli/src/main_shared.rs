@@ -8761,7 +8761,8 @@ mod settlement {
             fn crosswalk_snapshot(contents: &str) -> ReferenceDataSnapshots {
                 let mut file = NamedTempFile::new().expect("snapshot file");
                 file.write_all(contents.as_bytes()).expect("write snapshot");
-                load_reference_crosswalk(Some(file.path()))
+                let path = file.into_temp_path();
+                load_reference_crosswalk(Some(&path))
                     .expect("load crosswalk")
                     .expect("snapshot present")
             }

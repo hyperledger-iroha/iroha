@@ -6,7 +6,8 @@
 //! it never authorizes a block, including at later views or during replay.
 //!
 //! The leader's builder peeks at the queue (it never removes transactions), keeps the queue's
-//! FIFO order, and fills the block up to the payload byte cap and the on-chain transaction cap.
+//! FIFO order within each partition, and fills the block up to the payload byte cap and the
+//! on-chain transaction cap. A bounded ballot prefix gets first use of its reserved capacity.
 
 use std::{borrow::Borrow, num::NonZeroUsize, time::Duration};
 
@@ -841,7 +842,8 @@ fn require_proposal(block: SignedBlock) -> Result<SignedBlock, PayloadError> {
     Ok(block)
 }
 
-/// Select queued transactions after the view's committed parent (FIFO, peeked, never removed),
+/// Select queued transactions after the view's committed parent (FIFO per partition,
+/// peeked, never removed),
 /// within `max_bytes` of transaction bytes, the on-chain transaction cap and the FASTPQ source
 /// policy's Network input cap less `merges.transactions`. The original view supplies routing,
 /// scheduling and forgery authority; queued rows are neither removed nor granted a receipt.
@@ -905,11 +907,11 @@ pub(super) fn select_with_input_limit(
         .fastpq_source()
         .maximum_network_inputs(block_parameters.execution_output())
         .map_or(0, |inputs| usize::try_from(inputs).unwrap_or(usize::MAX));
-    let max_transactions = usize::try_from(block_parameters.max_transactions().get())
+    let hard_slots = usize::try_from(block_parameters.max_transactions().get())
         .unwrap_or(usize::MAX)
         .min(fastpq_inputs)
-        .min(input_limit)
         .saturating_sub(merges.transactions);
+    let max_transactions = hard_slots.min(input_limit.saturating_sub(merges.transactions));
     let mut selection = FreshSelection {
         transactions: Vec::new(),
         slots: max_transactions,
@@ -945,6 +947,7 @@ pub(super) fn select_with_input_limit(
     });
     let mut selected = Vec::<QueuedTransaction>::new();
     let mut bytes = 0usize;
+    let mut wire_reserved = 0usize;
     let committed_time_ms = crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
         .map_err(|error| PayloadError::SignatureCustodyInvariant(error.to_string()))?;
     let mut sccp_budget = SccpExemptBlockBudgetV1::new(view.world());
@@ -967,7 +970,7 @@ pub(super) fn select_with_input_limit(
         })
         .max()
         .map(|(_, hash)| hash);
-    while selected.len() < max_transactions {
+    while selected.len() < selection.slots {
         let transaction = match pending.next_candidate() {
             Ok(Some(transaction)) => transaction,
             Ok(None) => break,
@@ -991,11 +994,23 @@ pub(super) fn select_with_input_limit(
         {
             continue;
         }
-        let next = bytes.saturating_add(transaction.encoded_len());
-        if next > max_bytes {
+        // The bounded offer precedes ordinary work. Debit its complete wire
+        // ceiling, including framing, even if this exact carrier is shorter.
+        // Empty reservations are immediately available to the ordinary FIFO.
+        let ballot = matches!(
+            transaction.entrypoint(),
+            iroha_data_model::transaction::TransactionEntrypoint::AnonymousBallot(_)
+        );
+        let cost = if ballot {
+            iroha_data_model::governance::anonymous_ballot::ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1
+                .max(transaction.encoded_len())
+        } else {
+            transaction.encoded_len()
+        };
+        let Some(next) = wire_reserved.checked_add(cost).filter(|n| *n <= max_bytes) else {
             selection.byte_skips += 1;
             continue;
-        }
+        };
         // CT3 is local proposal pacing, never transaction invalidity. An eligible
         // future input must arm retry even when it is the final input on an idle chain.
         if !cfg!(all(test, sumeragi_core_mutation = "HC259"))
@@ -1083,8 +1098,16 @@ pub(super) fn select_with_input_limit(
             continue;
         }
         forgery_selected |= class == Some(SccpExemptClassV1::ForgeryEvidence);
-        bytes = next;
+        wire_reserved = next;
+        bytes += transaction.encoded_len();
         selected.push(transaction);
+        if ballot {
+            // Like mandatory merges, an actually packed reserved ballot can
+            // consume the last slot of the advisory sizing hint. Keep its one
+            // ordinary probe. Nothing increases the hard or wire caps, and
+            // no unused reservation can inflate the optional work allowance.
+            selection.slots = selection.slots.max((selected.len() + 1).min(hard_slots));
+        }
     }
     if selected.is_empty() && merges.merges.is_empty() && future_input {
         return Err(PayloadError::ClockAhead);

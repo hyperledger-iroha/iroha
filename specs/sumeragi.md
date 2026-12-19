@@ -4214,10 +4214,12 @@ exercise R4 or leave an older record outside the restart path. The simulator
 models a proposal reservation without a successful signature for this fault.
 An existing proposal signature authenticates the original parent. Seed 10
 checks that retaining it after the parent changes fails the earlier R1 check.
-Other cases include record
-deletion (that key is unanchored until its probe succeeds), including two simultaneous
-deletions at `n = 7` during a 10× delay spike with exactly five other members available
-to answer probes (MS31c, MS31d, seed 1); record deletion together with Kura
+For each lost record, the targeted machine and instance must restart unanchored
+before any probe reply and finish running with the key anchored. Seed 25 checks
+both conditions independently of the remaining quorum's progress. Seed 1 deletes
+two records simultaneously at `n = 7` during a 10× delay spike with exactly five
+other members available to answer probes (MS31c, MS31d).
+Other cases include record deletion together with Kura
 tail loss of up to 40 heights (whole-volume restore that excludes records) under the F8 / MS10a
 adversary; key reinstallation (all instances `Absent`); a dataspace instance created after key
 installation, whose record is later deleted; the key store (with its installation log) restored
@@ -4364,6 +4366,8 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS31d | `on_status` — counts every `Status` from a member of `C_{t'+2}` as a probe reply for its sender (`echo` not required) | `det_s31d_stale_status_is_not_a_reply`: X's record deleted; a `Status` Y sent before X's crash (height ≤ t'+1) arrives late, Y's fresh reply reports t'+2 → X stays unanchored | F24 + F10 | O-SIGN, O-AGR |
 | MS31e | `on_status` step 1 — the echo signature is not verified (a reply counts for the key its `Echo` names) | `det_s31e_echo_signature`: n=4 (W, X, Y honest; Z harness-Byzantine, leader of (t+3, 0)); X Prepared B at (t+3, 0), then lost its record and its Kura above t; W and Y are in round t+3; X restarts at tip t; Z sends X, with X's nonce, echoes that name W and Y, report height t+1 and carry Z's signature, plus its own valid echo → X stays unanchored; X syncs to t+2; Y's valid echo (height t+3) reaches X only relayed by Z, W's directly → X anchors at t' = t+2 (a relayed signed echo counts) and never Prepares Z's twin B′ at (t+3, 0) | F24 with forged, replayed and relayed echoes | O-SIGN, O-AGR |
 | MS31f | F24 allows but does not require the corrupt record to halt the targeted replica | `det_s31f_f24_requires_the_corrupted_record_to_halt_on_restart`: seed 0 omits only the corrupt record. O-HALT must detect the missing `SafetyRecordCorrupt` outcome even if the other members progress | deterministic | O-HALT |
+| MS31g | F24 skips the unanchored state at restart | `det_s31g_f24_requires_unanchored_restart_after_record_deletion`: seed 25 omits only the deletion. An intact record must fail the restart check. | deterministic | O-SIGN |
+| MS31h | F24 skips recovery of the targeted replica | `det_s31h_f24_requires_the_deleted_replica_to_recover`: seed 25 omits only the restart. Three validators still make progress while the fourth remains offline. | deterministic | O-LIVE |
 | MS32a | `restore` step 2 — R5 commits `parent_commit_qc` without verifying it | `det_s32a_r5_forged_parent_qc`: record at t+2 (valid checksum) whose `parent_commit_qc` does not verify under `C_{t+1}` → `Halt(SafetyRecordInconsistent)`, no commit | F24 forged record parent + F26 Byzantine responders at R5 | expects `Halt` |
 | MS32b | `restore` step 3 — R6 classified as R3 | `det_s32b_store_behind_record`: record at t+5 with a Commit (lock) at (t+5, v); Kura at t; restart → X signs nothing below t+5 and resumes at t+5 with the lock | F27 Kura tail loss | O-SIGN, O-AGR |
 | MS32c | `on_body` (§6.9 rule 6) — the parent-link check of the `pending_apply` flush deleted | `det_s32c_r5_block_not_extending_tip`: R5 with a harness-valid CommitQC(t+1) whose block's parent is not the local tip (simulated block-store corruption) → `Halt(SafetyRecordInconsistent)` when the body arrives, no `CommitBlock` | — | expects `Halt` |
@@ -5378,6 +5382,7 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC808 | Anonymous tables restore accepts a due index the attempts and boards do not give | `governance::parliament_anonymous::world_tests::restore_accepts_exactly_the_tables_the_reducer_produces` | The due index lists exactly the nonterminal attempts with their boards; any other index refuses the cut, so listing reads at most `K` attempts |
 | HC809 | Keepalive exemption at execution ignores the block's own governance pass | `smartcontracts::isi::sccp::fees::tests::a_keepalive_is_exempt_exactly_when_parliament_or_sccp_makes_it_due` | A keepalive that the block's applied Parliament work alone makes due is fee-exempt (K3), as admission predicted |
 | HC810 | Parliament's next-governance-progress time omits the height-progress ticket | `governance::parliament_anonymous::world_pass::tests::the_next_due_time_is_the_earliest_time_parliament_work_falls_due` | While a generation awaits a slot ahead, the keeper wakes at the parent's time plus the committed cadence |
+| HC1002 | Spend the global ballot scan on a saturated ordinary prefix | `queue::pending_order::tests::global_partitions_advance_independently_through_a_saturated_prefix` | The fresh global proposer samples both partitions inside one bounded window. Ordinary churn cannot hide verified ballots or reset their scan. |
 | HC812 | Anonymous ballot budget charges no verification reservation for a ballot input | `governance::parliament_anonymous::ballot_input::tests::a_charge_that_does_not_fit_takes_nothing` | A block carries at most `B_work` ballot inputs of the `gov.parliament_ballot` value its parent commits, whatever their bytes; block validation and the proposer's offer count with this one charge |
 | HC813 | Anonymous ballot queue lets a second ballot claim a pending `(scope, nullifier)` | `queue::anonymous_ballots::tests::an_identity_has_one_verified_pending_holder_until_its_carrier_leaves` | A verified pending ballot is the one resident holder of its identity until its carrier leaves the queue, so rerandomized copies are dropped before verification and only one is offered to a proposer |
 | HC814 | Anonymous ballot route gives a ballot a lane on a global root whose selection does not install the family | `sumeragi::lanes::routing::tests::an_anonymous_ballot_routes_to_lane_zero_only_where_the_global_root_installs_the_family` | A ballot routes to lane zero only on a global root whose committed selection installs the anonymous family; every other root, and every native lane, gives it no route |

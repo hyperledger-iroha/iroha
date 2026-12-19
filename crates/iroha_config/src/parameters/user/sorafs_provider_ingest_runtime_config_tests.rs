@@ -724,20 +724,21 @@ fn disabled_policy_rejects_each_top_level_provider_qualification_field() {
 #[test]
 fn native_completion_credential_is_explicit_absolute_and_disabled_configs_reject_it() {
     let provider = provider_id();
+    let credential = absolute_fixture_path("runtime/credentials/completion");
     for (path, accepted) in [
-        ("/runtime/credentials/completion", true),
-        ("completion", false),
-        ("/runtime/../completion", false),
+        (credential.clone(), true),
+        (PathBuf::from("completion"), false),
+        (absolute_fixture_path("runtime/../completion"), false),
     ] {
         let mut config = valid_config();
-        config.native_completion_credential = Some(PathBuf::from(path));
+        config.native_completion_credential = Some(path);
         let mut emitter = Emitter::new();
         let result = config.parse(true, Some(&provider), &mut emitter);
         let diagnostics = emitter.into_result();
         assert_eq!(result.is_some() && diagnostics.is_ok(), accepted);
     }
     let config = SorafsProviderIngestRuntimeConfig {
-        native_completion_credential: Some(PathBuf::from("/runtime/credentials/completion")),
+        native_completion_credential: Some(credential),
         ..SorafsProviderIngestRuntimeConfig::default()
     };
     let mut emitter = Emitter::new();

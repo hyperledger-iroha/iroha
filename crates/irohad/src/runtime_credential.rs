@@ -87,6 +87,23 @@ pub enum RuntimeCredentialErrorV1 {
     Unavailable,
 }
 
+/// Create a fresh parent for a test's private credential or receipt store.
+/// Windows checkouts can grant other users Modify access. On Unix the global
+/// temporary directory can be writable by other users. The private store still
+/// validates the entire chosen path, including this parent.
+#[cfg(test)]
+pub(crate) fn credential_fixture_directory(prefix: &str) -> tempfile::TempDir {
+    let parent = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        std::env::current_dir().expect("checkout directory")
+    };
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .expect("temporary credential fixture directory")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,12 +112,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     fn fixture(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
-        // Keep the fixture below the checkout so writable global temporary
-        // ancestors cannot weaken the production credential-path policy.
-        let directory = tempfile::Builder::new()
-            .prefix(".runtime-credential-test-")
-            .tempdir_in(std::env::current_dir().expect("checkout directory"))
-            .expect("private credential directory");
+        let directory = credential_fixture_directory(".runtime-credential-test-");
         let private = iroha_fs::PrivateDirectory::open_or_create(directory.path().join("private"))
             .expect("private runtime credentials");
         private
@@ -108,6 +120,23 @@ mod tests {
             .expect("private credential");
         let path = private.path().join("runtime-secret");
         (directory, path)
+    }
+
+    #[test]
+    fn credential_fixtures_keep_independent_private_stores() {
+        let (first, first_path) = fixture(&[1; 32]);
+        let (second, second_path) = fixture(&[2; 32]);
+        #[cfg(windows)]
+        assert_eq!(first.path().parent().unwrap(), std::env::temp_dir());
+        assert_ne!(first.path(), second.path());
+        drop(first);
+        assert!(!first_path.exists());
+        assert_eq!(
+            load_bounded_runtime_credential_v1(&second_path, 32, 32)
+                .unwrap()
+                .as_slice(),
+            &[2; 32]
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Generic release and exact native registration component tests. Synthetic successful rows do
 //! not qualify real asset execution, a complete financial grant, hardware or a device runtime.
 use super::*;
+use crate::kagemusha_wallet_ffi::installed::tests::private_registration_root;
 use iroha_core_zk::kagemusha_wallet_registration_v1::{
     RegistrationSelectionV1, publish_registration_source_v1,
 };
@@ -182,14 +183,7 @@ fn load(
 fn one_authenticated_release_derives_exact_policies_for_distinct_registered_tokens() {
     let f = BaseFixture::new();
     let original = selection(&f);
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().canonicalize().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let parent = iroha_fs::PrivateDirectory::open_exact(path).unwrap();
+    let (_temp, parent) = private_registration_root();
     for (name, seed, scale) in [("first", 2, 0), ("second", 4, 28)] {
         let (source, asset) = registration(&f, &parent, name, seed, scale);
         let selected = load(&f, &original, &source).unwrap();
@@ -316,14 +310,7 @@ fn generic_session(f: &BaseFixture, android: bool, mutation: Option<&str>) -> [V
 fn generic_provider_sessions_bind_selected_role_apps_origin_and_root() {
     let f = BaseFixture::new();
     let original = selection(&f);
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().canonicalize().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let parent = iroha_fs::PrivateDirectory::open_exact(path).unwrap();
+    let (_temp, parent) = private_registration_root();
     let (source, _) = registration(&f, &parent, "registered", 6, 2);
     let selected = load(&f, &original, &source).unwrap();
     for android in [true, false] {
@@ -366,14 +353,7 @@ fn generic_provider_sessions_bind_selected_role_apps_origin_and_root() {
 #[test]
 fn generic_release_selects_only_the_apple_root_original() {
     let f = BaseFixture::new();
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().canonicalize().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let parent = iroha_fs::PrivateDirectory::open_exact(path).unwrap();
+    let (_temp, parent) = private_registration_root();
     let (source, _) = registration(&f, &parent, "roots", 6, 2);
     let original = selection(&f);
     load(&f, &original, &source).unwrap();

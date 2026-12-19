@@ -1447,6 +1447,23 @@ struct BoundSnapshotFile {
     bytes_sha256: Option<[u8; 32]>,
     max_bytes: u64,
 }
+impl BoundSnapshotFile {
+    /// Flush the bound original on a checkpoint retry without granting write access to readers.
+    fn sync_all(&self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+            let directory =
+                iroha_fs::OwnerDirectory::open(self.path.parent().ok_or_else(invalid)?)?;
+            directory.sync_regular_file(
+                self.path.file_name().ok_or_else(invalid)?,
+                iroha_fs::FileSnapshot::of(&self.handle, false)?,
+            )
+        }
+        #[cfg(not(windows))]
+        self.handle.sync_all()
+    }
+}
 #[derive(Clone, Debug)]
 enum BoundSnapshotDestination {
     Absent,
@@ -1620,24 +1637,36 @@ fn sync_snapshot_directory(
     path: &Path,
     expected_identity: StableSnapshotFileIdentity,
 ) -> Result<(), TryReadError> {
+    // Keep the entire NTFS path pinned while checking the expected generation and
+    // issuing the directory metadata barrier. A Windows file reader cannot fsync a directory.
+    #[cfg(windows)]
+    let directory = iroha_fs::OwnerDirectory::open(path)
+        .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
     if direct_snapshot_directory_identity(path)? != expected_identity {
         return Err(TryReadError::SnapshotBindingChanged(path.to_path_buf()));
     }
-    let file =
-        std::fs::File::open(path).map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
-    let opened_before = secure_file_metadata::from_file(&file)
+    #[cfg(windows)]
+    directory
+        .sync()
         .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
-    if !opened_before.is_dir() || stable_file_identity(&opened_before) != expected_identity {
-        return Err(TryReadError::SnapshotBindingChanged(path.to_path_buf()));
-    }
-    file.sync_all()
-        .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
-    let opened_after = secure_file_metadata::from_file(&file)
-        .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
-    if !opened_after.is_dir()
-        || stable_file_identity(&opened_after) != expected_identity
-        || direct_snapshot_directory_identity(path)? != expected_identity
+    #[cfg(not(windows))]
     {
+        let file = std::fs::File::open(path)
+            .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
+        let check = || {
+            let opened = secure_file_metadata::from_file(&file)
+                .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
+            if !opened.is_dir() || stable_file_identity(&opened) != expected_identity {
+                return Err(TryReadError::SnapshotBindingChanged(path.to_path_buf()));
+            }
+            Ok(())
+        };
+        check()?;
+        file.sync_all()
+            .map_err(|error| TryReadError::IO(error, path.to_path_buf()))?;
+        check()?;
+    }
+    if direct_snapshot_directory_identity(path)? != expected_identity {
         return Err(TryReadError::SnapshotBindingChanged(path.to_path_buf()));
     }
     Ok(())
@@ -3872,13 +3901,17 @@ where
 fn snapshot_publication_error(context: &str, error: impl std::fmt::Display) -> TryWriteError {
     TryWriteError::PublicationIntegrity(format!("{context}: {error}"))
 }
+#[cfg(windows)]
+type SnapshotPointerTemp = iroha_fs::StagedOutputFile;
+#[cfg(not(windows))]
+type SnapshotPointerTemp = tempfile::NamedTempFile;
+
 fn create_synced_snapshot_temp(
     store_dir: &Path,
     directory_identity: StableSnapshotFileIdentity,
-    label: &str,
     bytes: &[u8],
     max_bytes: u64,
-) -> Result<(tempfile::NamedTempFile, BoundSnapshotFile), TryWriteError> {
+) -> Result<(SnapshotPointerTemp, BoundSnapshotFile), TryWriteError> {
     if direct_snapshot_directory_identity(store_dir)
         .map_err(|error| snapshot_publication_error("verify snapshot directory", error))?
         != directory_identity
@@ -3888,18 +3921,25 @@ fn create_synced_snapshot_temp(
             "snapshot directory identity changed",
         ));
     }
+    #[cfg(not(windows))]
     let mut temp = tempfile::Builder::new()
-        .prefix(&format!(".snapshot-{label}-"))
+        .prefix(".snapshot-current-")
         .tempfile_in(store_dir)
         .map_err(|error| TryWriteError::IO(error, store_dir.to_path_buf()))?;
-    temp.as_file_mut()
-        .write_all(bytes)
+    #[cfg(windows)]
+    let mut temp = iroha_fs::OwnerDirectory::open(store_dir)
+        .and_then(|directory| directory.stage_output(SNAPSHOT_CURRENT_FILE_NAME))
+        .map_err(|error| TryWriteError::IO(error, store_dir.to_path_buf()))?;
+    temp.write_all(bytes)
         .map_err(|error| TryWriteError::IO(error, temp.path().to_path_buf()))?;
-    temp.as_file_mut()
-        .flush()
+    temp.flush()
         .map_err(|error| TryWriteError::IO(error, temp.path().to_path_buf()))?;
+    #[cfg(not(windows))]
     temp.as_file()
         .sync_data()
+        .map_err(|error| TryWriteError::IO(error, temp.path().to_path_buf()))?;
+    #[cfg(windows)]
+    temp.sync_all()
         .map_err(|error| TryWriteError::IO(error, temp.path().to_path_buf()))?;
     let Some((binding, readback)) = bind_snapshot_file(temp.path(), max_bytes)
         .map_err(|error| snapshot_publication_error("bind snapshot temp", error))?
@@ -4568,12 +4608,143 @@ fn publish_generation_directory_noreplace(
     .map_err(std::io::Error::from)
 }
 #[cfg(windows)]
-fn publish_generation_directory_noreplace(
-    generations_dir: &Path,
-    staging_dir: &Path,
-    generation_name: &str,
+fn move_snapshot_directory_noreplace(
+    source: &Path,
+    source_identity: StableSnapshotFileIdentity,
+    destination: &Path,
+    parent_identity: StableSnapshotFileIdentity,
+    artifacts: impl IntoIterator<Item = BoundSnapshotFile>,
 ) -> std::io::Result<()> {
-    std::fs::rename(staging_dir, generations_dir.join(generation_name))
+    use iroha_fs::{FileSnapshot, OwnerDirectory, PublishMode};
+    use std::io::{Error, ErrorKind};
+
+    let changed = || {
+        Error::new(
+            ErrorKind::InvalidData,
+            "snapshot directory or artifact changed",
+        )
+    };
+    let invalid = |error: TryReadError| match error {
+        TryReadError::IO(original, _) => original,
+        other => Error::new(ErrorKind::InvalidData, other.to_string()),
+    };
+    let parent = destination.parent().ok_or_else(changed)?;
+    let name = destination.file_name().ok_or_else(changed)?;
+    let original = OwnerDirectory::open(source)?;
+    let target = OwnerDirectory::open(parent)?;
+    let check = |path: &Path| -> std::io::Result<()> {
+        if direct_snapshot_directory_identity(path).map_err(invalid)? != source_identity
+            || direct_snapshot_directory_identity(parent).map_err(invalid)? != parent_identity
+            || !snapshot_generation_has_exact_artifact_inventory(path).map_err(invalid)?
+        {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    // NTFS refuses directory moves with any open descendants. Keep the directory
+    // pinned and bind every original child to its exact snapshot and digest before
+    // releasing its reader. No new file may stand in for an authenticated original.
+    let mut files = artifacts.into_iter();
+    let mut expected = Vec::with_capacity(checkpoint_store::ARTIFACTS.len());
+    for artifact in checkpoint_store::ARTIFACTS {
+        let file = files.next().ok_or_else(changed)?;
+        verify_bound_snapshot_file_metadata_at(&source.join(artifact), &file).map_err(invalid)?;
+        expected.push((
+            artifact,
+            FileSnapshot::of(&file.handle, false)?,
+            file.max_bytes,
+            file.bytes_sha256.ok_or_else(changed)?,
+        ));
+    }
+    if files.next().is_some() {
+        return Err(changed());
+    }
+    drop(files);
+    check(source)?;
+    let moved = if source.parent() == Some(parent) {
+        original.rename_to_sibling(name, PublishMode::CreateNew)?
+    } else {
+        original
+            .move_no_replace(&target, name)
+            .map_err(Error::other)?
+            .into_directory()?
+    };
+    check(destination)?;
+    for (artifact, snapshot, limit, digest) in expected {
+        let file =
+            bind_snapshot_file_handle(&destination.join(artifact), limit)?.ok_or_else(changed)?;
+        if FileSnapshot::of(&file.handle, false)? != snapshot || file.bytes_sha256 != Some(digest) {
+            return Err(changed());
+        }
+    }
+    moved.revalidate()?;
+    target.revalidate()?;
+    check(destination)
+}
+#[cfg(all(test, windows))]
+#[test]
+fn native_snapshot_moves_keep_exact_artifacts_and_refuse_occupied_names() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join("staging");
+    let occupied = root.path().join("occupied");
+    let pending = root.path().join("pending");
+    let retained = root.path().join("retained");
+    for path in [&staging, &occupied, &retained] {
+        std::fs::create_dir(path).unwrap();
+    }
+    for name in checkpoint_store::ARTIFACTS {
+        std::fs::write(staging.join(name), name).unwrap();
+    }
+    let identity = |path: &Path| direct_snapshot_directory_identity(path).unwrap();
+    let original = identity(&staging);
+    let existing = identity(&occupied);
+    let bind = |path: &Path| {
+        checkpoint_store::ARTIFACTS.map(|name| {
+            bind_snapshot_file_handle(&path.join(name), 64)
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let publish = |destination: &Path, files| {
+        move_snapshot_directory_noreplace(
+            &staging,
+            original,
+            destination,
+            identity(root.path()),
+            files,
+        )
+    };
+    assert_eq!(
+        publish(&occupied, bind(&staging)).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(identity(&occupied), existing);
+    let stale = bind(&staging);
+    let payload = staging.join(SNAPSHOT_FILE_NAME);
+    std::fs::rename(&payload, root.path().join("original")).unwrap();
+    std::fs::write(&payload, SNAPSHOT_FILE_NAME).unwrap();
+    assert!(publish(&pending, stale).is_err());
+    assert!(!pending.exists());
+
+    publish(&pending, bind(&staging)).unwrap();
+    assert_eq!(identity(&pending), original);
+    let destination = retained.join("1-2");
+    move_snapshot_directory_noreplace(
+        &pending,
+        original,
+        &destination,
+        identity(&retained),
+        bind(&pending),
+    )
+    .unwrap();
+    assert!(!pending.exists());
+    assert_eq!(identity(&destination), original);
+    for name in checkpoint_store::ARTIFACTS {
+        assert_eq!(
+            std::fs::read(destination.join(name)).unwrap(),
+            name.as_bytes()
+        );
+    }
 }
 #[cfg(not(any(
     target_vendor = "apple",
@@ -4815,7 +4986,18 @@ fn publish_immutable_snapshot_generation(
     ];
     sync_snapshot_directory(&staging_dir, snapshot_identity)
         .map_err(|error| snapshot_publication_error("sync staging generation", error))?;
-    match publish_generation_directory_noreplace(&generations_dir, &staging_dir, digest_hex) {
+    #[cfg(windows)]
+    let publication = move_snapshot_directory_noreplace(
+        &staging_dir,
+        snapshot_identity,
+        &snapshot_directory,
+        generations_dir_identity,
+        artifacts,
+    );
+    #[cfg(not(windows))]
+    let publication =
+        publish_generation_directory_noreplace(&generations_dir, &staging_dir, digest_hex);
+    match publication {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return bind_existing_snapshot_generation_for_write(
@@ -4836,6 +5018,7 @@ fn publish_immutable_snapshot_generation(
     drop(staging);
     sync_snapshot_directory(&generations_dir, generations_dir_identity)
         .map_err(|error| snapshot_publication_error("sync generations directory", error))?;
+    #[cfg(not(windows))]
     for (binding, name) in artifacts.iter().zip([
         SNAPSHOT_FILE_NAME,
         SNAPSHOT_DIGEST_FILE_NAME,
@@ -4882,7 +5065,6 @@ fn publish_snapshot_current_pointer(
     let (pointer_temp, pointer_binding) = create_synced_snapshot_temp(
         store_dir,
         store_dir_identity,
-        "current",
         &pointer_bytes,
         SNAPSHOT_CURRENT_MAX_BYTES,
     )?;
@@ -4970,12 +5152,21 @@ fn publish_snapshot_current_pointer(
             error,
         ));
     }
-    let persisted = pointer_temp
-        .persist(&pointer_path)
-        .map_err(|error| TryWriteError::IO(error.error, pointer_path.clone()))?;
-    persisted
-        .sync_all()
+    // The admitted predecessor and concurrent snapshot readers still hold the
+    // old original. NTFS needs a handle-based replacement that preserves them.
+    #[cfg(windows)]
+    pointer_temp
+        .publish()
         .map_err(|error| TryWriteError::IO(error, pointer_path.clone()))?;
+    #[cfg(not(windows))]
+    {
+        let persisted = pointer_temp
+            .persist(&pointer_path)
+            .map_err(|error| TryWriteError::IO(error.error, pointer_path.clone()))?;
+        persisted
+            .sync_all()
+            .map_err(|error| TryWriteError::IO(error, pointer_path.clone()))?;
+    }
     verify_bound_snapshot_file_at(&pointer_path, &pointer_binding)
         .map_err(|error| snapshot_publication_error("verify current pointer", error))?;
     sync_snapshot_directory(store_dir, store_dir_identity)

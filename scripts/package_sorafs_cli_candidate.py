@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import gzip
 import hashlib
 import io
@@ -28,12 +28,12 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from check_sorafs_release_version_map import is_release_version  # noqa: E402
+from release_artifact_contract import ReleaseArtifactError, exclusive_write_bytes  # noqa: E402
 from sorafs_path_identity import resolve_path_identity  # noqa: E402
 
 if os.name == "nt":
+    import release_artifact_windows as windows
     import workspace_source_keeper_windows as native
-
-    FILE_SHARE_WRITE = 2
 
 
 SCHEMA = "sorafs.cli.candidate-manifest.v1"
@@ -136,25 +136,12 @@ def _retain_directory(directory: Path, originals: ExitStack, *, publication: boo
     if os.name != "nt":
         return
     try:
-        original = native.WindowsOriginal(directory, ancestor=True)
-        if not publication:
-            originals.callback(original.close)
-            native.require_local_ntfs(directory, original)
+        if publication:
+            originals.enter_context(windows.publication_directory(directory))
             return
-        with closing(original):
-            native.require_local_ntfs(directory, original)
-            # A rename in the output directory needs FILE_SHARE_WRITE on the
-            # directory itself. Retain the same original without delete sharing.
-            handle = native._create(
-                str(directory), native.GENERIC_READ | native.READ_CONTROL,
-                native.SHARE_READ | FILE_SHARE_WRITE, None, native.OPEN_EXISTING,
-                native.OPEN_REPARSE_POINT | native.BACKUP_SEMANTICS, None,
-            )
-            if handle == native.INVALID_HANDLE:
-                raise native._error()
-            originals.callback(native._close, handle)
-            if native._snapshot(handle) != original.before:
-                _fail("candidate publication directory changed while opening")
+        original = native.WindowsOriginal(directory, ancestor=True)
+        originals.callback(original.close)
+        native.require_local_ntfs(directory, original)
     except OSError as error:
         _fail(f"cannot retain candidate directory `{directory}`: {error}")
 
@@ -588,55 +575,64 @@ def _add_source_file(
         _fail(f"candidate entry `{record.relative}` changed while archiving")
 
 
+@contextmanager
+def _staged_archive(staging: Path, destination: Path):
+    """Verify and hash the same file used for archive creation."""
+    if os.name == "nt":
+        # NTFS publishes by handle within one directory. Use the invocation's
+        # unique staging name to keep simultaneous packagers independent.
+        temporary = staging.with_name(staging.name + ".tmp")
+        with windows.output(destination, 0o644, staging=temporary) as fd:
+            with os.fdopen(fd, "w+b", closefd=False) as raw:
+                yield raw
+        return
+
+    temporary = staging / destination.name
+    fd = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w+b") as raw:
+        yield raw
+        if not os.path.samestat(os.fstat(fd), temporary.lstat()):
+            _fail("temporary candidate archive changed before publication")
+        os.link(temporary, destination)
+
+
 def _write_archive(
-    temporary_archive: Path,
+    raw: BinaryIO,
     *,
     input_dir: Path,
     package_name: str,
     records: list[FileRecord],
     manifest_bytes: bytes,
 ) -> None:
-    descriptor = os.open(
-        temporary_archive,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_BINARY", 0),
-        0o600,
-    )
-    try:
-        with os.fdopen(descriptor, "wb", closefd=False) as raw:
-            with gzip.GzipFile(
-                filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=0
-            ) as compressed:
-                with tarfile.open(
-                    fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT
-                ) as archive:
-                    for directory in _directory_members(package_name, records):
-                        archive.addfile(
-                            _tar_info(directory, mode=0o755, directory=True)
-                        )
-                    for record in records:
-                        _add_source_file(
-                            archive,
-                            input_dir=input_dir,
-                            package_name=package_name,
-                            record=record,
-                        )
-                    archive.addfile(
-                        _tar_info(
-                            f"{package_name}/PACKAGE-MANIFEST.json",
-                            mode=0o644,
-                            size=len(manifest_bytes),
-                        ),
-                        io.BytesIO(manifest_bytes),
-                    )
-            raw.flush()
-            os.fsync(raw.fileno())
-    finally:
-        os.close(descriptor)
+    with gzip.GzipFile(
+        filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=0
+    ) as compressed:
+        with tarfile.open(
+            fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT
+        ) as archive:
+            for directory in _directory_members(package_name, records):
+                archive.addfile(_tar_info(directory, mode=0o755, directory=True))
+            for record in records:
+                _add_source_file(
+                    archive,
+                    input_dir=input_dir,
+                    package_name=package_name,
+                    record=record,
+                )
+            archive.addfile(
+                _tar_info(
+                    f"{package_name}/PACKAGE-MANIFEST.json",
+                    mode=0o644,
+                    size=len(manifest_bytes),
+                ),
+                io.BytesIO(manifest_bytes),
+            )
+    raw.flush()
+    os.fsync(raw.fileno())
 
 
 def _safe_extract_and_smoke(
-    archive_path: Path,
+    staged: BinaryIO,
     *,
     package_name: str,
     target: str,
@@ -661,7 +657,8 @@ def _safe_extract_and_smoke(
     with tempfile.TemporaryDirectory(prefix=".sorafs-clean-consumer-", dir=work_dir) as raw:
         extract_root = Path(raw)
         seen: set[str] = set()
-        with tarfile.open(archive_path, mode="r:gz") as archive:
+        staged.seek(0)
+        with tarfile.open(fileobj=staged, mode="r:gz") as archive:
             for member in archive:
                 name = member.name.rstrip("/")
                 _validate_relative_path(name)
@@ -756,38 +753,9 @@ def _safe_extract_and_smoke(
         return len(smoke_binaries)
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _write_exclusive(path: Path, payload: bytes) -> None:
-    descriptor = os.open(
-        path,
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0),
-        0o644,
-    )
-    try:
-        view = memoryview(payload)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError(f"failed to write `{path}`")
-            view = view[written:]
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+def _sha256(staged: BinaryIO) -> str:
+    staged.seek(0)
+    return _hash_descriptor(staged)[0]
 
 
 def _own_output(path: Path, original: os.stat_result) -> os.stat_result | None:
@@ -817,29 +785,43 @@ def _remove_own_output(path: Path, original: os.stat_result) -> None:
         pass
 
 
-def _publish_candidate(staging: Path, outputs: tuple[Path, ...]) -> None:
-    """Install complete files without replacement, rolling back on failure."""
+@contextmanager
+def _publish_candidate(staging: Path, outputs: tuple[Path, ...]):
+    """Publish metadata first and the retained archive last, rolling back on failure."""
+    *metadata, archive = outputs
     published: dict[Path, os.stat_result] = {}
     with ExitStack() as rollback:
-        for destination in outputs:
-            source = staging / destination.name
-            original = source.lstat()
-            if (
-                not stat.S_ISREG(original.st_mode)
-                or original.st_nlink != 1
-                or _linked(original)
-            ):
-                _fail(f"invalid staged output `{source.name}`")
-            # Windows rename and POSIX link both refuse an existing destination.
-            if os.name == "nt":
-                os.rename(source, destination)
-            else:
-                os.link(source, destination)
-            rollback.callback(_remove_own_output, destination, original)
+        with _staged_archive(staging, archive) as staged:
+            yield staged
+            staged.flush()
             if os.name != "nt":
-                # The manifest verifier accepts only single-link payloads.
-                source.unlink()
-            published[destination] = original
+                os.fchmod(staged.fileno(), 0o644)
+            archive_identity = os.fstat(staged.fileno())
+            if archive_identity.st_nlink != 1:
+                _fail("invalid staged archive link count")
+            for destination in metadata:
+                source = staging / destination.name
+                original = source.lstat()
+                if (
+                    not stat.S_ISREG(original.st_mode)
+                    or original.st_nlink != 1
+                    or _linked(original)
+                ):
+                    _fail(f"invalid staged output `{source.name}`")
+                # Windows rename and POSIX link both refuse an existing destination.
+                if os.name == "nt":
+                    os.rename(source, destination)
+                else:
+                    os.link(source, destination)
+                rollback.callback(_remove_own_output, destination, original)
+                if os.name != "nt":
+                    # The manifest verifier accepts only single-link payloads.
+                    source.unlink()
+                published[destination] = original
+        rollback.callback(_remove_own_output, archive, archive_identity)
+        if os.name != "nt":
+            (staging / archive.name).unlink()
+        published[archive] = archive_identity
         for path, identity in published.items():
             current = _own_output(path, identity)
             if current is None or current.st_nlink != 1:
@@ -908,35 +890,33 @@ def _package_candidate(
     # one process. Keep staging on the destination filesystem for publication.
     with tempfile.TemporaryDirectory(prefix=".sorafs-package-", dir=output_dir) as directory:
         staging = Path(directory)
-        temporary_archive = staging / archive_path.name
-        _write_archive(
-            temporary_archive,
-            input_dir=input_dir,
-            package_name=package_name,
-            records=records,
-            manifest_bytes=manifest_bytes,
-        )
-        smoke_count = _safe_extract_and_smoke(
-            temporary_archive,
-            package_name=package_name,
-            target=target,
-            records=records,
-            manifest_bytes=manifest_bytes,
-            work_dir=output_dir,
-        )
-        archive_digest = _sha256(temporary_archive)
-        temporary_archive.chmod(0o644)
-        manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
-        _write_exclusive(staging / manifest_path.name, manifest_bytes)
-        _write_exclusive(
-            staging / archive_sha_path.name,
-            f"{archive_digest}  {archive_path.name}\n".encode("ascii"),
-        )
-        _write_exclusive(
-            staging / manifest_sha_path.name,
-            f"{manifest_digest}  {manifest_path.name}\n".encode("ascii"),
-        )
-        _publish_candidate(staging, outputs)
+        with _publish_candidate(staging, outputs) as staged:
+            _write_archive(
+                staged,
+                input_dir=input_dir,
+                package_name=package_name,
+                records=records,
+                manifest_bytes=manifest_bytes,
+            )
+            smoke_count = _safe_extract_and_smoke(
+                staged,
+                package_name=package_name,
+                target=target,
+                records=records,
+                manifest_bytes=manifest_bytes,
+                work_dir=output_dir,
+            )
+            archive_digest = _sha256(staged)
+            manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+            exclusive_write_bytes(staging / manifest_path.name, manifest_bytes)
+            exclusive_write_bytes(
+                staging / archive_sha_path.name,
+                f"{archive_digest}  {archive_path.name}\n".encode("ascii"),
+            )
+            exclusive_write_bytes(
+                staging / manifest_sha_path.name,
+                f"{manifest_digest}  {manifest_path.name}\n".encode("ascii"),
+            )
 
     summary: dict[str, object] = {
         "schema": SCHEMA,
@@ -971,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
             version=args.version,
             target=args.target,
         )
-    except (CandidateError, OSError, tarfile.TarError) as error:
+    except (CandidateError, OSError, ReleaseArtifactError, tarfile.TarError) as error:
         print(f"error: invalid SoraFS CLI release candidate: {error}", file=sys.stderr)
         return 1
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")))

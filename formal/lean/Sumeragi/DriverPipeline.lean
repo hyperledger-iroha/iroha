@@ -96,6 +96,23 @@ def Stage.token : Stage → String
 
 def fileOrderRust := String.intercalate " " (stages.map Stage.token)
 
+/-- The NTFS writer uses the same five stages with a retained handle. A refusal
+after the handle rename can leave the complete record visible without an
+acknowledgement. Atomic same-volume rename, file flush and write-through
+directory metadata are filesystem hypotheses. -/
+def Stage.windowsToken : Stage → String
+  | .head => "before(AtomicWriteStep::WriteHead, &temporary)?; revalidate()?; file.write_all(head)?;"
+  | .tail => "before(AtomicWriteStep::WriteTail, &temporary)?; revalidate()?; file.write_all(tail)?;"
+  | .syncFile => "before(AtomicWriteStep::SyncFile, &temporary)?; revalidate()?; file.sync_all()?;
+    let staged = snapshot(&file, true, false)?; revalidate()?;"
+  | .rename => "before(AtomicWriteStep::Publish, &destination)?; revalidate()?;
+    rename_handle(&file, &destination, mode)?; published = true;"
+  | .syncDir => "before(AtomicWriteStep::Published, &destination)?; file.sync_all()?;
+    if staged.id != snapshot(&file, true, false)?.id { return Err(changed()); }
+    before(AtomicWriteStep::SyncDirectory, self.path())?; revalidate()?; self.sync()?;"
+
+def windowsFileOrderRust := String.intercalate " " (stages.map Stage.windowsToken)
+
 structure FileState where
   temporary : List UInt8 := []
   synced : Option (List UInt8) := none

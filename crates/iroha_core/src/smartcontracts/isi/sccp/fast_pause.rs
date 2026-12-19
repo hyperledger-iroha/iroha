@@ -30,6 +30,7 @@ use iroha_data_model::{
     },
     transaction::{Executable, TransactionPayload},
 };
+use iroha_primitives::numeric::Quantity;
 
 pub(super) mod certification;
 pub mod draw;
@@ -62,6 +63,11 @@ fn construction_error(state: &mut StateTransaction<'_, '_>, error: PauseRecordEr
     )
 }
 
+/// A panel must supply both complete roles and at most one reserve per seat.
+pub(super) fn panel_fits(panel: &PausePanelBody, k: usize) -> bool {
+    matches!(k, 5 | 7 | 9) && (2 * k..=3 * k).contains(&panel.drawn.len())
+}
+
 /// Current seats are fixed-size indices into the original immutable draw.
 /// Accepted originals retain their seat even if currently ineligible; only unaccepted
 /// originals participate in the primary-then-backup reserve replacement walk.
@@ -71,7 +77,7 @@ fn seats(
     time: u64,
     eligible: u32,
 ) -> Result<[usize; MAX_SEATS], Error> {
-    if !matches!(k, 5 | 7 | 9) || !(2 * k..=3 * k).contains(&panel.drawn.len()) {
+    if !panel_fits(panel, k) {
         return Err(refuse("invalid panel size"));
     }
     let mut owners = [0; MAX_SEATS];
@@ -184,6 +190,7 @@ fn check_endorse(
     authority: &AccountId,
     instruction: &EndorseSccpFastPauseV1,
     time: u64,
+    minimum_bond: &Quantity,
 ) -> Result<(SccpPanelRoleV1, u32), Error> {
     if instruction.network_id != network_id || instruction.incident_digest == [0; 32] {
         return Err(refuse("wrong chain or zero incident"));
@@ -204,7 +211,7 @@ fn check_endorse(
         .ok_or_else(|| refuse("no standing panel"))?;
     let role =
         role_of(panel, &instruction.panel_id).ok_or_else(|| refuse("panel identity changed"))?;
-    let observation = parliament_iface::pause_eligibility(world, panel, time)?;
+    let observation = parliament_iface::pause_eligibility(world, panel, time, minimum_bond)?;
     let eligible = observation.for_original(world, panel, time)?;
     check_current_endorsement(world, authority, instruction, time, panel, role, eligible)?;
     Ok((role, eligible))
@@ -243,6 +250,7 @@ fn check_current_endorsement(
 }
 
 /// Recheck direct signed public panel instructions before ordinary queue fee admission.
+/// Both the observed time and the citizenship floor come from the original committed view.
 /// # Errors
 /// Refuses stale state, invalid membership, and unavailable external eligibility.
 pub fn admit(
@@ -250,6 +258,7 @@ pub fn admit(
     network: NetworkId,
     payload: &TransactionPayload,
     time: Option<u64>,
+    minimum_bond: &Quantity,
 ) -> Result<(), Error> {
     let Executable::Instructions(instructions) = &payload.instructions else {
         return Ok(());
@@ -271,6 +280,7 @@ pub fn admit(
                 &payload.authority,
                 endorse,
                 time.ok_or_else(|| refuse("original committed time is unavailable"))?,
+                minimum_bond,
             )?;
         }
     }
@@ -359,6 +369,7 @@ pub(super) fn execute_endorse(
         authority,
         &instruction,
         time,
+        &state.gov.citizenship_bond_amount,
     )?;
     let parameters = *store::parameters::get(&*state.world)
         .as_ref()
@@ -591,17 +602,18 @@ pub struct SeatProjection<'a> {
 }
 /// Read-only current-seat projection for a retained committed observation.
 /// Missing eligibility is an error, never an empty successful seat list.
-pub fn current_seats(
-    world: &(impl WorldReadOnly + ?Sized),
+pub fn current_seats<'a>(
+    world: &'a (impl WorldReadOnly + ?Sized),
     time: u64,
-) -> Result<Option<SeatProjection<'_>>, Error> {
+    minimum_bond: &Quantity,
+) -> Result<Option<SeatProjection<'a>>, Error> {
     let Some(panel) = store::pause_panel::get(world).as_ref() else {
         return Ok(None);
     };
     let parameters = store::parameters::get(world)
         .as_ref()
         .ok_or_else(|| refuse("SCCP is absent"))?;
-    let eligibility = parliament_iface::pause_eligibility(world, panel, time)?;
+    let eligibility = parliament_iface::pause_eligibility(world, panel, time, minimum_bond)?;
     let eligible = eligibility.for_original(world, panel, time)?;
     let k = parameters.fast_pause_panel_seats as usize;
     Ok(Some(SeatProjection {

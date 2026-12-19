@@ -1,5 +1,6 @@
 import type {
   ToriiAppliedTransactionStatus,
+  ToriiBrowserClient,
   ToriiBrowserRequestOptions,
   ToriiBrowserTransactionStatusOptions,
   ToriiBrowserTransactionStatusPollOptions,
@@ -7,6 +8,7 @@ import type {
   TransactionStatusPollOptions,
   TransactionStatusReadOptions,
 } from "../../../index.js";
+import type { NexusToriiClient } from "../../../nexus-app.js";
 
 // @ts-expect-error the pre-release generic finality alias is not exported.
 type RemovedGenericFinalityAlias = import("../../../index.js").ToriiPipelineStatus;
@@ -33,7 +35,16 @@ const nodePoll: TransactionStatusPollOptions = {
 };
 const browserPoll: ToriiBrowserTransactionStatusPollOptions = {
   intervalMs: 10,
+  timeoutMs: null,
+  maxAttempts: null,
+  onStatus(kind, payload, attempt) {
+    const observation: [string | null, string | undefined, number] = [kind, payload?.hash, attempt];
+    void observation;
+  },
 };
+declare const browserClient: ToriiBrowserClient;
+const nexusTransport: NexusToriiClient = browserClient;
+void nexusTransport;
 
 const removedNodeAutoScope: TransactionStatusReadOptions = {
   // @ts-expect-error raw reads expose only explicit local or global scope.

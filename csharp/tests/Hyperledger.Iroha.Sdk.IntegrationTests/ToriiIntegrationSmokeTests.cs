@@ -51,7 +51,7 @@ public sealed class ToriiIntegrationSmokeTests
 
         var capabilities = await client.GetNodeCapabilitiesAsync(cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(1, capabilities.AbiVersion);
-        Assert.Equal(1, capabilities.DataModelVersion);
+        Assert.Equal(ToriiNodeCapabilities.ExpectedDataModelVersion, capabilities.DataModelVersion);
         Assert.NotEmpty(capabilities.Crypto.Curves.AllowedCurveIds);
 
         var activeAbi = await client.GetRuntimeAbiActiveAsync(cancellationToken: TestContext.Current.CancellationToken);

@@ -76,12 +76,14 @@ jobs:
             library_name: connect_norito_bridge.dll
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
-    env:
-      # Keep Windows link checkout byte-identical to the canonical Git
-      # blob instead of depending on host reparse-point semantics.
-      GIT_CONFIG_COUNT: ${{ matrix.os == 'windows-latest' && '2' || '1' }}
+    env: &native-package-git
+      # Windows checkout and the later Git status checks need long paths.
+      # The portable SDK manifest authenticates the materialized link blob.
+      GIT_CONFIG_COUNT: ${{ matrix.os == 'windows-latest' && '3' || '1' }}
       GIT_CONFIG_KEY_1: core.symlinks
       GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: core.longpaths
+      GIT_CONFIG_VALUE_2: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
@@ -92,6 +94,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
           cache: "false"
+          toolchain: ${{ matrix.os == 'windows-latest' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
           target: ${{ matrix.target }}
           build-warnings: warn
 
@@ -632,6 +635,7 @@ jobs:
             library_name: connect_norito_bridge.dll
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env: *native-package-git
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 

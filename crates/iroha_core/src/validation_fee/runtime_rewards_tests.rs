@@ -8,6 +8,8 @@ mod policy_history_tests;
 
 #[path = "runtime_reward_history_tests.rs"]
 mod history_tests;
+#[path = "runtime_staking_fee_tests.rs"]
+mod staking_fee_tests;
 
 use super::*;
 use crate::sumeragi::test_chain::CertifiedTestChain;
@@ -84,33 +86,19 @@ fn assert_reward_stake(world: &impl WorldReadOnly, two_validators: bool) {
     assert_eq!(world.assets().get(&escrow).unwrap().as_ref(), &total);
 }
 
-/// Execute the signed genesis registrations and both owner-signed nominations
-/// before the payout lifecycle starts capturing service.
-#[inline(never)]
-fn funded_reward_chain(
+fn reward_stake_config(
     deployer: &AccountId,
+    start: u64,
     two_validators: bool,
     commission_bps: u16,
-) -> CertifiedTestChain {
-    use crate::{
-        smartcontracts::isi::staking::preparation::prepare_public_lane_plan,
-        sumeragi::test_chain::fixture_validators,
-    };
+) -> crate::sumeragi::test_chain::TestChainConfig {
+    use crate::sumeragi::test_chain::fixture_validators;
     use iroha_data_model::{
-        block::consensus::PublicLaneStakingPolicy,
-        isi::{
-            Mint,
-            staking::{BondPublicLaneStake, RegisterPublicLaneValidator},
-        },
-        nexus::{
-            PublicLaneMonetaryPlanV1, PublicLanePreparationOperationV1,
-            PublicLanePreparationRequestV1, PublicLanePrepareBondV1, PublicLanePreparedPlanV1,
-        },
-        parameter::Parameter,
+        block::consensus::PublicLaneStakingPolicy, isi::staking::RegisterPublicLaneValidator,
+        nexus::PublicLaneMonetaryPlanV1, parameter::Parameter,
     };
     use iroha_model_base::metadata::Metadata;
 
-    let start = EARNING_TIME - 30_000;
     let mut config = validation_fee_payout_config(deployer, start);
     let xor = xor_asset();
     let escrow = AssetId::new(xor.clone(), account(7));
@@ -162,6 +150,79 @@ fn funded_reward_chain(
             .into(),
         );
     }
+    config
+}
+
+fn prepared_nomination(
+    chain: &CertifiedTestChain,
+    seed: u8,
+    amount: u32,
+) -> iroha_data_model::isi::staking::BondPublicLaneStake {
+    use crate::smartcontracts::isi::staking::preparation::prepare_public_lane_plan;
+    use iroha_data_model::{
+        isi::staking::BondPublicLaneStake,
+        nexus::{
+            PublicLanePreparationOperationV1, PublicLanePreparationRequestV1,
+            PublicLanePrepareBondV1, PublicLanePreparedPlanV1,
+        },
+    };
+    let validator = account(2);
+    let staker = account(seed);
+    let amount = Quantity::from(amount);
+    let prepared = prepare_public_lane_plan(
+        &chain.state().view(),
+        PublicLanePreparationRequestV1 {
+            lane_id: LaneId::SINGLE,
+            valid_for_blocks: 1,
+            operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
+                validator: validator.clone(),
+                staker: staker.clone(),
+                amount: amount.clone(),
+            }),
+        },
+    )
+    .unwrap();
+    let PublicLanePreparedPlanV1::Monetary(monetary_plan) = prepared.plan else {
+        panic!("expected a nomination plan");
+    };
+    assert_eq!(
+        monetary_plan.source_asset,
+        AssetId::new(xor_asset(), staker.clone())
+    );
+    assert_eq!(
+        monetary_plan.destination_asset,
+        AssetId::new(xor_asset(), account(7))
+    );
+    BondPublicLaneStake {
+        lane_id: LaneId::SINGLE,
+        validator,
+        staker,
+        amount,
+        metadata: chain
+            .state()
+            .view()
+            .world
+            .public_lane_validators()
+            .get(&(LaneId::SINGLE, account(2)))
+            .unwrap()
+            .metadata
+            .clone(),
+        monetary_plan,
+    }
+}
+
+/// Execute the signed genesis registrations and both owner-signed nominations
+/// before the payout lifecycle starts capturing service.
+#[inline(never)]
+fn funded_reward_chain(
+    deployer: &AccountId,
+    two_validators: bool,
+    commission_bps: u16,
+) -> CertifiedTestChain {
+    let start = EARNING_TIME - 30_000;
+    let mut config = reward_stake_config(deployer, start, two_validators, commission_bps);
+    let xor = xor_asset();
+    let seats = crate::sumeragi::test_chain::fixture_validators();
     for (seed, amount) in NOMINATIONS {
         config
             .genesis_instructions
@@ -171,38 +232,7 @@ fn funded_reward_chain(
         signed_original_fixtures::signed_fee_registry_root_fixture_with_config(config);
     assert_eq!(chain.validators(), seats.as_slice());
     for (seed, amount) in NOMINATIONS {
-        let validator = account(2);
-        let staker = account(seed);
-        let amount = Quantity::from(amount);
-        let prepared = prepare_public_lane_plan(
-            &chain.state().view(),
-            PublicLanePreparationRequestV1 {
-                lane_id: LaneId::SINGLE,
-                valid_for_blocks: 1,
-                operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
-                    validator: validator.clone(),
-                    staker: staker.clone(),
-                    amount: amount.clone(),
-                }),
-            },
-        )
-        .unwrap();
-        let PublicLanePreparedPlanV1::Monetary(monetary_plan) = prepared.plan else {
-            panic!("expected a nomination plan");
-        };
-        assert_eq!(
-            monetary_plan.source_asset,
-            AssetId::new(xor.clone(), staker.clone())
-        );
-        assert_eq!(monetary_plan.destination_asset, escrow);
-        let bond = BondPublicLaneStake {
-            lane_id: LaneId::SINGLE,
-            validator,
-            staker,
-            amount,
-            metadata: terms(2),
-            monetary_plan,
-        };
+        let bond = prepared_nomination(&chain, seed, amount);
         let at = start + chain.height() * 1_000;
         let signed = chain.sign(&key_pair(seed), [bond.into()], at);
         assert_eq!(chain.commit_at(at, vec![signed]), vec![true]);
