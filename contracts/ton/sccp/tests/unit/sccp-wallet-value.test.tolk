@@ -10,6 +10,7 @@ import "@acton/emulation/config"
 import "@acton/emulation/network"
 import "@acton/emulation/testing"
 import "@acton/testing/expect"
+import "@acton/types/big_array"
 import "@acton/types/message"
 import "@acton/types/transaction"
 import "@contracts/sccp-addresses"
@@ -43,18 +44,6 @@ fun excessCanBounce(res: SendResultList, from: address, to: address): bool {
         return info.bounce;
     }
     return true;
-}
-
-/// Exit code of the compute phase of `tx`, or -3 when the phase was skipped.
-fun computeExitOf(tx: TlbTransaction): int {
-    val description = tx.description.load();
-    if (description is TlbTransOrd) {
-        val compute = description.computePh;
-        if (compute is TlbTrComputeVm) {
-            return compute.data.load().exitCode;
-        }
-    }
-    return -3;
 }
 
 /// TON carried by the message of the transaction of `res` that `params` selects.
@@ -235,8 +224,9 @@ get fun `test every refusal of the minter returns the burn's TON`() {
     );
     setMinterStorage(env, initial);
 
-    // an event that cannot be sent: forwarding per bit rises after the wallet's
-    // step, at the minimal value, so the minter cannot pay the 9-cell event
+    // an event that could not be sent: forwarding per bit rises after the
+    // wallet's step, at the minimal value, so the value no longer pays the
+    // minter's step at the new prices and the minter refuses it on entry
     val payload: SccpBurnToTaira = { recipient: snakeOfLength(1024) };
     val cursor = testing.createTraceIterationCursor(
         alice,
@@ -258,9 +248,9 @@ get fun `test every refusal of the minter returns the burn's TON`() {
     val rest = cursor.executeAllRemaining();
     cursor.close();
     expect(testing.setConfig(previous)).toBeTrue();
-    expect(outcomeOf(rest)).toEqual(OUTCOME_ACTION_FAILED);
-    // the minter spent its whole step before it failed; what is left of the
-    // minimal value still restores the tokens and reaches the owner
+    expect(outcomeOf(rest)).toEqual(SccpErrors.NotEnoughValue as int);
+    // what is left of the minimal value restores the tokens and reaches the
+    // owner
     expect(rest).toHaveSuccessfulTx({ to: wallet, bounced: true });
     expect(jettonBalanceOf(env, alice)).toEqual(1000);
     expect(testing.getAccountBalance(wallet)).toEqual(walletBefore);
@@ -490,9 +480,12 @@ get fun `test a bounce pays out no more than it carried`() {
 }
 
 get fun `test a bounce too poor for its return still restores the tokens`() {
-    // Tokens are committed before the return is built. Bounces that carry
-    // between 500 and 8000 gas show the three outcomes in order: too poor to
-    // run, tokens restored without a return, tokens restored with a return.
+    // The bounce step raises its gas limit to its own line of the quote and
+    // pays what the bounce does not carry from the wallet's balance; tokens
+    // are committed before the return is built. Bounces that carry between 500
+    // and 8000 gas show the three outcomes in order: too poor to reach the
+    // gas limit, tokens restored without a return, tokens restored with a
+    // return.
     val env = setupEnv();
     val alice = testing.treasury("alice").address;
     finalizeOk(env, 0, 100, alice);
@@ -519,7 +512,12 @@ get fun `test a bounce too poor for its return still restores the tokens`() {
         expect(!returned | restored).toBeTrue();
         expect(restored | (restoredOnly + returnedToo == 0)).toBeTrue();
         expect(returned | (returnedToo == 0)).toBeTrue();
-        expect(testing.getAccountBalance(wallet) >= before).toBeTrue();
+        // the wallet pays at most the rest of the bounce step's line
+        expect(
+            testing.getAccountBalance(wallet) +
+                max(0, sccpGasFee(SCCP_GAS_WALLET_BOUNCE) - value) >=
+                before,
+        ).toBeTrue();
         if (restored & !returned) {
             restoredOnly += 1;
         }
@@ -530,13 +528,19 @@ get fun `test a bounce too poor for its return still restores the tokens`() {
     expect(restoredOnly > 0).toBeTrue();
     expect(returnedToo > 0).toBeTrue();
 
-    // 3000 gas pay for the token update and its commit and for nothing after
-    // them: the step runs out of gas and the tokens are restored all the same
+    // a bounce of 3000 gas completes on the wallet's balance: the tokens are
+    // restored and nothing is left to return
     val tokens = jettonBalanceOf(env, alice);
     val res = net.send(env.minter.address, bouncedMessage(burn, wallet, sccpGasFee(3000)));
-    expect(computeExitOf(res.findTransaction({ to: wallet, bounced: true })!)).toEqual(-14);
+    expect(computeExitOf(res.findTransaction({ to: wallet, bounced: true })!)).toEqual(0);
     expect(jettonBalanceOf(env, alice)).toEqual(tokens + 1);
     expect(hasExcessFrom(res, wallet, alice)).toBeFalse();
+
+    // below its prologue's gas a bounce cannot reach the gas limit and the
+    // tokens are lost: the bound of §5.3.5
+    val poor = net.send(env.minter.address, bouncedMessage(burn, wallet, sccpGasFee(500)));
+    expect(computeExitOf(poor.findTransaction({ to: wallet, bounced: true })!)).toEqual(-14);
+    expect(jettonBalanceOf(env, alice)).toEqual(tokens + 1);
 }
 
 get fun `test a bounce step pays the wallet's storage from the wallet's balance`() {
@@ -659,4 +663,340 @@ get fun `test a transfer the recipient wallet refuses returns its TON to the sen
     expect(jettonBalanceOf(env, alice)).toEqual(100);
     expect(testing.getAccountBalance(wallet)).toEqual(walletBefore);
     expect(excessFrom(poor, wallet, alice) > 0).toBeTrue();
+}
+
+// ---------------------------------------------------------------------------
+// Prices that change between the steps of a burn (§5.3.5 "Prices in flight")
+
+/// `previous` with the basechain gas prices times `gasFactor` and the
+/// basechain forwarding prices times `forwardFactor`.
+fun scaledPrices(
+    previous: BlockchainConfigMap,
+    gasFactor: int,
+    forwardFactor: int,
+): BlockchainConfigMap {
+    var config = previous;
+    var gas = config.getGasPrices(BASECHAIN);
+    gas.other.gasPrice = gas.other.gasPrice * gasFactor;
+    gas.flatGasPrice = gas.flatGasPrice * gasFactor;
+    config.setGasPrices(gas, BASECHAIN);
+    var forward = config.getMsgForwardPrices(BASECHAIN);
+    forward.lumpPrice = forward.lumpPrice * forwardFactor;
+    forward.bitPrice = forward.bitPrice * forwardFactor;
+    forward.cellPrice = forward.cellPrice * forwardFactor;
+    config.setMsgForwardPrices(forward, BASECHAIN);
+    return config;
+}
+
+/// A burn of 250 tokens to a 1024-byte recipient with `value`: the first
+/// `steps` steps run at the current prices, the rest at the prices times the
+/// factors. Returns the steps after the change.
+fun burnAcrossPriceChange(
+    env: Env,
+    owner: address,
+    value: coins,
+    steps: int,
+    gasFactor: int,
+    forwardFactor: int,
+): SendResultList {
+    val payload: SccpBurnToTaira = { recipient: snakeOfLength(1024) };
+    val cursor = testing.createTraceIterationCursor(
+        owner,
+        createMessage({
+            bounce: BounceMode.Only256BitsOfBody,
+            value,
+            dest: walletOf(env, owner).address,
+            body: AskToBurn {
+                queryId: 5,
+                jettonAmount: 250,
+                sendExcessesTo: owner,
+                customPayload: payload.toCell(),
+            },
+        }),
+    );
+    cursor.executeN(steps);
+    val previous = testing.getConfig();
+    expect(testing.setConfig(scaledPrices(previous, gasFactor, forwardFactor))).toBeTrue();
+    val rest = cursor.executeAllRemaining();
+    cursor.close();
+    expect(testing.setConfig(previous)).toBeTrue();
+    return rest;
+}
+
+/// Checks that a burn left no trace but its returned TON: the tokens are back
+/// with `owner`, the minter sent no event and its supply and nonce are as
+/// they were.
+fun expectBurnRestored(
+    env: Env,
+    rest: SendResultList,
+    owner: address,
+    tokens: int,
+    supply: int,
+    nonce: int,
+) {
+    expect(
+        rest.findExternalOutMessage<SccpTransferToTairaEvent>({ from: env.minter.address }) == null,
+    ).toBeTrue();
+    expect(jettonBalanceOf(env, owner)).toEqual(tokens);
+    val state = env.minter.getSccpState();
+    expect(state.totalSupply).toEqual(supply);
+    expect(state.outboundNonce).toEqual(nonce);
+}
+
+get fun `test a burn survives a price rise between the wallet's step and the minter's`() {
+    // The minter refuses a burn notification whose value no longer pays its
+    // step at the prices of the moment, before it spends anything else, so the
+    // refusal costs little and the bounce restores the tokens. Before, a gas
+    // price of twice the quote's ran the minter out of gas: no bounce, and the
+    // debited tokens were never burned.
+    val env = setupEnv();
+    val alice = testing.treasury("alice").address;
+    finalizeOk(env, 0, 1000, alice);
+    val quote = burnValue(env, alice);
+
+    // at the prices of the quote the minimal value completes the burn
+    val done = burnAcrossPriceChange(
+        env,
+        alice,
+        quote,
+        1,
+        1,
+        1,
+    );
+    expect(
+        done.findExternalOutMessage<SccpTransferToTairaEvent>({ from: env.minter.address }) != null,
+    ).toBeTrue();
+    expect(jettonBalanceOf(env, alice)).toEqual(750);
+    expect(env.minter.getSccpState().outboundNonce).toEqual(1);
+
+    // gas x2, gas x20, forwarding x20, both x20: refused on entry, restored
+    val gasFactors = [2, 20, 1, 20];
+    val forwardFactors = [1, 1, 20, 20];
+    var i = 0;
+    repeat (gasFactors.size()) {
+        val rest = burnAcrossPriceChange(
+            env,
+            alice,
+            quote,
+            1,
+            gasFactors.get(i),
+            forwardFactors.get(i),
+        );
+        expect(outcomeOf(rest)).toEqual(SccpErrors.NotEnoughValue as int);
+        expectBurnRestored(
+            env,
+            rest,
+            alice,
+            750,
+            750,
+            1,
+        );
+        i += 1;
+    }
+
+    // the value the web app sends, the quote plus 0.05 TON, at both x100
+    val web = burnAcrossPriceChange(
+        env,
+        alice,
+        quote + grams("0.05"),
+        1,
+        100,
+        100,
+    );
+    expect(outcomeOf(web)).toEqual(SccpErrors.NotEnoughValue as int);
+    expectBurnRestored(
+        env,
+        web,
+        alice,
+        750,
+        750,
+        1,
+    );
+}
+
+get fun `test a burn survives a gas price rise between the minter's refusal and the wallet's bounce`() {
+    // The bounce step raises its gas limit to its line of the quote and pays
+    // what the bounce no longer buys from the wallet's balance.
+    val env = setupEnv();
+    val alice = testing.treasury("alice").address;
+    finalizeOk(env, 0, 1000, alice);
+    exhaustOutboundNonces(env);
+    val state = env.minter.getSccpState();
+    val rest = burnAcrossPriceChange(
+        env,
+        alice,
+        burnValue(env, alice),
+        2,
+        40,
+        1,
+    );
+    expect(
+        computeExitOf(rest.findTransaction({ to: walletOf(env, alice).address, bounced: true })!),
+    ).toEqual(0);
+    expectBurnRestored(
+        env,
+        rest,
+        alice,
+        1000,
+        state.totalSupply,
+        state.outboundNonce,
+    );
+}
+
+get fun `test the minter takes a burn notification from exactly its step's value`() {
+    // `burn_required_value` less the wallet's lines: below it the minter
+    // refuses on entry, at it the burn completes with a 1024-byte recipient.
+    val env = setupEnv();
+    val alice = testing.treasury("alice").address;
+    finalizeOk(env, 0, 1000, alice);
+    val wallet = walletOf(env, alice).address;
+    expect(sccpBurnMinterValue() < burnValue(env, alice)).toBeTrue();
+    var value = sccpBurnMinterValue() - 1;
+    var i = 0;
+    repeat (2) {
+        val res = net.send(
+            wallet,
+            createMessage({
+                bounce: BounceMode.NoBounce,
+                dest: env.minter.address,
+                value,
+                body: BurnNotificationForMinter {
+                    queryId: 0,
+                    jettonAmount: 30,
+                    burnInitiator: alice,
+                    sendExcessesTo: alice,
+                    sccp: SccpBurnToTaira { recipient: snakeOfLength(1024) }.toCell(),
+                },
+            }),
+        );
+        val event = res.findExternalOutMessage<SccpTransferToTairaEvent>({
+            from: env.minter.address,
+        });
+        if (i == 0) {
+            expect(res).toHaveFailedTx<BurnNotificationForMinter>({
+                to: env.minter.address,
+                exitCode: SccpErrors.NotEnoughValue as int,
+            });
+            expect(event == null).toBeTrue();
+        } else {
+            expect(res).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
+            expect(event != null).toBeTrue();
+            expect(env.minter.getSccpState().totalSupply).toEqual(970);
+        }
+        value += 1;
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages that cannot bounce (§5.3.5 "Bounce flags"): a sender's wallet may
+// send a request without the bounce flag whatever the dApp asked for
+
+/// The stored data of the account at `addr`.
+fun dataOf(addr: address): cell {
+    val account = testing.getShardAccount(addr)!.account.load();
+    if (account is TlbAccountInfo) {
+        val state = account.storage.state;
+        if (state is TlbAccountStateActive) {
+            return state.stateInit.data!;
+        }
+    }
+    throw SccpErrors.InvalidMessage;
+}
+
+/// `query_id` of the `ReturnExcessesBack` that `from` sent to `to` in `res`.
+fun excessQueryId(res: SendResultList, from: address, to: address): int {
+    return res
+        .findTransaction<ReturnExcessesBack>({ from, to })!
+        .loadBody<ReturnExcessesBack>()
+        .queryId;
+}
+
+get fun `test a wallet returns the value of a refused request that cannot bounce`() {
+    val env = setupEnv();
+    val alice = testing.treasury("alice").address;
+    finalizeOk(env, 0, 1000, alice);
+    val wallet = walletOf(env, alice).address;
+    val walletBefore = testing.getAccountBalance(wallet);
+    val data = dataOf(wallet);
+    // more tokens than the balance, and too little TON for the burn
+    val amounts = [2000, 10];
+    val values: array<coins> = [HUNDRED_TON, burnValue(env, alice) - 2];
+    val codes = [SccpErrors.BalanceError as int, SccpErrors.NotEnoughValue as int];
+    var i = 0;
+    repeat (2) {
+        val res = net.send(
+            alice,
+            createMessage({
+                bounce: BounceMode.NoBounce,
+                dest: wallet,
+                value: values.get(i),
+                body: AskToBurn {
+                    queryId: 41 + i,
+                    jettonAmount: amounts.get(i),
+                    sendExcessesTo: alice,
+                    customPayload: SccpBurnToTaira { recipient: snakeOfLength(8) }.toCell(),
+                },
+            }),
+        );
+        expectRefusedWithoutBounce<AskToBurn>(res, wallet, codes.get(i));
+        expect(
+            res.findTransaction<BurnNotificationForMinter>({ to: env.minter.address }) == null,
+        ).toBeTrue();
+        expect(dataOf(wallet).hash()).toEqual(data.hash());
+        expect(jettonBalanceOf(env, alice)).toEqual(1000);
+        expect(testing.getAccountBalance(wallet)).toEqual(walletBefore);
+        expect(excessQueryId(res, wallet, alice)).toEqual(41 + i);
+        expect(excessCanBounce(res, wallet, alice)).toBeFalse();
+        i += 1;
+    }
+}
+
+get fun `test the minter returns the value of a refused message that cannot bounce`() {
+    val env = setupEnv();
+    val stranger = testing.treasury("stranger").address;
+    val minterBefore = testing.getAccountBalance(env.minter.address);
+    val data = dataOf(env.minter.address);
+    val res = net.send(
+        stranger,
+        createMessage({
+            bounce: BounceMode.NoBounce,
+            dest: env.minter.address,
+            value: HUNDRED_TON,
+            body: beginCell().storeUint(0x0BADC0DE, 32).storeUint(77, 64).endCell(),
+        }),
+    );
+    expectRefusedWithoutBounce(res, env.minter.address, SccpErrors.InvalidMessage as int);
+    expect(dataOf(env.minter.address).hash()).toEqual(data.hash());
+    expect(testing.getAccountBalance(env.minter.address) <= minterBefore).toBeTrue();
+    expect(excessFrom(res, env.minter.address, stranger) > HUNDRED_TON - grams("0.01")).toBeTrue();
+    expect(excessQueryId(res, env.minter.address, stranger)).toEqual(77);
+}
+
+get fun `test a refused return is kept rather than returned again`() {
+    // The minter returns a refused message that cannot bounce to its sender,
+    // here a wallet that refuses the return: the wallet keeps it, so two
+    // contracts that refuse each other's returns do not pass value back and
+    // forth.
+    val env = setupEnv();
+    val alice = testing.treasury("alice").address;
+    finalizeOk(env, 0, 1000, alice);
+    val wallet = walletOf(env, alice).address;
+    val walletBefore = testing.getAccountBalance(wallet);
+    val res = net.send(
+        wallet,
+        createMessage({
+            bounce: BounceMode.NoBounce,
+            dest: env.minter.address,
+            value: grams("1"),
+            body: beginCell().storeUint(0x0BADC0DE, 32).storeUint(78, 64).endCell(),
+        }),
+    );
+    expectRefusedWithoutBounce(res, env.minter.address, SccpErrors.InvalidMessage as int);
+    expect(res).toHaveFailedTx<ReturnExcessesBack>({
+        to: wallet,
+        exitCode: SccpErrors.InvalidMessage as int,
+    });
+    expect(res.size()).toEqual(2);
+    expect(testing.getAccountBalance(wallet) > walletBefore + grams("0.9")).toBeTrue();
 }
