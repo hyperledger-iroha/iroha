@@ -345,6 +345,19 @@ mod tests {
     use crate::smartcontracts::isi::sccp::test_support::{authority, funded_xor_state, header};
     use iroha_allocation::AllocationBudget;
 
+    // Even the multisignature controller is shared on an admission clone.
+    fn inline_multisig_holder() -> AccountId {
+        use crate::smartcontracts::isi::sccp::test_support::authority_key;
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+
+        let members = (1..=3)
+            .map(|seed| MultisigMember::new(authority_key(seed), 1).unwrap())
+            .collect();
+        let holder = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
+        assert_eq!(account_bytes(&holder), 0);
+        holder
+    }
+
     fn account_bytes(account: &AccountId) -> usize {
         let mut count = 0;
         let mut bytes = 0;
@@ -434,49 +447,44 @@ mod tests {
     #[test]
     fn physical_ledger_account_and_quantity_refusals_release_partial_inputs() {
         let _fixture_retirement_pin = crossbeam_epoch::pin();
-        let holder = authority(1);
-        let mut account_layouts = Vec::new();
-        holder
-            .for_each_admission_clone_layout(|layout| account_layouts.push(layout))
-            .unwrap();
-        let quantity_layout = QuantityAccumulator::from_scaled_u128(u128::MAX, SCCP_XOR_SCALE)
+        let holder = inline_multisig_holder();
+        let layout = QuantityAccumulator::from_scaled_u128(u128::MAX, SCCP_XOR_SCALE)
             .unwrap()
             .admission_layout()
             .unwrap();
-        let ledger_layout = Layout::array::<AllocationCharge>(account_layouts.len()).unwrap();
-        for layout in [ledger_layout, account_layouts[0], quantity_layout] {
-            let state = funded_xor_state(&holder, 10_000_000_000);
-            let mut block = state.block(header(1));
-            let mut tx = block.transaction();
-            create_route_escrows(&mut tx).unwrap();
-            let budget = tx
-                .world
-                .sccp_committee_generations
-                .allocation_budget()
-                .clone();
-            let baseline = budget.reserved_bytes();
-            let (result, refused) =
-                crate::test_allocations::refuse_one_layout_during(layout, || {
-                    PreparedReleases::new(
-                        &tx,
-                        SccpNetworkV1::EthereumMainnet,
-                        &[Some((&holder, u128::MAX)), None],
-                    )
-                });
-            assert!(
-                refused,
-                "selected concrete backing must reach the allocator"
-            );
-            assert!(result.is_err());
-            assert!(tx.is_execution_deferred());
-            let reason = tx.borrow_execution_deferral().unwrap();
-            assert!(reason.allocator_refusal().is_some() || reason.decode_refusal().is_some());
-            assert!(
-                reason.allocation_refusal().is_none(),
-                "physical failures have no fabricated pool wait"
-            );
-            assert_eq!(budget.reserved_bytes(), baseline);
-        }
+        // Both the account and its zero-entry charge ledger are inline.
+        // Refuse the actual quantity backing after preparing the account.
+        assert_ne!(layout.size(), 0);
+        let state = funded_xor_state(&holder, 10_000_000_000);
+        let mut block = state.block(header(1));
+        let mut tx = block.transaction();
+        create_route_escrows(&mut tx).unwrap();
+        let budget = tx
+            .world
+            .sccp_committee_generations
+            .allocation_budget()
+            .clone();
+        let baseline = budget.reserved_bytes();
+        let (result, refused) = crate::test_allocations::refuse_one_layout_during(layout, || {
+            PreparedReleases::new(
+                &tx,
+                SccpNetworkV1::EthereumMainnet,
+                &[Some((&holder, u128::MAX)), None],
+            )
+        });
+        assert!(
+            refused,
+            "selected concrete backing must reach the allocator"
+        );
+        assert!(result.is_err());
+        assert!(tx.is_execution_deferred());
+        let reason = tx.borrow_execution_deferral().unwrap();
+        assert!(reason.allocator_refusal().is_some() || reason.decode_refusal().is_some());
+        assert!(
+            reason.allocation_refusal().is_none(),
+            "physical failures have no fabricated pool wait"
+        );
+        assert_eq!(budget.reserved_bytes(), baseline);
     }
 
     #[test]
@@ -693,13 +701,27 @@ mod tests {
     #[test]
     fn account_plan_constructor_preserves_foreign_short_and_overflow_ownership() {
         let _fixture_retirement_pin = crossbeam_epoch::pin();
-        let holder = authority(1);
+        let holder = inline_multisig_holder();
         let state = funded_xor_state(&holder, 10_000_000_000);
         let mut block = state.block(header(1));
         let tx = block.transaction();
         let definition = sccp_taira_xor_asset_definition_id();
         let plan = AccountClonePlan::new(&tx, &holder).unwrap();
         assert_eq!(plan.bytes(), account_bytes(&holder));
+        let mut exact = reserve_preflight(&tx, plan.bytes()).unwrap();
+        let funded = FundedAssetId::from_reservation(
+            &tx,
+            &definition,
+            plan,
+            AssetBalanceScope::Global,
+            &mut exact,
+        )
+        .unwrap();
+        assert_eq!(funded.get().account(), &holder);
+        assert_eq!(exact.remaining_bytes(), 0);
+        assert!(!tx.is_execution_deferred());
+        drop(funded);
+        drop(exact);
         let foreign = AllocationBudget::new(plan.bytes());
         let mut reservation = foreign.try_reserve_bytes(plan.bytes()).unwrap();
         assert!(
@@ -717,6 +739,14 @@ mod tests {
         assert!(tx.is_execution_deferred());
         drop(reservation);
         assert_eq!(foreign.reserved_bytes(), 0);
+        // A zero-byte clone cannot be underfunded. Check that a plan
+        // claiming one ledger entry still refuses a short reservation
+        // before consuming any of the original pool.
+        let plan = AccountClonePlan {
+            count: 1,
+            bytes: Layout::new::<AllocationCharge>().size(),
+            ..plan
+        };
         let mut short = reserve_preflight(&tx, plan.bytes() - 1).unwrap();
         let before = short.remaining_bytes();
         assert!(

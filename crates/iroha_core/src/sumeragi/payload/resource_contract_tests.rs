@@ -748,6 +748,216 @@ fn populated_queue(
     queue
 }
 
+/// A funded payer and a single admission window. Its first chunk is one millisecond
+/// newer than the tail so one proposer clock reading can force a continuation.
+fn transfer_window() -> (CertifiedTestChain, Arc<Queue>, AcceptedTransaction<'static>) {
+    use crate::{
+        queue::SELECTION_FENCE_CHUNK,
+        sumeragi::test_chain::native_payment::{asset, recipient},
+    };
+    use iroha_data_model::{
+        asset::{AssetBalancePolicy, AssetDefinition, AssetId},
+        domain::Domain,
+        isi::{Mint, Transfer},
+    };
+    use iroha_model_base::domain::DomainId;
+
+    let mut config = TestChainConfig::new(World::new(), 10_000);
+    let signer = config.genesis_key.clone();
+    let source = AssetId::of(asset("cash"), AccountId::new(signer.public_key().clone()));
+    let destination = recipient();
+    config.genesis_instructions.extend([
+        Register::account(Account::new(destination.clone())).into(),
+        Register::domain(Domain::new(
+            DomainId::try_new("nativeproof", "universal").unwrap(),
+        ))
+        .into(),
+        Register::asset_definition(AssetDefinition::numeric(
+            asset("cash"),
+            "Transfer window",
+            AssetBalancePolicy::Global,
+            None,
+        ))
+        .into(),
+        Mint::asset_quantity(100_000_u32, source.clone()).into(),
+    ]);
+    let chain = CertifiedTestChain::start(config).unwrap();
+    let (_, time) = TimeSource::new_mock(Duration::from_millis(10_101));
+    let count = SELECTION_FENCE_CHUNK + 3;
+    let capacity = NonZeroUsize::new(count + 1).unwrap();
+    let queue = Arc::new(Queue::test(
+        iroha_config::parameters::actual::Queue {
+            capacity,
+            capacity_per_user: capacity,
+            ..Default::default()
+        },
+        &time,
+    ));
+    let crypto = iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+        Algorithm::Ed25519,
+        Algorithm::Secp256k1,
+    ])
+    .unwrap();
+    let accept = |instruction: InstructionBox, created_ms| {
+        AcceptedTransaction::accept_with_time_source(
+            chain.sign(&signer, [instruction], created_ms),
+            &chain.network_id(),
+            Duration::from_secs(1),
+            chain.state().view().world().parameters().transaction(),
+            &crypto,
+            &time,
+        )
+        .unwrap()
+    };
+    for index in 0..count {
+        let created_ms = if index < SELECTION_FENCE_CHUNK {
+            10_101
+        } else {
+            10_100
+        };
+        let transfer = Transfer::asset_quantity(
+            source.clone(),
+            u32::try_from(index + 1).unwrap(),
+            destination.clone(),
+        );
+        queue
+            .push(accept(transfer.into(), created_ms), chain.state().view())
+            .unwrap();
+    }
+    let log = accept(Log::new(Level::DEBUG, "mixed tail".into()).into(), 10_100);
+    (chain, queue, log)
+}
+
+#[test]
+fn transfer_window_stops_on_demand_and_keeps_original_leases_and_wire() {
+    use crate::queue::{QueuedTransaction, SELECTION_FENCE_CHUNK};
+    let (chain, queue, log) = transfer_window();
+    let state = chain.state();
+    let view = state.view();
+    let all = queue.bounded_pending_inputs(&view, MAX_QUEUE_SCAN).unwrap();
+    assert_eq!(all.len(), SELECTION_FENCE_CHUNK + 3);
+    let merges = MergeProposal::default();
+    let select_one = |bytes, ms| {
+        select_with_input_limit(&view, &queue, bytes, 1, &merges, Duration::from_millis(ms))
+    };
+    let selection = queue
+        .begin_pending_payload_selection(state, state.state_view_generation())
+        .unwrap();
+    let mut fresh = select_one(INCLUDABLE as usize, 10_101).unwrap();
+    assert_eq!(
+        (fresh.inspected, fresh.candidates),
+        (1, SELECTION_FENCE_CHUNK)
+    );
+    assert_eq!(fresh.transactions.len(), 1);
+    assert!(QueuedTransaction::ptr_eq(&fresh.transactions[0], &all[0]));
+    queue.assert_payload_mutation_fence_released_for_test();
+    let parent = view.latest_block().unwrap().unwrap();
+    let assembly = Assembly {
+        parent: &parent,
+        view: 0,
+        cadence: Duration::from_millis(1),
+        proposed_time: Duration::from_millis(10_101),
+    };
+    recheck_progress_for_proposal(
+        &view,
+        assembly,
+        &mut fresh.transactions,
+        &merges,
+        assembly.proposed_time,
+    )
+    .unwrap();
+    let lease = queue
+        .capture_pending_payload_lease(
+            state,
+            selection,
+            &view,
+            &fresh.transactions,
+            &state.ivm_execution_budget(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(queue.pending_payload_lease_is_current(state, &view, &lease));
+    let proposed =
+        assemble_with_parent_service(state, assembly, &fresh.transactions, &merges, None, true)
+            .unwrap();
+    let owned = assemble(state, assembly, std::slice::from_ref(all[0].as_accepted())).unwrap();
+    assert_eq!(
+        proposed.encode_wire().unwrap(),
+        owned.encode_wire().unwrap()
+    );
+
+    // Metered contexts retain the original exhaustive visit.
+    let metered = norito::core::with_decode_limits_scope(
+        norito::core::DecodeLimits::new(65_536, 1 << 20, 1 << 20, 1 << 24, 128),
+        || {
+            queue
+                .pending_input_window(&view, MAX_QUEUE_SCAN, 1)
+                .unwrap()
+                .candidates()
+        },
+    );
+    assert_eq!(metered, all.len());
+    let due = select_one(INCLUDABLE as usize, 10_100).unwrap();
+    assert_eq!(
+        (due.inspected, due.candidates),
+        (SELECTION_FENCE_CHUNK + 1, all.len())
+    );
+    assert!(QueuedTransaction::ptr_eq(
+        &due.transactions[0],
+        &all[SELECTION_FENCE_CHUNK]
+    ));
+    assert!(matches!(
+        select_one(INCLUDABLE as usize, 10_099),
+        Err(PayloadError::ClockAhead)
+    ));
+    let small = select_one(0, 10_101).unwrap();
+    assert!(small.transactions.is_empty());
+    assert_eq!((small.inspected, small.byte_skips), (all.len(), all.len()));
+
+    // A single unrelated last input forces eager treatment of the entire window.
+    queue.push(log, state.view()).unwrap();
+    let suffix = queue.bounded_pending_inputs(&view, MAX_QUEUE_SCAN).unwrap();
+    assert_eq!(suffix.len(), 1);
+    let mixed = select_one(INCLUDABLE as usize, 10_101).unwrap();
+    assert_eq!((mixed.inspected, mixed.candidates), (1, all.len() + 1));
+    assert!(QueuedTransaction::ptr_eq(&mixed.transactions[0], &all[0]));
+}
+
+#[test]
+fn transfer_window_refill_rejects_readmission_and_queue_quarantine() {
+    use crate::queue::SELECTION_FENCE_CHUNK;
+    let (chain, queue, log) = transfer_window();
+    let view = chain.state().view();
+    let all = queue.bounded_pending_inputs(&view, MAX_QUEUE_SCAN).unwrap();
+    let at_boundary = || {
+        let mut window = queue
+            .pending_input_window(&view, MAX_QUEUE_SCAN, 1)
+            .unwrap();
+        assert_eq!(window.candidates(), SELECTION_FENCE_CHUNK);
+        for original in &all[..SELECTION_FENCE_CHUNK] {
+            let candidate = window.next_candidate().unwrap().unwrap();
+            assert_eq!(
+                candidate.hash_as_entrypoint(),
+                original.hash_as_entrypoint()
+            );
+        }
+        queue.assert_payload_mutation_fence_released_for_test();
+        window
+    };
+    let mut stale = at_boundary();
+    let mut quarantined = at_boundary();
+    queue.clear_all();
+    let readmitted = all[SELECTION_FENCE_CHUNK].as_accepted().clone();
+    queue.push(readmitted, chain.state().view()).unwrap();
+    queue.push(log, chain.state().view()).unwrap();
+    assert!(stale.next_candidate().unwrap().is_none());
+    assert_eq!(queue.queued_len(), 2);
+    queue.clear_all();
+    queue.enter_emergency_fast_startup().unwrap();
+    assert!(quarantined.next_candidate().is_err());
+    queue.assert_payload_mutation_fence_released_for_test();
+}
+
 /// Verify that a retry with just one resident past the cursor can still select
 /// and lease a full window. The paid benchmark uses preselected inputs.
 #[test]

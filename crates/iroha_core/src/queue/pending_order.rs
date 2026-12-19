@@ -26,6 +26,9 @@ pub(super) struct PendingOrderEntry {
     pub(super) frame: Hash,
     /// The budget the input counts against: the ordinary queue's or the ballot partition's.
     pub(super) partition: ResidentPartition,
+    /// The immutable signed input is exactly one ordinary asset transfer. Such an input
+    /// cannot require whole-window lookahead or a Queue exemption budget.
+    pub(super) plain_transfer: bool,
 }
 
 /// FIFO keyed by admission incarnation, with a deadline-ordered expiry set and frame digests.
@@ -109,7 +112,8 @@ impl PendingOrderIndex {
 
     /// Take the next advisory window of at most `max` resident inputs in admission order.
     ///
-    /// Returns the window and whether further resident inputs follow it. The cursor always
+    /// Returns the window, whether further resident inputs follow it and whether every
+    /// captured entry (including the wrapped prefix) is a plain transfer. The cursor always
     /// stays after the last scanned input, so inputs admitted after a window that reached the
     /// FIFO end are sampled next; only when nothing follows the cursor does sampling start
     /// again at the front. A global proposer can request enough distinct entries to
@@ -119,7 +123,7 @@ impl PendingOrderIndex {
         &mut self,
         max: usize,
         fill_slots: usize,
-    ) -> (Vec<(u64, EntrypointHash)>, bool) {
+    ) -> (Vec<(u64, EntrypointHash)>, bool, bool) {
         let start = self
             .scan_from
             .take()
@@ -130,11 +134,13 @@ impl PendingOrderIndex {
         };
         let mut window = Vec::with_capacity(max.min(self.fifo.len()));
         let mut next = None;
+        let mut transfers_only = true;
         for (&incarnation, entry) in range {
             if window.len() == max {
                 next = Some(incarnation);
                 break;
             }
+            transfers_only &= entry.plain_transfer;
             window.push((incarnation, entry.hash));
         }
         self.scan_from = next.or_else(|| {
@@ -153,11 +159,14 @@ impl PendingOrderIndex {
                 self.fifo
                     .range(..first)
                     .take(shortfall)
-                    .map(|(&incarnation, entry)| (incarnation, entry.hash)),
+                    .map(|(&incarnation, entry)| {
+                        transfers_only &= entry.plain_transfer;
+                        (incarnation, entry.hash)
+                    }),
             );
             window.rotate_left(suffix);
         }
-        (window, next.is_some())
+        (window, next.is_some(), transfers_only)
     }
 
     /// Resident inputs whose expiry deadline is not after `now`, earliest deadline first.
@@ -234,6 +243,7 @@ mod tests {
             expires_at: expires_at_ms.map(Duration::from_millis),
             frame: Hash::new([seed]),
             partition: ResidentPartition::Ordinary,
+            plain_transfer: false,
         }
     }
 
@@ -322,26 +332,26 @@ mod tests {
         for seed in 1..=5 {
             assert!(index.insert(u64::from(seed), entry(seed, None)));
         }
-        let (first, more) = index.next_window(2, 0);
+        let (first, more, _) = index.next_window(2, 0);
         assert_eq!((hashes(&first), more), (vec![1, 2], true));
-        let (second, more) = index.next_window(2, 0);
+        let (second, more, _) = index.next_window(2, 0);
         assert_eq!((hashes(&second), more), (vec![3, 4], true));
-        let (third, more) = index.next_window(2, 0);
+        let (third, more, _) = index.next_window(2, 0);
         assert_eq!((hashes(&third), more), (vec![5], false));
-        let (wrapped, more) = index.next_window(2, 0);
+        let (wrapped, more, _) = index.next_window(2, 0);
         assert_eq!(
             (hashes(&wrapped), more),
             (vec![1, 2], true),
             "an exhausted window restarts at the FIFO front"
         );
         assert!(index.remove(1).is_some());
-        let (restarted, more) = index.next_window(2, 0);
+        let (restarted, more, _) = index.next_window(2, 0);
         assert_eq!(
             (hashes(&restarted), more),
             (vec![2, 3], true),
             "removal restarts sampling at the oldest resident input"
         );
-        let (all, more) = index.next_window(usize::MAX, 0);
+        let (all, more, _) = index.next_window(usize::MAX, 0);
         assert_eq!((hashes(&all), more), (vec![4, 5], false));
         assert_eq!(index.next_window(usize::MAX, 0).0.len(), 4);
     }
@@ -350,21 +360,39 @@ mod tests {
     fn a_window_that_reached_the_end_continues_with_inputs_admitted_after_it() {
         let mut index = PendingOrderIndex::default();
         assert!(index.insert(1, entry(1, None)));
-        let (first, more) = index.next_window(8, 0);
+        let (first, more, _) = index.next_window(8, 0);
         assert_eq!((hashes(&first), more), (vec![1], false));
         assert!(index.insert(2, entry(2, None)));
-        let (suffix, more) = index.next_window(8, 0);
+        let (suffix, more, _) = index.next_window(8, 0);
         assert_eq!(
             (hashes(&suffix), more),
             (vec![2], false),
             "inputs admitted after an exhausted window are sampled next"
         );
-        let (wrapped, _) = index.next_window(8, 0);
+        let (wrapped, _, _) = index.next_window(8, 0);
         assert_eq!(
             hashes(&wrapped),
             vec![1, 2],
             "with nothing new after the cursor, sampling wraps to the front"
         );
+    }
+
+    #[test]
+    fn transfer_window_includes_the_last_row_and_any_wrapped_prefix() {
+        let mut index = PendingOrderIndex::default();
+        for seed in 1..=6 {
+            let mut row = entry(seed, None);
+            row.plain_transfer = seed != 2;
+            assert!(index.insert(u64::from(seed), row));
+        }
+        let (first, more, plain) = index.next_window(2, 0);
+        assert_eq!((hashes(&first), more, plain), (vec![1, 2], true, false));
+        let (middle, more, plain) = index.next_window(3, 0);
+        assert_eq!((hashes(&middle), more, plain), (vec![3, 4, 5], true, true));
+        let (last, more, plain) = index.next_window(3, 3);
+        assert_eq!((hashes(&last), more, plain), (vec![1, 2, 6], false, false));
+        index.remove(2).unwrap();
+        assert!(index.next_window(6, 0).2);
     }
 
     #[test]
@@ -374,14 +402,14 @@ mod tests {
             assert!(index.insert(u64::from(seed), entry(seed, None)));
         }
         assert_eq!(hashes(&index.next_window(4, 0).0), vec![1, 2, 3, 4]);
-        let (last, more) = index.next_window(4, 3);
+        let (last, more, _) = index.next_window(4, 3);
         assert_eq!((hashes(&last), more), (vec![1, 2, 5], false));
         assert!(index.insert(6, entry(6, None)));
-        let (added, more) = index.next_window(3, usize::MAX);
+        let (added, more, _) = index.next_window(3, usize::MAX);
         assert_eq!((hashes(&added), more), (vec![1, 2, 6], false));
-        let (front, more) = index.next_window(5, 5);
+        let (front, more, _) = index.next_window(5, 5);
         assert_eq!((hashes(&front), more), (vec![1, 2, 3, 4, 5], true));
-        let (all, more) = index.next_window(8, 8);
+        let (all, more, _) = index.next_window(8, 8);
         assert_eq!((hashes(&all), more), (vec![1, 2, 3, 4, 5, 6], false));
     }
 
@@ -426,7 +454,7 @@ mod tests {
             hashes(&index.expired(Duration::from_millis(5), 8)),
             vec![1, 2]
         );
-        let (window, _) = index.next_window(8, 0);
+        let (window, _, _) = index.next_window(8, 0);
         assert_eq!(hashes(&window), vec![1, 2]);
     }
 }

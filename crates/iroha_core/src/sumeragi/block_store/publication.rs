@@ -56,8 +56,12 @@ impl KuraBlockStore {
         if !matches_payload(executed, body.payload().as_slice())? {
             return Err(invalid("staged proposal differs from the original signed payload").into());
         }
+        let witness = prepared.as_ref().map(|prepared| PreparedIndexWitness {
+            block: executed,
+            prepared,
+        });
         self.kura
-            .store_block(executed.clone())
+            .store_block_with_index_witness(executed.clone(), witness)
             .map_err(io::Error::other)?;
         self.staging.record_append(&staged, identity);
         Ok(())

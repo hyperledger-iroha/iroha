@@ -79,6 +79,7 @@ use iroha_data_model::{
     sumeragi::epoch::ValidatorEpochContextV1,
     sumeragi_finality::{
         CertifiedResultError, CertifiedResultV1, EpochValidationScope, MeasuredBlockWire,
+        QueryBlockWire, QueryWireScope,
     },
     transaction::TransactionEntrypoint,
 };
@@ -122,9 +123,11 @@ pub(crate) use retained_query_authority::{
     query_authority_shell_layout, with_refused_query_authority_shell,
 };
 mod query_reader;
+mod schedule_custody;
 pub(crate) use query_reader::{
     QueryCertifiedChain, native_finality_authority_bytes, native_finality_source_control_bytes,
 };
+pub(crate) use schedule_custody::retained_schedule_bytes;
 mod current_cut;
 mod portable_resume;
 mod query_projection;
@@ -531,17 +534,54 @@ fn read_prepared_frame(
     validation: &mut EpochValidationScope,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
 ) -> Result<CommittedBlock, ExecutionAttemptError<ChainReadError>> {
-    read_frame_capturing_payload(block, height, root_scope, validation, prepared, None)
+    read_frame_capturing_payload(block.into(), height, root_scope, validation, prepared, None)
         .map(|(original, _)| original)
 }
 
+// Each measurement stays coupled to its own immutable block. Both readers
+// share the complete C1-C5 predicates, including the executed-wire comparison.
+#[derive(Clone, Copy)]
+enum FrameRef<'a> {
+    Receipt(&'a MeasuredBlockWire),
+    Query(&'a QueryBlockWire),
+}
+
+impl<'a> FrameRef<'a> {
+    fn block(self) -> &'a SignedBlock {
+        match self {
+            Self::Receipt(frame) => frame.block(),
+            Self::Query(frame) => frame.block(),
+        }
+    }
+
+    fn proposal_identity(self) -> Option<(usize, Hash)> {
+        match self {
+            Self::Receipt(frame) => frame.proposal_identity(),
+            Self::Query(frame) => frame.proposal_identity(),
+        }
+    }
+
+    fn executed_identity(self) -> Result<(u64, Hash), norito::Error> {
+        match self {
+            Self::Receipt(frame) => frame.executed_identity(),
+            Self::Query(frame) => frame.executed_identity(),
+        }
+    }
+}
+
+struct PayloadCapture<'a> {
+    budget: &'a iroha_allocation::AllocationBudget,
+    maximum: usize,
+    original: Option<&'a [u8]>,
+}
+
 fn read_frame_capturing_payload(
-    block: iroha_data_model::block::SharedSignedBlock,
+    frame: QueryBlockWire,
     height: u64,
     root_scope: SumeragiRootScope,
     validation: &mut EpochValidationScope,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
-    capture: Option<(&iroha_allocation::AllocationBudget, usize)>,
+    capture: Option<PayloadCapture<'_>>,
 ) -> Result<
     (
         CommittedBlock,
@@ -549,9 +589,8 @@ fn read_frame_capturing_payload(
     ),
     ExecutionAttemptError<ChainReadError>,
 > {
-    let frame = MeasuredBlockWire::from(block);
     let (header, core_hash, payload) =
-        checked_frame_header_with_payload(&frame, height, prepared, capture)?;
+        checked_frame_header_with_payload(FrameRef::Query(&frame), height, prepared, capture)?;
     let certificate = frame
         .block()
         .commit_certificate()
@@ -564,7 +603,13 @@ fn read_frame_capturing_payload(
         validation,
     )
     .map_err(|error| frame_result_error(height, error))?;
-    validate_frame_result(&frame, height, header.as_deref(), &commitment, validation)?;
+    validate_frame_result(
+        FrameRef::Query(&frame),
+        height,
+        header.as_deref(),
+        &commitment,
+        validation,
+    )?;
     Ok((
         CommittedBlock {
             height,
@@ -585,15 +630,15 @@ fn checked_frame_header(
     height: u64,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
 ) -> Result<(Option<PrefixHeader>, Hash32), ExecutionAttemptError<ChainReadError>> {
-    checked_frame_header_with_payload(frame, height, prepared, None)
+    checked_frame_header_with_payload(FrameRef::Receipt(frame), height, prepared, None)
         .map(|(header, hash, _)| (header, hash))
 }
 
 fn checked_frame_header_with_payload(
-    frame: &MeasuredBlockWire,
+    frame: FrameRef<'_>,
     height: u64,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
-    capture: Option<(&iroha_allocation::AllocationBudget, usize)>,
+    capture: Option<PayloadCapture<'_>>,
 ) -> Result<
     (
         Option<PrefixHeader>,
@@ -628,35 +673,47 @@ fn checked_frame_header_with_payload(
         };
         // A reader that must deliver the actual payload still funds and captures it.
         // The hash-only path can consume the exact checked image of this allocation.
-        let (payload_len, payload_hash, payload) =
-            if let (None, Some((len, hash))) = (capture, frame.proposal_identity()) {
-                (len, hash, None)
-            } else {
-                let payload_len = block
+        let measured = frame.proposal_identity();
+        #[cfg(test)]
+        if matches!(frame, FrameRef::Query(_)) && measured.is_some() {
+            relation_counts::projected_query(height);
+        }
+        let (payload_len, payload_hash, payload) = if let (None, Some((len, hash))) =
+            (&capture, measured)
+        {
+            (len, hash, None)
+        } else {
+            let payload_len = match measured {
+                Some((length, _)) => length,
+                None => block
                     .resultless_proposal_wire_len()
-                    .map_err(|error| malformed(error.to_string()))?;
-                let payload = match capture {
-                    Some((budget, maximum)) => Some(query_reader::capture_payload(
-                        block,
-                        payload_len,
-                        maximum,
-                        budget,
-                        height,
-                    )?),
-                    None => None,
-                };
-                let payload_hash = Hash::new_from_writer(|writer| {
-                    writer.write_all(TAG_PAY)?;
-                    match payload.as_ref() {
-                        Some(original) => writer.write_all(original.as_slice()),
-                        None => block
-                            .write_resultless_proposal_wire(writer)
-                            .map_err(std::io::Error::other),
-                    }
-                })
-                .map_err(|error| malformed(error.to_string()))?;
-                (payload_len, payload_hash, payload)
+                    .map_err(|error| malformed(error.to_string()))?,
             };
+            let payload = match capture {
+                Some(capture) => Some(query_reader::capture_payload_with(
+                    payload_len,
+                    capture.maximum,
+                    capture.budget,
+                    height,
+                    |writer| match frame {
+                        FrameRef::Query(frame) => frame.write_proposal(capture.original, writer),
+                        FrameRef::Receipt(_) => block.write_resultless_proposal_wire(writer),
+                    },
+                )?),
+                None => None,
+            };
+            let payload_hash = Hash::new_from_writer(|writer| {
+                writer.write_all(TAG_PAY)?;
+                match payload.as_ref() {
+                    Some(original) => writer.write_all(original.as_slice()),
+                    None => block
+                        .write_resultless_proposal_wire(writer)
+                        .map_err(std::io::Error::other),
+                }
+            })
+            .map_err(|error| malformed(error.to_string()))?;
+            (payload_len, payload_hash, payload)
+        };
         if certificate.availability().is_empty()
             || header.height != height
             || header.payload_len == 0
@@ -721,7 +778,7 @@ fn frame_result_error(
 }
 
 fn validate_frame_result(
-    frame: &MeasuredBlockWire,
+    frame: FrameRef<'_>,
     height: u64,
     header: Option<&BlockHeader>,
     certified_result: &CertifiedResultV1,
@@ -1001,7 +1058,7 @@ fn initialize_frame_admitted(
         validation,
     )?;
     validate_frame_result(
-        &frame,
+        FrameRef::Receipt(&frame),
         height,
         header.as_deref(),
         &commitment.as_slice()[0],
@@ -1783,6 +1840,9 @@ impl PrefixVerifierContext {
             .schedule
             .advanced_with_validation(frame.schedule, prefix.validation)
             .map_err(|error| malformed(error.to_string()))?;
+        if query {
+            schedule_custody::check_prefix(&schedule)?;
+        }
         // A local byte fence is folded only after complete native authentication; it never
         // supplies finality, and failure of this pure projection merely disables reuse.
         let proof_source = prefix.proof_source.and_then(|previous| {

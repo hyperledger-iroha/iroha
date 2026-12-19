@@ -362,7 +362,7 @@ mod tests {
         ])
         .expect("test catalog");
         stx.nexus.dataspace_catalog = catalog.clone();
-        stx.world.dataspace_catalog = catalog;
+        *stx.world.dataspace_catalog = catalog;
         // This global-root fixture activates a public home; unknown data spaces
         // are restricted and cannot substitute a public lane in the catalog.
         stx.nexus.lane_catalog = LaneCatalog::new(

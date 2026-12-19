@@ -124,7 +124,7 @@ pub(crate) use router::{
 #[cfg(test)]
 use std::sync::mpsc;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     num::{NonZeroU64, NonZeroUsize},
     str::FromStr,
@@ -573,12 +573,77 @@ impl fmt::Debug for Queue {
             .finish_non_exhaustive()
     }
 }
-/// Candidates the bounded selector checks per hold of the queue mutation fence.
-///
-/// Each candidate is still checked, and its shell shared, under the fence; between chunks
-/// admission and removal may run, so one selection window never stalls them for its whole
-/// scan.
-const SELECTION_FENCE_CHUNK: usize = 256;
+/// Maximum candidates the bounded selector checks per hold of the Queue mutation
+/// fence. Every consulted candidate is checked and shared under the fence. Routing
+/// and decisions about consuming another chunk run after its release.
+pub(crate) const SELECTION_FENCE_CHUNK: usize = 256;
+
+/// Only this exact external signed shape is independent of ballots, SCCP quotas,
+/// forgery evidence and whole-window keepalive selection. This is a property of
+/// the immutable admission, never a prediction from its current eligibility.
+fn plain_transfer(entrypoint: &TransactionEntrypoint) -> bool {
+    use iroha_data_model::{asset::instructions::TransferAsset, isi::TransferBox};
+
+    let TransactionEntrypoint::External(signed) = entrypoint else {
+        return false;
+    };
+    let Executable::Instructions(instructions) = signed.instructions() else {
+        return false;
+    };
+    let [only] = instructions.as_ref() else {
+        return false;
+    };
+    let value = only.as_any();
+    value.is::<TransferAsset>()
+        || matches!(
+            value.downcast_ref::<TransferBox>(),
+            Some(TransferBox::Asset(_))
+        )
+}
+
+/// A bounded immutable list of original admission identities. Only an entirely
+/// ordinary transfer window may have an unresolved tail. No Queue lock or shard
+/// guard is lent to the proposer.
+pub(crate) struct PendingInputWindow<'q, 'state> {
+    queue: &'q Queue,
+    view: &'q StateView<'state>,
+    ready: VecDeque<QueuedTransaction>,
+    remaining: std::vec::IntoIter<(u64, EntrypointHash)>,
+    sccp_budget: SccpExemptBlockBudgetV1,
+    ballots: anonymous_ballots::BallotOfferV1,
+    candidates: usize,
+}
+
+/// The Queue became unavailable between chunks. Discard the entire selection.
+#[derive(Debug)]
+pub(crate) struct SelectionWithdrawn;
+
+impl PendingInputWindow<'_, '_> {
+    /// Every possible keeper must already be materialized before global routing.
+    pub(crate) fn keepalive_candidates(&self) -> impl Iterator<Item = &QueuedTransaction> {
+        self.ready.iter()
+    }
+
+    /// Number of eligible handles actually materialized, including unused lookahead.
+    pub(crate) fn candidates(&self) -> usize {
+        self.candidates
+    }
+
+    /// Continue the same FIFO snapshot on a skip, never a newly acquired window.
+    pub(crate) fn next_candidate(
+        &mut self,
+    ) -> Result<Option<QueuedTransaction>, SelectionWithdrawn> {
+        while self.ready.is_empty() && self.remaining.len() != 0 {
+            let queue = self.queue;
+            let guard = queue.resume_selection().ok_or(SelectionWithdrawn)?;
+            queue
+                .collect_pending_inputs(guard, self, SELECTION_FENCE_CHUNK)
+                .ok_or(SelectionWithdrawn)?;
+        }
+        Ok(self.ready.pop_front())
+    }
+}
+
 const QUEUE_PRESSURE_MIN_AGE_BUDGET_MS: u64 = 2_000;
 const QUEUE_PRESSURE_MAX_AGE_BUDGET_MS: u64 = 5_000;
 /// Fixed queue/index overhead charged to every retained transaction.
@@ -3751,50 +3816,90 @@ impl Queue {
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
     ) -> Option<Vec<QueuedTransaction>> {
+        // Lane and snapshot consumers always request the complete eligible window.
         self.pending_input_window(state_view, max_scan, 0)
+            .map(|window| window.ready.into())
     }
 
-    /// Scan at most `max_scan` residents, topping up a short FIFO suffix for the
-    /// requested number of slots before running the ordinary eligibility checks.
-    pub(crate) fn pending_input_window(
-        self: &Arc<Self>,
-        state_view: &StateView<'_>,
+    /// Capture the complete bounded FIFO window and advance its retry cursor once.
+    /// A short suffix still wraps in admission order. When a transfer-only window
+    /// has unused lookahead, share only enough whole chunks to fill the slots for
+    /// now. Skipped inputs can require all of the original remaining candidates.
+    pub(crate) fn pending_input_window<'q, 'state>(
+        &'q self,
+        state_view: &'q StateView<'state>,
         max_scan: NonZeroUsize,
         fill_slots: usize,
-    ) -> Option<Vec<QueuedTransaction>> {
+    ) -> Option<PendingInputWindow<'q, 'state>> {
         let _ = self.cull_expired_entries_if_due();
         if self.admission_faulted() {
             return None;
         }
-        let mut queue_guard = self.push_remove_lock.lock();
+        let queue_guard = self.push_remove_lock.lock();
         if self.admission_faulted() {
             return None;
         }
-        let (window, more) = self
+        let (window, more, transfers_only) = self
             .pending_order
             .lock()
             .next_window(max_scan.get(), fill_slots);
-        let mut sccp_budget = SccpExemptBlockBudgetV1::new(state_view.world());
+        let initial = if transfers_only
+            && fill_slots != 0
+            && fill_slots < window.len()
+            && norito::core::unmetered_encode_root()
+            && !cfg!(all(test, sumeragi_core_mutation = "HC346"))
+        {
+            fill_slots
+                .div_ceil(SELECTION_FENCE_CHUNK)
+                .saturating_mul(SELECTION_FENCE_CHUNK)
+                .min(window.len())
+        } else {
+            window.len()
+        };
+        let mut pending = PendingInputWindow {
+            queue: self,
+            view: state_view,
+            ready: VecDeque::with_capacity(initial),
+            remaining: window.into_iter(),
+            sccp_budget: SccpExemptBlockBudgetV1::new(state_view.world()),
+            ballots: anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
+                self.time_source.get_unix_time(),
+            )),
+            candidates: 0,
+        };
+        self.collect_pending_inputs(queue_guard, &mut pending, initial)?;
+        if more {
+            self.wake_sumeragi();
+        }
+        Some(pending)
+    }
+
+    fn resume_selection(&self) -> Option<crate::publication_lock::PublicationGuard<'_>> {
+        #[cfg(test)]
+        if let Some((released, resume)) = self.selection_fence_handoff.lock().take() {
+            let _ = released.send(());
+            let _ = resume.recv();
+        }
+        let guard = self.push_remove_lock.lock();
+        (!self.admission_faulted()).then_some(guard)
+    }
+
+    /// All visits use the original State view, ballot offer and exemption budget.
+    /// A mixed window is exhausted here, including any SCCP committed-time read.
+    fn collect_pending_inputs<'q>(
+        &'q self,
+        mut queue_guard: crate::publication_lock::PublicationGuard<'q>,
+        pending: &mut PendingInputWindow<'_, '_>,
+        count: usize,
+    ) -> Option<()> {
+        let state_view = pending.view;
         let mut sccp_committed_time_ms = None;
-        let mut ballots = anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
-            self.time_source.get_unix_time(),
-        ));
-        let mut pending = Vec::with_capacity(window.len());
-        for (index, (incarnation, hash)) in window.into_iter().enumerate() {
+        for (index, (incarnation, hash)) in pending.remaining.by_ref().take(count).enumerate() {
             if index != 0 && index % SELECTION_FENCE_CHUNK == 0 {
-                // Each check below reads only this candidate under the fence. Entries removed
-                // or readmitted meanwhile fail their lookup or incarnation; later admissions
-                // are outside this window.
+                // Removals and readmissions fail the original incarnation check.
+                // Later admissions are outside the captured window.
                 drop(queue_guard);
-                #[cfg(test)]
-                if let Some((released, resume)) = self.selection_fence_handoff.lock().take() {
-                    let _ = released.send(());
-                    let _ = resume.recv();
-                }
-                queue_guard = self.push_remove_lock.lock();
-                if self.admission_faulted() {
-                    return None;
-                }
+                queue_guard = self.resume_selection()?;
             }
             let Some(tx) = self.txs.get(&hash) else {
                 continue;
@@ -3809,8 +3914,8 @@ impl Queue {
             // window open and the block's ballot budget has room; any other stays resident.
             if let TransactionEntrypoint::AnonymousBallot(envelope) = tx.as_accepted().entrypoint()
             {
-                if self.offer_anonymous_ballot(&hash, envelope, state_view, &mut ballots) {
-                    pending.push(tx.value().clone());
+                if self.offer_anonymous_ballot(&hash, envelope, state_view, &mut pending.ballots) {
+                    pending.ready.push_back(tx.value().clone());
                 }
                 continue;
             }
@@ -3847,16 +3952,18 @@ impl Queue {
             if matches!(
                 class,
                 Some(SccpExemptClassV1::ForgeryEvidence | SccpExemptClassV1::Keepalive)
-            ) || sccp_budget.admit(class)
+            ) || pending.sccp_budget.admit(class)
             {
-                pending.push(tx.value().clone());
+                pending.ready.push_back(tx.value().clone());
             }
         }
         drop(queue_guard);
-        if more {
-            self.wake_sumeragi();
+        pending.candidates += pending.ready.len();
+        if pending.remaining.len() == 0 {
+            // Drop the FIFO identity buffer before the full-window caller routes.
+            pending.remaining = Default::default();
         }
-        Some(pending)
+        Some(())
     }
     /// Copy a bounded FIFO window for unit tests; production builders share handles.
     #[cfg(test)]
@@ -5149,6 +5256,7 @@ impl Queue {
                     #[cfg(feature = "telemetry")]
                     pending_teu,
                 } = admission;
+                let plain_transfer = plain_transfer(checked.as_accepted().entrypoint());
                 let ledger = {
                     let _initialization = self.push_remove_lock.lock();
                     if let Err(err) = self.check_startup_admission() {
@@ -5228,6 +5336,7 @@ impl Queue {
                         expires_at,
                         frame: frame_digest,
                         partition,
+                        plain_transfer,
                     },
                 ) {
                     self.fee_admission_reservations.lock().release(&hash);

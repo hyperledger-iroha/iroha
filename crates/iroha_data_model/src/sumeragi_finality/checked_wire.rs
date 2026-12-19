@@ -1,7 +1,9 @@
 //! Reframe fields of the exact immutable V1 image checked by portable and native readers.
 
 mod parent;
+mod query;
 pub use parent::ParentWireCache;
+pub use query::{QueryBlockWire, QueryWireScope};
 
 use super::{FinalityReadError, collect_proposal, malformed, proposal_wire};
 use crate::block::{
@@ -47,15 +49,31 @@ impl<'a> CheckedWire<'a> {
         decoder: &mut PreparedSignedBlockSignaturesDecode,
         input: &'a ChargedBuffer<u8>,
     ) -> Result<Self, PreparedSignatureBlockError> {
+        Self::decode_prepared_inner(decoder, input, None)
+    }
+
+    fn decode_prepared_inner(
+        decoder: &mut PreparedSignedBlockSignaturesDecode,
+        input: &'a ChargedBuffer<u8>,
+        parent: Option<(&ParentWireCache, u64)>,
+    ) -> Result<Self, PreparedSignatureBlockError> {
         let wire = input.as_slice();
         let prepared_registry = core::unmetered_encode_root().then(parent::Registry::capture);
-        let block = decoder.decode(
+        let overlap_result =
+            parent
+                .zip(prepared_registry.as_ref())
+                .is_some_and(|((cache, height), registry)| {
+                    wire.len() >= parent::MIN_OVERLAP_BYTES
+                        && cache.checked_for_overlap(height, wire, registry)
+                });
+        let block = decoder.decode_with_parent_result(
             input,
             core::SequenceSpan {
                 start: 0,
                 end: wire.len(),
             },
             norito::canonical_decode_limits(wire.len()),
+            overlap_result,
         )?;
         Ok(Self {
             block,
@@ -87,11 +105,12 @@ impl<'a> CheckedWire<'a> {
     }
 
     pub(super) fn preserve_charges(&self) -> bool {
-        core::decode_limits_active() || core::encode_work_accounting_active()
+        !core::unmetered_encode_root() || core::effective_decode_flags().is_some()
     }
 
-    // The strict decoder has checked the fixed V1 layout, including the complete original
-    // header and every payload byte. Keep whole length-prefixed fields in their original order.
+    // Borrow whole length-prefixed fields in their original order. This can
+    // run concurrently with the strict decoder, so bounds are checked here
+    // and the caller must discard the projection if that decoder fails.
     fn projection(wire: &[u8], keep_result: bool) -> Result<Projection<'_>, Error> {
         let payload = wire
             .get(1 + core::Header::SIZE..)
@@ -207,8 +226,8 @@ impl MeasuredBlockWire {
     fn projectable(block: &SignedBlock) -> bool {
         block.lane_merge().is_none()
             && block.commit_certificate().is_some()
-            && !core::decode_limits_active()
-            && !core::encode_work_accounting_active()
+            && core::unmetered_encode_root()
+            && core::effective_decode_flags().is_none()
     }
 
     fn identities(wire: &[u8]) -> Option<Identities> {
@@ -236,8 +255,8 @@ impl MeasuredBlockWire {
     // either use. Near the limit let the ordinary encoder check its exact payload.
     fn reusable(&self) -> Option<&Identities> {
         let ids = self.identities.as_ref()?;
-        if core::decode_limits_active()
-            || core::encode_work_accounting_active()
+        if !core::unmetered_encode_root()
+            || core::effective_decode_flags().is_some()
             || ids.executed.0 > core::max_archive_len()
         {
             return None;
@@ -456,6 +475,17 @@ mod tests {
         let block = shared(block);
         let measured = MeasuredBlockWire::measure(block.clone(), &wire);
         assert!(measured.proposal_identity().is_some());
+        {
+            let _nested = core::EncodeValueDepthGuard::enter().unwrap();
+            assert!(measured.proposal_identity().is_none());
+            assert!(!MeasuredBlockWire::projectable(&block));
+            assert!(CheckedWire::decode(&wire).unwrap().preserve_charges());
+        }
+        {
+            let _layout = core::DecodeFlagsGuard::enter(core::default_encode_flags());
+            assert!(measured.proposal_identity().is_none());
+            assert!(!MeasuredBlockWire::projectable(&block));
+        }
         norito::with_decode_limits_scope(norito::canonical_decode_limits(wire.len()), || {
             assert!(
                 MeasuredBlockWire::measure(block.clone(), &wire)

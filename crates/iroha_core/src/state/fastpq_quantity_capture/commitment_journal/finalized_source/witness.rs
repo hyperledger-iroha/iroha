@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::state::fastpq_quantity_archive::FrozenQuantityArchive;
+use crate::state::fastpq_source_inventory::DrainedWitness;
 use iroha_allocation::{AllocationCharge, RetainedPayload};
 use iroha_data_model::{
     block::consensus::{ExecKv, ExecWitness},
@@ -367,9 +368,9 @@ impl StateBlock<'_> {
     /// Move canonical ordinary writes into exact original-pool backing with one D7 write.
     /// The native witness binder still authenticates the complete returned wire to R.
     #[allow(unsafe_code)]
-    pub(in crate::state) fn retain_quantity_source_witness(
+    pub(in crate::state) fn retain_quantity_source_witness<'a>(
         &self,
-        witness: ExecWitness,
+        witness: impl Into<DrainedWitness<'a>>,
     ) -> SourceResult<CapturedExecWitness> {
         let source = self
             .fastpq_quantity_candidate
@@ -380,9 +381,9 @@ impl StateBlock<'_> {
                 owner("ordinary capture requires the completed original quantity source")
             })?;
         source.verify_current(self)?;
-        source
-            .inventory
-            .verify_ordinary_witness_bundles(&witness.fastpq_transcripts)
+        let witness = witness
+            .into()
+            .finish(&source.inventory)
             .map_err(ExecutionAttemptError::Rejected)?;
         if !witness.fastpq_batches.is_empty()
             || witness

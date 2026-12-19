@@ -256,3 +256,188 @@ fn repeated_paid_transfers_match_metered_execution_across_rollback_and_exhaustio
     );
     assert_eq!(replay(), scalar);
 }
+
+#[test]
+fn ordered_paid_windows_match_scalar_receipts_witness_and_supply_through_exhaustion() {
+    use crate::state::fastpq_quantity_capture::ordered::HITS;
+    use iroha_data_model::isi::Transfer;
+    use iroha_test_samples::BOB_ID;
+    use norito::codec::Encode as _;
+
+    let _guard = crate::status::operator_status_test_guard();
+    let (state, asset) = priced(65_536, None);
+    let payer = AssetId::of(asset.clone(), ALICE_ID.clone());
+    let recipient = AssetId::of(asset.clone(), BOB_ID.clone());
+    let source = carrier(
+        &state,
+        (1..=8)
+            .map(|nonce| {
+                let mut tx =
+                    TransactionBuilder::new(state.network_id, ALICE_ID.clone(), payment(&asset));
+                tx.set_creation_time(output_fixture_input_time(&state));
+                tx.set_nonce(NonZeroU32::new(nonce).unwrap());
+                TransactionEntrypoint::External(
+                    tx.with_instructions([Transfer::asset_quantity(
+                        payer.clone(),
+                        Quantity::one(),
+                        BOB_ID.clone(),
+                    )])
+                    .sign(ALICE_KEYPAIR.private_key()),
+                )
+            })
+            .collect(),
+    );
+    let replay = || {
+        HITS.set([0; 2]);
+        let (mut block, _recording) = recorded_network_block(&state, &source);
+        execute(&mut block, &source).unwrap();
+        for index in 0..8 {
+            let result = &network_row(&block, index).result;
+            assert_eq!(result.is_err(), index >= 5);
+            assert_eq!(result.nexus_fee_receipt().is_some(), index < 5);
+        }
+        assert_eq!(balance(&block, &asset), Quantity::zero());
+        assert_eq!(
+            block.world.assets().get(&recipient).unwrap().0,
+            Quantity::from(5_u32)
+        );
+        assert_eq!(
+            block
+                .world
+                .asset_definition(&asset)
+                .unwrap()
+                .total_quantity(),
+            &Quantity::from(5_u32)
+        );
+        (
+            retained(&block)
+                .rows
+                .iter()
+                .map(|row| row.encode())
+                .collect::<Vec<_>>(),
+            exec_witness::snapshot_exec_witness(),
+        )
+    };
+    let reference = norito::core::with_decode_limits_scope(
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256),
+        replay,
+    );
+    assert_eq!(HITS.get(), [0; 2]);
+    assert_eq!(replay(), reference);
+    // Four applied inputs seed the plan. One more succeeds before the
+    // shared principal and fee bucket is exhausted.
+    assert_eq!(HITS.get(), [1, 1]);
+}
+
+#[test]
+fn ordered_paid_windows_resume_from_actual_burns_across_parallel_and_window_boundaries() {
+    use crate::state::fastpq_quantity_capture::ordered::{HITS, WINDOW};
+    use iroha_data_model::isi::{Mint, Transfer};
+    use iroha_test_samples::BOB_ID;
+    use norito::codec::Encode as _;
+
+    let _guard = crate::status::operator_status_test_guard();
+    let (mut state, asset) = priced(65_536, None);
+    state.edit_pipeline_for_testing(|pipeline| pipeline.workers = 3);
+    assert_eq!(
+        state
+            .pipeline_parallelism()
+            .pool()
+            .unwrap()
+            .current_num_threads(),
+        3
+    );
+    let payer = AssetId::of(asset.clone(), ALICE_ID.clone());
+    let recipient = AssetId::of(asset.clone(), BOB_ID.clone());
+    // Enter each pass with at least 32 payments and cross the 128-row
+    // index threshold. A charged log and a charged rejection each change
+    // the principal bucket and supply without changing the recipient.
+    let prefix = 128;
+    let log = prefix + 32;
+    let rejection = prefix + WINDOW;
+    let count = rejection + 65;
+    let n = u32::try_from(count).unwrap();
+    {
+        let (mut setup, _recording) = output_fixture_setup(&state);
+        let mut tx = setup.transaction_for_callback_testing();
+        Mint::asset_quantity(Quantity::from(2 * n - 10), payer.clone())
+            .execute(&ALICE_ID, &mut tx)
+            .unwrap();
+        tx.apply();
+        setup.commit_world_overlay_for_testing().unwrap();
+    }
+    let source = carrier(
+        &state,
+        (0..count)
+            .map(|index| {
+                let mut tx =
+                    TransactionBuilder::new(state.network_id, ALICE_ID.clone(), payment(&asset));
+                tx.set_creation_time(output_fixture_input_time(&state));
+                tx.set_nonce(NonZeroU32::new(u32::try_from(index + 1).unwrap()).unwrap());
+                let instruction: InstructionBox = if index == log {
+                    Log::new(Level::INFO, "interleaved payment window".to_owned()).into()
+                } else if index == rejection {
+                    Unregister::trigger("missing_ordered_trigger".parse().unwrap()).into()
+                } else {
+                    Transfer::asset_quantity(payer.clone(), Quantity::one(), BOB_ID.clone()).into()
+                };
+                TransactionEntrypoint::External(
+                    tx.with_instructions([instruction])
+                        .sign(ALICE_KEYPAIR.private_key()),
+                )
+            })
+            .collect(),
+    );
+    let replay = || {
+        HITS.set([0; 2]);
+        let (mut block, _recording) = recorded_network_block(&state, &source);
+        execute(&mut block, &source).unwrap();
+        for index in 0..count {
+            let result = &network_row(&block, index).result;
+            assert_eq!(result.is_err(), index == rejection, "input {index}");
+            let receipt = result
+                .nexus_fee_receipt()
+                .expect("one actual burn per input");
+            receipt
+                .validate_for_network_input(source.network_entrypoint_at(index).unwrap(), 2)
+                .unwrap();
+            assert_eq!(receipt.fee_amount, Quantity::one());
+            assert_eq!(receipt.settlement, NexusFeeSettlementV1::Burn);
+        }
+        assert_eq!(balance(&block, &asset), Quantity::from(2_u32));
+        assert_eq!(
+            block.world.assets().get(&recipient).unwrap().0,
+            Quantity::from(n - 2)
+        );
+        assert_eq!(
+            block
+                .world
+                .asset_definition(&asset)
+                .unwrap()
+                .total_quantity(),
+            &Quantity::from(n)
+        );
+        (
+            retained(&block)
+                .rows
+                .iter()
+                .map(|row| row.encode())
+                .collect::<Vec<_>>(),
+            exec_witness::snapshot_exec_witness(),
+            block.world.external_event_buf.clone(),
+        )
+    };
+    let scalar = norito::core::with_decode_limits_scope(
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256),
+        replay,
+    );
+    assert_eq!(HITS.get(), [0; 2]);
+    let parallel = replay();
+    assert_eq!(HITS.get(), [count - prefix - 2; 2]);
+    assert_eq!(parallel.0.len(), scalar.0.len());
+    for (index, (actual, expected)) in parallel.0.iter().zip(&scalar.0).enumerate() {
+        assert_eq!(actual, expected, "output {index}");
+    }
+    assert_eq!(parallel.1, scalar.1);
+    assert_eq!(parallel.2, scalar.2);
+}

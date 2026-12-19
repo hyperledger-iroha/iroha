@@ -1215,6 +1215,7 @@ fn unmetered_root_copy_keeps_exact_capacity_and_allocation_charges() {
     assert!(unmetered_encode_root());
     {
         let _depth = EncodeValueDepthGuard::enter().unwrap();
+        assert!(!at_encode_value_root());
         assert!(!unmetered_encode_root());
     }
     for bytes in [&[][..], &[5, 6, 7][..], &[0xaa; 141][..]] {
@@ -1224,6 +1225,7 @@ fn unmetered_root_copy_keeps_exact_capacity_and_allocation_charges() {
     }
     with_decode_limits_scope(DecodeLimits::new(64, 64, 64, 3, 64), || {
         assert!(!unmetered_encode_root());
+        assert!(at_encode_value_root());
         assert_eq!(copy_encoded_bytes(&[1, 2, 3]).unwrap(), [1, 2, 3]);
         assert!(copy_encoded_bytes(&[4]).is_err());
     });

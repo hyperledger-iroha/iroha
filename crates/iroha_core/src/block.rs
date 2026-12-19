@@ -7733,11 +7733,10 @@ pub(crate) mod valid {
                 })?;
             }
             let start = Instant::now();
-            // Full input/control authority is checked by the caller. The State
-            // owner rechecks proposal/source bindings and owns every actual phase.
-            block
-                .validate_proposal_commitments()
-                .map_err(Self::execution_context_error)?;
+            // Carry the same exclusive proposal borrow through reservation,
+            // production and attachment. No phase can mutate its payload.
+            let proposal = iroha_data_model::block::OutputProposal::new(block);
+            let block = proposal.checked().map_err(Self::execution_context_error)?;
             // Authenticate the common offered parent proof before any overlay mutation.
             // Original source loss and decoder refusal remain local retry outcomes.
             let parent_service = if block.header().height().get() <= 2 {
@@ -7979,7 +7978,7 @@ pub(crate) mod valid {
                 .require_original_execution_recorder()
                 .map_err(Self::execution_context_error)?;
             let result = state_block
-                .execute_and_seal_ordinary_outputs_with_amx(block, genesis, finalize, amx_legs);
+                .execute_and_seal_ordinary_outputs_with_amx(proposal, genesis, finalize, amx_legs);
             let sealed_wire = result.map_err(|error| match error {
                 crate::state::ExecutionOutputSealError::Storage(error) => {
                     BlockValidationError::StateStorageAdmission(error)

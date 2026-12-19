@@ -118,6 +118,60 @@ fn append_block_to_chain_roundtrip_decodes() {
     assert_eq!(decoded.hash(), block.hash());
 }
 #[test]
+fn append_extent_skips_only_exact_unstaged_lengths_on_the_open_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    std::fs::write(&path, b"body").unwrap();
+    // A read-only descriptor makes an attempted set_len observable even
+    // when the requested size happens to be the current file length.
+    let reader = std::fs::File::open(&path).unwrap();
+    BlockStore::finish_append_extent(&reader, 4, false).unwrap();
+    assert!(BlockStore::finish_append_extent(&reader, 4, true).is_err());
+    assert!(BlockStore::finish_append_extent(&reader, 3, false).is_err());
+    assert!(BlockStore::finish_append_extent(&reader, 5, false).is_err());
+
+    let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    BlockStore::finish_append_extent(&writer, 3, false).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"bod");
+    BlockStore::finish_append_extent(&writer, 7, false).unwrap();
+    assert_eq!(writer.metadata().unwrap().len(), 7);
+}
+
+#[test]
+fn append_extent_trims_an_abandoned_tail_and_keeps_the_marker_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store =
+        BlockStore::with_fsync(dir.path(), FsyncMode::Batched, Duration::from_secs(3600));
+    store.create_files_if_they_do_not_exist().unwrap();
+    let mut blocks = NativeBlocks::new();
+    let first = blocks.next();
+    let second = blocks.next();
+    let mut expected = first.encode_wire().unwrap();
+    let data = dir.path().join(DATA_FILE_NAME);
+    // Simulate a previous write that stopped before extending the index.
+    std::fs::write(&data, vec![0xaa; expected.len() + 31]).unwrap();
+    store.append_block_to_chain(&first).unwrap();
+    assert_eq!(std::fs::read(&data).unwrap(), expected);
+    store.append_block_to_chain(&second).unwrap();
+    expected.extend_from_slice(&second.encode_wire().unwrap());
+    assert_eq!(std::fs::read(&data).unwrap(), expected);
+    assert_eq!(store.read_index_count().unwrap(), 2);
+    assert_eq!(store.read_durable_index_count().unwrap(), 0);
+    store.flush_pending_fsync(true).unwrap();
+    assert_eq!(store.read_durable_index_count().unwrap(), 2);
+    drop(store);
+
+    let mut reopened = BlockStore::new(dir.path());
+    reopened.create_files_if_they_do_not_exist().unwrap();
+    assert_eq!(reopened.read_durable_index_count().unwrap(), 2);
+    assert_eq!(
+        reopened.read_block_hashes(0, 2).unwrap(),
+        vec![first.hash(), second.hash()]
+    );
+    assert_eq!(std::fs::read(data).unwrap(), expected);
+}
+
+#[test]
 fn append_block_batch_persists_all_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let mut block_store = BlockStore::new(dir.path());

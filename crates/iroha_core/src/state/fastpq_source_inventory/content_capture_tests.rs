@@ -693,7 +693,15 @@ fn immutable_transcripts_share_only_the_original_unmetered_verification() {
             block.capture_exec_witness().unwrap();
             let mut captured = block.take_exec_witness().unwrap();
             captured.verify_source_binding().unwrap();
-            assert_eq!(passes.get(), 1, "one full pass on the assembled bundles");
+            assert_eq!(
+                passes.get(),
+                0,
+                "the checked recorder moved its own bundles"
+            );
+            inventory
+                .verify_ordinary_witness_bundles(&captured.fastpq_transcripts)
+                .unwrap();
+            assert_eq!(passes.get(), 1, "a separate borrowed view still verifies");
 
             // An equal allocation has no right to reuse the original check.
             let mut other = (*inventory).clone();

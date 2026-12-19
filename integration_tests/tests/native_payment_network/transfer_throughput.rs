@@ -24,6 +24,8 @@ mod connectivity;
 mod dispatch;
 #[path = "transfer_throughput/ordered.rs"]
 mod ordered;
+#[path = "transfer_throughput/retries.rs"]
+mod retries;
 use accounting::{Outcome, Schedule};
 
 type TxHash = HashOf<SignedTransaction>;
@@ -351,7 +353,7 @@ fn offers(
 }
 
 enum CandidateRead {
-    Retry(String),
+    Retry(String, retries::Failure),
     Ready {
         candidate: Box<iroha::client::PreparedFinalityResponse>,
         fetch: Duration,
@@ -373,7 +375,11 @@ fn prepare_height(
         scope,
     ) {
         Ok(response) => response,
-        Err(error) => return Ok(CandidateRead::Retry(error.to_string())),
+        Err(error) => {
+            let failure =
+                retries::Failure::new(retries::Stage::Fetch, &error, fetch_start, deadline);
+            return Ok(CandidateRead::Retry(error.to_string(), failure));
+        }
     };
     let prepare_start = Instant::now();
     let candidate = match response.prepare_next() {
@@ -386,7 +392,9 @@ fn prepare_height(
                 Some(iroha::Error::Decode { .. })
             ) =>
         {
-            return Ok(CandidateRead::Retry(error.to_string()));
+            let failure =
+                retries::Failure::new(retries::Stage::Prepare, &error, fetch_start, deadline);
+            return Ok(CandidateRead::Retry(error.to_string(), failure));
         }
         Err(error) => return Err(error).wrap_err("invalid certified transfer block"),
     };
@@ -418,6 +426,7 @@ fn observe(
         .ok_or_else(|| eyre!("starting height overflow"))?;
     let mut source = 0;
     let mut last_error = None;
+    let mut diagnostics = retries::Observer::default();
     while remaining > 0 && Instant::now() < deadline {
         // A status height is only a hint for polling. Only verified consecutive proofs advance
         // the cursor or admit an outcome, even when switching to a different validator.
@@ -426,7 +435,14 @@ fn observe(
         let read_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
         if known_height < height {
             let reader = clients[peer].with_request_deadline(read_deadline)?;
-            match reader.client().get_sumeragi_status() {
+            let poll = Instant::now();
+            let status = reader.client().get_sumeragi_status();
+            diagnostics.status(
+                poll.elapsed(),
+                status.as_ref().err(),
+                status.as_ref().is_ok_and(|s| s.applied_height < height),
+            );
+            match status {
                 Ok(status) => known_height = known_height.max(status.applied_height),
                 Err(error) => last_error = Some(error.to_string()),
             }
@@ -437,21 +453,22 @@ fn observe(
         }
         let first = height;
         let scope = verifier.root_scope();
+        let batch = retries::Batch::default();
+        let mut consumed = 0;
         ordered::visit(
             first,
             known_height,
             |requested| {
                 let offset = usize::try_from(requested - first)?;
-                prepare_height(
-                    &clients[(peer + offset) % clients.len()],
-                    requested,
-                    scope,
-                    read_deadline,
-                )
+                let index = (peer + offset) % clients.len();
+                let read = prepare_height(&clients[index], requested, scope, read_deadline);
+                batch.record(offset, requested, index, &read);
+                read
             },
             |read| {
+                consumed += 1;
                 let (candidate, fetch, preparation, ready) = match read {
-                    CandidateRead::Retry(error) => {
+                    CandidateRead::Retry(error, _) => {
                         last_error = Some(error);
                         thread::sleep(Duration::from_millis(10));
                         return Ok(false);
@@ -539,7 +556,9 @@ fn observe(
                 Ok(remaining > 0 && Instant::now() < deadline)
             },
         )?;
+        diagnostics.complete(batch, consumed, known_height);
     }
+    let _ = diagnostics.write_to(&mut std::io::stderr().lock(), start, height, remaining);
     if remaining > 0 {
         eprintln!(
             "unreconciled={remaining} next_height={height} last_transport_error={last_error:?}"

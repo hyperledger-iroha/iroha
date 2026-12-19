@@ -20,6 +20,18 @@ impl<'block, T> TransactionConfig<'block, T> {
         }
     }
 
+    /// Preserve a distinct effective projection across discard or apply without
+    /// copying a matching parent on every child admission.
+    pub(super) fn with_projection(original: &'block mut T, effective: Option<&T>) -> Self
+    where
+        T: PartialEq + Clone,
+    {
+        let staged = effective
+            .filter(|value| *value != original)
+            .map(|value| Box::new(value.clone()));
+        Self { original, staged }
+    }
+
     /// Install a fully prepared replacement without cloning the old catalog
     /// or allocating during publication.
     pub(super) fn stage(&mut self, replacement: Box<T>) {
@@ -51,6 +63,28 @@ impl<T: Clone> DerefMut for TransactionConfig<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equivalent_projections_borrow_and_divergent_ones_remain_private_until_apply() {
+        let mut parent = String::from("parent");
+        let equal = parent.clone();
+        let different = String::from("new");
+        let address = parent.as_ptr();
+        for projection in [None, Some(&equal)] {
+            let child = TransactionConfig::with_projection(&mut parent, projection);
+            assert_eq!(child.as_ptr(), address);
+            child.apply();
+            assert_eq!(parent.as_ptr(), address);
+        }
+        let mut child = TransactionConfig::with_projection(&mut parent, Some(&different));
+        assert_eq!(*child, different);
+        child.push('!');
+        drop(child);
+        assert_eq!(parent, equal);
+        assert_eq!(different, "new");
+        TransactionConfig::with_projection(&mut parent, Some(&different)).apply();
+        assert_eq!(parent, different);
+    }
 
     #[test]
     fn prepared_replacement_and_read_only_apply_do_not_require_a_clone() {

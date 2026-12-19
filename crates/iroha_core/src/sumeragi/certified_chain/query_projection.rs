@@ -399,6 +399,7 @@ impl CheckedFrameProjection {
         } = commitment;
         // The common successor/signature predicates need none of these full-body fields.
         // Their source-bound C1-C5 relations already ran before this private conversion.
+        schedule_custody::check_outcome(&schedule)?;
         drop((block, execution, native_lanes));
         Ok(Self {
             source_header,

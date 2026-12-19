@@ -4,8 +4,10 @@
 //! original controller, multisig state, balances and policy from its own child.
 
 use super::*;
+use crate::kagemusha_wallet_v1::custody::ReserveProjection;
 use crate::smartcontracts::isi::{
-    asset::isi::DirectTransferFrame, multisig::multisig_account_state_key,
+    asset::isi::{DirectTransferFrame, OrdinaryBurnFrame},
+    multisig::multisig_account_state_key,
 };
 use iroha_data_model::account::AccountId;
 use std::sync::OnceLock;
@@ -19,6 +21,9 @@ struct AccountRow {
     path: [u8; PATH_CAPACITY],
     len: usize,
     frame: OnceLock<DirectTransferFrame>,
+    burn: OnceLock<OrdinaryBurnFrame>,
+    // Keep the principal and fee projections inline in the charged row.
+    reserve: [OnceLock<ReserveProjection>; 2],
 }
 
 #[derive(Default)]
@@ -55,6 +60,8 @@ impl Accounts {
                 path,
                 len: bytes.len(),
                 frame: OnceLock::new(),
+                burn: OnceLock::new(),
+                reserve: Default::default(),
             },
         );
     }
@@ -84,6 +91,20 @@ impl PreparedTransferDigests {
             .map_or_else(|| crate::fastpq::authority_digest(id), |row| row.digest)
     }
 
+    /// Two exact asset projections per admitted payer. Only the custody module
+    /// can initialize them. A hit never replaces a ledger lookup.
+    pub(crate) fn reserve_projection(
+        &self,
+        id: &AccountId,
+    ) -> Option<&[OnceLock<ReserveProjection>; 2]> {
+        self.1.find(id).map(|row| &row.reserve)
+    }
+
+    /// The native burn handler owns the sole typed supply preimage.
+    pub(crate) fn burn_frame(&self, id: &AccountId) -> Option<&OnceLock<OrdinaryBurnFrame>> {
+        self.1.find(id).map(|row| &row.burn)
+    }
+
     /// One typed binding per payer. Only the originating movement module
     /// constructs the frame and checks its complete resolved identity.
     pub(crate) fn direct_frame(&self, id: &AccountId) -> Option<&OnceLock<DirectTransferFrame>> {
@@ -100,12 +121,20 @@ mod tests {
     fn only_original_accounts_reuse_projections_without_mutable_state() {
         let budget = AllocationBudget::new(1 << 20);
         let mut plan = PreparedTransferDigests(None, Accounts::new(1000, &budget));
+        assert_eq!(
+            budget.reserved_bytes(),
+            MAX_ACCOUNTS * size_of::<AccountRow>()
+        );
+        let full_plan_bytes = 20_000 * size_of::<PaymentDigest>() + budget.reserved_bytes();
+        assert!(2 * full_plan_bytes <= PREPARATION_BUDGET.limit_bytes());
         for _ in 0..400 {
             plan.1.observe(&ALICE_ID);
         }
         assert_eq!(plan.1.0.as_ref().unwrap().as_slice().len(), 1);
         assert!(plan.multisig_path(&BOB_ID).is_none());
         assert!(plan.direct_frame(&BOB_ID).is_none());
+        assert!(plan.burn_frame(&BOB_ID).is_none());
+        assert!(plan.reserve_projection(&BOB_ID).is_none());
         assert_eq!(
             plan.authority_digest(&BOB_ID),
             crate::fastpq::authority_digest(&BOB_ID)
@@ -121,9 +150,18 @@ mod tests {
                 crate::fastpq::authority_digest(id)
             );
             assert!(plan.direct_frame(id).is_some());
+            assert!(plan.burn_frame(id).is_some());
+            assert!(
+                plan.reserve_projection(id)
+                    .unwrap()
+                    .iter()
+                    .all(|slot| slot.get().is_none())
+            );
             let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
             assert!(plan.multisig_path(id).is_none());
             assert!(plan.direct_frame(id).is_none());
+            assert!(plan.burn_frame(id).is_none());
+            assert!(plan.reserve_projection(id).is_none());
         }
         drop(plan);
         assert_eq!(budget.reserved_bytes(), 0);

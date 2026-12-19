@@ -3653,7 +3653,7 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/state.rs",
-                "let witness = state.retain_quantity_source_witness(witness)?;",
+                "|| state.retain_quantity_source_witness(drained),",
             ),
             (FINALIZED_SOURCE, "perm_root: permission_root,"),
         ],

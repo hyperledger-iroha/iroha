@@ -109,7 +109,7 @@ fn ensure_home_admissible(
     if cfg!(all(test, sumeragi_core_mutation = "HC209")) {
         return Ok(());
     }
-    if state_transaction.world.dataspace_catalog != state_transaction.nexus.dataspace_catalog {
+    if *state_transaction.world.dataspace_catalog != state_transaction.nexus.dataspace_catalog {
         return Err(refusal());
     }
     state_transaction

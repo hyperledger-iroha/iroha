@@ -221,7 +221,8 @@ pub fn strand(
 /// Return whether `account` is the escrow of a registered route.
 #[must_use]
 pub fn is_escrow(world: &(impl WorldReadOnly + ?Sized), account: &AccountId) -> bool {
-    store::routes::iter(world).any(|(_, route)| route.escrow == *account)
+    !store::routes::is_empty(world)
+        && store::routes::iter(world).any(|(_, route)| route.escrow == *account)
 }
 
 /// Return whether `account` is the escrow id of one of `network_id`'s routes. Escrow ids
@@ -327,7 +328,10 @@ mod tests {
         let state = blank_state();
         let mut block = state.block(header(1));
         let mut stx = block.transaction();
+        let future = escrow_account(stx.network_id(), SCCP_ROUTE_NETWORKS_V1[0]).expect("route");
+        assert!(!is_escrow(&*stx.world, &future));
         create_route_escrows(&mut stx).expect("escrows");
+        assert!(is_escrow(&*stx.world, &future));
         assert_eq!(
             store::routes::iter(&*stx.world)
                 .map(|(network, _)| *network)

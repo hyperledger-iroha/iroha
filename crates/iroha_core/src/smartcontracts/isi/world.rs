@@ -28868,7 +28868,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             }])
             .expect("dataspace catalog");
             stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-            stx.world.dataspace_catalog = dataspace_catalog;
+            *stx.world.dataspace_catalog = dataspace_catalog;
         }
         fn configure_active_test_lanes(stx: &mut StateTransaction<'_, '_>, lane_ids: &[LaneId]) {
             assert!(!lane_ids.is_empty(), "test lane catalog cannot be empty");
@@ -29179,7 +29179,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             ])
             .expect("dataspace catalog");
             stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-            stx.world.dataspace_catalog = dataspace_catalog;
+            *stx.world.dataspace_catalog = dataspace_catalog;
             let authority_id = AccountId::new(checked_keypair().public_key().clone());
             Register::account(NewAccount::new(authority_id.clone()))
                 .expect_execute(&authority_id, &mut stx, "register authority");

@@ -361,7 +361,7 @@ rule("pub_stmt", "transaction.publish_parliament_enactment(selected, receipt, re
 rule("world", """#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Self>) {
     if self.execution_deferral.borrow().is_refused() || !self.triggers.lifecycle_allows_apply() {return;}
     let Self {$($fields:tt)*} = self.as_ref();
-    *self.dataspace_catalog_sink = self.dataspace_catalog;
+    self.dataspace_catalog.apply();
     if !self.external_event_buf.is_empty() {self.external_event_sink.append(&mut self.external_event_buf);}
     $(self.$field:ident.apply();)*}""",
     """def rustWorldApply (h : Host) (world tx : Rows) : Rows := Id.run do

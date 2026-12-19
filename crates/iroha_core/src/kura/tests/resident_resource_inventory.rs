@@ -248,7 +248,7 @@ fn resident_live_kura_publication_matches_real_index_owners_without_partial_snap
         observed,
         recount_transaction_resident_associations(&kura.transaction_entrypoint_index.lock())
     );
-    kura.set_transaction_entrypoint_index_entry(1, &first, 1);
+    kura.set_transaction_entrypoint_index_entry(1, &first, 1, None);
     assert_eq!(
         kura.resource_inventory
             .component_usage_for_tests(Family::ResidentTransaction)

@@ -101,16 +101,8 @@ pub(super) fn authority_retention_bytes(
 /// include spare `PoP` capacity. The post-validation gate checks actual material
 /// capacities before escape; this bound grants no protocol or allocation authority.
 pub fn native_finality_authority_bytes() -> Option<usize> {
-    use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1};
-    let committee = vector_capacity_series(MAX_VALIDATORS)?
-        .checked_mul(std::mem::size_of::<ValidatorCommitteeMemberV1>())?;
-    let member = iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES
-        .checked_add(std::mem::size_of::<u8>())?
-        .checked_add(vector_capacity_series(
-            iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
-        )?)?;
-    committee
-        .checked_add(MAX_VALIDATORS.checked_mul(member)?)?
+    use iroha_data_model::sumeragi::epoch::MAX_VALIDATORS;
+    maximum_committee_bytes()?
         .checked_add(
             core_key_controls(MAX_VALIDATORS)?.checked_add(
                 MAX_VALIDATORS.checked_mul(iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)?,
@@ -120,7 +112,19 @@ pub fn native_finality_authority_bytes() -> Option<usize> {
         .checked_add(norito::core::owned_arc_allocation_bytes::<VerifiedAuthority>().ok()?)
 }
 
-fn epoch_owned_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
+pub(super) fn maximum_committee_bytes() -> Option<usize> {
+    use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1};
+    let committee = vector_capacity_series(MAX_VALIDATORS)?
+        .checked_mul(std::mem::size_of::<ValidatorCommitteeMemberV1>())?;
+    let member = iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES
+        .checked_add(std::mem::size_of::<u8>())?
+        .checked_add(vector_capacity_series(
+            iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
+        )?)?;
+    committee.checked_add(MAX_VALIDATORS.checked_mul(member)?)
+}
+
+pub(super) fn epoch_owned_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
     let ValidatorEpochContextV1 {
         version: _,
         network_id: _,
@@ -130,6 +134,13 @@ fn epoch_owned_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
         leader_seed: _,
         da_layout: _,
     } = epoch;
+    committee_owned_bytes(committee)
+}
+
+// The retained capacity can exceed the number of live members.
+pub(super) fn committee_owned_bytes(
+    committee: &Vec<iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1>,
+) -> Option<usize> {
     committee.iter().try_fold(
         committee.capacity().checked_mul(std::mem::size_of::<
             iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1,
@@ -220,7 +231,7 @@ fn core_keys_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
     )
 }
 
-fn vector_capacity_series(count: usize) -> Option<usize> {
+pub(super) fn vector_capacity_series(count: usize) -> Option<usize> {
     count.max(4).checked_next_power_of_two()?.checked_mul(2)
 }
 
@@ -350,6 +361,7 @@ impl<'v> QueryCertifiedChain<'v> {
         admit_genesis_root(&genesis, chain_id)?;
         let (genesis_epoch, instance, root_scope) =
             authenticate_genesis(&genesis, network, chain_id)?;
+        schedule_custody::check_epoch(&genesis_epoch)?;
         let proof_source_genesis = genesis.canonical_wire_identity().ok();
         // The authenticated epoch and source identity are sufficient for all later
         // reads. No decoded transaction body survives this constructor stage.
@@ -365,14 +377,12 @@ impl<'v> QueryCertifiedChain<'v> {
         })
     }
 
-    fn original(
+    pub(super) fn original(
         &self,
         height: u64,
+        scope: Option<QueryWireScope>,
     ) -> Result<
-        (
-            iroha_data_model::block::SharedSignedBlock,
-            crate::kura::NativeFrameBytes,
-        ),
+        (QueryBlockWire, crate::kura::NativeFrameBytes),
         ExecutionAttemptError<ChainReadError>,
     > {
         let ChainSource::Pinned {
@@ -399,7 +409,7 @@ impl<'v> QueryCertifiedChain<'v> {
             budget.clone(),
             *maximum_wire_bytes,
         );
-        let block = original.complete()?;
+        let block = original.complete_query(scope)?;
         let bytes = original.take_delivered_bytes().ok_or_else(|| {
             ExecutionAttemptError::Deferred(retained_query_authority::invariant())
         })?;
@@ -529,7 +539,8 @@ impl QueryCertifiedChain<'_> {
     {
         progress()?;
         let target = workspace.target_context()?;
-        let (block, raw) = target.with(|| self.original(height))?;
+        let scope = QueryWireScope::begin();
+        let (block, raw) = target.with(|| self.original(height, scope))?;
         progress()?;
         let mut cursor = self.prefix.lock();
         #[cfg(all(test, sumeragi_core_mutation = "HC210"))]
@@ -562,7 +573,11 @@ impl QueryCertifiedChain<'_> {
                 self.root_scope,
                 &mut prefix.validation,
                 None,
-                Some((self.budget(), raw.len())),
+                Some(PayloadCapture {
+                    budget: self.budget(),
+                    maximum: raw.len(),
+                    original: Some(raw.as_slice()),
+                }),
             )
         })?;
         prefix
@@ -585,8 +600,9 @@ impl QueryCertifiedChain<'_> {
         {
             progress()?;
             let next_height = prefix.tip.height + 1;
+            let scope = QueryWireScope::begin();
             let next = workspace.stage(|| {
-                let (body, raw) = self.original(next_height)?;
+                let (body, raw) = self.original(next_height, scope)?;
                 let wire = (raw.len() as u64, Hash::new(raw.as_slice()));
                 let maximum_payload = raw.len();
                 // This gap is not an output. Its original source was canonically
@@ -600,7 +616,11 @@ impl QueryCertifiedChain<'_> {
                     self.root_scope,
                     &mut prefix.validation,
                     None,
-                    Some((self.budget(), maximum_payload)),
+                    Some(PayloadCapture {
+                        budget: self.budget(),
+                        maximum: maximum_payload,
+                        original: None,
+                    }),
                 )?;
                 prefix
                     .check_portable_successor(&checked)
@@ -677,9 +697,13 @@ impl QueryCertifiedChain<'_> {
 
     fn genesis_prefix_query(&self) -> Result<QueryPrefix, ExecutionAttemptError<ChainReadError>> {
         let mut validation = EpochValidationScope::new();
-        let (genesis, raw) = self.original(GENESIS_HEIGHT)?;
-        let tip =
-            read_frame_with_validation(genesis, GENESIS_HEIGHT, self.root_scope, &mut validation)?;
+        let (genesis, raw) = self.original(GENESIS_HEIGHT, None)?;
+        let tip = read_frame_with_validation(
+            genesis.into_block(),
+            GENESIS_HEIGHT,
+            self.root_scope,
+            &mut validation,
+        )?;
         admit_epoch_clone(&self.genesis_epoch, GENESIS_HEIGHT)?;
         let (schedule, authority) = {
             let mut cache = self.query_cache.lock();
@@ -701,6 +725,7 @@ impl QueryCertifiedChain<'_> {
             .map(|(length, wire)| {
                 proof_source_append(proof_source_start(), GENESIS_HEIGHT, length, wire)
             });
+        schedule_custody::check_prefix(&schedule)?;
         Ok(QueryPrefix {
             tip: ParentProjection::from_original(&tip),
             wire: Some(wire),
@@ -757,13 +782,24 @@ pub(super) fn capture_payload(
     budget: &iroha_allocation::AllocationBudget,
     height: u64,
 ) -> Result<iroha_sumeragi::availability::PayloadBytes, ExecutionAttemptError<ChainReadError>> {
+    capture_payload_with(length, maximum, budget, height, |writer| {
+        block.write_resultless_proposal_wire(writer)
+    })
+}
+
+/// The graph and projected writers share the same original-pool admissions,
+/// exact length, maximum and no-retry destination.
+pub(super) fn capture_payload_with(
+    length: usize,
+    maximum: usize,
+    budget: &iroha_allocation::AllocationBudget,
+    height: u64,
+    encode: impl Fn(&mut dyn std::io::Write) -> Result<(), norito::Error>,
+) -> Result<iroha_sumeragi::availability::PayloadBytes, ExecutionAttemptError<ChainReadError>> {
     use crate::sumeragi::driver::payload_build::{PayloadBuild, PayloadBuildError};
-    let build = PayloadBuild::new(block, budget.clone(), maximum.min(MAX_PROPOSAL_BYTES));
+    let build = PayloadBuild::new(encode, budget.clone(), maximum.min(MAX_PROPOSAL_BYTES));
     build
-        .finish(
-            |_| Ok(length),
-            |block, writer| block.write_resultless_proposal_wire(writer),
-        )
+        .finish(|_| Ok(length), |encode, writer| encode(writer))
         .map(|(_, payload)| payload)
         .map_err(|(original, error)| {
             drop(original);

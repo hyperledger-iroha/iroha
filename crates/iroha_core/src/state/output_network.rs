@@ -119,24 +119,89 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 self.state.pipeline.cache_size,
                 self.state.pipeline_ivm_prepared_cache.clone(),
             );
-            let execute = || {
+            // Genesis can replace the handshake parameter. Each genesis source must
+            // release its original metadata custody before the next source runs.
+            if genesis.is_some() {
                 for index in order {
                     self.execute_network_source(index, &mut cache)?;
                 }
                 Ok(())
-            };
-            // Genesis can replace the handshake parameter. Each genesis source must
-            // release its original metadata custody before the next source runs.
-            if genesis.is_some() {
-                execute()
             } else {
-                with_reused_root_scope_reads(RootScopeReadScope::NetworkExecution, execute)
+                let result =
+                    with_reused_root_scope_reads(RootScopeReadScope::NetworkExecution, || {
+                        self.execute_ordered_network(&order, &mut cache)
+                    });
+                self.state.fastpq_quantity_candidate.clear_window();
+                result
             }
         })();
         if result.is_err() {
             self.failed = true;
         }
         result
+    }
+
+    /// Keep the original State transaction and admission boundary for each input.
+    /// A short prefix supplies applied facts to the numeric executor. Reveal
+    /// reordering or an unsupported row never changes the frozen execution order.
+    fn execute_ordered_network(
+        &mut self,
+        order: &[usize],
+        cache: &mut IvmCache,
+    ) -> Result<(), ExecutionAttemptError<String>> {
+        use crate::state::fastpq_quantity_capture::ordered::{Pass, WINDOW};
+        self.state
+            .fastpq_quantity_candidate
+            .plan_network(order.len());
+        let prefix = if order.len() >= 8 && order.iter().copied().eq(0..order.len()) {
+            // Exercise enough of a medium block to see recurring senders
+            // before projecting the remainder.
+            (order.len() / 2).min(128)
+        } else {
+            order.len()
+        };
+        for &index in &order[..prefix] {
+            self.execute_network_source(index, cache)?;
+        }
+        for chunk in order[prefix..].chunks(WINDOW) {
+            let resume = self.plan_ordered_window(chunk, Pass::Initial)?;
+            for (offset, &index) in chunk.iter().enumerate() {
+                if resume == Some(offset) {
+                    let _ = self.plan_ordered_window(&chunk[offset..], Pass::Resume)?;
+                }
+                self.execute_network_source(index, cache)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_ordered_window(
+        &mut self,
+        chunk: &[usize],
+        pass: crate::state::fastpq_quantity_capture::ordered::Pass,
+    ) -> Result<Option<usize>, ExecutionAttemptError<String>> {
+        let start = chunk[0];
+        let frozen = &self
+            .network_sources
+            .as_ref()
+            .ok_or("Network execution has no frozen admission")?
+            .sources;
+        let entries = &self.source_entries;
+        let source = &self.source;
+        let inputs = chunk.iter().map(|&index| {
+            let row = frozen.get(index)?;
+            if row.quarantine != QuarantineAdmission::Normal || !row.admission.as_ref()?.is_ok() {
+                return None;
+            }
+            let TransactionEntrypoint::External(signed) = source.network_entrypoint_at(index)?
+            else {
+                return None;
+            };
+            Some((signed, entries.get(index)?))
+        });
+        Ok(self
+            .state
+            .plan_payment_window(start, &entries[..start], inputs, chunk.len(), pass))
     }
 
     fn freeze_network_sources(

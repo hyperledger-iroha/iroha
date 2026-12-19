@@ -12,7 +12,7 @@ NATIVE_CORE_TEST_OWNERS = (
     ('native execution prefix original physical construction', 'sumeragi/certified_chain/execution_read.rs', 'sumeragi/certified_chain/execution_read/prefix_construction_tests.rs', 'prefix_construction_tests', 'sumeragi::certified_chain::execution_read::prefix_construction_tests', ('prefix_physical_refusal_retains_original_charge_and_retries_without_credit', 'prefix_physical_abandonment_refunds_original_pool_after_storage_guards_retire', 'prefix_constructor_preserves_capacity_and_keeps_layout_invariants_terminal')),
     ('native execution reader original acquisition continuation', 'sumeragi/certified_chain/execution_read.rs', 'sumeragi/certified_chain/execution_read/continuation_tests.rs', 'continuation_tests', 'sumeragi::certified_chain::execution_read::continuation_tests', ('execution_shell_physical_refusal_keeps_original_charge_and_single_wire_delivery', 'execution_late_certificate_refusal_retains_prepared_children_and_exact_cause', 'execution_retry_rejects_replacement_pool_backend_and_expected_hash', 'durable_execution_retry_preserves_original_genesis_wire_through_h2_authentication', 'durable_execution_prefix_refusal_keeps_completed_original_body_and_wire')),
     ('native original raw frame construction continuation', 'kura/native_execution_reads.rs', 'kura/native_frame_continuation_tests.rs', 'native_frame_continuation_tests', 'kura::native_frame_continuation_tests', ('each_native_frame_boundary_validates_the_durable_marker_once', 'original_raw_frame_physical_refusal_retains_charge_and_retries_without_credit', 'original_raw_frame_retry_refuses_replaced_sidecar_before_backing_allocation', 'original_raw_frame_narrower_scope_replay_retains_physical_charge_and_source', 'original_raw_frame_partial_backing_survives_narrower_replay_and_abandonment', 'original_raw_frame_capacity_and_slot_refusal_preserve_fixed_pool_retry', 'original_raw_frame_abandonment_refunds_after_all_storage_guards_retire')),
-    ('native original canonical block acquisition continuation', 'sumeragi/certified_chain/native_acquisition.rs', 'sumeragi/certified_chain/native_acquisition/tests.rs', 'tests', 'sumeragi::certified_chain::native_acquisition::tests', ('original_prepaid_native_body_delivers_once_without_repeat_allocation_or_decode', 'native_storage_mapper_retains_actual_scoped_and_physical_causes_without_allocating', 'unavailable_native_source_remains_missing_instead_of_malformed_codec', 'native_shell_actual_physical_refusal_keeps_original_charge_source_and_retry', 'native_late_certificate_capacity_retains_same_decoder_children_and_original_retry', 'native_counter_actual_physical_refusal_retains_source_and_maps_original_typed_cause', 'delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding')),
+    ('native original canonical block acquisition continuation', 'sumeragi/certified_chain/native_acquisition.rs', 'sumeragi/certified_chain/native_acquisition/tests.rs', 'tests', 'sumeragi::certified_chain::native_acquisition::tests', ('original_prepaid_native_body_delivers_once_without_repeat_allocation_or_decode', 'native_storage_mapper_retains_actual_scoped_and_physical_causes_without_allocating', 'unavailable_native_source_remains_missing_instead_of_malformed_codec', 'native_shell_actual_physical_refusal_keeps_original_charge_source_and_retry', 'native_late_certificate_capacity_retains_same_decoder_children_and_original_retry', 'native_counter_actual_physical_refusal_retains_source_and_maps_original_typed_cause', 'delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding', 'parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_read')),
 
     ('native retained producer parent-QC destination and original source custody', 'sumeragi/certified_chain/state_certificate/parent_service_copy.rs', 'sumeragi/certified_chain/state_certificate/parent_service_copy/tests.rs', 'tests', 'sumeragi::certified_chain::state_certificate::parent_service_copy::tests', ('producer_copy_physical_byte_and_root_refusals_keep_original_charges_and_retry', 'producer_copy_lending_reauthenticates_native_cut_and_rejects_equal_wire_source', 'producer_copy_original_logical_refusal_precedes_destination_and_physical_retry_does_not_recharge')),
 
@@ -272,6 +272,8 @@ NATIVE_CORE_TEST_OWNERS = (
         'original_worker_world_cut_physical_allocator_refusal_retains_tail_and_publication',
         'published_state_releases_only_its_certified_fees_before_archive_completion',
         'prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append',
+        'kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope',
+        'restaging_cannot_create_or_resurrect_an_append_measurement',
     )),
     ('native local empty signature preparation', 'sumeragi/executor.rs', 'sumeragi/executor_local_signature_preparation_tests.rs', 'local_signature_preparation_tests', 'sumeragi::executor::local_signature_preparation_tests', (
         'original_local_payload_signature_refusal_keeps_job_and_exact_release_owner',
@@ -416,6 +418,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'warmed_epoch_shape_rejects_substituted_context_and_still_checks_each_qc',
         'warmed_reader_rechecks_durable_prefix_and_fresh_view_after_body_removal',
         'standalone_and_scoped_frame_reads_agree_without_skipping_shape_checks',
+        'measured_receipts_still_compare_the_proposal_and_execution_to_the_certificate',
         'staged_certificate_prefix_preserves_reset_target_first_order_and_original_receipts',
         'staged_certificate_prefix_refusal_preserves_cursor_and_target_before_gap_errors',
         'scoped_reverse_walk_reads_all_original_frames_and_rechecks_corrupt_ancestors',
@@ -741,6 +744,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'outputs_and_empty_context_cannot_create_proposal_work',
         'fresh_proposal_progress_recheck_uses_captured_time_with_original_signed_input',
         'merge_floor_avoids_duplicate_original_parent_build_with_exact_wire_parity',
+        'reserved_proposal_keeps_canonical_bytes_and_exact_backing_across_retry',
         'empty_work_and_cadence_overflow_refuse_before_any_parent_build',
     )),
     ('native confined private home root custody', 'smartcontracts/isi/domain.rs', 'smartcontracts/isi/domain/private_root_home_tests.rs', 'private_root_home_tests', 'smartcontracts::isi::domain::isi::private_root_home_tests', (

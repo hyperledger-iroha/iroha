@@ -21,6 +21,7 @@ use iroha_data_model::transaction::TransactionEntrypoint;
 use iroha_model_base::topology::DataSpaceId;
 
 mod content_verification;
+pub(super) use content_verification::DrainedWitness;
 // Unanchored transfer preparation diagnostics have no shipping D7/wire surface.
 #[cfg(test)]
 mod owned_transfer_diagnostic;
@@ -583,8 +584,7 @@ impl StateBlock<'_> {
             .as_ref()
             .ok_or("FASTPQ witness capture has no retained original quota journals")?
             .verify(self, inventory)?;
-        let captures = self
-            .fastpq_source_captures
+        self.fastpq_source_captures
             .sealed_sources()
             .map_err(|error| error.to_string())?;
         let frozen = self.fastpq_source_context.as_ref().ok_or_else(|| {
@@ -598,36 +598,11 @@ impl StateBlock<'_> {
                 "FASTPQ witness capture differs from its sealed source-height context".into(),
             );
         }
-        if !inventory.transcript_entry_hashes.iter().eq(captures.keys()) {
-            return Err("FASTPQ witness capture keys differ from the owned inventory".into());
-        }
-        if self.fastpq_tx_set_hash != Some(inventory.tx_set_hash)
-            || self.fastpq_entry_dataspaces.len() != inventory.entries.len()
-        {
-            return Err(
-                "FASTPQ witness capture source caches differ from the owned inventory".into(),
-            );
-        }
-        for entry in &inventory.entries {
-            if self.fastpq_entry_dataspaces.get(&entry.entry_hash) != Some(&entry.dataspace_id) {
-                return Err(
-                    "FASTPQ witness capture dataspace cache differs from the owned inventory"
-                        .into(),
-                );
-            }
-            if let Some(captured) = captures.get(&entry.entry_hash)
-                && (captured.source() != inventory.source
-                    || captured.entry_hash() != entry.entry_hash
-                    || captured.route() != entry.route
-                    || captured.dataspace_id() != entry.dataspace_id
-                    || captured.execution_kind() != entry.execution_kind)
-            {
-                return Err(
-                    "FASTPQ witness capture execution source differs from the owned inventory"
-                        .into(),
-                );
-            }
-        }
+        self.fastpq_source_captures.verify_projection(
+            inventory,
+            self.fastpq_tx_set_hash,
+            &self.fastpq_entry_dataspaces,
+        )?;
         Ok(Arc::clone(inventory))
     }
 }

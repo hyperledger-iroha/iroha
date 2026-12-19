@@ -401,6 +401,47 @@ fn retained<'a>(block: &'a StateBlock<'_>) -> &'a RetainedExecutionOutputs {
 }
 
 #[test]
+fn output_child_slot_rolls_back_before_an_ordinary_sibling_opens() {
+    let state = state(16_384);
+    let source = source(&state, 1);
+    let (mut block, _recording) = recorded_component_block(&state, source.header());
+    let original = block.world.parameters.get().block().max_transactions();
+    let fragments = block.committed_fragment_count();
+    {
+        let mut attempt = OutputTransaction::new(&mut block).unwrap();
+        let child = attempt.transaction.as_mut().unwrap();
+        assert!(std::ptr::eq(
+            child.world.payment_keys.unwrap(),
+            child.prepared_transfer_digests
+        ));
+        write_state(child, 7);
+    }
+    assert_eq!(block.committed_fragment_count(), fragments);
+    assert!(exec_witness::snapshot_exec_witness().writes.is_empty());
+    let mut sibling = block.try_transaction().unwrap();
+    assert!(std::ptr::eq(
+        sibling.world.payment_keys.unwrap(),
+        sibling.prepared_transfer_digests
+    ));
+    assert_eq!(
+        sibling.world.parameters.get().block().max_transactions(),
+        original
+    );
+    write_state(&mut sibling, 9);
+    sibling.apply();
+    assert_eq!(
+        block
+            .world
+            .parameters
+            .get()
+            .block()
+            .max_transactions()
+            .get(),
+        9
+    );
+}
+
+#[test]
 fn fitting_complete_output_applies_state_and_retains_exact_row_once() {
     let state = state(16_384);
     let source = source(&state, 1);

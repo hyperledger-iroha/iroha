@@ -13,6 +13,7 @@ use super::fastpq_quantity_archive::{
 };
 use super::fastpq_quantity_write_plan::{QuantityWriteKey, QuantityWritePlan};
 mod commitment_journal;
+pub(super) mod ordered;
 pub use commitment_journal::{AdmittedQuantityArchive, CapturedExecWitness, CapturedQuantityEntry};
 mod source_census;
 use super::*;
@@ -236,6 +237,8 @@ impl QuantityArchivedEntry {
 /// Whole candidate facts, never an authenticated source manifest.
 #[derive(Default)]
 pub struct QuantityCandidateArchive {
+    /// Disposable lookahead for the network stage only. Never merged or sealed.
+    window: Option<ordered::Window>,
     entries: QuantityArchiveMap<QuantityArchivedEntry>,
     /// Mandatory fixed source commitments, independent of optional archive capacity.
     commitments: QuantityCommitmentJournal,
@@ -779,7 +782,9 @@ impl StateTransaction<'_, '_> {
                         .is_some_and(|definition| definition.total_quantity().is_zero())
                     && self.quantity_retirement_indexes_empty(id)
             }
-            QuantityKindInput::Transfer(value) => live(value.source) && live(value.destination),
+            // Arithmetic validation above also binds the two definition IDs
+            // and incarnations. Both legs name the same immutable lookup.
+            QuantityKindInput::Transfer(value) => live(value.source),
             QuantityKindInput::Mint(value) | QuantityKindInput::Burn(value) => live(value.balance),
         }
     }
@@ -1429,9 +1434,17 @@ impl StateTransaction<'_, '_> {
                 {
                     return Err(QuantityCaptureIssue::InvalidFacts);
                 }
+                // Resolve the shared definition once in this exclusive view.
+                // Account and balance scope are independent for each leg.
+                let source = self.quantity_balance_input(source)?;
                 let kind = QuantityKindInput::Transfer(QuantityTransferInput {
-                    source: self.quantity_balance_input(source)?,
-                    destination: self.quantity_balance_input(destination)?,
+                    source,
+                    destination: QuantityBalanceInput {
+                        definition: destination.definition(),
+                        incarnation: source.incarnation,
+                        account: destination.account(),
+                        scope: *destination.scope(),
+                    },
                     amount: &delta.amount,
                     source_before: &delta.from_balance_before,
                     source_after: &delta.from_balance_after,

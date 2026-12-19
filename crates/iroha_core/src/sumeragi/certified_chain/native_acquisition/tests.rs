@@ -628,4 +628,33 @@ fn parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_rea
     assert!(!SharedSignedBlock::ptr_eq(&ordinary(true), &resident));
     assert!(SharedSignedBlock::ptr_eq(&ordinary(true), &resident));
     assert!(!SharedSignedBlock::ptr_eq(&ordinary(false), &resident));
+
+    // With both hints warm, a retry must still consume its original
+    // prepaid control and retain the exact bytes it acquired before refusal.
+    let mut retained = NativeCarrierAcquisition::new_owned(
+        view.kura_handle(),
+        height,
+        expected,
+        budget.clone(),
+        usize::MAX,
+    );
+    retained.read_original().unwrap();
+    let raw = retained.original_bytes().unwrap().as_slice().as_ptr();
+    let (attempt, refused) = crate::test_allocations::refuse_one_layout_during(
+        SharedSignedBlock::allocation_layout(),
+        || retained.decode_original_body(),
+    );
+    assert!(refused);
+    assert!(matches!(attempt, Err(ExecutionAttemptError::Deferred(_))));
+    assert!(retained.shell_charge.as_ref().unwrap().belongs_to(&budget));
+    let recovered = retained.complete_measured_with_parent(Some(kura)).unwrap();
+    retained.recheck_original_source().unwrap();
+    assert!(retained.shell_charge.is_none());
+    assert_eq!(retained.original_bytes().unwrap().as_slice().as_ptr(), raw);
+    assert!(!SharedSignedBlock::ptr_eq(recovered.block(), &resident));
+    assert_eq!(recovered.proposal_identity(), first.proposal_identity());
+    assert_eq!(
+        recovered.executed_identity().unwrap(),
+        first.executed_identity().unwrap()
+    );
 }

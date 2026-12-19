@@ -45,7 +45,7 @@ impl<V: mv::CellValue, C: Send + Sync + 'static> ChildWrites for CellTransaction
     }
 }
 
-impl ChildWrites for TriggerSetTransaction<'_> {
+impl ChildWrites for TriggerSetTransaction<'_, '_> {
     fn touched_rows(&self) -> usize {
         self.family_write_touch_count_for_testing()
     }

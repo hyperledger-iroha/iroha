@@ -731,16 +731,39 @@ fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
     use crate::gossiper::{GossipRoute, GossipTransaction};
     use crate::queue::{RoutingDecision, RoutingPlan};
     use iroha_crypto::{Algorithm, CryptoOperation};
-    use iroha_data_model::transaction::TransactionEntrypoint;
+    use iroha_data_model::{
+        isi::AddSignatory,
+        transaction::{FeePaymentIntent, TransactionBuilder, TransactionEntrypoint},
+    };
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_KEYPAIR};
     use norito::{codec::Encode as _, core as ncore};
 
-    let (signed, _) = crate::gossiper::tests::build_transaction("unavailable gossip key parser");
+    // An AccountId carries a commitment. The envelope witness decodes raw
+    // algorithm-tagged bytes without parsing a point. Use a strictly decoded
+    // instruction whose signatory really invokes the public key parser.
+    let key = BOB_KEYPAIR.public_key();
+    let add = AddSignatory::new((*ALICE_ID).clone(), key.clone());
+    let instruction = norito::encode_canonical(&add).unwrap();
+    let signed = TransactionBuilder::new(
+        crate::gossiper::tests::test_network_id(),
+        (*ALICE_ID).clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([add])
+    .sign(ALICE_KEYPAIR.private_key());
     let item = GossipTransaction::from(signed);
     let original_frame = item.payload();
     let view = ncore::from_bytes_view(&original_frame).unwrap();
     let flags = view.flags();
     assert_eq!(flags, ncore::default_encode_flags());
-    let key = iroha_test_samples::ALICE_KEYPAIR.public_key();
+    let inner = ncore::from_bytes_view(&instruction).unwrap();
+    assert_eq!(inner.flags(), flags);
+    let offset = view
+        .as_bytes()
+        .windows(instruction.len())
+        .position(|bytes| bytes == instruction)
+        .expect("the original entrypoint carries the canonical instruction frame");
+    assert!(norito::decode_canonical::<TransactionEntrypoint>(&original_frame).is_ok());
     let encoded_key = key.encode();
     let (_, key_payload) = key.try_to_bytes().unwrap();
     let mut algorithm_offset = None;
@@ -750,24 +773,22 @@ fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
     })
     .unwrap();
     let algorithm_offset = algorithm_offset.unwrap();
-    let matches = view
+    let keys = inner
         .as_bytes()
         .windows(encoded_key.len())
         .enumerate()
-        .filter_map(|(offset, bytes)| (bytes == encoded_key).then_some(offset))
+        .filter_map(|(index, bytes)| (bytes == encoded_key).then_some(index))
         .collect::<Vec<_>>();
-    assert!(
-        !matches.is_empty(),
-        "fixture must reach the actual authority key decoder"
-    );
+    assert_eq!(keys.len(), 1, "the signatory field carries one key");
     let reframe = |tag| {
+        let mut body = inner.as_bytes().to_vec();
+        body[keys[0] + algorithm_offset] = tag;
+        let updated = ncore::frame_bare_with_header_flags::<AddSignatory>(&body, flags).unwrap();
         let mut payload = view.as_bytes().to_vec();
-        for &offset in &matches {
-            payload[offset + algorithm_offset] = tag;
-        }
+        payload[offset..offset + instruction.len()].copy_from_slice(&updated);
         ncore::frame_bare_with_header_flags::<TransactionEntrypoint>(&payload, flags).unwrap()
     };
-    // The unchanged lengths and fresh checksum form an actual canonical codec input.
+    // Both checksums cover the retagged bytes and both lengths are unchanged.
     // Parser availability precedes cryptographic key validation; no validity of the
     // deliberately retagged key or its signature is claimed by this readiness test.
     let frame = reframe(Algorithm::Gost3410_2012_256ParamSetA as u8);

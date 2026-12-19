@@ -34,7 +34,7 @@ fn blob() -> IvmBytecode {
     IvmBytecode::from_compiled(code)
 }
 
-fn register_call(tx: &mut SetTransaction<'_>, value: &str) {
+fn register_call(tx: &mut SetTransaction<'_, '_>, value: &str) {
     let action = SpecializedAction::new(
         Executable::Ivm(blob()),
         Repeats::Exactly(3),
@@ -48,7 +48,7 @@ fn register_call(tx: &mut SetTransaction<'_>, value: &str) {
     );
 }
 
-fn register_data(tx: &mut SetTransaction<'_>, value: &str) {
+fn register_data(tx: &mut SetTransaction<'_, '_>, value: &str) {
     let mut action = SpecializedAction::new(
         Executable::Instructions(ConstVec::from(Vec::<InstructionBox>::new())),
         Repeats::Exactly(3),
@@ -61,6 +61,38 @@ fn register_data(tx: &mut SetTransaction<'_>, value: &str) {
         tx.add_data_trigger(SpecializedTrigger::new(id(value), action))
             .unwrap()
     );
+}
+
+#[test]
+fn deferred_trigger_stores_preserve_read_only_apply_and_private_edits() {
+    let set = Set::default();
+    let mut block = set.block();
+    let mut child = block.transaction();
+    register_call(&mut child, "discard_call");
+    register_data(&mut child, "discard_data");
+    assert_eq!(child.ids.len(), 2);
+    drop(child);
+    let reader = block.transaction();
+    assert!(reader.ids.is_empty());
+    assert!(reader.contracts.is_empty());
+    assert!(reader.data_triggers.is_empty());
+    assert!(reader.data_trigger_index.postings.is_empty());
+    reader.apply();
+
+    let mut writer = block.transaction();
+    register_call(&mut writer, "kept_call");
+    register_data(&mut writer, "kept_data");
+    writer.apply();
+    let reader = block.transaction();
+    assert_eq!(reader.ids.len(), 2);
+    assert_eq!(reader.contracts.len(), 1);
+    assert!(reader.by_call_triggers.get(&id("kept_call")).is_some());
+    assert!(reader.data_triggers.get(&id("kept_data")).is_some());
+    assert!(!reader.data_trigger_index.postings.is_empty());
+    assert_eq!(reader.family_write_touch_count_for_testing(), 0);
+    reader.apply();
+    block.commit();
+    assert_eq!(set.view().ids.len(), 2);
 }
 
 fn seeded_set() -> Arc<Set> {

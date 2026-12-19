@@ -311,6 +311,7 @@ impl Kura {
     fn store_block_durable(
         &self,
         block: &iroha_data_model::block::SharedSignedBlock,
+        witness: Option<PreparedIndexWitness<'_>>,
     ) -> Result<()> {
         // The complete publication owns notifications, including those emitted
         // by debug output while its physical writer and outer fences are retained.
@@ -360,7 +361,12 @@ impl Kura {
 
                 self.set_block_height_index_entry(actual_height_usize, block_hash);
 
-                self.set_transaction_entrypoint_index_entry(actual_height_usize, block, chain_len);
+                self.set_transaction_entrypoint_index_entry(
+                    actual_height_usize,
+                    block,
+                    chain_len,
+                    witness,
+                );
 
                 debug!(
                     height = actual_height,
@@ -400,7 +406,12 @@ impl Kura {
             drop(write_guard);
             self.set_block_height_index_entry(actual_height_usize, block_hash);
 
-            self.set_transaction_entrypoint_index_entry(actual_height_usize, block, chain_len);
+            self.set_transaction_entrypoint_index_entry(
+                actual_height_usize,
+                block,
+                chain_len,
+                witness,
+            );
 
             debug!(
                 height = actual_height,
@@ -439,7 +450,7 @@ impl Kura {
         // The append owner retains this exact durable body. Publish only its
         // complete canonical Network projection; retired merge carriers stay
         // incomplete regardless of separate physical sidecar publication.
-        self.set_transaction_entrypoint_index_entry(actual_height_usize, block, new_len);
+        self.set_transaction_entrypoint_index_entry(actual_height_usize, block, new_len, witness);
         drop(block_data);
 
         self.append_debug_block_dump(block, &mut geometry_releases, &mut sidecar_releases);

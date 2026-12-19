@@ -51,14 +51,19 @@ certificate and proof controls. `R` is the unchanged HTTP response limit and
 canonical resultless payload fits the original frame, drops a decoded body
 before decoding the next gap, and retains only bounded authenticated authority
 metadata. The remaining original grant prepays seven metadata lifetimes and one
-transient native verification phase. The signed-genesis epoch and four schedule
-graphs retain the intrinsic result-decoder allowance; the old and new committee
-authorities use a closed bound for at most 31 validators, including member and
+transient native verification phase. The signed-genesis epoch, target and gap
+results, and old and new three-slot prefixes together retain at most 17
+committee vectors. Each result can include the current epoch, two ready
+slots, a boundary successor and a prepared committee. The two prefix slot
+buffers and up to four canonical election bond magnitudes have separate
+allowances. The reader checks actual committee, key, proof and slot backing
+before releasing each stage. Both reverse-walk results fit this same inventory.
+The old and new committee authorities use a closed bound for at most 31 validators, including member and
 proof capacities, key storage, credential Arcs, committee-map backing, pairing
 scratch and the authority Arc. Actual owned material is checked against that
-bound only after the original native validation succeeds. This geometry alone
-does not establish maximum-payment endpoint qualification. It does not reset an
-inherited decoder's counters.
+bound only after the original native validation succeeds. The result decoder
+retains its intrinsic limits. Outer meters accumulate the original work across
+all stages. Maximum-payment endpoint qualification also requires live reads.
 An undersized initial profile refuses before acquiring pool credit; existing
 outer owners retain their original corridors and pool identities. Native work
 retains its permit through physical completion, and response bytes, clones and

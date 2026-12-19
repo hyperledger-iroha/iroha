@@ -1410,14 +1410,19 @@ impl Drop for EncodeValueDepthGuard {
     }
 }
 
+/// Whether a canonical writer is outside all nested value guards.
+/// This alone does not exclude decode budgets or encode work meters.
+#[doc(hidden)]
+pub fn at_encode_value_root() -> bool {
+    ENCODE_VALUE_NESTING_DEPTH.get() == 0
+}
+
 /// Whether replacing an entire top-level encoding would leave codec budgets
 /// and nesting checks unchanged. The caller must still prove the same layout,
 /// bytes, error behavior and any independent allocation limits.
 #[doc(hidden)]
 pub fn unmetered_encode_root() -> bool {
-    ENCODE_VALUE_NESTING_DEPTH.get() == 0
-        && !encode_work::thread_accounting_active()
-        && !decode_limits_active()
+    at_encode_value_root() && !encode_work::thread_accounting_active() && !decode_limits_active()
 }
 
 /// Run a decode operation with limits scoped to the current thread.

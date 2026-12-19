@@ -95,3 +95,177 @@ fn narrowed_retention_preserves_bad_pop_and_oversized_roster_rejections() {
         ))
     ));
 }
+
+#[test]
+fn staged_schedule_custody_covers_maximum_committees_and_checks_spare_backing() {
+    use crate::sumeragi::schedule::{
+        ChainParamsRecord, ConsensusSchedule, ScheduleOutcome, ScheduledConfig,
+    };
+    use iroha_sumeragi::types::ChainParams;
+
+    let maximum = maximum_committee_bytes().unwrap();
+    let epoch = maximum_epoch();
+    let params = ChainParamsRecord::from_core(&ChainParams::default());
+    let slot = |height| {
+        ScheduledSlot::Ready(ScheduledConfig {
+            height,
+            epoch: epoch.clone(),
+            params,
+        })
+    };
+    let first = epoch.authorization.first_height;
+    let mut outcome = ScheduleOutcome {
+        height: first,
+        current: epoch.clone(),
+        boundary: None,
+        next: slot(first + 1),
+        after_next: slot(first + 2),
+    };
+    let entries = vec![
+        slot(first),
+        outcome.next.clone(),
+        outcome.after_next.clone(),
+    ];
+    let prefix = ConsensusSchedule::from_owned_entries(entries.clone()).unwrap();
+    schedule_custody::check_epoch(&epoch).unwrap();
+    schedule_custody::check_outcome(&outcome).unwrap();
+    schedule_custody::check_prefix(&prefix).unwrap();
+    assert!(retained_schedule_bytes().unwrap() >= 17 * maximum + 2 * prefix.retained_slot_bytes());
+    let mut extra = Vec::with_capacity(32);
+    extra.extend(entries);
+    let oversized = ConsensusSchedule::from_owned_entries(extra).unwrap();
+    assert_eq!(prefix.entries(), oversized.entries());
+    assert!(matches!(
+        schedule_custody::check_prefix(&oversized),
+        Err(ExecutionAttemptError::Deferred(_))
+    ));
+    let ScheduledSlot::Ready(last) = &mut outcome.after_next else {
+        unreachable!()
+    };
+    last.epoch.committee[0]
+        .proof_of_possession
+        .reserve_exact(maximum);
+    assert_eq!(outcome.after_next, slot(first + 2));
+    assert!(matches!(
+        schedule_custody::check_outcome(&outcome),
+        Err(ExecutionAttemptError::Deferred(_))
+    ));
+    let mut genesis = epoch;
+    genesis
+        .committee
+        .reserve_exact(maximum / std::mem::size_of::<ValidatorCommitteeMemberV1>() + 1);
+    assert!(matches!(
+        schedule_custody::check_epoch(&genesis),
+        Err(ExecutionAttemptError::Deferred(_))
+    ));
+}
+
+#[test]
+fn staged_boundary_custody_checks_successor_and_frozen_committee_independently() {
+    use crate::sumeragi::schedule::{ChainParamsRecord, ScheduleOutcome, ScheduledConfig};
+    use iroha_data_model::{
+        nexus::{ValidatorCommitteePreparationV1, ValidatorElectionPolicyV1},
+        parameter::system::{ConsensusMode, SumeragiNposParameters},
+        sumeragi::epoch::{
+            BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorEpochBoundaryV1,
+            ValidatorEpochDecisionV1,
+        },
+    };
+    use iroha_primitives::{
+        bigint::BigInt,
+        numeric::{MAX_MANTISSA_BYTES, Numeric, Quantity, XOR_QUANTITY_SCALE},
+    };
+    use iroha_sumeragi::types::ChainParams;
+
+    let mut current = maximum_epoch();
+    current.mode = ConsensusMode::Npos;
+    current.authorization.last_height = 6;
+    let mut next = current.clone();
+    next.authorization.epoch += 1;
+    next.authorization.first_height = 7;
+    next.authorization.last_height = 12;
+    next.authorization.previous_authorization_id =
+        current.authorization.authorization_id().unwrap();
+    next.authorization.decision = ValidatorEpochDecisionV1::Retain;
+    next.authorization.beacon = BeaconEpochBindingV1::Installed(InstalledBeaconEpochBindingV1 {
+        session_id: [0x41; 32],
+        transcript_hash: [0x42; 32],
+    });
+    next.leader_seed = [0x43; 32];
+    let mut bytes = [0xff; MAX_MANTISSA_BYTES];
+    bytes[MAX_MANTISSA_BYTES - 1] = 0x7f;
+    let bond = Quantity::try_from_numeric(
+        Numeric::try_new(BigInt::from_twos_bytes(&bytes).unwrap(), XOR_QUANTITY_SCALE).unwrap(),
+    )
+    .unwrap();
+    let params = SumeragiNposParameters {
+        max_validators: 31,
+        epoch_length_blocks: std::num::NonZeroU64::new(6).unwrap(),
+        evidence_horizon_blocks: 6,
+        slashing_delay_blocks: 6,
+        ..Default::default()
+    };
+    let mut eligibility = ValidatorElectionPolicyV1::from_npos_parameters(&params).unwrap();
+    eligibility.min_self_bond = bond.clone();
+    eligibility.min_nomination_bond = bond;
+    let anchor = iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"boundary custody"));
+    let preparation = ValidatorCommitteePreparationV1 {
+        version: 1,
+        network_id: current.network_id,
+        selection_epoch: current.authorization.epoch,
+        selection_height: 6,
+        selection_anchor: anchor,
+        target_epoch: next.authorization.epoch + 1,
+        first_height: 13,
+        last_height: 18,
+        authority_generation: next.authorization.authority_generation + 1,
+        preparing_authorization_id: next.authorization.authorization_id().unwrap(),
+        election_seed: [0x44; 32],
+        eligibility,
+        committee: current.committee.clone(),
+    };
+    let slot = |height| {
+        ScheduledSlot::Ready(ScheduledConfig {
+            height,
+            epoch: next.clone(),
+            params: ChainParamsRecord::from_core(&ChainParams::default()),
+        })
+    };
+    let original = ScheduleOutcome {
+        height: 6,
+        boundary: Some(ValidatorEpochBoundaryV1 {
+            version: 1,
+            height: 6,
+            predecessor_context_id: current.context_id().unwrap(),
+            selection_anchor: anchor,
+            next: next.clone(),
+            preparation: Some(preparation),
+        }),
+        current,
+        next: slot(7),
+        after_next: slot(8),
+    };
+    original.validate().unwrap();
+    let wire = norito::encode_canonical(&original).unwrap();
+    let decoded: ScheduleOutcome = norito::decode_canonical(&wire).unwrap();
+    assert_eq!(decoded, original);
+    schedule_custody::check_outcome(&decoded).unwrap();
+    for frozen in [false, true] {
+        let mut oversized = decoded.clone();
+        let boundary = oversized.boundary.as_mut().unwrap();
+        let members = if frozen {
+            &mut boundary.preparation.as_mut().unwrap().committee
+        } else {
+            &mut boundary.next.committee
+        };
+        members[0]
+            .proof_of_possession
+            .reserve_exact(maximum_committee_bytes().unwrap());
+        assert_eq!(oversized, decoded);
+        oversized.validate().unwrap();
+        assert!(matches!(
+            schedule_custody::check_outcome(&oversized),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+    }
+}
